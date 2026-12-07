@@ -1,0 +1,36 @@
+#!/bin/bash
+# Started by hcimig-source.service: this machine is a SOURCE; its disks are
+# only read. With a manager in the settings it reports in by itself and the
+# copy is started in the web console: nothing has to be pressed here.
+# Without a manager nothing runs (key 7 on the console sends to a receiver).
+cfg=/run/hcimig/config.json
+# An image of a manager with a public address names both: at another site
+# only the public one leads to it. "hcimig role --reach" waits until one of
+# them answers and writes that one into the settings.
+if [ -n "$(jq -r '.manager_public // empty' "$cfg" 2>/dev/null)" ]; then
+  /usr/bin/hcimig role --config "$cfg" --reach
+fi
+mgr=$(jq -r '.manager // empty' "$cfg" 2>/dev/null)
+if [ -z "$mgr" ]; then
+  echo "source: no manager set; waiting (press 3 to set one, or 7 to send to a receiver)"
+  exec sleep infinity
+fi
+args=(agent --manager "$mgr")
+name=$(jq -r '.name // empty' "$cfg" 2>/dev/null)
+[ -n "$name" ] && args+=(--name "$name")
+# Give the disks a moment to appear on slow controllers.
+udevadm settle -t 10 2>/dev/null
+# What this machine calls itself when it runs from its own disks: without it
+# every powered-off source would be listed as "hcimig" with this image's
+# operating system. Looked up once per start of the machine; read-only.
+guest=/run/hcimig/guest.json
+[ -s "$guest" ] || timeout 90 /usr/lib/hcimig/probe-guest > "$guest" 2>/dev/null || echo '{}' > "$guest"
+export HCIMIG_GUEST_HOSTNAME=$(jq -r '.hostname // empty' "$guest" 2>/dev/null)
+export HCIMIG_GUEST_OS=$(jq -r '.os // empty' "$guest" 2>/dev/null)
+export HCIMIG_BOOT_IMAGE=1
+export HCIMIG_GUEST_PLATFORM=$(jq -r '.platform // empty' "$guest" 2>/dev/null)
+if [ -z "$name" ] && [ -n "$HCIMIG_GUEST_HOSTNAME" ]; then
+  args+=(--name "$HCIMIG_GUEST_HOSTNAME")
+  echo "source: this machine's system is \"$HCIMIG_GUEST_HOSTNAME\" (${HCIMIG_GUEST_OS:-unknown system})"
+fi
+HCIMIG_ENROLL=$(jq -r '.enroll // empty' "$cfg" 2>/dev/null) exec /usr/bin/hcimig "${args[@]}"

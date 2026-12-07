@@ -1,0 +1,13 @@
+/dist/
+/build/
+*.iso
+*.img
+*.qcow2
+.DS_Store
+hcimig-data/
+*.log
+/_*/
+# Local tool state (agent worktrees, settings)
+/.claude/
+# Diagnostics bundles (they hold host names and addresses)
+*.tar.gz

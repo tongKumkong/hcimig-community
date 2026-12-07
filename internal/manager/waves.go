@@ -1,0 +1,532 @@
+package manager
+
+// Waves (docs/api.md, F): named groups of machines that copy and cut over
+// together, with their own copy interval, cutover window, limits within the
+// global ones and an optional target default.
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"hcimig/internal/trace"
+)
+
+// Wave is one wave. Its state is derived from its machines (waveState).
+type Wave struct {
+	Name        string     `json:"name"`
+	Note        string     `json:"note,omitempty"`
+	IntervalMin int        `json:"interval_min,omitempty"` // copy interval of its machines (0: theirs)
+	WindowStart *time.Time `json:"window_start,omitempty"` // the cutover window
+	WindowEnd   *time.Time `json:"window_end,omitempty"`
+	// Limits within the global ones: copies at a time (0: no own limit),
+	// and Mbit/s per copy (0: the machine's own).
+	MaxCopies int `json:"max_copies,omitempty"`
+	LimitMbps int `json:"limit_mbps,omitempty"`
+	// Target: where its machines go unless a mapping rule says otherwise.
+	Target *Target `json:"target,omitempty"`
+	// SourceAfter: what is done to the sources at cutover; "keep" (leave
+	// them as they are) unless a person chose otherwise.
+	SourceAfter string    `json:"source_after,omitempty"`
+	Created     time.Time `json:"created"`
+}
+
+// waveExists: m.mu held.
+func (m *Manager) waveExists(name string) error {
+	if m.Waves[name] == nil {
+		return fmt.Errorf("there is no wave called %q", name)
+	}
+	return nil
+}
+
+// waveCounts: how many of a wave's machines are where.
+type waveCounts struct {
+	Machines    int `json:"machines"`
+	New         int `json:"new"`
+	Copying     int `json:"copying"`
+	Ready       int `json:"ready"`
+	CuttingOver int `json:"cutting_over"`
+	Done        int `json:"done"`
+	Problems    int `json:"problems"`
+	Paused      int `json:"paused"`
+	// Planned cutovers that wait past their time, and that did not start.
+	PlanWaiting int `json:"plan_waiting"`
+	PlanMissed  int `json:"plan_missed"`
+}
+
+// waveState: planned / copying / ready / cutting-over / done. m.mu held.
+func (m *Manager) waveState(name string) (string, waveCounts) {
+	var c waveCounts
+	for _, j := range m.Jobs {
+		if j.Wave == name {
+			c.add(j, m.manualDest(j))
+		}
+	}
+	return waveStateOf(c), c
+}
+
+// waveCountsAll: the counts of every wave in one walk over the jobs (the
+// summary shows 50 waves: not 50 walks). m.mu held.
+func (m *Manager) waveCountsAll() map[string]waveCounts {
+	out := map[string]waveCounts{}
+	for _, j := range m.Jobs {
+		if j.Wave != "" {
+			c := out[j.Wave]
+			c.add(j, m.manualDest(j))
+			out[j.Wave] = c
+		}
+	}
+	return out
+}
+
+func (c *waveCounts) add(j *Job, manual bool) {
+	{
+		c.Machines++
+		handoverOpen := j.SCP != nil && j.SCP.State == "failed" && j.SCP.Pending
+		switch {
+		case j.State == "done" && !handoverOpen:
+			c.Done++
+		case handoverOpen:
+			c.CuttingOver++ // cut over, not yet in its tenant
+		case j.State == "cutover" || j.ThenCutover:
+			c.CuttingOver++
+		case j.State == "synced" || j.State == "ready" && len(j.Passes) > 0:
+			c.Ready++
+		case j.State == "syncing" || len(j.Passes) > 0 || waveStarted(j, manual):
+			c.Copying++
+		default:
+			c.New++
+		}
+		if j.State == "failed" || handoverOpen {
+			c.Problems++
+		}
+		if j.Paused {
+			c.Paused++
+		}
+		switch planState(j) {
+		case "waiting":
+			c.PlanWaiting++
+		case "missed":
+			c.PlanMissed++
+		}
+	}
+}
+
+// waveStarted: its copy was asked for and has not begun yet: its new VM is
+// created first, in line (AutoStart), or the copy waits its turn. A wave
+// whose copies were started is no longer "planned" (it stayed so until
+// the first copy ran, which at 600 machines in line was a long time).
+//
+// The one rule for "starts by itself", shared with the machine list's
+// status (machines.go): a job saved with "start" whose new VM a person
+// still has to create (manual destination) waits for that person, so it
+// is "to start" in both.
+func waveStarted(j *Job, manual bool) bool {
+	if j.autoRunning || j.QueuedAt != nil && !j.QueuedAt.IsZero() {
+		return true
+	}
+	return j.AutoStart && !(manual && (j.State == "new" || j.State == "provisioned"))
+}
+
+// manualDest: the job's new VM is made by a person. m.mu held.
+func (m *Manager) manualDest(j *Job) bool {
+	d := m.Dests[j.Destination]
+	return d == nil || d.Driver == "manual"
+}
+
+func waveStateOf(c waveCounts) string {
+	switch {
+	case c.Machines == 0 || c.New == c.Machines:
+		return "planned"
+	case c.Done == c.Machines:
+		return "done"
+	case c.CuttingOver > 0:
+		return "cutting-over"
+	case c.Ready+c.Done == c.Machines:
+		return "ready"
+	}
+	return "copying"
+}
+
+type waveView struct {
+	*Wave
+	State  string     `json:"state"`
+	Counts waveCounts `json:"counts"`
+}
+
+// waveWindows: the waves with a cutover window still to come, soonest
+// first (for /api/summary). m.mu held.
+func (m *Manager) waveWindows(a *Account) []interface{} {
+	out := []interface{}{}
+	var ws []*Wave
+	for _, w := range m.Waves {
+		if a != nil && a.Role != RoleAdmin && !listHas(a.Scope.Waves, w.Name) {
+			continue
+		}
+		if w.WindowStart != nil && (w.WindowEnd == nil || w.WindowEnd.After(time.Now())) {
+			ws = append(ws, w)
+		}
+	}
+	sort.Slice(ws, func(a, b int) bool { return ws[a].WindowStart.Before(*ws[b].WindowStart) })
+	all := m.waveCountsAll()
+	for _, w := range ws {
+		c := all[w.Name]
+		st := waveStateOf(c)
+		out = append(out, map[string]interface{}{"name": w.Name, "window_start": w.WindowStart, "window_end": w.WindowEnd, "state": st, "machines": c.Machines})
+	}
+	return out
+}
+
+// waveRoom: may another copy of j's wave start now? m.mu held.
+func (m *Manager) waveRoom(j *Job) bool {
+	w := m.Waves[j.Wave]
+	if w == nil || w.MaxCopies <= 0 {
+		return true
+	}
+	if m.waveRun != nil {
+		return m.waveRun[j.Wave] < w.MaxCopies
+	}
+	n := 0
+	for _, o := range m.Jobs {
+		if o.Wave == j.Wave && o.State == "syncing" {
+			n++
+		}
+	}
+	return n < w.MaxCopies
+}
+
+// joinWave puts a job into a wave ("" takes it out): a machine is in one
+// wave at most. The wave's interval, limit and source default apply to
+// what the job did not choose. m.mu held.
+func (m *Manager) joinWave(j *Job, name string) error {
+	if name == "" {
+		// Out of its wave: the cutover planned while it was in it is not
+		// started at that wave's time (the machine was taken out of that
+		// night). A person plans it again if it is still wanted.
+		if was := j.Wave; was != "" && j.CutoverPlan != nil && j.State != "done" && j.State != "cutover" {
+			at := *j.CutoverPlan
+			j.CutoverPlan, j.PlanWait = nil, ""
+			j.logStep(trace.Warn, "cutover.plan", trace.PhSkip, fmt.Sprintf("the cutover planned for %s was cancelled: the machine was taken out of wave %s. Plan it again if it is still wanted", at.Format("2006-01-02 15:04 MST"), was), trace.F{"at": at, "wave": was})
+		}
+		m.waveTakeBack(j)
+		j.Wave = ""
+		return nil
+	}
+	w := m.Waves[name]
+	if w == nil {
+		return fmt.Errorf("there is no wave called %q", name)
+	}
+	if j.State == "done" || j.State == "cutover" {
+		return errors.New("the cutover has started or is over")
+	}
+	if j.Wave != "" && j.Wave != name {
+		m.waveTakeBack(j) // from one wave straight into another
+	}
+	j.Wave = name
+	m.waveGive(j, w)
+	return nil
+}
+
+// dropPlansOutside cancels the planned cutovers of a wave's machines that
+// lay in its window before a change (or the wave had none) and do not lie
+// in the new one, and says so in each machine's record: a window that was
+// moved must not leave cutovers behind that start by themselves on the old
+// night. A time a person planned outside the old window on purpose stays.
+// Returns how many were cancelled. m.mu held.
+func (m *Manager) dropPlansOutside(old, now *Wave) int {
+	in := func(w *Wave, at time.Time) bool {
+		return w == nil || ((w.WindowStart == nil || !at.Before(*w.WindowStart)) && (w.WindowEnd == nil || !at.After(*w.WindowEnd)))
+	}
+	n := 0
+	for _, j := range m.Jobs {
+		if j.Wave != now.Name || j.CutoverPlan == nil || j.State == "done" || j.State == "cutover" || j.ThenCutover {
+			continue
+		}
+		at := *j.CutoverPlan
+		if !in(old, at) || in(now, at) {
+			continue
+		}
+		j.CutoverPlan, j.PlanWait = nil, ""
+		j.logStep(trace.Warn, "cutover.plan", trace.PhSkip, fmt.Sprintf("the cutover planned for %s was cancelled: the cutover window of wave %s was changed and that time is outside it now. Plan the wave's cutover again", at.Format("2006-01-02 15:04 MST"), now.Name), trace.F{"at": at, "wave": now.Name})
+		n++
+	}
+	return n
+}
+
+// waveInWindow: the cutover window of j's wave is over. m.mu held.
+func (m *Manager) waveWindowOver(j *Job, now time.Time) bool {
+	w := m.Waves[j.Wave]
+	return w != nil && w.WindowEnd != nil && now.After(*w.WindowEnd)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP: /api/waves, /api/waves/<name>, /api/waves/<name>/<action>
+
+func (m *Manager) hWaves(w http.ResponseWriter, r *http.Request) {
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/waves"), "/")
+	parts := strings.SplitN(rest, "/", 2)
+	switch {
+	case rest == "" && r.Method == http.MethodGet:
+		m.mu.Lock()
+		out := []waveView{}
+		a := acctOf(r)
+		all := m.waveCountsAll()
+		for _, wv := range m.Waves {
+			if a != nil && a.Role != RoleAdmin && !listHas(a.Scope.Waves, wv.Name) {
+				continue
+			}
+			c := all[wv.Name]
+			out = append(out, waveView{Wave: wv, State: waveStateOf(c), Counts: c})
+		}
+		m.mu.Unlock()
+		sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
+		writeJSON(w, 200, map[string]interface{}{"waves": out})
+	case rest == "" && r.Method == http.MethodPost, len(parts) == 1 && r.Method == http.MethodPut:
+		var in Wave
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
+			fail(w, 400, err)
+			return
+		}
+		if len(parts) == 1 && rest != "" {
+			in.Name = parts[0]
+		}
+		in.Name = strings.TrimSpace(in.Name)
+		if in.Name == "" || strings.ContainsAny(in.Name, "/?#") {
+			fail(w, 400, errors.New("a wave needs a name without / ? #"))
+			return
+		}
+		if in.WindowStart != nil && in.WindowEnd != nil && !in.WindowEnd.After(*in.WindowStart) {
+			fail(w, 400, errors.New("the cutover window ends before it starts"))
+			return
+		}
+		if in.SourceAfter != "" && in.SourceAfter != "keep" && in.SourceAfter != "disconnect" && in.SourceAfter != "shutdown" {
+			fail(w, 400, errors.New("source_after: keep, disconnect or shutdown"))
+			return
+		}
+		m.mu.Lock()
+		old := m.Waves[in.Name]
+		if r.Method == http.MethodPost && old != nil {
+			m.mu.Unlock()
+			fail(w, 409, fmt.Errorf("there is already a wave called %q", in.Name))
+			return
+		}
+		if in.Target != nil {
+			tmp := &Mappings{Defaults: map[string]*Target{"*": in.Target}}
+			if err := m.validateMappings(tmp); err != nil {
+				m.mu.Unlock()
+				fail(w, 400, errors.New(strings.Replace(err.Error(), "the default for every site", "the wave's target", 1)))
+				return
+			}
+		}
+		in.Created = time.Now().UTC()
+		if old != nil {
+			in.Created = old.Created
+		}
+		if m.Waves == nil {
+			m.Waves = map[string]*Wave{}
+		}
+		m.Waves[in.Name] = &in
+		dropped := 0
+		var applied waveApplied
+		if old != nil {
+			dropped = m.dropPlansOutside(old, &in)
+			// Its machines that have their settings from the wave follow it.
+			applied = m.waveReapply(old, &in)
+		}
+		m.save()
+		m.mu.Unlock()
+		act := "wave.create"
+		if old != nil {
+			act = "wave.change"
+		}
+		m.audit(r, act, in.Name, trace.F{"wave": in, "plans_cancelled": dropped, "applied": applied})
+		// plans_cancelled: planned cutovers that fell outside a changed
+		// window. applied: what the change did to the wave's machines.
+		writeJSON(w, 200, struct {
+			Wave
+			PlansCancelled int         `json:"plans_cancelled,omitempty"`
+			Applied        waveApplied `json:"applied"`
+		}{in, dropped, applied})
+	case len(parts) == 1 && r.Method == http.MethodGet:
+		m.mu.Lock()
+		wv := m.Waves[parts[0]]
+		var out interface{}
+		if wv != nil {
+			st, c := m.waveState(wv.Name)
+			var ids []string
+			for _, j := range m.Jobs {
+				if j.Wave == wv.Name {
+					ids = append(ids, j.ID)
+				}
+			}
+			sort.Strings(ids)
+			// own: machines that keep a choice of their own that differs
+			// from the wave's (wavegave.go).
+			out = map[string]interface{}{"wave": wv, "state": st, "counts": c, "jobs": ids, "own": m.waveOwn(wv), "sources": m.waveSources(wv)}
+		}
+		m.mu.Unlock()
+		if out == nil {
+			fail(w, 404, errors.New("no such wave"))
+			return
+		}
+		writeJSON(w, 200, out)
+	case len(parts) == 1 && r.Method == http.MethodDelete:
+		m.mu.Lock()
+		if m.Waves[parts[0]] == nil {
+			m.mu.Unlock()
+			fail(w, 404, errors.New("no such wave"))
+			return
+		}
+		for _, j := range m.Jobs {
+			if j.Wave == parts[0] && j.State != "done" {
+				m.mu.Unlock()
+				fail(w, 400, errors.New("the wave still has machines that are not cut over: take them out first"))
+				return
+			}
+		}
+		delete(m.Waves, parts[0])
+		m.save()
+		m.mu.Unlock()
+		m.audit(r, "wave.remove", parts[0], nil)
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	case len(parts) == 2 && parts[1] == "rename" && r.Method == http.MethodPost:
+		var in struct {
+			To string `json:"to"`
+		}
+		json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in)
+		m.mu.Lock()
+		n, err := m.renameWave(parts[0], in.To)
+		if err == nil {
+			m.save()
+		}
+		m.mu.Unlock()
+		if err != nil {
+			code := 400
+			if strings.HasPrefix(err.Error(), "there is no wave") {
+				code = 404
+			} else if strings.HasPrefix(err.Error(), "there is already") {
+				code = 409
+			}
+			fail(w, code, err)
+			return
+		}
+		to := strings.TrimSpace(in.To)
+		m.audit(r, "wave.rename", parts[0], trace.F{"to": to, "machines": n})
+		writeJSON(w, 200, map[string]interface{}{"name": to, "was": parts[0], "machines": n})
+	case len(parts) == 2 && r.Method == http.MethodPost:
+		m.hWaveAction(w, r, parts[0], parts[1])
+	default:
+		fail(w, 405, errors.New("GET|POST /api/waves, GET|PUT|DELETE /api/waves/<name>, POST /api/waves/<name>/rename, POST /api/waves/<name>/<action>"))
+	}
+}
+
+// hWaveAction: add, remove (machines), start-copies, plan-cutover, pause,
+// resume.
+func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, action string) {
+	var in struct {
+		IDs []string   `json:"ids"`
+		At  *time.Time `json:"at"`
+	}
+	json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&in)
+	m.mu.Lock()
+	wv := m.Waves[name]
+	if wv == nil {
+		m.mu.Unlock()
+		fail(w, 404, errors.New("no such wave"))
+		return
+	}
+	var ids []string
+	if action == "add" || action == "remove" {
+		ids = in.IDs
+	} else {
+		for _, j := range m.Jobs {
+			if j.Wave == name {
+				ids = append(ids, j.ID)
+			}
+		}
+	}
+	sort.Strings(ids)
+	var at time.Time
+	if action == "plan-cutover" {
+		switch {
+		case in.At != nil:
+			at = *in.At
+		case wv.WindowStart != nil:
+			at = *wv.WindowStart
+		default:
+			m.mu.Unlock()
+			fail(w, 400, errors.New("the wave has no cutover window: give one, or a time (at)"))
+			return
+		}
+		if wv.WindowEnd != nil && at.After(*wv.WindowEnd) {
+			m.mu.Unlock()
+			fail(w, 400, errors.New("that time is after the wave's cutover window"))
+			return
+		}
+	}
+	m.mu.Unlock()
+	type refusal struct {
+		ID     string `json:"id"`
+		Reason string `json:"reason"`
+	}
+	done, refused := []string{}, []refusal{}
+	for _, id := range ids {
+		var err error
+		switch action {
+		case "add", "remove":
+			m.mu.Lock()
+			j := m.Jobs[id]
+			switch {
+			case j == nil:
+				err = errors.New("no such job")
+			case action == "remove" && j.Wave != name:
+				err = errors.New("not in this wave")
+			case action == "remove":
+				err = m.joinWave(j, "")
+			case j.Wave != "" && j.Wave != name:
+				err = fmt.Errorf("already in wave %s: a machine is in one wave at most (take it out there first)", j.Wave)
+			default:
+				err = m.joinWave(j, name)
+			}
+			if err == nil {
+				m.save()
+			}
+			m.mu.Unlock()
+		case "start-copies":
+			err = m.Action(id, "start", "")
+		case "plan-cutover":
+			m.mu.Lock()
+			skip := m.Jobs[id] != nil && m.Jobs[id].State == "done"
+			m.mu.Unlock()
+			if skip {
+				continue
+			}
+			err = m.Action(id, "cutover-at", at.Format(time.RFC3339))
+		case "pause", "resume":
+			err = m.Action(id, action, "")
+		default:
+			fail(w, 400, errors.New("actions: add, remove, start-copies, plan-cutover, pause, resume"))
+			return
+		}
+		if err != nil {
+			refused = append(refused, refusal{id, err.Error()})
+		} else {
+			done = append(done, id)
+		}
+	}
+	m.audit(r, "wave."+action, name, trace.F{"done": done, "refused": len(refused)})
+	out := map[string]interface{}{"action": action, "wave": name, "done": done, "refused": refused}
+	if action == "plan-cutover" {
+		// Machines whose record is not proven compare everything first
+		// (trust.go): when those compares start, and which cannot end
+		// before the window opens (they start at once and the cutover
+		// waits for them, or runs without the compare if one fails).
+		out["compares"] = m.planCompares(done)
+	}
+	writeJSON(w, 200, out)
+}

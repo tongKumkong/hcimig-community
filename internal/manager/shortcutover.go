@@ -1,0 +1,182 @@
+package manager
+
+import (
+	"fmt"
+	"time"
+
+	"hcimig/internal/inventory"
+)
+
+// ShortCutover is a machine's "short cutover: yes/no, why": whether its
+// source can say what was written between copies, so that the final copy
+// (and with it the cutover) does not grow with the size of the disks.
+type ShortCutover struct {
+	Short bool   `json:"short"`
+	How   string `json:"how,omitempty"` // the mechanism, in words
+	Why   string `json:"why"`
+	// Proven: the mechanism has run on a real system of this kind; false
+	// while it is built from documentation and tests only.
+	Proven bool `json:"proven"`
+	// Reads: once a copy ended well, what the final copy will read
+	// (CutoverForecast.Reads: written | unchanged | all).
+	Reads string `json:"reads,omitempty"`
+	// Record: how far the record is trusted for this machine (trust.go):
+	// off | checked | trusted; RecordFrom: default | settings | job.
+	Record     string `json:"record,omitempty"`
+	RecordFrom string `json:"record_from,omitempty"`
+	// Missed: the record was caught wrong for this machine (blocks it did
+	// not report); short is then false for good.
+	Missed int64 `json:"missed,omitempty"`
+}
+
+// shortCutover works out the field for a source (n may be nil) and its job
+// (nil for a source without one). m.mu held.
+func (m *Manager) shortCutover(n *Node, j *Job) *ShortCutover {
+	var mach *inventory.Machine
+	if n != nil {
+		mach = n.Machine
+	}
+	if mach == nil {
+		return nil // filled as soon as the inventory is known
+	}
+	s := baseTracking(mach, m.Options.NoChangeTracking)
+	if s == nil {
+		// The inventory says nothing of its tracking (an older stored
+		// inventory, a reader that does not say): what its kind has.
+		s = kindTracking(recordKind(n))
+	}
+	// One source of truth (round 10): proven, record and from are the
+	// trust rule's (recordTrust), the same that cutover-check shows, never
+	// the reader's own word.
+	var t recordTrust
+	if j != nil {
+		t = m.recordTrust(j)
+	} else {
+		t = m.recordTrustOf(recordKind(n), "", nil)
+	}
+	s.Record, s.RecordFrom, s.Proven = t.Mode, t.From, t.Proven
+	if j == nil {
+		if t.Mode == RecordChecked && s.Short {
+			s.Why += ". " + checkedWords
+		}
+		return s
+	}
+	switch {
+	case j.RecordWrong != nil:
+		// Missed (a warning in the lists) only until it is repaired.
+		s.Short = false
+		if j.recordMissOpen() {
+			s.Missed = j.RecordWrong.Missed
+		}
+		s.Why = fmt.Sprintf("the change record of %s missed %d block(s) on %s: repaired; short cutovers are off for this machine, every copy compares the whole disks", orWord(s.How, t.Kind), j.RecordWrong.Missed, j.RecordWrong.At.Format("2006-01-02"))
+		return s
+	case t.Mode == RecordOff:
+		s.Short = false
+		s.Why = "the source's record of what changed is switched off for this kind of source (Settings) or this machine: every copy compares the whole disks"
+		return s
+	case t.Mode == RecordChecked && s.Short:
+		s.Why += ". " + checkedWords
+	}
+	if f := forecast(j); f != nil {
+		s.Reads = f.Reads
+		switch {
+		case f.Reads == "all" && s.Short:
+			s.Short = false
+			s.Why = "the last copy left no record of what was written that the next one can use (" + s.How + " was not available to it; the copy's log says why): the final copy compares the whole disks. The next copy may restore it"
+		case f.Reads != "all" && !s.Short:
+			// The copy itself proved otherwise (an off machine).
+			s.Short = true
+			s.Why = "the last copy left a record the final copy can use"
+		}
+	}
+	return s
+}
+
+// checkedWords: why a record is checked (the trust rule's "checked").
+const checkedWords = "Not yet proven on real systems, so it is checked: each copy also compares a random sample outside what it reports, and before the cutover hcimig compares the whole disk while the machine keeps running"
+
+// kindTracking: what a kind of source has when its inventory does not say.
+func kindTracking(kind string) *ShortCutover {
+	switch kind {
+	case "vmware":
+		return &ShortCutover{Short: true, How: "VMware changed-block tracking",
+			Why: "VMware records what is written between copies (turned on by the first copy when it is off): the final copy reads only that; a VM that is off is checked in 256 places per disk"}
+	case "hyperv":
+		return &ShortCutover{Short: true, How: "Hyper-V resilient change tracking",
+			Why: "Hyper-V records what is written between copies: the final copy reads only that"}
+	case "nutanix":
+		return &ShortCutover{Short: true, How: "Nutanix changed regions between snapshots",
+			Why: "Nutanix reports what changed between the snapshots of two copies: the final copy reads only that"}
+	case "scp":
+		return &ShortCutover{Short: true, How: "Sangfor changed-block tracking",
+			Why: "the platform records what the VM writes between copies (switched on by the first copy when it is off): the final copy reads only that"}
+	}
+	return &ShortCutover{Short: false, Why: "this kind of source keeps no record of what was written between copies: the final copy compares the whole disks"}
+}
+
+// baseTracking: what the source's reader said (inventory.Machine.Tracking),
+// or what is known of its kind.
+func baseTracking(mach *inventory.Machine, noCBT bool) *ShortCutover {
+	if mach == nil {
+		return nil
+	}
+	if t := mach.Tracking; t != nil {
+		s := &ShortCutover{Short: t.Short, How: t.How, Why: t.Why, Proven: t.Proven}
+		if mach.Platform == "vmware" && noCBT {
+			s.Short = false
+			s.Why = "changed-block tracking is switched off in Settings: the final copy of a running VM compares the whole disks (a VM that is off is still checked in 256 places per disk)"
+		}
+		return s
+	}
+	switch {
+	case mach.BootImage:
+		return &ShortCutover{Short: true, How: "the kernel's write counters of the hcimig image",
+			Why: "the machine is off and started from the hcimig image: when nothing was written, the final copy checks 256 places per disk"}
+	case mach.Platform == "linux":
+		return &ShortCutover{Short: true, How: "the kernel's block trace (managed agent)",
+			Why: "the agent records what the kernel writes between copies; a restart of the agent or of the machine makes the next copy compare the whole disks once"}
+	case mach.Platform == "windows":
+		return &ShortCutover{Short: true, How: "the disk I/O event trace of Windows (ETW, managed agent)",
+			Why: "the agent records the disk writes Windows reports between copies, after a self-test at its start; a failed self-test, lost events or a restart of the agent or of the machine make the next copy compare the whole disks, and its log says why"}
+	}
+	return nil
+}
+
+// lastCopyEnd is when the last good copy (not a final one) ended.
+func lastCopyEnd(j *Job) (time.Time, bool) {
+	for i := len(j.Passes) - 1; i >= 0; i-- {
+		if p := &j.Passes[i]; p.OK && !p.Final {
+			return p.Start.Add(time.Duration(p.Seconds * float64(time.Second))), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// forecastFor is forecast(j) with what the source's tracking says. m.mu
+// held.
+func (m *Manager) forecastFor(j *Job) *CutoverForecast {
+	f := forecast(j)
+	if f == nil {
+		return nil
+	}
+	if s := m.shortCutover(m.Nodes[j.SourceNode], j); s != nil {
+		f.Why, f.How = s.Why, s.How
+	}
+	t := m.recordTrust(j)
+	f.Record, f.RecordProven = t.Mode, t.Proven
+	if need, dur := m.compareFirst(j); need {
+		f.CompareFirst, f.CompareSeconds = true, dur.Seconds()
+		then := "there is no estimate yet for the cutover itself"
+		if f.Seconds > 0 {
+			then = "the cutover itself then takes about " + roundMin(time.Duration(f.Seconds*float64(time.Second)))
+		}
+		f.Why = fmt.Sprintf(m.notTrustedWhy(j)+": hcimig compares the whole disk first, about %s, %s; %s",
+			roundMin(dur), m.srcMeanwhile(j), then)
+		if j.CutoverPlan != nil {
+			if at, ok := m.compareStarts()[j.ID]; ok {
+				f.CompareAt = &at
+			}
+		}
+	}
+	return f
+}

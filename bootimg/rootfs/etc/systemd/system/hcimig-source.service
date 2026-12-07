@@ -1,0 +1,14 @@
+[Unit]
+Description=hcimig source (reads this machine's disks for the manager)
+After=hcimig-config.service network.target
+ConditionPathExists=/run/hcimig/mode.source
+
+[Service]
+ExecStart=/usr/lib/hcimig/run-source
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

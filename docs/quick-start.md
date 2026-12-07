@@ -1,0 +1,127 @@
+# hcimig: quick start
+
+> **hcimig is a community-supported tool. It is not an official Sangfor product and is not covered by Sangfor support.**
+
+hcimig moves Windows and Linux machines to Sangfor HCI. The machine you move (the **source**) keeps
+running while its disks are copied; at a time you choose you press one button (the **cutover**) and the
+new VM on HCI takes over. Nothing is changed on the source unless you choose it.
+
+You need one file: **`hcimig-manager.iso`**. Everything else is downloaded from the manager's own web
+page.
+
+Thai: [quick-start.th.md](quick-start.th.md)
+
+## 1. Start the manager (about 5 minutes)
+
+1. Upload `hcimig-manager.iso` to your HCI, where ISO images are kept.
+2. Create a VM:
+   - 2 vCPU, 4 GB memory (2 GB is the minimum)
+   - CD drive: `hcimig-manager.iso`
+   - **one empty disk, 5 GB.** The manager keeps its data on it. Without it, a restart starts from nothing.
+   - one network card, on a network that the sources and the new VMs can reach
+   - Secure Boot off
+3. Start the VM and open its console. After about a minute it shows:
+   - the manager's **address**
+   - the **setup code** (8 digits)
+4. No DHCP on that network? On the VM's console press **2** and type a fixed address.
+5. In a browser open `https://<address>:8443`. The browser warns about the certificate once: choose
+   *Advanced*, then *Continue*.
+6. Type the setup code and a password of your own (10 characters or more). Press **Set password and
+   sign in**.
+
+## 2. Say where the new VMs go
+
+1. Open **Destinations**.
+2. Press **Add a Sangfor HCI** and sign in: the HCI's address, an administrator's name and password.
+3. Pick the **network and datastore** for the new VMs. *Automatic* uses only the virtual datastore
+   (aSAN). An iSCSI, FC, NFS or local datastore is used only when you pick it here.
+
+From now on hcimig creates each new VM on that HCI by itself.
+
+No HCI sign-in, only SCP? Add the SCP instead (**Add an SCP**). For each resource pool that says **Needs the HCI sign-in**, press **Make VMs through SCP** and choose the network the new VMs copy on (it must reach the manager): hcimig then makes the VMs through SCP.
+
+## 3. Add a machine
+
+Open **Add** and choose what the machine is.
+
+| The machine is | Choose | What you do |
+|---|---|---|
+| A VM on VMware | **VMware VM** | Sign in to vCenter or ESXi. Press **Migrate** on the VM. Nothing is installed in it. |
+| A running VM on Sangfor HCI managed by SCP (6.11.3 or newer) | **Sangfor HCI VM**, then **HCI with SCP** | Sign in to SCP. Press **Migrate** on the VM. Nothing is installed in it. |
+| A powered-off VM on Sangfor HCI without SCP (untested) | **Sangfor HCI VM**, then **HCI only** | Sign in to HCI. Press **Migrate** on the VM. A running VM has to be shut down first. |
+| Any Linux machine | **Linux** | Copy the one line shown. Run it on the machine as root. |
+| Any Windows machine | **Windows** | Copy the one line shown. Run it in PowerShell as Administrator. |
+| A VM on Hyper-V (untested) | **Hyper-V VM** | Copy the one line shown. Run it on the Hyper-V host in PowerShell as Administrator. It installs a service on the host (nothing in the VMs), and the window can then be closed. The service was run on the lab on one host (Windows Server 2022). With `--foreground` added, it runs in the window instead and stops when the window is closed. |
+| A machine that is switched off, or too old for the agent | **Powered-off machine** | Start it from the boot ISO the page offers. |
+
+The machine then appears in the console with a set-up form.
+
+## 4. Copy
+
+1. On the set-up form check the name, the CPU and memory, and where the new VM goes.
+2. Under **The source at cutover** keep **Leave it as it is** unless you want hcimig to take the
+   source off the network or shut it down for you. You can still change this at the cutover.
+3. Press **Save and start**.
+
+hcimig creates the new VM and makes the first copy. This takes as long as the disks are big. After
+that it copies only what changed, as often as you chose on the form. The source keeps running the
+whole time. You can close the browser.
+
+**Today** shows what needs you. **All machines** shows everything, with what needs you first.
+
+## 5. Cut over
+
+Do this in a maintenance window, when the machine may be offline for a few minutes.
+
+1. Open the machine and press **Cut over…**. Read what the page says it will do, then confirm.
+2. hcimig makes the last copy, prepares the system for HCI (drivers, boot) and starts the new VM.
+   On the lab this took 1 to 3 minutes; the target is under 5. With some sources hcimig first
+   compares the whole disk once while the machine keeps running; the page says so and how long.
+3. Sign in to the new VM and check it: network address, services, applications.
+
+Mind the address: if you left the source as it is, the source and the new VM now have the **same IP
+address**. Take one of them off the network before you use the other.
+
+Changed your mind before the cutover? Nothing happened to the source. Remove the migration with
+**Remove…** and the source is as it was.
+
+## 6. When something goes wrong
+
+The page says what went wrong and what to do, in one sentence. If that does not solve it, send the
+diagnostics file to whoever supports you:
+
+- **One machine:** open the machine, tab **Activity**, press **Download diagnostics**.
+- **The manager itself** (sign-in, a connection, the console): **Settings**, section
+  **Troubleshooting**, press **Download diagnostics**.
+
+The files have host names and IP addresses in them. They have no passwords and no tokens. Add one
+sentence: what you did, and what you expected.
+
+## 7. What has been run for real
+
+All of this was run on one lab (VMware ESXi 6.5 with vCenter 6.7, Sangfor HCI 6.12, Sangfor SCP
+6.12.0). Start with machines that are not critical.
+
+| Way | Run on real systems |
+|---|---|
+| VMware VM | Yes: Ubuntu 22.04 and Windows Server 2022 |
+| Sangfor HCI VM, HCI with SCP (running) | Yes: Rocky Linux 9 and Windows Server 2019, one disk each |
+| Linux (agent) | Yes: Debian 12, Ubuntu 22.04, Rocky Linux 9 |
+| Windows (agent) | Yes: Windows Server 2019 only |
+| Powered-off machine (boot ISO) | Yes |
+| Hyper-V VM, Nutanix AHV VM, Sangfor HCI VM through HCI only | **Not yet.** Built from the vendors' documentation. Do not use them for a real migration yet. |
+
+## 8. Good to know
+
+- **Ports.** The sources and the new VMs connect to the manager on TCP 8443. The disk data goes from
+  the source to the new VM on TCP 7443, or through the manager on 7443 when they cannot reach each
+  other.
+- **The manager's console** (the VM's screen): **1** asks DHCP again, **2** sets a fixed address,
+  **8** resets the console password (it shows a new setup code).
+- **Update the manager:** replace the ISO with a newer `hcimig-manager.iso` and restart the VM. Its
+  data stays on the disk.
+- **Clean up:** after a cutover the agent removes itself from the new VM and from the source. The
+  machine's page lists what was put where and what was removed (**Clean up**).
+- **Every change** hcimig makes to a source, to the platforms and to a new VM is listed in
+  `docs/changes.md`, for the teams that own those systems.
+- The full guides are the project's `README.md`, `docs/operations.md` and `docs/reference.md`.

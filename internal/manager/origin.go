@@ -1,0 +1,220 @@
+package manager
+
+import (
+	"strings"
+	"sync"
+	"time"
+)
+
+// Origin is where a machine comes from: the site and connection it is read
+// through and its place on that platform. Every listed VM, source node and
+// job carries one. It is refreshed by each listing of the connection and
+// kept on the job (Gone) when the source is no longer listed.
+type Origin struct {
+	// Site: "local" (this manager's site), a collector's or Hyper-V host's
+	// name, or the address a source at another site reaches the manager
+	// from.
+	Site       string `json:"site"`
+	Connection string `json:"connection,omitempty"`
+	// Platform: vsphere | hyperv | nutanix | hci, or "agent" (an hcimig
+	// agent inside the machine, not read through a platform).
+	Platform   string   `json:"platform,omitempty"`
+	Datacenter string   `json:"datacenter,omitempty"`
+	Cluster    string   `json:"cluster,omitempty"`
+	Host       string   `json:"host,omitempty"`
+	Folder     string   `json:"folder,omitempty"`   // "Finance/Web"
+	Networks   []string `json:"networks,omitempty"` // per network card, in card order
+	Datastores []string `json:"datastores,omitempty"`
+	// Reports: for an agent inside a machine, what it can say about where
+	// it is (it does not see its platform's cluster, host or datastores).
+	Reports []string `json:"reports,omitempty"`
+	// At: when the platform last listed it. Gone: the last listing of its
+	// connection no longer had it; the fields are as last seen.
+	At   *time.Time `json:"at,omitempty"`
+	Gone bool       `json:"gone,omitempty"`
+}
+
+// agentReports is what an agent inside a machine reports about itself.
+var agentReports = []string{"hostname", "os", "disks", "network cards and addresses"}
+
+func (o *Origin) clone() *Origin {
+	if o == nil {
+		return nil
+	}
+	c := *o
+	c.Networks = append([]string(nil), o.Networks...)
+	c.Datastores = append([]string(nil), o.Datastores...)
+	c.Reports = append([]string(nil), o.Reports...)
+	return &c
+}
+
+// vmRow is one VM in a connection's list, the same shape for every kind.
+type vmRow struct {
+	Ref       string   `json:"ref"`
+	Name      string   `json:"name"`
+	Power     string   `json:"power"`
+	Guest     string   `json:"guest"`
+	CPUs      int      `json:"cpus"`
+	MemoryMB  int64    `json:"memory_mb"`
+	DiskBytes int64    `json:"disk_bytes"`
+	Disks     int      `json:"disks"`
+	Snapshots bool     `json:"snapshots"`
+	Notes     []string `json:"notes,omitempty"`
+	// Blocked / Error (HCI sources): why it cannot be picked.
+	Blocked string  `json:"blocked,omitempty"`
+	Error   string  `json:"error,omitempty"`
+	Origin  *Origin `json:"origin,omitempty"`
+	// Added: the job (or, without one yet, the source node) this VM is
+	// already added as.
+	Added string `json:"added,omitempty"`
+}
+
+// listing is the last VM list of one connection, kept in memory (not in
+// state.json): the console pages and searches it without asking the
+// platform each time; a refresh asks again.
+type listing struct {
+	At    time.Time
+	Took  time.Duration
+	Rows  []vmRow // sorted by name
+	Extra map[string]interface{}
+	Err   string
+	byRef map[string]int
+}
+
+type listings struct {
+	mu sync.Mutex
+	m  map[string]*listing
+	// busy: a listing of that connection is under way; others wait for it
+	// instead of asking the platform again.
+	busy map[string]chan struct{}
+}
+
+// connSite is the site a connection's VMs are read at. m.mu held.
+func (m *Manager) connSite(c *Connection) string {
+	if c.Collector != nil && c.Collector.Name != "" {
+		return c.Collector.Name
+	}
+	if c.Kind == "hyperv" {
+		return strings.TrimSuffix(c.Name, " (Hyper-V)")
+	}
+	return "local"
+}
+
+// nodeSite is the site a source node is read at.
+func nodeSite(n *Node) string {
+	if k := siteKey(n); k != "" {
+		return strings.TrimPrefix(k, "@site:")
+	}
+	return "local"
+}
+
+// sourceConn finds the connection a reader reads through, from what it
+// said when it enrolled. m.mu held.
+func (m *Manager) sourceConn(url, via string) *Connection {
+	if url != "" {
+		u := strings.ToLower(strings.TrimRight(url, "/"))
+		for _, c := range m.Conns {
+			if strings.ToLower(strings.TrimRight(c.URL, "/")) == u && c.Kind != "hci" {
+				return c
+			}
+		}
+	}
+	if via != "" {
+		for _, c := range m.Conns {
+			if c.Collector != nil && c.Collector.Name == via {
+				return c
+			}
+		}
+		for _, name := range []string{via, via + " (Hyper-V)"} {
+			if c := m.Conns[name]; c != nil && c.Kind == "hyperv" {
+				return c
+			}
+		}
+	}
+	return nil
+}
+
+// nodeOrigin sets n.Origin: from the last listing of its connection when it
+// is read through one, otherwise what an agent inside the machine knows.
+// m.mu held.
+func (m *Manager) nodeOrigin(n *Node) {
+	if n.Kind != "agent" {
+		return
+	}
+	if n.Conn != "" && n.VMRef != "" {
+		if o := m.listedOrigin(n.Conn, n.VMRef); o != nil {
+			n.Origin = o
+			return
+		}
+		if n.Origin == nil || n.Origin.Connection != n.Conn {
+			o := &Origin{Site: nodeSite(n), Connection: n.Conn}
+			if c := m.Conns[n.Conn]; c != nil {
+				o.Platform = c.Kind
+			}
+			if n.Machine != nil {
+				o.Host = n.Machine.Host
+			}
+			n.Origin = o
+		}
+		return
+	}
+	o := &Origin{Site: nodeSite(n), Platform: "agent", Reports: agentReports}
+	if n.Machine != nil {
+		o.Host = n.Machine.Host
+		switch n.Machine.Platform {
+		case "vmware", "hyperv", "nutanix", "scp":
+			o.Platform = n.Machine.Platform
+		}
+	}
+	n.Origin = o
+}
+
+// listedOrigin is a copy of the origin of ref in the last listing of conn,
+// nil when it is not there.
+func (m *Manager) listedOrigin(conn, ref string) *Origin {
+	m.lists.mu.Lock()
+	defer m.lists.mu.Unlock()
+	l := m.lists.m[conn]
+	if l == nil {
+		return nil
+	}
+	i, ok := l.byRef[ref]
+	if !ok {
+		return nil
+	}
+	return l.Rows[i].Origin.clone()
+}
+
+// refreshOrigins brings the origin of every source node and job of conn up
+// to date after a listing. A source no longer listed keeps what was last
+// seen, marked Gone. m.mu held.
+func (m *Manager) refreshOrigins(conn string, l *listing) {
+	for _, n := range m.Nodes {
+		if n.Conn != conn || n.VMRef == "" {
+			continue
+		}
+		if i, ok := l.byRef[n.VMRef]; ok {
+			n.Origin = l.Rows[i].Origin.clone()
+		} else if n.Origin != nil && !n.Origin.Gone {
+			n.Origin = n.Origin.clone()
+			n.Origin.Gone = true
+		}
+		if n.JobID != "" {
+			if j := m.Jobs[n.JobID]; j != nil && j.SourceNode == n.ID {
+				j.Origin = n.Origin.clone()
+			}
+		}
+	}
+	for _, j := range m.Jobs {
+		if j.Origin == nil || j.Origin.Connection != conn || j.Origin.Gone {
+			continue
+		}
+		if n := m.Nodes[j.SourceNode]; n == nil || n.Conn != conn {
+			// The source node is gone: the VM's place stays on the job.
+			if _, listed := l.byRef[j.SourceRef]; !listed || j.SourceRef == "" {
+				j.Origin = j.Origin.clone()
+				j.Origin.Gone = true
+			}
+		}
+	}
+}

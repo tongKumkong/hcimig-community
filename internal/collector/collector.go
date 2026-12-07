@@ -1,0 +1,586 @@
+// Package collector is the supervisor of a collector: a small VM at the
+// VMware site that runs the agentless VMware readers ("hcimig agent
+// --vsphere ...") next to vSphere, so that only changed, compressed blocks
+// cross a slow link to the HCI site.
+//
+// The manager sends "attach" (with the vSphere login) and "detach"; the
+// supervisor starts one child per VM, restarts it with a growing pause when
+// it ends by itself, stops it on detach and reports what runs. The password
+// is kept in this process's memory and handed to each child on its standard
+// input: never on a command line, in an environment variable, in a file or
+// in a log.
+package collector
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"hcimig/internal/compat"
+	"hcimig/internal/trace"
+)
+
+// Attach is the manager's instruction to read one VM. URL and Thumbprint
+// are the vSphere connection exactly as the manager holds it. Kind selects
+// the reader: "" or "vsphere" (a collector at a VMware site, login needed),
+// "hyperv" (a Hyper-V host reading its own VMs: no login).
+type Attach struct {
+	Kind       string `json:"kind,omitempty"`
+	Connection string `json:"connection"`
+	URL        string `json:"url"`
+	Thumbprint string `json:"thumbprint,omitempty"`
+	User       string `json:"user"`
+	Password   string `json:"password"`
+	VM         string `json:"vm"`             // VM reference (or name)
+	Name       string `json:"name,omitempty"` // name the source is shown under
+	EnableCBT  bool   `json:"enable_cbt,omitempty"`
+	SkipUnused bool   `json:"skip_unused,omitempty"`
+	NoCBT      bool   `json:"no_cbt,omitempty"`
+}
+
+// VMStatus is one reader as reported to the manager.
+type VMStatus struct {
+	VM         string    `json:"vm"`
+	Connection string    `json:"connection"`
+	Name       string    `json:"name,omitempty"`
+	Running    bool      `json:"running"`
+	Error      string    `json:"error,omitempty"`      // why it is not running now
+	LastError  string    `json:"last_error,omitempty"` // why it last ended, also once it runs again
+	Restarts   int       `json:"restarts"`
+	Since      time.Time `json:"since"`
+}
+
+// Status is what a collector (or a Hyper-V host) sends with each poll.
+type Status struct {
+	Collector bool       `json:"collector"`
+	VMs       []VMStatus `json:"vms"`
+	// Host is set by a Hyper-V host: the VMs it can see.
+	Host *HostInfo `json:"host,omitempty"`
+	// Reach: what a collector found when the manager asked it whether it
+	// can reach a vSphere server (the connection's check).
+	Reach []Reach `json:"reach,omitempty"`
+}
+
+// Reach is the answer of a collector to "can you reach this vSphere
+// server" (no login: only the address, the certificate and the answer).
+type Reach struct {
+	URL   string       `json:"url"`
+	At    time.Time    `json:"at"`
+	Check compat.Check `json:"check"`
+}
+
+// HostInfo is what a Hyper-V host reports about itself and its VMs.
+type HostInfo struct {
+	Name      string    `json:"name"`
+	OS        string    `json:"os,omitempty"`
+	ListedAt  time.Time `json:"listed_at"`
+	ListError string    `json:"list_error,omitempty"`
+	VMs       []HostVM  `json:"vms"`
+	// Check is the host agent's last self-check (when it enrolled or when
+	// the manager asked for one).
+	Check *compat.Report `json:"check,omitempty"`
+}
+
+// HostVM is one VM of a Hyper-V host.
+type HostVM struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	State       string   `json:"state"`
+	Generation  int      `json:"generation"`
+	CPUs        int      `json:"cpus"`
+	MemoryMB    int64    `json:"memory_mb"`
+	Disks       int      `json:"disks"`
+	DiskBytes   int64    `json:"disk_bytes"`
+	Checkpoints int      `json:"checkpoints"`
+	Notes       []string `json:"notes,omitempty"`
+}
+
+// ChildSpec is one process to start. Stdin carries the login.
+type ChildSpec struct {
+	Path  string
+	Args  []string
+	Env   []string
+	Stdin []byte
+	Label string // prefix for its output lines
+	// StopViaStdin: the child is stopped by writing "stop" to its standard
+	// input (it runs its cleanups, e.g. removes its checkpoint), which also
+	// works on Windows where there is no interrupt signal for a child.
+	StopViaStdin bool
+}
+
+// Proc is a started child.
+type Proc interface {
+	Wait() error      // until it ends
+	Stop()            // ask it to end (it cleans up its snapshot first)
+	LastLine() string // last line it printed, for the error report
+}
+
+// Starter starts a child; tests replace it.
+type Starter func(ChildSpec) (Proc, error)
+
+// Supervisor runs the readers of one collector.
+type Supervisor struct {
+	Exe     string // this hcimig binary
+	Manager string // manager URL handed to the children
+	Enroll  string // enrollment secret handed to the children (environment, as the manager does)
+	Self    string // this collector's name: children report it to the manager
+	// EnrollFor, when set, gives each reader its own one-time enrolment
+	// code (a collector at another site enrolled with a join code that
+	// cannot be used again); Enroll is then not handed on.
+	EnrollFor func(a Attach) (string, error)
+	Start     Starter
+	Trace     *trace.Logger
+	// Restart pauses: BackoffMin doubling up to BackoffMax; a child that ran
+	// longer than StableAfter starts again from BackoffMin.
+	BackoffMin, BackoffMax, StableAfter time.Duration
+	// Output receives the children's own output lines (nil: stderr). Their
+	// events reach the manager by themselves; these lines are for the
+	// collector's console only.
+	Output io.Writer
+
+	mu      sync.Mutex
+	vms     map[string]*entry
+	running int // last count announced
+	ending  int // readers told to stop (Detach) whose process has not ended yet
+	seen    []Attach
+}
+
+type entry struct {
+	spec     Attach
+	running  bool
+	ending   bool // counted in Supervisor.ending
+	err      string
+	restarts int
+	since    time.Time
+	proc     Proc
+	stop     chan struct{}
+	stopped  bool
+}
+
+func key(conn, vm string) string { return conn + "/" + vm }
+
+func (s *Supervisor) defaults() {
+	if s.vms == nil {
+		s.vms = map[string]*entry{}
+	}
+	if s.BackoffMin <= 0 {
+		s.BackoffMin = 5 * time.Second
+	}
+	if s.BackoffMax <= 0 {
+		s.BackoffMax = 5 * time.Minute
+	}
+	if s.StableAfter <= 0 {
+		s.StableAfter = 10 * time.Minute
+	}
+	if s.Start == nil {
+		s.Start = ExecStarter(s.Output)
+	}
+}
+
+// Attach starts reading a VM. Attaching a VM that is already being read
+// only takes the (possibly new) login for later restarts.
+func (s *Supervisor) Attach(a Attach) error {
+	trace.Secret(a.Password)
+	switch a.Kind {
+	case "", "vsphere":
+		if a.VM == "" || a.URL == "" || a.User == "" || a.Password == "" {
+			return errors.New("attach needs the vSphere address, user, password and VM")
+		}
+	case "hyperv":
+		if a.VM == "" {
+			return errors.New("attach needs the VM")
+		}
+	default:
+		return fmt.Errorf("attach: unknown kind %q", a.Kind)
+	}
+	s.mu.Lock()
+	s.defaults()
+	k := key(a.Connection, a.VM)
+	if e := s.vms[k]; e != nil {
+		e.spec = a
+		s.mu.Unlock()
+		s.Trace.Event(trace.Debug, "collector.attach", fmt.Sprintf("VM %s is already being read", a.VM), trace.F{"vm": a.VM, "connection": a.Connection})
+		return nil
+	}
+	e := &entry{spec: a, stop: make(chan struct{}), since: time.Now()}
+	s.vms[k] = e
+	s.seen = append(s.seen, Attach{Kind: a.Kind, Connection: a.Connection, VM: a.VM, Name: a.Name})
+	s.mu.Unlock()
+	go s.run(e)
+	return nil
+}
+
+// Detach stops the reader of a VM ("" = every VM).
+func (s *Supervisor) Detach(conn, vm string) {
+	s.mu.Lock()
+	s.defaults()
+	var list []*entry
+	for k, e := range s.vms {
+		if vm == "" || k == key(conn, vm) || (conn == "" && e.spec.VM == vm) {
+			list = append(list, e)
+			delete(s.vms, k)
+		}
+	}
+	for _, e := range list {
+		e.stopped = true
+		close(e.stop)
+		if e.running && !e.ending {
+			// Told to stop is not stopped: a reader first gives back what
+			// it holds on the source (a Hyper-V checkpoint with its merge,
+			// a snapshot). It counts as running until its process ended.
+			e.ending = true
+			s.ending++
+		}
+		if e.proc != nil {
+			e.proc.Stop()
+		}
+	}
+	s.mu.Unlock()
+	for _, e := range list {
+		s.Trace.Done("collector.detach", fmt.Sprintf("stopped reading VM %s", e.spec.VM), trace.F{"vm": e.spec.VM, "connection": e.spec.Connection})
+	}
+	s.announce()
+}
+
+// Seen lists every VM a reader was started for since this process began
+// (without logins), so a host agent that removes itself can find the log
+// spools of its readers.
+func (s *Supervisor) Seen() []Attach {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Attach(nil), s.seen...)
+}
+
+// Running is the number of reader processes running now, those told to
+// stop that have not ended yet included: who waits for it to reach 0 before
+// ending the program or deleting the readers' files waits for the readers
+// themselves. (It counted only the VMs still attached, so it was 0 the
+// moment after Detach, and a host agent that removed itself did not wait
+// for its readers at all; the lab, 2026-12-07: a removal ended "partial"
+// over a log folder a stopping reader was still writing.)
+func (s *Supervisor) Running() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.ending
+	for _, e := range s.vms {
+		if e.running {
+			n++
+		}
+	}
+	return n
+}
+
+// Status reports every reader.
+func (s *Supervisor) Status() Status {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := Status{Collector: true, VMs: []VMStatus{}}
+	for _, e := range s.vms {
+		v := VMStatus{VM: e.spec.VM, Connection: e.spec.Connection, Name: e.spec.Name, Running: e.running,
+			LastError: e.err, Restarts: e.restarts, Since: e.since}
+		if !e.running {
+			v.Error = e.err
+		}
+		st.VMs = append(st.VMs, v)
+	}
+	sort.Slice(st.VMs, func(i, j int) bool { return st.VMs[i].VM < st.VMs[j].VM })
+	return st
+}
+
+// announce logs the number of VMs read when it changes. The boot console
+// shows it ("Reading N VMs").
+func (s *Supervisor) announce() {
+	s.mu.Lock()
+	n := 0
+	for _, e := range s.vms {
+		if e.running {
+			n++
+		}
+	}
+	changed := n != s.running
+	s.running = n
+	s.mu.Unlock()
+	if changed {
+		s.Trace.Event(trace.Info, "collector.attach", fmt.Sprintf("collector: reading %d VM(s)", n), trace.F{"vms": n})
+	}
+}
+
+// Args is the child's command line: the same agentless source the manager
+// starts when it reads a VM itself. No secret is on it.
+func (s *Supervisor) Args(a Attach) []string {
+	if a.Kind == "hyperv" {
+		// A Hyper-V host has a disk of its own: the child keeps its log spool.
+		args := []string{"agent", "--hyperv", "--vm", a.VM, "--manager", s.Manager, "--stop-on-stdin"}
+		if a.Name != "" {
+			args = append(args, "--name", a.Name)
+		}
+		if s.Self != "" {
+			args = append(args, "--via-collector", s.Self)
+		}
+		return args
+	}
+	args := []string{"agent", "--vsphere", a.URL, "--vm", a.VM, "--vsphere-cred-stdin", "--manager", s.Manager, "--no-log-spool"}
+	if a.Thumbprint != "" {
+		args = append(args, "--vsphere-thumbprint", a.Thumbprint)
+	}
+	if a.Name != "" {
+		args = append(args, "--name", a.Name)
+	}
+	if s.Self != "" {
+		args = append(args, "--via-collector", s.Self)
+	}
+	if a.EnableCBT {
+		args = append(args, "--enable-cbt")
+	}
+	if a.SkipUnused {
+		args = append(args, "--skip-unused")
+	}
+	if a.NoCBT {
+		args = append(args, "--no-cbt")
+	}
+	return args
+}
+
+// childEnv is this process's environment without any vSphere login, plus
+// the enrollment secret the child needs to join the manager.
+func (s *Supervisor) childEnv(enroll string) []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		k := kv
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			k = kv[:i]
+		}
+		switch strings.ToUpper(k) {
+		case "VSPHERE_USER", "VSPHERE_PASS", "HCIMIG_VSPHERE_USER", "HCIMIG_VSPHERE_PASS", "HCIMIG_ENROLL", "HCIMIG_TOKEN", "HCIMIG_ADMIN_TOKEN":
+			continue
+		}
+		env = append(env, kv)
+	}
+	if enroll != "" {
+		env = append(env, "HCIMIG_ENROLL="+enroll)
+	}
+	return env
+}
+
+func (s *Supervisor) run(e *entry) {
+	backoff := s.BackoffMin
+	for attempt := 0; ; attempt++ {
+		s.mu.Lock()
+		if e.stopped {
+			s.mu.Unlock()
+			return
+		}
+		a := e.spec
+		label := a.Name
+		if label == "" {
+			label = a.VM
+		}
+		enroll := s.Enroll
+		var enrollErr error
+		if s.EnrollFor != nil {
+			s.mu.Unlock() // asks the manager: do not hold the lock
+			enroll, enrollErr = s.EnrollFor(a)
+			s.mu.Lock()
+			if e.stopped {
+				s.mu.Unlock()
+				return
+			}
+		}
+		spec := ChildSpec{Path: s.Exe, Args: s.Args(a), Env: s.childEnv(enroll), Stdin: []byte(a.User + "\n" + a.Password + "\n"), Label: "[" + label + "] "}
+		f := trace.F{"vm": a.VM, "connection": a.Connection, "name": a.Name, "vsphere": a.URL, "attempt": attempt + 1}
+		from := a.URL
+		if a.Kind == "hyperv" {
+			spec.Stdin, spec.StopViaStdin = nil, true
+			f = trace.F{"vm": a.VM, "connection": a.Connection, "name": a.Name, "kind": "hyperv", "attempt": attempt + 1}
+			from = "this Hyper-V host"
+		}
+		if s.EnrollFor != nil {
+			f["enroll"] = "reader code"
+		}
+		sp := s.Trace.Step("collector.attach", f)
+		var p Proc
+		var err error
+		if enrollErr != nil {
+			err = fmt.Errorf("could not get a one-time enrolment code for the reader from the manager: %v", enrollErr)
+		} else {
+			p, err = s.Start(spec)
+		}
+		start := time.Now()
+		if err == nil {
+			e.proc, e.running, e.since = p, true, start
+		} else {
+			e.err = "could not start the reader: " + err.Error()
+		}
+		s.mu.Unlock()
+		if err == nil {
+			sp.EndMsg(nil, fmt.Sprintf("reading VM %s (%s) from %s", label, a.VM, from))
+			s.announce()
+			err = p.Wait()
+			msg := "the reader ended by itself"
+			if err != nil {
+				msg = err.Error()
+			}
+			if l := strings.TrimSpace(p.LastLine()); l != "" {
+				msg += ": " + l
+			}
+			s.mu.Lock()
+			e.running, e.proc = false, nil
+			if e.ending {
+				e.ending = false
+				s.ending--
+			}
+			stopped := e.stopped
+			if !stopped {
+				e.err = trace.Redact(msg)
+				e.restarts++
+			}
+			s.mu.Unlock()
+			s.announce()
+			if stopped {
+				return
+			}
+			if time.Since(start) > s.StableAfter {
+				backoff = s.BackoffMin
+			}
+		} else {
+			sp.End(err)
+		}
+		s.mu.Lock()
+		errText := e.err
+		s.mu.Unlock()
+		s.Trace.Event(trace.Warn, "collector.attach", fmt.Sprintf("reader for VM %s stopped; starting it again in %s", label, backoff.Round(time.Second)),
+			trace.F{"vm": a.VM, "connection": a.Connection, "error": errText, "retry_in_s": int64(backoff.Seconds())})
+		select {
+		case <-e.stop:
+			return
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+		if backoff > s.BackoffMax {
+			backoff = s.BackoffMax
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Real children
+
+type execProc struct {
+	cmd   *exec.Cmd
+	out   *lineWriter
+	done  chan struct{}
+	stdin io.WriteCloser // StopViaStdin
+	once  sync.Once
+}
+
+func (p *execProc) Wait() error {
+	err := p.cmd.Wait()
+	close(p.done)
+	return err
+}
+
+func (p *execProc) Stop() {
+	if p.cmd.Process == nil {
+		return
+	}
+	if p.stdin != nil {
+		p.once.Do(func() {
+			io.WriteString(p.stdin, "stop\n")
+			p.stdin.Close()
+		})
+		go func() {
+			select {
+			case <-p.done:
+			case <-time.After(45 * time.Minute): // a checkpoint merge can take long
+				p.cmd.Process.Kill()
+			}
+		}()
+		return
+	}
+	if runtime.GOOS == "windows" {
+		p.cmd.Process.Kill()
+		return
+	}
+	p.cmd.Process.Signal(os.Interrupt) // the child removes its snapshot first
+	go func() {
+		select {
+		case <-p.done:
+		case <-time.After(2 * time.Minute):
+			p.cmd.Process.Kill()
+		}
+	}()
+}
+
+func (p *execProc) LastLine() string { return p.out.last() }
+
+// ExecStarter starts real processes; their output lines go to out (nil:
+// stderr) with the child's label in front.
+func ExecStarter(out io.Writer) Starter {
+	if out == nil {
+		out = os.Stderr
+	}
+	return func(c ChildSpec) (Proc, error) {
+		cmd := exec.Command(c.Path, c.Args...)
+		cmd.Env = c.Env
+		var stdin io.WriteCloser
+		if c.StopViaStdin {
+			var err error
+			if stdin, err = cmd.StdinPipe(); err != nil {
+				return nil, err
+			}
+		} else {
+			cmd.Stdin = bytes.NewReader(c.Stdin)
+		}
+		lw := &lineWriter{prefix: c.Label, out: out}
+		cmd.Stdout, cmd.Stderr = lw, lw
+		if err := cmd.Start(); err != nil {
+			return nil, err
+		}
+		return &execProc{cmd: cmd, out: lw, done: make(chan struct{}), stdin: stdin}, nil
+	}
+}
+
+type lineWriter struct {
+	mu     sync.Mutex
+	prefix string
+	out    io.Writer
+	buf    []byte
+	lastL  string
+}
+
+func (l *lineWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.buf = append(l.buf, p...)
+	for {
+		i := bytes.IndexByte(l.buf, '\n')
+		if i < 0 {
+			break
+		}
+		line := strings.TrimRight(string(l.buf[:i]), "\r")
+		l.buf = l.buf[i+1:]
+		if line != "" {
+			line = trace.Redact(line)
+			l.lastL = line
+			fmt.Fprintf(l.out, "%s%s\n", l.prefix, line)
+		}
+	}
+	if len(l.buf) > 64<<10 {
+		l.buf = l.buf[:0]
+	}
+	return len(p), nil
+}
+
+func (l *lineWriter) last() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lastL
+}

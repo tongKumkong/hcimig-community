@@ -1,0 +1,11 @@
+# Fields the console reads that the manager may leave out on purpose, one
+# "<METHOD> <route> → <path>" per line (* matches anything). contract.js
+# does not report reads of these when they are missing. Say why.
+
+# Set by the console itself when an older manager has no /api/auth (404).
+GET /api/auth → token_only
+
+# Where to get help with hcimig (community-supported): a sentence or address
+# the manager may supply later; the console shows nothing while it is absent.
+GET /api/auth → help
+GET /api/state → help

@@ -1,0 +1,115 @@
+#!/bin/bash
+# Collect settings from (1) the config slot on the boot medium, (2) the
+# kernel command line (which wins) and, on a manager, (3) the network
+# settings made on its console and kept on its data disk.
+# Result: /run/hcimig/config.json.
+mkdir -p /run/hcimig /run/systemd/network
+cfg=/run/hcimig/config.json
+echo '{}' > "$cfg"
+
+# 1. Boot medium (CD or USB) labelled HCIMIG. Absent when network-booted.
+for i in $(seq 1 20); do
+  dev=$(blkid -L HCIMIG 2>/dev/null) && break
+  udevadm settle -t 1 2>/dev/null; sleep 0.5
+done
+if [ -n "$dev" ]; then
+  mkdir -p /run/hcimig/cd
+  if mount -o ro "$dev" /run/hcimig/cd 2>/dev/null; then
+    if [ -f /run/hcimig/cd/hcimig/config.json ]; then
+      tail -n +2 /run/hcimig/cd/hcimig/config.json | tr -d '\0' > /run/hcimig/slot.json
+      jq -e 'type=="object"' /run/hcimig/slot.json >/dev/null 2>&1 && cp /run/hcimig/slot.json "$cfg"
+    fi
+    umount /run/hcimig/cd
+  fi
+fi
+
+# 2. Kernel command line: hcimig.<key>=<value>
+cmdkeys=" "
+for w in ${HCIMIG_CMDLINE-$(cat /proc/cmdline)}; do   # HCIMIG_CMDLINE: tests
+  case "$w" in
+    hcimig.*=*)
+      k=${w%%=*}; k=${k#hcimig.}; v=${w#*=}; cmdkeys="$cmdkeys$k "
+      jq --arg k "$k" --arg v "$v" '.[$k]=$v' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg" ;;
+  esac
+done
+chmod 600 "$cfg"
+
+# Role of this machine: receiver (default), source, manager, collector or shell.
+mode=$(jq -r '.mode // "receiver"' "$cfg")
+case "$mode" in receiver|source|manager|collector|shell) ;; *) mode=receiver ;; esac
+echo "$mode" > /run/hcimig/mode
+: > "/run/hcimig/mode.$mode"
+
+# 3. A manager keeps the network settings made on its console (keys 1 and 2
+# of the menu) on its data disk: they were made later than the image, on
+# this very machine, so they win over the image's; they survive a restart
+# and a start from a newer image. The kernel command line still wins over
+# them (the way out when a saved address is wrong).
+if [ "$mode" = manager ]; then
+  /usr/lib/hcimig/data-disk > /run/hcimig/data-disk.txt 2>&1
+  saved=/var/lib/hcimig/console-settings.json
+  # 3a. What earlier images gave this manager (address, gateway, DNS, card,
+  # advertised name) is kept on the data disk too: a newer image that does
+  # not carry them (a plain release image) starts with them all the same.
+  # This image's own settings and the command line still win, key by key.
+  # The admin token needs nothing here: the manager keeps it in its state.
+  kept=/var/lib/hcimig/image-settings.json
+  keys='["ip","gw","dns","nic","vlan","bond","bond_mode","advertise"]'
+  if mountpoint -q /var/lib/hcimig; then
+    if jq -e 'type=="object"' "$kept" >/dev/null 2>&1; then
+      before=$(jq -c --argjson k "$keys" 'with_entries(select(.key as $x | $k | index($x)))' "$cfg")
+      # A VLAN tag and a bond say where the address sits: an image or a
+      # command line that names an address, a card, a tag or a bond of
+      # its own gets none of them from an earlier image (an address typed
+      # on the command line to get out of a wrong setting must not land
+      # on the old VLAN).
+      mkeys=$keys
+      jq -e '(.ip // .nic // .vlan // .bond // "") != ""' "$cfg" >/dev/null 2>&1 && mkeys='["ip","gw","dns","nic","advertise"]'
+      jq --slurpfile s "$kept" --argjson k "$mkeys" \
+        '($s[0] | with_entries(select((.key as $x | $k | index($x)) and .value != null and .value != ""))) + .' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg"
+      [ "$before" != "$(jq -c --argjson k "$keys" 'with_entries(select(.key as $x | $k | index($x)))' "$cfg")" ] \
+        && echo "settings this image does not carry were taken from the data disk (kept from an earlier image)" > /run/hcimig/net-from.txt
+    fi
+  fi
+  if mountpoint -q /var/lib/hcimig && jq -e 'type=="object"' "$saved" >/dev/null 2>&1; then
+    case "$cmdkeys" in
+      *" ip "*|*" gw "*|*" dns "*|*" nic "*|*" vlan "*|*" bond "*) echo "console settings on the data disk not used: the kernel command line sets the network" > /run/hcimig/net-from.txt ;;
+      *)
+        case "$(jq -r '.net // empty' "$saved")" in
+          static)
+            jq --slurpfile s "$saved" 'del(.ip, .gw, .dns, .nic, .vlan, .bond, .bond_mode) + ($s[0] | {ip, gw, dns, nic, vlan, bond, bond_mode} | with_entries(select(.value != null and .value != "")))' "$cfg" > "$cfg.new" \
+              && mv "$cfg.new" "$cfg" && echo "static address $(jq -r '.ip' "$saved") from the data disk (set on this console)" > /run/hcimig/net-from.txt ;;
+          dhcp)
+            # DHCP on the cards themselves, or on the VLAN or bond that
+            # was set on the console with it.
+            jq --slurpfile s "$saved" 'del(.ip, .gw, .dns, .nic, .vlan, .bond, .bond_mode) + ($s[0] | {nic, vlan, bond, bond_mode} | with_entries(select(.value != null and .value != "")))' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg" \
+              && echo "DHCP, as chosen on this console (kept on the data disk)" > /run/hcimig/net-from.txt ;;
+        esac
+        chmod 600 "$cfg" ;;
+    esac
+  fi
+  # 3b. Keep what this start uses for the next image. DHCP chosen on the
+  # console clears the address here too.
+  if mountpoint -q /var/lib/hcimig; then
+    jq --argjson k "$keys" 'with_entries(select((.key as $x | $k | index($x)) and .value != null and .value != ""))' "$cfg" > "$kept.new" 2>/dev/null \
+      && chmod 600 "$kept.new" && mv "$kept.new" "$kept"
+  fi
+fi
+
+# Static address instead of DHCP:  ip=192.168.1.50/24  gw=192.168.1.1  dns=8.8.8.8  [nic=<mac or name>]
+# A tagged VLAN:  vlan=20  (the address, fixed or by DHCP, is then on that VLAN)
+# Several cards as one:  bond=eno1,eno2  [bond_mode=lacp|backup]  (lacp: the switch ports are one port-channel)
+ip=$(jq -r '.ip // empty' "$cfg"); gw=$(jq -r '.gw // empty' "$cfg"); dns=$(jq -r '.dns // empty' "$cfg"); nic=$(jq -r '.nic // empty' "$cfg")
+vlan=$(jq -r '.vlan // empty' "$cfg"); bond=$(jq -r '.bond // empty' "$cfg"); bmode=$(jq -r '.bond_mode // "lacp"' "$cfg")
+if [ -n "$ip$vlan$bond" ]; then
+  if out=$(bash "$(dirname "$0")/net-files" --dir /run/systemd/network --nic "$nic" --bond "$bond" --bond-mode "$bmode" --vlan "$vlan" --ip "$ip" --gw "$gw" --dns "$dns" 2>&1); then
+    printf '%s\n' "$out" | sed -n 2p > /run/hcimig/net-devs
+  else
+    # A setting that cannot be used must not leave the machine without a
+    # network: DHCP on every card, and the console says why.
+    rm -f /run/systemd/network/10-hcimig-*
+    echo "the network setting of this image was not used (${out#net-files: }): DHCP on every card instead" > /run/hcimig/net-from.txt
+  fi
+  [ -n "$ip" ] && [ -n "$dns" ] && echo "nameserver $dns" > /etc/resolv.conf
+fi
+exit 0

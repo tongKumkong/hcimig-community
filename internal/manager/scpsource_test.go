@@ -1,0 +1,63 @@
+package manager
+
+import (
+	"strings"
+	"testing"
+
+	"hcimig/internal/scp"
+	"hcimig/internal/scp/scptest"
+)
+
+// The SCP list for picking sources: a running VM of an HCI pool can be
+// picked; a VM of a VMware pool SCP only manages cannot, and says where to
+// go; the reader's arguments carry no secret; an SCP without the backup
+// interface says so instead of listing VMs that cannot be read.
+func TestSCPSourceList(t *testing.T) {
+	m, f := scpSetup(t, t.TempDir())
+	c := m.Conns["scp"]
+	web := f.AddServer("web01", scptest.PoolA, "fe:fc:fe:00:00:11", 2, 4096, 20480)
+	f.Start("web01")
+	f.AddServer("off01", scptest.PoolA, "fe:fc:fe:00:00:12", 2, 4096, 20480)
+	onVMware := f.AddServer("vc-app01", scptest.PoolV, "00:50:56:00:00:13", 2, 4096, 20480)
+
+	rows, _, err := scpKind{}.listVMs(m, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := map[string]vmRow{}
+	for _, r := range rows {
+		by[r.Ref] = r
+	}
+	if r := by[web]; r.Name != "web01" || r.Power != "poweredOn" || r.Blocked != "" || r.Origin == nil || r.DiskBytes != 20480<<20 {
+		t.Fatalf("a running VM of an HCI pool: %+v", r)
+	}
+	if r := by[onVMware]; r.Blocked != "ss.blk.vmware" || !strings.Contains(r.Error, "VMware") {
+		t.Fatalf("a VM of the VMware pool must not be offered: %+v", r)
+	}
+	for _, r := range rows {
+		if r.Name == "off01" && (r.Power != "poweredOff" || r.Blocked != "") {
+			t.Fatalf("a powered-off VM is read from a snapshot as well: %+v", r)
+		}
+	}
+
+	args, stdin, err := scpKind{}.agentArgs(m, c, web, "web01-src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.Join(args, " ")
+	if !strings.Contains(line, "--scp "+f.URL()) || !strings.Contains(line, "--vm "+web) || !strings.Contains(line, "--scp-cred-stdin") {
+		t.Fatalf("reader arguments: %s", line)
+	}
+	if strings.Contains(line, scptest.SecretKey) || strings.Contains(line, scptest.AccessKey) {
+		t.Fatalf("a key is on the command line: %s", line)
+	}
+	if !strings.Contains(stdin, scptest.SecretKey) {
+		t.Fatal("the sign-in is not handed over on standard input")
+	}
+
+	// An SCP from before the interface: said, not a list.
+	f.NoBackupAPI()
+	if _, _, err := (scpKind{}).listVMs(m, c); err == nil || !strings.Contains(err.Error(), scp.MinSourceVersion) {
+		t.Fatalf("an SCP without the backup interface: %v", err)
+	}
+}

@@ -1,0 +1,2362 @@
+// Package hci drives Sangfor HCI directly (no SCP needed) through the same
+// web API its own console uses. The calls and their parameters were recorded
+// from the HCI 6.12.0 console and each one was run against a real cluster:
+// create, read config, edit, start, stop, status, task progress, delete,
+// and the storage / network / ISO listings.
+//
+// Not yet run against a real cluster: the sign-in itself (it was implemented
+// from the console's code).
+//
+// UEFI (lab, HCI 6.12.0, 2026-12-03): a VM created with uefi_bios 1 is a
+// UEFI VM, but HCI then reports it with "biosfile" (the firmware image,
+// e.g. SANGFOR_LINUX_UEFI, for Windows guests too) and WITHOUT uefi_bios;
+// a BIOS VM is reported with uefi_bios 0 and no biosfile. An edit that does
+// not carry uefi_bios 1 makes the VM a BIOS VM again: see Config.UEFI and
+// edit.
+package hci
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hcimig/internal/tlscompat"
+	"io"
+	"math/big"
+	"mime/multipart"
+	"net"
+	"net/http"
+	"net/http/cookiejar"
+	"net/textproto"
+	"net/url"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"hcimig/internal/dest"
+	"hcimig/internal/trace"
+)
+
+func init() { dest.Register("hci", New) }
+
+// Client is a signed-in session.
+type Client struct {
+	base string
+	hc   *http.Client
+	csrf string
+	logf func(string, ...interface{})
+	tr   *trace.Logger // optional: one debug event per API call
+	// sess: the shared session this client is a copy of (session.go); its
+	// connections and token are used, and it signs in again on 401.
+	sess *session
+	// cpus: what the cluster said about its CPU models (vcpu.go); shared
+	// by every copy of this client.
+	cpus *clusterCPU
+}
+
+// SetTrace sets the logger that receives one debug event per API call.
+func (c *Client) SetTrace(l *trace.Logger) { c.tr = l }
+
+type reply struct {
+	Success json.Number     `json:"success"`
+	Data    json.RawMessage `json:"data"`
+	Message string          `json:"message"`
+}
+
+func (r *reply) ok() bool { return r.Success.String() == "1" || r.Success.String() == "true" }
+
+func pinned(thumb string) *tls.Config {
+	thumb = strings.ToLower(strings.ReplaceAll(thumb, ":", ""))
+	return &tls.Config{InsecureSkipVerify: true, VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+		if thumb == "" {
+			return nil // HCI ships with a self-signed certificate
+		}
+		if len(raw) == 0 {
+			return errors.New("no certificate")
+		}
+		sum := sha256.Sum256(raw[0])
+		if hex.EncodeToString(sum[:]) != thumb {
+			return errors.New("the HCI certificate does not match the configured fingerprint")
+		}
+		return nil
+	}}
+}
+
+// Login signs in the way the console does: the password is encrypted with
+// the cluster's RSA public key together with a one-time secret.
+func Login(base, user, pass, thumb string) (*Client, error) {
+	return LoginTraced(base, user, pass, thumb, nil)
+}
+
+// LoginTraced is Login with a logger for the API calls (nil: none). The
+// password, the one-time secret and the session tokens are registered as
+// secrets so they are masked in every log.
+func LoginTraced(base, user, pass, thumb string, tl *trace.Logger) (*Client, error) {
+	trace.Secret(pass)
+	base = strings.TrimRight(base, "/")
+	if !strings.Contains(base, "://") {
+		base = "https://" + base
+	}
+	jar, _ := cookiejar.New(nil)
+	c := &Client{base: base, tr: tl, cpus: &clusterCPU{}, hc: &http.Client{Jar: jar, Timeout: 120 * time.Second, Transport: tlscompat.Transport(&http.Transport{Proxy: nil}, pinned(thumb))}}
+	var modulus string
+	if err := c.call("GET", "/vapi/json/public_key", nil, &modulus); err != nil {
+		return nil, fmt.Errorf("reading the HCI public key: %v", err)
+	}
+	n, ok := new(big.Int).SetString(strings.TrimSpace(modulus), 16)
+	if !ok {
+		return nil, errors.New("HCI returned an unusable public key")
+	}
+	pub := &rsa.PublicKey{N: n, E: 0x10001}
+	enc := func(s string) (string, error) {
+		b, err := rsa.EncryptPKCS1v15(rand.Reader, pub, []byte(s))
+		return hex.EncodeToString(b), err
+	}
+	eu, err := enc(user)
+	if err != nil {
+		return nil, err
+	}
+	// HCI 6.12 takes the user name encrypted like the password. Older
+	// releases take it as typed and check its length (at most 90
+	// characters), so an encrypted name is refused with "username supports
+	// up to 90 characters": sign in again with the name as typed.
+	t, err := c.ticket(eu, pass, enc)
+	if err != nil && usernameTooLong(err) {
+		c.tr.Event(trace.Info, "api.hci", "HCI "+base+" refused the encrypted user name; signing in with the name as typed (older HCI release)", nil)
+		t, err = c.ticket(user, pass, enc)
+	}
+	if err != nil {
+		return nil, err
+	}
+	trace.Secret(t.CSRF, t.Ticket)
+	if t.CSRF == "" {
+		return nil, errors.New("sign-in did not return a session token (is two-factor sign-in enabled for this account?)")
+	}
+	c.csrf = t.CSRF
+	c.tr.Event(trace.Debug, "api.hci", "signed in to HCI "+base+" as "+user, trace.F{"user": user})
+	if u, _ := url.Parse(base); u != nil && t.Ticket != "" {
+		has := false
+		for _, ck := range jar.Cookies(u) {
+			if ck.Name == "LoginAuthCookie" {
+				has = true
+			}
+		}
+		if !has {
+			jar.SetCookies(u, []*http.Cookie{{Name: "LoginAuthCookie", Value: t.Ticket, Path: "/"}})
+		}
+	}
+	return c, nil
+}
+
+// usernameTooLong: the refusal of an older HCI for an encrypted user name
+// ("username supports up to 90 characters"). Only that: a wrong password must
+// not cost a second attempt against the account's lockout count.
+func usernameTooLong(err error) bool {
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, "username") && strings.Contains(m, "characters")
+}
+
+type ticketReply struct {
+	CSRF   string `json:"CSRFPreventionToken"`
+	Ticket string `json:"ticket"`
+}
+
+// ticket runs the one-time secret exchange and the sign-in itself with the
+// user name as given (encrypted or as typed).
+func (c *Client) ticket(name, pass string, enc func(string) (string, error)) (ticketReply, error) {
+	var t ticketReply
+	c.call("POST", "/vapi/json/access/srand", url.Values{"username": {name}, "mode": {"basic"}}, nil)
+	// HCI 6.12 answers {"secret": "..."}; accept a bare string too in case
+	// another release differs.
+	var raw json.RawMessage
+	if err := c.call("GET", "/vapi/json/access/secret", nil, &raw); err != nil {
+		return t, fmt.Errorf("sign-in preparation failed: %v", err)
+	}
+	var secret string
+	var so struct {
+		Secret string `json:"secret"`
+	}
+	if json.Unmarshal(raw, &so) == nil && so.Secret != "" {
+		secret = so.Secret
+	} else if json.Unmarshal(raw, &secret) != nil || secret == "" {
+		return t, errors.New("sign-in preparation failed: HCI did not return a one-time secret in a form this version understands")
+	}
+	trace.Secret(secret)
+	ep, err := enc(pass + secret)
+	if err != nil {
+		return t, fmt.Errorf("the password is too long to encrypt: %v", err)
+	}
+	if status, hciMsg, err := c.callS("POST", "/vapi/extjs/access/ticket", url.Values{"username": {name}, "password": {ep}, "hardware": {""}, "certinfo": {""},
+		"secret": {secret}, "mode": {"basic"}}, &t); err != nil {
+		if hciMsg != "" && status < 500 {
+			return t, &SignInRefused{Msg: err.Error()} // HCI's own answer
+		}
+		return t, fmt.Errorf("sign-in refused: %v", err)
+	}
+	return t, nil
+}
+
+// call performs one API request. form is sent url-encoded for POST and PUT
+// and as the query string for GET. out receives the "data" member.
+func (c *Client) call(method, path string, form url.Values, out interface{}) error {
+	_, _, err := c.callS(method, path, form, out)
+	return err
+}
+
+// SignInRefused: HCI answered the sign-in and said no, in its own words (a
+// wrong password, a locked or disabled account), as opposed to not
+// answering. A caller that holds the password stops trying it.
+type SignInRefused struct{ Msg string }
+
+func (e *SignInRefused) Error() string { return "sign-in refused: " + e.Msg }
+
+// callS is call that also gives the HTTP status and HCI's own message.
+func (c *Client) callS(method, path string, form url.Values, out interface{}) (int, string, error) {
+	start := time.Now()
+	status, hciMsg, err := c.do(method, path, form, out)
+	if status == http.StatusUnauthorized && c.sess != nil {
+		// The session ended on HCI (its timeout): sign in again, once.
+		_, stale := c.sess.current()
+		if e := c.sess.renew(stale, c.tr); e == nil {
+			status, hciMsg, err = c.do(method, path, form, out)
+		}
+	}
+	if c.tr != nil {
+		// Path only: query values and request bodies are never logged.
+		f := trace.F{"method": method, "path": path, "status": status, "dur_ms": time.Since(start).Milliseconds()}
+		if hciMsg != "" {
+			f["hci_message"] = hciMsg
+		}
+		lvl, msg := trace.Debug, fmt.Sprintf("HCI %s %s -> %d (%dms)", method, path, status, time.Since(start).Milliseconds())
+		if err != nil {
+			lvl, msg = trace.Warn, msg+": "+err.Error()
+			f["error"] = err.Error()
+		}
+		c.tr.Event(lvl, "api.hci", msg, f)
+	}
+	return status, hciMsg, err
+}
+
+// paramNames are the create/edit parameters whose values may be logged.
+var paramNames = map[string]bool{"name": true, "ostype": true, "cores": true, "sockets": true, "memory": true, "boot": true, "bootdisk": true,
+	"uefi_bios": true, "cfgstorage": true, "use_vblk": true, "cpu": true, "storage_policy": true}
+
+// describeParams lists the parameters of a create or edit call for the
+// trail: names always, values only for the allow-list above, disk sizes and
+// the networks the NICs connect to.
+func describeParams(f url.Values) trace.F {
+	out := trace.F{}
+	var names, disks, nets []string
+	for k := range f {
+		names = append(names, k)
+		v := f.Get(k)
+		switch {
+		case paramNames[k]:
+			out[k] = v
+		case isSlot(k, "ide") || isSlot(k, "scsi") || isSlot(k, "virtio") || isSlot(k, "sata"):
+			if strings.Contains(v, "media=cdrom") {
+				iso := strings.SplitN(v, ",", 2)[0]
+				out["cdrom_"+k] = iso
+			} else {
+				disks = append(disks, k+"="+strings.SplitN(v, ",", 2)[0])
+			}
+		case isSlot(k, "net"):
+			for _, p := range strings.Split(v, ",") {
+				if strings.HasPrefix(p, "bridgename=") {
+					nets = append(nets, k+"="+strings.TrimPrefix(p, "bridgename="))
+				}
+			}
+		}
+	}
+	sort.Strings(names)
+	sort.Strings(disks)
+	sort.Strings(nets)
+	out["param_names"] = names
+	if len(disks) > 0 {
+		out["disks"] = disks
+	}
+	if len(nets) > 0 {
+		out["networks"] = nets
+	}
+	return out
+}
+
+func (c *Client) do(method, path string, form url.Values, out interface{}) (status int, hciMsg string, err error) {
+	return c.doBody(method, path, form, nil, out)
+}
+
+// callJSON is call with a JSON body (the clone call takes nothing else).
+// One retry after a session that ended, as callS.
+func (c *Client) callJSON(method, path string, in, out interface{}) error {
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return err
+	}
+	start := time.Now()
+	status, hciMsg, err := c.doBody(method, path, nil, raw, out)
+	if status == http.StatusUnauthorized && c.sess != nil {
+		_, stale := c.sess.current()
+		if e := c.sess.renew(stale, c.tr); e == nil {
+			status, hciMsg, err = c.doBody(method, path, nil, raw, out)
+		}
+	}
+	if c.tr != nil {
+		f := trace.F{"method": method, "path": path, "status": status, "dur_ms": time.Since(start).Milliseconds()}
+		if hciMsg != "" {
+			f["hci_message"] = hciMsg
+		}
+		lvl, msg := trace.Debug, fmt.Sprintf("HCI %s %s -> %d (%dms)", method, path, status, time.Since(start).Milliseconds())
+		if err != nil {
+			lvl, msg = trace.Warn, msg+": "+err.Error()
+			f["error"] = err.Error()
+		}
+		c.tr.Event(lvl, "api.hci", msg, f)
+	}
+	return err
+}
+
+// doBody: raw, when set, is sent as the JSON body instead of form.
+func (c *Client) doBody(method, path string, form url.Values, raw []byte, out interface{}) (status int, hciMsg string, err error) {
+	var body io.Reader
+	u := c.base + path
+	if raw != nil {
+		body = bytes.NewReader(raw)
+	} else if form != nil {
+		if method == "GET" {
+			u += "?" + form.Encode()
+		} else {
+			body = strings.NewReader(form.Encode())
+		}
+	}
+	req, err := http.NewRequest(method, u, body)
+	if err != nil {
+		return 0, "", err
+	}
+	if raw != nil {
+		req.Header.Set("Content-Type", "application/json; charset=UTF-8")
+	} else if body != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+	}
+	hc, csrf := c.hc, c.csrf
+	if c.sess != nil {
+		if h, t := c.sess.current(); h != nil {
+			hc, csrf = h, t
+		}
+	}
+	if csrf != "" {
+		req.Header.Set("CSRFPreventionToken", csrf)
+	}
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9") // messages a person may read
+	resp, err := hc.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	var r reply
+	if json.Unmarshal(b, &r) != nil {
+		return resp.StatusCode, "", fmt.Errorf("HCI answered %s with something unexpected (HTTP %d)", path, resp.StatusCode)
+	}
+	if !r.ok() {
+		msg := plainMessage(r.Message)
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		return resp.StatusCode, plainMessage(r.Message), errors.New(msg)
+	}
+	if out != nil && len(r.Data) > 0 {
+		return resp.StatusCode, "", json.Unmarshal(r.Data, out)
+	}
+	return resp.StatusCode, "", nil
+}
+
+// upidParts reads the action and the VM id of a task id
+// ("UPID:<host>:<n>:<n>:<n>:<action>:<vmid>:<user>:").
+func upidParts(upid string) (action, vmid string) {
+	parts := strings.Split(upid, ":")
+	if len(parts) >= 8 {
+		return parts[5], parts[6]
+	}
+	return "", ""
+}
+
+// taskNames: HCI's task actions in plain English. HCI names some of them
+// in Chinese whatever the language of its pages.
+var taskNames = map[string]string{
+	"qmcreate": "create VM", "qmstart": "start VM", "qmstop": "power off VM", "qmshutdown": "shut down VM",
+	"qmreboot": "restart VM", "qmreset": "reset VM", "qmdestroy": "delete VM", "qmedit": "change VM settings",
+	"qmconfig": "change VM settings", "qmclone": "clone VM", "qmmigrate": "move VM", "move": "move disk",
+	"新建虚拟机": "create VM", "创建虚拟机": "create VM", "删除虚拟机": "delete VM", "编辑虚拟机": "change VM settings",
+	"开机": "start VM", "启动虚拟机": "start VM", "关机": "shut down VM", "关闭电源": "power off VM", "强制关机": "power off VM",
+	"重启": "restart VM", "克隆虚拟机": "clone VM", "迁移虚拟机": "move VM", "上传镜像": "upload image",
+}
+
+// taskName: the action of a task in plain English; an action this list
+// does not know is quoted as HCI names it.
+func taskName(action string) string {
+	if n := taskNames[action]; n != "" {
+		return `"` + n + `"`
+	}
+	if action == "" {
+		return "(unnamed)"
+	}
+	return fmt.Sprintf("%q (HCI's name)", action)
+}
+
+// platformHints: what to do about errors HCI is known to answer with
+// (matched in lower case; HCI answers in English or Chinese).
+var platformHints = []struct{ match, hint string }{
+	{"permission denied", "the HCI account hcimig signs in with may not do this: use an account with the administrator role"},
+	{"no permission", "the HCI account hcimig signs in with may not do this: use an account with the administrator role"},
+	{"权限", "the HCI account hcimig signs in with may not do this: use an account with the administrator role"},
+	{"integral multiple of 512", "HCI takes a VM's memory only in steps of 512 MB: give the new VM a memory size that is a multiple of 512 MB and create it again"},
+	{"insufficient", "the HCI cluster has not enough free storage or memory for this VM: free some, or choose another datastore or node, then create it again"},
+	{"not enough", "the HCI cluster has not enough free storage or memory for this VM: free some, or choose another datastore or node, then create it again"},
+	{"空间不足", "the HCI datastore is full: free some space or choose another datastore, then try again"},
+	{"no space", "the HCI datastore is full: free some space or choose another datastore, then try again"},
+	{"already exists", "a VM or file with this name exists on HCI already: remove it or give the new VM another name"},
+	{"已存在", "a VM or file with this name exists on HCI already: remove it or give the new VM another name"},
+	{"license", "the HCI licence does not allow this (count of VMs or CPUs): check the licence page of HCI"},
+	{"still running after", "HCI is slow or busy: look at the task list in HCI; when it has finished, try again"},
+}
+
+// platformHint: what to do about an HCI error, "" when it is not known.
+func platformHint(msg string) string {
+	m := strings.ToLower(msg)
+	for _, h := range platformHints {
+		if strings.Contains(m, h.match) {
+			return h.hint
+		}
+	}
+	return ""
+}
+
+// task waits for an asynchronous HCI task ("UPID:...") to finish.
+func (c *Client) task(upid string, timeout time.Duration) error {
+	if !strings.HasPrefix(upid, "UPID:") {
+		return nil
+	}
+	start := time.Now()
+	deadline := start.Add(timeout)
+	lastProg := start
+	done := func(state string, p int, msg string, err error) error {
+		lvl := trace.Debug
+		if err != nil {
+			lvl = trace.Warn
+		}
+		action, vmid := upidParts(upid)
+		what := taskName(action)
+		if vmid != "" {
+			what += " (VM " + vmid + ")"
+		}
+		line := fmt.Sprintf("HCI task %s: %s after %s", what, state, time.Since(start).Round(time.Second))
+		if err != nil && strings.TrimSpace(msg) != "" {
+			line += ": " + strings.TrimSpace(msg)
+		}
+		f := trace.F{"upid": upid, "action": action, "state": state, "process": p, "hci_message": msg, "dur_ms": time.Since(start).Milliseconds()}
+		if err != nil {
+			if h := platformHint(err.Error()); h != "" {
+				f["hint"] = h
+				err = fmt.Errorf("%s. What to do: %s", strings.TrimRight(strings.TrimSpace(err.Error()), "."), h)
+			}
+		}
+		c.tr.Event(lvl, "api.hci", line, f)
+		return err
+	}
+	for {
+		var raw struct {
+			Process looseInt `json:"process"`
+			Message string   `json:"message"`
+		}
+		if err := c.call("GET", "/vapi/json/log/process", url.Values{"upid": {upid}}, &raw); err != nil {
+			return done("unknown", 0, "", err)
+		}
+		p := struct {
+			Process int
+			Message string
+		}{int(raw.Process), raw.Message}
+		switch {
+		case p.Process >= 100:
+			return done("finished", p.Process, p.Message, nil)
+		case p.Process == -1 || p.Process < -2:
+			return done("failed", p.Process, p.Message, errors.New(strings.TrimSpace(p.Message)))
+		}
+		if time.Now().After(deadline) {
+			return done("timed out", p.Process, p.Message, fmt.Errorf("HCI task still running after %s: %s", timeout, p.Message))
+		}
+		if time.Since(lastProg) >= trace.ProgressEvery {
+			lastProg = time.Now()
+			c.tr.Log(trace.Event{Level: trace.Debug, Step: "api.hci", Ph: trace.PhProgress, Msg: fmt.Sprintf("HCI task %s at %d%%", upid, p.Process),
+				F: trace.F{"upid": upid, "process": p.Process, "hci_message": p.Message}})
+		}
+		time.Sleep(1500 * time.Millisecond)
+	}
+}
+
+// looseInt is a number HCI sends sometimes as a number and sometimes as
+// text: the progress of a VM task comes as 100, that of an image upload as
+// "100" (seen on HCI 6.12). Fractions are cut off; empty text or null is 0.
+type looseInt int
+
+func (n *looseInt) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(strings.Trim(strings.TrimSpace(string(b)), `"`))
+	s = strings.TrimSuffix(s, "%")
+	if s == "" || s == "null" {
+		*n = 0
+		return nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return fmt.Errorf("HCI sent %s where a number was expected", string(b))
+	}
+	*n = looseInt(int(f))
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Lookups
+
+type storage struct {
+	ID     string  `json:"id"`
+	Name   string  `json:"name"`
+	Shared int     `json:"shared"`
+	Free   float64 `json:"free"`
+	Status int     `json:"status"`
+	// NFSType "vsnfs" and an id with "_vs_vol_" mark HCI's virtual
+	// datastore (aSAN); LVType says what the others are: "local", "iscsi",
+	// "fc", "nfs" (seen on HCI 6.12).
+	NFSType string `json:"nfstype"`
+	LVType  string `json:"lvtype"`
+}
+
+// virtual: HCI's own virtual datastore (aSAN). Only these are chosen
+// without being named: an iSCSI, FC, NFS or local datastore must be chosen
+// in the destination on purpose.
+func (s storage) virtual() bool {
+	return strings.EqualFold(s.NFSType, "vsnfs") || strings.Contains(s.ID, "_vs_vol_")
+}
+
+// kind: "virtual", or what the datastore is ("local", "iscsi", ...).
+func (s storage) kind() string {
+	if s.virtual() {
+		return "virtual"
+	}
+	if s.LVType != "" {
+		return strings.ToLower(s.LVType)
+	}
+	return "other"
+}
+
+func (c *Client) storages() ([]storage, error) {
+	var s []storage
+	err := c.call("GET", "/vapi/extjs/vtpstorage/storagetree", url.Values{"lt256g_not_display": {"1"}}, &s)
+	return s, err
+}
+
+func (c *Client) pickStorage(want string) (*storage, error) {
+	all, err := c.storages()
+	if err != nil {
+		return nil, fmt.Errorf("listing datastores: %v", err)
+	}
+	var names []string
+	var best *storage
+	for i := range all {
+		s := &all[i]
+		names = append(names, s.Name+" ("+s.kind()+")")
+		if want != "" && (strings.EqualFold(s.Name, want) || s.ID == want) {
+			return s, nil
+		}
+		// Default: the virtual datastore (aSAN) with the most free space.
+		// Never an iSCSI, FC, NFS or local one unless it is named.
+		if want == "" && s.virtual() && s.Status == 1 && (best == nil || s.Free > best.Free) {
+			best = s
+		}
+	}
+	if want != "" {
+		return nil, fmt.Errorf("datastore %q not found (available: %s)", want, strings.Join(names, ", "))
+	}
+	if best == nil {
+		return nil, fmt.Errorf("no virtual datastore (aSAN) is ready, and another kind is used only when the destination names it (available: %s)", strings.Join(names, ", "))
+	}
+	return best, nil
+}
+
+type storagePolicy struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// policies lists the storage policies of a datastore (nil when HCI does not
+// answer).
+func (c *Client) policies(storageID string) []storagePolicy {
+	var ps []storagePolicy
+	if c.call("GET", "/vapi/json/vapimain/storage_policy/policy_list", url.Values{"storage_id": {storageID}}, &ps) != nil {
+		return nil
+	}
+	return ps
+}
+
+// policy picks the storage policy for new VMs: the one named in the
+// destination; without a name "2_replica" (two copies, what most sites use)
+// when the datastore has it, else the datastore's first.
+func (c *Client) policy(storageID, want string) string {
+	return pickPolicy(c.policies(storageID), want)
+}
+
+func pickPolicy(ps []storagePolicy, want string) string {
+	if len(ps) == 0 {
+		return ""
+	}
+	for _, p := range ps {
+		if want != "" && (strings.EqualFold(p.Name, want) || p.ID == want) {
+			return p.ID
+		}
+	}
+	for _, p := range ps {
+		if want == "" && p.Name == "2_replica" {
+			return p.ID
+		}
+	}
+	return ps[0].ID
+}
+
+// network is what a VM's network card is connected to: an edge (kind "evs",
+// with one of its port groups) or a virtual switch (kind "dvs").
+type network struct{ kind, evsID, evsName, groupID string }
+
+// netLink is one entry of HCI's own "Connected To" picker.
+type netLink struct {
+	Name string `json:"name"`
+	ID   string `json:"id"`
+	Type string `json:"type"` // evs = edge, dvs = virtual switch
+}
+
+// switchSuffix is what HCI appends to a virtual switch's name internally
+// ("copy-net__c1f3bc62e0"); people know the switch by the part before.
+var switchSuffix = regexp.MustCompile(`__[0-9a-f]{8,12}$`)
+
+func switchLabel(name string) string { return switchSuffix.ReplaceAllString(name, "") }
+
+// switches lists the virtual switches a VM can be connected to.
+func (c *Client) switches() ([]netLink, error) {
+	var out struct {
+		Links []netLink `json:"vm_links"`
+	}
+	if err := c.call("GET", "/vapi/extjs/network/v1.0/assembly-line/vm-iface", url.Values{"node_id": {"cluster"}}, &out); err != nil {
+		return nil, err
+	}
+	var sw []netLink
+	for _, l := range out.Links {
+		if l.Type == "dvs" {
+			sw = append(sw, l)
+		}
+	}
+	return sw, nil
+}
+
+// pickSwitch finds a virtual switch by the name people see, by HCI's full
+// internal name, or by id.
+func (c *Client) pickSwitch(want string) (*network, []string, error) {
+	sw, err := c.switches()
+	if err != nil {
+		return nil, nil, fmt.Errorf("listing virtual switches: %v", err)
+	}
+	var hit []netLink
+	var labels []string
+	for _, s := range sw {
+		labels = append(labels, switchLabel(s.Name))
+		if s.ID == want || strings.EqualFold(s.Name, want) || strings.EqualFold(switchLabel(s.Name), want) {
+			hit = append(hit, s)
+		}
+	}
+	switch len(hit) {
+	case 0:
+		return nil, labels, nil
+	case 1:
+		return &network{kind: "dvs", evsID: hit[0].ID, evsName: hit[0].Name}, labels, nil
+	}
+	var full []string
+	for _, h := range hit {
+		full = append(full, h.Name)
+	}
+	return nil, labels, fmt.Errorf("%d virtual switches are called %q; use the full name: %s", len(hit), want, strings.Join(full, ", "))
+}
+
+// nicValue is the value of a netN parameter for one network card.
+func (n *network) nicValue(model, mac, connect string) string {
+	if n.kind == "dvs" {
+		return fmt.Sprintf("%s=%s,peer_device_type=dvs,peer_device_id=%s,bridgename=%s,connect=%s,dhcp_reply_flag=0,dhcp6_reply_flag=0,qos_enable=0",
+			model, mac, n.evsID, n.evsName, connect)
+	}
+	return fmt.Sprintf("%s=%s,peer_device_id=%s,bridgename=%s,peer_vlan_group_id=%s,peer_device_type=evs,connect=%s,dhcp_reply_flag=0,dhcp6_reply_flag=0,qos_enable=0",
+		model, mac, n.evsID, n.evsName, n.groupID, connect)
+}
+
+// pickNetwork resolves "Edge" or "Edge/VLAN group" to the ids HCI wants.
+func (c *Client) pickNetwork(want string) (*network, error) {
+	var ev struct {
+		List []struct{ ID, Name string } `json:"evswitches"`
+	}
+	if err := c.call("GET", "/vapi/extjs/network/v1.0/evswitches", nil, &ev); err != nil {
+		return nil, fmt.Errorf("listing virtual switches: %v", err)
+	}
+	var vg struct {
+		List []struct {
+			ID      string `json:"id"`
+			Name    string `json:"name"`
+			EvsID   string `json:"evs_id"`
+			Default int    `json:"default"`
+		} `json:"vlan_groups"`
+	}
+	if err := c.call("GET", "/vapi/extjs/network/v1.1/vlan-groups", nil, &vg); err != nil {
+		return nil, fmt.Errorf("listing port groups: %v", err)
+	}
+	edge, group := want, ""
+	if i := strings.Index(want, "/"); i >= 0 {
+		edge, group = want[:i], want[i+1:]
+	}
+	var names []string
+	for _, e := range ev.List {
+		names = append(names, e.Name)
+		if !strings.EqualFold(e.Name, edge) && e.ID != edge {
+			continue
+		}
+		n := &network{kind: "evs", evsID: e.ID, evsName: e.Name}
+		var groups []string
+		for _, g := range vg.List {
+			if g.EvsID != e.ID {
+				continue
+			}
+			groups = append(groups, g.Name)
+			if (group == "" && g.Default == 1) || (group != "" && strings.EqualFold(g.Name, group)) {
+				n.groupID = g.ID
+			}
+		}
+		if n.groupID == "" {
+			return nil, fmt.Errorf("port group %q not found on switch %s (available: %s)", group, e.Name, strings.Join(groups, ", "))
+		}
+		return n, nil
+	}
+	// Not an edge: a virtual switch.
+	if group == "" {
+		n, labels, err := c.pickSwitch(want)
+		if err != nil {
+			return nil, err
+		}
+		if n != nil {
+			return n, nil
+		}
+		if len(labels) > 12 {
+			labels = append(labels[:12], fmt.Sprintf("and %d more", len(labels)-12))
+		}
+		sort.Strings(names)
+		return nil, fmt.Errorf("network %q not found. Edges: %s. Virtual switches: %s", want, strings.Join(names, ", "), strings.Join(labels, ", "))
+	}
+	sort.Strings(names)
+	return nil, fmt.Errorf("edge %q not found (available: %s). Use \"Edge\", \"Edge/port group\" or the name of a virtual switch", edge, strings.Join(names, ", "))
+}
+
+// findISO returns the CD drive value for an ISO in the library that the VM's
+// datastore may use.
+func (c *Client) findISO(storageID, name string) (string, error) {
+	var stores []struct {
+		Access int    `json:"access"`
+		Store  string `json:"store_name"`
+		ISOs   []struct {
+			Name string `json:"name"`
+			Path string `json:"path"`
+		} `json:"isos"`
+	}
+	if err := c.call("GET", "/vapi/json/vtpstorage/isolist", url.Values{"vm_storeid": {storageID}}, &stores); err != nil {
+		return "", fmt.Errorf("listing ISO images: %v", err)
+	}
+	elsewhere := ""
+	for _, s := range stores {
+		for _, iso := range s.ISOs {
+			if !strings.EqualFold(iso.Name, name) {
+				continue
+			}
+			if i := strings.Index(iso.Path, "/"); i > 0 && s.Access == 1 {
+				return iso.Path[:i] + ":" + iso.Path[i+1:] + ",media=cdrom", nil
+			}
+			elsewhere = s.Store
+		}
+	}
+	if elsewhere != "" {
+		return "", fmt.Errorf("the ISO %q is on %s, which VMs on the chosen datastore cannot use; upload it to the VM's datastore", name, elsewhere)
+	}
+	return "", errNoISO
+}
+
+var errNoISO = errors.New("not in the HCI image list")
+
+// alreadyThere recognises HCI's answer for a file that exists at the
+// destination ("file already exists at destination location. Please rename").
+func alreadyThere(err error) bool {
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, "already exist") || strings.Contains(m, "已存在")
+}
+
+// hciWrapped matches the envelope HCI puts around some messages:
+// "\x011151msg1120<the text>domain04perlproduct03HCI".
+var hciWrapped = regexp.MustCompile(`^[\x00-\x1f]?\d*msg\d*?(\D.*?)domain\d+\w*product\d+\w*$`)
+
+// plainMessage strips that envelope and any control characters, so an error
+// shown to a person is the sentence HCI meant.
+func plainMessage(s string) string {
+	s = strings.TrimSpace(s)
+	if m := hciWrapped.FindStringSubmatch(s); m != nil {
+		s = m[1]
+	}
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r < 0x20 {
+			return -1
+		}
+		return r
+	}, s))
+}
+
+// UploadISO puts an image into the iso folder of a datastore, the way the
+// HCI console's own "Upload Image File" page does: announce it, send it as
+// one multipart form, wait for HCI to move it into place, tidy up.
+func (c *Client) UploadISO(st *storage, name string, data []byte) error {
+	_, err := c.uploadImage(st, &dest.Image{Name: name, Size: int64(len(data)),
+		Open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil }}, nil)
+	return err
+}
+
+// uploadImage uploads img unless HCI already has a file of that name on
+// the datastore (already=true; the image is then never opened: it is about
+// 200 MB). progress, if set, is called with the bytes sent so far.
+func (c *Client) uploadImage(st *storage, img *dest.Image, progress func(sent, total int64)) (already bool, err error) {
+	// HCI addresses the folder by the datastore's ID; its console only
+	// shows the name. (With the name HCI answers "no node can access the
+	// target location".)
+	dir := "/" + st.ID + "/iso/"
+	name := img.Name
+	sp := c.tr.Step("provision.upload-image", trace.F{"datastore": st.Name, "image": name, "bytes": img.Size})
+	err = func() error {
+		if err := c.call("POST", "/vapi/extjs/cluster/restore/upload_init", url.Values{
+			"storage": {st.ID}, "fpath": {dir + name}, "fsize": {strconv.FormatInt(img.Size, 10)}}, nil); err != nil {
+			if alreadyThere(err) {
+				// The name carries a hash of the content, so a file of that
+				// name is this very image: nothing to send.
+				sp.Set("already_there", true)
+				already = true
+				return nil
+			}
+			return fmt.Errorf("HCI refused the upload of %s to %s: %v", name, st.Name, err)
+		}
+		defer c.call("POST", "/vapi/json/cluster/restore/upload_finish", nil, nil)
+		data, err := img.Open()
+		if err != nil {
+			return fmt.Errorf("the manager's boot image is not available: %v", err)
+		}
+		defer data.Close()
+		// One multipart part named "filename", streamed with a known length.
+		var head bytes.Buffer
+		mw := multipart.NewWriter(&head)
+		if _, err := mw.CreatePart(textproto.MIMEHeader{
+			"Content-Disposition": {`form-data; name="filename"; filename="` + strings.NewReplacer(`"`, "", "\\", "").Replace(name) + `"`},
+			"Content-Type":        {"application/octet-stream"}}); err != nil {
+			return err
+		}
+		tail := "\r\n--" + mw.Boundary() + "--\r\n"
+		q := url.Values{"value": {strconv.FormatInt(time.Now().UnixNano()/1e6, 10)}, "path": {dir}, "bSkip": {"1"}}
+		var body io.Reader = io.LimitReader(data, img.Size)
+		if progress != nil {
+			body = &countReader{r: body, total: img.Size, fn: progress}
+		}
+		req, err := http.NewRequest("POST", c.base+"/vapi/htmljs/cluster/restore/upload?"+q.Encode(),
+			io.MultiReader(bytes.NewReader(head.Bytes()), body, strings.NewReader(tail)))
+		if err != nil {
+			return err
+		}
+		req.ContentLength = int64(head.Len()) + img.Size + int64(len(tail))
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		if c.csrf != "" {
+			req.Header.Set("CSRFPreventionToken", c.csrf)
+		}
+		hc := *c.hc
+		hc.Timeout = 2 * time.Hour // the client's usual timeout is for API calls, not for a 200 MB body
+		resp, err := hc.Do(req)
+		if err != nil {
+			return fmt.Errorf("uploading %s: %v", name, err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		// The answer is JSON, sometimes wrapped in HTML for the console's
+		// hidden frame: take what is between the first { and the last }.
+		js := string(b)
+		if i, j := strings.Index(js, "{"), strings.LastIndex(js, "}"); i >= 0 && j > i {
+			js = js[i : j+1]
+		}
+		var rp reply
+		if json.Unmarshal([]byte(js), &rp) != nil {
+			return fmt.Errorf("uploading %s: HCI answered with something unexpected (HTTP %d)", name, resp.StatusCode)
+		}
+		if !rp.ok() {
+			return fmt.Errorf("HCI rejected the upload of %s: %s", name, plainMessage(rp.Message))
+		}
+		// HCI may answer with a task that moves the file into the datastore.
+		var upid string
+		if json.Unmarshal(rp.Data, &upid) == nil && strings.HasPrefix(upid, "UPID") {
+			sp.Set("upid", upid)
+			if err := c.task(upid, 30*time.Minute); err != nil {
+				return fmt.Errorf("HCI could not store %s: %v", name, err)
+			}
+		}
+		return nil
+	}()
+	return already, sp.End(err)
+}
+
+// countReader reports how much of an upload body was read.
+type countReader struct {
+	r     io.Reader
+	n     int64
+	total int64
+	fn    func(sent, total int64)
+}
+
+func (c *countReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	c.fn(c.n, c.total)
+	return n, err
+}
+
+// ImageResult says what preparing the boot image on a datastore found.
+type ImageResult struct {
+	Name      string `json:"name"`
+	Datastore string `json:"datastore"`
+	// State: listed (in HCI's image list), present (HCI has the file, its
+	// list has not caught up yet), uploaded (sent now), named (an image
+	// named in the destination's settings, which hcimig never uploads).
+	State string `json:"state"`
+}
+
+// siteImage returns the image new VMs boot from: the manager's own (auto)
+// or one named in the destination's settings.
+func (d *driver) siteImage() (img *dest.Image, auto bool, err error) {
+	name := d.p["iso"]
+	if site := dest.SiteImage(); name == "" && site != nil {
+		img, err := site()
+		if err != nil {
+			return nil, true, fmt.Errorf("the manager's boot image is not available: %v", err)
+		}
+		return img, true, nil
+	}
+	if name == "" {
+		name = "hcimig-site.iso"
+	}
+	return &dest.Image{Name: name}, false, nil
+}
+
+// isoRef returns the CD drive value for the boot image. An image that was
+// copied into the datastore's iso folder from the HCI backend is not in the
+// console's list until it is refreshed there, but HCI accepts it by path;
+// iso_unlisted=1 allows that.
+//
+// With no image named in the destination's settings (the normal case) the
+// manager's own boot image is used and uploaded when HCI does not have it:
+// nobody has to copy an ISO anywhere. upload=false only looks.
+func (d *driver) isoRef(c *Client, st *storage, upload bool) (string, error) {
+	ref, _, err := d.ensureImage(c, st, upload, nil)
+	return ref, err
+}
+
+// ensureImage is isoRef that also says what it found or did. Uploads of
+// the same image to the same datastore are done one at a time: a VM
+// created while the image is being prepared waits for that upload instead
+// of starting a second one.
+func (d *driver) ensureImage(c *Client, st *storage, upload bool, progress func(sent, total int64)) (string, *ImageResult, error) {
+	img, auto, err := d.siteImage()
+	if err != nil {
+		return "", nil, err
+	}
+	name := img.Name
+	res := &ImageResult{Name: name, Datastore: st.Name}
+	byPath := st.ID + ":iso/" + name + ",media=cdrom"
+	ref, err := c.findISO(st.ID, name)
+	if err != errNoISO {
+		res.State = "listed"
+		if !auto {
+			res.State = "named"
+		}
+		return ref, res, err
+	}
+	if d.p["iso_unlisted"] == "1" || uploaded.has(c.base, st.ID, name) {
+		res.State = "present"
+		return byPath, res, nil
+	}
+	if !auto {
+		return "", res, fmt.Errorf("the ISO %q is not in the HCI image library. Remove the image name from this destination and hcimig uploads its own, or upload that file in HCI: Compute > New > Create VM > CD/DVD > Browse > Upload ISO Image", name)
+	}
+	if !upload {
+		res.State = "missing"
+		return byPath, res, nil // it is uploaded when the destination is checked or the first VM is created
+	}
+	unlock := uploadLock(c.base, st.ID, name)
+	defer unlock()
+	if uploaded.has(c.base, st.ID, name) { // another caller uploaded it meanwhile
+		res.State = "present"
+		return byPath, res, nil
+	}
+	already, err := c.uploadImage(st, img, progress)
+	if err != nil {
+		return "", res, err
+	}
+	res.State = "uploaded"
+	if already {
+		res.State = "present"
+	}
+	uploaded.add(c.base, st.ID, name)
+	// HCI's image list is refreshed lazily; the path works at once.
+	return byPath, res, nil
+}
+
+// PrepareImage makes sure the boot image of new VMs is on the destination's
+// datastore, uploading it if HCI does not have it. The manager calls it in
+// the background when a destination is saved or checked, so creating the
+// first VM does not wait minutes for the upload.
+func (d *driver) PrepareImage(progress func(sent, total int64)) (*ImageResult, error) {
+	c, err := d.client()
+	if err != nil {
+		return nil, err
+	}
+	st, err := c.pickStorage(d.p["storage"])
+	if err != nil {
+		return nil, err
+	}
+	_, res, err := d.ensureImage(c, st, true, progress)
+	return res, err
+}
+
+var uploadLocks sync.Map // key -> *sync.Mutex
+
+func uploadLock(k ...string) func() {
+	mu, _ := uploadLocks.LoadOrStore(strings.Join(k, "|"), &sync.Mutex{})
+	mu.(*sync.Mutex).Lock()
+	return mu.(*sync.Mutex).Unlock
+}
+
+// uploaded remembers, for this process, which images this driver put on
+// which datastore: HCI lists a new image only after a while, and a driver
+// object lives for one operation.
+type uploadSet struct {
+	mu sync.Mutex
+	m  map[string]bool
+}
+
+func (u *uploadSet) has(k ...string) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.m[strings.Join(k, "|")]
+}
+
+func (u *uploadSet) add(k ...string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.m == nil {
+		u.m = map[string]bool{}
+	}
+	u.m[strings.Join(k, "|")] = true
+}
+
+var uploaded uploadSet
+
+func (c *Client) macs(n int) ([]string, error) {
+	var s string
+	if err := c.call("GET", "/vapi/extjs/cluster/gen_mac_addr", url.Values{"mac_count": {fmt.Sprint(n)}}, &s); err != nil {
+		return nil, err
+	}
+	m := strings.Split(s, ",")
+	if len(m) < n {
+		return nil, errors.New("HCI did not return enough MAC addresses")
+	}
+	return m, nil
+}
+
+// ---------------------------------------------------------------------------
+// VM operations
+
+// Config is a VM configuration as HCI returns it.
+type Config map[string]interface{}
+
+// The display adapter of a VM ("graphic_type"). A UEFI VM gets Standard VGA:
+// with the Cirrus adapter HCI's UEFI firmware leaves no usable memory below
+// 1 MB (lab, HCI 6.12.0, 2026-12-06, the owner's hint). Seen with Cirrus:
+// the boot image's kernel does not start on one core ("No sub-1M memory is
+// available for the trampoline"), and a migrated Debian 12 never starts
+// (its GRUB 2.06: "cannot allocate real mode pages", with one core and with
+// two). The same VM with Standard VGA and nothing else changed: the system
+// reached its login with two cores and with one, and the boot image started
+// on one core. A BIOS VM keeps Cirrus: every old system has a driver for it
+// and every BIOS run on the lab was made with it.
+const (
+	displayBIOS = "cirrus"
+	displayUEFI = "std"
+)
+
+func displayFor(uefi bool) string {
+	if uefi {
+		return displayUEFI
+	}
+	return displayBIOS
+}
+
+// uefiDisplay: the edit that gives a UEFI VM made with Cirrus (by hcimig
+// before 2026-12-06, or by hand) the Standard VGA adapter, or nil. A display
+// type somebody chose that is neither is left alone.
+func uefiDisplay(cfg Config) map[string]string {
+	if cfg == nil || !cfg.UEFI() {
+		return nil
+	}
+	if s, _ := scalar(cfg["graphic_type"]); s == displayBIOS {
+		return map[string]string{"graphic_type": displayUEFI}
+	}
+	return nil
+}
+
+// UEFI says whether the VM has UEFI firmware. HCI reports that as a firmware
+// image ("biosfile"), not as the uefi_bios it takes when a VM is created or
+// edited.
+func (cfg Config) UEFI() bool {
+	if s, _ := scalar(cfg["uefi_bios"]); s == "1" {
+		return true
+	}
+	s, _ := cfg["biosfile"].(string)
+	return s != ""
+}
+
+func (c *Client) config(vmid string) (Config, error) {
+	var cfg Config
+	err := c.call("GET", "/vapi/extjs/cluster/vm/"+vmid+"/config", nil, &cfg)
+	return cfg, err
+}
+
+// Status returns stopped, running, ...
+func (c *Client) Status(vmid string) (string, error) {
+	var s struct {
+		Status string `json:"status"`
+		Tmp    string `json:"tmp_status"`
+	}
+	err := c.call("GET", "/vapi/json/cluster/vm/"+vmid+"/vm_status", nil, &s)
+	if s.Tmp != "" {
+		return s.Status + "/" + s.Tmp, err
+	}
+	return s.Status, err
+}
+
+func (c *Client) waitStatus(vmid, want string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		s, err := c.Status(vmid)
+		if err == nil && s == want {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("VM is %q after %s, expected %q", s, timeout, want)
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+func (c *Client) power(vmid, action string) error {
+	return c.call("POST", "/vapi/extjs/cluster/vm/"+vmid+"/status/"+action, url.Values{"vmid": {vmid}}, nil)
+}
+
+// The fields the console sends when it saves a VM. HCI rejects an edit that
+// does not carry the complete set together with the current version and
+// digest, so an edit is always: read, change, send everything back.
+var editKeys = strings.Fields(`invtsc balloon_memory schedopt ostype host_gpu onboot use_uuid name timing_sync_vm_clock_enable
+ boot use_vnet real_use_vchannel enable_network_affinity real_use_vnet abnormal_recovery numa version cores encrypted logo uefi_bios
+ cpu_exclusive mouse_type cfgstorage real_use_vblk lifespan vmtype use_vblk os_installed cpu no_kvm_clock bootdisk memory disable_ple
+ cpuunits graphic_type create_time kvm ha_enable file_filter vtool_installed hugepage sockets is_poly sandbox use_vhost_user_block
+ hotplug l3_cache_enable cpu_reserve host shutdown_time tpm_enabled uuid digest`)
+
+var diskSubKeys = map[string]bool{"format": true, "cache": true, "preallocate": true, "size": true, "forecast": true, "cache_size": true,
+	"storagename": true, "unmap": true, "permanent": true, "application_type": true, "media": true}
+
+func isSlot(k, prefix string) bool {
+	if !strings.HasPrefix(k, prefix) || len(k) == len(prefix) {
+		return false
+	}
+	for _, r := range k[len(prefix):] {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func scalar(v interface{}) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		return x, true
+	case float64:
+		if x == float64(int64(x)) {
+			return fmt.Sprintf("%d", int64(x)), true
+		}
+		return fmt.Sprint(x), true
+	case bool:
+		if x {
+			return "1", true
+		}
+		return "0", true
+	}
+	return "", false
+}
+
+// edit applies changes to a VM configuration.
+func (c *Client) edit(vmid string, changes map[string]string) error {
+	cfg, err := c.config(vmid)
+	if err != nil {
+		return err
+	}
+	f := url.Values{}
+	for _, k := range editKeys {
+		if s, ok := scalar(cfg[k]); ok {
+			f.Set(k, s)
+		}
+	}
+	// A UEFI VM is reported without uefi_bios, and an edit without it turned
+	// the VM into a BIOS one: the first UEFI guest cut over on the lab came
+	// up in SeaBIOS and could not start (2026-12-03).
+	wasUEFI := cfg.UEFI()
+	if wasUEFI {
+		f.Set("uefi_bios", "1")
+	}
+	policyID := ""
+	if sp, ok := cfg["storage_policy"].(map[string]interface{}); ok {
+		policyID, _ = sp["id"].(string)
+		f.Set("storage_policy", policyID)
+	}
+	dp, files := map[string]string{}, map[string]interface{}{}
+	if df, ok := cfg["disks_filename"].(map[string]interface{}); ok {
+		files = df
+	}
+	for k, v := range cfg {
+		s, ok := v.(string)
+		if !ok {
+			continue
+		}
+		switch {
+		case isSlot(k, "ide") || isSlot(k, "scsi") || isSlot(k, "virtio") || isSlot(k, "sata"):
+			// Keep the path and the settings the console sends; drop the
+			// read-only details HCI adds when it reports a disk.
+			parts := strings.Split(s, ",")
+			keep := parts[:1]
+			for _, p := range parts[1:] {
+				if kv := strings.SplitN(p, "=", 2); diskSubKeys[kv[0]] {
+					keep = append(keep, p)
+				}
+			}
+			f.Set(k, strings.Join(keep, ","))
+			if !strings.Contains(s, "media=cdrom") && policyID != "" {
+				dp[k] = policyID
+			}
+		case isSlot(k, "net"):
+			f.Set(k, s)
+			mac := ""
+			if i := strings.Index(s, "="); i >= 0 {
+				mac = strings.SplitN(s[i+1:], ",", 2)[0]
+			}
+			f.Set("ip_"+k, k+"="+mac+",ip=,mask=,gateway=,dns1=,dns2=")
+			f.Set("ip6_"+k, k+"="+mac+",ipv6=,prefixlen=,gateway=,dns1=,dns2=")
+		}
+	}
+	if len(dp) > 0 {
+		b, _ := json.Marshal(dp)
+		f.Set("disk_policies", string(b))
+	}
+	if len(files) > 0 {
+		b, _ := json.Marshal(files)
+		f.Set("disks_filename", string(b))
+	}
+	for k, v := range map[string]string{"set_net": "0", "splash_time": "0", "keyboard": "global", "osname": "", "set_hostname": "0"} {
+		f.Set(k, v)
+	}
+	for k, v := range changes {
+		f.Set(k, v)
+	}
+	pf := describeParams(f)
+	pf["vmid"], pf["changed"] = vmid, describeParams(func() url.Values {
+		v := url.Values{}
+		for k, x := range changes {
+			v.Set(k, x)
+		}
+		return v
+	}())
+	c.tr.Event(trace.Debug, "api.hci", "editing VM "+vmid, pf)
+	var upid string
+	if err := c.call("PUT", "/vapi/extjs/cluster/vm/"+vmid+"/edit", f, &upid); err != nil {
+		return err
+	}
+	if err := c.task(upid, 5*time.Minute); err != nil {
+		return err
+	}
+	// The firmware must be what it was (or what was asked for): a guest
+	// installed for UEFI does not start under BIOS, and the other way round.
+	// Looked at again because another HCI version may take it differently.
+	want := wasUEFI
+	if v, ok := changes["uefi_bios"]; ok {
+		want = v == "1"
+	}
+	after, err := c.config(vmid)
+	if err != nil {
+		return fmt.Errorf("the change was made, but the VM's settings could not be read back to check its firmware: %v", err)
+	}
+	if after.UEFI() != want {
+		name := func(u bool) string {
+			if u {
+				return "UEFI"
+			}
+			return "BIOS"
+		}
+		return fmt.Errorf("after the change HCI reports the VM's firmware as %s, but it must be %s: the guest will not start this way. Set BIOS Type to %s in the VM's settings on HCI (Other Hardware), then start the VM", name(after.UEFI()), name(want), name(want))
+	}
+	return nil
+}
+
+// Delete removes a VM and its disks for good: HCI keeps nothing of it. For
+// a VM that never held a copy (a half-made VM, the deep check's test VM).
+func (c *Client) Delete(vmid string) error { return c.remove(vmid, "0") }
+
+// Recycle deletes a VM the way HCI's own Delete button does: the VM and
+// its disks go to HCI's Recycle Bin, where a person can restore them until
+// the bin is emptied (HCI's dialog for that button: "can be restored
+// within 30 days"). Its disk space is free only when it leaves the bin.
+// For a VM that may hold a copy.
+func (c *Client) Recycle(vmid string) error { return c.remove(vmid, "1") }
+
+// remove: HCI's delete call. Its "diskremain" is 1 for the Recycle Bin and
+// 0 for good (seen in the console's own request and tried by hand on HCI
+// 6.x: 0 left nothing to restore).
+func (c *Client) remove(vmid, diskremain string) error {
+	var upid string
+	if err := c.call("POST", "/vapi/json/cluster/vm/"+vmid+"/delete", url.Values{"diskremain": {diskremain}}, &upid); err != nil {
+		return err
+	}
+	return c.task(upid, 5*time.Minute)
+}
+
+// copyOSType is the guest type of a VM while the hcimig boot image runs in
+// it (HCI's "Linux 3.X/2.6 Kernel (64-bit)", the type HCI gives VirtIO to).
+const copyOSType = "l2664"
+
+func ostype(os string) string {
+	o := strings.ToLower(os)
+	has := func(s ...string) bool {
+		for _, x := range s {
+			if !strings.Contains(o, x) {
+				return false
+			}
+		}
+		return true
+	}
+	switch {
+	case has("server", "2025"):
+		return "ws2564"
+	case has("server", "2022"):
+		return "ws2264"
+	case has("server", "2019"):
+		return "ws1964"
+	case has("server", "2016"):
+		return "ws1664"
+	case has("server", "2012"):
+		return "ws1264"
+	case has("server", "2008"):
+		return "ws0864"
+	case has("server", "2003"):
+		return "ws0364"
+	case has("windows", "11"):
+		return "win1164"
+	case has("windows", "10"):
+		return "win1064"
+	case has("windows", "8"):
+		return "win864"
+	case has("windows", "7"):
+		return "win764"
+	case has("windows", "xp"):
+		return "wxp"
+	case has("windows"):
+		return "ws1964"
+	}
+	return "l2664"
+}
+
+// ---------------------------------------------------------------------------
+// dest.Driver
+
+type driver struct {
+	p  map[string]string
+	c  *Client
+	tl *trace.Logger
+}
+
+// SetTrace makes the driver record its steps and API calls in l.
+func (d *driver) SetTrace(l *trace.Logger) {
+	d.tl = l
+	if d.c != nil {
+		d.c.tr = l
+	}
+}
+
+// New builds the driver. Parameters: url, storage, storage_policy, network
+// ("Switch" or "Switch/port group"), iso (file name in the HCI image
+// library), thumbprint. The login comes from the manager connection
+// (_user/_pass, memory only) or from the environment variables named in
+// user_env / pass_env.
+func New(p map[string]string) (dest.Driver, error) {
+	if p["url"] == "" {
+		return nil, errors.New("the HCI destination needs its address (url)")
+	}
+	return &driver{p: p}, nil
+}
+
+func (d *driver) Manual() bool { return false }
+
+func (d *driver) client() (*Client, error) {
+	if d.c != nil {
+		return d.c, nil
+	}
+	user, pass := d.p["_user"], d.p["_pass"]
+	if user == "" && d.p["user_env"] != "" {
+		user, pass = os.Getenv(d.p["user_env"]), os.Getenv(d.p["pass_env"])
+	}
+	if user == "" || pass == "" {
+		return nil, errors.New("no HCI login available: sign in to this HCI in the console (Destinations) first")
+	}
+	c, err := sharedClient(d.p["url"], user, pass, d.p["thumbprint"], d.tl)
+	if err != nil {
+		return nil, err
+	}
+	d.c = c
+	return c, nil
+}
+
+type plan struct {
+	st     *storage
+	policy string
+	net    *network
+	// cards: a network of its own per card (the "networks" parameter, one
+	// line per card; an empty line or a missing one: net).
+	cards []*network
+	iso   string
+}
+
+func (d *driver) plan(spec *dest.VMSpec, upload bool) (*Client, *plan, error) {
+	c, err := d.client()
+	if err != nil {
+		return nil, nil, err
+	}
+	p := &plan{}
+	if p.st, err = c.pickStorage(d.p["storage"]); err != nil {
+		return nil, nil, err
+	}
+	if spec.DiskBus == "ide" && len(spec.DiskMB) > ideDisks {
+		return nil, nil, fmt.Errorf("this machine has %d disks and its new VM is asked for with IDE disks (disk_bus=ide): on HCI a VM with IDE disks shows its system only %d of them (IDE has four places and the CD drive takes one). Leave disk_bus out: the disks are then VirtIO while they are copied", len(spec.DiskMB), ideDisks)
+	}
+	need := int64(0)
+	for _, mb := range spec.DiskMB {
+		need += mb << 20
+	}
+	if p.st.Free > 0 && float64(need) > p.st.Free {
+		return nil, nil, fmt.Errorf("datastore %s has %.0f GB free but the disks need up to %d GB", p.st.Name, p.st.Free/(1<<30), need>>30)
+	}
+	p.policy = c.policy(p.st.ID, d.p["storage_policy"])
+	want := d.p["network"]
+	perCard := strings.Split(d.p["networks"], "\n")
+	picked := map[string]*network{}
+	pick := func(name string) (*network, error) {
+		if n := picked[name]; n != nil {
+			return n, nil
+		}
+		n, err := c.pickNetwork(name)
+		if err != nil {
+			return nil, err
+		}
+		picked[name] = n
+		return n, nil
+	}
+	needDefault := len(spec.NICs) == 0
+	for i := range spec.NICs {
+		name := ""
+		if i < len(perCard) {
+			name = strings.TrimSpace(perCard[i])
+		}
+		if name == "" {
+			needDefault = true
+			p.cards = append(p.cards, nil)
+			continue
+		}
+		n, err := pick(name)
+		if err != nil {
+			return nil, nil, fmt.Errorf("card %d: %v", i+1, err)
+		}
+		p.cards = append(p.cards, n)
+	}
+	if needDefault {
+		if want == "" {
+			return nil, nil, errors.New("choose the virtual switch the new VM connects to (network: \"Switch\" or \"Switch/port group\")")
+		}
+		if p.net, err = pick(want); err != nil {
+			return nil, nil, err
+		}
+	}
+	if p.iso, err = d.isoRef(c, p.st, upload); err != nil {
+		return nil, nil, err
+	}
+	if len(spec.DiskMB) > 3 && spec.DiskBus == "ide" {
+		return nil, nil, fmt.Errorf("%d disks: more than 3 disks on the IDE bus has not been tested on HCI; migrate the boot disk first and add the others afterwards, or set disk_bus", len(spec.DiskMB))
+	}
+	return c, p, nil
+}
+
+// Check verifies everything Create needs, without creating anything.
+func (d *driver) Check(spec *dest.VMSpec) error {
+	_, _, err := d.plan(spec, false)
+	return err
+}
+
+// IDEDisks: with "Support VirtIO" off a VM's system sees the disks on
+// ide0, ide1 and ide3 (ide2 is the CD drive); a disk on ide4 or later is
+// not shown to it (dest.IDELimiter).
+func (d *driver) IDEDisks() int { return ideDisks }
+
+const ideDisks = 3
+
+// diskSlots returns HCI slot names: ide2 is the CD drive.
+func diskSlots(n int) []string {
+	var s []string
+	for i := 0; len(s) < n; i++ {
+		if i != 2 {
+			s = append(s, fmt.Sprintf("ide%d", i))
+		}
+	}
+	return s
+}
+
+func (d *driver) Create(spec *dest.VMSpec) (*dest.VM, error) {
+	c, p, err := d.plan(spec, true)
+	if err != nil {
+		return nil, err
+	}
+	return d.createVM(c, p, spec)
+}
+
+// createVM makes the VM of spec as planned (also the test VM of the deep
+// check, with p.iso an empty CD drive and p.net nil for no network card).
+func (d *driver) createVM(c *Client, p *plan, spec *dest.VMSpec) (*dest.VM, error) {
+	var gen []string
+	if len(spec.NICs) > 0 {
+		var err error
+		if gen, err = c.macs(len(spec.NICs)); err != nil {
+			return nil, fmt.Errorf("generating MAC addresses: %v", err)
+		}
+	}
+	// With UEFI at least two cores while the boot image runs
+	// (dest.MinCopyCoresUEFI says why); BootDisk gives the system its own.
+	sockets, cores := 1, dest.CopyCores(spec)
+	if cores != spec.CPUs {
+		d.tl.Event(trace.Info, "provision.create", fmt.Sprintf("the new VM gets %d cores while it copies instead of the source's %d: with UEFI firmware and one core the boot image does not start on HCI. It gets %d at the switch to its own disk",
+			cores, spec.CPUs, spec.CPUs), trace.F{"copy_cores": cores, "cores": spec.CPUs, "firmware": spec.Firmware})
+	}
+	uefi := "0"
+	if spec.Firmware == "uefi" {
+		uefi = "1"
+	}
+	prealloc := d.p["preallocate"]
+	if prealloc == "" {
+		prealloc = "metadata" // thin with metadata preallocated, the console's default
+	}
+	// The CPU model: the cluster's own, never an assumed one (vcpu.go).
+	cpu := c.cpuFor(d.p["cpu"])
+	f := url.Values{}
+	for k, v := range map[string]string{
+		"name": spec.Name, "ostype": ostype(spec.OS), "cores": fmt.Sprint(cores), "sockets": fmt.Sprint(sockets), "memory": fmt.Sprint(spec.MemoryMB),
+		"boot": "dc", "bootdisk": "ide0", "uefi_bios": uefi, "cfgstorage": p.st.ID, "cpu": cpu.Model, "graphic_type": displayFor(uefi == "1"),
+		// The e1000 card works everywhere. use_vblk ("Support VirtIO") is
+		// set below from the spec: on while the boot image copies, decided
+		// again for the migrated system at cutover (BootDisk).
+		"use_vblk": "no", "use_vhost_user_block": "0",
+		"schedopt": "0", "host_gpu": "0", "abnormal_recovery": "1", "onboot": "0", "logo": "0", "invtsc": "0", "numa": "1", "cpu_exclusive": "0",
+		"cpu_reserve": "0", "hugepage": "0", "hotplug": "3", "set_net": "0", "mouse_type": "usb", "splash_time": "0", "ha_enable": "1",
+		"lifespan": "-1", "use_uuid": "1", "encrypted": "0", "sandbox": "0", "enable_network_affinity": "0", "timing_sync_vm_clock_enable": "0",
+		"tpm_enabled": "0", "balloon_memory": "1", "file_filter": "0", "disable_ple": "0", "no_kvm_clock": "0", "l3_cache_enable": "0",
+		"ide2": p.iso,
+		// Run Location <Auto>: HCI chooses the node (the owner's decision;
+		// the value HCI itself stores for a VM created without a node).
+		"host": "cluster",
+	} {
+		f.Set(k, v)
+	}
+	if spec.DiskBus != "ide" {
+		// HCI keeps the slot names (ide0, ...) and presents the disks as
+		// VirtIO. An emulated IDE disk manages 15-20 MB/s on HCI.
+		// HCI offers VirtIO to a Windows guest type only once vmTools is
+		// installed in it (seen on 6.12: the switch is greyed out). What
+		// runs in the VM during the copy is the Linux boot image, so the VM
+		// is created as a Linux VM; BootDisk gives it its real guest type.
+		f.Set("use_vblk", "yes")
+		f.Set("ostype", copyOSType)
+	}
+	dp := map[string]string{}
+	for i, slot := range diskSlots(len(spec.DiskMB)) {
+		gb := (spec.DiskMB[i] + 1023) / 1024
+		f.Set(slot, fmt.Sprintf("%s:%d,format=qcow2,cache=directsync,preallocate=%s,forecast=disable,cache_size=256,unmap=off", p.st.ID, gb, prealloc))
+		if p.policy != "" {
+			dp[slot] = p.policy
+		}
+	}
+	if p.policy != "" {
+		b, _ := json.Marshal(dp)
+		f.Set("disk_policies", string(b))
+		f.Set("storage_policy", p.policy)
+	}
+	vm := &dest.VM{Name: spec.Name}
+	for i, n := range spec.NICs {
+		// Always an address of its own while the boot image copies: a
+		// source's address (NICSpec.MAC) is given at the switch to the VM's
+		// own disk (BootDisk), when this VM is powered off, so the source
+		// and the new VM are never on a network with one address.
+		mac := gen[i]
+		model := n.Model
+		if model == "" {
+			model = "e1000"
+		}
+		connect := "on"
+		if !n.Connect {
+			connect = "off"
+		}
+		k := fmt.Sprintf("net%d", i)
+		net := p.net
+		if i < len(p.cards) && p.cards[i] != nil {
+			net = p.cards[i]
+		}
+		f.Set(k, net.nicValue(model, mac, connect))
+		f.Set("ip_"+k, k+"="+mac+",ip=,mask=,gateway=,dns1=,dns2=")
+		f.Set("ip6_"+k, k+"="+mac+",ipv6=,prefixlen=,gateway=,dns1=,dns2=")
+		vm.MACs = append(vm.MACs, strings.ToLower(mac))
+	}
+	pf := describeParams(f)
+	pf["cpu_from"] = cpu.From // destination | cluster | nodes | fallback (vcpu.go)
+	c.tr.Event(trace.Debug, "api.hci", "creating VM "+spec.Name, pf)
+	var upid string
+	if err := c.call("POST", "/vapi/extjs/cluster/qemu/create", f, &upid); err != nil {
+		return nil, err
+	}
+	// "UPID:<host>:<n>:<n>:<n>:<action>:<vmid>:<user>:"
+	if parts := strings.Split(upid, ":"); len(parts) >= 8 {
+		vm.ID = parts[6]
+	}
+	if vm.ID == "" {
+		return nil, fmt.Errorf("HCI accepted the request but did not say which VM it created (%s)", upid)
+	}
+	if err := c.task(upid, 10*time.Minute); err != nil {
+		// Said once: the caller (the manager) says that this was the
+		// creation of the VM; this is HCI's reason and what to do.
+		return vm, err
+	}
+	// What was chosen for it, in the record with its values (a lab lane
+	// could see only the names of the parameters, 2026-12-06).
+	disp := "Cirrus"
+	if uefi == "1" {
+		disp = "Standard VGA (a UEFI VM does not start its system with Cirrus on HCI)"
+	}
+	c.tr.Event(trace.Info, "provision.create", fmt.Sprintf("VM %s made: firmware %s, display adapter %s", vm.ID, map[bool]string{true: "UEFI", false: "BIOS"}[uefi == "1"], disp),
+		trace.F{"vmid": vm.ID, "uefi_bios": uefi, "graphic_type": displayFor(uefi == "1")})
+	// The boot image is attached as the CD drive when the VM is created.
+	if strings.HasPrefix(p.iso, "none") {
+		return vm, nil
+	}
+	c.tr.Done("provision.attach-iso", "boot image attached as the CD drive (CD first in the boot order)",
+		trace.F{"vmid": vm.ID, "iso": strings.SplitN(p.iso, ",", 2)[0], "boot": "dc", "upid": upid})
+	return vm, nil
+}
+
+// BootImage starts the new VM from the hcimig ISO.
+func (d *driver) BootImage(vm *dest.VM, spec *dest.VMSpec) error {
+	c, err := d.client()
+	if err != nil {
+		return err
+	}
+	if s, _ := c.Status(vm.ID); s == "running" || strings.HasPrefix(s, "running/") {
+		return nil // also while HCI is busy with it for a moment (LoadTools)
+	}
+	if err := c.power(vm.ID, "start"); err != nil {
+		return err
+	}
+	return c.waitStatus(vm.ID, "running", 3*time.Minute)
+}
+
+// How long LoadTools waits for a running VM that HCI is busy with.
+var toolsBusyWait, toolsBusyStep = 90 * time.Second, 2 * time.Second
+
+// LoadTools asks HCI to load its vmTools image into the VM (what "Install
+// Now" does in HCI's console): it appears as a second CD drive of the
+// running VM and is gone when the VM is powered off.
+func (d *driver) LoadTools(vm *dest.VM) error {
+	c, err := d.client()
+	if err != nil {
+		return err
+	}
+	s, _ := c.Status(vm.ID)
+	// A running VM that HCI is busy with for a moment (status "running" with
+	// a passing one beside it: "running/migrate" while HCI moves the VM to
+	// another node, seen on the lab at the start of a cutover, where the
+	// load was then given up and the system got no tools) is waited for.
+	for end := time.Now().Add(toolsBusyWait); strings.HasPrefix(s, "running/") && time.Now().Before(end); {
+		time.Sleep(toolsBusyStep)
+		s, _ = c.Status(vm.ID)
+	}
+	if s != "running" {
+		return fmt.Errorf("the VM is %s; the tools image can only be loaded into a running VM", s)
+	}
+	return c.call("PUT", "/vapi/json/cluster/vm/"+vm.ID+"/mnt_vtool", nil, nil)
+}
+
+// ToolsRunning reports whether HCI sees its guest tools (vmTools) in the VM:
+// the field behind "vmTools: Running" on the VM's summary page. Seen on HCI
+// 6.12: "1" a few minutes after the tools were installed in a migrated
+// Linux, "0" for a Windows where the installer had not finished.
+func (d *driver) ToolsRunning(vm *dest.VM) (bool, error) {
+	c, err := d.client()
+	if err != nil {
+		return false, err
+	}
+	var info struct {
+		Tools interface{} `json:"vtool_installed"`
+	}
+	if err := c.call("GET", "/vapi/json/cluster/vm/"+vm.ID+"/info_brief", nil, &info); err != nil {
+		// HCI 6.x, for a VM that was deleted and for one in its Recycle
+		// Bin alike: "VM (<id>) does not exist." (read on the lab HCI).
+		if strings.Contains(strings.ToLower(err.Error()), "does not exist") {
+			return false, fmt.Errorf("%w (HCI: %v; it was deleted there or is in HCI's Recycle Bin)", dest.ErrVMGone, strings.TrimSpace(err.Error()))
+		}
+		return false, err
+	}
+	if info.Tools == nil {
+		return false, errors.New("HCI's answer has no vtool_installed field")
+	}
+	return fmt.Sprint(info.Tools) == "1", nil
+}
+
+// BootDisk powers the VM off, empties the CD drive, makes disk 1 the first
+// boot device and optionally starts it.
+func (d *driver) BootDisk(vm *dest.VM, o dest.BootOptions) error {
+	start := o.Start
+	c, err := d.client()
+	if err != nil {
+		return err
+	}
+	if s, _ := c.Status(vm.ID); s != "stopped" {
+		if err := c.power(vm.ID, "stop"); err != nil {
+			return fmt.Errorf("powering off: %v", err)
+		}
+		if err := c.waitStatus(vm.ID, "stopped", 3*time.Minute); err != nil {
+			return err
+		}
+	}
+	// The disk type of the migrated system is set here whatever it was
+	// during the copy. HCI keeps the disk's name (ide0) and presents it as
+	// VirtIO: the boot loader then reads it at full speed; on emulated IDE
+	// it reads a few hundred KB/s, which is minutes of black screen at each
+	// boot. A system without the VirtIO driver gets emulated IDE: it would
+	// not find a VirtIO disk at all.
+	change := map[string]string{"ide2": "none,media=cdrom", "boot": "cd", "bootdisk": "ide0", "use_vblk": "no"}
+	if o.Virtio {
+		change["use_vblk"] = "yes"
+	}
+	if o.OS != "" {
+		// The VM was a Linux VM while the boot image copied (see createVM).
+		change["ostype"] = ostype(o.OS)
+	}
+	if o.Disconnect {
+		// A test copy starts beside the running source: no card of it is
+		// on a network.
+		if cfg, cerr := c.config(vm.ID); cerr != nil {
+			return fmt.Errorf("reading the VM's network cards to disconnect them: %v (nothing was changed)", cerr)
+		} else {
+			for k, v := range cfg {
+				if s, ok := v.(string); ok && isSlot(k, "net") {
+					change[k] = cardConnect(s, false)
+				}
+			}
+		}
+	}
+	// A UEFI VM that still has the Cirrus display gets Standard VGA: with
+	// Cirrus its system may not start (uefiDisplay). In the same edit.
+	displayWas := ""
+	// instWas: whether HCI counted the system as installed before this
+	// edit ("?" = not read). Only for the record: it is what decides
+	// whether HCI gives a Windows guest type VirtIO (see the read-back).
+	instWas := "?"
+	if cfg, cerr := c.config(vm.ID); cerr == nil {
+		for k, v := range uefiDisplay(cfg) {
+			change[k], displayWas = v, displayBIOS
+		}
+		if v, ok := scalar(cfg["os_installed"]); ok {
+			instWas = v
+		}
+	}
+	// The system's own number of cores, when the VM copied with more
+	// (dest.CopyCores). In the same edit: the VM is powered off here.
+	coresWas := 0
+	if o.CPUs > 0 {
+		if cfg, cerr := c.config(vm.ID); cerr == nil {
+			if s, ok := scalar(cfg["cores"]); ok {
+				coresWas, _ = strconv.Atoi(s)
+			}
+			if n, ok := scalar(cfg["sockets"]); ok && n != "" && n != "1" {
+				// Never made by hcimig: somebody set sockets by hand. Left alone.
+				coresWas = 0
+			}
+		}
+		switch {
+		case coresWas == o.CPUs || coresWas == 0:
+			coresWas = 0
+		case coresWas == dest.MinCopyCoresUEFI:
+			change["cores"] = fmt.Sprint(o.CPUs)
+		default:
+			// Not the number hcimig gave it: a person changed it on HCI.
+			d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("VM %s has %d cores, which is neither the source's %d nor the %d hcimig gave it for the copy: somebody set it on HCI, so it is left as it is", vm.ID, coresWas, o.CPUs, dest.MinCopyCoresUEFI),
+				trace.F{"vmid": vm.ID, "cores": coresWas, "source_cores": o.CPUs})
+			coresWas = 0
+		}
+	}
+	vm.IDEKept, vm.DiskNote, vm.DiskHint = false, "", ""
+	if err := c.edit(vm.ID, change); err != nil {
+		// HCI refuses to move a disk from IDE to VirtIO for a Windows guest
+		// type whose tools are not installed ("VirtIO disks can be used on
+		// Windows VMs only after vmTools is installed", lab, HCI 6.12): a
+		// VM whose disk was on IDE before this edit. The system still has
+		// to start.
+		if !o.Virtio || o.OS == "" || ostype(o.OS) == copyOSType {
+			return fmt.Errorf("switching to disk boot: %v", err)
+		}
+		held := false
+		if o.MustVirtio {
+			// More disks than IDE shows: the system would start without
+			// some of them. With the copy's guest type HCI takes VirtIO.
+			alt := map[string]string{}
+			for k, v := range change {
+				alt[k] = v
+			}
+			alt["ostype"] = copyOSType
+			if eerr := c.edit(vm.ID, alt); eerr == nil {
+				held, change = true, alt
+				vm.DiskNote = "HCI does not give a Windows guest type VirtIO disks before its tools are installed, and this VM has more disks than IDE shows: the VM keeps the guest type \"Linux\" for now, so that it starts from VirtIO disks with every disk. After the tools are installed, power it off once and set its guest type on HCI; until then its clock may be off by the time zone at a start"
+				d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("VM %s: %s (asked: guest type %s; HCI said: %v)", vm.ID, vm.DiskNote, ostype(o.OS), err),
+					trace.F{"vmid": vm.ID, "ostype_asked": ostype(o.OS), "ostype": copyOSType, "use_vblk": "yes", "os": o.OS, "error": err.Error()})
+			}
+		}
+		if !held {
+			vm.IDEKept = true
+			vm.DiskNote = "HCI did not take a VirtIO disk for this Windows guest type before its tools are installed, although the system carries the VirtIO disk driver: the disk is on emulated IDE. It starts all the same, slowly. After the tools are installed, power it off once and turn on \"Support VirtIO\" in the VM's advanced settings on HCI"
+			d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("VM %s: %s (HCI said: %v)", vm.ID, vm.DiskNote, err),
+				trace.F{"vmid": vm.ID, "os": o.OS, "error": err.Error()})
+			change["use_vblk"], o.Virtio = "no", false
+			if err2 := c.edit(vm.ID, change); err2 != nil {
+				return fmt.Errorf("switching to disk boot: %v", err2)
+			}
+		}
+	}
+	if o.Virtio {
+		// Read back. For a Windows guest type whose tools are not
+		// installed HCI's "Support VirtIO" reads "no" whatever the disk is
+		// on: it is what the console shows greyed out, not the disk's
+		// adapter. Seen on the lab (HCI 6.12, 2026-12-07): a VM switched
+		// here from the copy's guest type with VirtIO read "no" and its
+		// Windows ran on a VirtIO disk from the first start (device
+		// 1af4:1001 in the system; HCI's own change log named the disk's
+		// adapter VirtIO); "Support VirtIO" read "yes" by itself once the
+		// tools had reported in. An edit that sends that "no" back does
+		// move the disk to IDE, and HCI refuses the way back until the
+		// tools are installed: every later edit of this VM names the disk
+		// type (keepBus), and the operator is told.
+		if cfg, cerr := c.config(vm.ID); cerr == nil {
+			if got, ok := scalar(cfg["use_vblk"]); ok && got != "yes" {
+				gt, _ := scalar(cfg["ostype"])
+				tools, _ := scalar(cfg["vtool_installed"])
+				if strings.HasPrefix(gt, "w") && tools != "1" {
+					vm.DiskHint = "the VM's disks are VirtIO. Until HCI's tools are installed in this Windows, HCI shows \"Support VirtIO\" as off for it all the same: do not save a change to this VM's settings on HCI before the tools are installed (the guest tools line of this machine says when), because HCI then moves its disks to IDE and takes VirtIO back only after the tools are in"
+					d.tl.Event(trace.Info, "boot.switch-to-disk", fmt.Sprintf("VM %s: %s", vm.ID, vm.DiskHint), trace.F{"vmid": vm.ID, "use_vblk_shown": got, "ostype": gt, "vtool_installed": tools, "os_installed_before": instWas})
+				} else {
+					vm.IDEKept = true
+					vm.DiskNote = "HCI kept the disk on emulated IDE although VirtIO was asked for and the system carries the VirtIO disk driver. It starts all the same, slowly. Power it off once and turn on \"Support VirtIO\" in the VM's advanced settings on HCI"
+					d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("VM %s: %s (\"Support VirtIO\" reads %q, guest type %s)", vm.ID, vm.DiskNote, got, gt),
+						trace.F{"vmid": vm.ID, "use_vblk": got, "ostype": gt, "vtool_installed": tools, "os_installed_before": instWas})
+					o.Virtio = false
+				}
+			}
+		}
+	}
+	// keepBus: the disk type every later edit of this switch names, so
+	// that none of them sends back what HCI merely shows.
+	keepBus := "no"
+	if o.Virtio {
+		keepBus = "yes"
+	}
+	if o.Virtio {
+		d.tl.Infof("disk of VM %s set to VirtIO (the guest carries the driver). If it ever fails to find its disk, turn off \"Support VirtIO\" in the VM's advanced settings on HCI.", vm.ID)
+	} else if change["use_vblk"] == "yes" {
+		// said above
+	} else {
+		d.tl.Infof("disk of VM %s set to emulated IDE: the migrated system was not found to carry the VirtIO disk driver. Its boot is slow on IDE. \"Support VirtIO\" in the VM's advanced settings can be turned on later, once the system carries the driver (the HCI guest tools bring it, where they support the system).", vm.ID)
+	}
+	if coresWas > 0 {
+		d.tl.Infof("VM %s set to %d core(s), the source's number (it had %d while the boot image copied)", vm.ID, o.CPUs, coresWas)
+	}
+	if displayWas != "" {
+		d.tl.Event(trace.Info, "boot.switch-to-disk", fmt.Sprintf("VM %s: display adapter set to Standard VGA (it was Cirrus). With Cirrus, HCI's UEFI firmware leaves a system no memory below 1 MB and some systems do not start", vm.ID),
+			trace.F{"vmid": vm.ID, "display": displayUEFI, "display_was": displayWas})
+	}
+	d.sourceMACs(c, vm, o.MACs, keepBus)
+	// The boot image carries a credential (the new VMs' key): the migrated
+	// system must never see it. Confirmed out of every CD drive before the
+	// system first starts, emptied again if not; else nothing is started.
+	if err := d.imageOut(c, vm, keepBus); err != nil {
+		return err
+	}
+	if o.Disconnect {
+		// Read back: a test copy with a connected card is never started.
+		cfg, err := c.config(vm.ID)
+		if err != nil {
+			return fmt.Errorf("could not confirm that the test VM's network cards are disconnected (%v): it was not started", err)
+		}
+		for k, v := range cfg {
+			if s, ok := v.(string); ok && isSlot(k, "net") && !strings.Contains(s, "connect=off") {
+				return fmt.Errorf("HCI did not disconnect the test VM's network card %s: it was not started. Disconnect it on HCI (the VM's settings), then start the VM there", k)
+			}
+		}
+	}
+	if !start {
+		return nil // started by Start, or left off as the job asks
+	}
+	return d.Start(vm)
+}
+
+// cardConnect returns a network card's setting (model=MAC,key=value,...)
+// with connect on or off.
+func cardConnect(s string, on bool) string {
+	want := "connect=off"
+	if on {
+		want = "connect=on"
+	}
+	parts := strings.Split(s, ",")
+	found := false
+	for i, p := range parts {
+		if strings.HasPrefix(p, "connect=") {
+			parts[i], found = want, true
+		}
+	}
+	if !found {
+		parts = append(parts, want)
+	}
+	return strings.Join(parts, ",")
+}
+
+// imagesInCD: the CD drives (ide/sata/scsi N, media=cdrom) that hold one of
+// hcimig's images. Other images (HCI's tools) are not ours to remove.
+func imagesInCD(cfg Config) []string {
+	var out []string
+	for k, v := range cfg {
+		s, ok := v.(string)
+		if !ok || !strings.Contains(s, "media=cdrom") || strings.HasPrefix(s, "none") || !strings.Contains(s, "hcimig-") {
+			continue
+		}
+		bus := strings.TrimRight(k, "0123456789")
+		if bus != k && (bus == "ide" || bus == "sata" || bus == "scsi") {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// imageOut reads the VM's settings back and empties any CD drive that
+// still holds an hcimig image (addendum rule 6, round 11).
+func (d *driver) imageOut(c *Client, vm *dest.VM, keepBus string) error {
+	for try := 0; try < 2; try++ {
+		cfg, err := c.config(vm.ID)
+		if err != nil {
+			return fmt.Errorf("could not confirm that the hcimig boot image is out of the VM's CD drive (%v): the VM was not started; try the cutover again", err)
+		}
+		left := imagesInCD(cfg)
+		if len(left) == 0 {
+			return nil
+		}
+		ch := map[string]string{"use_vblk": keepBus}
+		for _, k := range left {
+			ch[k] = "none,media=cdrom"
+		}
+		d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("the hcimig boot image was still in the VM's CD drive (%s): emptied before the system starts", strings.Join(left, ", ")), trace.F{"vmid": vm.ID, "drives": left})
+		if err := c.edit(vm.ID, ch); err != nil {
+			return fmt.Errorf("emptying the VM's CD drive: %v (the VM was not started)", err)
+		}
+	}
+	if left := func() []string { cfg, _ := c.config(vm.ID); return imagesInCD(cfg) }(); len(left) > 0 {
+		return fmt.Errorf("the hcimig boot image stays in the VM's CD drive (%s) after emptying it twice: the VM was not started. Remove the image from the VM's CD drive on HCI, then start the cutover again", strings.Join(left, ", "))
+	}
+	return nil
+}
+
+// sourceMACs gives the powered-off VM's network cards the source's MAC
+// addresses (a job that keeps them), in an edit of its own after the one
+// that switched the VM to its disk, so that edit stays what it always was.
+// Should HCI refuse the addresses, the record says what to set by hand:
+// a VM that starts with other addresses can be corrected, a cutover that
+// stops at this point cannot go on.
+func (d *driver) sourceMACs(c *Client, vm *dest.VM, want []string, keepBus string) {
+	if len(want) == 0 {
+		return
+	}
+	cfg, err := c.config(vm.ID)
+	var macs map[string]string
+	var said []string
+	if err == nil {
+		if macs, said = macChanges(cfg, want); len(macs) == 0 {
+			return // the cards have them already (a VM created with them)
+		}
+		// With the disk type named: see BootDisk's read-back.
+		macs["use_vblk"] = keepBus
+		err = c.edit(vm.ID, macs)
+	}
+	if err != nil {
+		d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("HCI did not accept the source's MAC addresses for the new VM (%v): the VM keeps the addresses HCI gave it. "+
+			"The copied system was adapted for the source's addresses: set them on HCI before you use the VM (edit the VM, network card, MAC address): %s", err, strings.Join(wantedMACs(want, said), "; ")),
+			trace.F{"vmid": vm.ID, "macs": want, "error": err.Error()})
+		return
+	}
+	d.tl.Infof("network cards of VM %s given the source's MAC addresses (%s)", vm.ID, strings.Join(said, "; "))
+}
+
+// wantedMACs is said when there is something, else the bare list.
+func wantedMACs(want, said []string) []string {
+	if len(said) > 0 {
+		return said
+	}
+	var out []string
+	for i, w := range want {
+		if w != "" {
+			out = append(out, fmt.Sprintf("card %d: %s", i+1, strings.ToUpper(w)))
+		}
+	}
+	return out
+}
+
+// Reimage restarts the VM from the manager's current boot image
+// (dest.Reimager): the image is uploaded when HCI does not have it, the VM
+// is powered off (it runs the boot image, which keeps nothing in memory
+// that is not on its disks or with the manager), its CD drive is given the
+// image and it is started again. The calls are the ones that create and
+// start a new VM and that put the image into an HCI source VM.
+func (d *driver) Reimage(vm *dest.VM) error {
+	c, err := d.client()
+	if err != nil {
+		return err
+	}
+	st, err := c.pickStorage(d.p["storage"])
+	if err != nil {
+		return err
+	}
+	iso, err := d.isoRef(c, st, true)
+	if err != nil {
+		return err
+	}
+	sp := d.tl.Step("provision.reimage", trace.F{"vmid": vm.ID, "iso": iso})
+	if err := c.PowerOff(vm.ID, 3*time.Minute); err != nil {
+		return sp.End(fmt.Errorf("powering off: %v", err))
+	}
+	// With the settings the boot image runs with, named: a VM that was
+	// already switched to a Windows guest type shows "Support VirtIO" as
+	// off (see BootDisk), and an edit that sends that back puts its disks
+	// on IDE, where the image copies slowly and sees three disks.
+	if err := c.setCDAndBoot(vm.ID, "ide2", iso, "dc", map[string]string{"ostype": copyOSType, "use_vblk": "yes"}); err != nil {
+		return sp.End(fmt.Errorf("putting the current boot image into the CD drive: %v (the VM is powered off: start it on HCI, or try again)", err))
+	}
+	// A UEFI VM with one core does not start the image (dest.MinCopyCoresUEFI):
+	// a VM made before that was known, or one already switched to its
+	// system's own number. BootDisk sets the system's number again.
+	if cfg, cerr := c.config(vm.ID); cerr == nil && cfg.UEFI() {
+		// Made with the Cirrus display (before 2026-12-06, or by hand):
+		// Standard VGA, with which the image starts whatever the core count.
+		if ch := uefiDisplay(cfg); ch != nil {
+			if err := c.edit(vm.ID, ch); err != nil {
+				d.tl.Event(trace.Warn, "provision.reimage", fmt.Sprintf("VM %s: its display adapter could not be set to Standard VGA (%v). It stays Cirrus; the boot image then needs two cores to start, which it gets", vm.ID, err),
+					trace.F{"vmid": vm.ID, "error": err.Error()})
+			} else {
+				d.tl.Event(trace.Info, "provision.reimage", fmt.Sprintf("VM %s: display adapter set to Standard VGA (it was Cirrus). With Cirrus, HCI's UEFI firmware leaves no memory below 1 MB", vm.ID),
+					trace.F{"vmid": vm.ID, "display": displayUEFI, "display_was": displayBIOS})
+			}
+		}
+		if s, ok := scalar(cfg["cores"]); ok {
+			if n, _ := strconv.Atoi(s); n > 0 && n < dest.MinCopyCoresUEFI {
+				if err := c.edit(vm.ID, map[string]string{"cores": fmt.Sprint(dest.MinCopyCoresUEFI)}); err != nil {
+					return sp.End(fmt.Errorf("giving the VM %d cores for the boot image (with UEFI firmware and one core it does not start on HCI): %v", dest.MinCopyCoresUEFI, err))
+				}
+				d.tl.Event(trace.Info, "provision.reimage", fmt.Sprintf("VM %s given %d cores while the boot image runs (it had %d; with UEFI firmware and one core the image does not start on HCI). It gets the source's number at the switch to its own disk", vm.ID, dest.MinCopyCoresUEFI, n),
+					trace.F{"vmid": vm.ID, "copy_cores": dest.MinCopyCoresUEFI, "cores": n})
+			}
+		}
+	}
+	if err := c.PowerOn(vm.ID, 3*time.Minute); err != nil {
+		return sp.End(fmt.Errorf("starting: %v (the VM has the current boot image in its CD drive: start it on HCI, or try again)", err))
+	}
+	return sp.End(nil)
+}
+
+// macChanges is the edit that gives the VM's network cards the addresses
+// in want (by card; "" = keep), worked out from the VM's present settings,
+// and what it changes in words. A card that has the address already, a
+// card the VM does not have and an address that is not one are left out.
+func macChanges(cfg Config, want []string) (map[string]string, []string) {
+	ch := map[string]string{}
+	var said []string
+	for i, w := range want {
+		hw, err := net.ParseMAC(w)
+		if w == "" || err != nil || len(hw) != 6 {
+			continue
+		}
+		k := fmt.Sprintf("net%d", i)
+		cur, _ := cfg[k].(string)
+		eq := strings.Index(cur, "=")
+		if eq < 0 {
+			continue
+		}
+		old, tail := cur[eq+1:], ""
+		if j := strings.Index(old, ","); j >= 0 {
+			old, tail = old[:j], old[j:]
+		}
+		mac := strings.ToUpper(hw.String())
+		if strings.EqualFold(old, mac) {
+			continue
+		}
+		ch[k] = cur[:eq+1] + mac + tail
+		ch["ip_"+k] = k + "=" + mac + ",ip=,mask=,gateway=,dns1=,dns2="
+		ch["ip6_"+k] = k + "=" + mac + ",ipv6=,prefixlen=,gateway=,dns1=,dns2="
+		said = append(said, fmt.Sprintf("card %d: %s instead of %s", i+1, mac, old))
+	}
+	return ch, said
+}
+
+// Power says whether the VM runs, in HCI's words ("running", "stopped")
+// (dest.PowerReporter).
+// Remove powers off and deletes a new VM the manager created (dest.Remover).
+// It may hold a copy, and a person's choice can be a mistake: it goes to
+// HCI's Recycle Bin, as SCP's driver sends its VMs to SCP's.
+func (d *driver) Remove(vm *dest.VM) error {
+	c, err := d.client()
+	if err != nil {
+		return err
+	}
+	sp := d.tl.Step("provision.remove", trace.F{"vmid": vm.ID})
+	if err := c.PowerOff(vm.ID, 3*time.Minute); err != nil {
+		return sp.End(fmt.Errorf("powering off: %v", err))
+	}
+	return sp.End(c.Recycle(vm.ID))
+}
+
+// RemovedNote: where HCI keeps what Remove took away (dest.RemovalNoter).
+func (d *driver) RemovedNote() string {
+	return "HCI keeps it in its Recycle Bin (Settings, Recycle Bin), where it can be restored until HCI empties the bin; its disks take their space on the datastore until then"
+}
+
+// RemoveHalfMade deletes a VM whose creation failed half way, with its
+// disks (dest.HalfMadeRemover). HCI's list of VMs says whether the id is
+// still there and what it is called: one that is gone is left alone, one
+// with another name is refused.
+func (d *driver) RemoveHalfMade(id, name string) (bool, error) {
+	c, err := d.client()
+	if err != nil {
+		return false, err
+	}
+	vms, err := c.ListVMs()
+	if err != nil {
+		return false, fmt.Errorf("cannot tell whether VM %s is still on HCI: %v", id, err)
+	}
+	var found *VMBrief
+	for i := range vms {
+		if vms[i].ID == id {
+			found = &vms[i]
+		}
+	}
+	if found == nil {
+		return true, nil
+	}
+	if found.Name != name {
+		return false, fmt.Errorf("the VM with id %s on HCI is called %q, not %q: hcimig does not delete it. Look at it in HCI", id, found.Name, name)
+	}
+	sp := d.tl.Step("provision.remove", trace.F{"vmid": id, "half_made": true})
+	if err := c.PowerOff(id, 3*time.Minute); err != nil {
+		return false, sp.End(fmt.Errorf("powering off: %v", err))
+	}
+	return false, sp.End(c.Delete(id))
+}
+
+func (d *driver) Power(vm *dest.VM) (string, error) {
+	c, err := d.client()
+	if err != nil {
+		return "", err
+	}
+	return c.Status(vm.ID)
+}
+
+// Start powers the VM on and waits until HCI shows it running
+// (dest.Starter).
+func (d *driver) Start(vm *dest.VM) error {
+	c, err := d.client()
+	if err != nil {
+		return err
+	}
+	sp := d.tl.Step("power.dest-on", trace.F{"vmid": vm.ID})
+	if s, _ := c.Status(vm.ID); s == "running" || strings.HasPrefix(s, "running/") {
+		return sp.End(nil) // a second try after a start that did go through
+	}
+	if err := c.power(vm.ID, "start"); err != nil {
+		return sp.End(err)
+	}
+	return sp.End(c.waitStatus(vm.ID, "running", 3*time.Minute))
+}
+
+// ---------------------------------------------------------------------------
+// For the console: what can be chosen on this HCI.
+
+// Options lists the choices offered when a destination is set up.
+type Options struct {
+	Version  string   `json:"version"`
+	Storages []Choice `json:"storages"`
+	Networks []string `json:"networks"` // edges ("Edge", "Edge/port group"), then virtual switches
+	Switches []string `json:"switches"` // the virtual switches among Networks, for grouping in a picker
+	ISOs     []string `json:"isos"`
+}
+
+// Choice is a datastore.
+type Choice struct {
+	Name   string `json:"name"`
+	FreeGB int64  `json:"free_gb"`
+	Shared bool   `json:"shared"`
+	// Kind: "virtual" (aSAN: the one "automatic" picks), or "local",
+	// "iscsi", "fc", "nfs": used only when chosen.
+	Kind string `json:"kind"`
+	// Policies are the storage policies of this datastore (how many copies
+	// of a disk are kept: "2_replica", "3_replica", ...); Policy is the one
+	// new VMs get when the destination names none.
+	Policies []string `json:"policies,omitempty"`
+	Policy   string   `json:"policy,omitempty"`
+}
+
+// Version returns the HCI release, e.g. "6.12.0".
+func (c *Client) Version() string {
+	var v struct {
+		Version string `json:"version"`
+	}
+	c.call("GET", "/vapi/json/version", nil, &v)
+	return v.Version
+}
+
+// Options reads datastores, networks and usable ISO images.
+func (c *Client) Options() (*Options, error) {
+	o := &Options{Version: c.Version()}
+	st, err := c.storages()
+	if err != nil {
+		return nil, err
+	}
+	shared := ""
+	var best float64
+	for _, s := range st {
+		ch := Choice{Name: s.Name, FreeGB: int64(s.Free) >> 30, Shared: s.Shared == 1, Kind: s.kind()}
+		// The policies of each datastore, for the console's picker (a site
+		// with very many datastores gets them for the first twelve).
+		if len(o.Storages) < 12 {
+			ps := c.policies(s.ID)
+			def := pickPolicy(ps, "")
+			for _, p := range ps {
+				ch.Policies = append(ch.Policies, p.Name)
+				if p.ID == def {
+					ch.Policy = p.Name
+				}
+			}
+		}
+		o.Storages = append(o.Storages, ch)
+		if s.virtual() && s.Free > best {
+			shared, best = s.ID, s.Free
+		}
+	}
+	var ev struct {
+		List []struct{ ID, Name string } `json:"evswitches"`
+	}
+	var vg struct {
+		List []struct {
+			Name    string `json:"name"`
+			EvsID   string `json:"evs_id"`
+			Default int    `json:"default"`
+		} `json:"vlan_groups"`
+	}
+	c.call("GET", "/vapi/extjs/network/v1.0/evswitches", nil, &ev)
+	c.call("GET", "/vapi/extjs/network/v1.1/vlan-groups", nil, &vg)
+	for _, e := range ev.List {
+		for _, g := range vg.List {
+			if g.EvsID != e.ID {
+				continue
+			}
+			if g.Default == 1 {
+				o.Networks = append(o.Networks, e.Name)
+			} else {
+				o.Networks = append(o.Networks, e.Name+"/"+g.Name)
+			}
+		}
+	}
+	sort.Strings(o.Networks)
+	// Virtual switches after the edges, by the name people see. Two switches
+	// with the same visible name are listed by their full names.
+	if sw, err := c.switches(); err == nil {
+		seen := map[string]int{}
+		for _, s := range sw {
+			seen[strings.ToLower(switchLabel(s.Name))]++
+		}
+		var names []string
+		for _, s := range sw {
+			n := switchLabel(s.Name)
+			if seen[strings.ToLower(n)] > 1 {
+				n = s.Name
+			}
+			names = append(names, n)
+		}
+		sort.Slice(names, func(i, j int) bool { return strings.ToLower(names[i]) < strings.ToLower(names[j]) })
+		o.Switches = names
+		o.Networks = append(o.Networks, names...)
+	}
+	if shared != "" {
+		var stores []struct {
+			Access int `json:"access"`
+			ISOs   []struct {
+				Name string `json:"name"`
+			} `json:"isos"`
+		}
+		c.call("GET", "/vapi/json/vtpstorage/isolist", url.Values{"vm_storeid": {shared}}, &stores)
+		for _, s := range stores {
+			if s.Access != 1 {
+				continue
+			}
+			for _, i := range s.ISOs {
+				o.ISOs = append(o.ISOs, i.Name)
+			}
+		}
+		sort.Strings(o.ISOs)
+	}
+	return o, nil
+}

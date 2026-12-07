@@ -1,0 +1,3 @@
+# Mismatches on the manager's side, reported and not yet closed. contract.js
+# prints them as OPEN and does not fail on them; when one is no longer seen
+# it says so, and the line goes. One pattern per line (* matches anything).

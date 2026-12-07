@@ -1,0 +1,280 @@
+package collector
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"hcimig/internal/trace"
+)
+
+type fakeProc struct {
+	exit    chan error
+	stopped chan struct{}
+	once    sync.Once
+	last    string
+	hold    bool // told to stop, it ends only when the test lets it (a reader that cleans up first)
+}
+
+func (p *fakeProc) Wait() error { return <-p.exit }
+func (p *fakeProc) Stop() {
+	p.once.Do(func() {
+		close(p.stopped)
+		if !p.hold {
+			p.exit <- errors.New("signal: interrupt")
+		}
+	})
+}
+func (p *fakeProc) LastLine() string { return p.last }
+
+type fakeStarter struct {
+	mu    sync.Mutex
+	specs []ChildSpec
+	procs []*fakeProc
+	times []time.Time
+	fail  bool
+	hold  bool
+}
+
+func (f *fakeStarter) start(c ChildSpec) (Proc, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.specs = append(f.specs, c)
+	f.times = append(f.times, time.Now())
+	if f.fail {
+		return nil, errors.New("exec format error")
+	}
+	p := &fakeProc{exit: make(chan error, 1), stopped: make(chan struct{}), last: "vSphere https://vc: login failed", hold: f.hold}
+	f.procs = append(f.procs, p)
+	return p, nil
+}
+
+func (f *fakeStarter) n() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.specs)
+}
+
+func (f *fakeStarter) proc(i int) *fakeProc {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.procs[i]
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+const pw = "Sup3r-Secret-vSphere-pw!"
+
+func newSup(t *testing.T, fs *fakeStarter) (*Supervisor, *syncBuf, *trace.Logger) {
+	mirror := &syncBuf{b: &bytes.Buffer{}}
+	tl := trace.New(trace.Options{Node: "hcimig-collector-ab12", Role: "collector", Stderr: mirror})
+	s := &Supervisor{Exe: "/usr/bin/hcimig", Manager: "https://mgr:8443#sha256=ab", Enroll: "enroll-secret-xyz", Self: "hcimig-collector-ab12",
+		Start: fs.start, Trace: tl, BackoffMin: 10 * time.Millisecond, BackoffMax: 40 * time.Millisecond, StableAfter: time.Hour}
+	return s, mirror, tl
+}
+
+type syncBuf struct {
+	mu sync.Mutex
+	b  *bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Write(p) }
+
+// String reads under the same lock: the logger still writes while the test looks.
+func (s *syncBuf) String() string { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+
+func TestAttachSuperviseDetach(t *testing.T) {
+	t.Setenv("VSPHERE_PASS", "should-not-be-passed-on")
+	fs := &fakeStarter{}
+	s, mirror, tl := newSup(t, fs)
+	a := Attach{Connection: "vc1", URL: "https://vc.lab", Thumbprint: "AB:CD", User: "administrator@vsphere.local", Password: pw, VM: "vm-42", Name: "web01", EnableCBT: true}
+	if err := s.Attach(a); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "start", func() bool { st := s.Status(); return len(st.VMs) == 1 && st.VMs[0].Running })
+	sp := fs.specs[0]
+	want := []string{"agent", "--vsphere", "https://vc.lab", "--vm", "vm-42", "--vsphere-cred-stdin", "--manager", "https://mgr:8443#sha256=ab", "--no-log-spool",
+		"--vsphere-thumbprint", "AB:CD", "--name", "web01", "--via-collector", "hcimig-collector-ab12", "--enable-cbt"}
+	if strings.Join(sp.Args, " ") != strings.Join(want, " ") {
+		t.Fatalf("args\n got %q\nwant %q", sp.Args, want)
+	}
+	if string(sp.Stdin) != a.User+"\n"+pw+"\n" {
+		t.Fatalf("stdin %q", sp.Stdin)
+	}
+	enroll := false
+	for _, kv := range sp.Env {
+		if strings.HasPrefix(kv, "VSPHERE_PASS=") {
+			t.Errorf("environment passes on %s", kv)
+		}
+		if kv == "HCIMIG_ENROLL=enroll-secret-xyz" {
+			enroll = true
+		}
+	}
+	if !enroll {
+		t.Error("child gets no enrollment secret")
+	}
+
+	// Attaching again keeps the one child.
+	if err := s.Attach(a); err != nil || fs.n() != 1 {
+		t.Fatalf("second attach started another child (%d)", fs.n())
+	}
+
+	// The child ends by itself: it is started again after a pause and the
+	// error is reported.
+	fs.proc(0).exit <- errors.New("exit status 1")
+	waitFor(t, "restart", func() bool { return fs.n() == 2 })
+	waitFor(t, "running again", func() bool { st := s.Status(); return st.VMs[0].Running })
+	st := s.Status()
+	if st.VMs[0].Restarts != 1 || st.VMs[0].Error != "" || !strings.Contains(st.VMs[0].LastError, "exit status 1: vSphere https://vc: login failed") || !st.Collector {
+		t.Fatalf("status after restart: %+v", st)
+	}
+
+	// Detach stops it and nothing restarts.
+	s.Detach("vc1", "vm-42")
+	select {
+	case <-fs.proc(1).stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("child not stopped")
+	}
+	time.Sleep(60 * time.Millisecond)
+	if fs.n() != 2 || len(s.Status().VMs) != 0 {
+		t.Fatalf("after detach: %d starts, status %+v", fs.n(), s.Status())
+	}
+
+	// The password is nowhere: not in any argument, environment entry,
+	// event or line of the stderr mirror.
+	for _, sp := range fs.specs {
+		for _, x := range append(append([]string{}, sp.Args...), sp.Env...) {
+			if strings.Contains(x, pw) {
+				t.Errorf("password in argv/env: %q", x)
+			}
+		}
+	}
+	for _, e := range tl.Recent(1000) {
+		b, _ := json.Marshal(e)
+		if strings.Contains(string(b), pw) {
+			t.Errorf("password in event %s", b)
+		}
+	}
+	if strings.Contains(mirror.String(), pw) {
+		t.Errorf("password in stderr mirror")
+	}
+	if !strings.Contains(mirror.String(), "reading VM web01") {
+		t.Errorf("mirror lacks the attach step:\n%s", mirror.String())
+	}
+}
+
+func TestRestartBackoffGrows(t *testing.T) {
+	fs := &fakeStarter{fail: true}
+	s, _, _ := newSup(t, fs)
+	s.Attach(Attach{Connection: "c", URL: "https://vc", User: "u", Password: pw, VM: "vm-1"})
+	waitFor(t, "five attempts", func() bool { return fs.n() >= 5 })
+	s.Detach("", "")
+	fs.mu.Lock()
+	ts := append([]time.Time(nil), fs.times...)
+	fs.mu.Unlock()
+	g1, g2, g4 := ts[1].Sub(ts[0]), ts[2].Sub(ts[1]), ts[4].Sub(ts[3])
+	if g1 < 10*time.Millisecond || g2 < 19*time.Millisecond || g4 < 39*time.Millisecond || g4 > 400*time.Millisecond {
+		t.Fatalf("pauses %v %v %v: want 10ms, 20ms, ... capped at 40ms", g1, g2, g4)
+	}
+	n := fs.n()
+	time.Sleep(100 * time.Millisecond)
+	if fs.n() != n {
+		t.Fatal("restarted after detach")
+	}
+}
+
+// A reader told to stop still runs until its process has ended (it gives
+// back its checkpoint or snapshot first): Running counts it until then, so
+// a host agent that stops or removes itself really waits for its readers.
+func TestReadersToldToStopCountUntilTheyEnded(t *testing.T) {
+	fs := &fakeStarter{hold: true}
+	s, _, _ := newSup(t, fs)
+	for _, vm := range []string{"vm-1", "vm-2"} {
+		s.Attach(Attach{Connection: "c", URL: "https://vc", User: "u", Password: pw, VM: vm})
+	}
+	waitFor(t, "two running", func() bool { return s.Running() == 2 })
+	s.Detach("", "")
+	for i := 0; i < 2; i++ {
+		<-fs.proc(i).stopped
+	}
+	if len(s.Status().VMs) != 0 {
+		t.Fatal("detached VMs are still listed")
+	}
+	if n := s.Running(); n != 2 {
+		t.Fatalf("Running() = %d right after the readers were told to stop; both still clean up", n)
+	}
+	fs.proc(0).exit <- errors.New("signal: interrupt")
+	waitFor(t, "one left", func() bool { return s.Running() == 1 })
+	fs.proc(1).exit <- errors.New("signal: interrupt")
+	waitFor(t, "none left", func() bool { return s.Running() == 0 })
+	if fs.n() != 2 {
+		t.Fatalf("%d starts; a reader told to stop was started again", fs.n())
+	}
+}
+
+func TestDetachAllAndBadAttach(t *testing.T) {
+	fs := &fakeStarter{}
+	s, _, _ := newSup(t, fs)
+	if err := s.Attach(Attach{URL: "https://vc", User: "u", VM: "vm-1"}); err == nil {
+		t.Fatal("attach without a password accepted")
+	}
+	for _, vm := range []string{"vm-1", "vm-2", "vm-3"} {
+		s.Attach(Attach{Connection: "c", URL: "https://vc", User: "u", Password: pw, VM: vm})
+	}
+	waitFor(t, "three running", func() bool {
+		n := 0
+		for _, v := range s.Status().VMs {
+			if v.Running {
+				n++
+			}
+		}
+		return n == 3
+	})
+	s.Detach("", "")
+	for i := 0; i < 3; i++ {
+		select {
+		case <-fs.proc(i).stopped:
+		case <-time.After(time.Second):
+			t.Fatalf("child %d not stopped", i)
+		}
+	}
+	if len(s.Status().VMs) != 0 {
+		t.Fatal("status not empty")
+	}
+}
+
+func TestHypervAttachNeedsNoLogin(t *testing.T) {
+	fs := &fakeStarter{}
+	s, _, _ := newSup(t, fs)
+	s.Self = "HV-BKK-01"
+	if err := s.Attach(Attach{Kind: "hyperv", Connection: "HV-BKK-01", VM: "6f1c2a1e-0d6b-4d1e-9a51-1f2e3d4c5b6a", Name: "erp-hv"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Attach(Attach{Kind: "nope", VM: "x"}); err == nil {
+		t.Fatal("unknown kind accepted")
+	}
+	waitFor(t, "start", func() bool { st := s.Status(); return len(st.VMs) == 1 && st.VMs[0].Running })
+	sp := fs.specs[0]
+	want := "agent --hyperv --vm 6f1c2a1e-0d6b-4d1e-9a51-1f2e3d4c5b6a --manager https://mgr:8443#sha256=ab --stop-on-stdin --name erp-hv --via-collector HV-BKK-01"
+	if strings.Join(sp.Args, " ") != want {
+		t.Fatalf("args %q", sp.Args)
+	}
+	if !sp.StopViaStdin || len(sp.Stdin) != 0 {
+		t.Fatalf("hyperv child: stop via stdin %v, stdin %q", sp.StopViaStdin, sp.Stdin)
+	}
+	s.Detach("", "")
+}

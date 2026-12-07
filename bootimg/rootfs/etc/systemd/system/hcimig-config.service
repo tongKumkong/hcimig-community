@@ -1,0 +1,14 @@
+[Unit]
+Description=hcimig: read configuration from the boot medium and kernel command line
+DefaultDependencies=no
+After=systemd-udev-settle.service systemd-udevd.service local-fs.target
+Before=systemd-networkd.service network-pre.target hcimig-receiver.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/hcimig/load-config
+
+[Install]
+WantedBy=multi-user.target

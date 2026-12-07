@@ -1,0 +1,14 @@
+#!/bin/bash
+# Started by hcimig-collector.service when this machine was booted as
+# COLLECTOR: a helper at the VMware site. It reads no disk of its own and
+# writes nothing; it waits for the manager to tell it which VMs to read.
+cfg=/run/hcimig/config.json
+mgr=$(jq -r '.manager // empty' "$cfg" 2>/dev/null)
+enr=$(jq -r '.enroll // empty' "$cfg" 2>/dev/null)
+if [ -z "$mgr" ]; then
+  echo "collector: no manager address is set. On the console press 3 to enter it."
+  sleep 30; exit 1
+fi
+export HCIMIG_ENROLL="$enr"
+# --config gives it its name (set by the manager that built this ISO).
+exec /usr/bin/hcimig collector --manager "$mgr" --config "$cfg"

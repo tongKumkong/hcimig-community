@@ -1,0 +1,10 @@
+[Match]
+Name=en* eth*
+
+[Network]
+DHCP=yes
+LinkLocalAddressing=ipv6
+
+[DHCPv4]
+# Every VM boots the same image: identify by MAC, never by machine-id.
+ClientIdentifier=mac

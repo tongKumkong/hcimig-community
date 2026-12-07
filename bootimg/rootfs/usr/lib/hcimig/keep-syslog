@@ -1,0 +1,28 @@
+#!/bin/bash
+# keep-syslog: copy this manager's system log (kernel, network, disks, start
+# and stop of services, the manager's own lines) to its data disk, so that it
+# can be read after a restart: the machine runs from memory and its journal
+# is gone when it powers off. Started by run-manager once the data disk is
+# mounted. Plain text, at most four files of 8 MiB. The manager puts the end
+# of it into its diagnostics file.
+d=${HCIMIG_SYSLOG_DIR:-/var/lib/hcimig/system-log}
+mkdir -p "$d" && chmod 700 "$d" || exit 0
+f=$d/system.log
+max=${HCIMIG_SYSLOG_MAX:-8388608}
+rotate() {
+  [ "$(stat -c %s "$f" 2>/dev/null || echo 0)" -lt "$max" ] && return
+  mv -f "$f.2" "$f.3" 2>/dev/null; mv -f "$f.1" "$f.2" 2>/dev/null; mv -f "$f" "$f.1"
+}
+# Settings given on the kernel command line can be secrets, and the kernel
+# prints its command line.
+mask() { sed -u -E 's/(hcimig\.(enroll|admin_token|token|secret)=)[^ ]+/\1***/g'; }
+rotate
+echo "==== $(date -u +%Y-%m-%dT%H:%M:%SZ) start of hcimig $(cat /etc/hcimig-version 2>/dev/null) on kernel $(uname -r)" >> "$f"
+n=0
+# The cursor file lives in memory: after a restart of this service in the
+# same run of the machine it goes on where it stopped; after a restart of
+# the machine the journal is new anyway.
+${HCIMIG_SYSLOG_SOURCE:-journalctl -b -f -n all -o short-iso --no-pager --cursor-file=/run/hcimig/syslog.cursor} 2>/dev/null | mask | while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$f"
+  n=$((n + 1)); [ $((n % 200)) = 0 ] && rotate
+done

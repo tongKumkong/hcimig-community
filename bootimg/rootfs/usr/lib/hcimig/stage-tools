@@ -1,0 +1,50 @@
+#!/bin/bash
+# stage-tools: keep a copy of the platform's guest tools image for the guest
+# adaptation.
+#
+# The platform puts its tools image into a second CD drive of this VM when
+# the manager asks for it (HCI: "load vmTools"), and takes it out again by
+# itself some time later (HCI 6.12: gone within half an hour in one run, still
+# there after 97 minutes in another: it cannot be relied on either way).
+# The adaptation runs after the final pass, which can take longer than that.
+# So this watches for the image from the moment the VM is up and copies what
+# the adaptation needs into memory as soon as it is there:
+#   the VirtIO drivers for Windows, the Windows installer of the tools, and
+#   the Linux installer with its packages.
+# Not copied: the kernel-module update pack (ModulesUpdate, 150 MB, not used).
+# About 120 MB. Started by run-receiver; ends after one good copy.
+#
+# HCIMIG_TOOLS_SRC: copy from this directory once and exit (tests).
+# HCIMIG_TOOLS_STAGE: where the copy goes.
+stage=${HCIMIG_TOOLS_STAGE:-/var/lib/hcimig-tools-stage}
+mnt=/mnt/hcimig-tools-cd
+
+copy() { # SRC
+  local src=$1 e n tmp="$stage.tmp"
+  rm -rf "$tmp"; mkdir -p "$tmp" || return 1
+  for e in "$src"/*; do
+    n=${e##*/}
+    case "$n" in ModulesUpdate) continue ;; esac
+    cp -r "$e" "$tmp/" 2>/dev/null || { rm -rf "$tmp"; return 1; }
+  done
+  [ -d "$tmp/viostor" ] || { rm -rf "$tmp"; return 1; }
+  rm -rf "$stage"; mv "$tmp" "$stage" || return 1
+  echo "tools: kept a copy of the platform's tools image for the adaptation ($(du -sm "$stage" 2>/dev/null | cut -f1) MB)"
+}
+
+[ -d "$stage/viostor" ] && exit 0
+if [ -n "${HCIMIG_TOOLS_SRC:-}" ]; then
+  [ -d "$HCIMIG_TOOLS_SRC/viostor" ] && copy "$HCIMIG_TOOLS_SRC"
+  exit $?
+fi
+mkdir -p "$mnt"
+while :; do
+  for d in /dev/sr[0-9]*; do
+    [ -b "$d" ] || continue
+    [ "$(blkid -o value -s LABEL "$d" 2>/dev/null)" = HCIMIG ] && continue   # this image's own medium
+    mount -o ro "$d" "$mnt" 2>/dev/null || continue
+    if [ -d "$mnt/viostor" ] && copy "$mnt"; then umount "$mnt" 2>/dev/null; exit 0; fi
+    umount "$mnt" 2>/dev/null
+  done
+  sleep 5
+done

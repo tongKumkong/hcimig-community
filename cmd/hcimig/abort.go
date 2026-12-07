@@ -1,0 +1,197 @@
+package main
+
+// Stopping a pass on the manager's command ("abort"). The pass ends the way
+// a broken connection ends it: the data connection is closed, the transfer
+// returns, and runPass releases the source exactly as at a normal end
+// (snapshot or checkpoint removed, filesystems thawed, shadow copies
+// released). Nothing is retried. The agent keeps polling and serving
+// commands the whole time: passes run in their own goroutine.
+//
+// Once the guest adaptation of a final pass has begun, the pass is not
+// stopped: the source has sent everything, and interrupting the destination
+// half-way could leave a system that starts on neither side.
+
+import (
+	"errors"
+	"net"
+	"sync"
+	"time"
+)
+
+// errStopped is the error of a pass the operator stopped.
+var errStopped = errors.New("stopped by the operator")
+
+// abortGrace: how long a stopped pass may take to end by itself before the
+// source is released anyway (a read that hangs does not see the closed
+// connection).
+var abortGrace = 20 * time.Second
+
+// openGrace: how long a stopped pass may still be opening its source (a
+// shadow copy, a snapshot or a checkpoint in the making: the platform's
+// call does not take a stop) before the agent is freed without it. Until
+// then nothing new is started on this source: a second shadow copy beside
+// one still being made is what a stop must not cause.
+var openGrace = 10 * time.Minute
+
+// passCtl is the handle of one running pass. All methods accept nil (a pass
+// started without a manager cannot be stopped this way).
+type passCtl struct {
+	job        string
+	pass       int
+	mu         sync.Mutex
+	aborted    bool
+	finalizing bool
+	detached   bool // the pass hung after an abort; it was released and reported without it
+	conn       net.Conn
+	release    func()
+	wake       chan struct{} // closed on abort: interrupts waits
+	done       chan struct{} // closed when the pass goroutine ended
+}
+
+func newPassCtl(job string, pass int) *passCtl {
+	return &passCtl{job: job, pass: pass, wake: make(chan struct{}), done: make(chan struct{})}
+}
+
+func (p *passCtl) stopped() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.aborted
+}
+
+// setConn remembers the data connection (nil: none now). It says false when
+// the pass was stopped meanwhile: the caller closes c and ends.
+func (p *passCtl) setConn(c net.Conn) bool {
+	if p == nil {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.aborted && c != nil {
+		return false
+	}
+	p.conn = c
+	return true
+}
+
+// setRelease remembers how to release the opened source. False: the pass
+// was stopped while the source was being opened (release it now).
+func (p *passCtl) setRelease(f func()) bool {
+	if p == nil {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.release = f
+	return !p.aborted
+}
+
+// markFinalizing: the last data is in and the destination adapts the guest
+// from now on; a stop that comes later is refused. False when the pass was
+// stopped just before (the transfer then fails on the closed connection).
+func (p *passCtl) markFinalizing() bool {
+	if p == nil {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.aborted {
+		return false
+	}
+	p.finalizing = true
+	return true
+}
+
+// abort stops the pass: no new connection, the current one closed.
+func (p *passCtl) abort() (bool, string) {
+	p.mu.Lock()
+	if p.finalizing {
+		p.mu.Unlock()
+		return false, "the destination VM is already adapting the guest; that step cannot be interrupted"
+	}
+	if !p.aborted {
+		p.aborted = true
+		close(p.wake)
+	}
+	c := p.conn
+	p.mu.Unlock()
+	if c != nil {
+		c.Close()
+	}
+	return true, ""
+}
+
+// forceRelease runs the source's cleanup when the pass did not end by
+// itself after an abort. The cleanup runs once (runPass guards it).
+func (p *passCtl) forceRelease() bool {
+	p.mu.Lock()
+	f := p.release
+	p.detached = true
+	p.mu.Unlock()
+	if f != nil {
+		f()
+	}
+	return f != nil
+}
+
+// opening: the pass has not registered how to release its source yet, so
+// the source is still being opened and there is nothing to release.
+func (p *passCtl) opening() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.release == nil
+}
+
+// stopOutcome waits for a stopped pass and says how it ended: "ended" (by
+// itself: it released its source and reports itself), "released" (it hung
+// in a read; its source was released here), or "unopened" (it still hung in
+// opening its source after openGrace: there was nothing to release; what
+// the opening still makes is released when it returns, by setRelease).
+// stillOpening is called once when the wait goes on because the source is
+// being opened. A stop used to say "the source was released anyway" 20 s
+// after it was asked while a shadow copy was still being made, with nothing
+// released yet, and the agent took the next copy beside it (the lab,
+// 2026-12-05).
+func stopOutcome(p *passCtl, grace, open time.Duration, stillOpening func()) string {
+	select {
+	case <-p.done:
+		return "ended"
+	case <-time.After(grace):
+	}
+	if p.opening() {
+		if stillOpening != nil {
+			stillOpening()
+		}
+		select {
+		case <-p.done:
+			return "ended"
+		case <-time.After(open):
+		}
+	}
+	if p.forceRelease() {
+		return "released"
+	}
+	return "unopened"
+}
+
+func (p *passCtl) isDetached() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.detached
+}
+
+// sleep waits d; false when the pass was stopped meanwhile.
+func (p *passCtl) sleep(d time.Duration) bool {
+	if p == nil {
+		time.Sleep(d)
+		return true
+	}
+	select {
+	case <-p.wake:
+		return false
+	case <-time.After(d):
+		return true
+	}
+}

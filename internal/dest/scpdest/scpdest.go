@@ -1,0 +1,1199 @@
+// Package scpdest is the destination driver that makes and controls the new
+// VM through Sangfor SCP alone: for a resource pool whose HCI cluster
+// hcimig has no sign-in for. It does what the HCI driver does, step for
+// step, with SCP's calls (tried on SCP 6.12.0):
+//
+//   - Create: the manager's boot image as a private image of the admin
+//     project, distributed to the pool; the VM made by
+//     scp.CreateFromConfig as a Linux VM with VirtIO disks, the boot image
+//     in its first CD drive (CD first) and HCI's tools ISO in a second one,
+//     on classic switches of the admin project. SCP chooses the MAC
+//     addresses.
+//   - BootImage, Start: power on, wait until SCP says running.
+//   - LoadTools: the tools ISO is in the VM from its creation (SCP cannot
+//     add it later); this confirms it.
+//   - BootDisk: power off, scp.SwitchToDisk (every CD drive emptied, disk
+//     first, VirtIO or IDE), then the real guest type (scp.SetOS), the
+//     source's MAC addresses, and a check that no hcimig image is left in a
+//     CD drive.
+//   - Reimage, Remove, Power, ToolsRunning, FreeSpace, RunningNode.
+//
+// The VM stays in the admin project; the manager's hand-over moves it to
+// its tenant, group and networks at the cutover, as on the HCI route.
+//
+// The driver is built by the manager with the SCP connection's shared
+// client (one pacer and one sign-in per SCP), so it is not in dest's
+// registry.
+package scpdest
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"hcimig/internal/dest"
+	"hcimig/internal/scp"
+	"hcimig/internal/trace"
+)
+
+// Timeouts of the steps. Variables so tests can shorten them.
+var (
+	stepTimeout   = 10 * time.Minute
+	createTimeout = 40 * time.Minute // an upload of the boot image included
+	powerWait     = 3 * time.Minute
+	pollEvery     = 3 * time.Second
+	stopAgainWait = 15 * time.Second // between power-off tries that SCP refused
+)
+
+// stopTries: how often a power-off that SCP refuses is asked for.
+const stopTries = 3
+
+// Driver is one SCP destination: a pool, a datastore, a network.
+type Driver struct {
+	c *scp.Client
+	p map[string]string
+	// key identifies the SCP the client talks to (uploads are done once
+	// per SCP, pool and image).
+	key string
+	tl  *trace.Logger
+}
+
+// New builds the driver. Parameters: pool (the resource pool's id),
+// storage (datastore id or name; "" = the virtual datastore (aSAN) with
+// most room; another kind only when named), network (classic switch id or name of the admin project in
+// that pool, for cards without their own), networks (one line per card),
+// group (a VM group id of the admin project, optional). key names the SCP
+// (its address).
+func New(c *scp.Client, key string, p map[string]string) (*Driver, error) {
+	if c == nil {
+		return nil, errors.New("the SCP destination has no SCP client: sign in to the SCP again")
+	}
+	if p["pool"] == "" {
+		return nil, errors.New("the SCP destination needs its resource pool (pool)")
+	}
+	return &Driver{c: c, p: p, key: key}, nil
+}
+
+// vmDesc: the description of every VM this driver makes.
+const vmDesc = "made by hcimig: the new VM of a migration"
+
+func (d *Driver) Manual() bool { return false }
+
+// IDEDisks: an SCP VM is an HCI VM, with HCI's IDE layout (three disks
+// beside the CD drive; dest.IDELimiter). Seen on HCI itself, not checked
+// through SCP.
+func (d *Driver) IDEDisks() int            { return 3 }
+func (d *Driver) SetTrace(l *trace.Logger) { d.tl = l }
+func (d *Driver) pool() string             { return d.p["pool"] }
+func ctxFor(t time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), t)
+}
+
+// ---------------------------------------------------------------------------
+// Where the VM goes
+
+// datastore picks the datastore of the pool named by "storage".
+func (d *Driver) datastore(ctx context.Context) (scp.Datastore, []scp.Datastore, error) {
+	all, err := d.c.Datastores(ctx, d.pool())
+	if err != nil {
+		return scp.Datastore{}, nil, fmt.Errorf("reading the pool's datastores: %v", err)
+	}
+	if len(all) == 0 {
+		return scp.Datastore{}, nil, errors.New("SCP lists no datastore in this resource pool")
+	}
+	want := strings.TrimSpace(d.p["storage"])
+	if want != "" {
+		for _, s := range all {
+			if s.ID == want || strings.EqualFold(s.Name, want) {
+				return s, all, nil
+			}
+		}
+		var names []string
+		for _, s := range all {
+			names = append(names, s.Name)
+		}
+		return scp.Datastore{}, nil, fmt.Errorf("the resource pool has no datastore %q (it has: %s)", want, strings.Join(names, ", "))
+	}
+	// Without a name: the virtual datastore (aSAN) with most room; never an
+	// iSCSI, FC, NFS or local one, which must be named on purpose.
+	var best *scp.Datastore
+	var names []string
+	for i := range all {
+		s := &all[i]
+		names = append(names, s.Name+" ("+s.Type+")")
+		if s.Virtual() && (best == nil || s.FreeMB() > best.FreeMB()) {
+			best = s
+		}
+	}
+	if best == nil {
+		return scp.Datastore{}, nil, fmt.Errorf("the resource pool has no virtual datastore (aSAN), and another kind is used only when the destination names it (it has: %s)", strings.Join(names, ", "))
+	}
+	return *best, all, nil
+}
+
+// policy: the storage policy the destination names for the datastore
+// ("storage_policy": its policy id or name). "" = none named: nothing is
+// sent and SCP takes the datastore's default.
+func (d *Driver) policy(ctx context.Context, ds scp.Datastore) (scp.StoragePolicy, error) {
+	want := strings.TrimSpace(d.p["storage_policy"])
+	if want == "" {
+		return scp.StoragePolicy{}, nil
+	}
+	ps, err := d.c.StoragePolicies(ctx, d.pool(), ds.ID)
+	if err != nil {
+		return scp.StoragePolicy{}, fmt.Errorf("reading the storage policies of datastore %s: %v (SCP lists them from 6.9.0; without the list, clear the destination's storage policy)", ds.Name, err)
+	}
+	var names []string
+	for _, p := range ps {
+		if p.PolicyID == want || p.ID == want || strings.EqualFold(p.Name, want) {
+			if !p.Supported {
+				return scp.StoragePolicy{}, fmt.Errorf("datastore %s does not support storage policy %s: choose another one in the destination", ds.Name, p.Name)
+			}
+			return p, nil
+		}
+		names = append(names, p.Name)
+	}
+	return scp.StoragePolicy{}, fmt.Errorf("datastore %s has no storage policy %q (it has: %s): choose one of them in the destination, or none", ds.Name, orText(d.p["storage_policy_name"], want), orText(strings.Join(names, ", "), "none"))
+}
+
+// copyNet is a classic network a card can be made on: a switch, or an
+// edge's VLAN port group (PortID set).
+type copyNet struct {
+	ID, Name string // the switch or the edge
+	PortID   string
+	PortName string
+}
+
+func (n copyNet) label() string {
+	if n.PortID != "" {
+		return n.Name + "/" + n.PortName
+	}
+	return n.Name
+}
+
+// switches: the classic switches of the admin project in the pool, then
+// its edges' port groups.
+func (d *Driver) switches(ctx context.Context) ([]copyNet, error) {
+	adm, err := d.c.AdminTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sws, err := d.c.ClassicSwitches(ctx, adm.ID, d.pool())
+	if err != nil {
+		return nil, fmt.Errorf("reading the admin project's networks in the pool: %v", err)
+	}
+	var out []copyNet
+	for _, s := range sws {
+		out = append(out, copyNet{ID: s.ID, Name: s.Name})
+	}
+	edges, _ := d.c.Edges(ctx, adm.ID, d.pool()) // none before SCP 6.3.80
+	for _, n := range scp.EdgeNetworks(edges, adm.ID, d.pool()) {
+		out = append(out, copyNet{ID: n.SwitchID, Name: n.SwitchName, PortID: n.PortID, PortName: n.PortName})
+	}
+	return out, nil
+}
+
+// pickSwitch: a switch by id or name, an edge port group by its id or
+// "Edge/port group". An edge by its name alone is not enough: its card
+// needs a port group.
+func pickSwitch(nets []copyNet, want string) (copyNet, error) {
+	want = strings.TrimSpace(want)
+	for _, n := range nets {
+		if n.PortID == "" && (n.ID == want || strings.EqualFold(n.Name, want)) {
+			return n, nil
+		}
+		if n.PortID != "" && (n.PortID == want || strings.EqualFold(n.label(), want)) {
+			return n, nil
+		}
+	}
+	var names []string
+	for _, n := range nets {
+		names = append(names, n.label())
+	}
+	if len(names) == 0 {
+		return copyNet{}, fmt.Errorf("the admin project has no classic network or edge in this resource pool: create one in SCP (Networks, classic network) for the copy")
+	}
+	return copyNet{}, fmt.Errorf("the admin project has no classic network or edge port group %q in this resource pool (it has: %s)", want, strings.Join(names, ", "))
+}
+
+// cards: one switch per card of spec.
+func (d *Driver) cards(ctx context.Context, spec *dest.VMSpec) ([]scp.ConfigCard, error) {
+	nets, err := d.switches(ctx)
+	if err != nil {
+		return nil, err
+	}
+	perCard := strings.Split(d.p["networks"], "\n")
+	var out []scp.ConfigCard
+	for i, n := range spec.NICs {
+		want := ""
+		if i < len(perCard) {
+			want = strings.TrimSpace(perCard[i])
+		}
+		if want == "" {
+			want = d.p["network"]
+		}
+		if strings.TrimSpace(want) == "" {
+			return nil, errors.New("choose the network the new VM connects to while it copies (network: a classic network of the admin project in this resource pool)")
+		}
+		sw, err := pickSwitch(nets, want)
+		if err != nil {
+			return nil, fmt.Errorf("card %d: %v", i+1, err)
+		}
+		// Always an address of SCP's own while the boot image copies: the
+		// source's (NICSpec.MAC) is given at BootDisk, with the VM off.
+		out = append(out, scp.ConfigCard{SwitchID: sw.ID, PortID: sw.PortID, Model: n.Model, Connected: n.Connect})
+	}
+	return out, nil
+}
+
+// Check verifies the datastore, its room and the networks without making
+// anything.
+func (d *Driver) Check(spec *dest.VMSpec) error {
+	ctx, cancel := ctxFor(stepTimeout)
+	defer cancel()
+	ds, _, err := d.datastore(ctx)
+	if err != nil {
+		return err
+	}
+	var need int64
+	for _, mb := range spec.DiskMB {
+		need += mb
+	}
+	if free := ds.FreeMB(); free > 0 && need > free {
+		return fmt.Errorf("datastore %s has %d GB free but the disks need up to %d GB", ds.Name, free>>10, need>>10)
+	}
+	_, err = d.cards(ctx, spec)
+	return err
+}
+
+// Finding is one line of Checkup: what was looked at, what was found, or
+// why it will not work.
+type Finding struct {
+	ID, Title, Detail string
+	Err               error
+}
+
+// Checkup looks at what a new VM needs in this pool without making or
+// changing anything: the datastore and its room, each network the
+// destination names, and whether the boot image is in SCP already. It is
+// what a first machine would otherwise be the first to find out.
+func (d *Driver) Checkup() []Finding {
+	ctx, cancel := ctxFor(stepTimeout)
+	defer cancel()
+	var out []Finding
+	f := Finding{ID: "scp-datastore", Title: "Datastore in the resource pool"}
+	if ds, all, err := d.datastore(ctx); err != nil {
+		f.Err = err
+	} else {
+		how := "named by the destination"
+		if strings.TrimSpace(d.p["storage"]) == "" {
+			how = "chosen automatically: the virtual datastore with most room"
+		}
+		f.Detail = fmt.Sprintf("%s, %d GB free (%s; the pool has %d)", ds.Name, ds.FreeMB()>>10, how, len(all))
+	}
+	out = append(out, f)
+
+	// Only when the destination names one: without it nothing is sent.
+	if strings.TrimSpace(d.p["storage_policy"]) != "" {
+		f = Finding{ID: "scp-policy", Title: "Storage policy of the new VMs' disks"}
+		if ds, _, err := d.datastore(ctx); err != nil {
+			f.Err = errors.New("not looked at: the datastore is not known")
+		} else if p, err := d.policy(ctx, ds); err != nil {
+			f.Err = err
+		} else {
+			f.Detail = fmt.Sprintf("%s on %s", p.Name, ds.Name)
+		}
+		out = append(out, f)
+	}
+
+	f = Finding{ID: "scp-network", Title: "Network of the new VMs while they copy"}
+	if nets, err := d.switches(ctx); err != nil {
+		f.Err = err
+	} else {
+		var wants, labels []string
+		for _, w := range append([]string{d.p["network"]}, strings.Split(d.p["networks"], "\n")...) {
+			if w = strings.TrimSpace(w); w != "" {
+				wants = append(wants, w)
+			}
+		}
+		if len(wants) == 0 {
+			f.Err = errors.New("the destination names no network: choose the network the new VM connects to while it copies (a classic network of the admin project in this resource pool)")
+		}
+		seen := map[string]bool{}
+		for _, w := range wants {
+			sw, err := pickSwitch(nets, w)
+			if err != nil {
+				f.Err = err
+				break
+			}
+			if l := sw.label(); !seen[l] {
+				seen[l] = true
+				labels = append(labels, l)
+			}
+		}
+		if f.Err == nil {
+			f.Detail = fmt.Sprintf("%s (of %d the admin project has in this pool)", strings.Join(labels, ", "), len(nets))
+		}
+	}
+	out = append(out, f)
+	out = append(out, d.room(ctx))
+
+	f = Finding{ID: "scp-image", Title: "Boot image in SCP"}
+	name := ""
+	if site := dest.SiteImage(); site != nil {
+		if img, err := site(); err == nil {
+			name = imageName(img.Name)
+		}
+	}
+	ims, err := d.c.Images(ctx, "")
+	switch {
+	case err != nil:
+		f.Err = fmt.Errorf("SCP did not list its images: %v", err)
+	case strings.TrimSpace(d.p["image"]) != "":
+		// An image a person put into SCP: used as it is, never uploaded,
+		// so one that is missing stops the first VM (its own line id).
+		f.ID = "scp-image-named"
+		if im, err := d.namedImage(ims); err != nil {
+			f.Err = err
+		} else {
+			f.Detail = fmt.Sprintf("%s, an image already in SCP, named by the destination (the manager uploads nothing; after a manager update it must be replaced by hand)", im.Name)
+		}
+	case name == "":
+		f.Detail = "the manager's boot image is not built yet; it is uploaded when the first new VM is made"
+	default:
+		f.Detail = fmt.Sprintf("%s is not in SCP yet: it is uploaded when the first new VM is made (about a minute)", name)
+		for _, im := range ims {
+			if im.Name == name && im.Status == "active" && im.InPool(d.pool()) {
+				f.Detail = fmt.Sprintf("%s is in SCP for this pool", name)
+			}
+		}
+	}
+	return append(out, f)
+}
+
+// Memory this short, or CPU this busy, is said on the room line.
+const (
+	memShort = 0.10 // less than a tenth of the cluster's memory free
+	cpuBusy  = 0.90
+)
+
+// room: the memory and CPU of the pool's cluster as SCP reports them. A
+// short cluster is told, never a block (the manager shows it as a
+// warning): CPU and memory are overcommitted on HCI, and the check does
+// not know how many machines will come.
+func (d *Driver) room(ctx context.Context) Finding {
+	f := Finding{ID: "scp-room", Title: "Memory and CPU of the pool's cluster"}
+	cls, err := d.c.Clusters(ctx)
+	if err != nil {
+		f.Err = fmt.Errorf("SCP did not list its clusters: %v", err)
+		return f
+	}
+	var parts, short []string
+	for _, cl := range cls {
+		if cl.PoolID != d.pool() || cl.MemoryTotalMB <= 0 {
+			continue
+		}
+		free := cl.MemoryTotalMB - cl.MemoryUsedMB
+		if free < 0 {
+			free = 0
+		}
+		name := orText(cl.Name, cl.ID)
+		line := fmt.Sprintf("%s: %.0f of %.0f GB of memory free", name, free/1024, cl.MemoryTotalMB/1024)
+		busy := 0.0
+		if cl.CPUTotalMHz > 0 {
+			busy = cl.CPUUsedMHz / cl.CPUTotalMHz
+			line += fmt.Sprintf(", CPU %.0f%% busy", 100*busy)
+		}
+		parts = append(parts, line)
+		if free < memShort*cl.MemoryTotalMB {
+			short = append(short, fmt.Sprintf("cluster %s has %.0f GB of memory free", name, free/1024))
+		}
+		if busy > cpuBusy {
+			short = append(short, fmt.Sprintf("cluster %s's CPU is %.0f%% busy", name, 100*busy))
+		}
+	}
+	switch {
+	case len(parts) == 0:
+		f.Detail = "SCP reports no memory or CPU figures for this resource pool's cluster"
+	case len(short) > 0:
+		f.Err = fmt.Errorf("%s: new VMs may not start there, or would slow the ones that run (%s)", strings.Join(short, "; "), strings.Join(parts, "; "))
+	default:
+		f.Detail = strings.Join(parts, "; ")
+	}
+	return f
+}
+
+// ---------------------------------------------------------------------------
+// The boot image
+
+var (
+	uploadMu    sync.Mutex
+	uploadLocks = map[string]*sync.Mutex{}
+)
+
+func uploadLock(key string) func() {
+	uploadMu.Lock()
+	l := uploadLocks[key]
+	if l == nil {
+		l = &sync.Mutex{}
+		uploadLocks[key] = l
+	}
+	uploadMu.Unlock()
+	l.Lock()
+	return l.Unlock
+}
+
+// imageName: the SCP image of the manager's boot image. Its name changes
+// whenever the content does (dest.Image).
+func imageName(file string) string { return strings.TrimSuffix(file, ".iso") }
+
+// namedImage: the image the destination names ("image": an SCP image's id
+// or name), which must be an active ISO image of this pool.
+func (d *Driver) namedImage(ims []scp.Image) (scp.Image, error) {
+	want := strings.TrimSpace(d.p["image"])
+	for _, im := range ims {
+		if im.ID != want && !strings.EqualFold(im.Name, want) {
+			continue
+		}
+		switch {
+		case !strings.EqualFold(im.DiskFormat, "ISO"):
+			return scp.Image{}, fmt.Errorf("SCP image %s is not an ISO image: the destination needs this manager's boot image (hcimig ISO) as an ISO image", im.Name)
+		case im.Status != "active":
+			return scp.Image{}, fmt.Errorf("SCP image %s is not ready (status %s)", im.Name, orText(im.Status, "unknown"))
+		case !im.InPool(d.pool()):
+			return scp.Image{}, fmt.Errorf("SCP image %s is not in resource pool %s: add the pool to the image in SCP", im.Name, orText(d.p["pool_name"], d.pool()))
+		}
+		return im, nil
+	}
+	return scp.Image{}, fmt.Errorf("SCP has no image %q: upload this manager's boot image in SCP as an ISO image for the pool, or change the destination so that the manager uploads it", orText(d.p["image_name"], want))
+}
+
+// bootImage returns the manager's boot image as an SCP image in the pool,
+// uploading it (once per SCP, pool and image) when SCP does not have it.
+// A destination that names an image already in SCP gets that one, and
+// nothing is uploaded.
+func (d *Driver) bootImage(ctx context.Context) (scp.Image, error) {
+	if strings.TrimSpace(d.p["image"]) != "" {
+		ims, err := d.c.Images(ctx, "")
+		if err != nil {
+			return scp.Image{}, fmt.Errorf("SCP did not list its images: %v", err)
+		}
+		return d.namedImage(ims)
+	}
+	site := dest.SiteImage()
+	if site == nil {
+		return scp.Image{}, errors.New("the manager's boot image is not available to this driver")
+	}
+	img, err := site()
+	if err != nil {
+		return scp.Image{}, fmt.Errorf("the manager's boot image is not available: %v", err)
+	}
+	spec := scp.ImageSpec{Name: imageName(img.Name), PoolIDs: []string{d.pool()}, Description: imageDesc(d.p["_manager"])}
+	unlock := uploadLock(d.key + "|" + d.pool() + "|" + spec.Name)
+	defer unlock()
+	// Already there? EnsureImage finds it without reading the file.
+	if ims, err := d.c.Images(ctx, ""); err == nil {
+		for _, im := range ims {
+			if im.Name == spec.Name && im.Status == "active" && im.InPool(d.pool()) {
+				return im, nil
+			}
+		}
+	}
+	// SCP's upload is signed over the file's hash, then sent: it needs a
+	// file it can read twice. The image is spooled to a temporary file.
+	sp := d.tl.Step("provision.upload-iso", trace.F{"image": spec.Name, "pool": d.pool(), "bytes": img.Size})
+	f, err := spool(img)
+	if err != nil {
+		return scp.Image{}, sp.End(err)
+	}
+	defer func() { f.Close(); os.Remove(f.Name()) }()
+	st, err := f.Stat()
+	if err != nil {
+		return scp.Image{}, sp.End(err)
+	}
+	im, err := d.c.EnsureImage(ctx, spec, f, st.Size())
+	if err != nil {
+		return scp.Image{}, sp.End(fmt.Errorf("uploading the boot image to SCP: %v", err))
+	}
+	sp.EndMsg(nil, fmt.Sprintf("boot image %s uploaded to SCP and distributed to the resource pool", spec.Name))
+	d.removeOldImages(ctx, im)
+	return im, nil
+}
+
+// PrepareBootImage puts the manager's boot image in SCP for this pool
+// ahead of the first new VM, when a person asks for it (the key renewal's
+// "upload now"). state: "listed" when SCP had it already, "uploaded" when
+// it was sent now.
+func (d *Driver) PrepareBootImage() (name, where, state string, err error) {
+	where = "resource pool " + orText(d.p["pool_name"], d.pool())
+	state = "uploaded"
+	ctx, cancel := ctxFor(createTimeout)
+	defer cancel()
+	if site := dest.SiteImage(); site != nil {
+		if img, e := site(); e == nil {
+			if ims, e := d.c.Images(ctx, ""); e == nil {
+				for _, im := range ims {
+					if im.Name == imageName(img.Name) && im.Status == "active" && im.InPool(d.pool()) {
+						state = "listed"
+					}
+				}
+			}
+		}
+	}
+	im, err := d.bootImage(ctx)
+	if err != nil {
+		return "", where, "", err
+	}
+	return im.Name, where, state, nil
+}
+
+// imageDesc: the boot image's description, with the manager that made it
+// (within SCP's 100 characters).
+func imageDesc(manager string) string {
+	if manager == "" {
+		return "hcimig boot image: new VMs start from it while they copy."
+	}
+	return "hcimig boot image of manager " + manager + ": new VMs start from it while they copy."
+}
+
+// removeOldImages deletes this manager's older boot images in the pool once
+// a new one is up (one per release, about 190 MB each): only images whose
+// description names this manager, never another manager's, and never one
+// still in a CD drive of a VM hcimig made in the pool (a VM still copying
+// boots from it again after a restart). Done once per new image; what
+// fails is said and left.
+func (d *Driver) removeOldImages(ctx context.Context, cur scp.Image) {
+	mgr := d.p["_manager"]
+	if mgr == "" {
+		return
+	}
+	ims, err := d.c.Images(ctx, "")
+	if err != nil {
+		d.tl.Infof("older boot images not checked: %v", err)
+		return
+	}
+	var old []scp.Image
+	for _, im := range ims {
+		if im.ID != cur.ID && strings.HasPrefix(im.Name, "hcimig-site-") && im.InPool(d.pool()) && im.Description == imageDesc(mgr) {
+			old = append(old, im)
+		}
+	}
+	if len(old) == 0 {
+		return
+	}
+	// What hcimig's VMs in the pool still hold: SCP's list does not carry
+	// the CD drives, so only the VMs hcimig made are read one by one.
+	used := map[string]bool{}
+	srvs, err := d.c.Servers(ctx, d.pool(), "")
+	if err != nil {
+		d.tl.Infof("older boot images kept: the pool's VMs could not be read: %v", err)
+		return
+	}
+	for _, s := range srvs {
+		if !strings.HasPrefix(s.Description, vmDesc) {
+			continue
+		}
+		full, err := d.c.Server(ctx, s.ID)
+		if err != nil {
+			d.tl.Infof("older boot images kept: VM %s could not be read: %v", s.Name, err)
+			return
+		}
+		for _, cd := range full.CDs {
+			used[cd.ImageID] = true
+		}
+	}
+	for _, im := range old {
+		if used[im.ID] {
+			d.tl.Infof("older boot image %s kept: a VM still has it in a CD drive", im.Name)
+			continue
+		}
+		if err := d.c.DeleteImage(ctx, im.ID); err != nil {
+			d.tl.Infof("older boot image %s not deleted: %v", im.Name, err)
+			continue
+		}
+		d.tl.Infof("older boot image %s of this manager deleted from SCP: no VM uses it", im.Name)
+	}
+}
+
+func spool(img *dest.Image) (*os.File, error) {
+	if img.Open == nil {
+		return nil, fmt.Errorf("the boot image %s cannot be read", img.Name)
+	}
+	r, err := img.Open()
+	if err != nil {
+		return nil, fmt.Errorf("reading the boot image: %v", err)
+	}
+	defer r.Close()
+	f, err := os.CreateTemp("", "hcimig-scp-image-*.iso")
+	if err != nil {
+		return nil, err
+	}
+	os.Chmod(f.Name(), 0o600)
+	if _, err := io.Copy(f, r); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, fmt.Errorf("reading the boot image: %v", err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, err
+	}
+	return f, nil
+}
+
+// ---------------------------------------------------------------------------
+// The steps
+
+// Create makes the VM, stopped, as described in the package comment.
+func (d *Driver) Create(spec *dest.VMSpec) (*dest.VM, error) {
+	ctx, cancel := ctxFor(createTimeout)
+	defer cancel()
+	ds, all, err := d.datastore(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cards, err := d.cards(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	im, err := d.bootImage(ctx)
+	if err != nil {
+		return nil, err
+	}
+	pol, err := d.policy(ctx, ds)
+	if err != nil {
+		return nil, err
+	}
+	cs := scp.ConfigSpec{Name: spec.Name, Description: vmDesc,
+		PoolID: d.pool(), DatastoreID: ds.ID, GroupID: d.p["group"], StoragePolicyID: pol.PolicyID,
+		Cores: dest.CopyCores(spec), MemoryMB: spec.MemoryMB, DiskMB: spec.DiskMB,
+		VirtIO: spec.DiskBus != "ide", UEFI: spec.Firmware == "uefi", CDFirst: true, Cards: cards}
+	if cs.Cores != spec.CPUs {
+		// dest.MinCopyCoresUEFI says why; BootDisk gives the system its own.
+		d.tl.Event(trace.Info, "provision.create", fmt.Sprintf("the new VM gets %d cores while it copies instead of the source's %d: with UEFI firmware and one core the boot image does not start on Sangfor HCI, which runs SCP's VMs. It gets %d at the switch to its own disk",
+			cs.Cores, spec.CPUs, spec.CPUs), trace.F{"copy_cores": cs.Cores, "cores": spec.CPUs, "firmware": spec.Firmware})
+	}
+	// While the boot image copies, the VM is a Linux VM: it is what runs
+	// in it, and SCP refuses VirtIO disks for a Windows guest type without
+	// its tools. BootDisk gives it its real type.
+	cs.OS = scp.LinuxOS
+	if !cs.VirtIO && spec.OS != "" {
+		cs.OS = scp.GuestOSFor(spec.OS)
+	}
+	// SCP does not say on which datastore it put the image's file: the
+	// chosen one first, then the pool's others.
+	order := []scp.Datastore{ds}
+	for _, s := range all {
+		if s.ID != ds.ID {
+			order = append(order, s)
+		}
+	}
+	sp := d.tl.Step("provision.create", trace.F{"name": spec.Name, "pool": d.pool(), "datastore": ds.Name, "image": im.Name, "storage_policy": pol.Name})
+	var srv scp.Server
+	for i, where := range order {
+		cs.CDs = []scp.CDPath{scp.ImagePath(where.ID, im), scp.ToolsISO}
+		srv, err = d.c.CreateFromConfig(ctx, cs)
+		if err == nil || !noSuchImage(err) || i == len(order)-1 {
+			break
+		}
+		d.tl.Infof("the boot image is not at %s; trying the pool's next datastore", cs.CDs[0])
+	}
+	// Not at the path on any datastore (field report 2026-12-04, SCP
+	// 6.11.3: "The image file (data2/iso/..._acmp_0fdf.iso) does not
+	// exist", the last datastore tried): the VM is made on the chosen
+	// datastore without it, and the image goes into its drive by id.
+	byID := false
+	if noSuchImage(err) {
+		d.tl.Infof("SCP has the boot image at none of the paths tried (%v); making the VM without it and putting the image into its CD drive by id", err)
+		cs.CDs = []scp.CDPath{scp.ToolsISO}
+		srv, err = d.c.CreateFromConfig(ctx, cs)
+		if noSuchImage(err) {
+			// HCI's tools ISO is not where it is on 6.12 either: no CD at all.
+			d.tl.Infof("SCP does not take HCI's tools ISO either (%v); making the VM with no CD", err)
+			cs.CDs = nil
+			srv, err = d.c.CreateFromConfig(ctx, cs)
+		}
+		byID = err == nil
+	}
+	if err != nil {
+		return nil, sp.End(err)
+	}
+	if byID {
+		if _, err := d.c.SetCDImage(ctx, srv.ID, "ide2", im.ID); err != nil {
+			return &dest.VM{ID: srv.ID, Name: srv.Name}, sp.End(fmt.Errorf("SCP made VM %s but did not take the boot image %s into its CD drive: %v (delete the VM in SCP and try again)", srv.Name, im.Name, err))
+		}
+		if srv, err = d.c.Server(ctx, srv.ID); err != nil {
+			return &dest.VM{ID: srv.ID, Name: srv.Name}, sp.End(fmt.Errorf("reading the new VM: %v", err))
+		}
+	}
+	vm := &dest.VM{ID: srv.ID, Name: srv.Name, NoTools: byID}
+	for _, cd := range srv.Cards {
+		vm.MACs = append(vm.MACs, cd.MAC)
+	}
+	// The boot image must be in the first CD drive: SCP links a drive
+	// given the image's path to the image.
+	inCD := false
+	for _, cd := range srv.CDs {
+		inCD = inCD || cd.ImageID == im.ID || strings.HasSuffix(cd.Location, ":"+scp.ImagePath("", im).Path)
+	}
+	if !inCD && len(srv.CDs) > 0 {
+		return vm, sp.End(fmt.Errorf("SCP made VM %s but its CD drives do not hold the boot image %s: delete the VM in SCP and try again", srv.Name, im.Name))
+	}
+	if byID {
+		sp.EndMsg(nil, fmt.Sprintf("VM %s made through SCP in resource pool %s (datastore %s), the boot image in its CD drive by id; HCI's tools ISO is not in the VM (SCP keeps only the drive it is given)", srv.Name, d.pool(), ds.Name))
+		return vm, nil
+	}
+	sp.EndMsg(nil, fmt.Sprintf("VM %s made through SCP in resource pool %s (datastore %s), the boot image and HCI's tools ISO in its CD drives", srv.Name, d.pool(), ds.Name))
+	return vm, nil
+}
+
+func (d *Driver) server(ctx context.Context, vm *dest.VM) (scp.Server, error) {
+	if vm == nil || vm.ID == "" {
+		return scp.Server{}, errors.New("the new VM has no SCP id")
+	}
+	return d.c.Server(ctx, vm.ID)
+}
+
+func stateOf(s scp.Server) string {
+	switch {
+	case s.Status != "":
+		return s.Status
+	case s.PowerState == "on":
+		return "running"
+	case s.PowerState == "off":
+		return "stopped"
+	}
+	return "unknown"
+}
+
+// waitState polls until SCP says the VM is want.
+func (d *Driver) waitState(ctx context.Context, vm *dest.VM, want string) error {
+	deadline := time.Now().Add(powerWait)
+	last := ""
+	for {
+		s, err := d.server(ctx, vm)
+		if err == nil {
+			if last = stateOf(s); last == want {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("SCP still says the VM is %s after %s, not %s", orText(last, "unknown"), powerWait, want)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pollEvery):
+		}
+	}
+}
+
+func orText(s, def string) string {
+	if s == "" {
+		return def
+	}
+	return s
+}
+
+// Power says whether the VM runs, in SCP's words (dest.PowerReporter).
+func (d *Driver) Power(vm *dest.VM) (string, error) {
+	ctx, cancel := ctxFor(stepTimeout)
+	defer cancel()
+	s, err := d.server(ctx, vm)
+	if err != nil {
+		return "", err
+	}
+	return stateOf(s), nil
+}
+
+// Start powers the VM on and waits until SCP says it runs (dest.Starter).
+func (d *Driver) Start(vm *dest.VM) error {
+	ctx, cancel := ctxFor(stepTimeout)
+	defer cancel()
+	if s, err := d.server(ctx, vm); err == nil && stateOf(s) == "running" {
+		return nil
+	}
+	if err := d.c.Start(ctx, vm.ID); err != nil {
+		return err
+	}
+	return d.waitState(ctx, vm, "running")
+}
+
+// BootImage starts the new VM from the boot image.
+func (d *Driver) BootImage(vm *dest.VM, _ *dest.VMSpec) error { return d.Start(vm) }
+
+func (d *Driver) stop(ctx context.Context, vm *dest.VM) error {
+	if s, err := d.server(ctx, vm); err == nil && stateOf(s) == "stopped" {
+		return nil
+	}
+	// The boot image keeps nothing that is not on the disks or with the
+	// manager: powered off, as on the HCI route.
+	//
+	// A refusal is not the end: SCP 6.12.0 answered a power-off with an
+	// error of its own making (HTTP 500, a Python exception as text, no
+	// task; lab, 2026-12-05) and took the same call later. The VM's state
+	// is read after every refusal, and the call is made again when it
+	// still runs. Powering off a VM that is off changes nothing.
+	var last error
+	for try := 1; try <= stopTries; try++ {
+		err := d.c.Stop(ctx, vm.ID, true)
+		if err == nil {
+			return d.waitState(ctx, vm, "stopped")
+		}
+		last = err
+		if s, serr := d.server(ctx, vm); serr == nil && stateOf(s) == "stopped" {
+			d.tl.Event(trace.Warn, "boot.power-off", fmt.Sprintf("SCP refused the power-off (%v) and says the VM is off: carried on", err),
+				trace.F{"server": vm.ID, "try": try, "error": err.Error()})
+			return nil
+		}
+		if try == stopTries {
+			break
+		}
+		d.tl.Event(trace.Warn, "boot.power-off", fmt.Sprintf("SCP refused the power-off (try %d of %d): %v. Asked again in %s", try, stopTries, err, stopAgainWait),
+			trace.F{"server": vm.ID, "try": try, "error": err.Error()})
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("powering off: %v", last)
+		case <-time.After(stopAgainWait):
+		}
+		if s, serr := d.server(ctx, vm); serr == nil && stateOf(s) == "stopped" {
+			return nil // the refused call went through after all
+		}
+	}
+	return fmt.Errorf("powering off: SCP refused it %d times, the last time with: %v", stopTries, last)
+}
+
+// LoadTools confirms HCI's tools ISO is in a CD drive of the VM
+// (dest.ToolsLoader). It was put there when the VM was made: SCP cannot
+// add it to a VM later.
+func (d *Driver) LoadTools(vm *dest.VM) error {
+	ctx, cancel := ctxFor(stepTimeout)
+	defer cancel()
+	s, err := d.server(ctx, vm)
+	if err != nil {
+		return err
+	}
+	for _, cd := range s.CDs {
+		if strings.Contains(cd.Location, scp.ToolsISO.Path) {
+			return nil
+		}
+	}
+	return errors.New("HCI's tools ISO is not in the VM's CD drives (it is put there when the VM is made through SCP, and an update of the boot image takes it out)")
+}
+
+// ToolsRunning reports SCP's vtool_installed for the VM (dest.ToolsReporter).
+func (d *Driver) ToolsRunning(vm *dest.VM) (bool, error) {
+	ctx, cancel := ctxFor(stepTimeout)
+	defer cancel()
+	s, err := d.server(ctx, vm)
+	if err != nil {
+		return false, err
+	}
+	if !s.ToolsKnown {
+		return false, errors.New("SCP's answer has no vtool_installed field")
+	}
+	return s.ToolsInstalled, nil
+}
+
+// BootDisk powers the VM off, switches it to its own disk and gives it its
+// real guest type and the source's MAC addresses; starts it if asked.
+func (d *Driver) BootDisk(vm *dest.VM, o dest.BootOptions) error {
+	ctx, cancel := ctxFor(3 * stepTimeout)
+	defer cancel()
+	if err := d.stop(ctx, vm); err != nil {
+		return err
+	}
+	sp := d.tl.Step("boot.switch-to-disk", trace.F{"server": vm.ID, "virtio": o.Virtio, "os": o.OS})
+	// Switched while the VM is still a Linux VM: SCP takes VirtIO for it.
+	text, err := d.c.SwitchToDisk(ctx, vm.ID, scp.SwitchOptions{KeepIDE: !o.Virtio})
+	if err != nil {
+		return sp.End(fmt.Errorf("switching to disk boot: %v", err))
+	}
+	if o.OS != "" {
+		g := scp.GuestOSFor(o.OS)
+		if _, err := d.c.SetOS(ctx, vm.ID, g); err != nil {
+			// Never a reason to stop the cutover: the system starts whatever
+			// the guest type says, and the disk keeps the bus the adaptation
+			// chose (VirtIO unless the driver was not found).
+			d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("SCP did not accept the guest type %q (%v): the VM keeps the Linux guest type it copied with; the disk is unchanged. After the tools are installed in the system, set the guest type to %s in SCP (edit the VM).", o.OS, err, o.OS),
+				trace.F{"server": vm.ID, "os": o.OS, "error": err.Error()})
+		}
+	}
+	d.sourceCores(ctx, vm, o.CPUs)
+	d.sourceMACs(ctx, vm, o.MACs)
+	// The boot image carries a credential (the new VMs' key): the migrated
+	// system must never see it.
+	if err := d.imageOut(ctx, vm); err != nil {
+		return sp.End(err)
+	}
+	disk := "emulated IDE: the migrated system was not found to carry the VirtIO disk driver"
+	if o.Virtio {
+		disk = "VirtIO"
+	}
+	sp.EndMsg(nil, fmt.Sprintf("VM switched to its own disk through SCP (disk %s). %s", disk, text))
+	if !o.Start {
+		return nil
+	}
+	return d.Start(vm)
+}
+
+// sourceCores gives the stopped VM the source's number of cores when it
+// copied with the number hcimig gave it for the boot image
+// (dest.CopyCores). want 0: nothing to do. A refusal is recorded with what
+// to set by hand and never stops the cutover: the system starts with one
+// core more than its source had.
+func (d *Driver) sourceCores(ctx context.Context, vm *dest.VM, want int) {
+	if want <= 0 {
+		return
+	}
+	s, err := d.server(ctx, vm)
+	if err == nil {
+		if s.Cores == want {
+			return
+		}
+		if s.Cores != dest.MinCopyCoresUEFI {
+			d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("VM %s has %d cores, which is neither the source's %d nor the %d hcimig gave it for the copy: somebody set it on SCP, so it is left as it is", vm.ID, s.Cores, want, dest.MinCopyCoresUEFI),
+				trace.F{"server": vm.ID, "cores": s.Cores, "source_cores": want})
+			return
+		}
+		err = d.c.SetCores(ctx, vm.ID, want)
+	}
+	if err != nil {
+		d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("SCP did not set the new VM to the source's %d core(s) (%v): the VM keeps the %d it copied with (a UEFI VM with one core does not start the boot image). The system works with them; to match the source, shut the VM down and set its cores to %d on SCP",
+			want, err, dest.MinCopyCoresUEFI, want), trace.F{"server": vm.ID, "source_cores": want, "error": err.Error()})
+		return
+	}
+	d.tl.Infof("VM %s set to %d core(s), the source's number (it had %d while the boot image copied)", vm.ID, want, dest.MinCopyCoresUEFI)
+}
+
+// sourceMACs gives the stopped VM's cards the source's addresses. A
+// refusal is recorded with what to set by hand, as on the HCI route.
+func (d *Driver) sourceMACs(ctx context.Context, vm *dest.VM, want []string) {
+	if len(want) == 0 {
+		return
+	}
+	s, err := d.server(ctx, vm)
+	var said []string
+	if err == nil {
+		cards := append([]scp.Card(nil), s.Cards...)
+		change := false
+		for i := range cards {
+			if i < len(want) && want[i] != "" && !strings.EqualFold(cards[i].MAC, want[i]) {
+				said = append(said, fmt.Sprintf("card %d: %s instead of %s", i+1, strings.ToUpper(want[i]), cards[i].MAC))
+				cards[i].MAC = strings.ToUpper(want[i])
+				change = true
+			}
+		}
+		if !change {
+			return
+		}
+		_, err = d.c.Place(ctx, vm.ID, "", cards)
+	}
+	if err != nil {
+		d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("SCP did not accept the source's MAC addresses for the new VM (%v): the VM keeps the addresses SCP gave it. The copied system was adapted for the source's addresses: set them in SCP before you use the VM (edit the VM, network card, MAC address): %s",
+			err, strings.Join(want, ", ")), trace.F{"server": vm.ID, "macs": want, "error": err.Error()})
+		return
+	}
+	d.tl.Infof("network cards of VM %s given the source's MAC addresses (%s)", vm.ID, strings.Join(said, "; "))
+}
+
+// imageOut reads the VM back and fails when a CD drive still holds one of
+// hcimig's images (the switch empties them all).
+func (d *Driver) imageOut(ctx context.Context, vm *dest.VM) error {
+	for try := 0; try < 2; try++ {
+		s, err := d.server(ctx, vm)
+		if err != nil {
+			return fmt.Errorf("could not confirm that the hcimig boot image is out of the VM's CD drive (%v): the VM was not started; try the cutover again", err)
+		}
+		var left []string
+		for _, cd := range s.CDs {
+			if strings.Contains(cd.Location, "hcimig") {
+				left = append(left, cd.ID)
+			}
+		}
+		if len(left) == 0 {
+			return nil
+		}
+		if try == 0 {
+			d.tl.Event(trace.Warn, "boot.switch-to-disk", "the hcimig boot image was still in the VM's CD drive ("+strings.Join(left, ", ")+"): switching again", trace.F{"server": vm.ID})
+			if _, err := d.c.SwitchToDisk(ctx, vm.ID, scp.SwitchOptions{}); err != nil {
+				return fmt.Errorf("emptying the VM's CD drive: %v (the VM was not started)", err)
+			}
+			continue
+		}
+		return fmt.Errorf("the hcimig boot image stays in the VM's CD drive (%s): the VM was not started. Remove the image from the VM's CD drive in SCP, then start the cutover again", strings.Join(left, ", "))
+	}
+	return nil
+}
+
+// ReimageDropsTools: Reimage leaves the VM without HCI's tools ISO
+// (dest.ToolsDropper).
+func (d *Driver) ReimageDropsTools() bool { return true }
+
+// Reimage restarts the VM from the manager's current boot image
+// (dest.Reimager). SCP replaces the VM's CD drives with the one given, so
+// HCI's tools ISO goes out with the old image.
+func (d *Driver) Reimage(vm *dest.VM) error {
+	ctx, cancel := ctxFor(createTimeout)
+	defer cancel()
+	im, err := d.bootImage(ctx)
+	if err != nil {
+		return err
+	}
+	sp := d.tl.Step("provision.reimage", trace.F{"server": vm.ID, "image": im.Name})
+	if err := d.stop(ctx, vm); err != nil {
+		return sp.End(err)
+	}
+	if _, err := d.c.SetCDImage(ctx, vm.ID, "ide2", im.ID); err != nil {
+		return sp.End(fmt.Errorf("putting the current boot image into the CD drive: %v (the VM is powered off: start it in SCP, or try again)", err))
+	}
+	if err := d.Start(vm); err != nil {
+		return sp.End(fmt.Errorf("starting: %v (the VM has the current boot image in its CD drive: start it in SCP, or try again)", err))
+	}
+	return sp.EndMsg(nil, "restarted from the current boot image; HCI's tools ISO is no longer in the VM (SCP keeps only the drive it is given)")
+}
+
+// noSuchImage: SCP refused a VM because a file named for its CD drive
+// is not there. Each release says it its own way: 6.11.3 "The image file
+// (data2/iso/..._acmp_0fdf.iso) does not exist" (a site, 2026-12-04);
+// 6.12.0 "The ISO file does not exist. Please check the CD/DVD
+// configuration of the VM and try again." (the lab SCP, 2026-12-05, for
+// an image named by hand: its file is not at the path of an image
+// uploaded through SCP's API). The second has no "image" in it, so the
+// VM was not made with the image by id.
+func noSuchImage(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "image") || strings.Contains(s, "iso file") || strings.Contains(s, "cd/dvd configuration")
+}
+
+// Remove powers off and deletes the new VM; SCP keeps it in its recycle
+// bin for its retention time (dest.Remover). Only the job's own VM: SCP
+// is asked to delete it by id and name.
+func (d *Driver) Remove(vm *dest.VM) error {
+	ctx, cancel := ctxFor(stepTimeout)
+	defer cancel()
+	sp := d.tl.Step("provision.remove", trace.F{"server": vm.ID})
+	if err := d.stop(ctx, vm); err != nil {
+		return sp.End(err)
+	}
+	return sp.End(d.c.DeleteServer(ctx, vm.ID, vm.Name, false))
+}
+
+// RemovedNote: where SCP keeps what Remove took away (dest.RemovalNoter).
+func (d *Driver) RemovedNote() string {
+	return "SCP keeps it in its recycle bin, where it can be restored until SCP empties the bin; its disks take their space on the datastore until then"
+}
+
+// RemoveHalfMade deletes a VM whose creation failed half way
+// (dest.HalfMadeRemover): one SCP no longer has is left alone, one with
+// another name is refused. It goes to SCP's recycle bin, as Remove does.
+func (d *Driver) RemoveHalfMade(id, name string) (bool, error) {
+	ctx, cancel := ctxFor(stepTimeout)
+	defer cancel()
+	srv, err := d.c.Server(ctx, id)
+	if scp.IsNotFound(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("cannot tell whether VM %s is still in SCP: %v", id, err)
+	}
+	if srv.Name != name {
+		return false, fmt.Errorf("the VM with id %s in SCP is called %q, not %q: hcimig does not delete it. Look at it in SCP", id, srv.Name, name)
+	}
+	return false, d.Remove(&dest.VM{ID: id, Name: name})
+}
+
+// FreeSpace: the datastore's room (dest.SpaceReporter).
+func (d *Driver) FreeSpace() (string, int64, error) {
+	ctx, cancel := ctxFor(stepTimeout)
+	defer cancel()
+	ds, _, err := d.datastore(ctx)
+	if err != nil {
+		return "", 0, err
+	}
+	return ds.Name, ds.FreeMB() << 20, nil
+}
+
+// RunningNode: the node HCI runs the VM on (dest.PlacementReporter).
+func (d *Driver) RunningNode(vm *dest.VM) (string, error) {
+	ctx, cancel := ctxFor(stepTimeout)
+	defer cancel()
+	s, err := d.server(ctx, vm)
+	if err != nil {
+		return "", err
+	}
+	if s.HostName == "" || strings.HasPrefix(s.HostName, "<") {
+		return "", nil
+	}
+	return s.HostName, nil
+}
+
+// DeepCheck makes a small VM through SCP exactly as Create does (this
+// destination's datastore, storage policy, network and boot image), reads
+// it back and deletes it again. It shows what only making a VM shows (the
+// field failures of 2026-12-04: the host name, the boot image's path).
+// The VM is never started. The delete is always attempted, also after a
+// failure; a VM that could not be removed is named in leftover.
+func (d *Driver) DeepCheck() (detail, leftover string, err error) {
+	b := make([]byte, 4)
+	rand.Read(b)
+	name := "hcimig-check-" + hex.EncodeToString(b)
+	spec := &dest.VMSpec{Name: name, OS: "linux", CPUs: 1, MemoryMB: 512, DiskMB: []int64{1024}, Firmware: "bios", DiskBus: "virtio",
+		NICs: []dest.NICSpec{{Model: "virtio", Connect: false}}}
+	var steps []string
+	vm, cerr := d.Create(spec)
+	if cerr != nil {
+		err = fmt.Errorf("making the test VM %s: %v", name, cerr)
+	} else {
+		steps = append(steps, fmt.Sprintf("made (id %s, 1 CPU, 512 MB, 1 GiB disk, its card not connected, never started)", vm.ID))
+		if vm.NoTools {
+			steps = append(steps, "the boot image went into its CD drive by id, so HCI's tools ISO is not in the VMs made here")
+		} else {
+			steps = append(steps, "the boot image and HCI's tools ISO are in its CD drives")
+		}
+		ctx, cancel := ctxFor(stepTimeout)
+		srv, rerr := d.server(ctx, vm)
+		cancel()
+		switch {
+		case rerr != nil:
+			err = fmt.Errorf("reading the test VM %s back: %v", name, rerr)
+		case srv.Name != name:
+			err = fmt.Errorf("reading the test VM back: SCP calls it %q, not %s", srv.Name, name)
+		default:
+			steps = append(steps, "read back")
+		}
+	}
+	if vm != nil && vm.ID != "" {
+		if vm.Name == "" {
+			vm.Name = name
+		}
+		if derr := d.Remove(vm); derr != nil {
+			leftover = fmt.Sprintf("%s (id %s)", name, vm.ID)
+			if err == nil {
+				err = fmt.Errorf("%s; the test VM %s (id %s) could not be removed: %v", strings.Join(steps, ", "), name, vm.ID, derr)
+			} else {
+				err = fmt.Errorf("%v; and the test VM (id %s) could not be removed: %v", err, vm.ID, derr)
+			}
+			return "", leftover, err
+		}
+		steps = append(steps, "deleted (it is in SCP's recycle bin until SCP empties it)")
+	}
+	if err != nil {
+		if len(steps) > 0 {
+			err = fmt.Errorf("%v (the test VM was removed again)", err)
+		}
+		return "", "", err
+	}
+	return fmt.Sprintf("test VM %s: %s", name, strings.Join(steps, ", ")), "", nil
+}

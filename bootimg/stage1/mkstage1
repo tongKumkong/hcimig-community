@@ -1,0 +1,95 @@
+#!/bin/bash
+# Assemble the tree of the first stage in $1 from the system it runs in (the
+# full boot image's root, so kernel modules and libraries are the very same
+# files the archive holds). Run by the Dockerfile; bootimg/stage1/init says
+# what the stage does.
+#
+# What goes in: busybox (shell and tools), kmod and zstd with exactly the
+# libraries ldd lists, and every kernel module that can stand between the
+# kernel and a boot medium: disk/CD controllers of every kind, USB hosts and
+# USB storage, virtual disks of every hypervisor, RAID HBAs, card readers,
+# the ISO 9660 filesystem, plus keyboards for the rescue shell. Network
+# storage (Fibre Channel, iSCSI, FCoE, NVMe over fabrics) is left out: no
+# boot CD or stick is ever reached through it, and those drivers are large.
+set -euo pipefail
+out=$1
+kver=$(cat /etc/hcimig-kernel)
+mods=/usr/lib/modules/$kver
+rm -rf "$out"; mkdir -p "$out"
+cd "$out"
+
+# Same merged-/usr layout as the full root, so the archive unpacks over it.
+mkdir -p usr/bin usr/sbin usr/lib usr/lib64 dev proc sys etc hcimig-stage1/bin
+ln -s usr/bin bin; ln -s usr/sbin sbin; ln -s usr/lib lib; ln -s usr/lib64 lib64
+
+# busybox: one static file for the shell and every small tool, also in the
+# rescue shell. Its module tools are left out: kmod handles Ubuntu's .ko.zst.
+install -m 0755 /usr/bin/busybox hcimig-stage1/bin/busybox
+for a in $(/usr/bin/busybox --list); do
+  case "$a" in busybox|modprobe|insmod|rmmod|lsmod|modinfo|depmod) continue ;; esac
+  ln -s busybox "hcimig-stage1/bin/$a"
+done
+
+# kmod and zstd from the image itself, with the libraries ldd lists and the
+# loader, all kept in hcimig-stage1/: the archive is unpacked over the
+# standard paths, and if it breaks off half-way (a damaged CD) the retry must
+# still find an intact zstd. The standard paths only get links to these
+# files, for the kernel, which runs /sbin/modprobe to load filesystems and
+# the like; the archive replaces the links with its own (identical) files.
+mkdir -p hcimig-stage1/lib usr/lib/x86_64-linux-gnu
+for b in /usr/bin/kmod /usr/bin/zstd; do
+  install -m 0755 "$b" hcimig-stage1/bin/
+  for l in $(ldd "$b" | grep -o '/[^ ]*'); do
+    n=$(basename "$l")
+    [ -e "hcimig-stage1/lib/$n" ] && continue
+    cp -L "$l" "hcimig-stage1/lib/$n"
+    if [ "$n" = ld-linux-x86-64.so.2 ]; then
+      ln -s /hcimig-stage1/lib/"$n" usr/lib64/"$n"
+    else
+      ln -s /hcimig-stage1/lib/"$n" usr/lib/x86_64-linux-gnu/"$n"
+    fi
+  done
+done
+for t in modprobe insmod rmmod lsmod modinfo depmod; do ln -s /hcimig-stage1/bin/kmod "usr/sbin/$t"; done
+ln -s /hcimig-stage1/bin/kmod usr/bin/kmod
+for d in /etc/modprobe.d /usr/lib/modprobe.d; do
+  if [ -d "$d" ]; then mkdir -p "$out$d"; cp -a "$d/." "$out$d/"; fi
+done
+
+copy() { # copy a file with its symlink chain, keeping the path
+  local f=$1
+  while :; do
+    mkdir -p "$out$(dirname "$f")"
+    cp -a "$f" "$out$f"
+    [ -L "$f" ] || break
+    local t; t=$(readlink "$f")
+    case "$t" in /*) f=$t ;; *) f=$(dirname "$f")/$t ;; esac
+  done
+}
+
+# Kernel modules: the selection below, plus everything they depend on.
+cd "$mods/kernel"
+{
+  find drivers/ata drivers/scsi drivers/block drivers/nvme/host drivers/cdrom \
+       drivers/usb/host drivers/usb/storage drivers/usb/core drivers/usb/common \
+       drivers/message/fusion drivers/virtio drivers/hv drivers/xen drivers/pci/controller \
+       drivers/mmc drivers/memstick drivers/misc/cardreader \
+       drivers/hid/usbhid fs/isofs fs/udf fs/nls \
+       -name '*.ko*' 2>/dev/null || true
+  ls drivers/hid/hid.ko* drivers/hid/hid-generic.ko* drivers/hid/hid-hyperv.ko* \
+     drivers/input/serio/hyperv-keyboard.ko* 2>/dev/null || true
+} | grep -vE '/(qla2xxx|qla4xxx|lpfc|bfa|bnx2fc|bnx2i|be2iscsi|cxgbi|csiostor|fcoe|fnic|qedf|qedi|libfc|elx|snic)/|/(iscsi_tcp|libiscsi|libiscsi_tcp|iscsi_boot_sysfs|scsi_debug|rbd|drbd|rnbd-client|rnbd-server|aoe|nvme-tcp|nvme-rdma|nvme-fc|nvme-fabrics|nvme-keyring|nvme-auth|zram|null_blk|ublk_drv|xen-blkback|xen-scsiback|xen-pciback|xen-gntdev|xen-gntalloc|xen-evtchn|xenfs|xen-privcmd)\.ko' \
+  | sed 's#.*/##; s#\.ko.*##' | sort -u > /tmp/stage1-mods
+cd /
+while read -r m; do modprobe -S "$kver" --show-depends --ignore-install "$m" 2>/dev/null || true; done < /tmp/stage1-mods \
+  | awk '$1=="insmod"{print $2}' | sort -u > /tmp/stage1-files
+while read -r f; do copy "$f"; done < /tmp/stage1-files
+for f in modules.order modules.builtin modules.builtin.modinfo; do cp "$mods/$f" "$out$mods/"; done
+# Stored uncompressed: the stage as a whole compresses about 2 MB smaller
+# that way, and every MB counts at the boot loader's speed. The full root
+# has them as .ko.zst, so init deletes these .ko files (listed in
+# hcimig-stage1/modules.list) before systemd starts.
+find "$out$mods" -name '*.ko.zst' -exec zstd -dq --rm {} +
+(cd "$out" && find "${mods#/}" -name '*.ko' | sed 's#^#/#') > "$out/hcimig-stage1/modules.list"
+depmod -b "$out" "$kver"
+echo "first stage: $(wc -l < /tmp/stage1-files) kernel modules, $(du -sk "$out" | cut -f1) KB"

@@ -1,0 +1,301 @@
+package hyperv
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"unicode/utf16"
+)
+
+// Runner runs one PowerShell script on the Hyper-V host and returns what it
+// wrote to standard output. op is a short name of the operation ("list",
+// "inventory", "checkpoint", ...) used in the trail and by test fakes. All
+// PowerShell of this package goes through one Runner, so tests replace it.
+type Runner interface {
+	Run(ctx context.Context, op, script string) ([]byte, error)
+}
+
+// RunnerFunc adapts a function to Runner.
+type RunnerFunc func(ctx context.Context, op, script string) ([]byte, error)
+
+// Run calls f.
+func (f RunnerFunc) Run(ctx context.Context, op, script string) ([]byte, error) {
+	return f(ctx, op, script)
+}
+
+// PowerShell runs scripts with the Windows PowerShell of this machine:
+// powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+// -EncodedCommand <UTF-16LE base64>, which avoids every quoting problem.
+type PowerShell struct {
+	Exe string // default powershell.exe
+}
+
+// Run implements Runner.
+func (p PowerShell) Run(ctx context.Context, op, script string) ([]byte, error) {
+	if runtime.GOOS != "windows" {
+		return nil, errors.New("Hyper-V is read through PowerShell on the Hyper-V host itself: run hcimig there (Windows)")
+	}
+	exe := p.Exe
+	if exe == "" {
+		exe = "powershell.exe"
+	}
+	cmd := exec.CommandContext(ctx, exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", EncodeCommand(script))
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	err := cmd.Run()
+	if err != nil {
+		msg := strings.TrimSpace(errb.String())
+		if msg == "" {
+			msg = strings.TrimSpace(out.String())
+		}
+		return out.Bytes(), fmt.Errorf("%v: %s", err, psError(msg))
+	}
+	return out.Bytes(), nil
+}
+
+// EncodeCommand is the -EncodedCommand form of a script.
+func EncodeCommand(script string) string {
+	u := utf16.Encode([]rune(script))
+	b := make([]byte, len(u)*2)
+	for i, c := range u {
+		b[i*2], b[i*2+1] = byte(c), byte(c>>8)
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+var psNoise = regexp.MustCompile(`(?m)^\s*(\+ |At line:|CategoryInfo|FullyQualifiedErrorId|\+ ~).*$`)
+
+var (
+	clixmlErr = regexp.MustCompile(`(?s)<S S="(?:Error|error)">(.*?)</S>`)
+	clixmlTag = regexp.MustCompile(`(?s)<[^>]*>`)
+	clixmlEsc = regexp.MustCompile(`_x([0-9A-Fa-f]{4})_`)
+	xmlEnts   = strings.NewReplacer("&lt;", "<", "&gt;", ">", "&quot;", `"`, "&apos;", "'", "&amp;", "&")
+)
+
+// unCLIXML turns what PowerShell writes to stderr when it is not a console
+// ("#< CLIXML <Objs ...><S S="Error">text_x000D__x000A_</S>...") back into
+// the text of its error lines. Anything else is returned as it is.
+func unCLIXML(s string) string {
+	i := strings.Index(s, "#< CLIXML")
+	if i < 0 {
+		return s
+	}
+	head, x := s[:i], s[i+len("#< CLIXML"):]
+	var parts []string
+	for _, m := range clixmlErr.FindAllStringSubmatch(x, -1) {
+		parts = append(parts, m[1])
+	}
+	t := strings.Join(parts, "")
+	if len(parts) == 0 {
+		t = clixmlTag.ReplaceAllString(x, " ")
+	}
+	t = clixmlEsc.ReplaceAllStringFunc(t, func(e string) string {
+		n, err := strconv.ParseUint(e[2:6], 16, 32)
+		if err != nil {
+			return e
+		}
+		return string(rune(n))
+	})
+	return head + xmlEnts.Replace(t)
+}
+
+// psError keeps the message of a PowerShell error record and drops the
+// position lines, capped in length.
+func psError(s string) string {
+	s = unCLIXML(s)
+	s = psNoise.ReplaceAllString(s, "")
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 600 {
+		s = s[:600] + "..."
+	}
+	if s == "" {
+		s = "PowerShell failed without a message"
+	}
+	return s
+}
+
+// prelude starts every script: stop at the first error, and Out-Json, which
+// writes JSON with every non-ASCII character escaped so the console code page
+// cannot mangle VM names (Thai names arrive intact).
+const prelude = `$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+function Out-Json($o){ $j = $o | ConvertTo-Json -Depth 8 -Compress; [regex]::Replace($j, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value }) }
+`
+
+var guidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// IsGUID reports whether s looks like a Hyper-V id. Only such ids, and
+// names this package makes itself, are ever put into a script.
+func IsGUID(s string) bool { return guidRE.MatchString(s) }
+
+var safeName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+
+// psVM selects one VM by its id ($vm).
+func psVM(id string) string { return "$vm = Get-VM -Id '" + id + "'\n" }
+
+// drivesPS writes the hard disk drives of $vm as $drv: controller slot,
+// path, pass-through disk number, shared flag; and with $vhd set, the
+// virtual disk facts from Get-VHD.
+const drivesPS = `function Get-Drives($vm, $vhd){
+  $r = @()
+  foreach($x in @(Get-VMHardDiskDrive -VM $vm)){
+    $h = @{ ct=[string]$x.ControllerType; cn=[int]$x.ControllerNumber; cl=[int]$x.ControllerLocation; path=[string]$x.Path; disknum=$x.DiskNumber; shared=[bool]$x.SupportPersistentReservations }
+    if($vhd -and $x.Path -and $x.DiskNumber -eq $null){
+      $h.exists = [bool](Test-Path -LiteralPath $x.Path)
+      try { $v = Get-VHD -Path $x.Path; $h.size=[int64]$v.Size; $h.format=[string]$v.VhdFormat; $h.type=[string]$v.VhdType; $h.parent=[string]$v.ParentPath; $h.lss=[int]$v.LogicalSectorSize }
+      catch { $h.vhd_error = [string]$_.Exception.Message }
+    }
+    $r += $h
+  }
+  $r
+}
+function Get-Checkpoints($vm){
+  $r = @()
+  foreach($c in @(Get-VMSnapshot -VM $vm -ErrorAction SilentlyContinue)){
+    $hd = @(); foreach($x in @($c.HardDrives)){ $hd += @{ ct=[string]$x.ControllerType; cn=[int]$x.ControllerNumber; cl=[int]$x.ControllerLocation; path=[string]$x.Path } }
+    $r += @{ id=[string]$c.Id; name=[string]$c.Name; type=[string]$c.SnapshotType; created=$c.CreationTime.ToUniversalTime().ToString('o'); drives=$hd }
+  }
+  $r
+}
+`
+
+func scriptList() string {
+	return prelude + `$out = @()
+foreach($vm in @(Get-VM)){
+  $d = @(Get-VMHardDiskDrive -VM $vm -ErrorAction SilentlyContinue)
+  $sz = [int64]0; $notes = @()
+  foreach($x in $d){
+    if($x.DiskNumber -ne $null){ $notes += 'passthrough' }
+    elseif($x.SupportPersistentReservations -or ([string]$x.Path) -like '*.vhds'){ $notes += 'shared' }
+    elseif($x.Path){ try { $sz += (Get-VHD -Path $x.Path).Size } catch {} }
+  }
+  $cp = @(Get-VMSnapshot -VM $vm -ErrorAction SilentlyContinue).Count
+  $out += @{ id=[string]$vm.Id; name=[string]$vm.Name; state=[string]$vm.State; generation=[int]$vm.Generation; cpus=[int]$vm.ProcessorCount; memory=[int64]$vm.MemoryStartup; disks=$d.Count; disk_bytes=$sz; checkpoints=$cp; clustered=[bool]$vm.IsClustered; replication=[string]$vm.ReplicationState; notes=$notes }
+}
+$os = ''; try { $os = [string](Get-WmiObject Win32_OperatingSystem).Caption } catch {}
+Out-Json @{ host=[string]$env:COMPUTERNAME; os=$os; vms=$out }
+`
+}
+
+func scriptInventory(id string) string {
+	return prelude + drivesPS + psVM(id) + `$nics = @()
+foreach($n in @(Get-VMNetworkAdapter -VM $vm)){
+  $v = $null; try { $v = Get-VMNetworkAdapterVlan -VMNetworkAdapter $n } catch {}
+  $mode = ''; $vlan = 0; if($v){ $mode=[string]$v.OperationMode; $vlan=[int]$v.AccessVlanId }
+  $nics += @{ name=[string]$n.Name; mac=[string]$n.MacAddress; switch=[string]$n.SwitchName; vlan_mode=$mode; vlan=$vlan; legacy=[bool]$n.IsLegacy }
+}
+$fw = $null
+if($vm.Generation -eq 2){
+  $f = Get-VMFirmware -VM $vm; $bo = @()
+  foreach($b in @($f.BootOrder)){
+    $e = @{ type=[string]$b.BootType }; $dv = $b.Device
+    if($dv -and $dv.ControllerType -ne $null){ $e.ct=[string]$dv.ControllerType; $e.cn=[int]$dv.ControllerNumber; $e.cl=[int]$dv.ControllerLocation; $e.path=[string]$dv.Path }
+    $bo += $e
+  }
+  $fw = @{ secure_boot=[string]$f.SecureBoot; boot=$bo }
+}
+$os = ''; try { $os = [string](Get-WmiObject Win32_OperatingSystem).Caption } catch {}
+Out-Json @{ id=[string]$vm.Id; name=[string]$vm.Name; state=[string]$vm.State; generation=[int]$vm.Generation; cpus=[int]$vm.ProcessorCount;
+  memory=[int64]$vm.MemoryStartup; dynamic_memory=[bool]$vm.DynamicMemoryEnabled; clustered=[bool]$vm.IsClustered; replication=[string]$vm.ReplicationState;
+  checkpoint_type=[string]$vm.CheckpointType; version=[string]$vm.Version; path=[string]$vm.Path; host=[string]$env:COMPUTERNAME; host_os=$os;
+  disks=@(Get-Drives $vm $true); nics=$nics; firmware=$fw; checkpoints=@(Get-Checkpoints $vm) }
+`
+}
+
+// scriptCheckpoint takes a checkpoint named name and reports it, the
+// warnings Hyper-V gave (a production checkpoint that fell back to a
+// standard one says so there), and the drives with the parent of each new
+// differencing file.
+func scriptCheckpoint(id, name string) string {
+	return prelude + drivesPS + psVM(id) + `$w = @()
+$c = $null
+try { $c = Checkpoint-VM -VM $vm -SnapshotName '` + name + `' -Passthru -WarningVariable w -WarningAction SilentlyContinue }
+catch { Write-Error ([string]$_.Exception.Message) }
+$found = @(Get-Checkpoints $vm | Where-Object { $_.name -eq '` + name + `' })
+Out-Json @{ checkpoint_id=[string]$(if($c){$c.Id}else{''}); checkpoint_type=[string]$vm.CheckpointType; warnings=@($w | ForEach-Object { [string]$_ });
+  found=$found; drives=@(Get-Drives $vm $true) }
+`
+}
+
+// scriptRemove removes one checkpoint by id (and nothing else: no child
+// checkpoints, no other names).
+func scriptRemove(id, cpID string) string {
+	return prelude + psVM(id) + `$c = @(Get-VMSnapshot -VM $vm -ErrorAction SilentlyContinue | Where-Object { [string]$_.Id -eq '` + cpID + `' })
+if($c.Count -eq 0){ Out-Json @{ removed=$false; missing=$true }; exit 0 }
+Remove-VMSnapshot -VMSnapshot $c[0] -Confirm:$false
+Out-Json @{ removed=$true; missing=$false }
+`
+}
+
+// scriptStatus reports power state, status text, drives and checkpoints.
+func scriptStatus(id string) string {
+	return prelude + drivesPS + psVM(id) + `Out-Json @{ state=[string]$vm.State; status=[string]$vm.Status; drives=@(Get-Drives $vm $false); checkpoints=@(Get-Checkpoints $vm) }
+`
+}
+
+// scriptStatusDisks is scriptStatus with each drive's file looked at
+// (its parent): what the checkpoint asks again when Hyper-V changed the
+// chain of files while it was taken.
+func scriptStatusDisks(id string) string {
+	return prelude + drivesPS + psVM(id) + `Out-Json @{ state=[string]$vm.State; status=[string]$vm.Status; drives=@(Get-Drives $vm $true); checkpoints=@(Get-Checkpoints $vm) }
+`
+}
+
+// cmdletsOf names the cmdlets a script calls, for the trail (never the
+// script itself).
+var cmdletRE = regexp.MustCompile(`\b(Get|Checkpoint|Remove|Test|Set|Disconnect)-(VM[A-Za-z]*|VHD|Path|WmiObject)\b`)
+
+func cmdletsOf(script string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range cmdletRE.FindAllString(script, -1) {
+		if !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// scriptShutdown asks the guest to shut down through the integration
+// services (Stop-VM without -TurnOff) and waits for it.
+func scriptShutdown(id string) string {
+	return prelude + psVM(id) + `if([string]$vm.State -ne 'Off'){ Stop-VM -VM $vm -Force }
+$vm = Get-VM -Id '` + id + `'
+Out-Json @{ state=[string]$vm.State }
+`
+}
+
+// scriptDisconnect takes a VM off the network without stopping it. Hyper-V
+// has no "connected" setting on a network adapter: disconnecting one removes
+// its virtual switch. So the switch of every adapter is first written into
+// the VM's notes (where a person looks when the VM must go back), and
+// returned. The adapters themselves, their MAC addresses and VLAN settings
+// are not changed.
+func scriptDisconnect(id string) string {
+	return prelude + psVM(id) + `$nics = @(Get-VMNetworkAdapter -VM $vm)
+$was = @()
+foreach($n in $nics){
+  if($n.SwitchName){
+    $vl = ''
+    try { $v = Get-VMNetworkAdapterVlan -VMNetworkAdapter $n; if($v -and [string]$v.OperationMode -eq 'Access'){ $vl = [string]$v.AccessVlanId } } catch {}
+    $was += @{ name=[string]$n.Name; switch=[string]$n.SwitchName; mac=[string]$n.MacAddress; vlan=$vl }
+  }
+}
+$noted = $false
+if($was.Count -gt 0){
+  $parts = @($was | ForEach-Object { $t = $_.name + ' (' + $_.mac + ') on virtual switch "' + $_.switch + '"'; if($_.vlan){ $t += ' VLAN ' + $_.vlan }; $t })
+  $line = 'hcimig ' + (Get-Date -Format 'yyyy-MM-dd HH:mm') + ': migrated to Sangfor HCI, network adapters disconnected. They were: ' + ($parts -join '; ') + '. To go back, connect each to the same virtual switch.'
+  try { $old = [string]$vm.Notes; if($old){ $old += [Environment]::NewLine }; Set-VM -VM $vm -Notes ($old + $line); $noted = $true } catch {}
+  foreach($n in $nics){ if($n.SwitchName){ Disconnect-VMNetworkAdapter -VMNetworkAdapter $n } }
+}
+Out-Json @{ was=@($was); noted=$noted }
+`
+}

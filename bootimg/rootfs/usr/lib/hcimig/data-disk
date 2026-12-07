@@ -1,0 +1,56 @@
+#!/bin/bash
+# data-disk: find, prepare (once) and mount the manager's data disk on
+# /var/lib/hcimig. Exit 0 when it is mounted, 1 when the manager has to keep
+# its state in memory. Safe to run more than once (load-config runs it early
+# for the settings kept on the disk, run-manager again before the manager
+# starts). Prints one line saying what happened.
+#
+# A disk labelled HCIMIG-DATA keeps everything that has to survive a restart
+# or a start from a newer image: the manager's identity (certificate,
+# enrolment secret, console password), its machines and migrations, platform
+# sign-ins, logs, and the network settings made on this console. Without it
+# every restart is a new manager.
+#
+# To make that one step for a person ("add a small empty disk to this VM"),
+# a disk that is COMPLETELY blank is prepared for it once. This image is the
+# manager's own VM, so a blank disk attached to it has no other purpose. A
+# disk with anything on it (a partition table, a filesystem, any non-zero
+# byte in its first 4 MiB) is never touched.
+data=${HCIMIG_DATA_DIR:-/var/lib/hcimig}
+mkdir -p "$data"
+if mountpoint -q "$data"; then
+  echo "manager state is kept on $(findmnt -no SOURCE "$data" 2>/dev/null | head -1) (it survives restarts)"
+  exit 0
+fi
+dev=$(blkid -L HCIMIG-DATA 2>/dev/null)
+if [ -z "$dev" ]; then
+  for d in $(lsblk -dnpo NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}'); do
+    case "$d" in /dev/fd*|/dev/zram*|/dev/ram*|/dev/loop*|/dev/sr*) continue ;; esac
+    [ -z "$(lsblk -nro NAME "$d" 2>/dev/null | sed 1d)" ] || continue                  # it has partitions
+    [ -z "$(blkid -p -o value -s TYPE "$d" 2>/dev/null)" ] || continue                 # it has a filesystem
+    [ -z "$(blkid -p -o value -s PTTYPE "$d" 2>/dev/null)" ] || continue               # it has a partition table
+    [ "$(blockdev --getsize64 "$d" 2>/dev/null || echo 0)" -ge 67108864 ] || continue  # too small to be meant for this
+    [ "$(head -c 4194304 "$d" 2>/dev/null | tr -d '\0' | wc -c)" = 0 ] || continue     # something is written on it
+    if mkfs.ext4 -q -L HCIMIG-DATA "$d" >/dev/null 2>&1; then
+      echo "prepared the blank disk $d to keep the manager's state across restarts"
+      dev=$d
+    else
+      echo "could not prepare the blank disk $d; the manager's state stays in memory"
+    fi
+    break
+  done
+fi
+if [ -n "$dev" ]; then
+  # A disk that was not unmounted cleanly (power cut): repair what can be
+  # repaired without questions before mounting.
+  e2fsck -p "$dev" >/dev/null 2>&1
+  if mount "$dev" "$data" 2>/dev/null; then
+    chmod 700 "$data"
+    echo "manager state is kept on $dev (it survives restarts)"
+    exit 0
+  fi
+  echo "the data disk $dev could not be mounted; the manager's state stays in memory"
+  exit 1
+fi
+echo "manager state is in memory only: add a small empty disk to this VM and restart to keep it"
+exit 1

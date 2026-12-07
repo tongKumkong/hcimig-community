@@ -1,0 +1,2004 @@
+package main
+
+import (
+	"bytes"
+	"encoding/csv"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"hcimig/internal/manager"
+	"hcimig/internal/proto"
+	"hcimig/internal/trace"
+	"hcimig/internal/transfer"
+)
+
+// hcimig ctl: operate the manager from a shell, a script or an AI agent.
+// Every command prints JSON with --json and uses exit codes that can be
+// tested: 0 ok, 1 error, 3 timed out waiting, 4 the job failed.
+
+const ctlHelp = `hcimig ctl - operate the manager from the command line
+
+  hcimig ctl [--manager URL] [--token-file FILE] [--json] <command>
+
+Connection (flags or environment):
+  --manager      manager URL, ideally with its fingerprint: https://host:8443#sha256=...   (HCIMIG_MANAGER)
+  --token-file   file holding the admin token (default hcimig-data/admin-token)            (HCIMIG_ADMIN_TOKEN_FILE)
+
+Commands:
+  status                         everything: jobs, sources, destination VMs
+  jobs | sources | vms           one list
+  machines [--q TEXT] [--group problem|ready|to-start|moving|done] [--site S] [--platform P]
+           [--connection C] [--cluster C] [--host H] [--destination D] [--wave W] [--cause K]
+           [--rule NAME] [--plan planned|waiting|missed] [--sort KEY|-KEY] [--csv] [-o FILE]
+                                 every machine the filter matches (values: a,b for several), as a table
+                                 or CSV (id, name, status, group, cause, site, cluster, host, destination, ...)
+  act start|plan-cutover|source-after|pause|resume|remove|verify|set-wave|apply-rules|handover|start-anyway|settings [--ids a,b | --from FILE.csv | filter flags]
+           [--arg VALUE] --yes
+                                 one action on many machines (--from: a CSV with an id column, e.g. from
+                                 machines --csv). plan-cutover --arg "YYYY-MM-DD HH:MM"|off; source-after
+                                 --arg keep|disconnect|shutdown; apply-rules places machines the mapping rules
+                                 placed again (until their new VM is made); settings --arg '{"path":"relay"}' changes
+                                 what a migration will do (limit_mbps, path, freeze, start_destination, keep_agent,
+                                 keep_mac, virtio, cpus, memory_mb), from its next copy. Prints what was done and what was refused
+                                 and why; exit 5 when something was refused
+  batch <connection> [--refs vm-1,vm-2 | --from FILE.csv | --cluster C --host H --folder F --q TEXT]
+           [--destination D] [--interval MIN] [--source-after ...] [--auto-start] [--wave W]
+           [--key KEY] [--no-wait]
+                                 add many VMs of a connection: a reader for each, then its job with this
+                                 set-up (the flags of create). --from: a CSV with a ref or name column.
+                                 Runs in the manager; prints progress until done. --key: the same key
+                                 again returns that batch instead of starting another. VMs already added
+                                 are skipped. Exit 5 when some were refused
+  job <job>                      one job with its log and passes
+  create --source S [--name N] [--destination D] [--disks sda,sdb] [--interval MIN]
+         [--pool P --tenant T --vm-group G --network REF[=IP],... --storage-class C]  (SCP target; also for batch)
+         [--keep-mac] [--no-quiesce] [--no-start] [--path auto|direct|relay] [--limit-mbps N]
+         [--raid plain|as-is]   software RAID of the source (an md RAID set of Linux). Default plain:
+                                a set the source's reader can turn arrives as ONE plain disk with the
+                                same data, and its members are not copied (--disks then names disks
+                                of that list: "hcimig agent --list" on the source shows it). as-is:
+                                the set is copied with its disks and stays software RAID.
+         [--set KEY=VALUE,...]  a setting of this migration that has no flag of its own (also for
+                                batch), as docs/api.md lists them: guest_tools=off, restore_ip=off,
+                                drop_dead_shadow_storage=off, fix_names=0, ... The manager refuses a
+                                key it does not know. adapt=off leaves the copied system as it is
+                                (no driver, network setting or platform tool is added): for a
+                                destination that is a physical server, or a system that may be
+                                migrated back; a destination that reports itself as a physical
+                                machine is left as it is by default, adapt=on adapts it all the same.
+         [--source-after keep|disconnect|shutdown]
+                                what is done to the source at cutover. Default keep: nothing, it keeps
+                                running on the network. disconnect: its network cards are disabled (it
+                                keeps running, nothing is unplugged). shutdown: it is shut down (a
+                                VMware VM before the final copy, so nothing it writes is missed; it
+                                is started again if the cutover does not happen). With
+                                either, the new VM starts when that is done. With keep the new VM
+                                starts beside the running source (same name, same fixed address):
+                                take the source off the network yourself, or add --no-start.
+                                --destination: without it, the one configured destination; "manual"
+                                only when none is configured or asked for by name; with several, say which.
+         [--keep-agent]          (default: the agent is removed from the source after cutover)
+  provision <job>                create the destination VM (or print what to create by hand)
+  remove-half-made <job> --yes [--gone]
+                                 delete the VM a failed creation may have left on the platform (only
+                                 under the name hcimig gave it); --gone: it was deleted by hand, clear
+                                 the note and delete nothing
+  bind <job> <vm>                use this booted VM for the job (its disks are overwritten)
+  sync <job>                     start a sync pass now
+  test-start <job>               a test start: the platform clones the new VM as it is after the last
+                                 copy, the clone is adapted and started with its network cards
+                                 disconnected. The source is not asked anything and the migration goes
+                                 on (Sangfor HCI). The job shows the test VM and its state
+  test-end <job>                 power the test VM off and remove it (HCI: to its Recycle Bin)
+  reimage <job>                  restart the new VM from the manager's current boot image
+  verify <job>                   a copy that reads and compares every block of the new VM's disks and
+                                 repairs what differs (slower; the report records it)
+  interval <job> <minutes>       sync on a schedule (0 = off)
+  virtio <job> on|off            off: keep this machine's new VM on an IDE disk after the cutover
+  source-after <job> keep|disconnect|shutdown
+                                 change what is done to the source at cutover (see create)
+  cutover <job> --yes            final pass, adapt the guest, switch over (a source that names what it
+                                 wrote gets an ordinary copy first when the last one is over 10 minutes old)
+  handover <job>                 SCP: hand the cut-over VM to its tenant, group and networks again
+                                 (safe to repeat; what is done already is skipped)
+  target <job> [--destination D] [--datastore S] [--pool P --tenant T --vm-group G] [--network REF[=IP],...]
+         [--storage-class C] [--scp CONN]
+                                 change where a job goes, until its cutover starts (checked as at create)
+  backup <file>                  the whole manager as one file (its id, jobs, waves, archive; passwords
+                                 and the admin token only when the manager keeps sign-ins)
+  restore <file> --yes           check a backup and put it in place at the manager's next start
+  network [--ip A/P] [--gw G] [--dns "D1 D2"] [--dhcp]
+                                 the manager machine's own address, gateway and DNS server (boot image);
+                                 a change is confirmed from here, or rolled back after 60 s
+  plan <job> "YYYY-MM-DD HH:MM"|off
+                                 start the cutover by itself at that local time (a maintenance window);
+                                 not started if the machine is not ready within an hour of it; off cancels
+  stop <job>                     stop the running copy (blocks already copied are kept; not during
+                                 the guest adaptation); waits until the job is usable again
+  wait <job> [--state synced|done|ready] [--timeout SECONDS]
+  takeover <job> <manager-id> --yes
+                                 another manager copied this machine and is gone for good: let this
+                                 manager remove that manager's snapshots of this machine (only this one)
+  manager [--name NAME]          this manager's id and name (another manager names it in its messages);
+                                 --name sets the name
+  delete <job> --yes [--with-vm] remove the machine from hcimig; --with-vm also deletes the new VM hcimig
+                                 made for it (never a finished migration's); without it the VM stays
+  enroll [24h|7d|30d]            the install commands for sources (their code works that long, default 24h)
+  enroll renew [now]             new key for the new VMs' boot images (admin); "now" uploads them at once
+  trail <job> [--level debug|info|warn|error] [--step S] [--follow] [--json]
+                                 every step of the job from every component (default level info;
+                                 --step finalize also shows finalize.*; --json prints one event per line)
+  report [<job>] [-o FILE] [--csv] [--lang en|th]
+                                 the migration report for one job or all: what was migrated, every copy,
+                                 the cutover time, what is left to do (HTML; --csv: one line per machine)
+  bundle [<job>] [-o FILE]       download the diagnostics bundle (.tar.gz) to attach to a support ticket;
+                                 start reading at steps.txt inside it. Without <job>: the manager's own
+                                 log, node logs and settings (for problems before any machine exists)
+  check <connection|destination> [--deep] [--vm VM]
+                                 try every call hcimig will need on that platform and print the checklist
+                                 (worst first: what failed, what it blocks, what to do). --deep also writes:
+                                 on an HCI it creates, edits and deletes a small test VM hcimig-check-*; on
+                                 vSphere it takes and removes a snapshot of --vm. Exit 4 when blocked
+  collector status <conn>        the collector of a vSphere connection (signed in on the console)
+  collector deploy <conn> [--place HOST|CLUSTER] [--datastore D] [--network N] [--ip A/24 --gw G --dns S]
+                                 put a collector VM at that VMware site and wait until it reports in
+                                 (omitted choices take the recommended defaults; exit 3 if it does not report)
+  collector remove <conn> --yes [--wait | --force]
+                                 stop its readers, delete its VM and its ISO file, forget it
+  collector update <conn> [--wait | --force]
+                                 start the collector again from this manager's image (same name, place,
+                                 addresses and VMs) and wait until it reports in. Both are refused while
+                                 copies run through it or a cutover runs or is planned within 30 minutes:
+                                 --wait does it when they end (new copies through it wait up to 10 min),
+                                 --force interrupts the copies (they continue by themselves; never a cutover)
+  node uninstall <node> [--forget] [--timeout SECONDS]
+                                 remove hcimig from a source machine (its program, log spool, folders) or
+                                 from a Hyper-V host (its readers stop first); --forget also forgets a
+                                 source that has no migration. Waits for the answer (default 300 s);
+                                 exit 1 with the command to run by hand when the machine is not reporting
+  collector deploy <conn> --remote   ... for a VMware site elsewhere: it joins through the public address
+  wan status                     machines at other sites: settings, the firewall rule, remote nodes, join codes
+  wan enable --address HOST[:PORT] [--listen :8444] [--allow CIDR,...] [--new-vms on|off]
+                                 let machines at other sites reach this manager (HOST:PORT as seen from them)
+                                 --new-vms on: new VMs may also report in through that address, for
+                                 destinations whose networks cannot reach this manager directly (a
+                                 tenant's network at a provider)
+  wan disable                    stop the public listener
+  wan join-code [--for linux|windows|hyperv|vmware|nutanix|other] [--hours 24] [--uses 1]
+                                 a one-time code and the command to run on the remote machine
+  wan revoke <code-id>           make a join code unusable
+
+<job>, S and <vm> are names or ids. Typical unattended run:
+  hcimig ctl create --source web01 --interval 30 && hcimig ctl provision web01 &&
+  hcimig ctl wait web01 --state ready && hcimig ctl sync web01 && hcimig ctl wait web01 --state synced &&
+  hcimig ctl cutover web01 --yes && hcimig ctl wait web01 --state done
+`
+
+type ctl struct {
+	base, token string
+	hc          *http.Client
+	json        bool
+	mgrVersion  string // the manager's release, once asked (httpError)
+	// colForce, colWait: collector update / remove --force, --wait.
+	colForce, colWait bool
+}
+
+func (c *ctl) call(method, path string, body interface{}) (map[string]interface{}, error) {
+	var rd io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, c.base+path, rd)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("X-Hcimig", "1")
+	req.Header.Set("X-Hcimig-TZ", localZone())
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var out map[string]interface{}
+	b, _ := io.ReadAll(resp.Body)
+	json.Unmarshal(b, &out)
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, c.httpError(method, path, resp.StatusCode, b)
+	}
+	return out, nil
+}
+
+// httpError: the manager's own message; without one (a call this manager
+// does not have answers the router's plain "404 page not found"), say so,
+// never an empty "<nil>".
+func (c *ctl) httpError(method, path string, code int, body []byte) error {
+	var e struct {
+		Error string `json:"error"`
+	}
+	json.Unmarshal(body, &e)
+	if e.Error != "" {
+		return errors.New(e.Error)
+	}
+	call := method + " " + strings.SplitN(path, "?", 2)[0]
+	if code == http.StatusNotFound || code == http.StatusMethodNotAllowed {
+		return fmt.Errorf("this manager (release %s) is older than this CLI (release %s) and has no %s: update the manager, or use the CLI that came with it",
+			c.managerVersion(), Version, call)
+	}
+	msg := strings.TrimSpace(string(body))
+	if len(msg) > 200 {
+		msg = msg[:200]
+	}
+	if msg == "" {
+		msg = http.StatusText(code)
+	}
+	return fmt.Errorf("%s: HTTP %d: %s", call, code, msg)
+}
+
+// managerVersion: the manager's release, from /api/state (asked once).
+func (c *ctl) managerVersion() string {
+	if c.mgrVersion != "" {
+		return c.mgrVersion
+	}
+	c.mgrVersion = "unknown"
+	req, err := http.NewRequest("GET", c.base+"/api/state", nil)
+	if err != nil {
+		return c.mgrVersion
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return c.mgrVersion
+	}
+	defer resp.Body.Close()
+	var st struct {
+		Options struct {
+			Version string `json:"version"`
+		} `json:"options"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 256<<20)).Decode(&st) == nil && st.Options.Version != "" {
+		c.mgrVersion = st.Options.Version
+	}
+	return c.mgrVersion
+}
+
+func (c *ctl) state() map[string]interface{} {
+	s, err := c.call("GET", "/api/state", nil)
+	if err != nil {
+		fatal("%v", err)
+	}
+	return s
+}
+
+// sourceKind: what the source of a job is: "runs" (a machine running its
+// own system; also when it cannot be told), "image" (a machine started
+// from the hcimig image) or "file" (a disk image file).
+func (c *ctl) sourceKind(node string) string {
+	for _, n := range list(c.state(), "nodes") {
+		if str(n, "id") != node {
+			continue
+		}
+		m, _ := n["machine"].(map[string]interface{})
+		switch {
+		case m["boot_image"] == true:
+			return "image"
+		case str(m, "platform") == "image":
+			return "file"
+		}
+	}
+	return "runs"
+}
+
+func list(s map[string]interface{}, key string) []map[string]interface{} {
+	var out []map[string]interface{}
+	if l, ok := s[key].([]interface{}); ok {
+		for _, x := range l {
+			if m, ok := x.(map[string]interface{}); ok {
+				out = append(out, m)
+			}
+		}
+	}
+	return out
+}
+
+func str(m map[string]interface{}, k string) string {
+	if v, ok := m[k]; ok && v != nil {
+		return fmt.Sprint(v)
+	}
+	return ""
+}
+
+// find resolves a name or id; ambiguous or unknown names are errors that
+// list the choices, so an automated caller can correct itself.
+func find(items []map[string]interface{}, what, ref string) map[string]interface{} {
+	var hit []map[string]interface{}
+	var names []string
+	for _, it := range items {
+		names = append(names, str(it, "name"))
+		if str(it, "id") == ref || strings.EqualFold(str(it, "name"), ref) {
+			hit = append(hit, it)
+		}
+	}
+	if len(hit) > 1 {
+		// Several of one name, one of them reporting: that one is meant (a
+		// machine installed again under a new identity leaves its old
+		// entries listed, offline; the lab, 2026-12-05). Entries without
+		// the field (jobs, destinations) are not told apart this way.
+		var on []map[string]interface{}
+		var ids []string
+		for _, it := range hit {
+			if v, ok := it["online"].(bool); ok && v {
+				on = append(on, it)
+			}
+			ids = append(ids, str(it, "id"))
+		}
+		if len(on) == 1 {
+			return on[0]
+		}
+		if _, isNode := hit[0]["online"].(bool); isNode && len(on) == 0 {
+			// All of them earlier entries of a machine that no longer
+			// reports (after a cutover the agent is removed from it).
+			fatal("%s %q: %d entries of this name and none of them is reporting now (ids: %s). If the machine was migrated or its agent removed, install the agent on it again and use the new entry; to use an earlier entry all the same, name its id", what, ref, len(hit), strings.Join(ids, ", "))
+		}
+		fatal("%s %q: %d matches (ids: %s): name the id", what, ref, len(hit), strings.Join(ids, ", "))
+	}
+	if len(hit) != 1 {
+		fatal("%s %q: %d matches (available: %s)", what, ref, len(hit), strings.Join(names, ", "))
+	}
+	return hit[0]
+}
+
+func (c *ctl) emit(v interface{}, human func()) {
+	if c.json || human == nil {
+		b, _ := json.MarshalIndent(v, "", "  ")
+		fmt.Println(string(b))
+		return
+	}
+	human()
+}
+
+// lastFinishedPass: the newest pass that ended (worked or failed), nil when
+// none has: a pass that runs has no figures yet.
+func lastFinishedPass(ps []interface{}) map[string]interface{} {
+	for i := len(ps) - 1; i >= 0; i-- {
+		p, _ := ps[i].(map[string]interface{})
+		if p == nil {
+			continue
+		}
+		secs, _ := p["seconds"].(float64)
+		if ok, _ := p["ok"].(bool); ok || str(p, "error") != "" || secs > 0 {
+			return p
+		}
+	}
+	return nil
+}
+
+// jobFacts prints what holds a job up or what it is doing: where it
+// stopped, the cause the machine list gives, and the progress of a running
+// pass.
+func (c *ctl) jobFacts(j map[string]interface{}, cause string) {
+	if st := str(j, "failed_step"); st != "" {
+		fmt.Printf("   stopped at: %s\n", st)
+	}
+	if cause != "" {
+		fmt.Printf("   cause: %s\n", cause)
+	}
+	if p, ok := j["progress"].(map[string]interface{}); ok && (str(j, "state") == "syncing" || str(j, "state") == "cutover") {
+		done, _ := p["total_done"].(float64)
+		total, _ := p["total_size"].(float64)
+		pct := 0.0
+		if total > 0 {
+			pct = done * 100 / total
+		}
+		fmt.Printf("   progress: %s %.1f %%: compared %s of %s, sent %s (%s on the wire)\n", str(p, "phase"), pct,
+			transfer.Human(int64(done)), transfer.Human(int64(total)), transfer.Human(num(p, "sent_bytes")), transfer.Human(num(p, "wire_bytes")))
+	}
+}
+
+// jobRow: the job's row in the machine list and its cause in words (nil
+// and "" from a manager without the list).
+func (c *ctl) jobRow(j map[string]interface{}) (map[string]interface{}, string) {
+	res, err := c.call("GET", "/api/machines?"+url.Values{"q": {str(j, "name")}, "page_size": {"50"}, "facets": {"0"}}.Encode(), nil)
+	if err != nil {
+		return nil, ""
+	}
+	texts, _ := res["cause_text"].(map[string]interface{})
+	for _, r := range list(res, "machines") {
+		if str(r, "id") != str(j, "id") {
+			continue
+		}
+		k := str(r, "cause")
+		if k != "" && texts != nil && str(texts, k) != "" {
+			k = str(texts, k) + " (" + k + ")"
+		}
+		return r, k
+	}
+	return nil, ""
+}
+
+func num(m map[string]interface{}, k string) int64 {
+	f, _ := m[k].(float64)
+	return int64(f)
+}
+
+// managerZone: the zone of the manager's clock, read from the offset of the
+// job's creation time (the job log's times are written in it).
+func managerZone(j map[string]interface{}) *time.Location {
+	if t, err := time.Parse(time.RFC3339Nano, str(j, "created")); err == nil {
+		_, off := t.Zone()
+		return time.FixedZone("", off)
+	}
+	return time.UTC
+}
+
+// logLineLocal turns the "MM-DD HH:MM:SS text" of a job log line, written
+// in the manager's zone and without a year, into this computer's time with
+// the year (taken from the job's creation; a month before it is the next
+// year). Other lines are printed as they are.
+func logLineLocal(line string, zone *time.Location, created string) string {
+	// Since release 40: "2006-01-02 15:04:05 -07:00 text".
+	const withZone = "2006-01-02 15:04:05 -07:00"
+	if len(line) > len(withZone) && line[len(withZone)] == ' ' {
+		if t, err := time.Parse(withZone, line[:len(withZone)]); err == nil {
+			return t.Local().Format("2006-01-02 15:04:05") + line[len(withZone):]
+		}
+	}
+	if len(line) < 15 || line[14] != ' ' {
+		return line
+	}
+	ct, err := time.Parse(time.RFC3339Nano, created)
+	if err != nil {
+		return line
+	}
+	ct = ct.In(zone)
+	t, err := time.ParseInLocation("2006-01-02 15:04:05", fmt.Sprintf("%04d-%s", ct.Year(), line[:14]), zone)
+	if err != nil {
+		return line
+	}
+	if t.Before(ct.Add(-24 * time.Hour)) {
+		t = t.AddDate(1, 0, 0) // the log went past a new year
+	}
+	return t.Local().Format("2006-01-02 15:04:05") + line[14:]
+}
+
+func gib(v interface{}) string {
+	f, _ := v.(float64)
+	return fmt.Sprintf("%.1f GiB", f/(1<<30))
+}
+
+func ctlMain(args []string) {
+	fs := newFlags("ctl")
+	mgr := fs.String("manager", envOr("HCIMIG_MANAGER", "https://127.0.0.1:8443"), "manager URL")
+	tf := fs.String("token-file", envOr("HCIMIG_ADMIN_TOKEN_FILE", "hcimig-data/admin-token"), "file with the admin token")
+	asJSON := fs.Bool("json", false, "print JSON")
+	fs.Usage = func() { fmt.Fprint(os.Stderr, ctlHelp) }
+	fs.Parse(args)
+	rest := fs.Args()
+	if len(rest) == 0 {
+		fs.Usage()
+		os.Exit(2)
+	}
+	if rest[0] == "help" {
+		// No token needed: also the smoke test of a built CLI
+		// (scripts/check.sh).
+		fmt.Print(ctlHelp)
+		return
+	}
+	tok, err := os.ReadFile(*tf)
+	if err != nil {
+		fatal("cannot read the admin token: %v (use --token-file)", err)
+	}
+	pin, url := "", *mgr
+	if i := strings.Index(url, "#sha256="); i >= 0 {
+		pin, url = url[i+8:], url[:i]
+	}
+	c := &ctl{base: strings.TrimRight(url, "/"), token: strings.TrimSpace(string(tok)), json: *asJSON,
+		hc: &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{TLSClientConfig: proto.PinnedTLS(pin)}}}
+
+	cmd, a := rest[0], rest[1:]
+	// Flags may follow the positional arguments (ctl cutover web01 --yes).
+	sub := newFlags("ctl " + cmd)
+	yes := sub.Bool("yes", false, "confirm")
+	withVM := sub.Bool("with-vm", false, "delete: also delete the new VM hcimig made")
+	goneFlag := sub.Bool("gone", false, "remove-half-made: it was deleted by hand; clear the note only")
+	source := sub.String("source", "", "")
+	name := sub.String("name", "", "")
+	destn := sub.String("destination", "", "") // empty: the manager picks the only real destination
+	disks := sub.String("disks", "", "")
+	interval := sub.Int("interval", 0, "")
+	keepMAC := sub.Bool("keep-mac", false, "")
+	raid := sub.String("raid", "", "")
+	var sets multi
+	sub.Var(&sets, "set", "")
+	noQ := sub.Bool("no-quiesce", false, "")
+	// What is done to the source at cutover is never chosen for the
+	// person: without a flag nothing is done to it. The two older flags
+	// are still accepted.
+	srcAfter := sub.String("source-after", "", "")
+	keepSrc := sub.Bool("keep-source-running", false, "")
+	shutSrc := sub.Bool("shutdown-source", false, "")
+	noStart := sub.Bool("no-start", false, "")
+	path := sub.String("path", "auto", "")
+	limit := sub.Int("limit-mbps", 0, "")
+	want := sub.String("state", "synced", "")
+	timeout := sub.Int("timeout", 86400, "")
+	level := sub.String("level", "info", "")
+	stepF := sub.String("step", "", "")
+	follow := sub.Bool("follow", false, "")
+	outF := sub.String("o", "", "")
+	reportCSV := sub.Bool("csv", false, "")
+	reportLang := sub.String("lang", "en", "")
+	subJSON := sub.Bool("json", false, "")
+	place := sub.String("place", "", "")
+	dstore := sub.String("datastore", "", "")
+	network := sub.String("network", "", "")
+	ip := sub.String("ip", "", "")
+	gw := sub.String("gw", "", "")
+	dns := sub.String("dns", "", "")
+	dhcp := sub.Bool("dhcp", false, "")
+	pool := sub.String("pool", "", "")
+	tenant := sub.String("tenant", "", "")
+	group := sub.String("vm-group", "", "") // the VM group in SCP; --group is the list filter (problem, ready, ...)
+	storageClass := sub.String("storage-class", "", "")
+	scpConn := sub.String("scp", "", "")
+	// target: what --pool/--tenant/--vm-group/--network/--storage-class/
+	// --datastore say (nil: nothing). --network: a comma list, one per
+	// card in order, each <ref>[=<ip>].
+	target := func() map[string]interface{} {
+		if *pool == "" && *tenant == "" && *group == "" && *network == "" && *storageClass == "" && *dstore == "" {
+			return nil
+		}
+		t := map[string]interface{}{"destination": *destn, "datastore": *dstore, "pool": *pool, "tenant": *tenant, "group": *group,
+			"create_group": *group != "", "storage_class": *storageClass, "scp": *scpConn}
+		if *network != "" {
+			var cards []map[string]string
+			for _, n := range splitList(*network) {
+				ref, ip, _ := strings.Cut(n, "=")
+				cards = append(cards, map[string]string{"network": ref, "ip": ip})
+			}
+			t["cards"] = cards
+		}
+		for k, v := range t {
+			if v == "" || v == false {
+				delete(t, k)
+			}
+		}
+		return t
+	}
+	remote := sub.Bool("remote", false, "")
+	address := sub.String("address", "", "")
+	listen := sub.String("listen", "", "")
+	allow := sub.String("allow", "", "")
+	newVMs := sub.String("new-vms", "", "")
+	forW := sub.String("for", "linux", "")
+	hours := sub.Int("hours", 24, "")
+	uses := sub.Int("uses", 1, "")
+	keepAgent := sub.Bool("keep-agent", false, "")
+	forget := sub.Bool("forget", false, "")
+	deep := sub.Bool("deep", false, "")
+	vmF := sub.String("vm", "", "")
+	var mf machineFilter
+	sub.StringVar(&mf.q, "q", "", "")
+	sub.StringVar(&mf.group, "group", "", "")
+	sub.StringVar(&mf.site, "site", "", "")
+	sub.StringVar(&mf.platform, "platform", "", "")
+	sub.StringVar(&mf.connection, "connection", "", "")
+	sub.StringVar(&mf.cluster, "cluster", "", "")
+	sub.StringVar(&mf.host, "host", "", "")
+	sub.StringVar(&mf.wave, "wave", "", "")
+	sub.StringVar(&mf.cause, "cause", "", "")
+	sub.StringVar(&mf.rule, "rule", "", "")
+	sub.StringVar(&mf.plan, "plan", "", "")
+	sub.StringVar(&mf.sort, "sort", "", "")
+	folder := sub.String("folder", "", "")
+	refs := sub.String("refs", "", "")
+	ids := sub.String("ids", "", "")
+	from := sub.String("from", "", "")
+	key := sub.String("key", "", "")
+	argF := sub.String("arg", "", "")
+	autoStart := sub.Bool("auto-start", false, "")
+	noWait := sub.Bool("no-wait", false, "")
+	force := sub.Bool("force", false, "")
+	waitFor := sub.Bool("wait", false, "")
+	var pos []string
+	for len(a) > 0 {
+		if strings.HasPrefix(a[0], "-") {
+			sub.Parse(a)
+			a = sub.Args()
+			continue
+		}
+		pos, a = append(pos, a[0]), a[1:]
+	}
+	arg := func(i int, what string) string {
+		if len(pos) <= i {
+			fatal("%s: missing %s (see hcimig ctl -h)", cmd, what)
+		}
+		return pos[i]
+	}
+	job := func() map[string]interface{} { return c.jobByRef(arg(0, "<job>")) }
+	act := func(j map[string]interface{}, action, argv string) {
+		p := "/api/jobs/" + str(j, "id") + "/" + action
+		if argv != "" {
+			p += "?arg=" + argv
+		}
+		if action == "provision" {
+			// The manager answers when the new VM exists; the first one of
+			// a site also uploads the boot image, minutes on a slow link.
+			old := c.hc.Timeout
+			c.hc.Timeout = 20 * time.Minute
+			defer func() { c.hc.Timeout = old }()
+		}
+		if _, err := c.call("POST", p, nil); err != nil {
+			fatal("%v", err)
+		}
+	}
+	printJobs := func(js []map[string]interface{}) {
+		w := 20
+		for _, j := range js {
+			if n := len([]rune(str(j, "name"))); n > w {
+				w = n
+			}
+		}
+		if w > 64 {
+			w = 64
+		}
+		fmt.Printf("%-*s %-12s %-10s %s\n", w, "JOB", "STATE", "SCHEDULE", "DETAIL")
+		for _, j := range js {
+			sch := "manual"
+			if n, _ := j["interval_min"].(float64); n > 0 {
+				sch = fmt.Sprintf("%.0f min", n)
+			}
+			d := str(j, "detail")
+			if ps, ok := j["passes"].([]interface{}); ok && d == "" {
+				if p := lastFinishedPass(ps); p != nil {
+					d = fmt.Sprintf("last pass: %s changed of %s compared", gib(p["changed"]), gib(p["compared"]))
+				}
+			}
+			if t, ok := j["test"].(map[string]interface{}); ok {
+				// A test start in progress belongs in the row: without it
+				// the list said nothing of a test VM that runs, or of what
+				// the platform did with it (the lab, 2026-12-07).
+				td := "test start: " + str(t, "state")
+				if x := str(t, "detail"); x != "" {
+					td += " (" + x + ")"
+				}
+				if d != "" {
+					td += "; " + d
+				}
+				d = td
+			}
+			name := str(j, "name")
+			if r := []rune(name); len(r) > w {
+				name = string(r[:w-1]) + "…"
+			}
+			st := str(j, "status") // the machine list's word, as "ctl jobs" shows it
+			if st == "" {
+				st = str(j, "state")
+			}
+			fmt.Printf("%-*s %-12s %-10s %s\n", w, name, st, sch, d)
+		}
+	}
+	printNodes := func(ns []map[string]interface{}, kind string) {
+		for _, l := range nodeTable(ns, kind, time.Now()) {
+			fmt.Println(l)
+		}
+	}
+
+	if *subJSON {
+		c.json = true
+	}
+	switch cmd {
+	case "trail":
+		j := job()
+		c.trail(str(j, "id"), trace.NormLevel(*level), *stepF, *follow)
+		return
+	case "report":
+		id := ""
+		if len(pos) > 0 {
+			id = str(job(), "id")
+		}
+		c.report(id, *outF, *reportCSV, *reportLang)
+		return
+	case "bundle":
+		if len(pos) == 0 {
+			c.bundle("", *outF)
+			return
+		}
+		c.bundle(str(job(), "id"), *outF)
+		return
+	case "check":
+		c.check(arg(0, "<connection|destination>"), *deep, *vmF, *timeout)
+		return
+	case "wan":
+		c.wan(arg(0, "status|enable|disable|join-code|revoke"), pos, *address, *listen, *allow, *newVMs, *forW, *hours, *uses)
+		return
+	case "status":
+		s := c.state()
+		c.emit(s, func() {
+			printJobs(list(s, "jobs"))
+			fmt.Println()
+			printNodes(list(s, "nodes"), "agent")
+			fmt.Println()
+			printNodes(list(s, "nodes"), "receiver")
+		})
+	case "jobs":
+		rows, _ := c.machines(mf)
+		var js []map[string]interface{}
+		for _, r := range rows {
+			if str(r, "kind") == "job" {
+				r["state"] = r["status"]
+				js = append(js, r)
+			}
+		}
+		c.emit(js, func() { printJobs(js) })
+	case "sources", "vms":
+		kind := map[string]string{"sources": "agent", "vms": "receiver"}[cmd]
+		out := c.nodes(kind)
+		c.emit(out, func() { printNodes(out, kind) })
+	case "machines":
+		mf.destination = *destn
+		rows, total := c.machines(mf)
+		w := io.Writer(os.Stdout)
+		if *outF != "" {
+			f, err := os.Create(*outF)
+			if err != nil {
+				fatal("%v", err)
+			}
+			defer f.Close()
+			w = f
+		}
+		if c.json && !*reportCSV {
+			c.emit(rows, nil)
+			return
+		}
+		printMachines(rows, *reportCSV, w)
+		if !*reportCSV && *outF == "" {
+			fmt.Printf("%d machine(s)\n", total)
+		}
+	case "act":
+		action := arg(0, "start|plan-cutover|source-after|pause|resume|remove")
+		mf.destination = *destn
+		var idl []string
+		if *ids != "" {
+			idl = splitList(*ids)
+		} else if *from != "" {
+			idl = readCSVColumn(*from, "id")
+		}
+		v := *argF
+		if action == "remove" && *withVM {
+			v = "with-vm" // also delete the new VMs hcimig made (an operation)
+		}
+		if action == "set-target" && v == "" {
+			// The target from the same flags as ctl target.
+			t := target()
+			if t == nil && *destn != "" {
+				t = map[string]interface{}{"destination": *destn}
+			}
+			if t == nil {
+				fatal("act set-target: give --destination [--datastore], or --pool --tenant --vm-group --network ..., or --arg JSON")
+			}
+			b, _ := json.Marshal(t)
+			v = string(b)
+		}
+		if action == "plan-cutover" && v != "" && v != "off" {
+			at, err := time.ParseInLocation("2006-01-02 15:04", v, time.Local)
+			if err != nil {
+				if at, err = time.Parse(time.RFC3339, v); err != nil {
+					fatal("--arg: give the time as \"2006-01-02 15:04\" (local time), or off")
+				}
+			}
+			v = at.Format(time.RFC3339)
+		}
+		c.actMany(action, v, idl, mf, *yes)
+	case "batch":
+		conn := arg(0, "<connection>")
+		body := map[string]interface{}{"connection": conn, "key": *key, "wave": mf.wave}
+		switch {
+		case *refs != "":
+			body["refs"] = splitList(*refs)
+		case *from != "":
+			// A CSV with a ref column, or a name column (names are
+			// looked up in the connection's list).
+			if vals := readCSVColumnOpt(*from, "ref"); vals != nil {
+				body["refs"] = vals
+			} else {
+				body["refs"] = c.refsByName(conn, readCSVColumn(*from, "name"))
+			}
+		case mf.cluster != "" || mf.host != "" || *folder != "" || mf.q != "":
+			body["select"] = map[string]string{"cluster": mf.cluster, "host": mf.host, "folder": *folder, "q": mf.q}
+		default:
+			fatal("batch: give --refs, --from FILE, or --cluster/--host/--folder/--q")
+		}
+		after, err := sourceAfterFlag(*srcAfter, *keepSrc, *shutSrc)
+		if err != nil {
+			fatal("%v", err)
+		}
+		body["setup"] = map[string]interface{}{"destination": *destn, "interval_min": *interval, "keep_mac": *keepMAC, "freeze": !*noQ,
+			"source_after": after, "start_destination": !*noStart, "path": *path, "limit_mbps": *limit, "auto_start": *autoStart}
+		if p, err := setFlags(sets); err != nil {
+			fatal("%v", err)
+		} else if p != nil {
+			body["setup"].(map[string]interface{})["params"] = p
+		}
+		if t := target(); t != nil {
+			body["setup"].(map[string]interface{})["target"] = t
+		}
+		c.batch(conn, body, !*noWait)
+	case "job":
+		j := job()
+		row, cause := c.jobRow(j)
+		if row != nil && str(row, "status") != "" {
+			j["status"] = str(row, "status")
+		}
+		c.emit(j, func() {
+			printJobs([]map[string]interface{}{j})
+			c.jobFacts(j, cause)
+			if l, ok := j["log"].([]interface{}); ok {
+				zone := managerZone(j)
+				fmt.Printf("   log (times in this computer's zone, %s):\n", manager.ZoneLabel(time.Local, time.Now()))
+				for _, x := range l {
+					fmt.Println("  ", logLineLocal(fmt.Sprint(x), zone, str(j, "created")))
+				}
+			}
+		})
+	case "create":
+		if *source == "" {
+			fatal("create: --source is required")
+		}
+		n := find(c.nodes("agent"), "source", *source)
+		// Without --name the manager names it, in the time zone of its
+		// Settings or else this computer's (sent with every call).
+		after, err := sourceAfterFlag(*srcAfter, *keepSrc, *shutSrc)
+		if err != nil {
+			fatal("%v", err)
+		}
+		body := map[string]interface{}{"source_node": str(n, "id"), "name": *name, "destination": *destn, "interval_min": *interval,
+			"keep_mac": *keepMAC, "freeze": !*noQ, "source_after": after, "shutdown_source": after == "shutdown", "start_destination": !*noStart, "path": *path, "limit_mbps": *limit,
+			"keep_agent": *keepAgent}
+		switch *raid {
+		case "", "plain":
+		case "as-is":
+			body["raid_as_is"] = true
+		default:
+			fatal("--raid is plain (the default: a software RAID set the source's reader can turn arrives as one plain disk) or as-is (copied with its disks, as it is)")
+		}
+		if *disks != "" {
+			body["disks"] = splitList(*disks)
+		}
+		if p, err := setFlags(sets); err != nil {
+			fatal("%v", err)
+		} else if p != nil {
+			body["params"] = p
+		}
+		if t := target(); t != nil {
+			body["target"] = t
+			delete(body, "destination")
+		}
+		out, err := c.call("POST", "/api/jobs", body)
+		if err != nil {
+			fatal("%v", err)
+		}
+		c.emit(out, func() {
+			fmt.Println("created job", out["id"])
+			// What the manager said at creation (the pre-check's notes,
+			// "this source was migrated before", ...) is said here too,
+			// not only in the job's record.
+			for _, l := range createNotes(out["log"]) {
+				fmt.Println("  " + l)
+			}
+		})
+	case "provision", "sync", "handover", "verify", "test-start", "test-end", "reimage":
+		act(job(), cmd, "")
+		c.emit(map[string]string{"ok": cmd}, func() { fmt.Println(cmd, "started") })
+	case "bind":
+		act(job(), "bind", str(find(c.nodes("receiver"), "vm", arg(1, "<vm>")), "id"))
+		c.emit(map[string]string{"ok": "bind"}, func() { fmt.Println("bound") })
+	case "stop":
+		j := job()
+		act(j, "stop", "")
+		// The source confirms, or the manager closes the pass after 30 s.
+		deadline := time.Now().Add(time.Duration(*timeout) * time.Second)
+		if *timeout == 86400 {
+			deadline = time.Now().Add(90 * time.Second)
+		}
+		for {
+			j = c.jobByRef(str(j, "id"))
+			st := str(j, "state")
+			if j["stopping"] == nil && st != "syncing" && st != "cutover" {
+				c.emit(j, func() { fmt.Println(str(j, "name"), "is", st+":", str(j, "detail")) })
+				return
+			}
+			if time.Now().After(deadline) {
+				c.emit(j, func() { fmt.Println("timed out; job is", st) })
+				os.Exit(3)
+			}
+			time.Sleep(time.Second)
+		}
+	case "network":
+		if *ip == "" && *gw == "" && *dns == "" && !*dhcp {
+			out, err := c.call("GET", "/api/manager/network", nil)
+			if err != nil {
+				fatal("%v", err)
+			}
+			c.emit(out, func() {
+				b, _ := json.MarshalIndent(out, "", "  ")
+				fmt.Println(string(b))
+			})
+			return
+		}
+		body := map[string]string{"ip": *ip, "gw": *gw, "dns": *dns}
+		if *dhcp {
+			body = map[string]string{"net": "dhcp"}
+		}
+		out, err := c.call("PUT", "/api/manager/network", body)
+		if err != nil {
+			fatal("%v", err)
+		}
+		// Confirmed by reaching the manager again: at its new address if it
+		// changed. Without that, it rolls back by itself.
+		bases := []string{c.base}
+		if *ip != "" {
+			if scheme, rest, ok := strings.Cut(c.base, "://"); ok {
+				hostport := strings.SplitN(rest, "/", 2)[0]
+				nb := scheme + "://" + strings.SplitN(*ip, "/", 2)[0]
+				if i := strings.LastIndex(hostport, ":"); i >= 0 && !strings.Contains(hostport[i:], "]") {
+					nb += hostport[i:]
+				}
+				bases = append([]string{nb}, bases...)
+			}
+		}
+		var cerr error
+		for i := 0; i < 10; i++ {
+			for _, b := range bases {
+				cc := *c
+				cc.base = b
+				if _, cerr = cc.call("POST", "/api/manager/network/confirm", map[string]string{}); cerr == nil {
+					c.emit(out, func() { fmt.Println("network changed and confirmed through", b) })
+					return
+				}
+			}
+			time.Sleep(3 * time.Second)
+		}
+		fatal("the change could not be confirmed (%v): it rolls back by itself at %v", cerr, out["rolls_back_at"])
+	case "target":
+		j := job()
+		t := target()
+		if t == nil && *destn != "" {
+			t = map[string]interface{}{"destination": *destn}
+		}
+		if t == nil {
+			fatal("target: give --destination [--datastore] [--network ...], or --pool --tenant --vm-group --network ref[=ip],... [--storage-class]")
+		}
+		out, err := c.call("PUT", "/api/jobs/"+str(j, "id")+"/target", t)
+		if err != nil {
+			fatal("%v", err)
+		}
+		c.emit(out, func() { fmt.Println(str(j, "name"), "goes to", out["destination"], "target", out["target"]) })
+	case "backup":
+		file := arg(0, "<file>")
+		resp, err := c.get("/api/backup")
+		if err != nil {
+			fatal("%v", err)
+		}
+		b, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			fatal("%v", err)
+		}
+		if err := os.WriteFile(file, b, 0o600); err != nil {
+			fatal("%v", err)
+		}
+		c.emit(map[string]interface{}{"file": file, "bytes": len(b)}, func() { fmt.Printf("backup written to %s (%d bytes)\n", file, len(b)) })
+	case "restore":
+		file := arg(0, "<file>")
+		if !*yes {
+			fatal("restore replaces this manager's state at its next start: add --yes")
+		}
+		b, err := os.ReadFile(file)
+		if err != nil {
+			fatal("%v", err)
+		}
+		out, err := c.call("POST", "/api/restore", json.RawMessage(b))
+		if err != nil {
+			fatal("%v", err)
+		}
+		c.emit(out, func() { fmt.Println("restore of manager", out["manager_id"], "staged:", out["applies"]) })
+	case "interval":
+		act(job(), "interval", arg(1, "<minutes>"))
+		c.emit(map[string]string{"ok": "interval"}, func() { fmt.Println("schedule set") })
+	case "plan":
+		// A time for the cutover, in this computer's local time, or "off".
+		v := arg(1, "<YYYY-MM-DD HH:MM>|off")
+		if v != "off" {
+			var at time.Time
+			var err error
+			for _, layout := range []string{"2006-01-02 15:04", "2006-01-02T15:04", time.RFC3339} {
+				if at, err = time.ParseInLocation(layout, v, time.Local); err == nil {
+					break
+				}
+			}
+			if err != nil {
+				fatal("give the time as \"2006-01-02 15:04\" (local time), or off")
+			}
+			v = at.Format(time.RFC3339)
+		}
+		act(job(), "cutover-at", v)
+		c.emit(map[string]string{"ok": "plan", "at": v}, func() {
+			if v == "off" {
+				fmt.Println("the planned cutover was cancelled")
+			} else {
+				fmt.Println("cutover planned for", v, "- it starts by itself if the machine is copied and its source is online")
+			}
+		})
+	case "virtio":
+		v := arg(1, "on|off")
+		act(job(), "virtio", v)
+		c.emit(map[string]string{"ok": "virtio", "virtio": v}, func() {
+			if v == "off" {
+				fmt.Println("the new VM stays on an IDE disk after the cutover")
+			} else {
+				fmt.Println("the new VM starts from a VirtIO disk when its system has the driver")
+			}
+		})
+	case "source-after":
+		v := arg(1, "keep|disconnect|shutdown")
+		act(job(), "source-after", v)
+		c.emit(map[string]string{"ok": "source-after", "source_after": v}, func() {
+			fmt.Println(map[string]string{"keep": "nothing is done to the source at cutover: it keeps running, on the network",
+				"disconnect": "at cutover the source's network cards are disabled: it keeps running, nothing is unplugged",
+				"shutdown":   "at cutover the source is shut down (a VMware VM before the final copy, so nothing it writes is missed; it is started again if the cutover does not happen)"}[v])
+		})
+	case "takeover":
+		j := job()
+		from := arg(1, "<manager-id>")
+		if !*yes {
+			fatal("taking %s over from manager %s lets this manager remove that manager's snapshots of it: repeat with --yes to confirm", str(j, "name"), from)
+		}
+		act(j, "takeover", from)
+		c.emit(map[string]string{"ok": "takeover", "from": from}, func() {
+			fmt.Println(str(j, "name"), "taken over from manager", from+": its next copy removes that manager's snapshots of it")
+		})
+	case "manager":
+		var body interface{}
+		if *name != "" {
+			body = map[string]string{"name": *name}
+		}
+		method := "GET"
+		if body != nil {
+			method = "POST"
+		}
+		out, err := c.call(method, "/api/manager", body)
+		if err != nil {
+			fatal("%v", err)
+		}
+		c.emit(out, func() { fmt.Printf("manager %v  %v\n", out["id"], out["display_name"]) })
+	case "remove-half-made":
+		j := job()
+		if !*yes {
+			fatal("remove-half-made %s deletes a VM on the platform: repeat with --yes to confirm", str(j, "name"))
+		}
+		arg := ""
+		if *goneFlag {
+			arg = "gone"
+		}
+		act(j, cmd, arg)
+		c.emit(map[string]string{"ok": cmd}, func() { fmt.Println("the half-made VM is cleared: the VM can be created again") })
+	case "cutover", "delete":
+		j := job()
+		if !*yes {
+			fatal("%s %s changes production: repeat with --yes to confirm", cmd, str(j, "name"))
+		}
+		arg := ""
+		if cmd == "delete" && *withVM {
+			arg = "with-vm"
+		}
+		// What the console shows before a cutover: the source is left
+		// running and the new VM is started beside it.
+		if cmd == "cutover" {
+			for _, n := range cutoverNotes(str(j, "name"), str(j, "source_after"), j["start_destination"] == true, j["keep_mac"] == true, c.sourceKind(str(j, "source_node"))) {
+				fmt.Fprintln(os.Stderr, n)
+			}
+		}
+		act(j, cmd, arg)
+		c.emit(map[string]string{"ok": cmd}, func() { fmt.Println(cmd, "started") })
+	case "wait":
+		ref := str(job(), "id")
+		deadline := time.Now().Add(time.Duration(*timeout) * time.Second)
+		for {
+			j := c.jobByRef(ref)
+			st := str(j, "state")
+			// A copy that waits its turn (queued_at) has not run yet: the
+			// state is still the one from before it (the lab, 2026-12-05:
+			// "sync" then "wait --state synced" returned at once).
+			if _, queued := j["queued_at"]; !queued && (st == *want || (*want == "synced" && st == "done")) {
+				c.emit(j, func() { fmt.Println(str(j, "name"), "is", st) })
+				return
+			}
+			if st == "failed" {
+				c.emit(j, func() { fmt.Println(str(j, "name"), "FAILED:", str(j, "detail")) })
+				os.Exit(4)
+			}
+			if time.Now().After(deadline) {
+				c.emit(j, func() { fmt.Println("timed out; job is", st) })
+				os.Exit(3)
+			}
+			time.Sleep(3 * time.Second)
+		}
+	case "collector":
+		c.colForce, c.colWait = *force, *waitFor
+		c.collector(arg(0, "status|deploy|remove|update"), arg(1, "<connection>"), *yes, *timeout,
+			manager.CollectorReq{Place: *place, Datastore: *dstore, Network: *network, IP: *ip, GW: *gw, DNS: *dns, Remote: *remote})
+	case "node":
+		if arg(0, "uninstall") != "uninstall" {
+			fatal("node: only \"uninstall\" (see hcimig ctl -h)")
+		}
+		wait := *timeout
+		if wait > 3600 {
+			wait = 300
+		}
+		c.nodeUninstall(arg(1, "<node>"), *forget, time.Duration(wait)*time.Second)
+	case "enroll":
+		opt := func(i int) string {
+			if len(pos) > i {
+				return pos[i]
+			}
+			return ""
+		}
+		if opt(0) == "renew" {
+			// A new key for the new VMs' boot images (admin). The images
+			// follow at each destination's next new VM, or now with --now.
+			path := "/api/enroll/renew"
+			if opt(1) == "now" {
+				path += "?upload=now"
+			}
+			out, err := c.call("POST", path, map[string]interface{}{})
+			if err != nil {
+				fatal("%v", err)
+			}
+			c.emit(out, func() {
+				fmt.Printf("new VMs' key renewed (generation %v). New VMs already created keep working.\n", out["gen"])
+				for _, d := range list(out, "destinations") {
+					what := map[string]string{"next-vm": "new image uploaded at its next new VM", "uploading": "new image being uploaded now", "manual": "made by hand: each job's image has its own code"}[str(d, "done")]
+					fmt.Printf("  %-24s %s\n", str(d, "destination"), what)
+				}
+			})
+			return
+		}
+		path := "/api/enroll"
+		if v := opt(0); v != "" {
+			path += "?valid=" + strings.TrimSpace(v) // 24h, 7d or 30d (the manager checks)
+		}
+		out, err := c.call("GET", path, nil)
+		if err != nil {
+			fatal("%v", err)
+		}
+		c.emit(out, func() {
+			ic, _ := out["install_code"].(map[string]interface{})
+			fmt.Printf("Linux source:\n  %v\n\nWindows source:\n  %v\n\nThese commands work until %v.\nPowered-off source: boot from the ISO at %v\n", out["linux"], out["windows"], ic["expires"], out["iso"])
+		})
+	default:
+		fs.Usage()
+		os.Exit(2)
+	}
+}
+
+// nodeUninstall removes hcimig from a source machine or a Hyper-V host and
+// waits until the node has answered.
+func (c *ctl) nodeUninstall(ref string, forget bool, wait time.Duration) {
+	var nodes []map[string]interface{}
+	for _, n := range list(c.state(), "nodes") {
+		if k := str(n, "kind"); k == "agent" || k == "hyperv-host" {
+			nodes = append(nodes, n)
+		}
+	}
+	n := find(nodes, "node", ref)
+	id := str(n, "id")
+	if str(n, "kind") == "hyperv-host" {
+		conn := ""
+		for _, cn := range list(c.state(), "connections") {
+			if str(cn, "kind") == "hyperv" && str(cn, "node_id") == id {
+				conn = str(cn, "name")
+			}
+		}
+		if conn == "" {
+			fatal("no Hyper-V connection for %s", str(n, "name"))
+		}
+		out, err := c.call("DELETE", "/api/connections/"+url.PathEscape(conn), nil)
+		if err != nil {
+			fatal("%v", err)
+		}
+		if cmd := str(out, "command"); cmd != "" {
+			c.emit(out, func() {
+				fmt.Printf("%s was not reporting and is forgotten; run this on the host:\n  %s\n", str(n, "name"), cmd)
+			})
+			os.Exit(1)
+		}
+	} else {
+		p := "/api/nodes/" + url.PathEscape(id) + "/uninstall"
+		if forget {
+			p += "?forget=1"
+		}
+		if _, err := c.call("POST", p, nil); err != nil {
+			fatal("%v", err)
+		}
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		var cur map[string]interface{}
+		for _, x := range list(c.state(), "nodes") {
+			if str(x, "id") == id {
+				cur = x
+			}
+		}
+		r, _ := cur["removal"].(map[string]interface{})
+		st := str(r, "state")
+		switch {
+		case cur == nil || st == "removed":
+			c.emit(map[string]interface{}{"node": str(n, "name"), "state": "removed", "removal": r}, func() { fmt.Println("hcimig removed from", str(n, "name")) })
+			return
+		case st == "partial" || st == "refused" || st == "unreachable":
+			c.emit(map[string]interface{}{"node": str(n, "name"), "state": st, "removal": r}, func() {
+				fmt.Println(str(n, "name")+":", st, str(r, "detail"))
+				if res, ok := r["result"].(map[string]interface{}); ok {
+					if l, ok := res["left"].([]interface{}); ok {
+						for _, x := range l {
+							fmt.Println("  left:", x)
+						}
+					}
+				}
+				if cmd := str(r, "command"); cmd != "" && st != "partial" {
+					fmt.Println("run this on the machine:\n ", cmd)
+				}
+			})
+			os.Exit(1)
+		}
+		if time.Now().After(deadline) {
+			c.emit(map[string]interface{}{"node": str(n, "name"), "state": st}, func() { fmt.Println("no answer yet; the node is", st) })
+			os.Exit(3)
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+func (c *ctl) get(path string) (*http.Response, error) {
+	req, err := http.NewRequest("GET", c.base+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != 200 {
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		return nil, c.httpError("GET", path, resp.StatusCode, b)
+	}
+	return resp, nil
+}
+
+// trail prints the events of a job, oldest first; with follow it keeps
+// printing new ones until interrupted.
+func (c *ctl) trail(id, level, step string, follow bool) {
+	// From the very first event, page by page: asked without "since" the
+	// manager answers with the newest events only, and the start of a long
+	// job (its creation, its first copy) would be left out without a word.
+	since := time.Unix(0, 0).UTC().Format(time.RFC3339Nano)
+	if !c.json {
+		fmt.Fprintf(os.Stderr, "# times on the manager's clock, in this computer's zone (%s); p<N> is the pass (p0: before the first copy)\n", manager.ZoneLabel(time.Local, time.Now()))
+	}
+	for {
+		q := url.Values{"level": {level}, "limit": {"5000"}}
+		if step != "" {
+			q.Set("step", step)
+		}
+		if since != "" {
+			q.Set("since", since)
+		}
+		resp, err := c.get("/api/jobs/" + url.PathEscape(id) + "/trail?" + q.Encode())
+		if err != nil {
+			fatal("%v", err)
+		}
+		var out struct {
+			Events []trace.Event `json:"events"`
+			More   bool          `json:"more"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		if err != nil {
+			fatal("reading the trail: %v", err)
+		}
+		for i := range out.Events {
+			e := &out.Events[i]
+			if c.json {
+				b, _ := json.Marshal(e)
+				fmt.Println(string(b))
+			} else {
+				fmt.Println(manager.TrailLineIn(e, time.Local))
+			}
+			since = e.RT.UTC().Format(time.RFC3339Nano)
+		}
+		if out.More && since != "" {
+			continue // more after this page
+		}
+		if !follow {
+			return
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+// bundle saves the diagnostics bundle of a job.
+func (c *ctl) bundle(id, out string) {
+	p := "/api/jobs/" + url.PathEscape(id) + "/bundle"
+	if id == "" {
+		p, id = "/api/bundle", "manager"
+	}
+	resp, err := c.get(p)
+	if err != nil {
+		fatal("%v", err)
+	}
+	defer resp.Body.Close()
+	if out == "" {
+		if _, p, err := mime.ParseMediaType(resp.Header.Get("Content-Disposition")); err == nil && p["filename"] != "" {
+			out = filepath.Base(p["filename"])
+		} else {
+			out = "hcimig-" + id + ".tar.gz"
+		}
+	}
+	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		fatal("%v", err)
+	}
+	n, err := io.Copy(f, resp.Body)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		fatal("writing %s: %v", out, err)
+	}
+	c.emit(map[string]interface{}{"file": out, "bytes": n}, func() {
+		fmt.Printf("wrote %s (%d KiB). Read steps.txt in it first.\n", out, (n+1023)/1024)
+	})
+}
+
+// report downloads the migration report: for one job or for all of them,
+// as a page (HTML, prints well) or as CSV with one line per machine.
+func (c *ctl) report(id, out string, asCSV bool, lang string) {
+	q := url.Values{}
+	if id != "" {
+		q.Set("job", id)
+	}
+	if asCSV {
+		q.Set("format", "csv")
+	} else {
+		q.Set("lang", lang)
+		// Times as on this computer's clock, not the manager's.
+		_, off := time.Now().Zone()
+		q.Set("tz", strconv.Itoa(off/60))
+	}
+	resp, err := c.get("/api/migration-report?" + q.Encode())
+	if err != nil {
+		fatal("%v", err)
+	}
+	defer resp.Body.Close()
+	if out == "" {
+		out = "hcimig-report.html"
+		if _, p, err := mime.ParseMediaType(resp.Header.Get("Content-Disposition")); err == nil && p["filename"] != "" {
+			out = filepath.Base(p["filename"])
+		}
+	}
+	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		fatal("%v", err)
+	}
+	n, err := io.Copy(f, resp.Body)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		fatal("writing %s: %v", out, err)
+	}
+	c.emit(map[string]interface{}{"file": out, "bytes": n}, func() {
+		fmt.Printf("wrote %s (%d KiB). Open it in a browser; print it to keep it as a PDF.\n", out, (n+1023)/1024)
+	})
+}
+
+// wan shows and changes the settings for machines at other sites.
+func (c *ctl) wan(action string, pos []string, address, listen, allow, newVMs, forW string, hours, uses int) {
+	show := func(v map[string]interface{}) {
+		c.emit(v, func() {
+			on := "off"
+			if v["enabled"] == true {
+				on = "on"
+			}
+			fmt.Printf("Machines at other sites: %s", on)
+			if v["running"] == true {
+				fmt.Printf(" (public listener %v running)", v["listen"])
+			} else if e := str(v, "error"); e != "" {
+				fmt.Printf(" (not running: %s)", e)
+			}
+			fmt.Println()
+			if r, ok := v["rule"].(map[string]interface{}); ok {
+				fmt.Printf("Firewall: %v\n", r["text"])
+			}
+			if u := str(v, "public_url"); u != "" {
+				fmt.Printf("Remote nodes use: %s\n", u)
+			}
+			if a, ok := v["allow"].([]interface{}); ok && len(a) > 0 {
+				fmt.Printf("Allowed from: %v\n", a)
+			}
+			if v["new_vms"] == true {
+				fmt.Println("New VMs may report in through the public address (for destinations whose networks cannot reach this manager directly).")
+			}
+			ns, _ := v["remote_nodes"].([]interface{})
+			if v["connected"] != true {
+				fmt.Println("No remote machine has connected yet.")
+			}
+			for _, x := range ns {
+				n := x.(map[string]interface{})
+				fmt.Printf("  %-24s %-12s online=%v from %v\n", str(n, "name"), str(n, "kind"), n["online"], n["remote"])
+			}
+			if cs, _ := v["codes"].([]interface{}); len(cs) > 0 {
+				fmt.Println("Join codes:")
+				for _, x := range cs {
+					jc := x.(map[string]interface{})
+					fmt.Printf("  %-10s %-10s %-8s uses %v/%v  expires %v\n", str(jc, "id"), str(jc, "for"), str(jc, "state"), jc["uses"], jc["max_uses"], jc["expires"])
+				}
+			}
+		})
+	}
+	switch action {
+	case "status":
+		v, err := c.call("GET", "/api/wan", nil)
+		if err != nil {
+			fatal("%v", err)
+		}
+		show(v)
+	case "enable", "disable":
+		cur, err := c.call("GET", "/api/wan", nil)
+		if err != nil {
+			fatal("%v", err)
+		}
+		body := map[string]interface{}{"enabled": action == "enable", "public_address": str(cur, "public_address"), "listen": str(cur, "listen"), "allow": cur["allow"]}
+		if address != "" {
+			body["public_address"] = address
+		}
+		if listen != "" {
+			body["listen"] = listen
+		}
+		switch newVMs {
+		case "":
+		case "on", "off":
+			body["new_vms"] = newVMs == "on"
+		default:
+			fatal("--new-vms: on or off")
+		}
+		if allow != "" {
+			body["allow"] = splitList(allow)
+		}
+		v, err := c.call("POST", "/api/wan", body)
+		if err != nil {
+			fatal("%v", err)
+		}
+		show(v)
+	case "join-code":
+		v, err := c.call("POST", "/api/wan/codes", map[string]interface{}{"for": forW, "hours": hours, "max_uses": uses})
+		if err != nil {
+			fatal("%v", err)
+		}
+		c.emit(v, func() {
+			fmt.Printf("Join code %v (works %v time(s), expires %v). Run this on the remote machine:\n\n  %v\n", v["id"], v["max_uses"], v["expires"], v[forW])
+		})
+	case "revoke":
+		if len(pos) < 2 {
+			fatal("wan revoke: missing <code-id>")
+		}
+		if _, err := c.call("DELETE", "/api/wan/codes/"+url.PathEscape(pos[1]), nil); err != nil {
+			fatal("%v", err)
+		}
+		c.emit(map[string]string{"ok": "revoked"}, func() { fmt.Println("revoked") })
+	default:
+		fatal("wan: status | enable | disable | join-code | revoke")
+	}
+}
+
+// colHint: what to say after a refused update or removal.
+func colHint(err error, what string) string {
+	switch {
+	case strings.Contains(err.Error(), "through this collector ("):
+		return "\nsay --wait to have it " + what + " when they end (new copies through it wait meanwhile)"
+	case strings.Contains(err.Error(), "a cutover goes first"):
+		return ""
+	}
+	return ""
+}
+
+// collector shows, deploys or removes the collector of a vSphere connection.
+func (c *ctl) collector(action, connRef string, yes bool, timeout int, req manager.CollectorReq) {
+	conn := func() map[string]interface{} { return find(list(c.state(), "connections"), "connection", connRef) }
+	cn := str(conn(), "name")
+	colOf := func() map[string]interface{} {
+		m, _ := conn()["collector"].(map[string]interface{})
+		return m
+	}
+	show := func(col map[string]interface{}) string {
+		if col == nil {
+			return "no collector"
+		}
+		s := fmt.Sprintf("%s: %s", str(col, "name"), str(col, "state"))
+		if str(col, "state") == "uploading" {
+			s += fmt.Sprintf(" %s%%", str(col, "progress"))
+		}
+		if str(col, "state") == "ready" {
+			s += fmt.Sprintf(" (online %s, %s VM(s), %s)", str(col, "online"), str(col, "vms"), strings.Trim(str(col, "ips"), "[]"))
+		}
+		if d := str(col, "detail"); d != "" {
+			s += " - " + d
+		}
+		if u, _ := col["update"].(map[string]interface{}); u != nil {
+			s += fmt.Sprintf(" - update %s -> %s: %s", str(u, "from"), str(u, "to"), str(u, "state"))
+			if str(u, "state") == "running" {
+				s += " (" + str(u, "step")
+				if str(u, "step") == "upload" {
+					s += " " + str(u, "progress") + "%"
+				}
+				s += ")"
+			}
+			if d := str(u, "detail"); d != "" {
+				s += " - " + d
+			}
+		}
+		return s
+	}
+	deadline := time.Now().Add(time.Duration(timeout) * time.Second)
+	switch action {
+	case "status":
+		col := colOf()
+		c.emit(col, func() { fmt.Println(show(col)) })
+	case "deploy":
+		out, err := c.call("POST", "/api/connections/"+url.PathEscape(cn)+"/collector", req)
+		if err != nil {
+			fatal("%v", err)
+		}
+		if !c.json {
+			fmt.Printf("deploying %v on %v, datastore %v, network %v\n", out["name"], out["place"], out["datastore"], out["network"])
+		}
+		last := ""
+		for {
+			col := colOf()
+			if s := show(col); s != last && !c.json {
+				fmt.Println(s)
+				last = s
+			}
+			switch {
+			case col == nil:
+				fatal("the collector disappeared")
+			case str(col, "state") == "ready":
+				c.emit(col, nil2(c.json))
+				return
+			case str(col, "state") == "failed":
+				c.emit(col, nil2(c.json))
+				os.Exit(4)
+			case str(col, "late") == "true" || time.Now().After(deadline):
+				c.emit(col, nil2(c.json))
+				os.Exit(3)
+			}
+			time.Sleep(3 * time.Second)
+		}
+	case "remove":
+		if !yes {
+			fatal("collector remove %s deletes the collector VM: repeat with --yes to confirm", cn)
+		}
+		q := ""
+		if c.colForce {
+			q = "?force=1"
+		} else if c.colWait {
+			q = "?wait=1"
+		}
+		if _, err := c.call("DELETE", "/api/connections/"+url.PathEscape(cn)+"/collector"+q, nil); err != nil {
+			fatal("%v%s", err, colHint(err, "removed"))
+		}
+		last := ""
+		for {
+			col := colOf()
+			if p, _ := col["pending"].(map[string]interface{}); p != nil {
+				if s := "waits: " + str(p, "why"); s != last && !c.json {
+					fmt.Println(s)
+					last = s
+				}
+				time.Sleep(5 * time.Second)
+				continue
+			}
+			if col == nil {
+				c.emit(map[string]string{"ok": "removed"}, func() {
+					fmt.Println("collector removed: its VM and its ISO file on the datastore are deleted (a file that could not be deleted is named in hcimig ctl bundle)")
+				})
+				return
+			}
+			if str(col, "state") == "failed" {
+				c.emit(col, func() { fmt.Println(show(col)) })
+				os.Exit(4)
+			}
+			if time.Now().After(deadline) {
+				c.emit(col, func() { fmt.Println("timed out: " + show(col)) })
+				os.Exit(3)
+			}
+			time.Sleep(2 * time.Second)
+		}
+	case "update":
+		if _, err := c.call("POST", "/api/connections/"+url.PathEscape(cn)+"/collector/update", map[string]bool{"force": c.colForce, "wait": c.colWait}); err != nil {
+			fatal("%v%s", err, colHint(err, "updated"))
+		}
+		last := ""
+		for {
+			col := colOf()
+			if p, _ := col["pending"].(map[string]interface{}); p != nil {
+				if s := "waits: " + str(p, "why"); s != last && !c.json {
+					fmt.Println(s)
+					last = s
+				}
+				time.Sleep(5 * time.Second)
+				continue
+			}
+			if s := show(col); s != last && !c.json {
+				fmt.Println(s)
+				last = s
+			}
+			if col == nil {
+				fatal("the collector disappeared")
+			}
+			u, _ := col["update"].(map[string]interface{})
+			switch {
+			case u == nil:
+				c.emit(col, func() { fmt.Printf("collector %s updated: hcimig %s\n", str(col, "name"), str(col, "version")) })
+				return
+			case str(u, "state") == "failed":
+				c.emit(col, nil2(c.json))
+				os.Exit(4)
+			case str(u, "late") == "true" || time.Now().After(deadline):
+				c.emit(col, nil2(c.json))
+				os.Exit(3)
+			}
+			time.Sleep(3 * time.Second)
+		}
+	default:
+		fatal("collector: status, deploy, remove or update")
+	}
+}
+
+// nil2 prints nothing more in human mode (the progress lines said it all).
+func nil2(asJSON bool) func() {
+	if asJSON {
+		return nil
+	}
+	return func() {}
+}
+
+// check runs the compatibility check of a connection or an HCI destination
+// and prints its checklist. A destination's boot image is put on its
+// datastore in the background: wait for it (up to timeout seconds).
+func (c *ctl) check(ref string, deep bool, vm string, timeout int) {
+	st := c.state()
+	base := ""
+	name := ""
+	for _, x := range list(st, "connections") {
+		if str(x, "name") == ref {
+			base, name = "/api/connections/", ref
+		}
+	}
+	for _, x := range list(st, "destinations") {
+		if base == "" && str(x, "name") == ref {
+			base, name = "/api/destinations/", ref
+		}
+	}
+	if base == "" {
+		fatal("check: no connection or destination called %q (see hcimig ctl status)", ref)
+	}
+	long := *c
+	hc := *c.hc
+	hc.Timeout = 40 * time.Minute // a deep check creates and removes things
+	long.hc = &hc
+	if !c.json && deep {
+		fmt.Println("deep check: this creates a test object on the platform and removes it again ...")
+	}
+	out, err := long.call("POST", base+url.PathEscape(name)+"/check", map[string]interface{}{"deep": deep, "vm": vm})
+	if err != nil {
+		fatal("%v", err)
+	}
+	rep, _ := out["report"].(map[string]interface{})
+	deadline := time.Now().Add(time.Duration(timeout) * time.Second)
+	if timeout > 900 {
+		deadline = time.Now().Add(15 * time.Minute)
+	}
+	for running(rep) && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Second)
+		g, err := c.call("GET", base+url.PathEscape(name)+"/check", nil)
+		if err != nil {
+			fatal("%v", err)
+		}
+		if r, ok := g["report"].(map[string]interface{}); ok {
+			rep = r
+		}
+	}
+	c.emit(rep, func() { printReport(rep) })
+	if str(rep, "verdict") == "blocked" {
+		os.Exit(4)
+	}
+}
+
+func running(rep map[string]interface{}) bool {
+	cs, _ := rep["checks"].([]interface{})
+	for _, x := range cs {
+		if m, ok := x.(map[string]interface{}); ok && str(m, "status") == "running" {
+			return true
+		}
+	}
+	return false
+}
+
+// printReport prints a check report as a table, worst first.
+func printReport(rep map[string]interface{}) {
+	cs, _ := rep["checks"].([]interface{})
+	ok, ran := 0, 0
+	for _, x := range cs {
+		m := x.(map[string]interface{})
+		if str(m, "status") != "skip" {
+			ran++
+		}
+		if str(m, "status") == "ok" {
+			ok++
+		}
+	}
+	verdict := map[string]string{"ok": "READY", "limited": "LIMITED", "blocked": "BLOCKED"}[str(rep, "verdict")]
+	fmt.Printf("%s  %s - %d of %d checks passed", str(rep, "target"), verdict, ok, ran)
+	if about := str(rep, "about"); about != "" {
+		fmt.Printf("  (%s)", about)
+	}
+	fmt.Println()
+	if str(rep, "version") != "" && str(rep, "tested") != "true" {
+		fmt.Println("  not tested with this version")
+	}
+	fmt.Printf("%-8s %-45s %s\n", "RESULT", "CHECK", "DETAIL")
+	for _, x := range cs {
+		m := x.(map[string]interface{})
+		fmt.Printf("%-8s %-45s %s\n", strings.ToUpper(str(m, "status")), str(m, "title"), str(m, "detail"))
+		if s := str(m, "status"); s == "fail" || s == "warn" {
+			if b := str(m, "blocks"); b != "" {
+				fmt.Printf("%-8s %-45s blocks: %s\n", "", "", b)
+			}
+			if f := str(m, "fix"); f != "" {
+				fmt.Printf("%-8s %-45s fix:    %s\n", "", "", f)
+			}
+		}
+	}
+	if l := str(rep, "leftover"); l != "" {
+		fmt.Printf("LEFT BEHIND by the deep check: %s - remove it by hand\n", l)
+	}
+}
+
+// nodeTable is the list "ctl sources" and "ctl vms" print: by name, of one
+// name the one that reports first and then the newest. A machine installed
+// again under a new identity leaves its earlier entries listed, offline,
+// with the jobs they belonged to: they are told apart by when they were
+// last seen and marked, so that nobody picks one of them (the lab,
+// 2026-12-05: four entries of one name, nothing to tell them apart).
+func nodeTable(ns []map[string]interface{}, kind string, now time.Time) []string {
+	var rows []map[string]interface{}
+	for _, n := range ns {
+		if str(n, "kind") == kind {
+			rows = append(rows, n)
+		}
+	}
+	on := func(n map[string]interface{}) bool { v, _ := n["online"].(bool); return v }
+	seen := func(n map[string]interface{}) time.Time {
+		t, _ := time.Parse(time.RFC3339Nano, str(n, "last_seen"))
+		return t
+	}
+	sort.SliceStable(rows, func(a, b int) bool {
+		x, y := rows[a], rows[b]
+		if nx, ny := strings.ToLower(str(x, "name")), strings.ToLower(str(y, "name")); nx != ny {
+			return nx < ny
+		}
+		if on(x) != on(y) {
+			return on(x)
+		}
+		return seen(x).After(seen(y))
+	})
+	out := []string{fmt.Sprintf("%-24s %-8s %-16s %-10s %-10s %s", strings.ToUpper(kind), "ONLINE", "ADDRESS", "ID", "LAST SEEN", "")}
+	for i, n := range rows {
+		last, note := "now", ""
+		if !on(n) {
+			last = "never"
+			if t := seen(n); !t.IsZero() {
+				last = agoShort(now.Sub(t))
+			}
+			if i > 0 && strings.EqualFold(str(rows[i-1], "name"), str(n, "name")) {
+				note = "earlier entry of this name"
+			}
+		}
+		out = append(out, strings.TrimRight(fmt.Sprintf("%-24s %-8s %-16s %-10s %-10s %s", str(n, "name"), str(n, "online"), str(n, "remote"), str(n, "id"), last, note), " "))
+	}
+	return out
+}
+
+// agoShort: "40 s ago", "12 min ago", "7 h ago", "3 d ago".
+func agoShort(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%d s ago", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%d min ago", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%d h ago", int(d.Hours()))
+	}
+	return fmt.Sprintf("%d d ago", int(d.Hours()/24))
+}
+
+// cutoverNotes is what "ctl cutover" says about the source before it asks
+// for the cutover, as the console's dialog does. kind: "runs" (a machine
+// running its own system), "image" (a machine started from the hcimig
+// image, its own system off) or "file" (a disk image file).
+func cutoverNotes(name, after string, start, keepMAC bool, kind string) []string {
+	if !start {
+		return nil
+	}
+	var out []string
+	keep := after == "" || after == "keep"
+	switch {
+	case keep && kind == "runs":
+		out = append(out, "note: nothing is done to the source of "+name+" (a source that runs keeps running) and the new VM is started: unless the source is off, both will be on the network with the same name and, where the address is fixed, the same address. Take the source off the network or shut it down before the new VM is used. To have hcimig do it, say so before the cutover: source-after <job> disconnect|shutdown")
+	case keep && kind == "image":
+		// Its own system is off now, so nothing clashes at the cutover;
+		// it does when somebody starts the machine from its own disk
+		// later (asked on the lab, 2026-12-05: the command said nothing).
+		out = append(out, "note: nothing is done to the source of "+name+": it stays as it is, started from the hcimig image, its own system off. Do not start it from its own disk while the new VM is in use with the same name and address. To have hcimig shut it down at the cutover, say so before: source-after <job> shutdown")
+	}
+	// The same MAC addresses on two machines that are both on the
+	// network: also a machine started from the hcimig image, whose
+	// card stays up whatever its own system does.
+	if keepMAC && kind != "file" && (keep || (after == "disconnect" && kind == "image")) {
+		out = append(out, "note: the new VM of "+name+" gets the source's MAC addresses and is started while the source's cards are still on the network: two machines with one MAC address disturb each other, and a DHCP server gives both the same address. Shut the source down or unplug it at the cutover (source-after <job> shutdown does it)")
+	}
+	return out
+}
+
+// sourceAfterFlag is what "ctl create" asks for the source at cutover:
+// --source-after, or one of the two older flags. Nothing given is "keep":
+// the source is a production machine and is left alone unless a person
+// says otherwise.
+func sourceAfterFlag(after string, keep, shutdown bool) (string, error) {
+	switch after {
+	case "keep", "disconnect", "shutdown":
+		if (keep && after != "keep") || (shutdown && after != "shutdown") {
+			return "", fmt.Errorf("--source-after %s contradicts --keep-source-running or --shutdown-source: give one", after)
+		}
+		return after, nil
+	case "":
+	default:
+		return "", fmt.Errorf("--source-after: keep, disconnect or shutdown, not %q", after)
+	}
+	if keep && shutdown {
+		return "", fmt.Errorf("--keep-source-running contradicts --shutdown-source: give one")
+	}
+	if shutdown {
+		return "shutdown", nil
+	}
+	return "keep", nil
+}
+
+// readCSVColumnOpt is readCSVColumn, nil when the file has no such column.
+func readCSVColumnOpt(file string, name string) []string {
+	f, err := os.Open(file)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	cr := csv.NewReader(f)
+	cr.FieldsPerRecord = -1
+	h, err := cr.Read()
+	if err != nil {
+		return nil
+	}
+	for _, c := range h {
+		if strings.EqualFold(strings.TrimSpace(c), name) {
+			return readCSVColumn(file, name)
+		}
+	}
+	return nil
+}
+
+// refsByName looks VM names up in the connection's list.
+func (c *ctl) refsByName(conn string, names []string) []string {
+	res, err := c.call("GET", "/api/connections/"+url.PathEscape(conn)+"/vms", nil)
+	if err != nil {
+		fatal("%v", err)
+	}
+	by := map[string][]string{}
+	for _, v := range list(res, "vms") {
+		k := strings.ToLower(str(v, "name"))
+		by[k] = append(by[k], str(v, "ref"))
+	}
+	var out []string
+	for _, n := range names {
+		switch r := by[strings.ToLower(n)]; len(r) {
+		case 1:
+			out = append(out, r[0])
+		case 0:
+			fatal("batch: no VM called %q on %s", n, conn)
+		default:
+			fatal("batch: %d VMs called %q on %s: give their refs (%s)", len(r), n, conn, strings.Join(r, ", "))
+		}
+	}
+	return out
+}
+
+// localZone: this computer's time zone for the manager (X-Hcimig-TZ): its
+// IANA name when it can be told (TZ, /etc/localtime), else its offset now.
+func localZone() string {
+	if tz := os.Getenv("TZ"); tz != "" && !strings.HasPrefix(tz, ":") {
+		return tz
+	}
+	if p, err := filepath.EvalSymlinks("/etc/localtime"); err == nil {
+		if i := strings.Index(p, "zoneinfo/"); i >= 0 {
+			return p[i+len("zoneinfo/"):]
+		}
+	}
+	return time.Now().Format("-07:00")
+}
+
+// createNotes: the lines of a new job's log worth saying after "created
+// job": everything but the line that only repeats the creation, without the
+// time stamp each line starts with.
+var logStampRE = regexp.MustCompile(`^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d\d:\d\d `)
+
+func createNotes(log interface{}) []string {
+	lines, _ := log.([]interface{})
+	var out []string
+	for _, v := range lines {
+		l, _ := v.(string)
+		l = logStampRE.ReplaceAllString(l, "")
+		if l == "" || strings.HasPrefix(l, "job created for source") || l == "preflight: no problems found" {
+			continue
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+// setFlags reads --set KEY=VALUE (given once with commas, or several
+// times) into a job's params; nil when none was given. Which keys a job
+// may have, and their values, is the manager's to say.
+func setFlags(sets []string) (map[string]string, error) {
+	if len(sets) == 0 {
+		return nil, nil
+	}
+	p := map[string]string{}
+	for _, kv := range sets {
+		i := strings.IndexByte(kv, '=')
+		if i <= 0 {
+			return nil, fmt.Errorf("--set takes KEY=VALUE (for example --set guest_tools=off), not %q", kv)
+		}
+		k := strings.TrimSpace(kv[:i])
+		if _, twice := p[k]; twice {
+			return nil, fmt.Errorf("--set names %q twice", k)
+		}
+		p[k] = strings.TrimSpace(kv[i+1:])
+	}
+	return p, nil
+}

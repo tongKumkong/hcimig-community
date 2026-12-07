@@ -1,0 +1,11 @@
+[Unit]
+Description=hcimig: keep this manager's system log on its data disk
+ConditionPathExists=/run/hcimig/mode.manager
+ConditionPathIsMountPoint=/var/lib/hcimig
+
+[Service]
+ExecStart=/usr/lib/hcimig/keep-syslog
+Restart=always
+RestartSec=10
+StandardOutput=null
+StandardError=journal

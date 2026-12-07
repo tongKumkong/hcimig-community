@@ -1,0 +1,355 @@
+package scp
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"hcimig/internal/trace"
+)
+
+// Image is an image (ISO or template) SCP knows. An ISO hcimig puts into an
+// HCI datastore itself is not listed: SCP only lists images uploaded to it
+// (seen on SCP 6.12).
+type Image struct {
+	ID          string
+	Name        string
+	Status      string // "active" when usable
+	Type        string // image_type: "private", "public", "service", ...
+	Visibility  string
+	DiskFormat  string // "ISO", "aCloud"
+	OSType      string
+	OwnerID     string // the tenant that owns a private image
+	Description string
+	SizeMB      float64
+	Pools       []ImagePool
+}
+
+// ImagePool is a pool an image is bound to.
+type ImagePool struct {
+	ID        string
+	Available bool
+	Arch      string
+}
+
+// InPool reports whether the image is bound to the pool.
+func (im Image) InPool(poolID string) bool {
+	for _, p := range im.Pools {
+		if p.ID == poolID {
+			return true
+		}
+	}
+	return false
+}
+
+// Images lists images, those owned by one tenant when given ("" = all)
+// (GET /janus/20180725/images; the 20200725 list answered HTTP 500 with
+// filters on SCP 6.12).
+func (c *Client) Images(ctx context.Context, tenantID string) ([]Image, error) {
+	rows, err := listOf[struct {
+		ID         str `json:"id"`
+		Name       str `json:"name"`
+		Status     str `json:"status"`
+		Type       str `json:"image_type"`
+		Visibility str `json:"visibility"`
+		DiskFormat str `json:"disk_format"`
+		OSType     str `json:"os_type"`
+		Owner      str `json:"owner_id"`
+		Desc       str `json:"description"`
+		SizeMB     num `json:"size_mb"`
+		AZs        []struct {
+			ID        str `json:"id"`
+			Available num `json:"is_available"`
+			Arch      str `json:"arch_type"`
+		} `json:"azs"`
+	}](ctx, c, "/janus/20180725/images", filter("owner_id", tenantID))
+	var out []Image
+	for _, r := range rows {
+		if !match(string(r.Owner), tenantID) {
+			continue
+		}
+		im := Image{ID: string(r.ID), Name: string(r.Name), Status: string(r.Status), Type: string(r.Type), Visibility: string(r.Visibility),
+			DiskFormat: string(r.DiskFormat), OSType: string(r.OSType), OwnerID: string(r.Owner), Description: string(r.Desc), SizeMB: float64(r.SizeMB)}
+		for _, a := range r.AZs {
+			im.Pools = append(im.Pools, ImagePool{ID: string(a.ID), Available: a.Available != 0, Arch: string(a.Arch)})
+		}
+		out = append(out, im)
+	}
+	return out, err
+}
+
+// DefaultImageOSType is the os_type hcimig gives its boot ISO: SCP accepts
+// only values from its own list ("linux-other" was refused on SCP 6.12;
+// "l2664", 64-bit Linux 2.6 and later, was accepted).
+const DefaultImageOSType = "l2664"
+
+// ImageSpec describes an ISO image to make in SCP.
+type ImageSpec struct {
+	// Name must say which manager and which version the image belongs to,
+	// so two managers or two hcimig versions never pick each other's image.
+	Name        string
+	Description string
+	PoolIDs     []string
+	// TenantID makes a private image owned by that tenant. Empty: an
+	// image of the admin project, private unless Public is set.
+	TenantID string
+	Public   bool
+	OSType   string // default DefaultImageOSType
+}
+
+func (s ImageSpec) check() error {
+	switch {
+	case strings.TrimSpace(s.Name) == "":
+		return errors.New("scp: the image needs a name")
+	case len(s.PoolIDs) == 0:
+		return errors.New("scp: the image needs at least one pool")
+	case s.TenantID != "" && s.Public:
+		return errors.New("scp: an image owned by a tenant cannot be public")
+	}
+	return nil
+}
+
+// CreateImage makes an empty ISO image record (POST /janus/20180725/images)
+// and returns its id and the task that ends once the file is uploaded and
+// distributed to the pools ("Distribution successful: <pool>").
+func (c *Client) CreateImage(ctx context.Context, spec ImageSpec) (id, taskID string, err error) {
+	if err := spec.check(); err != nil {
+		return "", "", err
+	}
+	typ := "private"
+	if spec.Public {
+		typ = "public"
+	}
+	body := map[string]interface{}{"image_type": typ, "disk_format": "ISO", "name": spec.Name,
+		"os_type": orText(spec.OSType, DefaultImageOSType), "azs": spec.PoolIDs}
+	if spec.Description != "" {
+		body["description"] = clip(spec.Description, 100) // SCP refuses longer
+	}
+	if spec.TenantID != "" {
+		body["owner_id"] = spec.TenantID
+	}
+	var r struct {
+		ID     str `json:"id"`
+		TaskID str `json:"task_id"`
+	}
+	if err := c.call(ctx, http.MethodPost, "/janus/20180725/images", nil, body, &r); err != nil {
+		return "", "", err
+	}
+	if r.ID == "" {
+		return "", "", errors.New("SCP accepted the image but returned no id: look for it with Images")
+	}
+	return string(r.ID), string(r.TaskID), nil
+}
+
+// UploadImage sends the file of an image made by CreateImage
+// (PUT /janus/20180725/images/{id}/upload, the file itself as the body).
+// The signature covers the body's SHA-256, so the file is read twice: once
+// to hash it, then from the start again to send it; it is never held in
+// memory. size must be the file's length. An upload that breaks off is not
+// repeated: SCP fails an interrupted upload, so delete the image and make it
+// again. Returns the distribution task id if SCP gives one.
+func (c *Client) UploadImage(ctx context.Context, id string, file io.ReadSeeker, size int64) (string, error) {
+	if id == "" || file == nil {
+		return "", errors.New("scp: UploadImage needs the image id and the file")
+	}
+	path := "/janus/20180725/images/" + url.PathEscape(id) + "/upload"
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return "", fmt.Errorf("reading the image file: %v", err)
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, file)
+	if err != nil {
+		return "", fmt.Errorf("reading the image file: %v", err)
+	}
+	if size > 0 && n != size {
+		return "", fmt.Errorf("the image file has %d bytes, not the %d expected: has it changed?", n, size)
+	}
+	size = n
+	if size == 0 {
+		return "", errors.New("the image file is empty")
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return "", fmt.Errorf("reading the image file: %v", err)
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+
+	if err := c.writePace.wait(ctx); err != nil { // one write, however long it takes
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.uploadTime)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.base+path, io.LimitReader(file, size))
+	if err == nil && c.host != "" {
+		req.Host = c.host
+	}
+	if err != nil {
+		return "", err
+	}
+	req.ContentLength = size
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-Client-Token", newClientToken())
+	if c.sk != "" {
+		auth, date := signSum(c.ak, c.sk, http.MethodPut, req.URL.EscapedPath(), sum, c.now())
+		req.Header.Set("Authorization", auth)
+		req.Header.Set("X-Amz-Date", date)
+	} else {
+		tok, err := c.ensureToken(ctx)
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Authorization", "Token "+tok)
+	}
+	// The client's own per-request timeout would cut a long upload off.
+	hc := &http.Client{Transport: c.hc.Transport}
+	start := time.Now()
+	resp, err := hc.Do(req)
+	var env envelope
+	status := 0
+	if err == nil {
+		status = resp.StatusCode
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if len(strings.TrimSpace(string(b))) > 0 && json.Unmarshal(b, &env) != nil {
+			env = envelope{Code: -1, Message: str("an answer that is not SCP's JSON: " + trim(strings.TrimSpace(string(b)), 120))}
+		}
+	}
+	c.traceCall(http.MethodPut, path, status, env, err, time.Since(start), false)
+	if err != nil {
+		return "", fmt.Errorf("the upload of image %s broke off after %s: %v (SCP fails an interrupted upload: delete the image and make it again)",
+			id, time.Since(start).Round(time.Second), trace.Redact(err.Error()))
+	}
+	if status >= 300 || env.Code.Int() != 0 {
+		return "", c.refusal(http.MethodPut, path, status, env)
+	}
+	c.tr.Event(trace.Info, "api.scp", fmt.Sprintf("uploaded %d MB to SCP image %s in %s", size>>20, id, time.Since(start).Round(time.Second)),
+		trace.F{"image": id, "bytes": size, "dur_ms": time.Since(start).Milliseconds()})
+	var r struct {
+		TaskID str `json:"task_id"`
+	}
+	json.Unmarshal(env.Data, &r)
+	return string(r.TaskID), nil
+}
+
+// EnsureImage returns the active image with spec.Name owned by spec's
+// tenant (or the admin project) and bound to all of spec's pools; when
+// there is none it creates it, uploads file and waits until SCP has
+// distributed it. Calling it again finds the same image.
+func (c *Client) EnsureImage(ctx context.Context, spec ImageSpec, file io.ReadSeeker, size int64) (Image, error) {
+	if err := spec.check(); err != nil {
+		return Image{}, err
+	}
+	owner := spec.TenantID
+	if owner == "" {
+		adm, err := c.AdminTenant(ctx)
+		if err != nil {
+			return Image{}, err
+		}
+		owner = adm.ID
+	}
+	find := func() (*Image, error) {
+		all, err := c.Images(ctx, "")
+		if err != nil {
+			return nil, err
+		}
+		for i := range all {
+			im := all[i]
+			if im.Name != spec.Name || (im.OwnerID != "" && im.OwnerID != owner) {
+				continue
+			}
+			all := true
+			for _, p := range spec.PoolIDs {
+				all = all && im.InPool(p)
+			}
+			if !all {
+				continue
+			}
+			return &im, nil
+		}
+		return nil, nil
+	}
+	im, err := find()
+	if err != nil {
+		return Image{}, err
+	}
+	if im != nil {
+		if im.Status == "active" {
+			return *im, nil
+		}
+		return Image{}, fmt.Errorf("SCP has an image named %q (id %s) in state %q, not active: if no upload is running for it, delete it (DeleteImage) and try again",
+			spec.Name, im.ID, im.Status)
+	}
+	// A private image needs an owner, also one of the admin project
+	// ("Missing parameter: owner", SCP 6.12).
+	mk := spec
+	if !mk.Public {
+		mk.TenantID = owner
+	}
+	id, task, err := c.CreateImage(ctx, mk)
+	if err != nil {
+		return Image{}, err
+	}
+	upTask, err := c.UploadImage(ctx, id, file, size)
+	if err != nil {
+		return Image{}, err
+	}
+	if upTask != "" && upTask != task {
+		if _, err := c.Wait(ctx, upTask); err != nil {
+			return Image{}, fmt.Errorf("distributing image %q: %w", spec.Name, err)
+		}
+	}
+	if task != "" {
+		if _, err := c.Wait(ctx, task); err != nil {
+			return Image{}, fmt.Errorf("distributing image %q: %w", spec.Name, err)
+		}
+	}
+	// SCP's list of images can be behind its own tasks: on a real SCP 6.12
+	// (the lab, 2026-12-07) both tasks had finished ("Distribution
+	// successful") and the list asked at once did not show the image in
+	// its pool; minutes later it did, active. The list is asked again for
+	// a while before that is called a failure.
+	deadline := time.Now().Add(imageListedWait)
+	for {
+		if im, err = find(); err != nil {
+			return Image{}, err
+		}
+		if im != nil && im.ID == id && im.Status == "active" {
+			return *im, nil
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		if err := sleep(ctx, c.pollEvery); err != nil {
+			return Image{}, err
+		}
+	}
+	what := "does not list it in all the pools asked for"
+	if im != nil && im.ID == id {
+		what = fmt.Sprintf("lists it in state %q, not active", im.Status)
+	}
+	return Image{}, fmt.Errorf("SCP finished image %q (id %s) but %s, %s after its tasks ended: try again (the image is used, not uploaded again, once SCP lists it)",
+		spec.Name, id, what, imageListedWait)
+}
+
+// imageListedWait: how long SCP's image list is asked again for an image
+// whose tasks have finished (a variable for the tests).
+var imageListedWait = 3 * time.Minute
+
+// DeleteImage deletes an image (DELETE /janus/20180725/images/{id}: HTTP
+// 204 on SCP 6.12.0, 2026-12-04; the document's /janus/v20180725 form is a
+// typo).
+func (c *Client) DeleteImage(ctx context.Context, id string) error {
+	if id == "" {
+		return errors.New("scp: DeleteImage needs the image id")
+	}
+	_, err := c.run(ctx, http.MethodDelete, "/janus/20180725/images/"+url.PathEscape(id), nil)
+	return err
+}

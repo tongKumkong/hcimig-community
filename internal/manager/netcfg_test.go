@@ -1,0 +1,150 @@
+package manager
+
+import (
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestReachText(t *testing.T) {
+	for _, c := range []struct{ err, url, want string }{
+		{"dial tcp: lookup scp.example.test on [::1]:53: read udp [::1]:40000->[::1]:53: read: connection refused", "https://scp.example.test", "cannot look up names"},
+		{"dial tcp: lookup vc.example.test on 192.0.2.53:53: i/o timeout", "https://vc.example.test", "cannot look up names"},
+		{"dial tcp: lookup nope.example.test on 192.0.2.53:53: no such host", "https://nope.example.test", "does not know the name nope.example.test"},
+		{"could not reach 198.51.100.7:443: EOF", "https://198.51.100.7", "did not answer on its address"},
+		{"read tcp 192.0.2.1:5000->198.51.100.7:443: read: connection reset by peer", "https://198.51.100.7", "use the name"},
+	} {
+		got, ok := reachText(errors.New(c.err), c.url)
+		if !ok || !strings.Contains(got, c.want) || strings.Contains(got, "[::1]") {
+			t.Errorf("%s: %q", c.err, got)
+		}
+	}
+	if _, ok := reachText(errors.New("could not reach scp.example.test:443: EOF"), "https://scp.example.test"); ok {
+		t.Error("EOF on a name is not the address case")
+	}
+}
+
+// Signing in by an address whose front closes the connection: the plain
+// sentence, not "EOF".
+func TestSignInEOFOnAddress(t *testing.T) {
+	m, srv := testManager(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	code, b := apiPost(t, m, srv.URL+"/api/connections", `{"name":"scp-x","kind":"scp","url":"https://`+ln.Addr().String()+`","access_key":"ak-test","secret_key":"sk-test"}`)
+	if code != 400 || !strings.Contains(string(b), "did not answer on its address") || strings.Contains(string(b), "EOF") {
+		t.Fatalf("%d %s", code, b)
+	}
+	if code, b := apiPost(t, m, srv.URL+"/api/connections", `{"name":"scp-y","kind":"scp","url":"https://192.0.2.9","server_name":"https://x","access_key":"a","secret_key":"b"}`); code != 400 || !strings.Contains(string(b), "server_name") {
+		t.Fatalf("server_name check: %d %s", code, b)
+	}
+}
+
+func TestManagerNetwork(t *testing.T) {
+	m, srv := testManager(t)
+	dir := t.TempDir()
+	var mu sync.Mutex
+	applied := 0
+	env := &netEnv{modeFile: filepath.Join(dir, "mode.manager"), static: filepath.Join(dir, "net", "10-hcimig-static.network"),
+		resolv: filepath.Join(dir, "resolv.conf"), route: filepath.Join(dir, "route"), wait: 300 * time.Millisecond,
+		apply: func(string) error { mu.Lock(); applied++; mu.Unlock(); return nil }}
+	m.netst.env = env
+	if code, _ := apiDo(t, m, "PUT", srv.URL+"/api/manager/network", `{"dns":"192.0.2.53"}`); code != 409 {
+		t.Fatalf("not on the boot image: %d", code)
+	}
+	os.WriteFile(env.modeFile, nil, 0o644)
+	os.MkdirAll(filepath.Dir(env.static), 0o755)
+	before := "[Match]\nName=eth0\n[Network]\nAddress=192.0.2.50/24\nGateway=192.0.2.1\n"
+	os.WriteFile(env.static, []byte(before), 0o644)
+	os.WriteFile(env.route, []byte("Iface\tDestination\tGateway\neth0\t00000000\t010200C0\n"), 0o644)
+	_, b := apiDo(t, m, "GET", srv.URL+"/api/manager/network", "")
+	if !strings.Contains(string(b), `"gateway":"192.0.2.1"`) || !strings.Contains(string(b), `"ip":"192.0.2.50/24"`) {
+		t.Fatalf("get: %s", b)
+	}
+	for _, bad := range []string{`{"ip":"192.0.2.60"}`, `{"dns":"dns.example"}`, `{"net":"dhcp","dns":"192.0.2.53"}`} {
+		if code, b := apiDo(t, m, "PUT", srv.URL+"/api/manager/network", bad); code != 400 {
+			t.Fatalf("%s: %d %s", bad, code, b)
+		}
+	}
+	// Not confirmed: rolled back.
+	if code, b := apiDo(t, m, "PUT", srv.URL+"/api/manager/network", `{"dns":"192.0.2.53"}`); code != 200 || !strings.Contains(string(b), "rolls_back_at") {
+		t.Fatalf("set: %d %s", code, b)
+	}
+	if got, _ := os.ReadFile(env.static); !strings.Contains(string(got), "DNS=192.0.2.53") || !strings.Contains(string(got), "Address=192.0.2.50/24") {
+		t.Fatalf("written: %s", got)
+	}
+	if code, _ := apiDo(t, m, "PUT", srv.URL+"/api/manager/network", `{"dns":"192.0.2.54"}`); code != 409 {
+		t.Fatal("one change at a time")
+	}
+	time.Sleep(600 * time.Millisecond)
+	if got, _ := os.ReadFile(env.static); string(got) != before {
+		t.Fatalf("rolled back: %s", got)
+	}
+	if _, err := os.Stat(env.resolv); err == nil {
+		t.Fatal("resolv.conf did not exist before")
+	}
+	// Confirmed: kept, and saved for the next start.
+	apiDo(t, m, "PUT", srv.URL+"/api/manager/network", `{"dns":"192.0.2.53 192.0.2.54"}`)
+	if code, b := apiPost(t, m, srv.URL+"/api/manager/network/confirm", `{}`); code != 200 || !strings.Contains(string(b), `"kept":true`) {
+		t.Fatalf("confirm: %d %s", code, b)
+	}
+	time.Sleep(400 * time.Millisecond)
+	saved, _ := os.ReadFile(filepath.Join(m.cfg.DataDir, "console-settings.json"))
+	rc, _ := os.ReadFile(env.resolv)
+	if !strings.Contains(string(saved), `"dns":"192.0.2.53 192.0.2.54"`) || !strings.Contains(string(saved), `"net":"static"`) || strings.Count(string(rc), "nameserver") != 2 {
+		t.Fatalf("saved %s resolv %s", saved, rc)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if applied != 3 {
+		t.Fatalf("applied %d times", applied)
+	}
+}
+
+// A manager that has its address by DHCP is given an address, a gateway
+// and a DNS server without the word "static" (hcimig ctl network --ip
+// --gw --dns sends just those): an address given is a static address. It
+// was refused with "with DHCP the DNS server comes from DHCP" (the lab,
+// 2026-12-07: a DHCP network that names no DNS server).
+func TestAnAddressGivenToADHCPManagerIsStatic(t *testing.T) {
+	m, srv := testManager(t)
+	dir := t.TempDir()
+	env := &netEnv{modeFile: filepath.Join(dir, "mode.manager"), static: filepath.Join(dir, "net", "10-hcimig-static.network"),
+		resolv: filepath.Join(dir, "resolv.conf"), route: filepath.Join(dir, "route"), wait: 300 * time.Millisecond,
+		apply: func(string) error { return nil }}
+	m.netst.env = env
+	os.WriteFile(env.modeFile, nil, 0o644)
+	os.MkdirAll(filepath.Dir(env.static), 0o755)
+	defer func(v bool) { nicMustExist = v }(nicMustExist)
+	nicMustExist = false
+	// A DNS server alone still needs the address: said as before.
+	if code, b := apiDo(t, m, "PUT", srv.URL+"/api/manager/network", `{"dns":"192.0.2.53"}`); code != 400 || !strings.Contains(string(b), "set a static address") {
+		t.Fatalf("dns alone on DHCP: %d %s", code, b)
+	}
+	code, b := apiDo(t, m, "PUT", srv.URL+"/api/manager/network", `{"ip":"192.0.2.60/24","gw":"192.0.2.1","dns":"192.0.2.53","nic":"eth0"}`)
+	if code != 200 || !strings.Contains(string(b), `"net":"static"`) {
+		t.Fatalf("address, gateway and DNS on a DHCP manager: %d %s", code, b)
+	}
+	got, _ := os.ReadFile(env.static)
+	for _, want := range []string{"Address=192.0.2.60/24", "Gateway=192.0.2.1", "DNS=192.0.2.53"} {
+		if !strings.Contains(string(got), want) {
+			t.Fatalf("written file lacks %s:\n%s", want, got)
+		}
+	}
+}

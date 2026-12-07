@@ -1,0 +1,177 @@
+package manager
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"hcimig/internal/trace"
+)
+
+// The audit record: who did what. Every order from the console or the CLI
+// that creates, changes, cuts over or removes something is one line of
+// <data>/logs/audit.jsonl (rotated at 20 MB, 10 kept). The actor is
+// the named account (accounts.go), or "admin" for the admin token and the
+// console password (the break-glass account).
+
+// AuditEntry is one line of the audit record.
+type AuditEntry struct {
+	At     time.Time `json:"at"`
+	Actor  string    `json:"actor"`
+	Action string    `json:"action"`
+	Target string    `json:"target,omitempty"`
+	Remote string    `json:"remote,omitempty"`
+	Result string    `json:"result,omitempty"` // "" = done; else why it was refused
+	F      trace.F   `json:"f,omitempty"`
+}
+
+type auditLog struct {
+	mu sync.Mutex
+	f  *trace.RotFile
+}
+
+func (m *Manager) auditFile() *trace.RotFile {
+	m.aud.mu.Lock()
+	defer m.aud.mu.Unlock()
+	if m.aud.f == nil {
+		m.aud.f = &trace.RotFile{Path: filepath.Join(m.cfg.DataDir, "logs", "audit.jsonl"), MaxBytes: 20 << 20, Keep: 10}
+	}
+	return m.aud.f
+}
+
+// audit records an order. r may be nil (an order the manager gives itself
+// on a person's behalf, e.g. a batch). Not under m.mu.
+func (m *Manager) audit(r *http.Request, action, target string, f trace.F) {
+	m.auditResult(r, action, target, "", f)
+}
+
+func (m *Manager) auditResult(r *http.Request, action, target, result string, f trace.F) {
+	m.auditWrite(r, action, target, result, f, true)
+}
+
+// auditMany writes an entry without waiting for the disk; the caller
+// calls auditSync once after many (an act on 1,000 machines would
+// otherwise wait for 1,000 fsyncs).
+func (m *Manager) auditMany(r *http.Request, action, target, result string, f trace.F) {
+	m.auditWrite(r, action, target, result, f, false)
+}
+
+func (m *Manager) auditSync() {
+	f2 := m.auditFile()
+	m.aud.mu.Lock()
+	f2.Sync()
+	m.aud.mu.Unlock()
+}
+
+func (m *Manager) auditWrite(r *http.Request, action, target, result string, f trace.F, sync bool) {
+	e := AuditEntry{At: time.Now().UTC(), Actor: "admin", Action: action, Target: target, Result: trace.Redact(result), F: trace.RedactFields(f)}
+	if r != nil {
+		e.Remote = r.RemoteAddr
+	}
+	if ri := reqOf(r); ri != nil && ri.actor != "" {
+		e.Actor = ri.actor
+		ri.audited = true
+	}
+	b, err := json.Marshal(e)
+	if err != nil {
+		return
+	}
+	f2 := m.auditFile()
+	m.aud.mu.Lock()
+	f2.Write(append(b, '\n'))
+	if sync {
+		f2.Sync()
+	}
+	m.aud.mu.Unlock()
+}
+
+// auditNode records what a machine (not a person) tried: actor "node".
+func (m *Manager) auditNode(remote, action, target, result string, f trace.F) {
+	m.auditActor("node", remote, action, target, result, f)
+}
+
+// auditActor records what the manager itself ("manager") or a machine
+// ("node") did or tried.
+func (m *Manager) auditActor(actor, remote, action, target, result string, f trace.F) {
+	e := AuditEntry{At: time.Now().UTC(), Actor: actor, Remote: remote, Action: action, Target: target, Result: trace.Redact(result), F: trace.RedactFields(f)}
+	b, err := json.Marshal(e)
+	if err != nil {
+		return
+	}
+	f2 := m.auditFile()
+	m.aud.mu.Lock()
+	f2.Write(append(b, '\n'))
+	m.aud.mu.Unlock()
+}
+
+// hAudit: GET /api/audit?limit=N&target=X: the newest entries first.
+func (m *Manager) hAudit(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 5000 {
+		limit = 200
+	}
+	q := r.URL.Query()
+	target, action, actor := q.Get("target"), q.Get("action"), q.Get("actor")
+	prefix := q.Get("action_prefix")
+	var since, until, before time.Time
+	for _, x := range []struct {
+		k string
+		t *time.Time
+	}{{"since", &since}, {"until", &until}, {"before", &before}} {
+		if v := q.Get(x.k); v != "" {
+			t, err := time.Parse(time.RFC3339Nano, v)
+			if err != nil {
+				fail(w, 400, fmt.Errorf("%s: an RFC 3339 time (not %q)", x.k, v))
+				return
+			}
+			*x.t = t
+		}
+	}
+	keep := func(e *AuditEntry) bool {
+		return (target == "" || e.Target == target) && (action == "" || e.Action == action) && (actor == "" || e.Actor == actor) &&
+			(prefix == "" || strings.HasPrefix(e.Action, prefix)) && (since.IsZero() || !e.At.Before(since)) &&
+			(until.IsZero() || !e.At.After(until)) && (before.IsZero() || e.At.Before(before))
+	}
+	var out []AuditEntry
+	for _, p := range trace.Segments(filepath.Join(m.cfg.DataDir, "logs", "audit.jsonl")) {
+		fh, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		sc := bufio.NewScanner(fh)
+		sc.Buffer(make([]byte, 64<<10), 1<<20)
+		for sc.Scan() {
+			var e AuditEntry
+			if json.Unmarshal(sc.Bytes(), &e) != nil || !keep(&e) {
+				continue
+			}
+			out = append(out, e)
+			if len(out) > 4*limit {
+				out = append(out[:0], out[len(out)-limit:]...)
+			}
+		}
+		fh.Close()
+	}
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	for a, b := 0, len(out)-1; a < b; a, b = a+1, b-1 {
+		out[a], out[b] = out[b], out[a]
+	}
+	if out == nil {
+		out = []AuditEntry{}
+	}
+	// The next page: entries before the oldest one given (newest first).
+	next := ""
+	if len(out) == limit {
+		next = out[len(out)-1].At.UTC().Format(time.RFC3339Nano)
+	}
+	writeJSON(w, 200, map[string]interface{}{"entries": out, "next_before": next})
+}

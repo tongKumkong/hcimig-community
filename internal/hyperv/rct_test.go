@@ -1,0 +1,617 @@
+package hyperv
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"hcimig/internal/trace"
+	"hcimig/internal/transfer"
+)
+
+// rctFake adds resilient change tracking to fakeHV, answering the WMI
+// scripts of rct.go in the shape Microsoft documents (not yet seen from a
+// real host): recovery checkpoints, their conversion into reference points
+// with one RCT id per disk, GetVirtualDiskChanges since such an id (paged
+// when page > 0) and the destruction of reference points.
+type rctFake struct {
+	*fakeHV
+	mu          sync.Mutex
+	ops         []string
+	seq         int
+	rps         map[string]int // reference point -> seq at its creation
+	writes      []rctWrite
+	page        int64 // > 0: answer at most this many bytes per call
+	fail        map[string]error
+	badIDs      bool   // conversion gives ids no file accepts
+	refused     string // != "": the checkpoint is taken without the guest's help, this is Hyper-V's reason
+	unsure      []string
+	mergeFailed string // != "": Hyper-V's log says the background merge failed, in these words
+	mergeScript string // the last question about a failed merge
+	changes     func(r map[string]interface{})
+	n           int
+	destroys    []string
+}
+
+type rctWrite struct {
+	path     string
+	off, len int64
+	seq      int
+}
+
+func newRCTFake(t *testing.T, state string) *rctFake {
+	f := newFake(t, 2, state)
+	f.vm["version"] = "9.0"
+	return &rctFake{fakeHV: f, rps: map[string]int{}, fail: map[string]error{}}
+}
+
+// write records a write of the guest to the file path (the base file).
+func (r *rctFake) write(path string, off, n int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.seq++
+	r.writes = append(r.writes, rctWrite{path, off, n, r.seq})
+}
+
+var (
+	reElement = regexp.MustCompile(`\$snap\.ElementName = '([^']+)'`)
+	reMSID    = regexp.MustCompile(`'Microsoft:([0-9a-fA-F-]+)'`)
+	reIDs     = regexp.MustCompile(`\$ids = @\(([^)]*)\)`)
+	rePaths   = regexp.MustCompile(`foreach\(\$p in @\(([^)]*)\)\)`)
+	reInPath  = regexp.MustCompile(`\$in\.Path = '([^']*)'`)
+	reInLimit = regexp.MustCompile(`\$in\.LimitId = '([^']*)'`)
+	reSize    = regexp.MustCompile(`\$size = \[uint64\](\d+)`)
+	reRPID    = regexp.MustCompile(`InstanceID -eq '([^']*)'`)
+)
+
+func (r *rctFake) opList() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return strings.Join(r.ops, " ")
+}
+
+func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
+	r.mu.Lock()
+	r.ops = append(r.ops, op)
+	err := r.fail[op]
+	r.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	switch op {
+	case "rct-checkpoint":
+		name := reElement.FindStringSubmatch(script)[1]
+		out, err := r.fakeHV.Run(ctx, "checkpoint", prelude+"Checkpoint-VM -SnapshotName '"+name+"'")
+		if err != nil {
+			return nil, err
+		}
+		var m map[string]interface{}
+		json.Unmarshal(out, &m)
+		m["checkpoint_type"] = "Recovery"
+		m["consistency"] = "application"
+		if r.refused != "" {
+			m["consistency"], m["refused"] = "crash", r.refused
+		}
+		return json.Marshal(m)
+	case "rct-convert":
+		id := reMSID.FindStringSubmatch(script)[1]
+		out, err := r.fakeHV.Run(ctx, "remove-checkpoint", prelude+"[string]$_.Id -eq '"+id+"'")
+		if err != nil {
+			return nil, err
+		}
+		if strings.Contains(string(out), `"missing":true`) {
+			return []byte(`{"missing":true}`), nil
+		}
+		if len(r.unsure) > 0 {
+			return json.Marshal(map[string]interface{}{"ref_point": "", "unsure": r.unsure})
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.n++
+		rp := fmt.Sprintf("Microsoft:rp-%d", r.n)
+		r.rps[rp] = r.seq
+		if strings.Contains(script, "GetVirtualDiskChanges") {
+			// The conversion starts Hyper-V's merge: a question that opens
+			// the disk files in the same script is what made it fail.
+			r.fakeHV.t.Errorf("rct-convert asks about the disk files while the merge starts")
+		}
+		var ids []interface{}
+		for _, d := range r.fakeHV.drives {
+			p := d["path"].(string)
+			if par, ok := r.fakeHV.parentOf[p]; ok {
+				p = par
+			}
+			ids = append(ids, "rctX:"+rp+":"+p)
+		}
+		return json.Marshal(map[string]interface{}{"ref_point": rp, "ids": ids})
+	case "rct-match":
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		idList := strings.Split(reIDs.FindStringSubmatch(script)[1], ",")
+		var disks []interface{}
+		for _, q := range strings.Split(rePaths.FindStringSubmatch(script)[1], ",") {
+			p := strings.Trim(q, "'")
+			rct := ""
+			for _, x := range idList {
+				if x = strings.Trim(x, "'"); strings.HasSuffix(x, ":"+p) && !r.badIDs {
+					rct = x
+				}
+			}
+			disks = append(disks, map[string]interface{}{"path": p, "rct": rct, "matched": 1})
+		}
+		return json.Marshal(map[string]interface{}{"disks": disks})
+	case "merge-failed":
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.mergeScript = script
+		if r.mergeFailed != "" {
+			return json.Marshal(map[string]interface{}{"failed": true, "text": r.mergeFailed})
+		}
+		return []byte(`{"failed":false,"text":""}`), nil
+	case "rct-changes":
+		path := reInPath.FindStringSubmatch(script)[1]
+		limit := reInLimit.FindStringSubmatch(script)[1]
+		var size int64
+		fmt.Sscan(reSize.FindStringSubmatch(script)[1], &size)
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		p := strings.SplitN(limit, ":", 3)
+		since, ok := r.rps[p[1]+":"+strings.SplitN(p[2], ":", 2)[0]]
+		if len(p) != 3 || !ok || !strings.HasSuffix(limit, ":"+path) {
+			return nil, errors.New("GetVirtualDiskChanges failed with code 32768")
+		}
+		var offs, lens []string
+		calls := 1
+		if r.page > 0 {
+			calls = int((size + r.page - 1) / r.page)
+		}
+		for _, w := range r.writes {
+			if w.path == path && w.seq > since {
+				offs = append(offs, fmt.Sprint(w.off))
+				lens = append(lens, fmt.Sprint(w.len))
+			}
+		}
+		m := map[string]interface{}{"offsets": offs, "lengths": lens, "processed": fmt.Sprint(size), "calls": calls}
+		if r.changes != nil {
+			r.changes(m)
+		}
+		return json.Marshal(m)
+	case "rct-destroy":
+		id := reRPID.FindStringSubmatch(script)[1]
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if _, ok := r.rps[id]; !ok {
+			return []byte(`{"destroyed":false,"missing":true}`), nil
+		}
+		delete(r.rps, id)
+		r.destroys = append(r.destroys, id)
+		return []byte(`{"destroyed":true,"missing":false}`), nil
+	}
+	return r.fakeHV.Run(ctx, op, script)
+}
+
+func rctClient(r *rctFake, dir string) *Client {
+	c, _ := client(r.fakeHV, &opener{})
+	c.cfg.Runner = r
+	c.cfg.LedgerDir = dir
+	return c
+}
+
+// pass opens a session, asks each disk what changed since the tokens of
+// the last pass, closes it and returns this pass's tokens.
+func rctPass(t *testing.T, c *Client, last []string) ([]string, [][]transfer.Extent, []error) {
+	t.Helper()
+	s, err := c.Open(context.Background(), vmID, Options{Job: "job-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var toks []string
+	var exts [][]transfer.Extent
+	var errs []error
+	for i, d := range s.Disks {
+		ct := d.(transfer.ChangeTracker)
+		toks = append(toks, ct.ChangeToken())
+		if last != nil {
+			e, err := ct.ChangedSince(last[i])
+			exts, errs = append(exts, e), append(errs, err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return toks, exts, errs
+}
+
+const bootBase = `D:\VMs\erp-hv\data-boot.vhdx`
+
+func TestRCTRunningVMReadsOnlyWhatWasWritten(t *testing.T) {
+	r := newRCTFake(t, "Running")
+	c := rctClient(r, "")
+	m, err := c.Inventory(context.Background(), vmID)
+	if err != nil || m.Tracking == nil || !m.Tracking.Short || m.Tracking.Proven {
+		t.Fatalf("tracking %+v %v", m.Tracking, err)
+	}
+	t1, _, _ := rctPass(t, c, nil)
+	if len(t1) != 2 || !strings.HasPrefix(t1[0], "hvrct:") {
+		t.Fatalf("tokens %v", t1)
+	}
+	if !strings.Contains(r.opList(), "rct-checkpoint") || strings.Contains(r.opList(), " checkpoint") || !strings.Contains(r.opList(), "rct-convert") {
+		t.Fatalf("ops %s", r.opList())
+	}
+	for _, d := range r.drives {
+		if strings.HasSuffix(d["path"].(string), ".avhdx") {
+			t.Fatalf("not merged after the conversion: %v", d["path"])
+		}
+	}
+	r.write(bootBase, 4096, 8192)
+	r.write(bootBase, 1<<20, 512)
+	t2, ext, errs := rctPass(t, c, t1)
+	if errs[0] != nil || errs[1] != nil {
+		t.Fatal(errs)
+	}
+	if fmt.Sprint(ext[0]) != "[{4096 8192} {1048576 512}]" || len(ext[1]) != 0 {
+		t.Fatalf("changes %v", ext)
+	}
+	// Third pass: only what was written after the second; the first
+	// reference point is destroyed, two are kept.
+	r.write(bootBase, 0, 512)
+	_, ext, errs = rctPass(t, c, t2)
+	if errs[0] != nil || fmt.Sprint(ext[0]) != "[{0 512}]" {
+		t.Fatalf("changes %v %v", ext, errs)
+	}
+	if len(r.destroys) != 1 || r.destroys[0] != "Microsoft:rp-1" {
+		t.Fatalf("destroyed %v", r.destroys)
+	}
+	rp, _ := c.RefPoints()
+	if len(rp) != rctKeep {
+		t.Fatalf("kept %v", rp)
+	}
+	// The token of a pass that is no longer kept: compare everything.
+	if _, _, errs = rctPass(t, c, t1); errs[0] == nil || !strings.Contains(errs[0].Error(), "no reference point is on record") {
+		t.Fatalf("old token: %v", errs)
+	}
+}
+
+func TestRCTStoppedVMAlsoTracked(t *testing.T) {
+	r := newRCTFake(t, "Off")
+	c := rctClient(r, "")
+	t1, _, _ := rctPass(t, c, nil)
+	if t1[0] == "" || !strings.Contains(r.opList(), "rct-checkpoint") {
+		t.Fatalf("tokens %v ops %s", t1, r.opList())
+	}
+	_, ext, errs := rctPass(t, c, t1)
+	if errs[0] != nil || len(ext[0]) != 0 {
+		t.Fatalf("nothing written: %v %v", ext, errs)
+	}
+}
+
+func TestRCTOldConfigurationVersion(t *testing.T) {
+	r := newRCTFake(t, "Running")
+	r.vm["version"] = "5.0"
+	c := rctClient(r, "")
+	m, _ := c.Inventory(context.Background(), vmID)
+	want := "this VM's configuration version is 5.0: every copy compares the whole disk; upgrade the configuration version"
+	if m.Tracking.Short || !strings.Contains(m.Tracking.Why, want) || !strings.Contains(strings.Join(m.Notes, "\n"), want) {
+		t.Fatalf("tracking %+v", m.Tracking)
+	}
+	t1, _, _ := rctPass(t, c, nil)
+	if t1[0] != "" || strings.Contains(r.opList(), "rct-") {
+		t.Fatalf("tokens %v ops %s", t1, r.opList())
+	}
+	// Off and without tracking: read directly, as before.
+	r.state = "Off"
+	rctPass(t, c, nil)
+	if strings.Count(r.fakeHV.opList(), "checkpoint") != 2 { // the running pass's checkpoint and its removal
+		t.Fatalf("ops %s", r.fakeHV.opList())
+	}
+}
+
+func TestRCTAnyDoubtComparesEverything(t *testing.T) {
+	cases := []struct {
+		name string
+		set  func(r *rctFake, c **Client, tok []string) []string
+		want string
+	}{
+		{"record lost", func(r *rctFake, c **Client, tok []string) []string { *c = rctClient(r, ""); return tok }, "no reference point is on record"},
+		{"call fails", func(r *rctFake, c **Client, tok []string) []string {
+			r.fail["rct-changes"] = errors.New("GetVirtualDiskChanges failed with code 32775")
+			return tok
+		}, "32775"},
+		{"short answer", func(r *rctFake, c **Client, tok []string) []string {
+			r.changes = func(m map[string]interface{}) { m["processed"] = "4096" }
+			return tok
+		}, "answered for 4096"},
+		{"outside the disk", func(r *rctFake, c **Client, tok []string) []string {
+			r.changes = func(m map[string]interface{}) { m["offsets"], m["lengths"] = []string{"0"}, []string{"99999999999"} }
+			return tok
+		}, "outside the disk"},
+		{"unpaired", func(r *rctFake, c **Client, tok []string) []string {
+			r.changes = func(m map[string]interface{}) { m["offsets"], m["lengths"] = []string{"0"}, []string{} }
+			return tok
+		}, "offsets and"},
+		{"size changed", func(r *rctFake, c **Client, tok []string) []string {
+			l, _ := (*c).ledgerLoad(vmID, "job-a")
+			e := l.Entries[0].Disks["SCSI 0:1"]
+			e.Size++
+			l.Entries[0].Disks["SCSI 0:1"] = e
+			(*c).ledgerSave(l, ledgerName(vmID, "job-a"))
+			return tok
+		}, "bytes at the last pass"},
+		{"another VM", func(r *rctFake, c **Client, tok []string) []string {
+			return []string{strings.Replace(tok[0], vmID, "11111111-2222-3333-4444-555555555555", 1), tok[1]}
+		}, "another VM"},
+		{"no ids matched", nil, "no change tracking id"},
+		{"reference point gone", func(r *rctFake, c **Client, tok []string) []string {
+			r.rps = map[string]int{}
+			return tok
+		}, "32768"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRCTFake(t, "Running")
+			r.badIDs = tc.set == nil
+			c := rctClient(r, "")
+			tok, _, _ := rctPass(t, c, nil)
+			r.write(bootBase, 0, 512)
+			if tc.set != nil {
+				tok = tc.set(r, &c, tok)
+			}
+			_, _, errs := rctPass(t, c, tok)
+			if errs[0] == nil || !strings.Contains(errs[0].Error(), tc.want) {
+				t.Fatalf("err %v, want %q", errs[0], tc.want)
+			}
+		})
+	}
+}
+
+func TestRCTConversionFailsRemovesCheckpoint(t *testing.T) {
+	r := newRCTFake(t, "Running")
+	r.fail["rct-convert"] = errors.New("ConvertToReferencePoint failed with code 32768")
+	c := rctClient(r, "")
+	rctPass(t, c, nil)
+	if len(r.checkpoints) != 0 || len(r.removed) != 1 {
+		t.Fatalf("left %v, removed %v", r.checkpoints, r.removed)
+	}
+	if rp, _ := c.RefPoints(); len(rp) != 0 {
+		t.Fatalf("kept %v", rp)
+	}
+}
+
+func TestRCTLedgerSurvivesRestartAndDetachDropsAll(t *testing.T) {
+	dir := t.TempDir()
+	r := newRCTFake(t, "Running")
+	c := rctClient(r, dir)
+	t1, _, _ := rctPass(t, c, nil)
+	r.write(bootBase, 512, 512)
+	// The reader restarts: a new client finds the record on disk.
+	c = rctClient(r, dir)
+	_, ext, errs := rctPass(t, c, t1)
+	if errs[0] != nil || fmt.Sprint(ext[0]) != "[{512 512}]" {
+		t.Fatalf("after restart %v %v", ext, errs)
+	}
+	if fs, _ := filepath.Glob(filepath.Join(dir, "*.json")); len(fs) != 1 {
+		t.Fatalf("ledger files %v", fs)
+	}
+	// Detached (job deleted or taken over): the host agent drops them all.
+	if err := c.RequestDrop(vmID); err != nil {
+		t.Fatal(err)
+	}
+	// A reader still closing its pass removes its checkpoint instead.
+	s, err := c.Open(context.Background(), vmID, Options{Job: "job-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if left := c.DropPending(context.Background(), 0); left != 0 {
+		t.Fatalf("left %d", left)
+	}
+	if len(r.rps) != 0 || len(r.checkpoints) != 0 {
+		t.Fatalf("reference points %v checkpoints %v", r.rps, r.checkpoints)
+	}
+	if rp, _ := c.RefPoints(); len(rp) != 0 {
+		t.Fatalf("still on record %v", rp)
+	}
+	if es, _ := os.ReadDir(dir); len(es) != 0 {
+		t.Fatalf("files left %v", es)
+	}
+}
+
+// After a cutover the job's own reference points are given back; another
+// job's on the same VM stay (the lab: two stayed on the source VM).
+func TestRCTDropJobLeavesOtherJobs(t *testing.T) {
+	dir := t.TempDir()
+	r := newRCTFake(t, "Running")
+	c := rctClient(r, dir)
+	rctPass(t, c, nil) // job-a
+	s, err := c.Open(context.Background(), vmID, Options{Job: "job-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if rp, _ := c.RefPoints(); len(rp) != 2 {
+		t.Fatalf("on record before: %v", rp)
+	}
+	if left := c.DropJob(context.Background(), vmID, "JOB-A"); left != 0 {
+		t.Fatalf("left %d", left)
+	}
+	rp, _ := c.RefPoints()
+	if len(rp) != 1 || rp[0].Job != "job-b" || len(r.rps) != 1 || len(r.destroys) != 1 {
+		t.Fatalf("on record after: %v; on the host %v; destroyed %v", rp, r.rps, r.destroys)
+	}
+	if c.DropJob(context.Background(), vmID, "") != 0 || len(r.destroys) != 1 {
+		t.Fatal("a drop without a job removed something")
+	}
+}
+
+func TestRCTPagedAnswer(t *testing.T) {
+	r := newRCTFake(t, "Running")
+	r.page = 1 << 20
+	c := rctClient(r, "")
+	t1, _, _ := rctPass(t, c, nil)
+	r.write(bootBase, 2<<20-512, 512)
+	_, ext, errs := rctPass(t, c, t1)
+	if errs[0] != nil || fmt.Sprint(ext[0]) != "[{2096640 512}]" {
+		t.Fatalf("%v %v", ext, errs)
+	}
+}
+
+// A guest without Hyper-V's backup service: Hyper-V refuses the checkpoint
+// taken with the guest's help. The pass goes on with one taken without, and
+// says so with Hyper-V's reason, as text (PowerShell hands it over as
+// CLIXML when it is not a console).
+func TestRCTCheckpointWithoutTheGuestsHelp(t *testing.T) {
+	r := newRCTFake(t, "Running")
+	r.refused = "#< CLIXML <Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><S S=\"Error\">CreateSnapshot failed: Production checkpoints cannot be created for 'hv-deb-g1'. (32770)_x000D__x000A_</S><S S=\"Error\">At line:12 char:3_x000D__x000A_</S></Objs>"
+	c := rctClient(r, "")
+	s, err := c.Open(context.Background(), vmID, Options{Job: "job-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes := strings.Join(s.Notes, "\n")
+	if !s.CrashConsistent || !strings.Contains(notes, "crash-consistent") || !strings.Contains(notes, "Production checkpoints cannot be created for 'hv-deb-g1'. (32770)") || !strings.Contains(notes, "hyperv-daemons") {
+		t.Fatalf("crash %v, notes %s", s.CrashConsistent, notes)
+	}
+	if strings.Contains(notes, "CLIXML") || strings.Contains(notes, "_x000D_") || strings.Contains(notes, "At line:") {
+		t.Fatalf("raw PowerShell text in the note: %s", notes)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// It is still kept as a reference point: the next pass reads what was written.
+	if rp, _ := c.RefPoints(); len(rp) != 1 {
+		t.Fatalf("reference points %v", rp)
+	}
+	// The usual case says nothing of it.
+	r2 := newRCTFake(t, "Running")
+	s2, err := rctClient(r2, "").Open(context.Background(), vmID, Options{Job: "job-a"})
+	if err != nil || s2.CrashConsistent || strings.Contains(strings.Join(s2.Notes, " "), "crash-consistent") {
+		t.Fatalf("%v %v %v", err, s2.CrashConsistent, s2.Notes)
+	}
+	s2.Close()
+}
+
+// The scripts as a real host needs them (Windows Server 2022, 2026-12-06):
+// the checkpoint is asked for a second time without the guest; the one-byte
+// question that matches ids to files is asked by name and only 0 is a fit;
+// the reference point is never chosen by its creation time.
+func TestRCTScriptsAsTheHostNeedsThem(t *testing.T) {
+	cp := scriptRCTCheckpoint(vmID, "hcimig-x")
+	if strings.Count(cp, "$svc.CreateSnapshot(") != 2 || !strings.Contains(cp, "$sd.ConsistencyLevel = 2") || !strings.Contains(cp, "consistency=$consistency") {
+		t.Fatalf("no second try without the guest:\n%s", cp)
+	}
+	cv := scriptRCTConvert(vmID, vmID, []string{`D:\a.vhdx`})
+	// The conversion starts the merge: it asks nothing about the disk
+	// files; the match is a script of its own, run after the merge.
+	if strings.Contains(cv, "GetVirtualDiskChanges") {
+		t.Fatalf("the conversion asks about the disk files:\n%s", cv)
+	}
+	mt := scriptRCTMatch([]string{`D:\a.vhdx`}, []string{"id-1", "id-2"})
+	if strings.Contains(mt, "$ims.GetVirtualDiskChanges(") || !strings.Contains(mt, "$ims.InvokeMethod('GetVirtualDiskChanges', $in, $null)") || !strings.Contains(mt, "$in.LimitId = [string]$x") || !strings.Contains(mt, "[int]$q.ReturnValue -eq 0") || !strings.Contains(mt, "'id-1','id-2'") {
+		t.Fatalf("ids are not matched by a call with named arguments:\n%s", mt)
+	}
+	mf := scriptMergeFailed(vmID, 90)
+	if !strings.Contains(mf, "Id=19100,19080") || !strings.Contains(mf, "Sort-Object TimeCreated -Descending") || !strings.Contains(mf, "$ev[0].Id -eq 19100") || !strings.Contains(mf, "Microsoft-Windows-Hyper-V-VMMS-Admin") || !strings.Contains(mf, "$_.Properties[1].Value -ieq '"+vmID+"'") || !strings.Contains(mf, "AddSeconds(-90)") {
+		t.Fatalf("the merge question:\n%s", mf)
+	}
+	if strings.Contains(cv, "Sort-Object CreationTime") || !strings.Contains(cv, "InstanceID -eq 'Microsoft:"+vmID+"'") || !strings.Contains(cv, "$before -notcontains") {
+		t.Fatalf("the reference point is chosen by time:\n%s", cv)
+	}
+}
+
+// Hyper-V converted the checkpoint but which reference point is ours cannot
+// be told: nothing goes on record and none is destroyed.
+func TestRCTUnsureReferencePointIsNotRecorded(t *testing.T) {
+	r := newRCTFake(t, "Running")
+	r.unsure = []string{"Microsoft:AAA", "Microsoft:BBB"}
+	c := rctClient(r, "")
+	rctPass(t, c, nil)
+	if rp, _ := c.RefPoints(); len(rp) != 0 {
+		t.Fatalf("on record: %v", rp)
+	}
+	if len(r.destroys) != 0 {
+		t.Fatalf("destroyed %v", r.destroys)
+	}
+}
+
+// Hyper-V's background merge of the checkpoint's file failed (the lab,
+// releases 92 and 94: "the file is being used by another process"): Hyper-V
+// does not try again by itself, and the copy pass waited the whole merge
+// timeout for it, twice half an hour. The pass now asks Hyper-V's log, says
+// what it says, does not wait, and does not ask about the disk files (the
+// ids are not matched: the next copy compares the disks whole).
+func TestRCTFailedMergeIsNotWaitedFor(t *testing.T) {
+	r := newRCTFake(t, "Running")
+	r.fakeHV.mergePolls = 1 << 30 // never merged
+	r.mergeFailed = "'erp-hv' background disk merge failed to complete: The process cannot access the file because it is being used by another process. (0x80070020). (Virtual machine ID " + vmID + ")"
+	oa, oe := mergeAskAfter, mergeAskEvery
+	mergeAskAfter, mergeAskEvery = 20*time.Millisecond, 20*time.Millisecond
+	defer func() { mergeAskAfter, mergeAskEvery = oa, oe }()
+	c := rctClient(r, "")
+	c.cfg.MergeTimeout = time.Minute
+	var said bytes.Buffer
+	c.cfg.Trace = trace.New(trace.Options{Node: "HV01", Role: "source", Stderr: &said})
+	t0 := time.Now()
+	toks, _, _ := rctPass(t, c, nil)
+	if d := time.Since(t0); d > 10*time.Second {
+		t.Fatalf("the pass waited %s for a merge that had failed", d)
+	}
+	ops := r.opList()
+	if !strings.Contains(ops, "merge-failed") || strings.Contains(ops, "rct-match") {
+		t.Fatalf("ops: %s", ops)
+	}
+	// The log is asked about the time since this pass sent its own
+	// operation, not about a minute before it: an older failure, made good
+	// since, was quoted as this pass's (the lab, 2026-12-07).
+	m := regexp.MustCompile(`AddSeconds\(-(\d+)\)`).FindStringSubmatch(r.mergeScript)
+	if n, _ := strconv.Atoi(strings.Join(m[1:], "")); m == nil || n > 15 {
+		t.Fatalf("the merge question looks back too far:\n%s", r.mergeScript)
+	}
+	if !strings.Contains(said.String(), "could not merge") || strings.Contains(said.String(), "could not be matched") {
+		t.Fatalf("the record of the pass:\n%s", said.String())
+	}
+	// The next copy cannot ask what changed: it compares the disks whole.
+	_, _, errs := rctPass(t, c, toks)
+	for i, e := range errs {
+		if e == nil {
+			t.Fatalf("disk %d: the next pass was told what changed although its ids were never asked about", i)
+		}
+	}
+}
+
+// The ids are asked about after the merge, in a call of their own.
+func TestRCTIDsAreMatchedAfterTheMerge(t *testing.T) {
+	r := newRCTFake(t, "Running")
+	c := rctClient(r, "")
+	toks, _, _ := rctPass(t, c, nil)
+	ops := " " + r.opList() + " "
+	i, j := strings.Index(ops, " rct-convert "), strings.Index(ops, " rct-match ")
+	if i < 0 || j < i || !strings.Contains(ops[i:j], " status ") {
+		t.Fatalf("ops: %s", ops)
+	}
+	for _, tk := range toks {
+		if tk == "" {
+			t.Fatalf("tokens: %q", toks)
+		}
+	}
+}
+
+func TestPSErrorReadsCLIXML(t *testing.T) {
+	in := "#< CLIXML\r\n<Objs Version=\"1.1.0.1\"><S S=\"Error\">Get-VM : Hyper-V was unable to find a virtual machine with name \"a&amp;b\"._x000D__x000A_</S><S S=\"Error\">At line:1 char:1_x000D__x000A_</S><S S=\"Error\">+ Get-VM x_x000D__x000A_</S><S S=\"Error\">    + CategoryInfo          : InvalidArgument_x000D__x000A_</S></Objs>"
+	got := psError(in)
+	if got != `Get-VM : Hyper-V was unable to find a virtual machine with name "a&b".` {
+		t.Fatalf("%q", got)
+	}
+	if psError("plain text\n") != "plain text" {
+		t.Fatal(psError("plain text\n"))
+	}
+}

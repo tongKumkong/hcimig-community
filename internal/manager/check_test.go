@@ -1,0 +1,440 @@
+package manager
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"hcimig/internal/collector"
+	"hcimig/internal/compat"
+)
+
+// ---------------------------------------------------------------------------
+// A small HCI fake: sign-in and what a destination check and the boot
+// image upload call (the hci package has the full one).
+
+const hciPW = "Hci-Adm1n-pw-42"
+
+type hciFake struct {
+	srv     *httptest.Server
+	key     *rsa.PrivateKey
+	mu      sync.Mutex
+	uploads map[string][]byte
+	inits   int
+	refuse  bool
+}
+
+func newHCIFake(t *testing.T) *hciFake {
+	k, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &hciFake{key: k, uploads: map[string][]byte{}}
+	f.srv = httptest.NewTLSServer(f)
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *hciFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ok := func(v interface{}) {
+		b, _ := json.Marshal(v)
+		io.WriteString(w, `{"success":1,"data":`+string(b)+`}`)
+	}
+	no := func(msg string) {
+		b, _ := json.Marshal(msg)
+		io.WriteString(w, `{"success":0,"message":`+string(b)+`}`)
+	}
+	if !strings.HasPrefix(r.URL.Path, "/vapi/htmljs/") {
+		r.ParseForm()
+	}
+	switch r.URL.Path {
+	case "/vapi/json/public_key":
+		ok(hex.EncodeToString(f.key.N.Bytes()))
+	case "/vapi/json/access/srand", "/vapi/json/cluster/restore/upload_finish":
+		ok(nil)
+	case "/vapi/json/access/secret":
+		ok(map[string]string{"secret": "s1"})
+	case "/vapi/extjs/access/ticket":
+		b, _ := hex.DecodeString(r.Form.Get("password"))
+		pw, err := rsa.DecryptPKCS1v15(nil, f.key, b)
+		if err != nil || string(pw) != hciPW+"s1" {
+			no("Incorrect user name or password")
+			return
+		}
+		ok(map[string]string{"CSRFPreventionToken": "csrf-x", "ticket": "tk-x"})
+	case "/vapi/json/version":
+		ok(map[string]string{"version": "6.12.0"})
+	case "/vapi/extjs/vtpstorage/storagetree":
+		ok([]map[string]interface{}{{"id": "store-1", "name": "DS1", "shared": 1, "free": float64(500 << 30), "status": 1, "nfstype": "vsnfs"}})
+	case "/vapi/json/vapimain/storage_policy/policy_list":
+		ok([]map[string]string{{"id": "p2", "name": "2_replica"}})
+	case "/vapi/extjs/network/v1.0/evswitches":
+		ok(map[string]interface{}{"evswitches": []map[string]string{{"id": "edge-1", "name": "DefaultEdge"}}})
+	case "/vapi/extjs/network/v1.1/vlan-groups":
+		ok(map[string]interface{}{"vlan_groups": []map[string]interface{}{{"id": "pg-1", "name": "DefaultGroup", "evs_id": "edge-1", "default": 1}}})
+	case "/vapi/extjs/network/v1.0/assembly-line/vm-iface":
+		ok(map[string]interface{}{"vm_links": []map[string]string{}})
+	case "/vapi/json/vtpstorage/isolist":
+		ok([]map[string]interface{}{{"access": 1, "store_name": "DS1", "isos": []map[string]string{}}})
+	case "/vapi/extjs/cluster/gen_mac_addr":
+		ok("FE:FC:FE:00:00:01")
+	case "/vapi/extjs/cluster/restore/upload_init":
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.inits++
+		if f.refuse {
+			io.WriteString(w, "{\"success\":0,\"message\":\"\\u00011151msg1120no node can access the target location, check the storage networkdomain04perlproduct03HCI\"}")
+			return
+		}
+		if _, there := f.uploads[r.Form.Get("fpath")]; there {
+			no("The file already exists at the destination location. Please rename it.")
+			return
+		}
+		ok(nil)
+	case "/vapi/htmljs/cluster/restore/upload":
+		mr, err := r.MultipartReader()
+		if err != nil {
+			no("not multipart")
+			return
+		}
+		p, _ := mr.NextPart()
+		b, _ := io.ReadAll(p)
+		f.mu.Lock()
+		f.uploads[r.URL.Query().Get("path")+p.FileName()] = b
+		f.mu.Unlock()
+		io.WriteString(w, `<pre>{"success":1,"data":"UPID:n:0:0:0:move:1:admin:"}</pre>`)
+	case "/vapi/json/log/process":
+		ok(map[string]interface{}{"process": 100})
+	default:
+		w.WriteHeader(404)
+		no("no such call in the fake")
+	}
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func connCheck(m *Manager, name string) (*compat.Report, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c := m.Conns[name]
+	if c == nil {
+		return nil, false
+	}
+	return c.Check, c.checking
+}
+
+func checkOf(r *compat.Report, id string) compat.Check {
+	if c := r.Get(id); c != nil {
+		return *c
+	}
+	return compat.Check{}
+}
+
+// ---------------------------------------------------------------------------
+
+func TestVSphereCheckRunsWhenAdded(t *testing.T) {
+	m, srv := collectorManager(t, t.TempDir())
+	f := newESX(t)
+	code, out := api(t, m, srv, "POST", "/api/connections", map[string]string{"kind": "vsphere", "name": "esx", "url": f.srv.URL, "user": "root", "password": esxPW})
+	if code != 200 || out["checking"] != true {
+		t.Fatalf("%d %v", code, out)
+	}
+	waitFor(t, "the check", func() bool { r, busy := connCheck(m, "esx"); return r != nil && !busy })
+	r, _ := connCheck(m, "esx")
+	if r.Kind != "vsphere" || r.Verdict != compat.Ready || r.Tested || r.Product != "VMware ESXi" || r.Version != "7.0.3" {
+		t.Fatalf("%s tested=%v %s %s %+v", r.Verdict, r.Tested, r.Product, r.Version, r.Checks)
+	}
+	if checkOf(r, "signin").Status != compat.OK || checkOf(r, "version").Status != compat.Warn {
+		t.Errorf("%+v", r.Checks)
+	}
+	// This old fake knows no HasPrivilegeOnEntity: skipped, never a crash.
+	if c := checkOf(r, "priv-snapshot"); c.Status != compat.Skip {
+		t.Errorf("%+v", c)
+	}
+	// The report is in the state, the check API and the trail; never the password.
+	_, st := api(t, m, srv, "GET", "/api/state", nil)
+	b, _ := json.Marshal(st)
+	if !bytes.Contains(b, []byte(`"verdict":"ok"`)) || bytes.Contains(b, []byte(esxPW)) {
+		t.Fatalf("state: %s", b)
+	}
+	code, got := api(t, m, srv, "GET", "/api/connections/esx/check", nil)
+	if code != 200 || got["report"] == nil || got["checking"] != false {
+		t.Fatalf("%d %v", code, got)
+	}
+	steps := map[string]bool{}
+	for _, e := range m.tr.Recent(2000) {
+		steps[e.Step] = true
+		if strings.Contains(e.Msg+e.Err, esxPW) {
+			t.Fatalf("password in the trail: %+v", e)
+		}
+	}
+	for _, s := range []string{"check.vsphere.reach", "check.vsphere.signin", "check.vsphere.list-vms", "check"} {
+		if !steps[s] {
+			t.Errorf("no trail step %s", s)
+		}
+	}
+	// Check again on demand (synchronous).
+	code, got = api(t, m, srv, "POST", "/api/connections/esx/check", map[string]interface{}{})
+	if code != 200 || got["report"].(map[string]interface{})["verdict"] != "ok" {
+		t.Fatalf("%d %v", code, got)
+	}
+	// The diagnostics bundle has the checklist.
+	tmp := t.TempDir()
+	if _, err := m.prepareManagerBundle(tmp); err != nil {
+		t.Fatal(err)
+	}
+	txt, _ := os.ReadFile(filepath.Join(tmp, "checks.txt"))
+	if !strings.Contains(string(txt), "connection esx") || !strings.Contains(string(txt), "Sign in") || bytes.Contains(txt, []byte(esxPW)) {
+		t.Fatalf("checks.txt: %s", txt)
+	}
+}
+
+func TestFailedCheckRefusesWhatItBlocks(t *testing.T) {
+	m, srv := collectorManager(t, t.TempDir())
+	f := newESX(t)
+	c := signIn(m, f)
+	r := &compat.Report{Kind: "vsphere", Target: "esx", When: time.Now().UTC(), Checks: []compat.Check{
+		{ID: "priv-read", Title: "Privilege: read disks", Status: compat.Fail, Needs: []string{compat.NeedRead},
+			Detail: "missing on the VM vm-7: Datastore.Browse", Blocks: "no VM disk can be read", Fix: "give this account a role with Datastore.Browse"},
+		{ID: "version", Title: "Product and version", Status: compat.Warn, Detail: "not tested with this version"}}}
+	r.Finish()
+	m.mu.Lock()
+	c.Check = r
+	m.mu.Unlock()
+	code, out := api(t, m, srv, "POST", "/api/connections/esx/attach?vm=vm-7", nil)
+	e, _ := out["error"].(string)
+	if code != 400 || !strings.Contains(e, "Privilege: read disks") || !strings.Contains(e, "Datastore.Browse") || !strings.Contains(e, "Check again") {
+		t.Fatalf("%d %v", code, out)
+	}
+	// A warning alone never blocks; neither does a failure of something else.
+	m.mu.Lock() // the writer may be saving the connection's check meanwhile
+	r.Checks = r.Checks[1:]
+	r.Set(compat.Check{ID: "priv-collector", Title: "Privilege: deploy a collector VM", Status: compat.Fail, Needs: []string{compat.NeedCollector}})
+	m.mu.Unlock()
+	if err := m.gateSource(c, "vm-7"); err != nil {
+		t.Fatalf("not blocked by the collector privilege: %v", err)
+	}
+	// ... but deploying a collector is.
+	code, out = api(t, m, srv, "POST", "/api/connections/esx/collector", map[string]string{})
+	if code != 400 || !strings.Contains(out["error"].(string), "collector") {
+		t.Fatalf("%d %v", code, out)
+	}
+}
+
+func TestHypervHostSelfCheckAndLiveGate(t *testing.T) {
+	m, srv := collectorManager(t, t.TempDir())
+	m.hostListWait = 2 * time.Second
+	n, err := m.register(&RegisterReq{Kind: "hyperv-host", Name: "HV01", Version: "test"}, "10.1.1.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	withCheck := func(when time.Time, cpStatus string) json.RawMessage {
+		var st collector.Status
+		json.Unmarshal(hostStatus(time.Now()), &st)
+		rep := &compat.Report{Kind: "hyperv", Target: "HV01", When: when, Product: "Windows Hyper-V", Checks: []compat.Check{
+			{ID: "powershell", Title: "PowerShell answers", Status: compat.OK},
+			{ID: "checkpoint", Title: "Checkpoints can be taken", Status: cpStatus, Needs: []string{compat.NeedLive},
+				Blocks: "running VMs cannot be copied (a copy takes a checkpoint); VMs that are off still work", Fix: "run the host agent as administrator"}}}
+		rep.Finish()
+		st.Host.Check = rep
+		b, _ := json.Marshal(st)
+		return b
+	}
+	// The report the host agent made when it enrolled is stored.
+	pollCmds(t, m, n, withCheck(time.Now().UTC(), compat.Fail))
+	r, _ := connCheck(m, "HV01")
+	if r == nil || r.Verdict != compat.Limited {
+		t.Fatalf("%+v", r)
+	}
+	// A running VM is refused with the check's sentence; a VM that is off is not.
+	code, out := api(t, m, srv, "POST", "/api/connections/HV01/attach?vm=6f1c2a1e-0d6b-4d1e-9a51-1f2e3d4c5b6a&name=erp-hv", nil)
+	if code != 400 || !strings.Contains(out["error"].(string), "Checkpoints can be taken") {
+		t.Fatalf("%d %v", code, out)
+	}
+	if code, out := api(t, m, srv, "POST", "/api/connections/HV01/attach?vm=11111111-2222-3333-4444-555555555555&name=old-app", nil); code != 200 {
+		t.Fatalf("a VM that is off must be allowed: %d %v", code, out)
+	}
+	// Check again: the host is asked and its fresh answer returned.
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, c := range pollCmds(t, m, n, nil) {
+				if c.Cmd == "check" {
+					pollCmds(t, m, n, withCheck(time.Now().UTC().Add(time.Second), compat.OK))
+					return
+				}
+			}
+		}
+	}()
+	code, out = api(t, m, srv, "POST", "/api/connections/HV01/check", nil)
+	rep, _ := out["report"].(map[string]interface{})
+	if code != 200 || rep["verdict"] != "ok" {
+		t.Fatalf("%d %v", code, out)
+	}
+}
+
+func TestCollectorReachIsPartOfTheCheck(t *testing.T) {
+	m, _ := collectorManager(t, t.TempDir())
+	f := newESX(t)
+	c := signIn(m, f)
+	n, err := m.register(&RegisterReq{Kind: "collector", Name: "col-1", Version: "test"}, "10.2.0.9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	c.Collector = &Collector{Name: "col-1", State: "ready", NodeID: n.ID}
+	m.mu.Unlock()
+	r, err := m.checkConnection("esx", false, checkOpts{})
+	if err != nil || checkOf(r, "collector-reach").Status != compat.Running {
+		t.Fatalf("%v %+v", err, r)
+	}
+	st, _ := json.Marshal(collector.Status{Collector: true, VMs: []collector.VMStatus{}, Reach: []collector.Reach{{URL: f.srv.URL, At: time.Now().UTC().Add(time.Second),
+		Check: compat.Check{ID: "collector-reach", Title: "The collector reaches the vSphere server", Status: compat.Fail, Detail: "dial tcp: i/o timeout",
+			Needs: []string{compat.NeedCollector}}}}})
+	cmds := pollCmds(t, m, n, st)
+	asked := false
+	for _, cm := range cmds {
+		if cm.Cmd == "check" && cm.CheckURL == f.srv.URL {
+			asked = true
+		}
+	}
+	if !asked {
+		t.Fatalf("collector not asked: %+v", cmds)
+	}
+	r, _ = connCheck(m, "esx")
+	if ck := checkOf(r, "collector-reach"); ck.Status != compat.Fail || r.Verdict != compat.Limited || r.Blocking(compat.NeedCollector) == nil {
+		t.Fatalf("%s %+v", r.Verdict, ck)
+	}
+}
+
+func hciManager(t *testing.T) (*Manager, *httptest.Server, *hciFake) {
+	m, srv := collectorManager(t, t.TempDir())
+	f := newHCIFake(t)
+	code, out := api(t, m, srv, "POST", "/api/connections", map[string]string{"kind": "hci", "name": "hci1", "url": f.srv.URL, "user": "admin", "password": hciPW})
+	if code != 200 || !strings.Contains(out["about"].(string), "6.12.0") {
+		t.Fatalf("%d %v", code, out)
+	}
+	waitFor(t, "the HCI check", func() bool { r, busy := connCheck(m, "hci1"); return r != nil && !busy })
+	return m, srv, f
+}
+
+func destState(m *Manager, name string) (*compat.Report, *ImageState) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d := m.Dests[name]
+	if d == nil {
+		return nil, nil
+	}
+	var img *ImageState
+	if d.Image != nil {
+		x := *d.Image
+		img = &x
+	}
+	return d.Check, img
+}
+
+func TestDestinationCheckPreparesBootImage(t *testing.T) {
+	m, srv, f := hciManager(t)
+	if r, _ := connCheck(m, "hci1"); r.Verdict != compat.Ready || !r.Tested {
+		t.Fatalf("%+v", r)
+	}
+	code, out := api(t, m, srv, "POST", "/api/destinations", map[string]interface{}{"name": "to-hci", "driver": "hci",
+		"params": map[string]string{"connection": "hci1", "storage": "DS1", "network": "DefaultEdge"}})
+	if code != 200 || out["checking"] != true {
+		t.Fatalf("%d %v", code, out)
+	}
+	waitFor(t, "the boot image", func() bool { _, img := destState(m, "to-hci"); return img != nil && img.State != "preparing" })
+	r, img := destState(m, "to-hci")
+	if img.State != "ready" || img.Result != "uploaded" || r.Verdict != compat.Ready || checkOf(r, "boot-image").Status != compat.OK {
+		t.Fatalf("%+v %+v", img, r)
+	}
+	f.mu.Lock()
+	var iso []byte
+	for k, v := range f.uploads {
+		if strings.HasPrefix(k, "/store-1/iso/hcimig-site-") {
+			iso = v
+		}
+	}
+	f.mu.Unlock()
+	base, _ := os.ReadFile(filepath.Join(m.cfg.DistDir, "hcimig-boot.iso"))
+	si, _ := m.siteImage()
+	rc, _ := si.Open()
+	want, _ := io.ReadAll(rc)
+	rc.Close()
+	if !bytes.Contains(want, []byte(rkey(m))) {
+		t.Fatal("the destination image does not carry the new VMs' key")
+	}
+	if len(iso) != len(base) || !bytes.Equal(iso, want) {
+		t.Fatalf("uploaded %d bytes, base %d; equal to SiteISO: %v", len(iso), len(base), bytes.Equal(iso, want))
+	}
+	// Checking again does not upload again.
+	code, out = api(t, m, srv, "POST", "/api/destinations/to-hci/check", map[string]interface{}{})
+	if code != 200 {
+		t.Fatalf("%d %v", code, out)
+	}
+	waitFor(t, "the boot image", func() bool { _, img := destState(m, "to-hci"); return img != nil && img.State != "preparing" })
+	if _, img := destState(m, "to-hci"); img.State != "ready" || img.Result != "present" || len(f.uploads) != 1 {
+		t.Fatalf("%+v uploads=%d", img, len(f.uploads))
+	}
+	code, out = api(t, m, srv, "GET", "/api/destinations/to-hci/check", nil)
+	if code != 200 || out["report"] == nil || out["image"] == nil {
+		t.Fatalf("%d %v", code, out)
+	}
+	m.mu.Lock()
+	err := m.gateDestination("to-hci")
+	m.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDestinationBlockedWhenImageRefused(t *testing.T) {
+	m, srv, f := hciManager(t)
+	f.refuse = true
+	api(t, m, srv, "POST", "/api/destinations", map[string]interface{}{"name": "to-hci", "driver": "hci",
+		"params": map[string]string{"connection": "hci1", "storage": "DS1", "network": "DefaultEdge"}})
+	waitFor(t, "the boot image", func() bool { _, img := destState(m, "to-hci"); return img != nil && img.State != "preparing" })
+	r, img := destState(m, "to-hci")
+	bi := checkOf(r, "boot-image")
+	if img.State != "failed" || r.Verdict != compat.Blocked || bi.Status != compat.Fail || !strings.Contains(bi.Detail, "no node can access") || bi.Fix == "" {
+		t.Fatalf("%+v %s %+v", img, r.Verdict, bi)
+	}
+	m.mu.Lock()
+	err := m.gateDestination("to-hci")
+	m.mu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "Boot image on the datastore") {
+		t.Fatalf("job not refused: %v", err)
+	}
+	// A destination naming a datastore that does not exist is blocked too,
+	// without trying the image.
+	api(t, m, srv, "POST", "/api/destinations", map[string]interface{}{"name": "bad", "driver": "hci",
+		"params": map[string]string{"connection": "hci1", "storage": "DS9", "network": "DefaultEdge"}})
+	waitFor(t, "the check", func() bool { r, _ := destState(m, "bad"); return r != nil })
+	r, _ = destState(m, "bad")
+	if r.Verdict != compat.Blocked || checkOf(r, "datastores").Status != compat.Fail || checkOf(r, "boot-image").Status != compat.Skip {
+		t.Fatalf("%+v", r)
+	}
+	if b, _ := json.Marshal(r); bytes.Contains(b, []byte(hciPW)) {
+		t.Fatal("password in the report")
+	}
+}

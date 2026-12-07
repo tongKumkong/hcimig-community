@@ -1,0 +1,14 @@
+[Unit]
+Description=hcimig receiver (writes this VM's disks)
+After=hcimig-config.service network.target
+ConditionPathExists=/run/hcimig/mode.receiver
+
+[Service]
+ExecStart=/usr/lib/hcimig/run-receiver
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

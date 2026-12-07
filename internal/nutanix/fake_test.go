@@ -1,0 +1,769 @@
+package nutanix
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// ---------------------------------------------------------------------------
+// Fake Prism Element: answers exactly the calls this package makes, with
+// bodies shaped from the v2.0 / v3 OpenAPI specifications (field names of
+// VmConfigDTO, SnapshotInfoDTO, ImageInfoDTO, TaskDTO, ...).
+
+const (
+	testUser = "admin"
+	testPass = "S3cret-Pa55w0rd!"
+)
+
+type fDisk struct {
+	bus    string // as the server spells it (SCSI or scsi)
+	index  int
+	vmdisk string
+	data   []byte
+	cdrom  bool
+	vg     string
+}
+
+type fNIC struct{ mac, net string }
+
+type fVM struct {
+	uuid, name, power, guest string
+	vcpus, cores             int
+	mem                      int64
+	uefi, secure             bool
+	bootBus                  string // "" = no boot disk configured
+	bootIdx                  int
+	disks                    []*fDisk
+	nics                     []fNIC
+	gpu                      bool
+}
+
+type fSnap struct {
+	uuid, name, group, vm string
+	spec                  map[string]interface{}
+	disks                 map[string][]byte // snapshot vmdisk uuid -> frozen data
+}
+
+type fImage struct {
+	uuid, name, annotation string
+	data                   []byte
+}
+
+type fTask struct {
+	op       string
+	polls    int // GETs answered RUNNING before the end
+	never    bool
+	fail     string
+	entities []map[string]interface{}
+}
+
+type inject struct {
+	status int
+	body   string
+	left   int
+}
+
+type fake struct {
+	t   *testing.T
+	srv *httptest.Server
+
+	mu  sync.Mutex
+	vms map[string]*fVM
+	// set_power_state: the transitions asked for; ignoreACPI: the guest
+	// does not answer a shutdown request.
+	powerCalls []string
+	ignoreACPI bool
+	order      []string
+	snaps      map[string]*fSnap
+	images     map[string]*fImage
+	tasks      map[string]*fTask
+	networks   map[string]string
+	vgs        []map[string]interface{}
+	pds        []map[string]interface{}
+	calls      []string
+	injects    map[string]*inject // "METHOD path" -> failures
+
+	multicluster   bool
+	hypervisors    []string
+	ignoreRange    bool
+	ignoreRangeAt  int // after this many 206 answers, ignore Range (0 = never)
+	ranged         int
+	noLength       bool // stream without Content-Length
+	ignoreVMFilter bool
+	taskPolls      int
+	snapTaskFail   string
+	snapTaskNever  bool
+	imageTaskFail  string
+	imageTaskNever bool
+	fileFail       func(off int64) int
+	deleteFail     map[string]int // uuid -> status
+	hook           func(method, path string)
+	streamGETs     int
+	rangeGETs      int
+
+	// Changed regions (POST v3/data/changed_regions): crtBlock is the
+	// granularity of the comparison (default 64 KiB), crtPage the most
+	// bytes one answer covers (0 = all), crtEdit changes an answer before
+	// it is sent, crtCalls counts the calls.
+	crtBlock int
+	crtPage  int64
+	crtEdit  func(ans map[string]interface{})
+	crtCalls int
+}
+
+func newFake(t *testing.T) *fake {
+	f := &fake{t: t, vms: map[string]*fVM{}, snaps: map[string]*fSnap{}, images: map[string]*fImage{}, tasks: map[string]*fTask{},
+		networks: map[string]string{}, injects: map[string]*inject{}, deleteFail: map[string]int{}, taskPolls: 1,
+		hypervisors: []string{"kKvm"}}
+	f.srv = httptest.NewTLSServer(f)
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fake) addVM(vm *fVM) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.vms[vm.uuid] = vm
+	f.order = append(f.order, vm.uuid)
+}
+
+func (f *fake) failNext(method, path string, status, n int, body string) {
+	f.mu.Lock()
+	f.injects[method+" "+path] = &inject{status: status, body: body, left: n}
+	f.mu.Unlock()
+}
+
+func (f *fake) count(prefix string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func (f *fake) snapCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.snaps)
+}
+
+func (f *fake) imageCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.images)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+func v2err(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]interface{}{"message": msg, "error_code": map[string]interface{}{"code": status, "help_url": "http://my.nutanix.com"}})
+}
+
+func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.calls = append(f.calls, r.Method+" "+r.URL.Path)
+	hook := f.hook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(r.Method, r.URL.Path)
+	}
+	u, p, ok := r.BasicAuth()
+	if !ok || u != testUser || p != testPass {
+		v2err(w, 401, "Authentication required.")
+		return
+	}
+	f.mu.Lock()
+	if in := f.injects[r.Method+" "+r.URL.Path]; in != nil && in.left > 0 {
+		in.left--
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(in.status)
+		io.WriteString(w, in.body)
+		return
+	}
+	f.mu.Unlock()
+	switch {
+	case strings.HasPrefix(r.URL.Path, v2Base+"/"):
+		f.v2(w, r, strings.TrimPrefix(r.URL.Path, v2Base))
+	case strings.HasPrefix(r.URL.Path, v3Base+"/"):
+		f.v3(w, r, strings.TrimPrefix(r.URL.Path, v3Base))
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func fakeUUID(r *rand.Rand) string {
+	b := make([]byte, 16)
+	r.Read(b)
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+var fakeRand = rand.New(rand.NewSource(7))
+var fakeRandMu sync.Mutex
+
+func fid() string {
+	fakeRandMu.Lock()
+	defer fakeRandMu.Unlock()
+	return fakeUUID(fakeRand)
+}
+
+func (f *fake) newTask(op string, fail string, never bool, ents ...map[string]interface{}) string {
+	id := fid()
+	f.tasks[id] = &fTask{op: op, polls: f.taskPolls, fail: fail, never: never, entities: ents}
+	return id
+}
+
+func diskAddr(d *fDisk, vmdisk string) map[string]interface{} {
+	a := map[string]interface{}{"device_bus": d.bus, "device_index": d.index, "vmdisk_uuid": vmdisk,
+		"device_uuid": "dev-" + vmdisk, "ndfs_filepath": "/default-container/.acropolis/vmdisk/" + vmdisk, "is_cdrom": d.cdrom}
+	if d.vg != "" {
+		a["volume_group_uuid"] = d.vg
+	}
+	return a
+}
+
+// vmJSON renders get.dto.uhura.VmConfigDTO. vmdisks maps a disk to the
+// vmdisk uuid to show (the snapshot's own copies in vm_create_spec).
+func (f *fake) vmJSON(vm *fVM, disks, nics bool, vmdisks map[*fDisk]string) map[string]interface{} {
+	m := map[string]interface{}{
+		"uuid": vm.uuid, "name": vm.name, "power_state": vm.power, "num_vcpus": vm.vcpus, "num_cores_per_vcpu": vm.cores,
+		"memory_mb": vm.mem, "description": "fake " + vm.name, "vm_logical_timestamp": 3, "allow_live_migrate": true,
+		"host_uuid": "host-1", "machine_type": "PC", "timezone": "UTC", "gpus_assigned": vm.gpu,
+	}
+	if vm.guest != "" {
+		m["guest_os"] = vm.guest
+	}
+	boot := map[string]interface{}{"uefi_boot": vm.uefi, "secure_boot": vm.secure}
+	if vm.bootBus != "" {
+		boot["boot_device_type"] = "DISK"
+		boot["disk_address"] = map[string]interface{}{"device_bus": vm.bootBus, "device_index": vm.bootIdx}
+	} else if vm.uefi {
+		boot["boot_device_order"] = []string{"CDROM", "DISK", "NIC"}
+	}
+	m["boot"] = boot
+	if vm.gpu {
+		m["vm_gpus"] = []map[string]interface{}{{"gpu_type": "PASS_THROUGH_GRAPHICS", "gpu_vendor": "NVIDIA", "device_name": "Tesla T4", "gpu_mode": "USED_FOR_PASSTHROUGH"}}
+	}
+	if disks {
+		var l []map[string]interface{}
+		for _, d := range vm.disks {
+			id := d.vmdisk
+			if vmdisks != nil && vmdisks[d] != "" {
+				id = vmdisks[d]
+			}
+			e := map[string]interface{}{"disk_address": diskAddr(d, id), "is_cdrom": d.cdrom, "is_scsi_passthrough": true,
+				"is_thin_provisioned": true, "shared": false, "flash_mode_enabled": false, "storage_container_uuid": "ctr-1"}
+			if d.cdrom {
+				e["is_empty"] = true
+			} else {
+				e["size"] = len(d.data)
+				e["is_empty"] = false
+			}
+			l = append(l, e)
+		}
+		m["vm_disk_info"] = l
+	}
+	if nics {
+		var l []map[string]interface{}
+		for i, n := range vm.nics {
+			l = append(l, map[string]interface{}{"mac_address": n.mac, "network_uuid": n.net, "nic_uuid": fmt.Sprintf("nic-%d", i),
+				"model": "", "is_connected": true, "vlan_mode": "Access"})
+		}
+		m["vm_nics"] = l
+	}
+	return m
+}
+
+func meta(n int) map[string]interface{} {
+	return map[string]interface{}{"grand_total_entities": n, "total_entities": n, "count": n, "start_index": 0, "end_index": n}
+}
+
+func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
+	q := r.URL.Query()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	seg := strings.Split(strings.Trim(p, "/"), "/")
+	switch {
+	case r.Method == "GET" && p == "/cluster":
+		fn := []string{"NDFS"}
+		if f.multicluster {
+			fn = []string{"MULTICLUSTER"}
+		}
+		writeJSON(w, 200, map[string]interface{}{"name": "fake-cluster", "uuid": "cl-uuid", "cluster_uuid": "cl-uuid", "version": "6.5.2",
+			"full_version": "el7.3-release-fraser-6.5.2-stable", "hypervisor_types": f.hypervisors, "cluster_functions": fn,
+			"is_registered_to_pc": true, "cluster_external_ipaddress": "192.0.2.10", "num_nodes": 3})
+	case r.Method == "GET" && p == "/vms":
+		off, _ := strconv.Atoi(q.Get("offset"))
+		length, _ := strconv.Atoi(q.Get("length"))
+		if length <= 0 {
+			length = len(f.order)
+		}
+		var ents []map[string]interface{}
+		for i := off; i < len(f.order) && i < off+length; i++ {
+			ents = append(ents, f.vmJSON(f.vms[f.order[i]], q.Get("include_vm_disk_config") == "true", q.Get("include_vm_nic_config") == "true", nil))
+		}
+		writeJSON(w, 200, map[string]interface{}{"metadata": meta(len(f.order)), "entities": ents})
+	case r.Method == "GET" && len(seg) == 2 && seg[0] == "vms":
+		vm := f.vms[seg[1]]
+		if vm == nil {
+			v2err(w, 404, "VM "+seg[1]+" does not exist")
+			return
+		}
+		writeJSON(w, 200, f.vmJSON(vm, q.Get("include_vm_disk_config") == "true", q.Get("include_vm_nic_config") == "true", nil))
+	case r.Method == "GET" && p == "/networks":
+		var ents []map[string]interface{}
+		for id, n := range f.networks {
+			ents = append(ents, map[string]interface{}{"uuid": id, "name": n, "vlan_id": 10, "logical_timestamp": 1})
+		}
+		writeJSON(w, 200, map[string]interface{}{"metadata": meta(len(ents)), "entities": ents})
+	case r.Method == "GET" && p == "/volume_groups":
+		writeJSON(w, 200, map[string]interface{}{"metadata": meta(len(f.vgs)), "entities": f.vgs})
+	case r.Method == "GET" && p == "/protection_domains":
+		writeJSON(w, 200, map[string]interface{}{"metadata": meta(len(f.pds)), "entities": f.pds})
+	case r.Method == "POST" && len(seg) == 3 && seg[0] == "vms" && seg[2] == "set_power_state":
+		vm := f.vms[seg[1]]
+		if vm == nil {
+			v2err(w, 404, "VM "+seg[1]+" does not exist")
+			return
+		}
+		var body struct {
+			Transition string `json:"transition"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.powerCalls = append(f.powerCalls, body.Transition)
+		switch body.Transition {
+		case "ACPI_SHUTDOWN":
+			if !f.ignoreACPI {
+				vm.power = "off"
+			}
+		case "OFF":
+			vm.power = "off"
+		default:
+			v2err(w, 400, "bad transition "+body.Transition)
+			return
+		}
+		writeJSON(w, 200, map[string]string{"task_uuid": f.newTask("power", "", false)})
+	case r.Method == "POST" && p == "/snapshots":
+		var body struct {
+			Specs []struct {
+				VM   string `json:"vm_uuid"`
+				Name string `json:"snapshot_name"`
+				UUID string `json:"uuid"`
+			} `json:"snapshot_specs"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Specs) != 1 {
+			v2err(w, 400, "bad snapshot spec")
+			return
+		}
+		sp := body.Specs[0]
+		vm := f.vms[sp.VM]
+		if vm == nil {
+			v2err(w, 404, "VM does not exist")
+			return
+		}
+		id := sp.UUID
+		if id == "" {
+			id = fid()
+		}
+		if f.snapTaskFail == "" {
+			sn := &fSnap{uuid: id, name: sp.Name, group: fid(), vm: vm.uuid, disks: map[string][]byte{}}
+			ids := map[*fDisk]string{}
+			for _, d := range vm.disks {
+				if d.cdrom {
+					continue
+				}
+				cid := fid()
+				ids[d] = cid
+				sn.disks[cid] = append([]byte(nil), d.data...)
+			}
+			sn.spec = f.vmJSON(vm, true, true, ids)
+			f.snaps[id] = sn
+		}
+		writeJSON(w, 200, map[string]interface{}{"task_uuid": f.newTask("kSnapshotCreate", f.snapTaskFail, f.snapTaskNever,
+			map[string]interface{}{"entity_id": id, "entity_type": "SNAPSHOT"})})
+	case r.Method == "GET" && p == "/snapshots":
+		var ents []map[string]interface{}
+		for _, sn := range f.snaps {
+			if v := q.Get("vm_uuid"); v != "" && v != sn.vm && !f.ignoreVMFilter {
+				continue
+			}
+			ents = append(ents, f.snapJSON(sn))
+		}
+		writeJSON(w, 200, map[string]interface{}{"metadata": meta(len(ents)), "entities": ents})
+	case r.Method == "GET" && len(seg) == 2 && seg[0] == "snapshots":
+		sn := f.snaps[seg[1]]
+		if sn == nil {
+			v2err(w, 404, "Snapshot "+seg[1]+" does not exist")
+			return
+		}
+		writeJSON(w, 200, f.snapJSON(sn))
+	case r.Method == "DELETE" && len(seg) == 2 && (seg[0] == "snapshots" || seg[0] == "images"):
+		if st := f.deleteFail[seg[1]]; st != 0 {
+			v2err(w, st, "permission denied deleting "+seg[1])
+			return
+		}
+		if seg[0] == "snapshots" {
+			if f.snaps[seg[1]] == nil {
+				v2err(w, 404, "Snapshot does not exist")
+				return
+			}
+			delete(f.snaps, seg[1])
+		} else {
+			if f.images[seg[1]] == nil {
+				v2err(w, 404, "Image does not exist")
+				return
+			}
+			delete(f.images, seg[1])
+		}
+		writeJSON(w, 200, map[string]interface{}{"task_uuid": f.newTask("kDelete", "", false)})
+	case r.Method == "POST" && p == "/images":
+		var body struct {
+			UUID, Name, Annotation string
+			Type                   string `json:"image_type"`
+			Clone                  *struct {
+				Addr struct {
+					VMDisk string `json:"vmdisk_uuid"`
+				} `json:"disk_address"`
+				Group string `json:"snapshot_group_uuid"`
+			} `json:"vm_disk_clone_spec"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Clone == nil || body.Type != "DISK_IMAGE" {
+			v2err(w, 400, "bad image spec")
+			return
+		}
+		var data []byte
+		for _, sn := range f.snaps {
+			if d, ok := sn.disks[body.Clone.Addr.VMDisk]; ok && (body.Clone.Group == "" || body.Clone.Group == sn.group) {
+				data = d
+			}
+		}
+		if data == nil {
+			v2err(w, 400, "vmdisk "+body.Clone.Addr.VMDisk+" not found in snapshot group "+body.Clone.Group)
+			return
+		}
+		id := body.UUID
+		if id == "" {
+			id = fid()
+		}
+		if f.imageTaskFail == "" {
+			f.images[id] = &fImage{uuid: id, name: body.Name, annotation: body.Annotation, data: data}
+		}
+		writeJSON(w, 200, map[string]interface{}{"task_uuid": f.newTask("kImageCreate", f.imageTaskFail, f.imageTaskNever,
+			map[string]interface{}{"entity_id": id, "entity_type": "IMAGE"})})
+	case r.Method == "GET" && p == "/images":
+		var ents []map[string]interface{}
+		for _, im := range f.images {
+			ents = append(ents, f.imageJSON(im, q.Get("include_vm_disk_sizes") == "true"))
+		}
+		writeJSON(w, 200, map[string]interface{}{"metadata": meta(len(ents)), "entities": ents})
+	case r.Method == "GET" && len(seg) == 2 && seg[0] == "images":
+		im := f.images[seg[1]]
+		if im == nil {
+			v2err(w, 404, "Image does not exist")
+			return
+		}
+		writeJSON(w, 200, f.imageJSON(im, q.Get("include_vm_disk_sizes") == "true"))
+	case r.Method == "GET" && len(seg) == 2 && seg[0] == "tasks":
+		t := f.tasks[seg[1]]
+		if t == nil {
+			v2err(w, 404, "Task does not exist")
+			return
+		}
+		st, pct := "RUNNING", 50
+		m := map[string]interface{}{"uuid": seg[1], "operation_type": t.op, "entity_list": t.entities, "create_time_usecs": 1}
+		switch {
+		case t.never:
+		case t.polls > 0:
+			t.polls--
+		case t.fail != "":
+			st, pct = "FAILED", 100
+			m["message"] = t.fail
+			m["meta_response"] = map[string]interface{}{"error_code": 7, "error_detail": "detail: " + t.fail}
+		default:
+			st, pct = "SUCCEEDED", 100
+		}
+		m["progress_status"], m["percentage_complete"] = st, pct
+		writeJSON(w, 200, m)
+	default:
+		v2err(w, 404, "no such fake call "+r.Method+" "+p)
+	}
+}
+
+func (f *fake) snapJSON(sn *fSnap) map[string]interface{} {
+	return map[string]interface{}{"uuid": sn.uuid, "snapshot_name": sn.name, "group_uuid": sn.group, "deleted": false,
+		"created_time": time.Now().UnixNano() / 1000, "logical_timestamp": 1, "vm_create_spec": sn.spec}
+}
+
+func (f *fake) imageJSON(im *fImage, sizes bool) map[string]interface{} {
+	m := map[string]interface{}{"uuid": im.uuid, "name": im.name, "annotation": im.annotation, "image_type": "DISK_IMAGE",
+		"image_state": "ACTIVE", "deleted": false, "vm_disk_id": "vd-" + im.uuid, "storage_container_uuid": "ctr-1", "logical_timestamp": 1}
+	if sizes {
+		m["vm_disk_size"] = len(im.data)
+	}
+	return m
+}
+
+func v3err(w http.ResponseWriter, status int, reason, msg string) {
+	writeJSON(w, status, map[string]interface{}{"api_version": "3.1", "code": status, "kind": "image", "state": "ERROR",
+		"message_list": []map[string]interface{}{{"message": msg, "reason": reason}}})
+}
+
+func (f *fake) v3(w http.ResponseWriter, r *http.Request, p string) {
+	seg := strings.Split(strings.Trim(p, "/"), "/")
+	if r.Method == "POST" && p == "/data/changed_regions" {
+		f.changedRegions(w, r)
+		return
+	}
+	if !(r.Method == "GET" && len(seg) == 3 && seg[0] == "images" && seg[2] == "file") {
+		v3err(w, 404, "ENTITY_NOT_FOUND", "no such fake call")
+		return
+	}
+	f.mu.Lock()
+	im := f.images[seg[1]]
+	var data []byte
+	if im != nil {
+		data = im.data
+	}
+	ignore := f.ignoreRange || (f.ignoreRangeAt > 0 && f.ranged >= f.ignoreRangeAt)
+	fail := f.fileFail
+	noLen := f.noLength
+	f.mu.Unlock()
+	if im == nil {
+		v3err(w, 404, "ENTITY_NOT_FOUND", "image "+seg[1]+" not found")
+		return
+	}
+	rng := r.Header.Get("Range")
+	if rng == "" || ignore {
+		f.mu.Lock()
+		f.streamGETs++
+		f.mu.Unlock()
+		if fail != nil {
+			if st := fail(0); st != 0 {
+				v3err(w, st, "INTERNAL_ERROR", "injected read failure")
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if !noLen {
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		}
+		w.WriteHeader(200)
+		// Write in pieces so a cancelled client really stops it.
+		for off := 0; off < len(data); off += 256 << 10 {
+			end := off + 256<<10
+			if end > len(data) {
+				end = len(data)
+			}
+			if _, err := w.Write(data[off:end]); err != nil {
+				return
+			}
+			if fl, ok := w.(http.Flusher); ok && noLen {
+				fl.Flush()
+			}
+		}
+		return
+	}
+	var a, b int64
+	if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &a, &b); err != nil || a < 0 || b < a || a >= int64(len(data)) {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(data)))
+		v3err(w, 416, "RANGE_NOT_SATISFIABLE", "bad range "+rng)
+		return
+	}
+	if fail != nil {
+		if st := fail(a); st != 0 {
+			v3err(w, st, "INTERNAL_ERROR", "injected read failure")
+			return
+		}
+	}
+	if b >= int64(len(data)) {
+		b = int64(len(data)) - 1
+	}
+	f.mu.Lock()
+	f.ranged++
+	f.rangeGETs++
+	f.mu.Unlock()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", a, b, len(data)))
+	w.Header().Set("Content-Length", strconv.FormatInt(b-a+1, 10))
+	w.WriteHeader(206)
+	w.Write(data[a : b+1])
+}
+
+// snapDiskData finds the frozen data of a snapshot disk by its file path
+// (ndfs_filepath in the snapshot's vm_create_spec).
+func (f *fake) snapDiskData(path string) ([]byte, bool) {
+	for _, sn := range f.snaps {
+		for id, d := range sn.disks {
+			if "/default-container/.acropolis/vmdisk/"+id == path {
+				return d, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// changedRegions answers POST v3/data/changed_regions in the shape of the
+// Nutanix documentation (Changed Regions Tracking): request
+// snapshot_file_path, reference_snapshot_file_path, start_offset,
+// end_offset; answer region_list (offset, length, region_type REGULAR or
+// ZEROED), next_offset while more follows, file_size. Not compared with a
+// real cluster.
+func (f *fake) changedRegions(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Snap  string `json:"snapshot_file_path"`
+		Ref   string `json:"reference_snapshot_file_path"`
+		Start int64  `json:"start_offset"`
+		End   *int64 `json:"end_offset"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Snap == "" {
+		v3err(w, 400, "INVALID_REQUEST", "bad changed regions request")
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.crtCalls++
+	cur, ok := f.snapDiskData(req.Snap)
+	if !ok {
+		v3err(w, 404, "ENTITY_NOT_FOUND", "snapshot file "+req.Snap+" not found")
+		return
+	}
+	var ref []byte
+	if req.Ref != "" {
+		if ref, ok = f.snapDiskData(req.Ref); !ok {
+			v3err(w, 404, "ENTITY_NOT_FOUND", "reference snapshot file "+req.Ref+" not found")
+			return
+		}
+	}
+	size := int64(len(cur))
+	end := size
+	if req.End != nil && *req.End < end {
+		end = *req.End
+	}
+	if f.crtPage > 0 && req.Start+f.crtPage < end {
+		end = req.Start + f.crtPage
+	}
+	bs := int64(f.crtBlock)
+	if bs <= 0 {
+		bs = 64 << 10
+	}
+	isZero := func(b []byte) bool {
+		for _, x := range b {
+			if x != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	regions := []map[string]interface{}{}
+	for off := req.Start; off < end; off += bs {
+		n := bs
+		if off+n > end {
+			n = end - off
+		}
+		c := cur[off : off+n]
+		var o []byte
+		if off < int64(len(ref)) {
+			e := off + n
+			if e > int64(len(ref)) {
+				e = int64(len(ref))
+			}
+			o = ref[off:e]
+		}
+		if string(c) == string(o) {
+			continue
+		}
+		typ := "REGULAR"
+		if isZero(c) {
+			typ = "ZEROED"
+		}
+		if l := len(regions); l > 0 {
+			last := regions[l-1]
+			if last["region_type"] == typ && last["offset"].(int64)+last["length"].(int64) == off {
+				last["length"] = last["length"].(int64) + n
+				continue
+			}
+		}
+		regions = append(regions, map[string]interface{}{"offset": off, "length": n, "region_type": typ})
+	}
+	ans := map[string]interface{}{"region_list": regions, "file_size": size}
+	if end < size && (req.End == nil || end < *req.End) {
+		ans["next_offset"] = end
+	}
+	if f.crtEdit != nil {
+		f.crtEdit(ans)
+	}
+	writeJSON(w, 200, ans)
+}
+
+// ---------------------------------------------------------------------------
+// Test VMs
+
+func randData(n int, seed int64) []byte {
+	b := make([]byte, n)
+	rand.New(rand.NewSource(seed)).Read(b)
+	return b
+}
+
+// mbrBoot makes the first sector look like a bootable MBR.
+func mbrBoot(b []byte) {
+	for i := 0; i < 512; i++ {
+		b[i] = 0
+	}
+	b[446] = 0x80
+	b[446+4] = 0x83
+	b[510], b[511] = 0x55, 0xaa
+}
+
+const (
+	legacyUUID = "6a1b2c3d-1111-4222-8333-444455556666"
+	uefiUUID   = "7b2c3d4e-aaaa-4bbb-8ccc-ddddeeeeffff"
+	netProd    = "11111111-2222-4333-8444-555555555555"
+	netBackup  = "22222222-3333-4444-8555-666666666666"
+)
+
+// legacyVM: BIOS, boot disk configured as sata.0 (listed after scsi.0), a
+// CD-ROM and two NICs.
+func legacyVM() *fVM {
+	d0 := randData(12<<20+4096, 1) // scsi.0: not a multiple of the read chunk
+	d1 := randData(3<<20, 2)       // sata.0: the boot disk
+	mbrBoot(d1)
+	return &fVM{uuid: legacyUUID, name: "web01", power: "on", vcpus: 2, cores: 2, mem: 4096, guest: "Windows Server 2019",
+		bootBus: "sata", bootIdx: 0,
+		disks: []*fDisk{
+			{bus: "ide", index: 0, vmdisk: "cd-0001", cdrom: true},
+			{bus: "scsi", index: 0, vmdisk: "vd-scsi-0", data: d0},
+			{bus: "sata", index: 0, vmdisk: "vd-sata-0", data: d1},
+		},
+		nics: []fNIC{{mac: "50:6B:8D:AA:BB:01", net: netProd}, {mac: "50:6b:8d:aa:bb:02", net: netBackup}}}
+}
+
+// uefiVM: UEFI with Secure Boot, no boot disk in the config, disks given in
+// odd order and upper-case bus names, a volume-group disk and a GPU.
+func uefiVM() *fVM {
+	return &fVM{uuid: uefiUUID, name: "db01", power: "OFF", vcpus: 4, cores: 1, mem: 8192, uefi: true, secure: true, gpu: true,
+		disks: []*fDisk{
+			{bus: "PCI", index: 0, vmdisk: "vd-pci-0", data: randData(1<<20, 3)},
+			{bus: "SCSI", index: 1, vmdisk: "vd-scsi-1", data: randData(2<<20, 4)},
+			{bus: "SCSI", index: 0, vmdisk: "vd-scsi-0b", data: randData(2<<20, 5)},
+			{bus: "IDE", index: 0, vmdisk: "cd-2", cdrom: true},
+			{bus: "SCSI", index: 2, vmdisk: "vd-vg-0", vg: "vg-uuid-1", data: randData(1<<20, 6)},
+		},
+		nics: []fNIC{{mac: "50:6b:8d:00:00:09", net: "33333333-0000-4000-8000-000000000000"}}}
+}

@@ -1,0 +1,107 @@
+#!/bin/bash
+# Write the systemd-networkd files for a network setting of this machine's
+# own: a fixed address, a VLAN tag, a bond of several cards, or any of them
+# together. Used at start (load-config, from the image's settings) and by
+# the console menu (key 2).
+#
+#   net-files [--dir D] [--nic N] [--bond "a b"] [--bond-mode lacp|backup]
+#             [--vlan ID] [--ip A/P] [--gw G] [--dns D]
+#
+# --nic: the card, by name or by MAC; without it every card (en*, eth*),
+#        or with --vlan the first card (a tag sits on one card).
+# --bond: the cards that become one (bond0). lacp: 802.3ad, the switch
+#        ports must be one port-channel; backup: active-backup, which
+#        needs nothing on the switch.
+# --vlan: the tag (1-4094). The address then sits on the device vlan<ID>.
+# --ip:  a fixed address; without it DHCP on that device.
+#
+# With nothing but --dir, the files of an earlier call are removed: plain
+# DHCP on every card again (80-dhcp.network). Prints the device that
+# carries the address ("" = the cards themselves) and, on a second line,
+# the devices it made (to be deleted when the setting is taken back).
+# Nothing is applied here: the caller reloads networkd.
+dir=/run/systemd/network; nic=""; bond=""; mode=lacp; vlan=""; ip=""; gw=""; dns=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dir) dir=$2 ;; --nic) nic=$2 ;; --bond) bond=$2 ;; --bond-mode) mode=$2 ;;
+    --vlan) vlan=$2 ;; --ip) ip=$2 ;; --gw) gw=$2 ;; --dns) dns=$2 ;;
+    *) echo "net-files: unknown option $1" >&2; exit 2 ;;
+  esac
+  shift 2
+done
+bond=$(printf '%s' "$bond" | tr ',' ' ' | xargs)
+case "$vlan" in
+  "") ;;
+  *[!0-9]*) echo "net-files: the VLAN tag must be a number from 1 to 4094, not \"$vlan\"" >&2; exit 2 ;;
+  *) vlan=$((10#$vlan)); if [ "$vlan" -lt 1 ] || [ "$vlan" -gt 4094 ]; then echo "net-files: the VLAN tag must be a number from 1 to 4094, not $vlan" >&2; exit 2; fi ;;
+esac
+case "$mode" in lacp|802.3ad) mode=lacp ;; backup|active-backup) mode=backup ;; *) echo "net-files: the bond mode is lacp or backup, not \"$mode\"" >&2; exit 2 ;; esac
+if [ -n "$bond" ]; then
+  case "$bond" in *" "*|*[*?]*) ;; *) echo "net-files: a bond needs two cards or more, not \"$bond\"" >&2; exit 2 ;; esac
+fi
+mkdir -p "$dir"
+rm -f "$dir"/10-hcimig-*
+
+match() { # the [Match] line for a card named by name or MAC, or for all
+  case "$1" in *:*) echo "MACAddress=$1" ;; "") echo "Name=en* eth*" ;; *) echo "Name=$1" ;; esac
+}
+made=""
+base=$(match "$nic")
+if [ -n "$bond" ]; then
+  # The bond takes the address of its first card, as the kernel does by
+  # itself. Left alone, systemd gives a bond an address it makes up: a
+  # DHCP reservation, a switch's port security and the manager's record
+  # of the machine all go by a card's own address (seen in the emulator,
+  # 2026-12-06: the link file below alone did not prevent it).
+  SYSNET=${HCIMIG_SYSNET:-/sys/class/net}
+  first=$(for pat in $bond; do for p in $SYSNET/$pat; do [ -e "$p/device" ] && echo "$p"; done; done | head -1)
+  bmac=""
+  [ -n "$first" ] && bmac=$(cat "$first/bonding_slave/perm_hwaddr" 2>/dev/null || cat "$first/address" 2>/dev/null)
+  case "$bmac" in ??:??:??:??:??:??) ;; *) bmac="" ;; esac
+  {
+    echo "[NetDev]"; echo "Name=bond0"; echo "Kind=bond"
+    [ -n "$bmac" ] && echo "MACAddress=$bmac"
+    echo "[Bond]"
+    if [ "$mode" = lacp ]; then
+      echo "Mode=802.3ad"; echo "LACPTransmitRate=fast"; echo "TransmitHashPolicy=layer3+4"
+    else
+      echo "Mode=active-backup"
+    fi
+    echo "MIIMonitorSec=0.1"
+  } > "$dir/10-hcimig-bond.netdev"
+  { echo "[Match]"; echo "Name=$bond"; echo "[Network]"; echo "Bond=bond0"; echo "LinkLocalAddressing=no"; } > "$dir/10-hcimig-bond-cards.network"
+  # And where no card could be read yet: at least no made-up address.
+  { echo "[Match]"; echo "OriginalName=bond0"; echo "[Link]"; echo "MACAddressPolicy=none"; } > "$dir/10-hcimig-bond.link"
+  base="Name=bond0"; made="bond0"
+elif [ -n "$vlan" ] && [ -z "$nic" ]; then
+  # A tag sits on one card: the first one (give --nic for another).
+  first=$(for p in /sys/class/net/*; do [ -e "$p/device" ] && basename "$p"; done | head -1)
+  base=$(match "${first:-en*}")
+fi
+dev=""
+if [ -n "$vlan" ]; then
+  { echo "[NetDev]"; echo "Name=vlan$vlan"; echo "Kind=vlan"; echo "[VLAN]"; echo "Id=$vlan"; } > "$dir/10-hcimig-vlan.netdev"
+  # The card (or the bond) under the tag carries no address of its own.
+  { echo "[Match]"; echo "$base"; echo "[Network]"; echo "VLAN=vlan$vlan"; echo "DHCP=no"; echo "LinkLocalAddressing=no"; } > "$dir/10-hcimig-under-vlan.network"
+  base="Name=vlan$vlan"; dev="vlan$vlan"; made="$made vlan$vlan"
+elif [ -n "$bond" ]; then
+  dev=bond0
+fi
+if [ -n "$ip" ] || [ -n "$dev" ]; then
+  {
+    echo "[Match]"; echo "$base"
+    echo "[Network]"
+    if [ -n "$ip" ]; then
+      echo "Address=$ip"
+      [ -n "$gw" ] && echo "Gateway=$gw"
+      [ -n "$dns" ] && echo "DNS=$dns"
+    else
+      echo "DHCP=yes"; echo "LinkLocalAddressing=ipv6"
+      echo "[DHCPv4]"; echo "ClientIdentifier=mac"
+    fi
+  } > "$dir/10-hcimig-address.network"
+  # The name the console menu knows a fixed address by.
+  [ -n "$ip" ] && mv "$dir/10-hcimig-address.network" "$dir/10-hcimig-static.network"
+fi
+echo "$dev"
+echo "$made" | xargs

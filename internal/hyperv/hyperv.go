@@ -1,0 +1,462 @@
+// Package hyperv reads Hyper-V VMs from outside, on the Hyper-V host: it asks
+// Hyper-V through PowerShell what a VM looks like, takes a checkpoint of a
+// running VM and reads each disk's file as it was at that checkpoint (the
+// parent of the new .avhdx) with the pure-Go reader in internal/vhdx. Nothing
+// is installed in the guest.
+//
+// Every PowerShell call goes through one Runner (tests use a fake; there is
+// no Hyper-V where this was written). The PowerShell cmdlets and properties
+// used are the documented ones of the Hyper-V module of Windows Server 2012 R2
+// and later; none of them has been run against a real host yet (see
+// platform.Untested).
+package hyperv
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+	"time"
+
+	"hcimig/internal/inventory"
+	"hcimig/internal/trace"
+	"hcimig/internal/vhdx"
+)
+
+// VirtualDisk is an opened virtual disk file (internal/vhdx in production).
+type VirtualDisk interface {
+	io.ReaderAt
+	Size() int64
+	Close() error
+}
+
+// Config sets up a Client. Only Runner is required.
+type Config struct {
+	Runner Runner
+	Trace  *trace.Logger // nil: trace.Default()
+	// OpenDisk opens a .vhdx/.avhdx/.vhd file for reading (nil: vhdx.Open,
+	// which shares the file with a running VM and follows parent chains).
+	OpenDisk func(path string) (VirtualDisk, error)
+	// PollEvery is the pause between status checks while waiting for a
+	// merge (default 5 s); MergeTimeout how long to wait (default 30 min).
+	PollEvery, MergeTimeout time.Duration
+	// CallTimeout bounds one PowerShell call (default 10 min).
+	CallTimeout time.Duration
+	// LedgerDir holds this host's record of the reference points hcimig
+	// keeps (resilient change tracking, rct.go); "": kept in memory only.
+	LedgerDir string
+}
+
+// Client talks to the Hyper-V of this host.
+type Client struct {
+	cfg Config
+	led ledgers
+}
+
+// New makes a Client.
+func New(c Config) *Client {
+	if c.Runner == nil {
+		c.Runner = PowerShell{}
+	}
+	if c.OpenDisk == nil {
+		c.OpenDisk = func(p string) (VirtualDisk, error) { return vhdx.Open(p) }
+	}
+	if c.PollEvery <= 0 {
+		c.PollEvery = 5 * time.Second
+	}
+	if c.MergeTimeout <= 0 {
+		c.MergeTimeout = 30 * time.Minute
+	}
+	if c.CallTimeout <= 0 {
+		c.CallTimeout = 10 * time.Minute
+	}
+	return &Client{cfg: c}
+}
+
+func (c *Client) tl() *trace.Logger {
+	if c.cfg.Trace != nil {
+		return c.cfg.Trace
+	}
+	return trace.Default()
+}
+
+// run calls PowerShell once and records a debug event: the operation, the
+// cmdlets the script uses and how long it took. Never the script itself.
+func (c *Client) run(ctx context.Context, tl *trace.Logger, op, script string, v interface{}) error {
+	if tl == nil {
+		tl = c.tl()
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.CallTimeout)
+	defer cancel()
+	start := time.Now()
+	out, err := c.cfg.Runner.Run(ctx, op, script)
+	f := trace.F{"op": op, "cmdlets": strings.Join(cmdletsOf(script), ", "), "dur_ms": time.Since(start).Milliseconds(), "ok": err == nil}
+	if err == nil && v != nil {
+		err = decode(op, out, v)
+	}
+	lvl := trace.Debug
+	msg := fmt.Sprintf("PowerShell %s (%s) %dms", op, f["cmdlets"], f["dur_ms"])
+	if err != nil {
+		f["ok"] = false
+		f["error"] = err.Error()
+		msg += ": " + err.Error()
+	}
+	tl.Event(lvl, "api.hyperv", msg, f)
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return fmt.Errorf("hyperv: %s: PowerShell did not answer within %s", op, c.cfg.CallTimeout)
+		}
+		if !strings.HasPrefix(err.Error(), "hyperv:") {
+			err = fmt.Errorf("hyperv: %s: %w", op, err)
+		}
+		return err
+	}
+	return nil
+}
+
+// Host is the Hyper-V host itself.
+type Host struct {
+	Name string `json:"name"`
+	OS   string `json:"os"`
+}
+
+// VMSummary is one VM in the list.
+type VMSummary struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	State       string   `json:"state"` // Running | Off | Saved | Paused | ...
+	Generation  int      `json:"generation"`
+	CPUs        int      `json:"cpus"`
+	MemoryMB    int64    `json:"memory_mb"`
+	Disks       int      `json:"disks"`
+	DiskBytes   int64    `json:"disk_bytes"`
+	Checkpoints int      `json:"checkpoints"`
+	Clustered   bool     `json:"clustered"`
+	Replication string   `json:"replication,omitempty"`
+	Notes       []string `json:"notes,omitempty"`
+}
+
+// ListVMs lists every VM of this host.
+func (c *Client) ListVMs(ctx context.Context) (Host, []VMSummary, error) {
+	var r psList
+	if err := c.run(ctx, nil, "list", scriptList(), &r); err != nil {
+		return Host{}, nil, err
+	}
+	var out []VMSummary
+	for _, v := range r.VMs {
+		if v.ID == "" {
+			continue
+		}
+		s := VMSummary{ID: v.ID, Name: v.Name, State: v.State, Generation: int(v.Generation), CPUs: int(v.CPUs), MemoryMB: int64(v.Memory) >> 20,
+			Disks: int(v.Disks), DiskBytes: int64(v.DiskBytes), Checkpoints: int(v.Checkpoints), Clustered: bool(v.Clustered), Replication: replication(v.Replication)}
+		seen := map[string]bool{}
+		for _, n := range v.Notes {
+			if seen[n] {
+				continue
+			}
+			seen[n] = true
+			switch n {
+			case "passthrough":
+				s.Notes = append(s.Notes, "has a pass-through (physical) disk, which is not copied")
+			case "shared":
+				s.Notes = append(s.Notes, "has a shared virtual disk (shared VHDX / VHD Set), which is not copied")
+			}
+		}
+		if s.Checkpoints > 0 {
+			s.Notes = append(s.Notes, fmt.Sprintf("has %d checkpoint(s)", s.Checkpoints))
+		}
+		if s.Clustered {
+			s.Notes = append(s.Notes, "clustered VM")
+		}
+		if s.Replication != "" {
+			s.Notes = append(s.Notes, "Hyper-V Replica is set up ("+s.Replication+")")
+		}
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
+	return Host{Name: r.Host, OS: r.OS}, out, nil
+}
+
+func replication(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "disabled", "0":
+		return ""
+	}
+	return s
+}
+
+// Find returns the one VM whose id or name (any case) is ref.
+func (c *Client) Find(ctx context.Context, ref string) (VMSummary, error) {
+	_, vms, err := c.ListVMs(ctx)
+	if err != nil {
+		return VMSummary{}, err
+	}
+	var hit []VMSummary
+	for _, v := range vms {
+		if strings.EqualFold(v.ID, ref) || strings.EqualFold(v.Name, ref) {
+			hit = append(hit, v)
+		}
+	}
+	switch len(hit) {
+	case 1:
+		return hit[0], nil
+	case 0:
+		return VMSummary{}, fmt.Errorf("hyperv: no VM named %q on this host (hcimig agent --hyperv --list-vms shows names and ids)", ref)
+	}
+	return VMSummary{}, fmt.Errorf("hyperv: %d VMs are named %q on this host; give its id instead (--list-vms shows the ids)", len(hit), ref)
+}
+
+// info reads everything about one VM.
+func (c *Client) info(ctx context.Context, tl *trace.Logger, id string) (*psVMInfo, error) {
+	if !IsGUID(id) {
+		return nil, fmt.Errorf("hyperv: %q is not a VM id", id)
+	}
+	var v psVMInfo
+	if err := c.run(ctx, tl, "inventory", scriptInventory(id), &v); err != nil {
+		return nil, err
+	}
+	if v.ID == "" {
+		return nil, fmt.Errorf("hyperv: VM %s: PowerShell returned no VM", id)
+	}
+	return &v, nil
+}
+
+func (c *Client) status(ctx context.Context, tl *trace.Logger, id string) (*psStatus, error) {
+	var s psStatus
+	if err := c.run(ctx, tl, "status", scriptStatus(id), &s); err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+// Inventory describes a VM without opening it.
+func (c *Client) Inventory(ctx context.Context, id string) (*inventory.Machine, error) {
+	v, err := c.info(ctx, nil, id)
+	if err != nil {
+		return nil, err
+	}
+	m, _ := machine(v)
+	return m, nil
+}
+
+// isRunning: a VM whose disk files Hyper-V has open for writing.
+func isRunning(state string) bool {
+	switch strings.ToLower(state) {
+	case "off", "saved", "offcritical", "savedcritical":
+		return false
+	}
+	return true
+}
+
+// diskPlan is one hard disk drive of a VM and whether it is read.
+type diskPlan struct {
+	d    psDrive
+	skip string // why it is not copied ("" = read)
+}
+
+// machine builds the inventory. Pass-through and shared disks are listed in
+// the notes and left out of the disks. The boot disk is first: generation 2,
+// the first hard disk in the firmware boot order; generation 1, IDE 0:0
+// (BIOS boots from the first IDE disk).
+func machine(v *psVMInfo) (*inventory.Machine, []diskPlan) {
+	gen := int(v.Generation)
+	m := &inventory.Machine{Platform: "hyperv", Hostname: v.Name, CPUs: int(v.CPUs), MemoryMB: int64(v.Memory) >> 20,
+		Firmware: "bios", AgentInfo: "agentless Hyper-V", OS: fmt.Sprintf("Hyper-V generation %d VM", gen), Tracking: rctTracking(v)}
+	if !m.Tracking.Short {
+		m.Notes = append(m.Notes, m.Tracking.Why)
+	}
+	if gen == 2 {
+		m.Firmware = "uefi"
+		if v.Firmware != nil && strings.EqualFold(v.Firmware.SecureBoot, "On") {
+			m.Notes = append(m.Notes, "Secure Boot is on for this VM: it must be off on the new VM (or use a template whose firmware settings match)")
+		}
+	}
+	if gen != 1 && gen != 2 {
+		m.Notes = append(m.Notes, fmt.Sprintf("Hyper-V reported generation %d; BIOS firmware assumed", gen))
+	}
+	m.Notes = append(m.Notes, "Hyper-V does not report the guest operating system: check the system name after the first copy")
+	if m.MemoryMB == 0 {
+		m.Notes = append(m.Notes, "startup memory unknown")
+	}
+	if bool(v.DynamicMemory) {
+		m.Notes = append(m.Notes, fmt.Sprintf("dynamic memory is on: the new VM gets the startup memory (%d MB)", m.MemoryMB))
+	}
+	if bool(v.Clustered) {
+		m.Notes = append(m.Notes, "clustered VM: it must stay on this host while a copy runs (a live migration to another node makes the copy fail)")
+	}
+	if r := replication(v.Replication); r != "" {
+		m.Notes = append(m.Notes, "Hyper-V Replica is set up for this VM ("+r+"); the copy reads this VM only, its replica is not touched")
+	}
+	var foreign []string
+	for _, cp := range v.Checkpoints {
+		if !strings.HasPrefix(cp.Name, CheckpointPrefix) {
+			foreign = append(foreign, fmt.Sprintf("%q", cp.Name))
+		}
+	}
+	if len(foreign) > 0 {
+		m.Notes = append(m.Notes, fmt.Sprintf("the VM has %d checkpoint(s) (%s): the current state is copied through the checkpoint chain; the checkpoints themselves are not", len(foreign), strings.Join(foreign, ", ")))
+	}
+
+	var plans []diskPlan
+	bootSlot := ""
+	if gen == 2 && v.Firmware != nil {
+		for _, b := range v.Firmware.Boot {
+			if b.CT != "" && (strings.EqualFold(b.Type, "Drive") || strings.EqualFold(b.Type, "File")) && !strings.HasSuffix(strings.ToLower(b.Path), ".iso") {
+				bootSlot = psDrive{CT: b.CT, CN: b.CN, CL: b.CL}.slot()
+				break
+			}
+		}
+	}
+	if gen != 2 {
+		bootSlot = "IDE 0:0"
+	}
+	for _, d := range v.Disks {
+		p := diskPlan{d: d}
+		switch {
+		case d.passthrough():
+			p.skip = fmt.Sprintf("pass-through physical disk %d", d.DiskNum.V)
+		case d.shared():
+			p.skip = "shared virtual disk (shared VHDX or VHD Set)"
+		case d.Path == "":
+			p.skip = "no virtual disk file"
+		case d.Exists != nil && !bool(*d.Exists):
+			p.skip = "its file cannot be opened from this host"
+		case d.VHDError != "":
+			p.skip = "Get-VHD failed: " + d.VHDError
+		}
+		if p.skip != "" {
+			m.Notes = append(m.Notes, fmt.Sprintf("disk %s (%s) is NOT copied: %s", d.slot(), d.Path, p.skip))
+		}
+		plans = append(plans, p)
+	}
+	sort.SliceStable(plans, func(i, j int) bool { return slotLess(plans[i].d, plans[j].d) })
+	for _, p := range plans {
+		if p.skip != "" {
+			continue
+		}
+		d := p.d
+		ss := int(d.LSS)
+		if ss != 512 && ss != 4096 {
+			ss = 512
+		}
+		m.Disks = append(m.Disks, inventory.Disk{Name: "Hard disk " + d.slot(), Path: d.Path, Size: int64(d.Size), SectorSize: ss,
+			Bus: strings.ToLower(d.CT), Model: strings.TrimSpace(d.Format + " " + d.Type), Boot: d.slot() == bootSlot})
+	}
+	if gen != 2 && len(m.Disks) > 0 {
+		hasBoot := false
+		for _, d := range m.Disks {
+			hasBoot = hasBoot || d.Boot
+		}
+		if !hasBoot && strings.HasPrefix(m.Disks[0].Name, "Hard disk IDE") {
+			m.Disks[0].Boot = true // the first IDE disk, as the BIOS would
+		}
+	}
+	m.Disks = inventory.OrderBootFirst(m.Disks)
+	if len(m.Disks) == 0 {
+		m.Notes = append(m.Notes, "no virtual disk of this VM can be copied")
+	}
+	for _, n := range v.NICs {
+		net := n.Switch
+		if net == "" {
+			net = "not connected"
+		}
+		if strings.EqualFold(n.VLANMode, "Access") && n.VLAN > 0 {
+			net += fmt.Sprintf(" (VLAN %d)", int64(n.VLAN))
+		} else if strings.EqualFold(n.VLANMode, "Trunk") {
+			net += " (trunk)"
+		}
+		m.NICs = append(m.NICs, inventory.NIC{Name: n.Name, MAC: formatMAC(n.MAC), Network: net})
+	}
+	return m, plans
+}
+
+func slotLess(a, b psDrive) bool {
+	ra, rb := ctRank(a.CT), ctRank(b.CT)
+	if ra != rb {
+		return ra < rb
+	}
+	if a.CN != b.CN {
+		return a.CN < b.CN
+	}
+	return a.CL < b.CL
+}
+
+func ctRank(ct string) int {
+	if strings.EqualFold(ct, "IDE") {
+		return 0
+	}
+	return 1
+}
+
+// formatMAC turns Hyper-V's "00155D010203" into "00:15:5d:01:02:03".
+func formatMAC(s string) string {
+	s = strings.ToLower(strings.NewReplacer("-", "", ":", "").Replace(strings.TrimSpace(s)))
+	if len(s) != 12 {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < 12; i += 2 {
+		if i > 0 {
+			b.WriteByte(':')
+		}
+		b.WriteString(s[i : i+2])
+	}
+	return b.String()
+}
+
+// ErrStartedDuringRead is returned by Session.Close when a VM that was off
+// was started while its disks were read: the copy is not consistent.
+var ErrStartedDuringRead = errors.New("hyperv: the VM was started while its disks were being read; this copy is not consistent, run the pass again")
+
+// Shutdown shuts the guest down (integration services) and waits until the
+// VM is off.
+func (c *Client) Shutdown(ctx context.Context, id string) error {
+	if !IsGUID(id) {
+		return fmt.Errorf("hyperv: %q is not a VM id", id)
+	}
+	var st psStatus
+	if err := c.run(ctx, nil, "shutdown", scriptShutdown(id), &st); err != nil {
+		return err
+	}
+	if isRunning(st.State) {
+		return fmt.Errorf("hyperv: the VM is still %s after the shutdown request", st.State)
+	}
+	return nil
+}
+
+// WasConnected is where one network adapter of a VM was connected before
+// DisconnectNICs.
+type WasConnected struct {
+	Name   string `json:"name"`
+	Switch string `json:"switch"`
+	MAC    string `json:"mac"`
+	VLAN   string `json:"vlan"`
+}
+
+func (w WasConnected) String() string {
+	s := fmt.Sprintf("%s was on virtual switch %q", w.Name, w.Switch)
+	if w.VLAN != "" {
+		s += " VLAN " + w.VLAN
+	}
+	return s
+}
+
+// DisconnectNICs takes a VM off the network without stopping it: every
+// network adapter is disconnected from its virtual switch. Where each was
+// connected is returned, and written into the VM's notes first (noted says
+// whether that worked), so that nobody has to remember it to go back.
+func (c *Client) DisconnectNICs(ctx context.Context, id string) (was []WasConnected, noted bool, err error) {
+	if !IsGUID(id) {
+		return nil, false, fmt.Errorf("hyperv: %q is not a VM id", id)
+	}
+	var out struct {
+		Was   []WasConnected `json:"was"`
+		Noted bool           `json:"noted"`
+	}
+	if err := c.run(ctx, nil, "disconnect", scriptDisconnect(id), &out); err != nil {
+		return nil, false, err
+	}
+	return out.Was, out.Noted, nil
+}

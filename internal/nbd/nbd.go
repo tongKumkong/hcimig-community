@@ -1,0 +1,531 @@
+// Package nbd is a small read-only client for the Network Block Device
+// protocol (fixed newstyle negotiation, simple and structured replies).
+//
+// It also speaks three options that Sangfor's platforms add to the
+// protocol for reading a VM disk from a snapshot (their numbers and
+// payloads are in the libnbd source that Sangfor publishes with its backup
+// kit under the LGPL; nothing of that code is here):
+//
+//   - a token, sent before any other option: the port answers only to the
+//     reader that the platform gave the token to;
+//   - "skip zero": areas that hold nothing are answered as a hole, not as
+//     megabytes of zeros;
+//   - a reply chunk that says "these bytes are zeros".
+//
+// A server that knows none of them (an ordinary NBD server) works too.
+package nbd
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"time"
+)
+
+const (
+	magicInit       = "NBDMAGIC"
+	magicOpt        = "IHAVEOPT"
+	magicOptReply   = 0x3e889045565a9
+	magicRequest    = 0x25609513
+	magicSimple     = 0x67446698
+	magicStructured = 0x668e33ef
+
+	flagFixedNewstyle = 1 << 0
+	flagNoZeroes      = 1 << 1
+
+	optExportName      = 1
+	optStartTLS        = 5
+	optGo              = 7
+	optStructuredReply = 8
+	// Sangfor's additions count down from the top of the option space.
+	optToken    = 0xFFFFFFFF
+	optSkipZero = 0xFFFFFFFD
+
+	repAck           = 1
+	repInfo          = 3
+	repErrBit        = 1 << 31
+	repErrUnsup      = repErrBit | 1
+	repErrTokenWrong = 0xFFFFFFFF
+
+	infoExport    = 0
+	infoBlockSize = 3
+
+	cmdRead = 0
+	cmdDisc = 2
+
+	chunkNone       = 0
+	chunkOffsetData = 1
+	chunkOffsetHole = 2
+	chunkReadZero   = 0x7FFF // Sangfor: offset, length; the bytes are zeros
+	chunkErrBit     = 1 << 15
+	chunkFlagDone   = 1 << 0
+
+	// maxOptReply bounds what a server may send in answer to an option.
+	maxOptReply = 64 << 10
+	// defaultMaxRead is one request when the server names no limit.
+	defaultMaxRead = 4 << 20
+	// capMaxRead keeps one request (and one retry after a broken link)
+	// small whatever the server allows.
+	capMaxRead = 8 << 20
+)
+
+// ErrToken: the server refused the token (it is wrong, or the platform has
+// taken the disk away from this reader).
+var ErrToken = errors.New("nbd: the server refused the read token")
+
+// Error is an error number the server answered a read with.
+type Error struct {
+	Errno uint32
+	Text  string
+}
+
+func (e *Error) Error() string {
+	name := map[uint32]string{1: "not permitted", 5: "input/output error", 12: "out of memory", 22: "invalid request", 28: "no space", 75: "value too large", 95: "not supported", 108: "the server is shutting down"}[e.Errno]
+	if name == "" {
+		name = fmt.Sprintf("error %d", e.Errno)
+	}
+	if e.Text != "" {
+		return "nbd: " + name + ": " + e.Text
+	}
+	return "nbd: " + name
+}
+
+// Options controls Dial.
+type Options struct {
+	// Export is the export name ("" is the default export).
+	Export string
+	// Token is sent first when not empty (Sangfor platforms).
+	Token string
+	// TLS upgrades the connection before anything else is said. The
+	// server must then offer it; a server that does not is an error.
+	TLS *tls.Config
+	// SkipZero asks for holes instead of zeros. A server that does not
+	// know the option is not an error.
+	SkipZero bool
+	// DialTimeout bounds connecting and the negotiation (default 30 s);
+	// IOTimeout bounds one read request (default 2 minutes).
+	DialTimeout time.Duration
+	IOTimeout   time.Duration
+	// Dial replaces net.Dialer.DialContext (tests, tunnels).
+	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+// Conn is one opened export. ReadAt may be called from several goroutines;
+// requests go out one at a time.
+type Conn struct {
+	mu         sync.Mutex
+	c          net.Conn
+	size       int64
+	maxRead    int64
+	structured bool
+	skipZero   bool
+	ioTimeout  time.Duration
+	handle     uint64
+	err        error // set once the connection is unusable
+	hdr        [32]byte
+}
+
+// Size is the size of the export in bytes.
+func (c *Conn) Size() int64 { return c.size }
+
+// Structured reports whether the server sends structured replies, and
+// SkipsZero whether it agreed to answer empty areas as holes.
+func (c *Conn) Structured() bool { return c.structured }
+func (c *Conn) SkipsZero() bool  { return c.skipZero }
+
+func orDur(d, def time.Duration) time.Duration {
+	if d <= 0 {
+		return def
+	}
+	return d
+}
+
+// Dial connects to addr ("host:port") and opens the export.
+func Dial(ctx context.Context, addr string, o Options) (*Conn, error) {
+	dctx, cancel := context.WithTimeout(ctx, orDur(o.DialTimeout, 30*time.Second))
+	defer cancel()
+	dial := o.Dial
+	if dial == nil {
+		d := &net.Dialer{KeepAlive: 30 * time.Second}
+		dial = d.DialContext
+	}
+	nc, err := dial(dctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if dl, ok := dctx.Deadline(); ok {
+		nc.SetDeadline(dl)
+	}
+	c := &Conn{c: nc, maxRead: defaultMaxRead, ioTimeout: orDur(o.IOTimeout, 2*time.Minute)}
+	if err := c.negotiate(o); err != nil {
+		c.c.Close()
+		return nil, err
+	}
+	c.c.SetDeadline(time.Time{})
+	return c, nil
+}
+
+func (c *Conn) sendOpt(opt uint32, data []byte) error {
+	b := make([]byte, 16+len(data))
+	copy(b, magicOpt)
+	binary.BigEndian.PutUint32(b[8:], opt)
+	binary.BigEndian.PutUint32(b[12:], uint32(len(data)))
+	copy(b[16:], data)
+	_, err := c.c.Write(b)
+	return err
+}
+
+// optReply reads one reply to opt.
+func (c *Conn) optReply(opt uint32) (typ uint32, data []byte, err error) {
+	var h [20]byte
+	if _, err = io.ReadFull(c.c, h[:]); err != nil {
+		return 0, nil, err
+	}
+	if binary.BigEndian.Uint64(h[:]) != magicOptReply {
+		return 0, nil, errors.New("nbd: not an option reply")
+	}
+	if got := binary.BigEndian.Uint32(h[8:]); got != opt {
+		return 0, nil, fmt.Errorf("nbd: reply to option %d while waiting for %d", got, opt)
+	}
+	typ = binary.BigEndian.Uint32(h[12:])
+	n := binary.BigEndian.Uint32(h[16:])
+	if n > maxOptReply {
+		return 0, nil, fmt.Errorf("nbd: option reply of %d bytes", n)
+	}
+	data = make([]byte, n)
+	_, err = io.ReadFull(c.c, data)
+	return typ, data, err
+}
+
+func optErr(what string, typ uint32, data []byte) error {
+	text := string(data)
+	if len(text) > 200 {
+		text = text[:200]
+	}
+	return fmt.Errorf("nbd: %s refused (reply %#x) %s", what, typ, text)
+}
+
+func (c *Conn) negotiate(o Options) error {
+	var hello [18]byte
+	if _, err := io.ReadFull(c.c, hello[:]); err != nil {
+		return fmt.Errorf("nbd: no greeting: %w", err)
+	}
+	if string(hello[:8]) != magicInit || string(hello[8:16]) != magicOpt {
+		return errors.New("nbd: not an NBD server (or one that only speaks the old protocol)")
+	}
+	sflags := binary.BigEndian.Uint16(hello[16:])
+	if sflags&flagFixedNewstyle == 0 {
+		return errors.New("nbd: the server does not speak fixed newstyle")
+	}
+	cflags := uint32(flagFixedNewstyle)
+	noZeroes := sflags&flagNoZeroes != 0
+	if noZeroes {
+		cflags |= flagNoZeroes
+	}
+	var b4 [4]byte
+	binary.BigEndian.PutUint32(b4[:], cflags)
+	if _, err := c.c.Write(b4[:]); err != nil {
+		return err
+	}
+
+	if o.TLS != nil {
+		if err := c.sendOpt(optStartTLS, nil); err != nil {
+			return err
+		}
+		typ, data, err := c.optReply(optStartTLS)
+		if err != nil {
+			return err
+		}
+		if typ != repAck {
+			return optErr("encryption", typ, data)
+		}
+		tc := tls.Client(c.c, o.TLS)
+		if err := tc.Handshake(); err != nil {
+			return fmt.Errorf("nbd: TLS: %w", err)
+		}
+		c.c = tc
+	}
+
+	if o.Token != "" {
+		if err := c.sendOpt(optToken, []byte(o.Token)); err != nil {
+			return err
+		}
+		typ, data, err := c.optReply(optToken)
+		if err != nil {
+			return err
+		}
+		switch {
+		case typ == repAck:
+		case typ == repErrTokenWrong:
+			return ErrToken
+		case typ == repErrUnsup:
+			// an ordinary NBD server: it has no token to check
+		default:
+			return optErr("the read token", typ, data)
+		}
+	}
+
+	if err := c.sendOpt(optStructuredReply, nil); err != nil {
+		return err
+	}
+	typ, _, err := c.optReply(optStructuredReply)
+	if err != nil {
+		return err
+	}
+	c.structured = typ == repAck
+
+	if o.SkipZero && c.structured {
+		if err := c.sendOpt(optSkipZero, nil); err != nil {
+			return err
+		}
+		typ, _, err := c.optReply(optSkipZero)
+		if err != nil {
+			return err
+		}
+		c.skipZero = typ == repAck
+	}
+
+	// GO: name length, name, number of information requests (none).
+	name := []byte(o.Export)
+	body := make([]byte, 4+len(name)+2)
+	binary.BigEndian.PutUint32(body, uint32(len(name)))
+	copy(body[4:], name)
+	if err := c.sendOpt(optGo, body); err != nil {
+		return err
+	}
+	seen := false
+	for {
+		typ, data, err := c.optReply(optGo)
+		if err != nil {
+			return err
+		}
+		switch {
+		case typ == repInfo && len(data) >= 2:
+			switch binary.BigEndian.Uint16(data) {
+			case infoExport:
+				if len(data) < 12 {
+					return errors.New("nbd: short export information")
+				}
+				c.size = int64(binary.BigEndian.Uint64(data[2:]))
+				seen = true
+			case infoBlockSize:
+				if len(data) >= 14 {
+					if m := int64(binary.BigEndian.Uint32(data[10:])); m > 0 {
+						c.maxRead = m
+					}
+				}
+			}
+		case typ == repAck:
+			if !seen {
+				return errors.New("nbd: the server opened the export without saying its size")
+			}
+			if c.maxRead > capMaxRead {
+				c.maxRead = capMaxRead
+			}
+			if c.size < 0 {
+				return errors.New("nbd: export size out of range")
+			}
+			return nil
+		case typ == repErrUnsup:
+			return c.exportName(name, noZeroes)
+		default:
+			return optErr("opening the export", typ, data)
+		}
+	}
+}
+
+// exportName is the older way to open an export, for a server without GO.
+func (c *Conn) exportName(name []byte, noZeroes bool) error {
+	if err := c.sendOpt(optExportName, name); err != nil {
+		return err
+	}
+	n := 10
+	if !noZeroes {
+		n += 124
+	}
+	b := make([]byte, n)
+	if _, err := io.ReadFull(c.c, b); err != nil {
+		return fmt.Errorf("nbd: opening the export: %w", err)
+	}
+	c.size = int64(binary.BigEndian.Uint64(b))
+	if c.size < 0 {
+		return errors.New("nbd: export size out of range")
+	}
+	return nil
+}
+
+// ReadAt reads len(p) bytes at off. Areas the server answers as holes are
+// zeros in p.
+func (c *Conn) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off > c.size {
+		return 0, fmt.Errorf("nbd: read at %d outside the export (%d bytes)", off, c.size)
+	}
+	var eof error
+	if int64(len(p)) > c.size-off {
+		p = p[:c.size-off]
+		eof = io.EOF
+	}
+	done := 0
+	for done < len(p) {
+		n := int64(len(p) - done)
+		if n > c.maxRead {
+			n = c.maxRead
+		}
+		if err := c.read(p[done:done+int(n)], off+int64(done)); err != nil {
+			return done, err
+		}
+		done += int(n)
+	}
+	return done, eof
+}
+
+// fail marks the connection unusable: after a broken or misread reply the
+// stream cannot be trusted to be at a reply boundary.
+func (c *Conn) fail(err error) error {
+	if c.err == nil {
+		c.err = err
+		c.c.Close()
+	}
+	return err
+}
+
+func (c *Conn) read(p []byte, off int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return c.err
+	}
+	c.handle++
+	h := c.handle
+	c.c.SetDeadline(time.Now().Add(c.ioTimeout))
+	rq := c.hdr[:28]
+	binary.BigEndian.PutUint32(rq, magicRequest)
+	binary.BigEndian.PutUint16(rq[4:], 0)
+	binary.BigEndian.PutUint16(rq[6:], cmdRead)
+	binary.BigEndian.PutUint64(rq[8:], h)
+	binary.BigEndian.PutUint64(rq[16:], uint64(off))
+	binary.BigEndian.PutUint32(rq[24:], uint32(len(p)))
+	if _, err := c.c.Write(rq); err != nil {
+		return c.fail(err)
+	}
+	// Structured replies may leave out what is zero: start from zeros.
+	filled := false
+	var readErr error
+	for {
+		if _, err := io.ReadFull(c.c, c.hdr[:4]); err != nil {
+			return c.fail(err)
+		}
+		switch binary.BigEndian.Uint32(c.hdr[:4]) {
+		case magicSimple:
+			if _, err := io.ReadFull(c.c, c.hdr[:12]); err != nil {
+				return c.fail(err)
+			}
+			if binary.BigEndian.Uint64(c.hdr[4:]) != h {
+				return c.fail(errors.New("nbd: reply to another request"))
+			}
+			if e := binary.BigEndian.Uint32(c.hdr[:4]); e != 0 {
+				return &Error{Errno: e}
+			}
+			if _, err := io.ReadFull(c.c, p); err != nil {
+				return c.fail(err)
+			}
+			return nil
+		case magicStructured:
+			if _, err := io.ReadFull(c.c, c.hdr[:16]); err != nil {
+				return c.fail(err)
+			}
+			flags := binary.BigEndian.Uint16(c.hdr[:2])
+			typ := binary.BigEndian.Uint16(c.hdr[2:])
+			if binary.BigEndian.Uint64(c.hdr[4:]) != h {
+				return c.fail(errors.New("nbd: reply to another request"))
+			}
+			n := int64(binary.BigEndian.Uint32(c.hdr[12:]))
+			if !filled {
+				for i := range p {
+					p[i] = 0
+				}
+				filled = true
+			}
+			switch {
+			case typ == chunkNone:
+				if n != 0 {
+					return c.fail(errors.New("nbd: an empty chunk with a payload"))
+				}
+			case typ == chunkOffsetData:
+				if n < 8 {
+					return c.fail(errors.New("nbd: short data chunk"))
+				}
+				if _, err := io.ReadFull(c.c, c.hdr[:8]); err != nil {
+					return c.fail(err)
+				}
+				at := int64(binary.BigEndian.Uint64(c.hdr[:8])) - off
+				n -= 8
+				if at < 0 || at+n > int64(len(p)) {
+					return c.fail(errors.New("nbd: data outside the request"))
+				}
+				if _, err := io.ReadFull(c.c, p[at:at+n]); err != nil {
+					return c.fail(err)
+				}
+			case typ == chunkOffsetHole || typ == chunkReadZero:
+				if n != 12 {
+					return c.fail(errors.New("nbd: malformed hole chunk"))
+				}
+				if _, err := io.ReadFull(c.c, c.hdr[:12]); err != nil {
+					return c.fail(err)
+				}
+				at := int64(binary.BigEndian.Uint64(c.hdr[:8])) - off
+				ln := int64(binary.BigEndian.Uint32(c.hdr[8:]))
+				if at < 0 || at+ln > int64(len(p)) {
+					return c.fail(errors.New("nbd: hole outside the request"))
+				}
+				// p is zeros there already
+			case typ&chunkErrBit != 0:
+				if n < 6 || n > maxOptReply {
+					return c.fail(errors.New("nbd: malformed error chunk"))
+				}
+				b := make([]byte, n)
+				if _, err := io.ReadFull(c.c, b); err != nil {
+					return c.fail(err)
+				}
+				e := &Error{Errno: binary.BigEndian.Uint32(b)}
+				if tl := int(binary.BigEndian.Uint16(b[4:])); 6+tl <= len(b) {
+					e.Text = string(b[6 : 6+tl])
+				}
+				if readErr == nil {
+					readErr = e
+				}
+			default:
+				return c.fail(fmt.Errorf("nbd: reply chunk of unknown type %#x", typ))
+			}
+			if flags&chunkFlagDone != 0 {
+				return readErr
+			}
+		default:
+			return c.fail(errors.New("nbd: not a reply"))
+		}
+	}
+}
+
+// Close tells the server the reader is done and closes the connection.
+func (c *Conn) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return nil
+	}
+	c.err = errors.New("nbd: closed")
+	c.c.SetDeadline(time.Now().Add(5 * time.Second))
+	rq := c.hdr[:28]
+	for i := range rq {
+		rq[i] = 0
+	}
+	binary.BigEndian.PutUint32(rq, magicRequest)
+	binary.BigEndian.PutUint16(rq[6:], cmdDisc)
+	c.c.Write(rq)
+	return c.c.Close()
+}

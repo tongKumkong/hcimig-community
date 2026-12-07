@@ -1,0 +1,10 @@
+hcimig
+Copyright 2026 Tong Kumkong
+
+hcimig is a community-supported tool. It is not an official Sangfor product.
+Sangfor, VMware, Hyper-V, Nutanix, Windows and Ubuntu are trademarks of their
+owners; this licence grants no right to them.
+
+The boot images built from this repository (hcimig-boot.iso,
+hcimig-manager.iso) contain packages of the Ubuntu distribution, which are
+not covered by this licence and keep their own.

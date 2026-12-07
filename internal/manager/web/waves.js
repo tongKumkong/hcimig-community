@@ -1,0 +1,401 @@
+/* hcimig console: waves (docs F). A wave is a group of machines with a
+   window for their cutover, its own limits and a target default. The list,
+   one wave's page (its machines through the same table as All machines),
+   the form, and the wave choice used by the set-ups and the bulk bar. */
+(function (root) {
+  'use strict';
+  var HC = root.HC, U = HC.ui, C = HC.core, el = U.el, button = U.button, icon = U.icon;
+  var t = function (k, v) { return HC.t(k, v); }, tn = function (k, n, v) { return HC.tn(k, n, v); };
+  function enc(s) { return encodeURIComponent(s); }
+  function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
+  function put(n, c) { clear(n); if (c) [].concat(c).forEach(function (x) { if (x) n.appendChild(x); }); return n; }
+  var NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+  var TONE = { planned: 'neutral', copying: 'info', ready: 'ok', 'cutting-over': 'warn', done: 'ok' };
+
+  HC.waves = { make: function (K) {
+    var A = K.A;
+
+    // ------------------------------------------------------------ data
+    function load() {
+      var X = A.waves || (A.waves = { list: null, at: 0, loading: null, err: null });
+      if (X.loading) return X.loading;
+      X.loading = K.api('/api/waves').then(function (r) { X.list = r.waves || []; X.at = Date.now(); X.err = null; X.loading = null; K.requestRender(); return X.list; },
+        function (e) { X.err = e; X.loading = null; K.requestRender(); return null; });
+      return X.loading;
+    }
+    // list: the waves this account sees, fetched again after 15 s.
+    function list() {
+      var X = A.waves;
+      if (!X || (!X.loading && Date.now() - X.at > 15000)) load();
+      return (A.waves && A.waves.list) || null;
+    }
+    function find(name) { return (list() || []).filter(function (w) { return w.name === name; })[0] || null; }
+    function localInput(iso) {
+      if (!iso) return '';
+      var d = new Date(iso), p = function (n) { return (n < 10 ? '0' : '') + n; };
+      return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' + p(d.getMinutes());
+    }
+    function fmt(ms, withDay) {
+      return new Date(ms).toLocaleString(HC.lang() === 'th' ? 'th-TH' : 'en-GB', withDay ? { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false } : { hour: '2-digit', minute: '2-digit', hour12: false });
+    }
+    // windowText: "Sat 12 Dec 22:00 – 04:00", and where now stands.
+    function windowText(w) {
+      if (!w.window_start) return t('wv.noWindow');
+      var a = Date.parse(w.window_start), b = Date.parse(w.window_end || w.window_start);
+      var sameDay = new Date(a).toDateString() === new Date(b).toDateString() || b - a < 12 * 3600000;
+      return fmt(a, true) + ' – ' + fmt(b, !sameDay);
+    }
+    function whenText(w) {
+      if (!w.window_start) return '';
+      var now = Date.now(), a = Date.parse(w.window_start), b = Date.parse(w.window_end || w.window_start);
+      if (now < a) return t('wv.opensIn', { when: C.duration((a - now) / 1000) });
+      if (now <= b) return t('wv.openNow', { left: C.duration((b - now) / 1000) });
+      return t('wv.ended', { ago: C.ago(w.window_end, now) });
+    }
+    function isOpen(w) { var now = Date.now(); return w.window_start && Date.parse(w.window_start) <= now && now <= Date.parse(w.window_end); }
+    function badge(w) { return U.badge(TONE[w.state] || 'neutral', t('wv.state.' + w.state)); }
+    // The machines of a wave by where they are, as one bar and words.
+    var PARTS = [['done', 'ok'], ['ready', 'ok-soft'], ['cutting_over', 'warn'], ['copying', 'info'], ['new', 'neutral'], ['problems', 'bad']];
+    function bar(c) {
+      var n = c.machines || 0;
+      var b = el('div', { class: 'wv-bar', role: 'img', 'aria-label': PARTS.filter(function (p) { return c[p[0]]; }).map(function (p) { return t('wv.c.' + p[0]) + ' ' + c[p[0]]; }).join(', ') || t('wv.empty') });
+      if (n) PARTS.forEach(function (p) { if (c[p[0]]) { var s = el('span', { class: 'wv-seg tone-' + p[1] }); s.style.setProperty('flex-grow', String(c[p[0]])); b.appendChild(s); } });
+      return b;
+    }
+    function countsLine(c) {
+      return el('p', { class: 'small muted wv-counts' }, PARTS.filter(function (p) { return c[p[0]]; }).map(function (p, i) {
+        return el('span', { class: p[0] === 'problems' ? 'bad-text' : '', 'data-wv-count': p[0] }, (i ? ' · ' : ''), t('wv.c.' + p[0]) + ' ' + c[p[0]]);
+      }), c.paused ? el('span', { class: 'warn-text' }, ' · ', t('wv.c.paused') + ' ' + c.paused) : null);
+    }
+    function targetText(tg) {
+      if (!tg) return t('wv.targetRules');
+      if (tg.pool) return [t('wv.targetPool', { pool: tg.pool_name || tg.pool }), tg.tenant ? t('wv.targetTenant', { tenant: tg.tenant_name || tg.tenant }) : t('tg.noTenant')].join(' · ');
+      return tg.destination || t('wv.targetRules');
+    }
+    function limitsText(w) {
+      return [w.max_copies ? tn('wv.maxCopies', w.max_copies, { n: w.max_copies }) : t('wv.maxCopiesNone'), w.limit_mbps ? t('wv.limit', { n: w.limit_mbps }) : t('wv.limitNone'),
+        w.interval_min ? C.intervalText(w.interval_min) : t('wv.intervalJob')].join(' · ');
+    }
+
+    // ----------------------------------------------- the choice of a wave
+    // pickField: "no wave", a wave, or a new one (name and window) made
+    // when the set-up is sent. f.wave, f.nw = { name, start, end }.
+    function pickField(f, o) {
+      o = o || {};
+      if (f.wave == null) f.wave = '';
+      f.nw = f.nw || { name: '', start: '', end: '' };
+      var box = el('div', { class: 'wv-pick', 'data-wave-pick': o.key || '1' });
+      var draw = function () {
+        var ws = list();
+        clear(box);
+        if (!ws && !K.isAdmin()) { box.appendChild(U.skeleton(1, t('load.waves'))); return; }
+        var open = (ws || []).filter(function (w) { return w.state !== 'done'; });
+        var opts = [['', t('wv.none')]].concat(open.map(function (w) { return [w.name, w.name + ' · ' + windowText(w) + ' · ' + tn('common.machines', w.counts.machines, { n: w.counts.machines })]; }));
+        if (K.isAdmin()) opts.push(['+', t('wv.newOne')]);
+        if (opts.length === 1) return;
+        box.appendChild(U.field(t('wv.field'), U.select(f, 'wave', opts, { key: (o.key || 'wv') + '-sel', onChange: function () { draw(); if (o.onChange) o.onChange(); } }),
+          { optional: true, hint: f.wave && f.wave !== '+' ? whyText(find(f.wave)) : t('wv.fieldHint') }));
+        if (f.wave === '+') {
+          box.appendChild(el('div', { class: 'wv-new' },
+            U.field(t('wv.name'), U.input(f.nw, 'name', { key: (o.key || 'wv') + '-nm', placeholder: 'w-finance', onInput: function () { if (o.onChange) o.onChange(); } }), { hint: t('wv.nameHint') }),
+            el('div', { class: 'row wv-window' },
+              U.field(t('wv.start'), U.input(f.nw, 'start', { type: 'datetime-local', key: (o.key || 'wv') + '-st', onInput: function () { if (o.onChange) o.onChange(); } })),
+              U.field(t('wv.end'), U.input(f.nw, 'end', { type: 'datetime-local', key: (o.key || 'wv') + '-en', onInput: function () { if (o.onChange) o.onChange(); } })))));
+        }
+      };
+      draw();
+      if (!A.waves || !A.waves.list) load().then(function () { draw(); });
+      return box;
+    }
+    function whyText(w) { return w ? [whenText(w), t('wv.targetIs', { t: targetText(w.target) })].filter(Boolean).join(' · ') : ''; }
+    function checkNew(nw) {
+      if (!NAME_RE.test(String(nw.name || '').trim())) return t('wv.needName');
+      if (!nw.start || !nw.end) return t('wv.needWindow');
+      if (Date.parse(nw.end) <= Date.parse(nw.start)) return t('wv.badWindow');
+      return '';
+    }
+    function pickMissing(f) { return f.wave === '+' ? checkNew(f.nw || {}) : ''; }
+    // pickResolve: the wave's name ('' for none) once it exists, null when
+    // making it was refused (the manager's words in a toast).
+    function pickResolve(f) {
+      if (f.wave !== '+') return Promise.resolve(f.wave || '');
+      var miss = checkNew(f.nw || {});
+      if (miss) { U.toast(miss, 'bad'); return Promise.resolve(null); }
+      var body = { name: f.nw.name.trim(), window_start: new Date(f.nw.start).toISOString(), window_end: new Date(f.nw.end).toISOString() };
+      return K.api('/api/waves', { method: 'POST', body: body }).then(function () { f.wave = body.name; f.nw = { name: '', start: '', end: '' }; load(); return body.name; },
+        function (e) { K.failToast(e, 'wv.makeErr'); return null; });
+    }
+
+    // ------------------------------------------------------- the list
+    function listScreen() {
+      var ws = list(), X = A.waves || {};
+      var page = el('div', { class: 'page page-waves' });
+      var admin = K.isAdmin();
+      page.appendChild(el('div', { class: 'page-head' },
+        el('div', null, el('h1', { class: 'page-title' }, t('wv.title')), el('p', { class: 'page-sub' }, ws ? (ws.length ? tn('wv.sub', ws.length, { n: ws.length, open: ws.filter(isOpen).length }) : '') : t('common.loading'))),
+        // With no wave yet the empty page below says so and has the button: not said and offered twice.
+        admin && !(ws && !ws.length) ? el('div', { class: 'page-actions' }, U.linkButton(t('wv.new'), '#/waves/new', { variant: 'primary', icon: 'plus', key: 'wv-new' })) : null));
+      if (X.err && !ws) { page.appendChild(U.problem(t('wv.loadErr'), X.err.message, null, [button(t('act.retry'), { variant: 'secondary', icon: 'refresh', onClick: function () { A.waves = null; load(); } })])); return page; }
+      if (!ws) { page.appendChild(el('div', { class: 'card' }, U.skeleton(3, t('load.waves')))); return page; }
+      if (!ws.length) {
+        page.appendChild(U.empty('wave', t('wv.emptyTitle'), t(admin ? 'wv.emptyText' : 'wv.emptyTextRo'), admin ? [U.linkButton(t('wv.new'), '#/waves/new', { variant: 'primary', icon: 'plus' })] : null));
+        return page;
+      }
+      var f = A.forms.wvList || (A.forms.wvList = { q: '', show: 'open' });
+      var q = String(f.q || '').trim().toLowerCase();
+      var done = ws.filter(function (w) { return w.state === 'done'; }).length;
+      var shown = ws.filter(function (w) { return (f.show === 'all' || w.state !== 'done') && (!q || (w.name + ' ' + (w.note || '')).toLowerCase().indexOf(q) >= 0); });
+      var s = U.input(f, 'q', { type: 'search', placeholder: t('wv.searchPh'), key: 'wv-q', onInput: function () { draw(); } });
+      s.setAttribute('aria-label', t('wv.searchPh'));
+      var listBox = el('div', { class: 'wv-list', role: 'list' });
+      var draw = function () {
+        q = String(f.q || '').trim().toLowerCase();
+        shown = ws.filter(function (w) { return (f.show === 'all' || w.state !== 'done') && (!q || (w.name + ' ' + (w.note || '')).toLowerCase().indexOf(q) >= 0); });
+        put(listBox, shown.length ? shown.map(row) : el('p', { class: 'muted small' }, t('fl.noneMatch')));
+      };
+      page.appendChild(el('div', { class: 'toolbar wv-tools' }, ws.length > 6 ? el('div', { class: 'search' }, icon('search'), s) : null,
+        done ? el('div', { class: 'seg', role: 'group', 'aria-label': t('wv.show') }, [['open', t('wv.showOpen')], ['all', tn('wv.showAll', ws.length, { n: ws.length })]].map(function (x) {
+          return el('button', { type: 'button', class: 'seg-btn', 'aria-pressed': f.show === x[0] ? 'true' : 'false', key: 'wv-show-' + x[0], on: { click: function () { f.show = x[0]; K.render(); } } }, x[1]);
+        })) : null));
+      page.appendChild(listBox);
+      draw();
+      return page;
+    }
+    function row(w) {
+      var c = w.counts || {};
+      return el('a', { class: 'card wv-row' + (isOpen(w) ? ' is-open' : ''), href: '#/waves/' + enc(w.name), role: 'listitem', 'data-wave': w.name, 'data-wave-state': w.state },
+        el('div', { class: 'wv-row-head' },
+          el('span', { class: 'wv-name' }, w.name), badge(w),
+          isOpen(w) ? el('span', { class: 'wv-live small' }, el('span', { class: 'wv-live-dot', 'aria-hidden': 'true' }), t('wv.windowOpen')) : null,
+          el('span', { class: 'grow' }),
+          el('span', { class: 'small muted wv-when' }, whenText(w))),
+        el('div', { class: 'wv-row-body' },
+          el('div', { class: 'wv-row-text' }, w.note ? el('p', { class: 'small' }, w.note) : null, el('p', { class: 'small muted' }, icon('clock'), ' ', windowText(w))),
+          el('div', { class: 'wv-row-n' }, el('strong', null, String(c.machines || 0)), el('span', { class: 'small muted' }, tn('wv.machinesWord', c.machines || 0, { n: c.machines || 0 })))),
+        bar(c), countsLine(c));
+    }
+
+    // ------------------------------------------------- one wave's page
+    function loadOne(name) {
+      var X = A.wave && A.wave.name === name ? A.wave : (A.wave = { name: name, data: null, err: null, loading: null, at: 0 });
+      if (!X.loading && Date.now() - X.at > 5000) {
+        // The manager answers {wave, counts, state, jobs}; docs and older
+        // answers have the wave's fields at the top: both read the same.
+        X.loading = K.api('/api/waves/' + enc(name)).then(function (w) { if (w && w.wave && typeof w.wave === 'object') w = Object.assign({}, w.wave, { counts: w.counts, state: w.state, jobs: w.jobs, own: w.own, sources: w.sources }); X.data = w; X.err = null; X.at = Date.now(); X.loading = null; K.requestRender(); },
+          function (e) { X.err = e; X.at = Date.now(); X.loading = null; K.requestRender(); });
+      }
+      return X;
+    }
+    function waveScreen(r) {
+      var X = loadOne(r.id), w = X.data;
+      var page = el('div', { class: 'page page-wave' }, K.back('#/waves', t('wv.title')));
+      if (X.err && !w) {
+        page.appendChild(X.err.status === 404 ? U.empty('search', t('wv.goneTitle'), t('wv.goneText'), [U.linkButton(t('wv.title'), '#/waves', { variant: 'primary' })], 'h1')
+          : U.problem(t('wv.loadErr'), X.err.message));
+        return page;
+      }
+      if (!w) { page.appendChild(el('div', { class: 'card' }, U.skeleton(3, t('load.wave', { name: r.id })))); return page; }
+      var c = w.counts || {}, admin = K.isAdmin(), act = K.canAct();
+      page.appendChild(el('div', { class: 'page-head wv-head' },
+        el('div', null, el('h1', { class: 'page-title' }, w.name, ' ', badge(w)), w.note ? el('p', { class: 'page-sub' }, w.note) : null,
+          el('p', { class: 'small wv-window-line' + (isOpen(w) ? ' is-open' : '') }, icon('clock'), ' ', windowText(w), el('span', { class: 'muted' }, ' · ', whenText(w)))),
+        el('div', { class: 'page-actions' }, K.reportLink({ wave: w.name }), admin ? U.linkButton(t('wv.edit'), '#/waves/' + enc(w.name) + '/edit', { variant: 'secondary', size: 'sm', icon: 'gear', key: 'wv-edit' }) : null)));
+      page.appendChild(el('div', { class: 'wv-facts' },
+        el('div', { class: 'card wv-fact' }, el('p', { class: 'field-label' }, t('wv.machines')), el('p', { class: 'wv-big' }, String(c.machines || 0)), bar(c), countsLine(c)),
+        el('div', { class: 'card wv-fact' }, el('p', { class: 'field-label' }, t('wv.target')), el('p', { 'data-wave-target': '1' }, targetText(w.target)), el('p', { class: 'small muted' }, t('wv.targetHint'))),
+        el('div', { class: 'card wv-fact' }, el('p', { class: 'field-label' }, t('wv.limits')), el('p', { 'data-wave-limits': '1' }, limitsText(w)), el('p', { class: 'small muted' }, t('wv.after.' + (w.source_after || 'keep'))),
+          // Machines where a person chose otherwise for the machine itself keep that: said, with the way to them.
+          w.own && w.own.own_source_after ? el('p', { class: 'small', 'data-wave-own': String(w.own.own_source_after) }, icon('info'), ' ', tn('wv.ownAfter', w.own.own_source_after, { n: w.own.own_source_after })) : null)));
+      // Planned cutovers of this wave that did not start, or wait past their time.
+      K.planNotes({ missed: c.plan_missed, waiting: c.plan_waiting }, w.name).forEach(function (n) { page.appendChild(n); });
+      if (act && c.machines) page.appendChild(actions(w));
+      else if (!act) page.appendChild(el('p', { class: 'quiet-line small' }, icon('info'), ' ', t('acct.lookOnly')));
+      var res = A.waveResult && A.waveResult.wave === w.name ? A.waveResult : null;
+      if (res) page.appendChild(resultBox(res));
+      if (!c.machines) page.appendChild(U.empty('wave', t('wv.noMachinesTitle'), t('wv.noMachinesText'), [U.linkButton(t('wv.addFromList'), '#/machines', { variant: 'secondary', icon: 'lanes' })]));
+      else page.appendChild(el('section', { class: 'wv-machines', 'aria-label': t('wv.machines') }, K.table(r, { base: '/waves/' + w.name, fixed: { wave: w.name } })));
+      return page;
+    }
+    function actions(w) {
+      var c = w.counts || {};
+      var toStart = (c.new || 0) + (c.problems || 0), canPlan = (c.ready || 0) > 0 && w.window_end && Date.parse(w.window_end) > Date.now();
+      var canStart = !!(toStart || c.paused);
+      return el('div', { class: 'wv-actions card', role: 'group', 'aria-label': t('wv.actions') },
+        el('div', { class: 'row' },
+          // The main button is the next thing this wave can do: starting while something is left to start, then planning its cutover.
+          button(t('wv.do.start'), { variant: canStart ? 'primary' : 'secondary', icon: 'play', key: 'wv-start', disabled: !canStart, onClick: function () { return ask(w, 'start-copies'); } }),
+          button(t('wv.do.plan'), { variant: !canStart && canPlan ? 'primary' : 'secondary', icon: 'clock', key: 'wv-plan', disabled: !canPlan, onClick: function () { return ask(w, 'plan-cutover'); } }),
+          button(t('wv.do.pause'), { variant: 'quiet', icon: 'pause', key: 'wv-pause', disabled: !(c.copying || c.new || c.ready) || c.paused === c.machines, onClick: function () { return ask(w, 'pause'); } }),
+          c.paused ? button(t('wv.do.resume'), { variant: 'secondary', icon: 'play', key: 'wv-resume', onClick: function () { return send(w, 'resume', {}); } }) : null),
+        el('p', { class: 'small muted' }, !canPlan && !(c.ready) ? t('wv.planWhen') : !canPlan ? t('wv.planOver') : t('wv.planHint', { n: c.ready })));
+    }
+    function ask(w, action) {
+      var c = w.counts || {}, form = { at: localInput(w.window_start && Date.parse(w.window_start) > Date.now() ? w.window_start : new Date(Date.now() + 600000).toISOString()) }, body = null;
+      if (action === 'plan-cutover') {
+        // What happens to the sources, by count: a source left running is
+        // on the network beside its new VM, as the machine's own cutover
+        // dialog warns.
+        var sr = w.sources || {}, stay = sr.keep || 0;
+        body = el('div', null, U.field(t('wv.planAt'), U.input(form, 'at', { type: 'datetime-local', key: 'wv-at' }), { hint: t('wv.planAtHint', { window: windowText(w) }) }),
+          w.sources ? el('p', { class: 'small', 'data-plan-sources': [sr.keep || 0, sr.disconnect || 0, sr.shutdown || 0].join('/') }, t('wv.planSources', { keep: sr.keep || 0, disconnect: sr.disconnect || 0, shutdown: sr.shutdown || 0 })) : null,
+          stay ? U.callout('warn', tn('wv.planBoth', stay, { n: stay }), null, { cls: 'cut-both callout-sm', role: 'status' }) : null);
+      }
+      var n = action === 'plan-cutover' ? c.ready : action === 'start-copies' ? (c.new || 0) + (c.problems || 0) + (c.paused || 0) : c.machines;
+      return U.dialog({ title: tn('wv.ask.' + action, n, { n: n, wave: w.name }), intro: t('wv.askIntro.' + action, { max: w.max_copies || t('wv.noLimit') }), body: body, icon: action === 'pause' ? 'pause' : 'alert',
+        confirm: t('wv.confirm.' + action),
+        validate: function () {
+          if (action !== 'plan-cutover') return '';
+          var at = Date.parse(form.at);
+          if (!form.at || isNaN(at)) return t('fl.planNeeded');
+          if (at < Date.parse(w.window_start) || at > Date.parse(w.window_end)) return t('wv.outside', { window: windowText(w) });
+          return '';
+        } }).then(function (ok) {
+        if (!ok) return;
+        return send(w, action, action === 'plan-cutover' ? { at: new Date(form.at).toISOString() } : {});
+      });
+    }
+    function send(w, action, body) {
+      return K.api('/api/waves/' + enc(w.name) + '/' + action, { method: 'POST', body: body }).then(function (r) {
+        A.waveResult = r; if (A.wave) A.wave.at = 0; if (A.waves) A.waves.at = 0;
+        K.refreshTable(); K.render();
+      }, function (e) { K.failToast(e, 'err.action'); });
+    }
+    // comparesLine: before a planned cutover whose record is checked, the
+    // whole disk is compared first; when that starts, and which cannot end
+    // in time (they start now) or have no time known yet (an hour assumed).
+    function comparesLine(c) {
+      if (!c || !c.count) return null;
+      var late = c.late || [], unk = c.unknown || [];
+      return el('div', { class: 'small', 'data-wave-compares': String(c.count) },
+        el('p', null, tn('cc.wave.compares', c.count, { n: c.count, from: c.from ? C.when(c.from, Date.now()) : '' })),
+        late.length ? el('p', { class: 'warn-text', 'data-compares-late': String(late.length) }, tn('cc.wave.late', late.length, { n: late.length })) : null,
+        unk.length ? el('p', { class: 'muted', 'data-compares-unknown': String(unk.length) }, tn('cc.wave.unknown', unk.length, { n: unk.length })) : null);
+    }
+    function resultBox(r) {
+      var refused = r.refused || [];
+      return el('div', { class: 'fl-result callout tone-' + (refused.length ? 'warn' : 'ok'), role: 'status', 'data-wave-result': r.action },
+        el('p', null, el('strong', null, t('wv.did.' + r.action)), ': ', t('wv.res', { done: (r.done || []).length, refused: refused.length })),
+        comparesLine(r.compares),
+        refused.length ? el('ul', { class: 'fl-refused', 'data-refused': String(refused.length) }, refused.slice(0, 100).map(function (x) {
+          return el('li', null, el('a', { href: '#/machine/' + enc(x.id) }, x.name || x.id), ': ', el('span', { class: 'muted server-text' }, x.reason));
+        }), refused.length > 100 ? el('li', { class: 'muted' }, t('fl.more', { n: refused.length - 100 })) : null) : null,
+        button(t('common.close'), { variant: 'quiet', size: 'sm', key: 'wv-res-close', onClick: function () { A.waveResult = null; K.render(); } }));
+    }
+
+    // ------------------------------------------------------- the form
+    function editScreen(name) {
+      var isNew = !name, X = isNew ? null : loadOne(name), w = X && X.data;
+      var page = el('div', { class: 'page page-form page-wave-edit' }, K.back(isNew ? '#/waves' : '#/waves/' + enc(name), isNew ? t('wv.title') : name));
+      if (!K.isAdmin()) { page.appendChild(K.notForYou()); return page; }
+      if (!isNew && !w) { page.appendChild(X.err ? U.problem(t('wv.loadErr'), X.err.message) : el('div', { class: 'card' }, U.skeleton(4, t('load.wave', { name: name })))); return page; }
+      var key = isNew ? 'new' : name;
+      var f = A.forms.wave;
+      if (!f || f.key !== key) {
+        f = A.forms.wave = { key: key, name: w ? w.name : '', note: w ? w.note || '' : '', start: w ? localInput(w.window_start) : '', end: w ? localInput(w.window_end) : '',
+          interval: String(w ? w.interval_min || 0 : 0), max: w && w.max_copies ? String(w.max_copies) : '', mbps: w && w.limit_mbps ? String(w.limit_mbps) : '', after: w ? w.source_after || 'keep' : 'keep',
+          tgt: K.scp.fromTarget(w && w.target), err: null, errs: {} };
+        if (!w || !w.target) f.tgt.mode = 'rules';
+      }
+      var form = el('form', { class: 'form card', 'data-form': 'wave', novalidate: true, on: { submit: function (e) { e.preventDefault(); } } });
+      form.appendChild(el('fieldset', { class: 'fs' }, el('legend', { class: 'fs-legend' }, t('wv.f.what')),
+        U.field(t('wv.name'), U.input(f, 'name', { key: 'wv-f-name', placeholder: 'w-finance' }), { hint: t(isNew ? 'wv.nameHint' : 'wv.renameHint'), error: f.errs.name, required: true }),
+        U.field(t('wv.note'), U.input(f, 'note', { key: 'wv-f-note', placeholder: t('wv.notePh') }), { optional: true })));
+      form.appendChild(el('fieldset', { class: 'fs' }, el('legend', { class: 'fs-legend' }, t('wv.f.window')),
+        el('p', { class: 'fs-intro' }, t('wv.f.windowIntro')),
+        el('div', { class: 'row wv-window' },
+          U.field(t('wv.start'), U.input(f, 'start', { type: 'datetime-local', key: 'wv-f-start' }), { error: f.errs.window }),
+          U.field(t('wv.end'), U.input(f, 'end', { type: 'datetime-local', key: 'wv-f-end' })))));
+      form.appendChild(el('fieldset', { class: 'fs' }, el('legend', { class: 'fs-legend' }, t('wv.f.limits')),
+        el('p', { class: 'fs-intro' }, t('wv.f.limitsIntro')),
+        U.field(t('wv.f.max'), U.input(f, 'max', { inputmode: 'numeric', key: 'wv-f-max', placeholder: t('wv.noLimit') }), { optional: true, hint: t('wv.f.maxHint'), error: f.errs.max }),
+        // The two that are rarely set, folded; open when one is set or
+        // refused, so nothing set is out of sight.
+        (function () {
+          var set = !!String(f.mbps || '').trim() || (String(f.interval || '0') !== '0') || !!f.errs.mbps;
+          A.folds = A.folds || {};
+          // Per form: a wave with one set opens on it, a new one closed.
+          if (!f.foldSeen) { f.foldSeen = true; A.folds['wv-more-limits'] = set; } else if (f.errs.mbps) A.folds['wv-more-limits'] = true;
+          return K.fold('wv-more-limits', t('wv.f.moreLimits'), [
+            U.field(t('wv.f.mbps'), U.input(f, 'mbps', { inputmode: 'numeric', key: 'wv-f-mbps', placeholder: t('wv.noLimit') }), { optional: true, hint: t('wv.f.mbpsHint'), error: f.errs.mbps }),
+            U.field(t('wv.f.interval'), U.select(f, 'interval', C.INTERVALS.map(function (x) { return [String(x), x ? C.intervalText(x) : t('wv.intervalJob')]; }), { key: 'wv-f-int' }), { hint: t('wv.f.intervalHint') })], 'fold-quiet');
+        })()));
+      // "Where they go" is the section's title: not the field's label
+      // again, and no sentence that repeats the picker's line.
+      form.appendChild(el('fieldset', { class: 'fs' }, el('legend', { class: 'fs-legend' }, t('wv.f.target')),
+        el('p', { class: 'fs-intro' }, t('wv.f.targetIntro')),
+        K.scp.targetPart(f.tgt, { key: 'wv-tg', rules: true, titled: true, plainRules: true })));
+      form.appendChild(el('fieldset', { class: 'fs' }, el('legend', { class: 'fs-legend' }, t('wv.f.after')),
+        el('p', { class: 'fs-intro' }, t('wv.f.afterIntro')),
+        isNew ? null : el('p', { class: 'small muted', 'data-wave-follow': '1' }, t('wv.f.afterFollow')),
+        U.radios(f, 'after', [['keep', t('after.keep'), t('after.keepHint')], ['disconnect', t('after.disconnect')], ['shutdown', t('after.shutdown')]], { label: t('wv.f.after'), key: 'wv-f-after' })));
+      if (f.err) form.appendChild(el('p', { class: 'field-error server-text', role: 'alert', 'data-wave-refusal': '1' }, icon('alert'), f.err));
+      var save = function () {
+        f.errs = {}; f.err = null;
+        var nm = String(f.name || '').trim();
+        if (!NAME_RE.test(nm)) f.errs.name = t('wv.needName');
+        var renamed = !isNew && nm !== name;
+        if (!f.start || !f.end) f.errs.window = t('wv.needWindow');
+        else if (Date.parse(f.end) <= Date.parse(f.start)) f.errs.window = t('wv.badWindow');
+        if (f.max && !/^\d+$/.test(String(f.max).trim())) f.errs.max = t('wv.f.number');
+        if (f.mbps && !/^\d+$/.test(String(f.mbps).trim())) f.errs.mbps = t('wv.f.number');
+        var miss = f.tgt.mode === 'rules' ? '' : K.scp.missing(f.tgt);
+        if (miss) f.err = miss;
+        if (Object.keys(f.errs).length || f.err) { K.render(); return Promise.resolve(); }
+        var body = { name: nm, note: String(f.note || '').trim(), window_start: new Date(f.start).toISOString(), window_end: new Date(f.end).toISOString(),
+          interval_min: +f.interval || 0, max_copies: +f.max || 0, limit_mbps: +f.mbps || 0, source_after: f.after || 'keep', target: f.tgt.mode === 'rules' ? null : K.scp.targetOf(f.tgt) };
+        var send = function () {
+          // A new name first: its machines and settings move with it.
+          var first = renamed ? K.api('/api/waves/' + enc(name) + '/rename', { method: 'POST', body: { to: nm } }).then(function () { name = nm; f.key = nm; A.waves && (A.waves.at = 0); A.wave = null; }) : Promise.resolve();
+          return first.then(function () {
+            return K.api(isNew ? '/api/waves' : '/api/waves/' + enc(nm), { method: isNew ? 'POST' : 'PUT', body: body });
+          }).then(function (r) {
+            A.forms.wave = null; A.waves && (A.waves.at = 0); A.wave = null;
+            var gone = (r && r.plans_cancelled) || 0, ap = (r && r.applied) || {}, moved = (ap.source_after || 0) + (ap.interval || 0);
+            if (gone) U.toast(HC.tn('wv.savedCancelled', gone, { n: gone, name: body.name }), 'warn');
+            else if (ap.source_after) U.toast(HC.tn('wv.savedApplied', ap.source_after, { n: ap.source_after, name: body.name }) + (ap.own_source_after ? ' ' + HC.tn('wv.ownAfter', ap.own_source_after, { n: ap.own_source_after }) : ''), 'ok');
+            else U.toast(t(isNew ? 'wv.made' : 'wv.saved', { name: body.name }) + (moved ? ' ' + HC.tn('wv.savedInterval', ap.interval, { n: ap.interval }) : ''), 'ok');
+            K.go('#/waves/' + enc(body.name));
+          }, function (e) { f.err = e.message; K.render(); });
+        };
+        // What is done to production sources changes for the wave's
+        // machines: said with the count before it is saved.
+        var was = w ? w.source_after || 'keep' : 'keep', n = w && w.counts ? (w.counts.machines || 0) - (w.counts.done || 0) : 0;
+        if (!isNew && body.source_after !== was && n > 0) {
+          return U.dialog({ title: t('wv.afterChange.title', { name: nm }), danger: body.source_after !== 'keep', icon: 'alert',
+            lines: [t('wv.afterChange.l1', { n: n, now: t('after.' + body.source_after), was: t('after.' + was) }), t('wv.afterChange.l2')], confirm: t('wv.save') })
+            .then(function (ok) { if (ok) return send(); });
+        }
+        return send();
+      };
+      form.appendChild(el('div', { class: 'form-actions' },
+        button(t(isNew ? 'wv.make' : 'wv.save'), { variant: 'primary', size: 'lg', key: 'wv-f-save', onClick: save }),
+        U.linkButton(t('common.cancel'), isNew ? '#/waves' : '#/waves/' + enc(name), { variant: 'secondary', size: 'lg' }),
+        !isNew ? button(t('wv.remove'), { variant: 'quiet-danger', key: 'wv-f-remove', onClick: function () {
+          return U.dialog({ title: t('wv.removeTitle', { name: name }), intro: t('wv.removeIntro'), danger: true, icon: 'trash', confirm: t('wv.remove') }).then(function (ok) {
+            if (!ok) return;
+            return K.api('/api/waves/' + enc(name), { method: 'DELETE' }).then(function () { A.forms.wave = null; A.waves && (A.waves.at = 0); U.toast(t('wv.removed', { name: name }), 'ok'); K.go('#/waves'); },
+              function (e) { f.err = e.message; K.render(); });
+          });
+        } }) : null));
+      page.appendChild(el('div', { class: 'detail-head' }, el('h1', { class: 'page-title' }, isNew ? t('wv.newTitle') : t('wv.editTitle', { name: name })), el('p', { class: 'page-sub' }, t('wv.formIntro'))));
+      page.appendChild(form);
+      return page;
+    }
+
+    // ---------------------------------------------- Today: next windows
+    function todayCard(s) {
+      var ws = (s && s.waves) || [];
+      if (!ws.length) return null;
+      return el('section', { class: 'card wv-today', 'data-today-waves': String(ws.length), 'aria-labelledby': 'wv-today-t' },
+        el('div', { class: 'card-head' }, el('h2', { class: 'card-title', id: 'wv-today-t' }, icon('wave'), ' ', t('wv.next')), el('a', { class: 'small', href: '#/waves' }, t('wv.all'))),
+        el('ul', { class: 'wv-next' }, ws.map(function (w) {
+          return el('li', { class: isOpen(w) ? 'is-open' : '' }, el('a', { href: '#/waves/' + enc(w.name), 'data-next-wave': w.name },
+            el('span', { class: 'wv-name' }, w.name), badge(w), el('span', { class: 'grow' }),
+            el('span', { class: 'small' }, windowText(w)), el('span', { class: 'small muted' }, whenText(w)),
+            el('span', { class: 'small muted' }, tn('common.machines', w.machines || 0, { n: w.machines || 0 }))));
+        })));
+    }
+
+    return { load: load, list: list, find: find, pickField: pickField, pickMissing: pickMissing, pickResolve: pickResolve, listScreen: listScreen, waveScreen: waveScreen, editScreen: editScreen, todayCard: todayCard, windowText: windowText };
+  } };
+})(typeof window !== 'undefined' ? window : globalThis);

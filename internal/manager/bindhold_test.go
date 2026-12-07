@@ -1,0 +1,181 @@
+package manager
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"hcimig/internal/dest"
+	"hcimig/internal/inventory"
+)
+
+// A machine that starts from the boot image and reports in is taken as the
+// new VM of the one waiting hand-made job only when its disks are empty. A
+// machine whose disks hold data (a source or somebody's server started from
+// the image by mistake) would be overwritten by the first copy: it waits for
+// a person, who is shown the warning. An older image that does not say
+// whether the disks are empty is treated the same way.
+func TestMachineWithDataIsNotTakenAsTheNewVMByItself(t *testing.T) {
+	cases := []struct {
+		name string
+		data []bool
+		want bool // bound by itself
+	}{
+		{"empty disks", []bool{false, false}, true},
+		{"one disk holds data", []bool{false, true}, false},
+		{"older image: not said", nil, false},
+	}
+	for _, c := range cases {
+		m, _ := collectorManager(t, t.TempDir())
+		m.mu.Lock()
+		src := &Node{ID: "s", Kind: "agent", Name: "src", LastSeen: time.Now()}
+		m.Nodes["s"] = src
+		j := &Job{ID: "j1", Name: "j1", SourceNode: "s", State: "provisioned", Destination: "manual", Path: "auto", Token: "t",
+			VM: &dest.VM{Name: "j1"}, Spec: &dest.VMSpec{Name: "j1", DiskMB: []int64{1024, 2048}}}
+		m.Jobs["j1"] = j
+		n := &Node{ID: "r", Kind: "receiver", Name: "vm-192.0.2.9", LastSeen: time.Now(), IPs: []string{"192.0.2.9"},
+			DiskMB: []int64{1024, 2048}, DiskData: c.data, wake: make(chan struct{}, 1)}
+		m.Nodes["r"] = n
+		m.matchReceiver(n)
+		bound := j.Receiver == "r" && j.State == "ready"
+		if bound != c.want {
+			t.Fatalf("%s: bound by itself = %v, want %v", c.name, bound, c.want)
+		}
+		if !c.want {
+			if j.State != "provisioned" || n.JobID != "" {
+				t.Fatalf("%s: the job or the machine changed: state %s, node job %q", c.name, j.State, n.JobID)
+			}
+			logged := 0
+			for _, l := range j.Log {
+				if strings.Contains(l, "not used as the new VM by itself") {
+					logged++
+				}
+			}
+			m.matchReceiver(n) // reports in again: said once, not every time
+			again := 0
+			for _, l := range j.Log {
+				if strings.Contains(l, "not used as the new VM by itself") {
+					again++
+				}
+			}
+			if logged != 1 || again != 1 {
+				t.Fatalf("%s: the record should say it once, said %d then %d times", c.name, logged, again)
+			}
+			// The person chooses it: then it is used.
+			m.mu.Unlock()
+			if err := m.Action("j1", "bind", "r"); err != nil {
+				t.Fatalf("%s: choosing it by hand failed: %v", c.name, err)
+			}
+			m.mu.Lock()
+			if j.Receiver != "r" {
+				t.Fatalf("%s: chosen by hand but not bound", c.name)
+			}
+		}
+		m.mu.Unlock()
+	}
+}
+
+// One machine can be kept on an IDE disk after the cutover.
+func TestVirtioCanBeSwitchedOffForOneMachine(t *testing.T) {
+	m, _ := collectorManager(t, t.TempDir())
+	m.mu.Lock()
+	m.Nodes["s"] = &Node{ID: "s", Kind: "agent", Name: "src", LastSeen: time.Now()}
+	j := &Job{ID: "j1", Name: "j1", SourceNode: "s", State: "synced", Destination: "manual", Path: "auto", Token: "t"}
+	m.Jobs["j1"] = j
+	m.mu.Unlock()
+	if err := m.Action("j1", "virtio", "off"); err != nil {
+		t.Fatal(err)
+	}
+	if j.Params["virtio"] != "off" {
+		t.Fatalf("not kept: %v", j.Params)
+	}
+	if err := m.Action("j1", "virtio", "on"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := j.Params["virtio"]; ok {
+		t.Fatalf("not cleared: %v", j.Params)
+	}
+	if err := m.Action("j1", "virtio", "maybe"); err == nil {
+		t.Fatal("a wrong value was accepted")
+	}
+	m.mu.Lock()
+	j.State = "done"
+	m.mu.Unlock()
+	if err := m.Action("j1", "virtio", "off"); err == nil {
+		t.Fatal("changed after the cutover, when it no longer has an effect")
+	}
+}
+
+// The pre-check names encrypted volumes before anything is copied.
+func TestPreflightNamesEncryptedVolumes(t *testing.T) {
+	has := func(w []string, s string) bool {
+		for _, l := range w {
+			if strings.Contains(l, s) {
+				return true
+			}
+		}
+		return false
+	}
+	vm := &inventory.Machine{Platform: "vmware", OS: "Microsoft Windows Server 2019", Firmware: "bios",
+		Disks: []inventory.Disk{{Name: "Hard disk 1", Size: 60 << 30, Boot: true, Bootable: true, Encrypted: "BitLocker, partition 2"}}}
+	if w := Preflight(vm); !has(w, "BitLocker volume (BitLocker, partition 2)") || !has(w, "manage-bde -off") || !has(w, "recovery key") {
+		t.Fatalf("a VMware VM with BitLocker: %q", w)
+	}
+	agent := &inventory.Machine{Platform: "windows", OS: "Windows Server 2019", Firmware: "bios",
+		Disks: []inventory.Disk{{Name: "PhysicalDrive0", Size: 60 << 30, Boot: true, Bootable: true, Encrypted: "BitLocker, partition 2"}}}
+	if w := Preflight(agent); !has(w, "has not been established") {
+		t.Fatalf("a Windows agent with BitLocker: %q", w)
+	}
+	lin := &inventory.Machine{Platform: "linux", OS: "Ubuntu 22.04", Firmware: "bios",
+		Disks: []inventory.Disk{{Name: "sda", Size: 60 << 30, Boot: true, Bootable: true, Encrypted: "LUKS, partition 3"}}}
+	if w := Preflight(lin); !has(w, "encrypted volume (LUKS, partition 3)") || !has(w, "ramdisk generic") {
+		t.Fatalf("a Linux machine with LUKS: %q", w)
+	}
+	clean := &inventory.Machine{Platform: "linux", OS: "Ubuntu 22.04", Firmware: "bios", Disks: []inventory.Disk{{Name: "sda", Size: 60 << 30, Boot: true, Bootable: true}}}
+	if w := Preflight(clean); has(w, "encrypted") || has(w, "BitLocker") {
+		t.Fatalf("a machine without encrypted volumes: %q", w)
+	}
+}
+
+// Seen on the lab: a Windows 7 VM that already ran on HCI was told to take
+// out VMware Tools. A machine whose disks are Sangfor's has none.
+// A machine started from the boot image: the pre-check names the system
+// when the image has read it off the disks, and never the image's own.
+func TestPreflightBootImageNamesTheSystemWhenKnown(t *testing.T) {
+	disks := []inventory.Disk{{Name: "sda", Size: 1 << 30, Boot: true, Bootable: true}}
+	nics := []inventory.NIC{{Name: "eth0"}}
+	known := strings.Join(Preflight(&inventory.Machine{Platform: "linux", BootImage: true, OS: "CentOS release 5.4 (Final)", Disks: disks, NICs: nics}), "\n")
+	if !strings.Contains(known, "(CentOS release 5.4 (Final)) is not running") || strings.Contains(known, "not known yet") || strings.Contains(known, "no problems found") {
+		t.Fatalf("system read off the disks: %q", known)
+	}
+	own := strings.Join(Preflight(&inventory.Machine{Platform: "linux", BootImage: true, OS: "Ubuntu 26.04", Kernel: "7.0.0-44", Disks: disks, NICs: nics}), "\n")
+	if !strings.Contains(own, "which system it is is not known yet") || strings.Contains(own, "Ubuntu") {
+		t.Fatalf("only the image's own system is known: %q", own)
+	}
+}
+
+func TestPreflightOldToolsOnlyWhereThereCanBeSome(t *testing.T) {
+	line := func(mc *inventory.Machine) string {
+		for _, l := range Preflight(mc) {
+			if strings.Contains(l, "old platform's tools") {
+				return l
+			}
+		}
+		return ""
+	}
+	disk := func(model string) []inventory.Disk {
+		return []inventory.Disk{{Name: "PhysicalDrive0", Size: 40 << 30, Boot: true, Bootable: true, Model: model}}
+	}
+	if l := line(&inventory.Machine{Platform: "windows", OS: "Windows 7 Ultimate Service Pack 1", Firmware: "bios", Disks: disk("SANGFOR HARDDISK")}); l != "" {
+		t.Fatalf("a Windows machine on Sangfor disks was told about another platform's tools: %q", l)
+	}
+	if l := line(&inventory.Machine{Platform: "scp", OS: "Windows Server 2019", Firmware: "bios", Disks: disk("")}); l != "" {
+		t.Fatalf("an SCP source was told about another platform's tools: %q", l)
+	}
+	if l := line(&inventory.Machine{Platform: "windows", OS: "Windows Server 2019", Firmware: "bios", Disks: disk("VMware Virtual disk")}); !strings.Contains(l, "if it has any") {
+		t.Fatalf("a Windows machine on another platform: %q", l)
+	}
+	if l := line(&inventory.Machine{Platform: "linux", OS: "Ubuntu 22.04", Firmware: "bios", Disks: disk("VMware Virtual disk")}); l != "" {
+		t.Fatalf("a Linux machine: %q", l)
+	}
+}

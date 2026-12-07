@@ -1,0 +1,444 @@
+// Package inventory describes a source machine: what the destination VM has
+// to look like and what the post-migration fixes need to know.
+package inventory
+
+import (
+	"encoding/binary"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// Machine is the inventory of one source.
+type Machine struct {
+	Hostname string `json:"hostname"`
+	Platform string `json:"platform"` // linux | windows | vmware | image
+	// Host: for a VM read through its platform, the host it runs on (the
+	// ESXi host's name). The manager lets copies from one host take turns.
+	Host      string   `json:"host,omitempty"`
+	OS        string   `json:"os"`
+	Kernel    string   `json:"kernel,omitempty"`
+	Arch      string   `json:"arch,omitempty"`
+	Firmware  string   `json:"firmware"` // bios | uefi
+	CPUs      int      `json:"cpus"`
+	MemoryMB  int64    `json:"memory_mb"`
+	Disks     []Disk   `json:"disks"`
+	NICs      []NIC    `json:"nics"`
+	Notes     []string `json:"notes,omitempty"`
+	AgentInfo string   `json:"agent,omitempty"`
+	// BootImage: the machine was powered off and read from the hcimig boot
+	// image. Interface names in NICs are then the image's view of the
+	// hardware, not the names the installed system uses.
+	BootImage bool `json:"boot_image,omitempty"`
+	// DevAliases maps the device names that contain this hardware's identity
+	// (/dev/disk/by-id/…, /dev/disk/by-path/…) to the kernel name they point
+	// to ("sda2"). They do not exist on the new hardware, so references to
+	// them are rewritten at cutover. Linux agents fill it in.
+	DevAliases map[string]string `json:"dev_aliases,omitempty"`
+	// Tracking: whether this source can say which areas were written
+	// between two copies, which is what keeps a cutover short whatever the
+	// size of the disks. nil: the reader does not say.
+	Tracking *Tracking `json:"tracking,omitempty"`
+	// Sets: what the system has put together from several disks (an md
+	// RAID set of Linux, a volume of Windows' disk management that is
+	// spanned, striped, mirrored or RAID-5). The disks are copied whole, so
+	// a set arrives as it is, if every one of its disks is copied: the
+	// manager warns about a migration that leaves one of them out.
+	Sets []DiskSet `json:"disk_sets,omitempty"`
+	// Plain: what this machine's disks are when its software RAID is
+	// turned into plain disks on the way (plain.go). nil: the reader has
+	// nothing it can turn (no such set, or a reader that cannot yet).
+	// Disks above stay the disks as they are; a migration that turns the
+	// sets works on AsPlain().
+	Plain *PlainPlan `json:"plain,omitempty"`
+	// Hardware: whether this is a physical machine or a VM, and what the
+	// firmware calls it (hardware.go). nil: the reader does not say.
+	Hardware *Hardware `json:"hardware,omitempty"`
+}
+
+// DiskSet is one such set: its name as the pre-check says it ("md RAID set
+// md0 (raid1)", "volume M: (mirrored)") and the names of the disks it has
+// parts on, as Machine.Disks names them.
+type DiskSet struct {
+	Name  string   `json:"name"`
+	Disks []string `json:"disks"`
+}
+
+// LeftOut is the pre-check's warning for every set that has some of its
+// disks among those that are copied (have) and some not. A set with none
+// of its disks in the copy is the operator's choice and is not named.
+func LeftOut(sets []DiskSet, have map[string]bool) []string {
+	var out []string
+	for _, s := range sets {
+		var in, missing []string
+		for _, d := range s.Disks {
+			if have[d] {
+				in = append(in, d)
+			} else {
+				missing = append(missing, d)
+			}
+		}
+		if len(in) == 0 || len(missing) == 0 {
+			continue
+		}
+		is := "are"
+		if len(missing) == 1 {
+			is = "is"
+		}
+		out = append(out, fmt.Sprintf("%s has parts on %s, which %s NOT among the disks of this migration (copied: %s): on the new VM it will be degraded or will not come up at all. "+
+			"Add the missing disk(s) to the migration, or take that part out of the set on the source first",
+			s.Name, strings.Join(missing, ", "), is, strings.Join(in, ", ")))
+	}
+	return out
+}
+
+// Tracking is what a reader says about recording writes between copies.
+type Tracking struct {
+	// Short: the final copy can read only what was written since the last
+	// copy (or nothing, for a source that cannot be written to).
+	Short bool `json:"short"`
+	// How: the mechanism ("VMware changed-block tracking", "Hyper-V
+	// resilient change tracking", ...); Why: in plain words, why it is or
+	// is not short, and what to do about it.
+	How string `json:"how,omitempty"`
+	Why string `json:"why"`
+	// Proven: false while the mechanism has not yet been run on a real
+	// system of that kind (built from documentation only).
+	Proven bool `json:"proven"`
+}
+
+// Disk is one source disk. Index is the position in the transfer session and
+// the order in which the destination disks are created.
+type Disk struct {
+	Index      int    `json:"index"`
+	Name       string `json:"name"` // sda, PhysicalDrive0, "Hard disk 1"
+	Path       string `json:"path,omitempty"`
+	Size       int64  `json:"size"`
+	SectorSize int    `json:"sector_size,omitempty"`
+	Model      string `json:"model,omitempty"`
+	Bus        string `json:"bus,omitempty"`
+	Removable  bool   `json:"removable,omitempty"`
+	Table      string `json:"table,omitempty"` // gpt | mbr | none
+	HasESP     bool   `json:"has_esp,omitempty"`
+	BIOSBoot   bool   `json:"bios_boot,omitempty"` // GPT with a BIOS boot partition
+	// Bootable: the disk content looks bootable (EFI system partition, BIOS
+	// boot partition, or an MBR with an active partition).
+	Bootable bool `json:"bootable,omitempty"`
+	// Boot: this is the disk the machine boots from. It is always sent as
+	// disk 0 so it lands on the first disk slot of the new VM.
+	Boot bool `json:"boot,omitempty"`
+	// Encrypted: volumes on this disk that are encrypted on the disk itself
+	// ("BitLocker, partition 3", several joined by "; "; ProbeEncrypted). They are copied as they
+	// are and cannot be adapted at the cutover: said before the copy.
+	Encrypted string `json:"encrypted,omitempty"`
+	// Plain: this is not a disk of the source but what one of its software
+	// RAID sets holds, read as one plain disk (plain.go).
+	Plain *PlainDisk `json:"plain,omitempty"`
+	// Blank: parts of this disk that are not copied and arrive as zeros:
+	// the members of sets that became plain disks of their own.
+	Blank []BlankPart `json:"blank,omitempty"`
+}
+
+// AgentFiles is what an hcimig program created on the machine it runs on,
+// reported when it enrols so that removing it later is exact: nothing is
+// found by pattern or by walking directories. Paths are as that machine
+// writes them (C:\... on Windows).
+type AgentFiles struct {
+	OS      string `json:"os"`              // linux | windows | darwin ...
+	Program string `json:"program"`         // the executable it was started from
+	Spool   string `json:"spool,omitempty"` // its log spool directory
+	// Dirs are directories it made for its own use (the parent of the
+	// spool, a state directory). They are removed only when empty.
+	Dirs []string `json:"dirs,omitempty"`
+	// SystemDrive is the Windows system volume ("C:").
+	SystemDrive string `json:"system_drive,omitempty"`
+	// InGuest: the paths are on the disks being copied (an agent that reads
+	// the machine it runs on), so the new VM has the same files.
+	InGuest bool `json:"in_guest,omitempty"`
+	// Units: the service the install command left on Linux (the unit file
+	// and its enable link); RCLocal: the rc.local holding its start line
+	// on a system without systemd (round 11). The copy on the new VM loses
+	// them with the rest.
+	Units   []string `json:"units,omitempty"`
+	RCLocal string   `json:"rc_local,omitempty"`
+	// Tasks: Windows scheduled tasks the install command registered, by
+	// name ("hcimig-agent"; the Hyper-V host agent's is
+	// "hcimig-hyperv-host"); the copy on the new VM loses them too.
+	Tasks []string `json:"tasks,omitempty"`
+	// Files: other files it made for itself, by full path (the Hyper-V
+	// host agent's node file). Removed with it.
+	Files []string `json:"files,omitempty"`
+}
+
+// NIC is one source network interface.
+type NIC struct {
+	Name    string   `json:"name"`
+	MAC     string   `json:"mac"`
+	Addrs   []string `json:"addrs,omitempty"`
+	Network string   `json:"network,omitempty"` // port group on VMware
+}
+
+// ESP partition type GUID C12A7328-F81F-11D2-BA4B-00A0C93EC93B, as stored on disk.
+var espGUID = [16]byte{0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b}
+
+// ProbeTable looks at the partition table of a disk. It works the same for
+// every source type because it only reads the first sectors: this is how the
+// firmware type is detected without asking the operating system.
+func ProbeTable(r io.ReaderAt, sectorSize int) (table string, hasESP bool) {
+	table, hasESP, _ = Probe(r, sectorSize)
+	return
+}
+
+// BIOS boot partition type GUID 21686148-6449-6E6F-744E-656564454649, as stored on disk.
+var biosBootGUID = [16]byte{0x48, 0x61, 0x68, 0x21, 0x49, 0x64, 0x6f, 0x6e, 0x74, 0x4e, 0x65, 0x65, 0x64, 0x45, 0x46, 0x49}
+
+// Probe is ProbeTable plus a guess whether the disk is bootable.
+func Probe(r io.ReaderAt, sectorSize int) (table string, hasESP, bootable bool) {
+	table, hasESP, bootable, _ = ProbeDisk(r, sectorSize)
+	return
+}
+
+// ProbeDisk also reports a GPT BIOS boot partition (GRUB on BIOS).
+func ProbeDisk(r io.ReaderAt, sectorSize int) (table string, hasESP, bootable, biosBoot bool) {
+	if sectorSize <= 0 {
+		sectorSize = 512
+	}
+	for _, ss := range []int{sectorSize, 512, 4096} {
+		buf := make([]byte, 64*1024)
+		n, _ := r.ReadAt(buf, 0)
+		if n < 2*ss+92 {
+			continue
+		}
+		hdr := buf[ss:]
+		if string(hdr[:8]) != "EFI PART" {
+			continue
+		}
+		entLBA := binary.LittleEndian.Uint64(hdr[72:])
+		num := int(binary.LittleEndian.Uint32(hdr[80:]))
+		esz := int(binary.LittleEndian.Uint32(hdr[84:]))
+		if esz < 128 || esz > 4096 || num <= 0 || num > 1024 {
+			return "gpt", false, false, false
+		}
+		ents := make([]byte, num*esz)
+		if _, err := r.ReadAt(ents, int64(entLBA)*int64(ss)); err != nil && err != io.EOF {
+			return "gpt", false, false, false
+		}
+		for i := 0; i < num; i++ {
+			var g [16]byte
+			copy(g[:], ents[i*esz:])
+			if g == espGUID {
+				hasESP, bootable = true, true
+			}
+			if g == biosBootGUID {
+				bootable, biosBoot = true, true
+			}
+		}
+		return "gpt", hasESP, bootable, biosBoot
+	}
+	buf := make([]byte, 512)
+	if n, _ := r.ReadAt(buf, 0); n == 512 && buf[510] == 0x55 && buf[511] == 0xaa {
+		for i := 0; i < 4; i++ {
+			e := buf[446+i*16:]
+			if e[4] == 0xef {
+				hasESP, bootable = true, true
+			}
+			if e[0] == 0x80 && e[4] != 0 {
+				bootable = true
+			}
+		}
+		return "mbr", hasESP, bootable, false
+	}
+	return "none", false, false, false
+}
+
+// The partition types by which a GPT disk hands itself to Windows' disk
+// management (a dynamic disk): its database and its data.
+var (
+	ldmMetaGUID = [16]byte{0xaa, 0xc8, 0x08, 0x58, 0x8f, 0x7e, 0xe0, 0x42, 0x85, 0xd2, 0xe1, 0xe9, 0x04, 0x34, 0xcf, 0xb3}
+	ldmDataGUID = [16]byte{0xa0, 0x60, 0x9b, 0xaf, 0x31, 0x14, 0x62, 0x4f, 0xbc, 0x68, 0x33, 0x11, 0x71, 0x4a, 0x69, 0xad}
+)
+
+// ProbeDynamic: the disk is a dynamic disk of Windows' disk management,
+// by its partition table: an MBR partition of type 0x42, or GPT
+// partitions of the two types that belong to it. It reads the table only.
+func ProbeDynamic(r io.ReaderAt, sectorSize int) bool {
+	if sectorSize <= 0 {
+		sectorSize = 512
+	}
+	for _, ss := range []int{sectorSize, 512, 4096} {
+		buf := make([]byte, 64*1024)
+		n, _ := r.ReadAt(buf, 0)
+		if n < 2*ss+92 || string(buf[ss:ss+8]) != "EFI PART" {
+			continue
+		}
+		hdr := buf[ss:]
+		entLBA := binary.LittleEndian.Uint64(hdr[72:])
+		num := int(binary.LittleEndian.Uint32(hdr[80:]))
+		esz := int(binary.LittleEndian.Uint32(hdr[84:]))
+		if esz < 128 || esz > 4096 || num <= 0 || num > 1024 {
+			return false
+		}
+		ents := make([]byte, num*esz)
+		if _, err := r.ReadAt(ents, int64(entLBA)*int64(ss)); err != nil && err != io.EOF {
+			return false
+		}
+		for i := 0; i < num; i++ {
+			var g [16]byte
+			copy(g[:], ents[i*esz:])
+			if g == ldmMetaGUID || g == ldmDataGUID {
+				return true
+			}
+		}
+		return false
+	}
+	buf := make([]byte, 512)
+	if n, _ := r.ReadAt(buf, 0); n == 512 && buf[510] == 0x55 && buf[511] == 0xaa {
+		for i := 0; i < 4; i++ {
+			if buf[446+i*16+4] == 0x42 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ProbeEncrypted looks at the first bytes of the disk and of each of its
+// partitions (the first 16) for the marks of volumes that are encrypted on
+// the disk: BitLocker ("-FVE-FS-" where a file system has its name; also
+// when BitLocker is suspended) and LUKS. It returns one entry per volume
+// found, such as "BitLocker, partition 3". It reads a few sectors only.
+func ProbeEncrypted(r io.ReaderAt, sectorSize int) string {
+	if sectorSize <= 0 {
+		sectorSize = 512
+	}
+	kind := func(off int64) string {
+		b := make([]byte, 512)
+		if n, _ := r.ReadAt(b, off); n < 16 {
+			return ""
+		}
+		switch {
+		case string(b[3:11]) == "-FVE-FS-":
+			return "BitLocker"
+		case string(b[:4]) == "LUKS" && b[4] == 0xba && b[5] == 0xbe:
+			return "LUKS"
+		}
+		return ""
+	}
+	var out []string
+	if k := kind(0); k != "" {
+		return k + ", whole disk"
+	}
+	var starts []int64 // byte offsets, in table order; 0 = empty entry
+	for _, ss := range []int{sectorSize, 512, 4096} {
+		buf := make([]byte, 64*1024)
+		n, _ := r.ReadAt(buf, 0)
+		if n < 2*ss+92 || string(buf[ss:ss+8]) != "EFI PART" {
+			continue
+		}
+		hdr := buf[ss:]
+		entLBA := binary.LittleEndian.Uint64(hdr[72:])
+		num := int(binary.LittleEndian.Uint32(hdr[80:]))
+		esz := int(binary.LittleEndian.Uint32(hdr[84:]))
+		if esz < 128 || esz > 4096 || num <= 0 || num > 1024 {
+			return ""
+		}
+		if num > 128 {
+			num = 128
+		}
+		ents := make([]byte, num*esz)
+		if _, err := r.ReadAt(ents, int64(entLBA)*int64(ss)); err != nil && err != io.EOF {
+			return ""
+		}
+		for i := 0; i < num; i++ {
+			e := ents[i*esz:]
+			var zero [16]byte
+			if string(e[:16]) == string(zero[:]) {
+				starts = append(starts, 0)
+				continue
+			}
+			starts = append(starts, int64(binary.LittleEndian.Uint64(e[32:]))*int64(ss))
+		}
+		break
+	}
+	if starts == nil {
+		buf := make([]byte, 512)
+		if n, _ := r.ReadAt(buf, 0); n == 512 && buf[510] == 0x55 && buf[511] == 0xaa {
+			for i := 0; i < 4; i++ {
+				e := buf[446+i*16:]
+				if e[4] == 0 || e[4] == 0xee {
+					starts = append(starts, 0)
+					continue
+				}
+				starts = append(starts, int64(binary.LittleEndian.Uint32(e[8:]))*int64(sectorSize))
+			}
+		}
+	}
+	looked := 0
+	for i, off := range starts {
+		if off <= 0 {
+			continue
+		}
+		if looked++; looked > 16 {
+			break
+		}
+		if k := kind(off); k != "" {
+			out = append(out, fmt.Sprintf("%s, partition %d", k, i+1))
+		}
+	}
+	return strings.Join(out, "; ")
+}
+
+// OrderBootFirst marks the boot disk and moves it to the front, keeping the
+// order of the others, then renumbers. If the platform already marked a disk
+// (Boot), that wins; otherwise the first disk whose content is bootable;
+// otherwise the first disk.
+func OrderBootFirst(disks []Disk) []Disk {
+	if len(disks) == 0 {
+		return disks
+	}
+	pick := -1
+	for i, d := range disks {
+		if d.Boot {
+			pick = i
+			break
+		}
+	}
+	if pick < 0 {
+		for i, d := range disks {
+			if d.Bootable {
+				pick = i
+				break
+			}
+		}
+	}
+	if pick < 0 {
+		pick = 0
+	}
+	out := make([]Disk, 0, len(disks))
+	b := disks[pick]
+	b.Boot = true
+	out = append(out, b)
+	for i, d := range disks {
+		if i != pick {
+			d.Boot = false
+			out = append(out, d)
+		}
+	}
+	for i := range out {
+		out[i].Index = i
+	}
+	return out
+}
+
+// GuessFirmware is used when no operating system can be asked (image files,
+// cold sources). A GPT disk with an EFI system partition means UEFI, unless
+// it also has a BIOS boot partition: such a disk boots either way and BIOS
+// is the safer choice.
+func GuessFirmware(disks []Disk) string {
+	for _, d := range disks {
+		if d.Table == "gpt" && d.HasESP && !d.BIOSBoot {
+			return "uefi"
+		}
+	}
+	return "bios"
+}

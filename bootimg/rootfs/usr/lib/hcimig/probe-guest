@@ -1,0 +1,138 @@
+#!/bin/bash
+# probe-guest: find the system installed on this machine's disks and print
+# what it calls itself, as one line of JSON:
+#
+#   {"hostname":"web01","os":"Ubuntu 22.04.4 LTS","platform":"linux"}
+#
+# A powered-off source booted from this image would otherwise show up in the
+# manager under the image's own name and operating system ("hcimig", "Ubuntu
+# 24.04"), and nobody could tell two such machines apart.
+#
+# Nothing is written: every disk is switched to read-only in the kernel
+# first, filesystems are mounted read-only without journal replay, and
+# volume groups and RAID sets are released again at the end so the copy
+# reads disks that nobody else has open.
+#
+# Prints {} when nothing is recognised. Never fails the caller.
+#
+# Test hooks: HCIMIG_PROBE_DEVS="dev:fstype ..." replaces the disk scan (and
+# skips the read-only switch and LVM/RAID handling); HCIMIG_PROBE_MNT sets
+# the mount point.
+set -u
+export LC_ALL=C LVM_SUPPRESS_FD_WARNINGS=1
+P=${HCIMIG_PROBE_MNT:-/mnt/hcimig-guest}
+mkdir -p "$P"
+
+clean() { printf '%s' "$1" | tr -d '\r' | tr -cd 'A-Za-z0-9._-' | cut -c1-63; }
+text()  { printf '%s' "$1" | tr -d '\r\000' | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//' | cut -c1-80; }
+
+# ci DIR name...: resolve a path below DIR ignoring case (NTFS names).
+ci() {
+  local d=$1 n e; shift
+  for n in "$@"; do
+    e=$(ls -a "$d" 2>/dev/null | grep -ixF -- "$n" | head -1); [ -n "$e" ] || return 1
+    d="$d/$e"
+  done
+  printf '%s\n' "$d"
+}
+
+# inroot FILE: the path of FILE inside the mounted system, following a
+# symlink the way the installed system would (an absolute link must not
+# lead into this image's own files).
+inroot() {
+  local f="$P$1" t i=0
+  while [ -L "$f" ] && [ $i -lt 5 ]; do
+    t=$(readlink "$f")
+    case "$t" in /*) f="$P$t" ;; *) f="$(dirname "$f")/$t" ;; esac
+    i=$((i + 1))
+  done
+  printf '%s\n' "$f"
+}
+
+HOST=""; OS=""; PLAT=""
+
+linux_root() {
+  local f v
+  [ -f "$P/etc/fstab" ] || [ -e "$P/etc/os-release" ] || [ -L "$P/etc/os-release" ] || return 1
+  [ -d "$P/etc" ] && { [ -e "$P/bin" ] || [ -L "$P/bin" ] || [ -d "$P/usr" ]; } || return 1
+  f=$(inroot /etc/os-release)
+  [ -f "$f" ] || f=$(inroot /usr/lib/os-release)
+  if [ -f "$f" ]; then
+    v=$(sed -n 's/^PRETTY_NAME=//p' "$f" | head -1); v=${v#[\"\']}; v=${v%[\"\']}
+    OS=$(text "$v")
+  fi
+  for f in /etc/redhat-release /etc/SuSE-release /etc/issue; do
+    [ -n "$OS" ] && break
+    f=$(inroot "$f"); [ -f "$f" ] && OS=$(text "$(sed -n '/[A-Za-z]/{p;q}' "$f" | sed 's/\\[a-zA-Z]//g')")
+  done
+  [ -n "$OS" ] || OS=Linux
+  f=$(inroot /etc/hostname);  [ -f "$f" ] && HOST=$(clean "$(sed -n '/^[^#]/{p;q}' "$f")")
+  f=$(inroot /etc/HOSTNAME);  [ -z "$HOST" ] && [ -f "$f" ] && HOST=$(clean "$(sed -n '/^[^#]/{p;q}' "$f")")
+  f=$(inroot /etc/sysconfig/network)
+  [ -z "$HOST" ] && [ -f "$f" ] && HOST=$(clean "$(sed -n 's/^HOSTNAME=//p' "$f" | tr -d "\"'" | head -1)")
+  case "$HOST" in localhost|localhost.localdomain) HOST="" ;; esac
+  PLAT=linux
+  return 0
+}
+
+windows_root() {
+  local cfg sys sw cs v build
+  cfg=$(ci "$P" Windows System32 config) || cfg=$(ci "$P" WINNT System32 config) || return 1
+  sys=$(ci "$cfg" SYSTEM) || return 1
+  sw=$(ci "$cfg" SOFTWARE) || sw=""
+  cs=$(hivexget "$sys" '\Select' Current 2>/dev/null | grep -o '[0-9]*' | head -1)
+  cs=$(printf 'ControlSet%03d' "${cs:-1}")
+  HOST=$(clean "$(hivexget "$sys" "\\$cs\\Control\\ComputerName\\ComputerName" ComputerName 2>/dev/null)")
+  if [ -n "$sw" ]; then
+    v=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' ProductName 2>/dev/null)
+    build=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber 2>/dev/null | tr -cd '0-9')
+    # Windows 11 still calls itself "Windows 10" in this value.
+    case "$v" in "Windows 10"*) [ "${build:-0}" -ge 22000 ] && v="Windows 11${v#Windows 10}" ;; esac
+    OS=$(text "$v")
+  fi
+  [ -n "$OS" ] || OS=Windows
+  PLAT=windows
+  return 0
+}
+
+try() { # try DEV FSTYPE
+  local dev=$1 fs=$2 sv found=1
+  case "$fs" in
+    ext2|ext3|ext4) mount -t "$fs" -o ro,noload "$dev" "$P" 2>/dev/null || mount -o ro "$dev" "$P" 2>/dev/null || return 1
+                    linux_root && found=0; umount "$P" 2>/dev/null ;;
+    xfs)            mount -t xfs -o ro,norecovery "$dev" "$P" 2>/dev/null || return 1
+                    linux_root && found=0; umount "$P" 2>/dev/null ;;
+    reiserfs|jfs|f2fs) mount -o ro "$dev" "$P" 2>/dev/null || return 1
+                    linux_root && found=0; umount "$P" 2>/dev/null ;;
+    btrfs)          for sv in "" @ root; do
+                      mount -t btrfs -o "ro${sv:+,subvol=$sv}" "$dev" "$P" 2>/dev/null || continue
+                      linux_root && found=0; umount "$P" 2>/dev/null
+                      [ "$found" = 0 ] && break
+                    done ;;
+    ntfs)           mount -t ntfs3 -o ro "$dev" "$P" 2>/dev/null || mount -t ntfs-3g -o ro "$dev" "$P" 2>/dev/null || return 1
+                    windows_root && found=0; umount "$P" 2>/dev/null ;;
+  esac
+  return $found
+}
+
+if [ -n "${HCIMIG_PROBE_DEVS:-}" ]; then
+  for pair in $HCIMIG_PROBE_DEVS; do try "${pair%%:*}" "${pair##*:}" && break; done
+else
+  for d in $(lsblk -dnpo NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}'); do blockdev --setro "$d" 2>/dev/null; done
+  mdadm --assemble --scan --readonly >/dev/null 2>&1
+  vgchange -ay >/dev/null 2>&1
+  udevadm settle -t 5 2>/dev/null
+  # Volumes first: where LVM is used, the system lives on a volume.
+  while read -r dev fs; do
+    [ -n "$fs" ] || continue
+    try "$dev" "$fs" && break
+  done < <(lsblk -lnpo NAME,FSTYPE,TYPE 2>/dev/null | awk '$3=="lvm"{print $1, $2}'; lsblk -lnpo NAME,FSTYPE,TYPE 2>/dev/null | awk '$3!="lvm" && $3!="rom" && $3!="loop"{print $1, $2}')
+  umount "$P" 2>/dev/null
+  vgchange -an >/dev/null 2>&1
+  mdadm --stop --scan >/dev/null 2>&1
+  udevadm settle -t 5 2>/dev/null
+fi
+
+jq -cn --arg h "$HOST" --arg o "$OS" --arg p "$PLAT" \
+  '{hostname:$h, os:$o, platform:$p} | with_entries(select(.value != ""))'
+exit 0

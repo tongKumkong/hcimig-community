@@ -1,0 +1,5 @@
+# hcimig: empty on purpose (hides /usr/lib/udev/rules.d/69-lvm.rules).
+# This image never activates volume groups by itself: a disk that already
+# holds a system (a destination VM started again, a source machine) must stay
+# untouched and free until hcimig asks for it. The guest adaptation activates
+# what it needs with "vgchange -ay" and stops it again.

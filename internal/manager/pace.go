@@ -1,0 +1,480 @@
+package manager
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"hcimig/internal/trace"
+	"hcimig/internal/transfer"
+)
+
+// How many copies read from one platform host at the same time.
+//
+// On the lab, two copies from one ESXi host were each a small fraction as
+// fast as one alone. Another site's host may take four without noticing.
+// Nobody should have to know which it is, so the manager finds out:
+//
+//   - Every copy says how much it read from its source and how long the
+//     source took (transfer.Progress.ReadBytes, ReadMS). For each host the
+//     manager adds that up over the copies that run from it: megabytes per
+//     second in total, and milliseconds the host took per MiB.
+//   - A host starts with one copy at a time. When another machine of that
+//     host waits and the running copies have been measured, the manager
+//     lets the one that waited longest start as a try.
+//   - The try stays when the host delivers clearly more in total AND does
+//     not answer much slower per MiB. A host that answers slower is slower
+//     for the customer's own machines too: that is the sign that the copies
+//     would get in the way of production, and it ends the try whatever the
+//     total says.
+//   - A try that does not stay is taken back at once: that one copy is
+//     paused (it ran for about two minutes; what it wrote is kept) and
+//     waits its turn again. The next try on that host comes later, and
+//     later still after each one that failed.
+//   - At a number that stayed, the host is watched on: when it answers
+//     twice as slow as when the number was taken, several measurements in a
+//     row (production got busy), new copies wait at one fewer. Copies that
+//     run are not paused then: a long copy that is stopped has to read the
+//     source again from the start, which costs the host more, not less.
+//
+// A cutover never waits and is never part of a try. A fixed number can be
+// set in Settings instead (Options.CopiesPerHost); then nothing is tried.
+
+var (
+	paceSettle     = 30 * time.Second // after the copies on a host changed, before measuring
+	paceWindow     = 60 * time.Second // one measurement
+	paceMinBytes   = int64(64 << 20)  // read in one measurement, or it says nothing
+	paceGain       = 0.5              // one more copy must add this share of one copy's speed
+	paceCostRise   = 1.5              // and the host may take at most this much longer per MiB
+	paceGuard      = 2.0              // at a number that stayed: this much slower than when it was taken ...
+	paceGuardN     = 3                // ... this many measurements in a row: one fewer
+	paceAgain      = 2 * time.Minute  // after a step up, before the next try
+	paceBackoff    = 30 * time.Minute // after a try that was taken back; doubles each time ...
+	paceBackoffMax = 6 * time.Hour    // ... up to this
+	paceFresh      = 5 * time.Minute  // a measurement older than this is no base for a try
+	paceCeiling    = 4                // the most the manager goes to by itself (Options.CopiesPerHostMax)
+)
+
+// paceMeasure is what the copies of one host did together in one window.
+type paceMeasure struct {
+	N    int       // copies running
+	Rate float64   // MB/s read from the host, all copies together
+	Cost float64   // ms the host took per MiB (request time added up over the copies)
+	At   time.Time // end of the window
+}
+
+// paceProbe: one more copy at once is being tried.
+type paceProbe struct {
+	from   int // copies before the try
+	job    string
+	before paceMeasure
+	at     time.Time
+}
+
+// paceNote is the last thing the manager decided about a host, for the
+// console: "kept", "back" (a try taken back), "guard" (one fewer because
+// the host got slower).
+type paceNote struct {
+	Kind   string    `json:"kind"`
+	N      int       `json:"n"`                // copies after the decision
+	Tried  int       `json:"tried,omitempty"`  // copies during the try
+	Rate   float64   `json:"mb_s"`             // MB/s in total at the tried number
+	Before float64   `json:"before_mb_s"`      // MB/s in total before
+	Slower float64   `json:"slower,omitempty"` // how much longer the host took per MiB (1 = the same)
+	At     time.Time `json:"at"`
+}
+
+// hostPace is what the manager knows about one host. In memory: after a
+// restart of the manager it is found again within minutes.
+type hostPace struct {
+	Limit int // copies at once (0 = not found out yet: one)
+
+	set    string // ids of the copies running, to notice a change
+	since  time.Time
+	base   map[string][2]int64 // per copy: bytes read and ms taken at the start of the window
+	baseAt time.Time
+	last   *paceMeasure // the newest measurement with the present copies
+	kept   *paceMeasure // the measurement at the number in Limit, to watch against
+	slow   int
+
+	probe   *paceProbe
+	next    time.Time // no try before
+	backoff time.Duration
+	note    *paceNote
+}
+
+// paceLimit: copies at once through a gate as found so far (its start
+// before anything was found). m.mu held.
+func (m *Manager) paceLimit(key string) int {
+	if hp := m.pace[key]; hp != nil && hp.Limit >= 1 {
+		return hp.Limit
+	}
+	return gateStart(key)
+}
+
+// paceAuto: the manager finds the number by itself. m.mu held.
+func (m *Manager) paceAuto() bool { return m.Options.CopiesPerHost <= 0 }
+
+// paceCeil is the most copies at once the manager goes to by itself.
+func (m *Manager) paceCeil() int {
+	if n := m.Options.CopiesPerHostMax; n > 0 {
+		return n
+	}
+	return paceCeiling
+}
+
+func (m *Manager) paceOf(key string) *hostPace {
+	if m.pace == nil {
+		m.pace = map[string]*hostPace{}
+	}
+	hp := m.pace[key]
+	if hp == nil {
+		hp = &hostPace{}
+		m.pace[key] = hp
+	}
+	return hp
+}
+
+// hostLimit is how many copies may read from the host at once. m.mu held.
+func (m *Manager) hostLimit(key string) int {
+	if !m.paceAuto() {
+		return m.Options.CopiesPerHost
+	}
+	n := m.paceLimit(key)
+	if c := m.paceCeil(); n > c {
+		n = c
+	}
+	return n
+}
+
+// paceFeed adds what a copy says to the job's running totals: what it read
+// and how long the source took (hosts), what it compared and how long the
+// destination and the way to it took (datastores, sites). The sender counts
+// per disk and per pass; the totals only ever grow.
+func (j *Job) paceFeed(p *transfer.Progress) {
+	if p == nil {
+		return
+	}
+	if p.Disk != j.paceDisk {
+		j.paceDisk, j.paceLastB, j.paceLastMS, j.paceLastScan, j.paceLastWait, j.paceLastSend = p.Disk, 0, 0, 0, 0, 0
+	}
+	if p.ReadBytes > 0 { // an older reader says nothing of its reads
+		if p.ReadBytes < j.paceLastB || p.ReadMS < j.paceLastMS {
+			j.paceLastB, j.paceLastMS = 0, 0 // the next pass
+		}
+		j.paceBytes += p.ReadBytes - j.paceLastB
+		j.paceMS += p.ReadMS - j.paceLastMS
+		j.paceLastB, j.paceLastMS = p.ReadBytes, p.ReadMS
+	}
+	if p.Scanned > 0 {
+		if p.Scanned < j.paceLastScan || p.WaitMS < j.paceLastWait || p.SendMS < j.paceLastSend {
+			j.paceLastScan, j.paceLastWait, j.paceLastSend = 0, 0, 0
+		}
+		j.paceScan += p.Scanned - j.paceLastScan
+		j.paceDestMS += (p.WaitMS - j.paceLastWait) + (p.SendMS - j.paceLastSend)
+		j.paceSiteMS += p.SendMS - j.paceLastSend
+		j.paceLastScan, j.paceLastWait, j.paceLastSend = p.Scanned, p.WaitMS, p.SendMS
+	}
+}
+
+// paceMetric: the bytes and the milliseconds a gate is measured by. A host
+// by what was read from it and how long it took; a datastore by what was
+// compared and how long the destination took to answer and to take it; a
+// site by what was compared and how long sending it took.
+func paceMetric(key string, j *Job) [2]int64 {
+	switch gateKind(key) {
+	case gateStore:
+		return [2]int64{j.paceScan, j.paceDestMS}
+	case gateSite:
+		return [2]int64{j.paceScan, j.paceSiteMS}
+	}
+	return [2]int64{j.paceBytes, j.paceMS}
+}
+
+func paceSnapshot(key string, js []*Job) map[string][2]int64 {
+	b := map[string][2]int64{}
+	for _, j := range js {
+		b[j.ID] = paceMetric(key, j)
+	}
+	return b
+}
+
+func paceHost(key string) string {
+	if i := strings.Index(key, "/"); i >= 0 {
+		return key[i+1:]
+	}
+	return key
+}
+
+// paceTry lets j start as one more copy at once from its host, when the
+// time for a try has come. busy: the copies running from that host. m.mu
+// held.
+func (m *Manager) paceTry(j *Job, key string, busy []*Job) bool {
+	if gateKind(key) == gateTotal || gateKind(key) == gateHost && !m.paceAuto() {
+		return false
+	}
+	hp, now := m.paceOf(key), m.now()
+	n := len(busy)
+	if hp.probe != nil || now.Before(hp.next) || n != m.paceLimit(key) || n >= m.gateCeil(key) {
+		return false
+	}
+	if hp.last == nil || hp.last.N != n || now.Sub(hp.last.At) > paceFresh {
+		return false // the running copies are not measured yet (or say too little)
+	}
+	for _, o := range busy {
+		if o.State == "cutover" || o.final || o.ThenCutover || o.Stopping != nil {
+			return false // never next to a cutover
+		}
+	}
+	hp.probe = &paceProbe{from: n, job: j.ID, before: *hp.last, at: now}
+	if j.QueuedAt != nil {
+		j.paceQueued = *j.QueuedAt
+	} else {
+		j.paceQueued = now
+	}
+	msg := fmt.Sprintf("one more copy at once is tried on %s: its %d running %s did %.0f MB/s together. This copy stays when it then delivers clearly more in total and does not answer slower; "+
+		"otherwise it is paused after about two minutes and waits its turn (what it wrote is kept)", gateLabel(key), n, plural(n, "copy", "copies"), hp.last.Rate)
+	j.logStep(trace.Info, "copy.pace", trace.PhStart, msg, trace.F{"host": paceHost(key), "from": n, "mb_s": round1(hp.last.Rate), "ms_per_mib": round1(hp.last.Cost)})
+	return true
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
+
+func round1(f float64) float64 { return float64(int64(f*10+0.5)) / 10 }
+
+// paceTick measures the gates copies run through (hosts, datastores,
+// sites) and decides. m.mu held.
+func (m *Manager) paceTick() {
+	now := m.now()
+	run := map[string][]*Job{}
+	for _, j := range m.Jobs {
+		if j.State != "syncing" && j.State != "cutover" {
+			continue
+		}
+		for _, k := range m.gatesOf(j, m.Nodes[j.SourceNode]) {
+			if gateKind(k) == gateTotal || gateKind(k) == gateHost && !m.paceAuto() {
+				continue
+			}
+			run[k] = append(run[k], j)
+		}
+	}
+	for k, hp := range m.pace {
+		if len(run[k]) == 0 && hp.set != "" {
+			hp.set, hp.base, hp.last, hp.slow = "", nil, nil, 0
+			if p := hp.probe; p != nil && now.Sub(p.at) > paceSettle {
+				hp.probe = nil
+			}
+		}
+	}
+	for k, js := range run {
+		hp := m.paceOf(k)
+		sort.Slice(js, func(a, b int) bool { return js[a].ID < js[b].ID })
+		ids := make([]string, len(js))
+		for i, j := range js {
+			ids[i] = j.ID
+		}
+		if set := strings.Join(ids, ","); set != hp.set {
+			m.paceSetChanged(k, hp, js, now)
+			hp.set, hp.since, hp.base, hp.last, hp.slow = set, now, nil, nil, 0
+			continue
+		}
+		if hp.base == nil {
+			if now.Sub(hp.since) >= paceSettle {
+				hp.base, hp.baseAt = paceSnapshot(k, js), now
+			}
+			continue
+		}
+		if now.Sub(hp.baseAt) < paceWindow {
+			continue
+		}
+		var db, dms int64
+		for _, j := range js {
+			b, cur := hp.base[j.ID], paceMetric(k, j)
+			db += cur[0] - b[0]
+			dms += cur[1] - b[1]
+		}
+		secs := now.Sub(hp.baseAt).Seconds()
+		hp.base, hp.baseAt = paceSnapshot(k, js), now
+		if db < paceMinBytes || dms <= 0 || secs <= 0 {
+			// Too little was read to say anything: copies that find little
+			// changed, or a reader of an older build that does not say.
+			hp.last = nil
+			if p := hp.probe; p != nil && now.Sub(p.at) > 5*paceWindow {
+				m.paceUndecided(k, hp, "the copies read too little to tell")
+			}
+			continue
+		}
+		mm := paceMeasure{N: len(js), Rate: float64(db) / 1e6 / secs, Cost: float64(dms) / (float64(db) / (1 << 20)), At: now}
+		hp.last = &mm
+		m.paceDecide(k, hp, mm)
+	}
+}
+
+// paceSetChanged: other copies run from the host than at the last round.
+func (m *Manager) paceSetChanged(key string, hp *hostPace, js []*Job, now time.Time) {
+	p := hp.probe
+	if p == nil {
+		return
+	}
+	in := false
+	for _, j := range js {
+		if j.ID == p.job {
+			in = true
+		}
+	}
+	switch {
+	case in && len(js) == p.from+1:
+		// The try's copy has started: measured from here.
+	case !in && len(js) == p.from && now.Sub(p.at) < paceSettle:
+		// Not started yet.
+	default:
+		m.paceUndecided(key, hp, "another copy from this host ended or started meanwhile")
+	}
+}
+
+// paceUndecided ends a try without a result: nothing changes, and the next
+// try may come soon.
+func (m *Manager) paceUndecided(key string, hp *hostPace, why string) {
+	p := hp.probe
+	hp.probe = nil
+	hp.next = m.now().Add(paceAgain)
+	if j := m.Jobs[p.job]; j != nil {
+		j.logStep(trace.Info, "copy.pace", trace.PhSkip, fmt.Sprintf("the try with one more copy at once on %s ended without a result (%s): this copy goes on, and the number at once stays %d",
+			gateLabel(key), why, m.paceLimit(key)), trace.F{"host": paceHost(key), "why": why})
+	}
+}
+
+// paceDecide acts on a measurement.
+func (m *Manager) paceDecide(key string, hp *hostPace, mm paceMeasure) {
+	now, host, label := m.now(), paceHost(key), gateLabel(key)
+	if p := hp.probe; p != nil {
+		if mm.N != p.from+1 {
+			return
+		}
+		hp.probe = nil
+		slower := mm.Cost / p.before.Cost
+		f := trace.F{"host": host, "copies": mm.N, "mb_s": round1(mm.Rate), "before_mb_s": round1(p.before.Rate), "ms_per_mib": round1(mm.Cost), "before_ms_per_mib": round1(p.before.Cost)}
+		pj := m.Jobs[p.job]
+		if mm.Rate >= p.before.Rate*(1+paceGain/float64(p.from)) && slower <= paceCostRise {
+			hp.Limit, hp.kept, hp.slow, hp.backoff, hp.next = mm.N, &mm, 0, 0, now.Add(paceAgain)
+			hp.note = &paceNote{Kind: "kept", N: mm.N, Tried: mm.N, Rate: round1(mm.Rate), Before: round1(p.before.Rate), Slower: round1(slower), At: now}
+			msg := fmt.Sprintf("%s takes %d copies at once: together they did %.0f MB/s (%.0f MB/s with %d), and it answers %s. That number is used from now on",
+				label, mm.N, mm.Rate, p.before.Rate, p.from, slowerWords(slower))
+			m.tr.Event(trace.Info, "copy.pace", msg, f)
+			if pj != nil {
+				pj.logStep(trace.Info, "copy.pace", trace.PhOK, msg, f)
+			}
+			return
+		}
+		if hp.backoff == 0 {
+			hp.backoff = paceBackoff
+		} else if hp.backoff *= 2; hp.backoff > paceBackoffMax {
+			hp.backoff = paceBackoffMax
+		}
+		hp.Limit, hp.next = p.from, now.Add(hp.backoff)
+		hp.note = &paceNote{Kind: "back", N: p.from, Tried: mm.N, Rate: round1(mm.Rate), Before: round1(p.before.Rate), Slower: round1(slower), At: now}
+		why := fmt.Sprintf("with %d copies at once %s delivered %.0f MB/s in total (%.0f MB/s with %d) and answered %s", mm.N, label, mm.Rate, p.before.Rate, p.from, slowerWords(slower))
+		m.tr.Event(trace.Info, "copy.pace", why+": back to "+fmt.Sprint(p.from)+" at once; the next try is in "+hp.backoff.String(), f)
+		if pj != nil {
+			if m.pacePause(pj, why) {
+				return // the record of the pause says the rest
+			}
+			pj.logStep(trace.Info, "copy.pace", trace.PhSkip, why+": the number at once stays "+fmt.Sprint(p.from)+". This copy goes on (it is part of a cutover, or is ending)", f)
+		}
+		return
+	}
+	// A number that stayed is watched: the host may get busy with its own work.
+	if hp.Limit > 1 && mm.N == hp.Limit && hp.kept != nil && hp.kept.N == mm.N {
+		if mm.Cost > hp.kept.Cost*paceGuard {
+			hp.slow++
+		} else {
+			hp.slow = 0
+		}
+		if hp.slow >= paceGuardN {
+			slower := mm.Cost / hp.kept.Cost
+			if hp.backoff == 0 {
+				hp.backoff = paceBackoff
+			}
+			hp.note = &paceNote{Kind: "guard", N: hp.Limit - 1, Tried: mm.N, Rate: round1(mm.Rate), Before: round1(hp.kept.Rate), Slower: round1(slower), At: now}
+			m.tr.Event(trace.Info, "copy.pace", fmt.Sprintf("%s answers %s than when %d copies at once were taken: the copies that run go on, new ones wait until %d run; the next try is in %s",
+				label, slowerWords(slower), mm.N, hp.Limit-1, hp.backoff), trace.F{"host": host, "copies": mm.N, "ms_per_mib": round1(mm.Cost), "kept_ms_per_mib": round1(hp.kept.Cost)})
+			hp.Limit, hp.kept, hp.slow, hp.next = hp.Limit-1, nil, 0, now.Add(hp.backoff)
+		}
+		return
+	}
+	if mm.N == m.paceLimit(key) && (hp.kept == nil || hp.kept.N != mm.N) {
+		hp.kept = &mm
+	}
+}
+
+func slowerWords(x float64) string {
+	switch {
+	case x < 1.1:
+		return "as fast as before"
+	case x < 2:
+		return fmt.Sprintf("%.0f%% slower", (x-1)*100)
+	default:
+		return fmt.Sprintf("%.1f times slower", x)
+	}
+}
+
+// pacePause stops the copy of a try that did not stay and puts it back in
+// the line. Not a copy that is part of a cutover. m.mu held.
+func (m *Manager) pacePause(j *Job, why string) bool {
+	if j.State != "syncing" || j.final || j.ThenCutover || j.Stopping != nil {
+		return false
+	}
+	j.pacePaused = why
+	if err := m.stopPass(j, false); err != nil {
+		j.pacePaused = ""
+		return false
+	}
+	return true
+}
+
+// paceView is what the console shows per host. m.mu held.
+func (m *Manager) paceView() []map[string]interface{} {
+	out := []map[string]interface{}{}
+	if !m.paceAuto() {
+		return out
+	}
+	running := map[string]int{}
+	for _, j := range m.Jobs {
+		if j.State == "syncing" || j.State == "cutover" {
+			if k := turnKey(m.Nodes[j.SourceNode]); k != "" {
+				running[k]++
+			}
+		}
+	}
+	keys := make([]string, 0, len(m.pace))
+	for k, hp := range m.pace {
+		if gateKind(k) != gateHost {
+			continue // datastores and sites: shown with the machines that wait for them
+		}
+		if hp.Limit > 0 || hp.note != nil || hp.probe != nil || running[k] > 0 {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		hp := m.pace[k]
+		v := map[string]interface{}{"host": paceHost(k), "at_once": m.hostLimit(k), "running": running[k], "trying": hp.probe != nil}
+		if hp.note != nil {
+			v["last"] = hp.note
+		}
+		if hp.last != nil {
+			v["mb_s"] = round1(hp.last.Rate)
+		}
+		if hp.next.After(m.now()) && m.paceLimit(k) < m.paceCeil() {
+			v["next_try"] = hp.next
+		}
+		out = append(out, v)
+	}
+	return out
+}

@@ -1,0 +1,351 @@
+package manager
+
+// What differs between the kinds of platform connection that VMs are picked
+// from (vsphere, hyperv, nutanix). The HTTP handlers, the console and the
+// persistence are shared; each kind only says how to sign in, how to list
+// its VMs and how to start a reader for one VM.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"hcimig/internal/nutanix"
+	"net/http"
+	"strings"
+	"time"
+
+	"hcimig/internal/compat"
+	"hcimig/internal/platform"
+	"hcimig/internal/trace"
+)
+
+// connKind is one kind of source connection.
+type connKind interface {
+	// signIn proves the login of c works and returns what the platform
+	// says it is ("VMware vCenter Server 7.0.3 ...").
+	signIn(m *Manager, c *Connection) (about string, err error)
+	// listVMs returns the VMs to pick from and extra top-level fields.
+	listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interface{}, error)
+	// agentArgs is the command line of a reader started by the manager
+	// itself (after "hcimig"), and what goes to its standard input (the
+	// login, never on the command line). Kinds read only through their own
+	// node (hyperv) return an error.
+	agentArgs(m *Manager, c *Connection, ref, name string) (args []string, stdin string, err error)
+	// check tries, read-only, every call hcimig will need from this
+	// connection (deep: also the writes, on a test object it removes) and
+	// returns the report (check.go). It never fails: what went wrong is in
+	// the report.
+	check(m *Manager, c *Connection, deep bool, o checkOpts) *compat.Report
+}
+
+// connKinds is every kind that can be added in the console.
+var connKinds = map[string]connKind{
+	"vsphere": vsphereKind{},
+	"hyperv":  hypervKind{},
+	"nutanix": nutanixKind{},
+	"hci":     hciKind{}, // a destination platform: no VMs to pick
+	"scp":     scpKind{}, // a cloud platform over HCI clusters: where VMs go (scpconn.go)
+}
+
+// errNotInBuild answers 501: the kind exists but this build cannot use it.
+var errNotInBuild = errors.New("not available in this build of hcimig yet")
+
+// ---------------------------------------------------------------------------
+// vSphere
+
+type vsphereKind struct{}
+
+func (vsphereKind) signIn(m *Manager, c *Connection) (string, error) {
+	cl, err := m.vsphere(c)
+	if err != nil {
+		return "", err
+	}
+	defer cl.Close()
+	return cl.About().FullName, nil
+}
+
+func (vsphereKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interface{}, error) {
+	cl, err := m.vsphere(c)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer cl.Close()
+	vms, err := cl.ListVMs()
+	if err != nil {
+		return nil, nil, err
+	}
+	out := []vmRow{}
+	for _, v := range vms {
+		if v.Template {
+			continue
+		}
+		out = append(out, vmRow{Ref: v.Ref, Name: v.Name, Power: v.PowerState, Guest: v.GuestFullName,
+			CPUs: v.CPUs, MemoryMB: v.MemoryMB, DiskBytes: v.DiskBytes, Disks: v.Disks, Snapshots: v.HasSnapshots,
+			Origin: &Origin{Datacenter: v.Datacenter, Cluster: v.Cluster, Host: v.Host, Folder: v.Folder, Networks: v.Networks, Datastores: v.Datastores}})
+	}
+	return out, nil, nil
+}
+
+func (vsphereKind) agentArgs(m *Manager, c *Connection, ref, name string) ([]string, string, error) {
+	args := []string{"agent", "--vsphere", c.URL, "--vm", ref, "--vsphere-cred-stdin", "--manager", m.ManagerURL()}
+	if c.Thumbprint != "" {
+		args = append(args, "--vsphere-thumbprint", c.Thumbprint)
+	}
+	if name != "" {
+		args = append(args, "--name", name)
+	}
+	if !m.Options.NoChangeTracking {
+		args = append(args, "--enable-cbt")
+		if m.Options.SkipUnused {
+			args = append(args, "--skip-unused")
+		}
+	}
+	return args, c.User + "\n" + c.password + "\n", nil
+}
+
+// ---------------------------------------------------------------------------
+// Hyper-V: the connection is made by the host agent when it enrolls (no
+// login); its VMs are read by readers that the host agent starts.
+
+type hypervKind struct{}
+
+func (hypervKind) signIn(*Manager, *Connection) (string, error) {
+	return "", errors.New("a Hyper-V host is added by running the command from Add a machine > Hyper-V VM on it")
+}
+
+func (hypervKind) agentArgs(*Manager, *Connection, string, string) ([]string, string, error) {
+	return nil, "", errors.New("VMs of a Hyper-V host are read by the hcimig host agent on that host")
+}
+
+// listVMs answers from the list the host last reported. A list older than
+// 30 s is refreshed first (the host is asked and given up to 10 s).
+func (hypervKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interface{}, error) {
+	m.mu.Lock()
+	col, n := m.collectorOf(c)
+	if col == nil || n == nil {
+		m.mu.Unlock()
+		return nil, nil, fmt.Errorf("the Hyper-V host %s has not reported in", c.Name)
+	}
+	if !n.online() {
+		m.mu.Unlock()
+		return nil, nil, fmt.Errorf("the hcimig host agent on %s is not reporting: run the command from Add a machine > Hyper-V VM on it again", c.Name)
+	}
+	h := collectorStatus(n).Host
+	stale := h == nil || time.Since(h.ListedAt) > 30*time.Second
+	if stale {
+		m.enqueue(n, Command{Cmd: "list-vms"})
+	}
+	m.mu.Unlock()
+	for deadline := time.Now().Add(m.hostListWait); stale && time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		m.mu.Lock()
+		h2 := collectorStatus(n).Host
+		m.mu.Unlock()
+		if h2 != nil && (h == nil || h2.ListedAt.After(h.ListedAt)) {
+			h, stale = h2, false
+		}
+	}
+	if h == nil {
+		return nil, nil, fmt.Errorf("the Hyper-V host %s has not sent its VM list yet; try again in a moment", c.Name)
+	}
+	out := []vmRow{}
+	for _, v := range h.VMs {
+		power := v.State
+		switch strings.ToLower(v.State) {
+		case "running":
+			power = "poweredOn"
+		case "off":
+			power = "poweredOff"
+		}
+		o := &Origin{Host: h.Name}
+		if o.Host == "" {
+			o.Host = strings.TrimSuffix(c.Name, " (Hyper-V)")
+		}
+		out = append(out, vmRow{Ref: v.ID, Name: v.Name, Power: power, Guest: fmt.Sprintf("Generation %d", v.Generation),
+			CPUs: v.CPUs, MemoryMB: v.MemoryMB, DiskBytes: v.DiskBytes, Disks: v.Disks, Snapshots: v.Checkpoints > 0, Notes: v.Notes,
+			Origin: o})
+	}
+	return out, map[string]interface{}{"listed_at": h.ListedAt, "list_error": h.ListError}, nil
+}
+
+// hypervEnrolled makes (or finds) the connection of a Hyper-V host and binds
+// it to the node, so the attached VMs are sent again. m.mu held.
+func (m *Manager) hypervEnrolled(n *Node) {
+	c := m.Conns[n.Name]
+	if c != nil && c.Kind != "hyperv" {
+		name := n.Name + " (Hyper-V)"
+		c = m.Conns[name]
+		if c == nil {
+			c = &Connection{Name: name, Kind: "hyperv"}
+		}
+	}
+	if c == nil {
+		c = &Connection{Name: n.Name, Kind: "hyperv"}
+	}
+	fresh := c.Collector == nil
+	if fresh {
+		c.Collector = &Collector{Name: n.Name, Started: time.Now()}
+	}
+	col := c.Collector
+	col.Name, col.NodeID, col.State, col.sent, col.Detail = n.Name, n.ID, "ready", nil, ""
+	if fresh {
+		// A host this manager does not know (any more). Migrations that
+		// are not finished and were read through a host of this name get
+		// their reader back: when hcimig is removed from a host the
+		// manager forgets the host with its list of VMs (forgetHost), and
+		// after a new install those migrations stayed without a reader
+		// for ever, with nothing saying so (the lab, 2026-12-07: the
+		// service removed by hand, installed again two hours later).
+		for _, j := range m.Jobs {
+			s := m.Nodes[j.SourceNode]
+			if s == nil || s.Via != n.Name || s.VMRef == "" || j.State == "done" || col.wants(s.VMRef) {
+				continue
+			}
+			if s.Conn != "" && s.Conn != c.Name {
+				continue
+			}
+			col.VMs = append(col.VMs, CollectorVM{VM: s.VMRef, Name: s.Name})
+			j.addLog(fmt.Sprintf("the Hyper-V host %s reported in again: the reader of this migration's VM is started on it again", n.Name))
+		}
+	}
+	c.About = "Hyper-V"
+	m.Conns[c.Name] = c
+	m.tr.Done("collector.enroll", fmt.Sprintf("Hyper-V host %q reported in from %s; it reads %d VM(s)", n.Name, n.Remote, len(col.VMs)),
+		trace.F{"hyperv_host": n.Name, "node_id": n.ID, "connection": c.Name, "vms": len(col.VMs)})
+}
+
+// hypervView adds what the console shows for a Hyper-V host. m.mu held.
+func (m *Manager) hypervView(c *Connection, cv map[string]interface{}) {
+	col, n := m.collectorOf(c)
+	hv := map[string]interface{}{"name": c.Name, "online": false, "vms": 0}
+	if col != nil {
+		hv["name"] = col.Name
+		cv["node_id"] = col.NodeID
+	}
+	if n != nil {
+		hv["online"], hv["last_seen"], hv["ips"], hv["version"] = n.online(), n.LastSeen, n.IPs, n.Version
+		if h := collectorStatus(n).Host; h != nil {
+			hv["listed_at"], hv["list_error"], hv["vms"] = h.ListedAt, h.ListError, len(h.VMs)
+			if h.OS != "" {
+				cv["about"] = "Hyper-V on " + h.OS
+			}
+		}
+	}
+	if n != nil && n.Removal != nil && n.Removal.State == "removing" {
+		cv["removing"] = true
+	}
+	cv["online"] = hv["online"]
+	cv["host"] = hv
+	delete(cv, "collector")
+}
+
+// ===========================================================================
+// NUTANIX PLUG-IN POINT (manager).
+//
+// internal/nutanix does the work; this is the glue, the same shape as
+// vsphereKind. Readers are started as
+// "hcimig agent --nutanix <url> --vm <uuid> --nutanix-cred-stdin"
+// (cmd/hcimig/nutanix.go). The route is labelled Untested
+// (platform.Routes): it has never run against a real Nutanix cluster.
+// ===========================================================================
+
+type nutanixKind struct{}
+
+// nutanixClient signs in to Prism Element with the login the connection
+// holds in memory. An empty fingerprint accepts the certificate as the
+// VMware connection does; a fingerprint pins it.
+func (m *Manager) nutanixClient(c *Connection) (*nutanix.Client, error) {
+	if c.password == "" {
+		return nil, errors.New(noPasswordText)
+	}
+	if err := m.signInHeld(c); err != nil {
+		return nil, err
+	}
+	pw := c.password
+	cl, err := nutanix.Connect(nutanix.Config{URL: c.URL, User: c.User, Password: pw, Thumbprint: c.Thumbprint,
+		Insecure: c.Thumbprint == "", Logf: m.logf, Trace: m.tr})
+	m.signInResult(c.Name, pw, err)
+	return cl, err
+}
+
+// nutanixReleaseAfter: how long after a VM's reader is stopped the manager
+// gives back what it kept on the cluster (the reader closes its pass first).
+var nutanixReleaseAfter = 2 * time.Minute
+
+// nutanixRelease removes the snapshot a Nutanix reader keeps between passes
+// (changed regions) once the VM is no longer read: its job was deleted or
+// moved. Only this manager's snapshots are touched.
+func (m *Manager) nutanixRelease(c *Connection, ref string) {
+	time.Sleep(nutanixReleaseAfter)
+	cl, err := m.nutanixClient(c)
+	if err != nil {
+		m.tr.Event(trace.Warn, "source.snapshot-remove", fmt.Sprintf("Nutanix VM %s: the snapshot kept for the next copy could not be removed (%v); it is removed by the next copy of this VM, or delete it in Prism (its name starts with hcimig-)", ref, err), trace.F{"vm": ref, "connection": c.Name})
+		return
+	}
+	defer cl.Close()
+	if err := cl.RemoveKept(context.Background(), ref, m.ID); err != nil {
+		m.tr.Event(trace.Warn, "source.snapshot-remove", fmt.Sprintf("Nutanix VM %s: the snapshot kept for the next copy was not removed: %v", ref, err), trace.F{"vm": ref, "connection": c.Name})
+		return
+	}
+	m.tr.Event(trace.Info, "source.snapshot-remove", fmt.Sprintf("Nutanix VM %s is no longer read: what was kept on the cluster for the next copy is removed", ref), trace.F{"vm": ref, "connection": c.Name})
+}
+
+func (nutanixKind) signIn(m *Manager, c *Connection) (string, error) {
+	cl, err := m.nutanixClient(c)
+	if err != nil {
+		return "", err
+	}
+	defer cl.Close()
+	a := cl.About()
+	return strings.TrimSpace("Nutanix AHV, AOS " + a.Version + " (cluster " + a.Name + ")"), nil
+}
+
+func (nutanixKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interface{}, error) {
+	cl, err := m.nutanixClient(c)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer cl.Close()
+	vms, err := cl.ListVMs()
+	if err != nil {
+		return nil, nil, err
+	}
+	out := []vmRow{}
+	for _, v := range vms {
+		power := "poweredOff"
+		if v.PoweredOn() {
+			power = "poweredOn"
+		}
+		guest := v.GuestOS
+		if guest == "" {
+			guest = v.Description
+		}
+		out = append(out, vmRow{Ref: v.UUID, Name: v.Name, Power: power, Guest: guest,
+			CPUs: v.CPUs, MemoryMB: v.MemoryMB, DiskBytes: v.DiskBytes, Disks: v.Disks,
+			Origin: &Origin{Cluster: v.Cluster, Host: v.Host, Networks: v.Networks, Datastores: v.Datastores}})
+	}
+	return out, nil, nil
+}
+
+func (nutanixKind) agentArgs(m *Manager, c *Connection, ref, name string) ([]string, string, error) {
+	args := []string{"agent", "--nutanix", c.URL, "--vm", ref, "--nutanix-cred-stdin", "--manager", m.ManagerURL()}
+	if c.Thumbprint != "" {
+		args = append(args, "--nutanix-thumbprint", c.Thumbprint)
+	}
+	if name != "" {
+		args = append(args, "--name", name)
+	}
+	return args, c.User + "\n" + c.password + "\n", nil
+}
+
+// failKind answers an error of a kind: 501 with code not_available when the
+// build cannot use the kind.
+func failKind(w http.ResponseWriter, err error) {
+	if errors.Is(err, errNotInBuild) {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": err.Error(), "code": "not_available"})
+		return
+	}
+	fail(w, 400, err)
+}
+
+// platformsView is the support table for the console.
+func platformsView() []platform.Route { return platform.Routes }

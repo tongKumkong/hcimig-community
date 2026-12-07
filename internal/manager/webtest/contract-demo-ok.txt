@@ -1,0 +1,7 @@
+# Fields the demo sends that a contract fixture may not show, though the
+# manager sends them (contract.js). One pattern per line (* matches anything).
+
+# A cause's parameters (cause_words, words): map keys, one per cause kind;
+# the fixture has no source at a named site offline.
+GET /api/summary problems[].words.args.*
+GET /api/machines cause_words.*

@@ -1,0 +1,44 @@
+#!/bin/bash
+# Started by hcimig-receiver.service. All fixed disks of this VM are
+# destinations: this image must only be booted on the new, empty VM.
+cfg=/run/hcimig/config.json
+# First of all, before anything below touches a disk: the manager says what
+# this machine is. The same image also starts VMs of an HCI that the manager
+# reads (it starts them from this image itself): those are SOURCES, their
+# disks are only read. "hcimig role" asks until the manager answers; while it
+# cannot be reached or says "hold", nothing happens here (the menu shows why).
+if [ -n "$(jq -r '.manager // empty' "$cfg" 2>/dev/null)" ]; then
+  rm -f /run/hcimig/role
+  /usr/bin/hcimig role --config "$cfg" --out /run/hcimig/role || exec sleep infinity
+  case "$(cat /run/hcimig/role 2>/dev/null)" in
+    receiver) ;;
+    source)
+      rm -f /run/hcimig/mode.receiver
+      : > /run/hcimig/mode.source
+      echo source > /run/hcimig/mode
+      systemctl --no-block start hcimig-source.service
+      exec sleep infinity ;;
+    *) exec sleep infinity ;;
+  esac
+fi
+args=(receiver --all-disks --finalize-cmd /usr/lib/hcimig/finalize.sh --config "$cfg")
+listen=$(jq -r '.listen // empty' "$cfg" 2>/dev/null)
+[ -n "$listen" ] && args+=(--listen "$listen")
+# Give the disks a moment to appear on slow controllers.
+udevadm settle -t 10 2>/dev/null
+# A disk that already holds a system (this VM was started again after a copy,
+# or the copy is repeated onto a used disk): nothing on it may be in use, or
+# it cannot be opened for writing. This image itself uses no swap, volume
+# group or RAID set, so all of them can be stopped.
+swapoff -a 2>/dev/null
+vgchange -an >/dev/null 2>&1
+mdadm --stop --scan >/dev/null 2>&1
+udevadm settle -t 5 2>/dev/null
+# Keep a copy of the platform's tools image as soon as the platform loads it
+# into a CD drive (see stage-tools): it is taken out again before a long
+# final pass ends. Started once per run of the machine.
+if [ ! -e /run/hcimig/stage-tools.started ]; then
+  : > /run/hcimig/stage-tools.started
+  systemd-run --quiet --unit=hcimig-stage-tools --collect /usr/lib/hcimig/stage-tools 2>/dev/null || (/usr/lib/hcimig/stage-tools >/dev/null 2>&1 &)
+fi
+exec /usr/bin/hcimig "${args[@]}"

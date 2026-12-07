@@ -1,0 +1,27 @@
+#!/bin/bash
+# Started by hcimig-manager.service when this machine was booted as MANAGER.
+# State lives in RAM unless a data disk is attached (see data-disk).
+cfg=/run/hcimig/config.json
+data=/var/lib/hcimig
+mkdir -p "$data" /run/hcimig/dist
+# The data disk (see data-disk): everything that has to survive a restart or
+# a start from a newer image lives on it.
+if /usr/lib/hcimig/data-disk; then
+  # The system log of this machine is kept there too (keep-syslog).
+  systemctl start --no-block hcimig-syslog.service 2>/dev/null
+else
+  # The console's set-up page says that the password is forgotten at restart.
+  export HCIMIG_DATA_IN_MEMORY=1
+fi
+# What the manager hands out: the agents shipped in this image, and this very
+# boot image (read back from the boot medium) to make site ISOs from.
+ln -sf /usr/share/hcimig/dist/* /run/hcimig/dist/ 2>/dev/null
+if [ ! -s /run/hcimig/dist/hcimig-boot.iso ] && cd=$(blkid -L HCIMIG 2>/dev/null); then
+  cat "$cd" > /run/hcimig/dist/hcimig-boot.iso 2>/dev/null || rm -f /run/hcimig/dist/hcimig-boot.iso
+fi
+# The manager follows this machine's address by itself ("auto"), so it does
+# not matter whether the address arrives before or after it starts.
+adv=$(jq -r '.advertise // empty' "$cfg" 2>/dev/null); adv=${adv:-auto}
+tok=$(jq -r '.admin_token // empty' "$cfg" 2>/dev/null)
+[ -n "$tok" ] && export HCIMIG_ADMIN_TOKEN="$tok"
+exec /usr/bin/hcimig manager --data "$data" --dist /run/hcimig/dist --advertise "$adv"

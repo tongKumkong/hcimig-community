@@ -1,0 +1,3 @@
+# hcimig: empty on purpose (hides /usr/lib/udev/rules.d/64-md-raid-assembly.rules).
+# This image never assembles RAID sets by itself; see 69-lvm.rules here.
+# The guest adaptation assembles them with "mdadm --assemble --scan".

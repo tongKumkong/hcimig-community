@@ -1,0 +1,328 @@
+#!/hcimig-stage1/bin/sh
+# First stage of the hcimig boot image.
+#
+# Why it exists: on some hypervisors (Sangfor HCI with an emulated IDE CD) the
+# boot loader reads the medium through the BIOS at well under 1 MB/s, so a
+# 170 MB initrd meant 6-15 minutes of black screen. Linux reads the same
+# medium fast once its own driver runs. So the boot loader now loads only the
+# kernel and this small first stage; this script finds the boot medium with
+# Linux's drivers, unpacks the full system archive (the very file the
+# "compatibility start" entry hands to the kernel) into RAM, and starts
+# systemd, which then runs exactly as if the kernel had unpacked it.
+#
+# Rules this script keeps:
+#   - never sit silent: every step says what it is doing on every console;
+#   - never end in a kernel panic: anything that goes wrong ends in a plain
+#     message, a rescue shell, and the advice to use the compatibility start;
+#   - leave nothing behind: the medium is unmounted (the CD can be detached
+#     after boot) and this stage's own files are removed before systemd runs.
+#
+# Runs under the busybox shell that ships in this stage. Expected archive
+# size, checksum and unpacked size are in /hcimig-stage1/expect, written at
+# build time from the archive on the same medium, so a medium of another
+# build is recognised and skipped instead of mixing kernel versions.
+S=/hcimig-stage1
+T=$S/tmp
+M=$S/medium
+ARCHIVE=boot/initrd.img
+SUMFILE=boot/initrd.img.sum
+FIND_SECONDS=60         # then explain and open a shell (the search goes on)
+PATH=$S/bin:/usr/sbin:/usr/bin
+export PATH
+
+mkdir -p /proc /sys /dev "$T" "$M"
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+
+# Every console the kernel writes to (VGA and serial, as on the kernel command
+# line): /dev/console alone is only the last one listed.
+CONS=$(awk '{print "/dev/" $1}' /proc/consoles 2>/dev/null)
+[ -n "$CONS" ] || CONS=/dev/console
+say() { for c in $CONS; do printf '%s\n' "$@" > "$c"; done 2>/dev/null; }   # one line per argument
+
+read -r WANT_SIZE WANT_SUM WANT_KB VERSION < "$S/expect"
+say "" "hcimig $VERSION: looking for the boot medium (CD, DVD or USB stick labelled HCIMIG)..."
+
+# --------------------------------------------------------------- drivers
+# Load the driver for every device the kernel has found so far, the way udev
+# would. Buses appear in stages (a PCI controller, then its USB hub, then the
+# USB stick, then its SCSI disk), so this runs again on every pass; it only
+# calls modprobe when new devices showed up.
+load_drivers() {
+  cat /sys/bus/*/devices/*/modalias 2>/dev/null | sort -u > "$T/alias.new"
+  cmp -s "$T/alias.new" "$T/alias.old" 2>/dev/null && return
+  mv "$T/alias.new" "$T/alias.old"
+  xargs modprobe -qab < "$T/alias.old" 2>/dev/null
+}
+modprobe -qa isofs sr_mod sd_mod 2>/dev/null
+
+# --------------------------------------------------------------- finding
+# The medium is recognised by content, not by name: an ISO 9660 volume
+# labelled HCIMIG at the start of a whole device (CD, or an ISO written to a
+# USB stick) or of a partition, holding the archive this stage was built with.
+is_hcimig_volume() {
+  timeout 15 dd if="$1" of="$T/pvd" bs=2048 skip=16 count=1 2>/dev/null || return 1
+  [ "$(dd if="$T/pvd" bs=1 skip=1 count=5 2>/dev/null)" = CD001 ] || return 1
+  [ "$(dd if="$T/pvd" bs=1 skip=40 count=32 2>/dev/null | tr -d ' ')" = HCIMIG ]
+}
+OTHER=""
+find_medium() {
+  local d n
+  for d in /sys/class/block/*; do
+    n=${d##*/}
+    case "$n" in loop*|ram*|zram*|fd*|dm-*|md*|nbd*) continue ;; esac
+    [ "$(cat "$d/size" 2>/dev/null || echo 0)" -gt 64 ] || continue    # empty CD drive, card reader without card
+    [ -b "/dev/$n" ] || continue
+    case " $OTHER " in *" $n "*) continue ;; esac
+    is_hcimig_volume "/dev/$n" || continue
+    mount -t iso9660 -o ro "/dev/$n" "$M" 2>/dev/null || continue
+    if [ -f "$M/$ARCHIVE" ] && [ "$(cat "$M/$SUMFILE" 2>/dev/null)" = "$WANT_SIZE $WANT_SUM" ]; then
+      DEV=$n
+      return 0
+    fi
+    # Another build of hcimig (an old CD left in a drive, a second stick):
+    # its archive does not fit this kernel.
+    OTHER="$OTHER $n"
+    say "hcimig: $n holds an hcimig medium of another version; it is not used."
+    umount "$M"
+  done
+  return 1
+}
+
+devices() { # one line per disk or drive: "sr0 (QEMU DVD-ROM, no medium)"
+  local d n sz model out=""
+  for d in /sys/class/block/*; do
+    n=${d##*/}
+    case "$n" in loop*|ram*|zram*|dm-*|nbd*) continue ;; esac
+    [ -e "$d/partition" ] && continue
+    sz=$(( $(cat "$d/size" 2>/dev/null || echo 0) / 2048 ))
+    model=$(cat "$d/device/model" 2>/dev/null | tr -s ' ' | sed 's/ $//')
+    if [ "$sz" = 0 ]; then sz="no medium"; else sz="$sz MB"; fi
+    out="$out ${n} (${model:+$model, }$sz)"
+  done
+  echo "${out:- none}"
+}
+
+# --------------------------------------------------------------- shells
+# A rescue shell on every console, so whoever is watching (VGA, serial, a
+# remote console) can type. The VGA console is tty0 ("the current one"); its
+# shell runs on tty1.
+tty_of() { if [ "$1" = /dev/tty0 ]; then echo /dev/tty1; else echo "$1"; fi; }
+SHELLS=""
+open_shells() { # once each, while the search goes on
+  local c t
+  for c in $CONS; do
+    t=$(tty_of "$c")
+    PS1='hcimig-rescue# ' setsid -c sh -i < "$t" > "$t" 2>&1 &
+    SHELLS="$SHELLS $!"
+  done
+}
+close_shells() { [ -n "$SHELLS" ] && kill -9 $SHELLS 2>/dev/null; SHELLS=""; }
+stay_in_rescue() { # nothing more this stage can do: a shell that is left comes back
+  local c t
+  close_shells
+  for c in $CONS; do
+    t=$(tty_of "$c")
+    ( while :; do PS1='hcimig-rescue# ' setsid -c sh -i < "$t" > "$t" 2>&1; sleep 1; done ) &
+  done
+  while :; do sleep 3600; done
+}
+
+COMPAT='Restart the machine and choose "compatibility start (slow)" in the boot menu
+    (the second entry). It loads the whole system through the firmware instead:
+    slower (minutes on some hypervisors), but it does not need this search.'
+
+started=$(cut -d. -f1 /proc/uptime)
+DEV=""
+told=0
+while :; do
+  load_drivers
+  find_medium && break
+  now=$(cut -d. -f1 /proc/uptime); waited=$((now - started))
+  if [ "$told" = 0 ] && [ "$waited" -ge "$FIND_SECONDS" ]; then
+    told=1
+    say "" \
+      "hcimig: THE BOOT MEDIUM WAS NOT FOUND after $FIND_SECONDS seconds." \
+      "  The kernel started, but it cannot see the hcimig CD or USB stick that the" \
+      "  rest of the system is loaded from (a volume labelled HCIMIG)." \
+      "  Disks and drives seen:$(devices)" \
+      "" \
+      "  What to do:" \
+      "  - $COMPAT" \
+      "  - Or check that the CD / ISO / USB stick is still attached to this machine." \
+      ${OTHER:+"  - Media of another hcimig version were seen on:$OTHER. Start from that medium, or remove it."} \
+      "" \
+      "  The search goes on: if the medium appears, the start continues by itself." \
+      "  A rescue shell is open on this screen (type 'reboot -f' to restart)." ""
+    open_shells
+  elif [ "$told" = 0 ] && [ "$waited" -gt 0 ] && [ $((waited % 10)) = 0 ]; then
+    say "hcimig: still looking for the boot medium ($waited s). Seen so far:$(devices)"
+  fi
+  sleep 1
+done
+close_shells
+
+model=$(cat "/sys/class/block/$DEV/device/model" 2>/dev/null | tr -s ' ' | sed 's/ $//')
+[ -n "$model" ] || model=$(cat "/sys/class/block/${DEV%[0-9]}/device/model" 2>/dev/null | tr -s ' ' | sed 's/ $//')
+say "hcimig: found the boot medium on $DEV${model:+ ($model)}."
+
+# --------------------------------------------------------------- memory
+# The kernel caps the in-memory root at half of the RAM, and this stage's own
+# files (about 40 MB) stay in it until the hand-over. Refuse clearly here
+# instead of failing half-way with "no space left on device".
+# (statfs, not df: busybox df finds no mount table entry for the initramfs.)
+# Since kernel 7.0 the in-memory root is sized from the memory free at the
+# moment it is mounted, very early, when a large part (about 480 of 1536 MB)
+# is still held back; it got 544 MB instead of 740. Sizing it again now gives
+# the half of all memory that it had before.
+mount -o remount,size=50% / 2>/dev/null
+read -r bs blocks free bavail <<EOF
+$(stat -f -c '%S %b %f %a' / 2>/dev/null)
+EOF
+used=$(( (${blocks:-0} - ${free:-0}) * ${bs:-0} / 1024 ))
+avail=$(( ${bavail:-0} * ${bs:-0} / 1024 ))
+# What must still fit: the unpacked system and 16 MB to spare. This stage's
+# own files are in "used" and so already out of "avail" (until 2026-12-06
+# they were counted a second time here: with the firmware files for
+# physical servers, 10 MB more, a VM of 1024 MB was then refused by 2 MB
+# although the system fits in its half with 37 MB to spare).
+need=$((WANT_KB + 16384))
+too_little_memory() {
+  local mem
+  mem=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
+  say "" \
+    "hcimig: THIS MACHINE HAS TOO LITTLE MEMORY: $mem MB." \
+    "  The system runs entirely from memory and needs at least $(( ((need + used) * 2 + 71680) / 1024 )) MB." \
+    "  Give the VM more memory (2 GB or more is recommended) and start it again." \
+    "  A rescue shell is open on this screen (type 'reboot -f' to restart)." ""
+  umount "$M" 2>/dev/null
+  stay_in_rescue
+}
+[ "$avail" -gt 0 ] && [ "$avail" -lt "$need" ] && too_little_memory
+
+# --------------------------------------------------------------- unpacking
+# Read the archive once: tee hands the same bytes to the checksum and to the
+# decompressor, which unpacks straight over this stage's root (it is already
+# the in-memory root the kernel made). zstd also checks its own frame
+# checksum, and cpio stops on a short archive, so a bad read cannot pass
+# silently.
+unpack() {
+  local f=$M/$ARCHIVE size pos pid mb all
+  rm -f "$T"/rc.* "$T/fifo" "$T/sum" "$T/cpio.err"
+  size=$(stat -c %s "$f" 2>/dev/null)
+  if [ "$size" != "$WANT_SIZE" ]; then
+    say "hcimig: the system archive on $DEV has the wrong size (${size:-unreadable} bytes, expected $WANT_SIZE)."
+    return 1
+  fi
+  mkfifo "$T/fifo"
+  sha256sum < "$T/fifo" > "$T/sum" &
+  {
+    { tee "$T/fifo" < "$f"; echo $? > "$T/rc.read"; } |
+    { "$S/lib/ld-linux-x86-64.so.2" --library-path "$S/lib" "$S/bin/zstd" -dcq; echo $? > "$T/rc.zstd"; } |
+    { cd / && cpio -idmu 2> "$T/cpio.err"; echo $? > "$T/rc.cpio"; }
+  } &
+  all=$((size / 1048576))
+  while [ ! -e "$T/rc.cpio" ]; do
+    pid=$(pidof tee)
+    pos=$(awk '/^pos:/{print $2}' "/proc/${pid%% *}/fdinfo/0" 2>/dev/null)
+    if [ -n "$pos" ]; then
+      mb=$((pos / 1048576))
+      say "hcimig: loading the system into memory: $mb of $all MB ($((pos * 100 / size))%)"
+    fi
+    sleep 1
+  done
+  wait
+  # The first failure is the cause: a reader whose consumer stopped fails too.
+  # A full root also leaves these status files empty, so look at the root.
+  if grep -q 'No space left' "$T/cpio.err" 2>/dev/null || [ "$(stat -f -c %a /)" -lt 256 ]; then
+    too_little_memory
+  fi
+  if [ "$(cat "$T/rc.zstd")" != 0 ]; then say "hcimig: the system archive on $DEV is damaged (it does not decompress)."; return 1; fi
+  if [ "$(cat "$T/rc.cpio")" != 0 ]; then
+    say "hcimig: unpacking the system archive failed: $(grep -v '^[0-9]* blocks' "$T/cpio.err" | tail -2 | tr '\n' ' ')"
+    return 1
+  fi
+  if [ "$(cat "$T/rc.read")" != 0 ]; then say "hcimig: reading the system archive from $DEV failed."; return 1; fi
+  if [ "$(cut -d' ' -f1 "$T/sum")" != "$WANT_SUM" ]; then
+    say "hcimig: the system archive on $DEV is damaged (checksum mismatch)."
+    return 1
+  fi
+  say "hcimig: loaded $all MB, checksum correct."
+  return 0
+}
+
+if ! unpack; then
+  # Read errors on CDs are often passing; read once more from the device
+  # itself, not from what the kernel cached.
+  say "hcimig: reading it once more..."
+  sync; echo 3 > /proc/sys/vm/drop_caches
+  if ! unpack; then
+    say "" \
+      "hcimig: THE SYSTEM ARCHIVE ON THE BOOT MEDIUM ($DEV) CANNOT BE READ CORRECTLY." \
+      "  The CD or ISO file is damaged or was copied incompletely." \
+      "  What to do:" \
+      "  - Copy the ISO again (compare its size with the original) and start again." \
+      "  - A physical CD may have a read error: try another drive, or write the ISO" \
+      "    to a USB stick. (The compatibility start reads the same file: it does not" \
+      "    help with a damaged copy.)" \
+      "" \
+      "  A rescue shell is open on this screen (type 'reboot -f' to restart)." ""
+    umount "$M" 2>/dev/null
+    stay_in_rescue
+  fi
+fi
+
+# --------------------------------------------------------------- hardware pack
+# Firmware files for the disk controllers and network cards of physical
+# servers (boot/hardware.img, about 10 MB). A VM needs none of it, and what
+# is unpacked here stays in memory: so it is loaded only on a physical
+# machine (the processor does not say that a hypervisor runs it), or when
+# the kernel command line says hcimig.hardware=1 (the boot menu's entry for
+# a physical server); hcimig.hardware=0 never loads it. It is an extra:
+# when it cannot be loaded the start goes on and says so.
+hardware_pack() {
+  local want=auto f=$M/boot/hardware.img hsize hsum hkb arg sum
+  for arg in $(cat /proc/cmdline); do
+    case "$arg" in hcimig.hardware=1) want=yes ;; hcimig.hardware=0) want=no ;; esac
+  done
+  [ "$want" = no ] && return
+  if [ "$want" = auto ]; then
+    grep -q '^flags.* hypervisor' /proc/cpuinfo 2>/dev/null && return   # a VM
+    say "hcimig: this is a physical machine: loading the firmware for its controllers and network cards."
+  else
+    say "hcimig: loading the firmware for physical servers, as chosen."
+  fi
+  hsize=; hsum=; hkb=
+  [ -f "$S/expect-hardware" ] && read -r hsize hsum hkb < "$S/expect-hardware"
+  if [ ! -f "$f" ] || [ -z "${hkb:-}" ]; then
+    say "hcimig: the hardware pack is not on this medium; going on without it."; return
+  fi
+  if [ "$(( $(stat -f -c %a /) * $(stat -f -c %S /) / 1024 ))" -lt $((hkb + 16384)) ]; then
+    say "hcimig: too little memory for the hardware pack ($((hkb / 1024)) MB); going on without it." \
+        "  A network card that needs firmware may not come up: give the machine more memory."
+    return
+  fi
+  sum=$(sha256sum < "$f" | cut -d' ' -f1)
+  if [ "$(stat -c %s "$f")" != "$hsize" ] || [ "$sum" != "$hsum" ]; then
+    say "hcimig: the hardware pack on $DEV is damaged; going on without it."; return
+  fi
+  if "$S/lib/ld-linux-x86-64.so.2" --library-path "$S/lib" "$S/bin/zstd" -dcq < "$f" | (cd / && cpio -idmu 2>/dev/null); then
+    say "hcimig: hardware pack loaded ($((hkb / 1024)) MB)."
+  else
+    say "hcimig: the hardware pack could not be unpacked; going on without it."
+  fi
+}
+hardware_pack
+
+# --------------------------------------------------------------- hand over
+# Release the medium (the CD can be detached now) and the cache of what was
+# read, remove this stage, and start systemd as the kernel would have: same
+# PID 1, same environment, same arguments.
+umount "$M"
+sync; echo 3 > /proc/sys/vm/drop_caches
+say "hcimig: starting the system."
+cd /
+xargs rm -f < "$S/modules.list"
+rm -rf "$S"
+exec /usr/bin/env -u PATH -u PWD -u OLDPWD -u SHLVL /init "$@"

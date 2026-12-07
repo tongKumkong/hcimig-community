@@ -1,0 +1,1078 @@
+package manager
+
+import (
+	"bytes"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"hcimig/internal/inventory"
+	"hcimig/internal/proto"
+	"hcimig/internal/trace"
+)
+
+type parked struct {
+	pc   *proto.Conn
+	when time.Time
+}
+
+// Prepare loads the certificate so ManagerURL is valid without serving.
+func (m *Manager) Prepare() error {
+	cert, fp, err := proto.LoadOrCreateCert(m.cfg.DataDir)
+	if err == nil {
+		m.setCert(cert, fp)
+	}
+	return err
+}
+
+// Run serves the web console, the node API and the relay until it fails.
+func (m *Manager) Run() error {
+	cert, fp, err := proto.LoadOrCreateCert(m.cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	m.setCert(cert, fp)
+	rl, err := tls.Listen("tcp", fmt.Sprintf(":%d", m.cfg.RelayPort), proto.ServerTLS(cert))
+	if err != nil {
+		return fmt.Errorf("relay port: %v", err)
+	}
+	go func() {
+		for {
+			c, err := rl.Accept()
+			if err != nil {
+				return
+			}
+			go m.relayConn(c, "raw", m.authTimeout)
+		}
+	}()
+	go m.Scheduler()
+	go m.watchReset(make(chan struct{}))
+	m.applyWAN()
+
+	// The admin listener: the console certificate for browsers when one is
+	// set, the built-in one for every hcimig program (consolecert.go).
+	srv := &http.Server{Addr: fmt.Sprintf(":%d", m.cfg.HTTPPort), Handler: m.Handler(), TLSConfig: m.AdminTLS(),
+		ReadHeaderTimeout: 20 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10,
+		ErrorLog: log.New(&adminErrLog{m: m}, "", 0)}
+	m.logf("console  https://%s:%d   (certificate sha256 %s)", m.advertise(), m.cfg.HTTPPort, fp)
+	m.logf("relay    %s", m.relayAddr())
+	return srv.ListenAndServeTLS("", "")
+}
+
+// setCert remembers the certificate (for the public listener and the pinned
+// download commands).
+func (m *Manager) setCert(cert tls.Certificate, fp string) {
+	m.mu.Lock()
+	m.fp, m.cert = fp, &cert
+	if len(cert.Certificate) > 0 {
+		m.spki = spkiOf(cert.Certificate[0])
+	}
+	m.syncImagePublic()
+	m.mu.Unlock()
+	m.ccMu.Lock()
+	m.builtin = &cert
+	m.ccMu.Unlock()
+}
+
+// Handler is the console, the admin API, the node API and the downloads.
+func (m *Manager) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", m.hUI)
+	mux.HandleFunc("/api/login", m.hLogin)
+	mux.HandleFunc("/api/auth", m.hAuth)
+	mux.HandleFunc("/api/setup", m.hSetup)
+	mux.HandleFunc("/api/logout", m.admin(m.hLogout))
+	mux.HandleFunc("/api/password", m.admin(m.hPassword))
+	mux.HandleFunc("/api/tls", m.admin(m.hTLS))
+	mux.HandleFunc("/api/state", m.admin(m.hState))
+	mux.HandleFunc("/api/events", m.admin(m.hEvents))
+	mux.HandleFunc("/api/jobs", m.admin(m.hJobs))
+	mux.HandleFunc("/api/jobs/", m.admin(m.hJobAction))
+	mux.HandleFunc("/api/destinations", m.admin(m.hDestinations))
+	mux.HandleFunc("/api/destinations/", m.admin(m.hDestination))
+	mux.HandleFunc("/api/nodes/", m.admin(m.hNodeDelete))
+	mux.HandleFunc("/api/nodes", m.admin(m.hNodes))
+	mux.HandleFunc("/api/enroll", m.admin(m.hEnrollInfo))
+	mux.HandleFunc("/api/enroll/renew", m.admin(m.hEnrollRenew))
+	mux.HandleFunc("/api/connections", m.admin(m.hConnections))
+	mux.HandleFunc("/api/me", m.admin(m.hMe))
+	mux.HandleFunc("/api/me/password", m.admin(m.hMePassword))
+	mux.HandleFunc("/api/capabilities", m.admin(m.hCapabilities))
+	mux.HandleFunc("/api/manager/network", m.admin(m.hNetwork))
+	mux.HandleFunc("/api/manager/network/confirm", m.admin(m.hNetwork))
+	mux.HandleFunc("/api/accounts", m.admin(m.hAccounts))
+	mux.HandleFunc("/api/accounts/", m.admin(m.hAccounts))
+	mux.HandleFunc("/api/archive", m.admin(m.hArchive))
+	mux.HandleFunc("/api/archive/run", m.admin(m.hArchive))
+	mux.HandleFunc("/api/backup", m.admin(m.hBackup))
+	mux.HandleFunc("/api/restore", m.admin(m.hRestore))
+	mux.HandleFunc("/api/connections/", m.admin(m.hConnection))
+	mux.HandleFunc("/api/wan", m.admin(m.hWAN))
+	mux.HandleFunc("/api/manager", m.admin(m.hManager))
+	mux.HandleFunc("/api/audit", m.admin(m.hAudit))
+	mux.HandleFunc("/api/machines", m.admin(m.hMachines))
+	mux.HandleFunc("/api/machines/act", m.admin(m.hMachinesAct))
+	mux.HandleFunc("/api/machines/act/", m.admin(m.hActOp))
+	mux.HandleFunc("/api/mappings", m.admin(m.hMappings))
+	mux.HandleFunc("/api/waves", m.admin(m.hWaves))
+	mux.HandleFunc("/api/waves/", m.admin(m.hWaves))
+	mux.HandleFunc("/api/mappings/resolve", m.admin(m.hResolve))
+	mux.HandleFunc("/api/jobs/batch", m.admin(m.hBatch))
+	mux.HandleFunc("/api/jobs/batch/", m.admin(m.hBatch))
+	mux.HandleFunc("/api/summary", m.admin(m.hSummary))
+	mux.HandleFunc("/api/options", m.admin(m.hOptions))
+	mux.HandleFunc("/api/wan/codes", m.admin(m.hWANCodes))
+	mux.HandleFunc("/api/wan/codes/", m.admin(m.hWANCodes))
+	mux.HandleFunc("/api/node/register", m.hRegisterOn(false))
+	mux.HandleFunc("/api/tools-report", m.hToolsReport)
+	mux.HandleFunc("/api/node/child-code", m.hChildCode)
+	mux.HandleFunc("/api/node/poll", m.hPoll)
+	mux.HandleFunc("/api/node/report", m.hReport)
+	mux.HandleFunc("/api/node/install", m.hNodeInstall)
+	mux.HandleFunc("/api/node/logs", m.hNodeLogs)
+	mux.HandleFunc("/api/node/role", m.hRoleOn(false))
+	mux.HandleFunc("/dl/site.iso", m.admin(m.hSiteISO))
+	mux.HandleFunc("/dl/auto", m.hAutoDownload)
+	mux.HandleFunc("/dl/", m.hDownload)
+	mux.HandleFunc("/api/bundle", m.admin(m.hManagerBundle))
+	mux.HandleFunc("/api/migration-report", m.admin(m.hMigrationReport))
+	mux.HandleFunc("/api/report-settings", m.admin(m.hReportSettings))
+	return withNow(mux)
+}
+
+// ---------------------------------------------------------------------------
+// Relay: a receiver parks a connection here; a sender for the same job is
+// spliced onto it. Both authenticate to the manager with the job token.
+
+func (m *Manager) relayConn(c net.Conn, via string, hsTimeout time.Duration) {
+	pc := proto.NewConn(c)
+	role, job, err := proto.ServerHandshakeWithin(pc, m.fp, func(role, job string) (string, bool) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		j := m.Jobs[job]
+		if j == nil {
+			return "", false
+		}
+		return j.Token, true
+	}, hsTimeout)
+	if err != nil {
+		f := trace.F{"remote": c.RemoteAddr().String(), "via": via}
+		if via == "public" {
+			m.refuse(c.RemoteAddr().String(), "relay-handshake", fmt.Sprintf("relay: refused a connection from %s: %v", c.RemoteAddr(), err), f)
+		} else {
+			m.tr.Event(trace.Warn, "relay", fmt.Sprintf("relay: refused a connection from %s: %v", c.RemoteAddr(), err), f)
+		}
+		c.Close()
+		return
+	}
+	lt := m.tr.With(job, m.passOf(job))
+	if role == proto.RoleReceiver {
+		m.mu.Lock()
+		if old := m.parked[job]; old != nil {
+			old.pc.Close()
+		}
+		m.parked[job] = &parked{pc: pc, when: time.Now()}
+		m.mu.Unlock()
+		lt.Event(trace.Debug, "relay", fmt.Sprintf("relay: destination VM %s is waiting for a sender", c.RemoteAddr()), trace.F{"receiver_addr": c.RemoteAddr().String(), "via": via})
+		return // the connection stays open, owned by the parked map
+	}
+	var r *parked
+	for i := 0; i < 40 && r == nil; i++ {
+		m.mu.Lock()
+		if r = m.parked[job]; r != nil {
+			delete(m.parked, job)
+		}
+		m.mu.Unlock()
+		if r == nil {
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+	if r == nil {
+		lt.Event(trace.Warn, "relay", fmt.Sprintf("relay: sender %s arrived but no destination VM was waiting for 20 s; is it booted and online?", c.RemoteAddr()),
+			trace.F{"sender_addr": c.RemoteAddr().String(), "via": via})
+		c.Close()
+		return
+	}
+	sp := lt.Step("relay", trace.F{"sender_addr": c.RemoteAddr().String(), "receiver_addr": r.pc.RemoteAddr().String(), "via": via})
+	m.logf("relay: job %s sender %s <-> receiver %s", job, c.RemoteAddr(), r.pc.RemoteAddr())
+	fwd, back, why := splice(pc, r.pc, relayIdle)
+	sp.Set("bytes_to_receiver", fwd)
+	sp.Set("bytes_to_sender", back)
+	sp.Set("ended_by", why)
+	sp.EndMsg(nil, fmt.Sprintf("relay session closed after %s (%s): %s to the destination VM, %s back", sp.Elapsed().Round(time.Second), why, humanBytes(fwd), humanBytes(back)))
+}
+
+// relayIdle: a relay pair with no byte in either direction for this long is
+// closed (the ends ping every 15 s; older ends may be silent while the guest
+// is adapted, hence the margin).
+var relayIdle = 15 * time.Minute
+
+// splice copies both ways until either side ends, then closes both at once.
+// It returns the bytes each way and which side ended first.
+func splice(snd, rcv *proto.Conn, idle time.Duration) (fwd, back int64, why string) {
+	type res struct {
+		n   int64
+		dir string
+	}
+	done := make(chan res, 2)
+	var last int64 = time.Now().UnixNano()
+	cp := func(dst net.Conn, src io.Reader, dir string) {
+		var n int64
+		buf := make([]byte, 64<<10)
+		for {
+			k, err := src.Read(buf)
+			if k > 0 {
+				atomic.StoreInt64(&last, time.Now().UnixNano())
+				if _, werr := dst.Write(buf[:k]); werr != nil {
+					break
+				}
+				n += int64(k)
+			}
+			if err != nil {
+				break
+			}
+		}
+		done <- res{n, dir}
+	}
+	go cp(rcv.Raw(), snd.Buffered(), "sender")
+	go cp(snd.Raw(), rcv.Buffered(), "receiver")
+	stop := make(chan struct{})
+	go func() {
+		t := time.NewTicker(idle / 10)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				if time.Since(time.Unix(0, atomic.LoadInt64(&last))) > idle {
+					snd.Raw().Close()
+					rcv.Raw().Close()
+					return
+				}
+			}
+		}
+	}()
+	first := <-done
+	snd.Raw().Close()
+	rcv.Raw().Close()
+	second := <-done
+	close(stop)
+	for _, r := range []res{first, second} {
+		if r.dir == "sender" {
+			fwd = r.n
+		} else {
+			back = r.n
+		}
+	}
+	why = "the " + first.dir + " side closed"
+	return
+}
+
+// reapParked closes receivers that waited at the relay longer than maxPark
+// (a half-open pair is bounded; a live receiver simply parks again). m.mu held.
+func (m *Manager) reapParked() {
+	for job, p := range m.parked {
+		if time.Since(p.when) > m.maxPark {
+			p.pc.Close()
+			delete(m.parked, job)
+			m.tr.With(job, 0).Event(trace.Debug, "relay", fmt.Sprintf("relay: destination VM %s waited %s without a sender; closed (it parks again)", p.pc.RemoteAddr(), m.maxPark),
+				trace.F{"receiver_addr": p.pc.RemoteAddr().String()})
+		}
+	}
+}
+
+// passOf returns the current pass number of a job (0 if unknown).
+func (m *Manager) passOf(job string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if j := m.Jobs[job]; j != nil {
+		return j.PassNo
+	}
+	return 0
+}
+
+// ---------------------------------------------------------------------------
+// HTTP helpers
+
+func writeJSON(w http.ResponseWriter, code int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+func fail(w http.ResponseWriter, code int, err error) {
+	writeJSON(w, code, map[string]string{"error": err.Error()})
+}
+
+// lockedJSON encodes v while m.mu is held: v may point into the live state,
+// which must not be read after the lock is let go.
+func lockedJSON(v interface{}) json.RawMessage {
+	b, _ := json.Marshal(v)
+	return b
+}
+
+func eq(a, b string) bool { return a != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
+
+// isAdmin: a browser session (auth.go), or the admin token as a Bearer
+// token (hcimig ctl, scripts).
+func (m *Manager) isAdmin(r *http.Request) bool {
+	if m.validSession(sessionOf(r)) {
+		return true
+	}
+	a := r.Header.Get("Authorization")
+	return strings.HasPrefix(a, "Bearer ") && eq(strings.TrimPrefix(a, "Bearer "), m.Admin)
+}
+
+// statusWriter remembers the status code for the access log.
+type statusWriter struct {
+	http.ResponseWriter
+	code int
+	n    int64
+	// errBody: the start of a refused call's answer ({"error": "..."}),
+	// for the audit record.
+	errBody []byte
+}
+
+func (s *statusWriter) WriteHeader(c int) { s.code = c; s.ResponseWriter.WriteHeader(c) }
+func (s *statusWriter) Write(b []byte) (int, error) {
+	if s.code == 0 {
+		s.code = 200
+	}
+	if room := 2048 - len(s.errBody); s.code >= 400 && room > 0 {
+		k := len(b)
+		if k > room {
+			k = room
+		}
+		s.errBody = append(s.errBody, b[:k]...)
+	}
+	n, err := s.ResponseWriter.Write(b)
+	s.n += int64(n)
+	return n, err
+}
+func (s *statusWriter) Flush() {
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// accessLog records an admin API request: method, path (no query values),
+// status, duration, remote address. Never tokens or bodies. Requests that
+// change something are info (who/what/when); reads are debug.
+func (m *Manager) accessLog(r *http.Request, code int, n int64, d time.Duration) {
+	if code == 0 {
+		code = 200
+	}
+	lvl := trace.Debug
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		lvl = trace.Info
+	}
+	if code >= 400 {
+		lvl = trace.Warn
+	}
+	q := []string{}
+	for k := range r.URL.Query() {
+		q = append(q, k)
+	}
+	f := trace.F{"method": r.Method, "path": r.URL.Path, "status": code, "dur_ms": d.Milliseconds(), "remote": r.RemoteAddr, "bytes": n}
+	if len(q) > 0 {
+		f["query_keys"] = q
+	}
+	if a := r.URL.Query().Get("arg"); a != "" && strings.HasPrefix(r.URL.Path, "/api/jobs/") {
+		f["arg"] = a
+	}
+	lt := m.tr
+	// State-changing requests on a job also go to the job's trail.
+	if lvl != trace.Debug && strings.HasPrefix(r.URL.Path, "/api/jobs/") {
+		if p := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/jobs/"), "/"); len(p) == 2 {
+			lt = m.tr.With(p[0], m.passOf(p[0]))
+		}
+	}
+	// Who: the account that signed in (round 10: it said "admin" for all);
+	// "unknown" before sign-in.
+	who := "unknown"
+	if ri := reqOf(r); ri != nil && ri.actor != "" {
+		who = ri.actor
+	}
+	f["actor"] = who
+	lt.Log(trace.Event{Level: lvl, Step: "api", Msg: fmt.Sprintf("%s %s %s -> %d (%dms) from %s", who, r.Method, r.URL.Path, code, d.Milliseconds(), r.RemoteAddr), F: f})
+}
+
+func (m *Manager) admin(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		ri := m.whoami(r)
+		if ri == nil {
+			m.accessLog(r, http.StatusUnauthorized, 0, time.Since(start))
+			fail(w, http.StatusUnauthorized, errors.New("sign in with the admin token"))
+			return
+		}
+		r = withReq(r, ri)
+		if err := m.allowed(ri, r); err != nil {
+			code := http.StatusForbidden
+			if err == errNotFound {
+				code = http.StatusNotFound
+			}
+			if r.Method != http.MethodGet {
+				m.auditResult(r, "refused", r.URL.Path, err.Error(), trace.F{"method": r.Method})
+			}
+			m.accessLog(r, code, 0, time.Since(start))
+			fail(w, code, err)
+			return
+		}
+		// Changes must come from our own page or an API client, not from a
+		// form on another site.
+		if r.Method != http.MethodGet && r.Header.Get("X-Hcimig") == "" {
+			m.accessLog(r, http.StatusForbidden, 0, time.Since(start))
+			fail(w, http.StatusForbidden, errors.New("missing X-Hcimig header"))
+			return
+		}
+		sw := &statusWriter{ResponseWriter: w}
+		h(sw, r)
+		if r.Method != http.MethodGet && !ri.audited {
+			// Every change is in the audit record, also those whose
+			// handler writes none: named for what it is, with its answer
+			// (never the body). auditnames.go.
+			m.auditFallback(r, ri, sw)
+		}
+		if r.URL.Path != "/api/state" && r.URL.Path != "/api/events" || sw.code >= 400 {
+			m.accessLog(r, sw.code, sw.n, time.Since(start))
+		}
+		if r.Method != http.MethodGet {
+			atomic.StoreInt32(&m.mc.stale, 1) // lists show it at once
+			m.nudge()                         // open consoles see the result of a change at once
+		}
+	}
+}
+
+func (m *Manager) hState(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	b := m.view(stateOpts{slim: q.Get("slim") == "1", noJobs: q.Get("jobs") == "0", ids: splitIDs(q.Get("ids"))})
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(b)
+	w.Write([]byte("\n"))
+}
+
+func (m *Manager) hJobs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		fail(w, 405, errors.New("POST"))
+		return
+	}
+	var j Job
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&j); err != nil {
+		fail(w, 400, err)
+		return
+	}
+	nj, err := m.CreateJob(&Job{Name: j.Name, SourceNode: j.SourceNode, Disks: j.Disks, RaidAsIs: j.RaidAsIs, Destination: j.Destination, Params: j.Params,
+		Path: j.Path, IntervalMin: j.IntervalMin, KeepMAC: j.KeepMAC, Freeze: j.Freeze, ShutdownSrc: j.ShutdownSrc, SourceAfter: j.SourceAfter, StartDest: j.StartDest,
+		LimitMbps: j.LimitMbps, NoCompress: j.NoCompress, KeepAgent: j.KeepAgent, AutoStart: j.AutoStart, Target: j.Target, Wave: j.Wave,
+		acct: acctOf(r), Account: actorAccount(r), zone: reqZone(r)})
+	if err != nil {
+		m.auditResult(r, "job.create", j.SourceNode, err.Error(), trace.F{"destination": j.Destination})
+		fail(w, 400, err)
+		return
+	}
+	m.audit(r, "job.create", nj.ID, trace.F{"source_node": nj.SourceNode, "destination": nj.Destination, "name": nj.Name, "target": nj.Target, "wave": nj.Wave})
+	m.Flush() // a person's order is on disk before it is confirmed
+	// What was said at creation (the pre-check's notes, "this source was
+	// migrated before") goes back with the id: the command line prints it
+	// (on release 72 it printed the id only: the lines were not in the answer).
+	m.mu.Lock()
+	said := append([]string(nil), nj.Log...)
+	m.mu.Unlock()
+	writeJSON(w, 200, map[string]interface{}{"id": nj.ID, "log": said})
+}
+
+// jobNodes: the source and the receiver of a job. m.mu held.
+func (m *Manager) jobNodes(j *Job) []jobNodeRow {
+	out := []jobNodeRow{}
+	for _, id := range []string{j.SourceNode, j.Receiver} {
+		if n := m.Nodes[id]; id != "" && n != nil {
+			out = append(out, jobNodeRow{nodeRow: nodeRowOf(n), IPs: n.IPs, MACs: n.MACs, Machine: n.Machine, Status: n.Status})
+		}
+	}
+	return out
+}
+
+// jobNodeRow: a job's own node in GET /api/jobs/{id}: the /api/nodes row
+// plus what the machine page shows of it (addresses, inventory, status).
+type jobNodeRow struct {
+	nodeRow
+	IPs     []string           `json:"ips,omitempty"`
+	MACs    []string           `json:"macs,omitempty"`
+	Machine *inventory.Machine `json:"machine,omitempty"`
+	Status  json.RawMessage    `json:"status,omitempty"`
+}
+
+func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/jobs/"), "/")
+	if len(parts) == 2 && parts[1] == "target" {
+		m.hJobTarget(w, r, parts[0])
+		return
+	}
+	if len(parts) == 2 && parts[1] == "cutover-check" && r.Method == http.MethodGet {
+		m.hCutoverCheck(w, r, parts[0])
+		return
+	}
+	if len(parts) == 1 && r.Method == http.MethodGet {
+		// One job, whole (with its log and passes), without the state.
+		m.mu.Lock()
+		m.applyJobNotes()
+		j := m.Jobs[parts[0]]
+		var b json.RawMessage
+		if j != nil {
+			// Not its token: only its nodes use it, and they get it in
+			// their commands.
+			// The fields /api/state adds to a job, so the machine page
+			// needs only this call.
+			fs := ""
+			if j.State == "failed" {
+				fs = j.FailedStep
+			}
+			b = lockedJSON(struct {
+				*Job
+				Token      string           `json:"token,omitempty"`
+				FailedStep string           `json:"failed_step,omitempty"`
+				Adapting   bool             `json:"adapting,omitempty"`
+				Forecast   *CutoverForecast `json:"cutover_forecast,omitempty"`
+				Log        []string         `json:"log,omitempty"` // the whole log (the job keeps its end)
+				passSummary
+				// Nodes: the job's source and new VM as GET /api/nodes
+				// lists them, so the machine page needs no other call.
+				Nodes []jobNodeRow `json:"nodes"`
+			}{Job: j, FailedStep: fs, Adapting: m.adapting(j), Forecast: m.forecastFor(j), Log: m.fullLog(j), passSummary: summarizePasses(j), Nodes: m.jobNodes(j)})
+		}
+		m.mu.Unlock()
+		if j == nil {
+			fail(w, 404, errors.New("no such job"))
+			return
+		}
+		writeJSON(w, 200, b)
+		return
+	}
+	if len(parts) == 2 && r.Method == http.MethodGet {
+		switch parts[1] {
+		case "trail":
+			m.hTrail(w, r, parts[0])
+			return
+		case "bundle":
+			m.hBundle(w, r, parts[0])
+			return
+		case "vm-state":
+			m.hVMState(w, parts[0])
+			return
+		}
+	}
+	if len(parts) != 2 || r.Method != http.MethodPost {
+		fail(w, 400, errors.New("POST /api/jobs/<id>/<action>"))
+		return
+	}
+	if parts[1] == "change-record" {
+		if err := trustedAdminOnly(acctOf(r), r.URL.Query().Get("arg")); err != nil {
+			fail(w, 403, err)
+			return
+		}
+	}
+	if a := acctOf(r); a != nil && a.Role != RoleAdmin && parts[1] == "set-wave" && r.URL.Query().Get("arg") != "" && !listHas(a.Scope.Waves, r.URL.Query().Get("arg")) {
+		fail(w, 403, fmt.Errorf("your account %s may not use wave %s", a.Name, r.URL.Query().Get("arg"))) // as /api/machines/act
+		return
+	}
+	if a := acctOf(r); a != nil && a.Role != RoleAdmin && parts[1] == "bind" {
+		// A new VM of a machine outside the account's scope is not named
+		// to it (Action's refusal would say whose it is).
+		m.mu.Lock()
+		var o *Job
+		if n := m.Nodes[r.URL.Query().Get("arg")]; n != nil {
+			o = m.receiverOwner(n)
+		}
+		hidden := o != nil && !m.seesJob(a, o)
+		m.mu.Unlock()
+		if hidden {
+			fail(w, 403, fmt.Errorf("your account %s may not use that new VM: it belongs to a machine outside your scope", a.Name))
+			return
+		}
+	}
+	err := m.Action(parts[0], parts[1], r.URL.Query().Get("arg"))
+	m.Flush() // a person's order (and what it changed) is on disk before the answer
+	res := ""
+	if err != nil {
+		res = err.Error()
+	}
+	m.auditResult(r, "job."+parts[1], parts[0], res, trace.F{"arg": r.URL.Query().Get("arg")})
+	if err != nil {
+		code := 400
+		if errors.Is(err, errNoSuchJob) {
+			code = 404 // removed already (another page, a batch, another person)
+		}
+		fail(w, code, err)
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+func humanBytes(n int64) string {
+	const u = "KMGTP"
+	f := float64(n)
+	if f < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	i := -1
+	for f >= 1024 && i < len(u)-1 {
+		f /= 1024
+		i++
+	}
+	return fmt.Sprintf("%.1f %ciB", f, u[i])
+}
+
+func (m *Manager) hDestinations(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		// Every destination with its whole last check (the shell has the
+		// verdict only).
+		type destView struct {
+			*Destination
+			Checking bool `json:"checking,omitempty"`
+		}
+		m.mu.Lock()
+		out := []destView{}
+		for _, d := range sortedDests(m.Dests) {
+			out = append(out, destView{Destination: d, Checking: d.checking})
+		}
+		b := lockedJSON(map[string]interface{}{"destinations": out})
+		m.mu.Unlock()
+		writeJSON(w, 200, b)
+		return
+	}
+	if r.Method != http.MethodPost {
+		fail(w, 405, errors.New("POST"))
+		return
+	}
+	var d Destination
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&d); err != nil || d.Name == "" || d.Driver == "" {
+		fail(w, 400, errors.New("name and driver are required"))
+		return
+	}
+	{
+		// For the audit record, also when the change is refused below.
+		m.mu.Lock()
+		action := "destination.add"
+		if m.Dests[d.Name] != nil {
+			action = "destination.change"
+		}
+		m.mu.Unlock()
+		m.auditAs(r, action, d.Name, trace.F{"driver": d.Driver})
+	}
+	for k := range d.Params {
+		// Secrets are referenced by environment variable name, never stored.
+		if lk := strings.ToLower(k); (strings.Contains(lk, "pass") || strings.Contains(lk, "secret") || lk == "sk") && !strings.HasSuffix(lk, "_env") {
+			fail(w, 400, fmt.Errorf("do not store secrets here: give the NAME of an environment variable in %q_env instead", k))
+			return
+		}
+	}
+	d.Check, d.Image = nil, nil // the client does not set these: the check below does
+	m.mu.Lock()
+	// The audit record: added or changed, and which settings differ (their
+	// names: the values are in the destination itself).
+	if was := m.Dests[d.Name]; was == nil {
+		m.auditAs(r, "destination.add", d.Name, trace.F{"driver": d.Driver})
+	} else {
+		var changed []string
+		for k, v := range d.Params {
+			if was.Params[k] != v {
+				changed = append(changed, k)
+			}
+		}
+		for k := range was.Params {
+			if _, ok := d.Params[k]; !ok {
+				changed = append(changed, k)
+			}
+		}
+		sort.Strings(changed)
+		f := trace.F{"driver": d.Driver, "changed": changed}
+		if was.Driver != d.Driver {
+			f["driver_was"] = was.Driver
+		}
+		m.auditAs(r, "destination.change", d.Name, f)
+	}
+	m.Dests[d.Name] = &d
+	m.save()
+	m.mu.Unlock()
+	m.Flush()
+	checking := false
+	if d.Driver == "hci" {
+		// The HCI is checked with exactly these settings, and the boot
+		// image is put on the datastore, in the background.
+		m.checkDestinationLater(d.Name)
+		checking = true
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true, "checking": checking})
+}
+
+func (m *Manager) hNodeDelete(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/api/nodes/")
+	if i := strings.Index(id, "/"); i >= 0 {
+		// POST /api/nodes/<id>/uninstall[?forget=1]
+		if id[i+1:] != "uninstall" || r.Method != http.MethodPost {
+			fail(w, 404, errors.New("POST /api/nodes/<id>/uninstall"))
+			return
+		}
+		cmd, err := m.UninstallNode(id[:i], r.URL.Query().Get("forget") == "1")
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error(), "command": cmd})
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"ok": true})
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := m.Nodes[id]
+	if n != nil && r.Method == http.MethodGet {
+		// GET /api/nodes/<id>: one node whole, as /api/state has it (its
+		// machine: system, size, disks, cards), for a page that shows one
+		// machine when the list it came from was the short one.
+		c := *n
+		c.Secret = ""
+		writeJSON(w, 200, struct {
+			*Node
+			Online           bool   `json:"online"`
+			UninstallCommand string `json:"uninstall_command,omitempty"`
+		}{&c, n.online(), ManualCommand(n.AgentFiles)})
+		return
+	}
+	if n == nil || r.Method != http.MethodDelete {
+		fail(w, 404, errors.New("no such node"))
+		return
+	}
+	m.auditAs(r, "node.remove", id, trace.F{"name": n.Name, "kind": n.Kind})
+	if n.JobID != "" && m.Jobs[n.JobID] != nil {
+		fail(w, 400, errors.New("this node belongs to a job; delete the job first"))
+		return
+	}
+	out := map[string]bool{"ok": true}
+	// A VM read through its platform (no agent in it): its reader is
+	// stopped first, or it would report in again and stay listed for after
+	// a restart. Nothing changes on the VM. Not for an HCI source: there
+	// "stop reading" is "Put back", which changes the VM and is asked for
+	// on its own.
+	if c := m.Conns[n.Conn]; c != nil && c.Kind != "hci" && n.VMRef != "" && n.Kind != "receiver" {
+		ref := n.VMRef
+		m.mu.Unlock()
+		err := m.detachVM(c, ref)
+		m.mu.Lock()
+		out["reader_stopped"] = err == nil
+		if n = m.Nodes[id]; n == nil {
+			writeJSON(w, 200, out) // gone meanwhile
+			return
+		}
+		if n.JobID != "" && m.Jobs[n.JobID] != nil {
+			fail(w, 400, errors.New("this node belongs to a job; delete the job first"))
+			return
+		}
+	}
+	delete(m.Nodes, id)
+	m.save()
+	writeJSON(w, 200, out)
+}
+
+// hEnrollInfo: GET /api/enroll[?valid=24h|7d|30d] — the commands under Add
+// a machine. They carry an install code made for the caller (credentials.go):
+// the account's current one when it is still good for at least half its
+// life, else a new one. Never the new VMs' key or any permanent secret.
+func (m *Manager) hEnrollInfo(w http.ResponseWriter, r *http.Request) {
+	base := fmt.Sprintf("https://%s:%d", m.advertise(), m.cfg.HTTPPort)
+	valid := r.URL.Query().Get("valid")
+	if valid == "" {
+		valid = "24h"
+	}
+	life, ok := installLives[valid]
+	if !ok {
+		fail(w, 400, errors.New("valid: 24h, 7d or 30d"))
+		return
+	}
+	acct := ""
+	if a := acctOf(r); a != nil && a.Role != RoleAdmin {
+		acct = a.Name
+	}
+	m.mu.Lock()
+	code, jc, err := m.installCode(acct, valid, life)
+	if err != nil {
+		m.mu.Unlock()
+		fail(w, 500, err)
+		return
+	}
+	out := map[string]interface{}{"manager_url": m.ManagerURL(), "iso": base + "/dl/site.iso",
+		"install_code": map[string]interface{}{"id": jc.ID, "expires": jc.Expires, "valid": valid, "valid_choices": []string{"24h", "7d", "30d"},
+			"uses": jc.Uses, "account": jc.Account}}
+	m.commandsOut(out, false, code)
+	// A Hyper-V host enrolls only with a code made for one (nodeidentity.go).
+	if c := m.Codes[m.hvCode.id]; c == nil || c.state(m.now()) != "active" {
+		if code, jc, err := m.makeCodeLocked("hyperv", "Hyper-V host (Add a machine)", 24, 1, true); err == nil {
+			m.hvCode.code, m.hvCode.id = code, jc.ID
+		}
+	}
+	if c := m.Codes[m.hvCode.id]; c != nil {
+		out["hyperv"] = m.enrollCommands(false, m.hvCode.code)["hyperv"]
+		out["hyperv_code"] = map[string]interface{}{"id": c.ID, "expires": c.Expires}
+	} else {
+		delete(out, "hyperv")
+	}
+	m.mu.Unlock()
+	writeJSON(w, 200, out)
+}
+
+// installCode: the caller's install code for this life (memory: the code
+// itself is shown, only its hash is kept on disk). m.mu held.
+func (m *Manager) installCode(acct, valid string, life time.Duration) (string, *JoinCode, error) {
+	key := acct + "|" + valid
+	if ic, ok := m.installCodes[key]; ok {
+		// Not the same code again once a cutover ended after it was made:
+		// the new VM of that cutover is taken as a source of its own only
+		// with a command made after it (onwardSource), and the refusal
+		// sends people here for one. On the lab (2026-12-06) this page
+		// went on showing the code from before the cutover, for up to half
+		// its life, so the advice could not be followed. The older code
+		// stays valid for the commands already handed out.
+		if c := m.Codes[ic.id]; c != nil && c.state(m.now()) == "active" && c.Expires.Sub(m.now()) >= life/2 && c.Created.After(m.lastCutoverEnd()) {
+			return ic.code, c, nil
+		}
+	}
+	note := "install command (Add a machine)"
+	if acct != "" {
+		note += " for " + acct
+	}
+	code, c, err := m.makeCodeLocked("agent", note, int(life/time.Hour), 100000, false)
+	if err != nil {
+		return "", nil, err
+	}
+	c.Account = acct
+	if m.installCodes == nil {
+		m.installCodes = map[string]installCode{}
+	}
+	m.installCodes[key] = installCode{code: code, id: c.ID}
+	m.auditNode("", "code.created", c.ID, "", trace.F{"for": "agent", "valid": valid, "account": acct, "expires": c.Expires})
+	return code, c, nil
+}
+
+type installCode struct{ code, id string }
+
+// lastCutoverEnd: when the last copy of the most recent finished migration
+// ended (zero: none finished). m.mu held.
+func (m *Manager) lastCutoverEnd() time.Time {
+	var t time.Time
+	for _, j := range m.Jobs {
+		if j.State == "done" && j.VM != nil {
+			if d := doneAt(j); d.After(t) {
+				t = d
+			}
+		}
+	}
+	return t
+}
+
+// hDownload serves agent binaries and the unconfigured boot image. These are
+// not secret; only plain file names inside the dist directory are served.
+func (m *Manager) hDownload(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(r.URL.Path, "/dl/")
+	if name == "" || strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, ".") {
+		http.NotFound(w, r)
+		return
+	}
+	http.ServeFile(w, r, filepath.Join(m.cfg.DistDir, name))
+}
+
+const slotMarker = "#HCIMIG-CONFIG-SLOT-v1#\n"
+const slotSize = 16360
+
+// SiteISO returns the boot image with this manager's address and enrollment
+// secret written into its config slot, so a VM booted from it reports in by
+// itself. extra adds settings such as a static address ("ip", "gw", "dns").
+func (m *Manager) SiteISO(extra map[string]string) ([]byte, error) {
+	b, err := os.ReadFile(filepath.Join(m.cfg.DistDir, "hcimig-boot.iso"))
+	if err != nil {
+		return nil, fmt.Errorf("base image not found in %s: %v", m.cfg.DistDir, err)
+	}
+	i := bytes.Index(b, []byte(slotMarker))
+	if i < 0 {
+		return nil, errors.New("the base image has no config slot")
+	}
+	js, err := m.slotJSON(extra)
+	if err != nil {
+		return nil, err
+	}
+	copy(b[i+len(slotMarker):i+len(slotMarker)+slotSize], js)
+	return b, nil
+}
+
+func (m *Manager) hSiteISO(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	extra := map[string]string{"ip": q.Get("ip"), "gw": q.Get("gw"), "dns": q.Get("dns"),
+		"nic": q.Get("nic"), "vlan": q.Get("vlan"), "bond": q.Get("bond"), "bond_mode": q.Get("bond_mode")}
+	for k, v := range extra {
+		extra[k] = strings.TrimSpace(v)
+	}
+	// Before a code is made: an image with a setting it cannot use would
+	// start with DHCP on every card, on a machine nobody sits at.
+	if err := checkImageNet(extra); err != nil {
+		fail(w, 400, err)
+		return
+	}
+	// Round 11: what a person downloads never carries the new VMs' key.
+	//   - default (and mode=source): the image for powered-off SOURCE
+	//     machines. It starts as a source by itself and a source only reads
+	//     disks. It carries an agent code valid sourceISOLife, scoped like
+	//     the account that downloads it; an expired one says so on the
+	//     machine's screen.
+	//   - job=<id>: the image for the hand-made new VM of a "manual"
+	//     destination: a one-use code for that job's new VM only.
+	name := "hcimig-source.iso"
+	a := acctOf(r)
+	acct := ""
+	if a != nil && a.Role != RoleAdmin {
+		acct = a.Name
+	}
+	m.mu.Lock()
+	var code string
+	var jc *JoinCode
+	var err error
+	if id := q.Get("job"); id != "" {
+		j := m.Jobs[id]
+		if j == nil || (a != nil && !m.seesJob(a, j)) {
+			m.mu.Unlock()
+			fail(w, 404, errors.New("no such job"))
+			return
+		}
+		code, jc, err = m.makeCodeLocked("receiver", "new VM of "+j.Name, int(jobCodeLife/time.Hour), 1, true)
+		if err == nil {
+			jc.Job = j.ID
+		}
+		extra["mode"], name = "receiver", "hcimig-newvm-"+safeFileName(j.Name)+".iso"
+	} else {
+		code, jc, err = m.makeCodeLocked("source-iso", "source image (download)", int(sourceISOLife/time.Hour), 100000, true)
+		if err == nil {
+			jc.Account = acct
+		}
+		extra["mode"] = "source"
+	}
+	m.mu.Unlock()
+	if err != nil {
+		fail(w, 500, err)
+		return
+	}
+	extra["enroll"] = code
+	w.Header().Set("X-Hcimig-Code-Expires", jc.Expires.UTC().Format(time.RFC3339))
+	w.Header().Set("X-Hcimig-Code-Id", jc.ID)
+	b, err := m.SiteISO(extra)
+	if err != nil {
+		fail(w, 500, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	w.Write(b)
+}
+
+// ---------------------------------------------------------------------------
+// Node API
+
+func nodeAuth(r *http.Request) (id, secret string) {
+	p := strings.SplitN(r.Header.Get("X-Hcimig-Node"), ":", 2)
+	if len(p) != 2 {
+		return "", ""
+	}
+	return p[0], p[1]
+}
+
+// PollWait is how long a long-poll waits for a command: below the idle
+// timeout of NAT devices and proxies (often 30 s or more).
+var PollWait = 20 * time.Second
+
+func (m *Manager) hPoll(w http.ResponseWriter, r *http.Request) {
+	id, secret := nodeAuth(r)
+	var in struct {
+		Status json.RawMessage `json:"status"`
+		// ClockOffMS: how far the node measured its clock behind the
+		// manager's (clock.go).
+		ClockOffMS *int64 `json:"clock_off_ms"`
+		// Machine: an agent's inventory, sent again when it changed
+		// since the agent enrolled (freshinv.go).
+		Machine *inventory.Machine `json:"machine"`
+	}
+	json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in)
+	if in.ClockOffMS != nil {
+		m.noteClock(id, secret, time.Duration(*in.ClockOffMS)*time.Millisecond)
+	}
+	if in.Machine != nil {
+		m.noteMachine(id, secret, in.Machine)
+	}
+	cmds, err := m.poll(id, secret, in.Status, PollWait)
+	if err != nil {
+		fail(w, http.StatusUnauthorized, err)
+		return
+	}
+	writeJSON(w, 200, map[string]interface{}{"commands": cmds})
+}
+
+func (m *Manager) hReport(w http.ResponseWriter, r *http.Request) {
+	id, secret := nodeAuth(r)
+	var rep Report
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&rep); err != nil {
+		fail(w, 400, err)
+		return
+	}
+	if err := m.report(id, secret, &rep); err != nil {
+		fail(w, http.StatusUnauthorized, err)
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// AdminToken is printed once at start-up by the command.
+func (m *Manager) AdminToken() string { return m.Admin }
+
+// InstallCode: an admin's install code for this life (24h, 7d, 30d), as
+// the Add a machine dialog shows it, and when it expires.
+func (m *Manager) InstallCode(valid string) (string, time.Time, error) {
+	life, ok := installLives[valid]
+	if !ok {
+		return "", time.Time{}, errors.New("valid: 24h, 7d or 30d")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	code, jc, err := m.installCode("", valid, life)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return code, jc.Expires, nil
+}
+
+// WriteSlot returns a copy of a boot image with cfg written to its config
+// slot. It is how an ISO is prepared for a role (for example the manager)
+// without rebuilding the image.
+func WriteSlot(iso []byte, cfg map[string]string) ([]byte, error) {
+	i := bytes.Index(iso, []byte(slotMarker))
+	if i < 0 {
+		return nil, errors.New("this file has no hcimig config slot")
+	}
+	js, _ := json.Marshal(cfg)
+	if len(js) > slotSize {
+		return nil, errors.New("configuration too large for the slot")
+	}
+	slot := iso[i+len(slotMarker) : i+len(slotMarker)+slotSize]
+	for k := range slot {
+		slot[k] = ' '
+	}
+	copy(slot, js)
+	return iso, nil
+}

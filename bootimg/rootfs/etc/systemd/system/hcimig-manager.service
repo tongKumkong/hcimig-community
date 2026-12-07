@@ -1,0 +1,14 @@
+[Unit]
+Description=hcimig manager (web console, schedule, relay)
+After=hcimig-config.service network.target
+ConditionPathExists=/run/hcimig/mode.manager
+
+[Service]
+ExecStart=/usr/lib/hcimig/run-manager
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
