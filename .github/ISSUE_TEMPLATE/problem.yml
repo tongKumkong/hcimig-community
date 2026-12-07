@@ -1,0 +1,74 @@
+name: Problem report
+description: A migration, an agent, the boot image or the console did not do what you expected
+labels: ["problem"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This page is public. Do not attach the diagnostics bundle and do not paste whole logs.**
+        The bundle holds no passwords or tokens, but it does hold your host names, addresses, machine
+        names and disk layouts, and anyone can read an attachment here. Paste only the lines that
+        matter and replace names and addresses (for example `vm-1`, `10.0.0.x`).
+
+        hcimig is a community-supported tool, not an official Sangfor product. There is no warranty
+        and no guaranteed answer time.
+  - type: input
+    id: version
+    attributes:
+      label: hcimig version
+      description: Shown in the console footer, or `hcimig version`
+      placeholder: "2026.12.07.1521"
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: Source
+      options:
+        - VMware (vCenter or ESXi, agentless)
+        - Hyper-V (host agent)
+        - Nutanix AHV
+        - Windows machine with the agent
+        - Linux machine with the agent
+        - Machine started from the boot image (physical or old system)
+        - Sangfor HCI or SCP as the source
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: source-detail
+    attributes:
+      label: Source version and guest system
+      placeholder: "vCenter 7.0 U3, guest Windows Server 2019, UEFI, 2 disks"
+  - type: input
+    id: destination
+    attributes:
+      label: Destination
+      placeholder: "Sangfor HCI 6.12 / SCP 6.12 / a physical server"
+    validations:
+      required: true
+  - type: input
+    id: step
+    attributes:
+      label: Step that failed
+      description: The machine's page shows it; `steps.txt` in the bundle lists every step with its first error
+      placeholder: "finalize.driver"
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: lines
+    attributes:
+      label: The lines that matter (names and addresses replaced)
+      description: A few lines from `steps.txt` or the machine's trail. No whole files.
+      render: text
+  - type: checkboxes
+    id: checked
+    attributes:
+      label: Before you send
+      options:
+        - label: I replaced host names, addresses and machine names in what I pasted, and attached no bundle
+          required: true

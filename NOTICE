@@ -6,5 +6,8 @@ Sangfor, VMware, Hyper-V, Nutanix, Windows and Ubuntu are trademarks of their
 owners; this licence grants no right to them.
 
 The boot images built from this repository (hcimig-boot.iso,
-hcimig-manager.iso) contain packages of the Ubuntu distribution, which are
-not covered by this licence and keep their own.
+hcimig-manager.iso) contain packages of the Ubuntu distribution, the Ubuntu
+kernel, firmware files and the GRUB boot loader, which are not covered by
+this licence and keep their own. Their names, versions, source and licence
+texts are on each image in the folder "licences" and next to each release
+(THIRD-PARTY-PACKAGES.txt, THIRD-PARTY-LICENSES.txt).

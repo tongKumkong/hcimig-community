@@ -64,4 +64,9 @@ done
 sort -u "$LIST.tmp" > "$LIST"; rm -f "$LIST.tmp"
 chmod -R a+rX "$DST"
 echo "firmware: $(grep -c '^present ' "$LIST") file(s) for $(grep '^present ' "$LIST" | cut -d' ' -f2 | sort -u | wc -l) driver(s), $(du -sk "$DST" | cut -f1) KB; $(grep -c '^missing ' "$LIST") named by a driver but not shipped by Ubuntu"
+# The firmware packages' names, versions and licence texts go with the image
+# (licences/mknotice.sh puts them on the ISO and next to a release).
+mkdir -p /hcimig-licences/doc
+ls /tmp/fw/*.deb | sed -e 's|.*/||' -e 's/_all\.deb$//' -e 's/_amd64\.deb$//' -e 's/_/ /' > /hcimig-licences/firmware-packages.txt
+(cd /tmp/fw/x/usr/share/doc && find . -type f ! -name '*.gz' | cpio -pdm --quiet /hcimig-licences/doc)
 cd / && rm -rf /tmp/fw

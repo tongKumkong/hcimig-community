@@ -202,6 +202,10 @@ hcimig ระบุชัดเจนว่าส่วนใดผ่านก�
 
 - **Support:** จากชุมชนผู้ใช้เท่านั้น ผ่าน issue ของ repository นี้ ไม่มีการรับประกัน ให้ทดสอบกับเครื่องที่ไม่สำคัญก่อน
   และเก็บเครื่องต้นทางไว้จนกว่าจะตรวจ VM ใหม่เรียบร้อย
+  **อย่าแนบ diagnostics bundle ใน issue** เพราะ issue เปิดให้ทุกคนอ่านได้ ใน bundle ไม่มีรหัสผ่านหรือ token
+  แต่มี host name, address, ชื่อเครื่อง และ layout ของ disk ให้คัดเฉพาะบรรทัดที่เกี่ยวข้อง และเปลี่ยนชื่อกับ address ก่อน
 - **Licence:** [Apache License 2.0](LICENSE) และดู [NOTICE](NOTICE) ประกอบ ครอบคลุมเฉพาะ code ของ hcimig และไม่ให้สิทธิ์ใน
-  เครื่องหมายการค้าใด ๆ ส่วน boot image มี package ของ Ubuntu ซึ่งใช้ licence ของแต่ละ package
+  เครื่องหมายการค้าใด ๆ ส่วน boot image มี package ของ Ubuntu, kernel, firmware และ GRUB ซึ่งใช้ licence ของแต่ละตัว
+  รายชื่อ ที่มาของ source และข้อความ licence อยู่ใน image (folder `licences`) และแนบกับทุก release
+  (`THIRD-PARTY-PACKAGES.txt`, `THIRD-PARTY-LICENSES.txt`)
 - **ผู้จัดทำ:** community build โดย ต๋ง คุ้มคง

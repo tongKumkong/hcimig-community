@@ -353,8 +353,13 @@ and nothing that expires.
 
 ### Where do I get help?
 
-Download the diagnostics bundle from the machine's page and open an issue in this repository. The
-bundle holds host names and addresses but no passwords or tokens: look through it before you share it.
+Open an issue in this repository with the hcimig version, the source and destination, and the step
+that failed (the machine's page shows it; `steps.txt` in the diagnostics bundle lists every step with
+its first error).
+
+**Do not attach the diagnostics bundle to an issue.** Issues are public. The bundle holds no passwords
+or tokens, but it does hold your host names, addresses, machine names and disk layouts. Paste only the
+lines that matter, with names and addresses replaced.
 
 ## Documentation
 
@@ -411,6 +416,8 @@ problem privately to the maintainer, not in a public issue.
   that does not matter before you migrate one that does, and keep the source until you have checked
   the new VM.
 - **Licence:** [Apache License 2.0](LICENSE); see also [NOTICE](NOTICE). It covers hcimig's own code
-  and grants no right to any trademark. The boot images contain Ubuntu packages, which keep their
-  own licences.
+  and grants no right to any trademark. The boot images contain Ubuntu packages, the Ubuntu
+  kernel, firmware and GRUB, which keep their own licences: the list, where their source is, and the
+  licence texts are on each image (folder `licences`) and next to each release
+  (`THIRD-PARTY-PACKAGES.txt`, `THIRD-PARTY-LICENSES.txt`).
 - **Credits:** a community build by Tong Kumkong.

@@ -41,12 +41,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
            net/wireless net/mac80211 net/bluetooth net/nfc net/can net/ieee802154 net/mac802154 \
            fs/ocfs2 fs/gfs2 fs/ceph fs/afs fs/coda fs/orangefs fs/9p fs/smb fs/nfsd \
  && depmod -a "$KVER" && echo "$KVER" > /etc/hcimig-kernel \
+ && mkdir -p /hcimig-licences/doc \
+ && (cd /tmp/k && ls *.deb | sed -e 's/_amd64\.deb$//' -e 's/_/ /' > /hcimig-licences/kernel-packages.txt) \
+ && (cd /tmp/k/x/usr/share/doc && find . -name copyright | cpio -pdm --quiet /hcimig-licences/doc) \
+ && (cd /usr/share/doc && find . -name copyright | cpio -pdm --quiet /hcimig-licences/doc) \
  && cd / && rm -rf /tmp/k /var/lib/apt/lists/* /var/cache/apt/* /usr/share/doc /usr/share/man /usr/share/locale \
  && systemctl set-default multi-user.target \
  && systemctl mask systemd-remount-fs.service systemd-fsck-root.service e2scrub_all.timer e2scrub_reap.service \
       fstrim.timer apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer motd-news.timer \
       mdmonitor.service mdcheck_start.timer mdcheck_continue.timer mdmonitor-oneshot.timer lvm2-monitor.service \
       xfs_scrub_all.timer systemd-networkd-wait-online.service
+# (Above: the licence texts of every package are collected under
+# /hcimig-licences before the documentation is removed from the root; they
+# are put on the ISO, outside the system that is held in RAM. See
+# licences/mknotice.sh.)
 # Physical servers: the firmware files that the storage and network drivers
 # ask for (hardware/pick-firmware.sh says which and why not all), collected
 # under /hcimig-hardware and packed below as boot/hardware.img, which is
@@ -75,7 +83,8 @@ COPY agents/ /usr/share/hcimig/dist/
 RUN chmod 0755 /usr/bin/hcimig /usr/bin/hcimig-menu /usr/lib/hcimig/* && chmod 0644 /usr/share/hcimig/dist/* \
  && systemctl enable systemd-networkd.service hcimig-config.service hcimig-receiver.service hcimig-manager.service hcimig-collector.service hcimig-source.service \
  && systemctl enable serial-getty@ttyS0.service lldpd.service \
- && passwd -d root
+ && passwd -d root \
+ && dpkg-query -W -f '${binary:Package} ${Version} ${source:Package} ${source:Version}\n' > /hcimig-licences/packages.txt
 
 # The first stage's files, taken from the finished root (see stage1/mkstage1).
 FROM rootfs AS stage1
@@ -94,6 +103,7 @@ COPY --from=rootfs / /rootfs
 COPY --from=stage1 /stage1 /stage1
 COPY stage1/init /stage1/hcimig-stage1/init
 COPY grub.cfg /iso/boot/grub/grub.cfg
+COPY licences/mknotice.sh /tmp/mknotice.sh
 ARG VERSION=dev
 # The agent the manager hands out for Linux is the very binary in /usr/bin: a
 # hard link stores it once. The archive is compressed harder and with a
@@ -108,6 +118,10 @@ RUN set -e; cd /rootfs \
  && mkdir -p /iso/boot /hw && cp -a hcimig-hardware/. /hw/ && rm -rf hcimig-hardware \
  && (cd /hw && find . -print0 | cpio --null -o -H newc -R 0:0 --quiet | zstd -T0 -19 -q > /iso/boot/hardware.img) \
  && echo "$(stat -c %s /iso/boot/hardware.img) $(sha256sum /iso/boot/hardware.img | cut -d' ' -f1) $(du -sk /hw | cut -f1)" > /stage1/hcimig-stage1/expect-hardware \
+ && mkdir -p /lic && cp -a hcimig-licences/. /lic/ && rm -rf hcimig-licences \
+ && for p in grub-pc-bin grub-efi-amd64-bin grub-common; do mkdir -p /lic/doc/$p && cp -L /usr/share/doc/$p/copyright /lic/doc/$p/copyright; done \
+ && dpkg-query -W -f '${binary:Package} ${Version} ${source:Package} ${source:Version}\n' grub-pc-bin grub-efi-amd64-bin grub-common > /lic/bootloader-packages.txt \
+ && sh /tmp/mknotice.sh /lic /iso/licences "$VERSION" \
  && rm -f .dockerenv && mv boot/vmlinuz /iso/boot/vmlinuz \
  && rm -f etc/resolv.conf etc/hostname etc/hosts \
  && echo hcimig > etc/hostname && printf '127.0.0.1 localhost hcimig\n' > etc/hosts && : > etc/resolv.conf \
@@ -126,7 +140,7 @@ RUN set -e; cd /rootfs \
  && mkdir /out && grub-mkrescue -o /out/hcimig-boot.iso /iso -- -volid HCIMIG \
  && n=$(grep -aoF '#HCIMIG-CONFIG-SLOT-v1#' /out/hcimig-boot.iso | wc -l) \
  && if [ "$n" != 1 ]; then echo "the config slot marker occurs $n times in the ISO (must be exactly once)" >&2; exit 1; fi \
- && cp /iso/boot/vmlinuz /iso/boot/initrd.img /iso/boot/hardware.img /out/ && ls -la /out /iso/boot
+ && cp /iso/boot/vmlinuz /iso/boot/initrd.img /iso/boot/hardware.img /iso/licences/THIRD-PARTY-PACKAGES.txt /iso/licences/THIRD-PARTY-LICENSES.txt /out/ && ls -la /out /iso/boot
 
 FROM scratch AS out
 COPY --from=pack /out/ /

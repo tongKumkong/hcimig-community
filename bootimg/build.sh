@@ -25,6 +25,9 @@ docker cp "$id":/out/initrd.img "$dist/initrd.img"
 # The hardware pack (firmware for physical servers): on the ISO already;
 # for network boot it is given as a second initrd after initrd.img.
 docker cp "$id":/out/hardware.img "$dist/hardware.img"
+# What the image holds from other projects, and their licence texts (also on the ISO, folder licences).
+docker cp "$id":/out/THIRD-PARTY-PACKAGES.txt "$dist/THIRD-PARTY-PACKAGES.txt"
+docker cp "$id":/out/THIRD-PARTY-LICENSES.txt "$dist/THIRD-PARTY-LICENSES.txt"
 docker rm "$id" >/dev/null
 # The same image prepared to start as the MANAGER by itself: the one file
 # to hand to someone who sets up hcimig (a VM started from it is the
