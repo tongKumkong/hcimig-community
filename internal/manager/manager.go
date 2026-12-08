@@ -597,6 +597,10 @@ type Job struct {
 	busy        string
 	toolsAsking bool
 	toolsAsked  time.Time
+	// noToolsAsking, noToolsAsked: the re-check whether the platform's
+	// tools image is in a new VM that had none (notools.go).
+	noToolsAsking bool
+	noToolsAsked  time.Time
 	toolsErr    string
 	toolsHinted bool // the "what to look at" line was written
 	final       bool
@@ -4238,6 +4242,7 @@ func (m *Manager) schedulerTick() {
 	m.reapParked()
 	m.checkRemovals()
 	m.toolsTick()
+	m.noToolsTick()
 	m.scpWarmTick()
 	m.archiveTick(time.Now())
 	m.hciSourceTick()

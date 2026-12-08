@@ -32,6 +32,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path"
 	"io"
 	"os"
 	"strings"
@@ -886,7 +887,9 @@ func (d *Driver) LoadTools(vm *dest.VM) error {
 		return err
 	}
 	for _, cd := range s.CDs {
-		if strings.Contains(cd.Location, scp.ToolsISO.Path) {
+		// By its file name: put back by hand, SCP may name it from another
+		// datastore or with its own path.
+		if strings.Contains(cd.Location, scp.ToolsISO.Path) || strings.Contains(strings.ToLower(cd.Location), strings.ToLower(path.Base(scp.ToolsISO.Path))) {
 			return nil
 		}
 	}
