@@ -11,3 +11,16 @@ kernel, firmware files and the GRUB boot loader, which are not covered by
 this licence and keep their own. Their names, versions, source and licence
 texts are on each image in the folder "licences" and next to each release
 (THIRD-PARTY-PACKAGES.txt, THIRD-PARTY-LICENSES.txt).
+
+The folder internal/vmware/nfc holds code of OpenVDDK 0.7.6
+(https://github.com/openvddk/openvddk), licensed under the Apache License
+2.0, changed by hcimig to build with Go 1.20. Its notice:
+
+  OpenVDDK
+  Copyright 2026 Andrija Panić and the OpenVDDK contributors
+
+  OpenVDDK was originally written by Andrija Panić.
+
+  VMware, vSphere, vCenter, ESXi and VDDK are trademarks of Broadcom Inc. or
+  its subsidiaries. OpenVDDK is independent and is not affiliated with or
+  endorsed by Broadcom Inc. or its subsidiaries.

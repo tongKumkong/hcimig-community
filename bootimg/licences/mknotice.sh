@@ -23,7 +23,7 @@ hcimig boot image $ver: software from other projects
 =====================================================================
 
 hcimig's own code is licensed under the Apache License 2.0 (see LICENSE and
-NOTICE). The boot image (hcimig-boot.iso, hcimig-manager.iso, and the files
+NOTICE); it includes code of OpenVDDK, under the same licence (see NOTICE). The boot image (hcimig-boot.iso, hcimig-manager.iso, and the files
 for network boot) is a small Linux system and therefore also contains
 software from other projects:
 

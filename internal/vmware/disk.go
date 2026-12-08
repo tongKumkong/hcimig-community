@@ -352,6 +352,9 @@ type Disk struct {
 	url      string
 	size     int64
 	snapshot moRef // zero for a cold (powered-off) read
+	// nfc: the disk is read over the host's NFC service, because /folder
+	// refused it (nfcread.go); nil: read through url.
+	nfc *nfcDisk
 	changeID string
 	useCBT   bool
 	// skipUnused: Options.SkipUnused, and tracking is in use.
@@ -473,7 +476,7 @@ func (d *Disk) Prefetch(offs []int64, n int64) {
 				atomic.AddInt64(&d.reads, 1)
 				atomic.AddInt64(&d.fetched, int64(len(buf)))
 				t0 := time.Now()
-				c.err = d.c.getRange(d.url, c.lo, buf, d.size)
+				c.err = d.fetch(c.lo, buf)
 				if c.err == nil {
 					d.tune.done(int64(len(buf)), time.Since(t0), time.Now())
 					cl.done(int64(len(buf)), time.Now())
@@ -843,7 +846,7 @@ func (d *Disk) chunkFor(idx, at int64, need bool) *raChunk {
 		atomic.AddInt64(&d.reads, 1)
 		atomic.AddInt64(&d.fetched, n)
 		t0 := time.Now()
-		if err := d.c.getRange(d.url, start, buf, d.size); err != nil {
+		if err := d.fetch(start, buf); err != nil {
 			c.err = err
 			return
 		}
@@ -917,6 +920,15 @@ func (d *Disk) ChangeID() string { return d.changeID }
 // ErrClosed is returned by reads after the session was closed.
 var ErrClosed = errors.New("vmware: session is closed (the snapshot was removed)")
 
+// fetch reads len(buf) bytes at off from the server: a ranged GET of the
+// flat file, or over NFC when /folder refused the disk.
+func (d *Disk) fetch(off int64, buf []byte) error {
+	if d.nfc != nil {
+		return d.nfc.read(off, buf)
+	}
+	return d.c.getRange(d.url, off, buf, d.size)
+}
+
 // ReadAt reads from the flat file with one ranged GET. It is safe for
 // concurrent use.
 func (d *Disk) ReadAt(p []byte, off int64) (int, error) {
@@ -973,7 +985,7 @@ func (d *Disk) ReadAt(p []byte, off int64) (int, error) {
 	if !readAhead || unused || outside || (!run && !d.cached(first)) {
 		atomic.AddInt64(&d.reads, 1)
 		atomic.AddInt64(&d.fetched, n)
-		if err := d.c.getRange(d.url, off, p[:n], d.size); err != nil {
+		if err := d.fetch(off, p[:n]); err != nil {
 			return 0, fmt.Errorf("vmware: disk %q: %w", d.info.Name, err)
 		}
 		return int(n), eof
@@ -1006,7 +1018,7 @@ func (d *Disk) ReadAt(p []byte, off int64) (int, error) {
 		if pos < c.lo || pos >= c.lo+int64(len(c.buf)) {
 			// Not in the part fetched (cannot happen for a read inside the
 			// plan): fetched alone.
-			if err := d.c.getRange(d.url, pos, p[done:n], d.size); err != nil {
+			if err := d.fetch(pos, p[done:n]); err != nil {
 				return int(done), fmt.Errorf("vmware: disk %q: %w", d.info.Name, err)
 			}
 			atomic.AddInt64(&d.reads, 1)

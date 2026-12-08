@@ -74,6 +74,8 @@ type Session struct {
 	closed    int32
 	closeOnce sync.Once
 	closeErr  error
+	// nfcs: disks open over NFC, closed before the snapshot goes.
+	nfcs []*nfcDisk
 }
 
 // Snapshot is the managed object id of the session snapshot ("" for a cold
@@ -103,6 +105,9 @@ func (s *Session) prefix() string {
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
 		atomic.StoreInt32(&s.closed, 1)
+		for _, n := range s.nfcs {
+			n.close()
+		}
 		if s.taken {
 			s.closeErr = s.removeSnapshot()
 		}
@@ -377,6 +382,9 @@ func (c *Client) Open(vm string, o Options) (*Session, error) {
 	disks := make([]*Disk, len(vdisks))
 	for i, d := range vdisks {
 		dd, err := c.openDisk(v, d, m.Disks[i])
+		if err == nil && dd.nfc != nil {
+			s.nfcs = append(s.nfcs, dd.nfc)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("vmware: VM %q disk %q (%s): %w", v.Name, d.Label, d.FileName, err)
 		}
@@ -504,9 +512,42 @@ func (c *Client) openDisk(v *vmInfo, d vdisk, info inventory.Disk) (*Disk, error
 		n = d.Capacity
 	}
 	buf := make([]byte, n)
-	if err := c.getRange(dd.url, 0, buf, d.Capacity); err != nil {
-		return nil, fmt.Errorf("checking %s: %w", flat, err)
+	running := v.Power != "poweredOff"
+	var err1 error
+	if !(running && c.nfcFirst()) {
+		err1 = c.getRange(dd.url, 0, buf, d.Capacity)
+		if err1 == nil {
+			return dd, nil
+		}
+		if !folderRefused(err1) {
+			return nil, fmt.Errorf("checking %s: %w", flat, err1)
+		}
 	}
+	// ESXi 7 and later refuse a running VM's disk files over /folder
+	// (HTTP 500), also the base disk a snapshot froze: the same disk is read
+	// over the host's NFC service (nfcread.go).
+	nd, err := openNFCDisk(c, v.Ref, d.FileName)
+	if err == nil {
+		dd.nfc = nd
+		if err = nd.read(0, buf); err != nil {
+			nd.close()
+		}
+	}
+	if err != nil {
+		where := ""
+		if nd != nil {
+			where = nd.where
+		}
+		if err1 == nil {
+			return nil, fmt.Errorf("reading %s over NFC: %w%s", d.FileName, err, nfcReachable(where))
+		}
+		return nil, fmt.Errorf("checking %s: %v; ESXi refuses the disk files of a running VM over HTTPS (ESXi 7 and later), and reading it over NFC (TCP port 902 of the host) failed too: %w%s",
+			flat, err1, err, nfcReachable(where))
+	}
+	if running && atomic.CompareAndSwapInt32(&c.preferNFC, 0, 1) {
+		c.logf("vmware: %s refuses a running VM's disk files over HTTPS (ESXi 7 and later): disks of running VMs are read over NFC (port 902) from now on", c.host())
+	}
+	c.logf("vmware: disk %s is read over NFC (%s)", d.FileName, nd.where)
 	return dd, nil
 }
 

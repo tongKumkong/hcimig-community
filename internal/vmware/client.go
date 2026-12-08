@@ -94,6 +94,10 @@ type Client struct {
 
 	rmu   sync.Mutex // read statistics for the trail
 	rstat readStats
+
+	// preferNFC: /folder refused a running VM's disk here (ESXi 7 and
+	// later): running disks are opened over NFC at once (nfcread.go).
+	preferNFC int32
 }
 
 // readStats aggregates ranged disk reads into one event per 30 s.
