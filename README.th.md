@@ -11,6 +11,9 @@ Linux และ Windows (ทั้ง VM และเครื่อง physical
 **Sangfor ไป Sangfor** ก็ทำได้: VM ที่ทำงานอยู่บน Sangfor HCI หรือ SCP ย้ายไปยัง HCI cluster อื่นหรือ SCP อื่นได้
 โดยอ่านแบบ agentless ผ่าน backup interface ของ platform ระหว่างที่ VM ยังทำงานอยู่
 
+**ดาวน์โหลด: [`hcimig-manager.iso`](https://github.com/tongKumkong/hcimig-community/releases/latest/download/hcimig-manager.iso)** (ประมาณ 200 MB, release ล่าสุด) ใช้ไฟล์นี้ไฟล์เดียวก็พอ
+ส่วน agent แบบแยกไฟล์และไฟล์สำหรับ boot อยู่ใน zip ที่[หน้า release](https://github.com/tongKumkong/hcimig-community/releases/latest)
+
 เริ่มได้ด้วยไฟล์เดียว: boot VM จาก `hcimig-manager.iso` เปิด web console เพิ่มเครื่อง ปล่อยให้คัดลอกระหว่างที่เครื่อง
 ยังใช้งานอยู่ แล้ว cutover ในช่วง maintenance window
 

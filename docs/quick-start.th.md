@@ -6,7 +6,7 @@ hcimig ย้ายเครื่อง Windows และ Linux ไปยัง
 คัดลอกดิสก์ เมื่อถึงเวลาที่คุณเลือก กดปุ่มเดียว (**cutover**) แล้ว VM ใหม่บน HCI จะรับช่วงต่อ
 hcimig ไม่เปลี่ยนอะไรบนต้นทาง เว้นแต่คุณเลือกเอง
 
-ใช้ไฟล์เดียวคือ **`hcimig-manager.iso`** อย่างอื่นดาวน์โหลดได้จากหน้าเว็บของ manager เอง
+ใช้ไฟล์เดียวคือ **`hcimig-manager.iso`** ([ดาวน์โหลด release ล่าสุด](https://github.com/tongKumkong/hcimig-community/releases/latest/download/hcimig-manager.iso)) อย่างอื่นดาวน์โหลดได้จากหน้าเว็บของ manager เอง
 
 English: [quick-start.md](quick-start.md)
 

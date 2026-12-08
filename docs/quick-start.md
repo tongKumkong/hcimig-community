@@ -6,8 +6,8 @@ hcimig moves Windows and Linux machines to Sangfor HCI. The machine you move (th
 running while its disks are copied; at a time you choose you press one button (the **cutover**) and the
 new VM on HCI takes over. Nothing is changed on the source unless you choose it.
 
-You need one file: **`hcimig-manager.iso`**. Everything else is downloaded from the manager's own web
-page.
+You need one file: **`hcimig-manager.iso`** ([download the latest](https://github.com/tongKumkong/hcimig-community/releases/latest/download/hcimig-manager.iso)). Everything else is downloaded
+from the manager's own web page.
 
 Thai: [quick-start.th.md](quick-start.th.md)
 

@@ -12,6 +12,9 @@ V2V and P2V with a short cutover, and it **never loads a driver into the source 
 HCI cluster or another SCP, read agentless through the platform's backup interface while it keeps
 running.
 
+**Download: [`hcimig-manager.iso`](https://github.com/tongKumkong/hcimig-community/releases/latest/download/hcimig-manager.iso)** (about 200 MB, the latest release). It is the only file you
+need; the [release page](https://github.com/tongKumkong/hcimig-community/releases/latest) also has a zip with the stand-alone agents and boot files.
+
 One file is enough to start: boot a VM from `hcimig-manager.iso`, open its web console, add machines,
 let them copy while they stay in use, and cut over in a maintenance window.
 
@@ -169,7 +172,8 @@ untested platform, use the agent inside the guest: it works on any platform.
 The same steps with every choice explained: [docs/quick-start.md](docs/quick-start.md)
 ([ภาษาไทย](docs/quick-start.th.md)).
 
-1. **Start the manager.** Put `hcimig-manager.iso` where your platform keeps ISO images. Create a VM
+1. **Start the manager.** [Download `hcimig-manager.iso`](https://github.com/tongKumkong/hcimig-community/releases/latest/download/hcimig-manager.iso) and put it where your platform keeps ISO
+   images. Create a VM
    with 2 vCPU, 4 GB of memory, the ISO as its CD, one small empty disk (5 GB) and a network card on a
    network that sources and new VMs can reach. Secure Boot off. Start it.
 2. **Open the console.** The VM's screen shows the address and an 8-digit setup code. Open
