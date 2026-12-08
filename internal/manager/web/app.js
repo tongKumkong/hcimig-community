@@ -2899,7 +2899,8 @@
       [t('vm.nics'), el('ul', { class: 'dl-list' }, nics.map(function (x) { return el('li', null, x); }))],
       !it.manual ? [t('vm.network'), placed.net] : null,
       !it.manual ? [t('vm.datastore'), placed.ds] : null,
-      !it.manual ? [t('vm.iso'), p.iso || t('vm.isoAuto')] : null,
+      // SCP names an image of its own (image_name); HCI an ISO path (iso).
+      !it.manual ? [t('vm.iso'), p.iso || p.image_name || t('vm.isoAuto')] : null,
       j.vm ? [t('vm.onPlatform'), j.vm.name + (j.vm.id ? ' (' + j.vm.id + ')' : '')] : null,
       toolsRow(j),
       j.final_id ? [t('vm.finalId'), el('span', { class: 'small', 'data-final-id': j.final_id }, el('span', { class: 'mono' }, j.final_id), el('span', { class: 'muted' }, ' ' + t('vm.finalIdHint')))] : null,

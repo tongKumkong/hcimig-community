@@ -473,6 +473,38 @@ func TestBootImageAlreadyInSCP(t *testing.T) {
 	}
 }
 
+// The manager installer (hcimig-manager.iso put into SCP by hand) is
+// refused by name: a new VM started from it became a second manager and
+// never reported in (a site, 2026-12-08). Nothing is made, the check says
+// why, and the manager's own site image is the way out.
+func TestManagerInstallerIsNotABootImage(t *testing.T) {
+	spec := &dest.VMSpec{Name: "hcimig-mig-inst", CPUs: 2, MemoryMB: 2048, DiskMB: []int64{20480}, DiskBus: "virtio", NICs: []dest.NICSpec{{Model: "e1000", Connect: true}}}
+	for _, name := range []string{"hcimig-manager", "HCIMIG-Manager.iso", "hcimig-manager-2026.12.07"} {
+		d, f := newDriver(t, map[string]string{"image": name})
+		f.AddImage(name, scptest.PoolA)
+		if _, err := d.Create(spec); err == nil || !strings.Contains(err.Error(), "is the hcimig-manager installer") || !strings.Contains(err.Error(), "hcimig-site-") {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(f.Calls("POST /janus/20180725/servers/config")) != 0 {
+			t.Fatalf("%s: a VM was asked for", name)
+		}
+		var line Finding
+		for _, x := range d.Checkup() {
+			if x.ID == "scp-image-named" {
+				line = x
+			}
+		}
+		if line.Err == nil || !strings.Contains(line.Err.Error(), "installer") {
+			t.Fatalf("%s: check line: %+v", name, line)
+		}
+	}
+	for _, ok := range []string{"hcimig-site-abc123", "hcimig-by-hand", "boot-hcimig-manager"} {
+		if why := dest.ManagerInstaller(ok); why != "" {
+			t.Fatalf("%s refused: %s", ok, why)
+		}
+	}
+}
+
 // A VM whose boot image went in by id has no tools ISO: the VM says so,
 // and so does every VM after a restart from a newer image.
 func TestNoToolsISOIsSaidOnTheVM(t *testing.T) {

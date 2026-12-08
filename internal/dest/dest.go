@@ -98,6 +98,24 @@ func SiteImage() func() (*Image, error) {
 	return siteImageFn
 }
 
+// ManagerInstaller says why an image a person named on a platform cannot be
+// the boot image of new VMs ("" when nothing is wrong with its name): the
+// release ISO (hcimig-manager.iso, as it is downloaded) starts the machine
+// as a manager, so a new VM started from it shows the manager's setup screen,
+// keeps a manager's state on the disk it was made to receive, and never
+// reports in (a site, 2026-12-08). New VMs need this manager's own boot
+// image, hcimig-site-<id>.iso, which carries its address and enrolment.
+func ManagerInstaller(name string) string {
+	n := strings.ToLower(strings.TrimSpace(name))
+	n = strings.TrimSuffix(n, ".iso")
+	if !strings.HasPrefix(n, "hcimig-manager") {
+		return ""
+	}
+	return fmt.Sprintf("image %s is the hcimig-manager installer: a new VM started from it becomes a second manager and never reports in. "+
+		"New VMs need this manager's own boot image (hcimig-site-....iso): leave the image empty so that the manager uploads it, "+
+		"or download it from this console and upload that one", strings.TrimSpace(name))
+}
+
 // Image is the boot image a driver may upload. Size is known without
 // reading it, so a driver can ask the platform whether it already has the
 // image before opening it (it is about 200 MB).

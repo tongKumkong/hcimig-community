@@ -469,6 +469,10 @@ func (d *Driver) namedImage(ims []scp.Image) (scp.Image, error) {
 			return scp.Image{}, fmt.Errorf("SCP image %s is not ready (status %s)", im.Name, orText(im.Status, "unknown"))
 		case !im.InPool(d.pool()):
 			return scp.Image{}, fmt.Errorf("SCP image %s is not in resource pool %s: add the pool to the image in SCP", im.Name, orText(d.p["pool_name"], d.pool()))
+		case dest.ManagerInstaller(im.Name) != "":
+			// Named before this check existed: refused at every create and
+			// restart from the image, and on the destination's check.
+			return scp.Image{}, errors.New(dest.ManagerInstaller(im.Name))
 		}
 		return im, nil
 	}

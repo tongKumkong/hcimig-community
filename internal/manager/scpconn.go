@@ -1161,8 +1161,9 @@ func (m *Manager) scpRouteRead(conn, pool string) (*scpRouteChoices, error) {
 	}
 	for _, im := range ims {
 		// The manager's own uploads are named hcimig-site-...: they come
-		// and go with its builds and are never a choice.
-		if !strings.EqualFold(im.DiskFormat, "ISO") || im.Status != "active" || !im.InPool(p.ID) || strings.HasPrefix(im.Name, "hcimig-site-") {
+		// and go with its builds and are never a choice. Nor is the
+		// manager installer: new VMs started from it become managers.
+		if !strings.EqualFold(im.DiskFormat, "ISO") || im.Status != "active" || !im.InPool(p.ID) || strings.HasPrefix(im.Name, "hcimig-site-") || dest.ManagerInstaller(im.Name) != "" {
 			continue
 		}
 		out.Images = append(out.Images, scpRouteItem{ID: im.ID, Name: im.Name})
@@ -1289,6 +1290,10 @@ func (m *Manager) hSCPRoute(w http.ResponseWriter, r *http.Request, c *Connectio
 		im, err := pick(ch.Images, in.Image, "ISO image")
 		if err != nil {
 			fail(w, 400, fmt.Errorf("SCP has no ISO image %q for resource pool %s: upload this manager's boot image in SCP as an ISO image for the pool first, or leave the image empty and the manager uploads it", in.Image, ch.PoolName))
+			return
+		}
+		if why := dest.ManagerInstaller(im.Name); why != "" {
+			fail(w, 400, errors.New(why))
 			return
 		}
 		params["image"], params["image_name"] = im.ID, im.Name
