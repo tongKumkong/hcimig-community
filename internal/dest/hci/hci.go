@@ -523,15 +523,75 @@ func (n *looseInt) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// looseFloat is a number HCI sends as a number or as text.
+type looseFloat float64
+
+func (n *looseFloat) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(strings.Trim(strings.TrimSpace(string(b)), `"`))
+	if s == "" || s == "null" {
+		*n = 0
+		return nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return fmt.Errorf("HCI sent %s where a number was expected", string(b))
+	}
+	*n = looseFloat(f)
+	return nil
+}
+
+// dsStatus is the status of a datastore. HCI 6.12 sends it as the number 1
+// on one site and as text on another (field report 2026-12-08, "cannot
+// unmarshal string into .0.status"). A number or numeric text is kept as a
+// number; a word is kept as it came, and never fails the whole list: a
+// datastore whose status hcimig cannot read is only not chosen by default.
+type dsStatus struct {
+	n    int
+	text string
+}
+
+func (d *dsStatus) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(strings.Trim(strings.TrimSpace(string(b)), `"`))
+	*d = dsStatus{}
+	if s == "" || s == "null" {
+		return nil
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		d.n = int(f)
+		return nil
+	}
+	d.n, d.text = -1, s
+	return nil
+}
+
+// online: status 1, or a word that says the same.
+func (d dsStatus) online() bool {
+	if d.text == "" {
+		return d.n == 1
+	}
+	switch strings.ToLower(d.text) {
+	case "online", "normal", "ok", "active", "running", "true":
+		return true
+	}
+	return false
+}
+
+func (d dsStatus) String() string {
+	if d.text != "" {
+		return strconv.Quote(d.text)
+	}
+	return strconv.Itoa(d.n)
+}
+
 // ---------------------------------------------------------------------------
 // Lookups
 
 type storage struct {
-	ID     string  `json:"id"`
-	Name   string  `json:"name"`
-	Shared int     `json:"shared"`
-	Free   float64 `json:"free"`
-	Status int     `json:"status"`
+	ID     string     `json:"id"`
+	Name   string     `json:"name"`
+	Shared looseInt   `json:"shared"`
+	Free   looseFloat `json:"free"`
+	Status dsStatus   `json:"status"`
 	// NFSType "vsnfs" and an id with "_vs_vol_" mark HCI's virtual
 	// datastore (aSAN); LVType says what the others are: "local", "iscsi",
 	// "fc", "nfs" (seen on HCI 6.12).
@@ -578,7 +638,7 @@ func (c *Client) pickStorage(want string) (*storage, error) {
 		}
 		// Default: the virtual datastore (aSAN) with the most free space.
 		// Never an iSCSI, FC, NFS or local one unless it is named.
-		if want == "" && s.virtual() && s.Status == 1 && (best == nil || s.Free > best.Free) {
+		if want == "" && s.virtual() && s.Status.online() && (best == nil || s.Free > best.Free) {
 			best = s
 		}
 	}
@@ -712,10 +772,10 @@ func (c *Client) pickNetwork(want string) (*network, error) {
 	}
 	var vg struct {
 		List []struct {
-			ID      string `json:"id"`
-			Name    string `json:"name"`
-			EvsID   string `json:"evs_id"`
-			Default int    `json:"default"`
+			ID      string   `json:"id"`
+			Name    string   `json:"name"`
+			EvsID   string   `json:"evs_id"`
+			Default looseInt `json:"default"`
 		} `json:"vlan_groups"`
 	}
 	if err := c.call("GET", "/vapi/extjs/network/v1.1/vlan-groups", nil, &vg); err != nil {
@@ -770,8 +830,8 @@ func (c *Client) pickNetwork(want string) (*network, error) {
 // datastore may use.
 func (c *Client) findISO(storageID, name string) (string, error) {
 	var stores []struct {
-		Access int    `json:"access"`
-		Store  string `json:"store_name"`
+		Access looseInt `json:"access"`
+		Store  string   `json:"store_name"`
 		ISOs   []struct {
 			Name string `json:"name"`
 			Path string `json:"path"`
@@ -1473,8 +1533,8 @@ func (d *driver) plan(spec *dest.VMSpec, upload bool) (*Client, *plan, error) {
 	for _, mb := range spec.DiskMB {
 		need += mb << 20
 	}
-	if p.st.Free > 0 && float64(need) > p.st.Free {
-		return nil, nil, fmt.Errorf("datastore %s has %.0f GB free but the disks need up to %d GB", p.st.Name, p.st.Free/(1<<30), need>>30)
+	if p.st.Free > 0 && float64(need) > float64(p.st.Free) {
+		return nil, nil, fmt.Errorf("datastore %s has %.0f GB free but the disks need up to %d GB", p.st.Name, float64(p.st.Free)/(1<<30), need>>30)
 	}
 	p.policy = c.policy(p.st.ID, d.p["storage_policy"])
 	want := d.p["network"]
@@ -2292,8 +2352,8 @@ func (c *Client) Options() (*Options, error) {
 			}
 		}
 		o.Storages = append(o.Storages, ch)
-		if s.virtual() && s.Free > best {
-			shared, best = s.ID, s.Free
+		if s.virtual() && float64(s.Free) > best {
+			shared, best = s.ID, float64(s.Free)
 		}
 	}
 	var ev struct {
@@ -2301,9 +2361,9 @@ func (c *Client) Options() (*Options, error) {
 	}
 	var vg struct {
 		List []struct {
-			Name    string `json:"name"`
-			EvsID   string `json:"evs_id"`
-			Default int    `json:"default"`
+			Name    string   `json:"name"`
+			EvsID   string   `json:"evs_id"`
+			Default looseInt `json:"default"`
 		} `json:"vlan_groups"`
 	}
 	c.call("GET", "/vapi/extjs/network/v1.0/evswitches", nil, &ev)
@@ -2342,7 +2402,7 @@ func (c *Client) Options() (*Options, error) {
 	}
 	if shared != "" {
 		var stores []struct {
-			Access int `json:"access"`
+			Access looseInt `json:"access"`
 			ISOs   []struct {
 				Name string `json:"name"`
 			} `json:"isos"`

@@ -62,9 +62,9 @@ type fakeHCI struct {
 	// and one that asks VirtIO for a disk on IDE is refused.
 	winAsHCI bool
 	realBus  map[string]string // VM id -> "yes" (VirtIO) | "no" (IDE), while winAsHCI
-	edits       []url.Values
-	stickyCD    int                          // this many edits leave ide2 as it is (an image that stays)
-	failEdit    func(form url.Values) string // a message refuses the edit
+	edits    []url.Values
+	stickyCD int                          // this many edits leave ide2 as it is (an image that stays)
+	failEdit func(form url.Values) string // a message refuses the edit
 	// keepFirmware: an edit leaves the firmware alone whatever it carries
 	// (to show a VM whose firmware does not become what was asked).
 	keepFirmware bool

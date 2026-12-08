@@ -44,3 +44,25 @@ func TestPickPolicy(t *testing.T) {
 		t.Error("no policies must give none")
 	}
 }
+
+// Field report 2026-12-08 (HCI 6.12.0): storagetree sent status as text and
+// the whole datastore list failed with "cannot unmarshal string into Go
+// struct field .0.status of type int".
+func TestStorageStatusAsText(t *testing.T) {
+	body := `[{"id":"a_vs_vol_1","name":"aSAN","shared":"1","free":"5368709120","status":"1","nfstype":"vsnfs"},
+	          {"id":"b","name":"Local","shared":0,"free":1,"status":"offline","lvtype":"local"},
+	          {"id":"c","name":"Old","shared":1,"free":2,"status":1}]`
+	var s []storage
+	if err := json.Unmarshal([]byte(body), &s); err != nil {
+		t.Fatal(err)
+	}
+	if !s[0].Status.online() || s[0].Shared != 1 || s[0].Free != 5368709120 {
+		t.Fatalf("text numbers: %+v", s[0])
+	}
+	if s[1].Status.online() || s[1].Status.String() != `"offline"` {
+		t.Fatalf("word status: %+v", s[1])
+	}
+	if !s[2].Status.online() {
+		t.Fatalf("number status: %+v", s[2])
+	}
+}

@@ -103,7 +103,7 @@ func Probe(o ProbeOptions) *compat.Report {
 			}
 			var free float64
 			for _, s := range all {
-				free += s.Free
+				free += float64(s.Free)
 			}
 			ck.Detail = fmt.Sprintf("%d datastore(s), %.0f GB free in total", len(all), free/(1<<30))
 			s, err := c.pickStorage(p["storage"])
@@ -123,11 +123,11 @@ func Probe(o ProbeOptions) *compat.Report {
 			if p["storage"] != "" {
 				chosen = "named in the destination"
 			}
-			ck.Detail += fmt.Sprintf("; %s: %s (%s), %.0f GB free", chosen, s.Name, map[bool]string{true: "shared", false: "local to one node"}[s.Shared == 1], s.Free/(1<<30))
+			ck.Detail += fmt.Sprintf("; %s: %s (%s), %.0f GB free", chosen, s.Name, map[bool]string{true: "shared", false: "local to one node"}[s.Shared == 1], float64(s.Free)/(1<<30))
 			switch {
-			case s.Status != 1:
+			case !s.Status.online():
 				ck.Status = compat.Warn
-				ck.Detail += fmt.Sprintf("; HCI reports its status as %d, not online", s.Status)
+				ck.Detail += fmt.Sprintf("; HCI reports its status as %s, not online", s.Status)
 				ck.Fix = "look at the datastore in HCI (Storage) before migrating to it"
 			case s.Free > 0 && s.Free < 20<<30:
 				ck.Status = compat.Warn
@@ -269,7 +269,7 @@ func Probe(o ProbeOptions) *compat.Report {
 	default:
 		rn.Run(is, func(ck *compat.Check) error {
 			var stores []struct {
-				Access int `json:"access"`
+				Access looseInt `json:"access"`
 				ISOs   []struct {
 					Name string `json:"name"`
 				} `json:"isos"`
