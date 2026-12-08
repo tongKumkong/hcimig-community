@@ -1,4 +1,4 @@
-# hcimig: ย้ายเครื่องจาก VMware, Hyper-V, Nutanix, เครื่อง physical และระบบรุ่นเก่า ไปยัง Sangfor HCI และ SCP
+# hcimig: ย้ายเครื่องจาก VMware, Hyper-V, Nutanix, Sangfor, เครื่อง physical และระบบรุ่นเก่า ไปยัง Sangfor HCI และ SCP
 
 > **hcimig เป็นเครื่องมือของชุมชนผู้ใช้ ไม่ใช่ผลิตภัณฑ์ทางการของ Sangfor และไม่อยู่ในการ support ของ Sangfor**
 > Sangfor, VMware, Hyper-V, Nutanix และ Windows เป็นเครื่องหมายการค้าของเจ้าของแต่ละราย
@@ -7,6 +7,9 @@
 **Sangfor Cloud Platform (SCP)** ได้แก่ VM บน VMware vSphere, Microsoft Hyper-V, Nutanix AHV, server
 Linux และ Windows (ทั้ง VM และเครื่อง physical) รวมถึงระบบเก่าอย่าง Windows Server 2003 และ CentOS 3
 รองรับทั้ง V2V และ P2V ใช้เวลา cutover สั้น และ **ไม่ติดตั้ง driver ในเครื่องต้นทาง**
+
+**Sangfor ไป Sangfor** ก็ทำได้: VM ที่ทำงานอยู่บน Sangfor HCI หรือ SCP ย้ายไปยัง HCI cluster อื่นหรือ SCP อื่นได้
+โดยอ่านแบบ agentless ผ่าน backup interface ของ platform ระหว่างที่ VM ยังทำงานอยู่
 
 เริ่มได้ด้วยไฟล์เดียว: boot VM จาก `hcimig-manager.iso` เปิด web console เพิ่มเครื่อง ปล่อยให้คัดลอกระหว่างที่เครื่อง
 ยังใช้งานอยู่ แล้ว cutover ในช่วง maintenance window

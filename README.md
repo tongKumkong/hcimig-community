@@ -1,4 +1,4 @@
-# hcimig: migrate VMware, Hyper-V, Nutanix, physical and old machines to Sangfor HCI and SCP
+# hcimig: migrate VMware, Hyper-V, Nutanix, Sangfor, physical and old machines to Sangfor HCI and SCP
 
 > **hcimig is a community-supported tool. It is not an official Sangfor product and is not covered by
 > Sangfor support.** Sangfor, VMware, Hyper-V, Nutanix and Windows are trademarks of their owners.
@@ -7,6 +7,10 @@
 **Sangfor Cloud Platform (SCP)**: VMware vSphere VMs, Microsoft Hyper-V VMs, Nutanix AHV VMs, Linux and
 Windows servers (virtual or physical), and systems as old as Windows Server 2003 and CentOS 3. It does
 V2V and P2V with a short cutover, and it **never loads a driver into the source system**.
+
+**Sangfor to Sangfor** works too: a VM that already runs on Sangfor HCI or SCP can be moved to another
+HCI cluster or another SCP, read agentless through the platform's backup interface while it keeps
+running.
 
 One file is enough to start: boot a VM from `hcimig-manager.iso`, open its web console, add machines,
 let them copy while they stay in use, and cut over in a maintenance window.
