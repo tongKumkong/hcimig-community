@@ -291,8 +291,11 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 		if sd.DiskAddress == nil || sd.DiskAddress.VMDiskUUID == "" {
 			return nil, fmt.Errorf("nutanix: snapshot %q reports disk %s without a vmdisk_uuid; it cannot be cloned into an image (the cluster sent: %s)", s.snap.name, d.Label, snap.specShown())
 		}
+		if sd.DiskAddress.VMDiskUUID == d.VMDiskUUID && snap.GroupUUID == "" {
+			return nil, fmt.Errorf("nutanix: snapshot %q names disk %s by the VM's live vmdisk_uuid but gives no group_uuid; an image cloned from it would copy the running disk, not the snapshot", s.snap.name, d.Label)
+		}
 		if sd.DiskAddress.VMDiskUUID == d.VMDiskUUID {
-			logf("nutanix: snapshot %q gives disk %s the same vmdisk_uuid as the VM's live disk; the image is cloned from it within snapshot group %s", s.snap.name, d.Label, snap.GroupUUID)
+			logf("nutanix: disk %s: the image is cloned from vmdisk %s as it is in snapshot group %s", d.Label, d.VMDiskUUID, snap.GroupUUID)
 		}
 		if sz := sd.size(); sz > 0 && sz != d.Size {
 			return nil, fmt.Errorf("nutanix: disk %s is %d bytes in the snapshot but %d bytes in the VM configuration", d.Label, sz, d.Size)

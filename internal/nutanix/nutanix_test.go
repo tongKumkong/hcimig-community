@@ -1001,7 +1001,7 @@ func TestShutdownThroughPrism(t *testing.T) {
 // without vm_disk_info in vm_create_spec: the create-spec shape lists the
 // disks as vm_disks, possibly with the address under vm_disk_clone.
 func TestSnapshotSpecShapes(t *testing.T) {
-	for _, shape := range []string{"vm_disks", "clone", "nobus", "byvmdisk"} {
+	for _, shape := range []string{"real", "vm_disks", "clone", "nobus", "byvmdisk"} {
 		t.Run(shape, func(t *testing.T) {
 			f := newFake(t)
 			f.snapShape = shape
@@ -1024,6 +1024,20 @@ func TestSnapshotSpecShapes(t *testing.T) {
 			checkClean(t, f)
 		})
 	}
+	t.Run("real-without-group", func(t *testing.T) {
+		f := newFake(t)
+		f.snapShape, f.noGroup = "real", true
+		f.addVM(uefiVM())
+		c := connectT(t, f, nil)
+		_, err := c.Open(uefiUUID, Options{})
+		if err == nil || !strings.Contains(err.Error(), "copy the running disk") {
+			t.Fatalf("a live vmdisk without a snapshot group must be refused: %v", err)
+		}
+		if f.count("POST "+v2Base+"/images") != 0 {
+			t.Fatalf("an image was asked for: %v", f.calls)
+		}
+		checkClean(t, f)
+	})
 	t.Run("none", func(t *testing.T) {
 		f := newFake(t)
 		f.snapShape = "none"

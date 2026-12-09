@@ -94,8 +94,9 @@ type vmDiskInfo struct {
 }
 
 type vmDiskClone struct {
-	DiskAddress *diskAddress `json:"disk_address"`
-	MinimumSize *num         `json:"minimum_size"`
+	DiskAddress          *diskAddress `json:"disk_address"`
+	MinimumSize          *num         `json:"minimum_size"`
+	StorageContainerUUID string       `json:"storage_container_uuid"`
 }
 
 type vmDiskCreate struct {
@@ -104,9 +105,30 @@ type vmDiskCreate struct {
 
 // filled returns d with the address and size taken from vm_disk_clone or
 // vm_disk_create where the entry itself gives none.
+//
+// Seen from a real cluster (2026-12-09): a snapshot's vm_create_spec lists
+// vm_disks whose disk_address has only device_bus/device_index, while
+// vm_disk_clone.disk_address.vmdisk_uuid names the VM's live disk and
+// vm_disk_clone.storage_container_uuid its container; no size and no
+// ndfs_filepath. The live vmdisk is cloned as it was in the snapshot by
+// naming the snapshot's group_uuid with it.
 func (d vmDiskInfo) filled() vmDiskInfo {
-	if d.DiskAddress == nil && d.VMDiskClone != nil {
-		d.DiskAddress = d.VMDiskClone.DiskAddress
+	if c := d.VMDiskClone; c != nil {
+		if d.DiskAddress == nil {
+			d.DiskAddress = c.DiskAddress
+		} else if ca := c.DiskAddress; ca != nil {
+			a := *d.DiskAddress
+			if a.VMDiskUUID == "" {
+				a.VMDiskUUID = ca.VMDiskUUID
+			}
+			if a.NDFSFilepath == "" {
+				a.NDFSFilepath = ca.NDFSFilepath
+			}
+			d.DiskAddress = &a
+		}
+		if d.StorageContainerUUID == "" {
+			d.StorageContainerUUID = c.StorageContainerUUID
+		}
 	}
 	if d.Size == nil && d.VMDiskClone != nil {
 		d.Size = d.VMDiskClone.MinimumSize

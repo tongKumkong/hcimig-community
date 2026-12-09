@@ -51,6 +51,7 @@ type fSnap struct {
 	uuid, name, group, vm string
 	spec                  map[string]interface{}
 	disks                 map[string][]byte // snapshot vmdisk uuid -> frozen data
+	live                  map[string]string // live vmdisk uuid -> snapshot vmdisk uuid
 }
 
 type fImage struct {
@@ -109,6 +110,7 @@ type fake struct {
 	// sent), "clone" (vm_disks with the address under vm_disk_clone),
 	// "none" (no disks at all).
 	snapShape string
+	noGroup   bool // snapshots answered without group_uuid
 	fileFail       func(off int64) int
 	deleteFail     map[string]int // uuid -> status
 	hook           func(method, path string)
@@ -388,7 +390,7 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 			id = fid()
 		}
 		if f.snapTaskFail == "" {
-			sn := &fSnap{uuid: id, name: sp.Name, group: fid(), vm: vm.uuid, disks: map[string][]byte{}}
+			sn := &fSnap{uuid: id, name: sp.Name, group: fid(), vm: vm.uuid, disks: map[string][]byte{}, live: map[string]string{}}
 			ids := map[*fDisk]string{}
 			for _, d := range vm.disks {
 				if d.cdrom {
@@ -397,6 +399,7 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 				cid := fid()
 				ids[d] = cid
 				sn.disks[cid] = append([]byte(nil), d.data...)
+				sn.live[d.vmdisk] = cid
 			}
 			sn.spec = f.vmJSON(vm, true, true, ids)
 			switch f.snapShape {
@@ -409,6 +412,26 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 						delete(e, "disk_address")
 						delete(e, "size")
 					}
+				}
+				sn.spec["vm_disks"] = l
+			case "real":
+				// As a real cluster sent it (2026-12-09): vm_disks, address
+				// with bus/index only, the live vmdisk and the container
+				// under vm_disk_clone, no size, no ndfs_filepath.
+				l, _ := sn.spec["vm_disk_info"].([]map[string]interface{})
+				delete(sn.spec, "vm_disk_info")
+				for i, e := range l {
+					d := vm.disks[i]
+					for k := range e {
+						if k != "is_cdrom" {
+							delete(e, k)
+						}
+					}
+					if !d.cdrom {
+						delete(e, "is_cdrom")
+					}
+					e["disk_address"] = map[string]interface{}{"device_bus": d.bus, "device_index": d.index}
+					e["vm_disk_clone"] = map[string]interface{}{"disk_address": map[string]interface{}{"vmdisk_uuid": d.vmdisk}, "storage_container_uuid": "ctr-1"}
 				}
 				sn.spec["vm_disks"] = l
 			case "none":
@@ -494,6 +517,10 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 			if d, ok := sn.disks[body.Clone.Addr.VMDisk]; ok && (body.Clone.Group == "" || body.Clone.Group == sn.group) {
 				data = d
 			}
+			// A live vmdisk named with the snapshot's group: its frozen copy.
+			if cid, ok := sn.live[body.Clone.Addr.VMDisk]; ok && body.Clone.Group == sn.group {
+				data = sn.disks[cid]
+			}
 		}
 		if data == nil {
 			v2err(w, 400, "vmdisk "+body.Clone.Addr.VMDisk+" not found in snapshot group "+body.Clone.Group)
@@ -548,8 +575,12 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 }
 
 func (f *fake) snapJSON(sn *fSnap) map[string]interface{} {
-	return map[string]interface{}{"uuid": sn.uuid, "snapshot_name": sn.name, "group_uuid": sn.group, "deleted": false,
+	m := map[string]interface{}{"uuid": sn.uuid, "snapshot_name": sn.name, "group_uuid": sn.group, "deleted": false,
 		"created_time": time.Now().UnixNano() / 1000, "logical_timestamp": 1, "vm_create_spec": sn.spec}
+	if f.noGroup {
+		delete(m, "group_uuid")
+	}
+	return m
 }
 
 func (f *fake) imageJSON(im *fImage, sizes bool) map[string]interface{} {
