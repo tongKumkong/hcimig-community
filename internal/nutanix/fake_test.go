@@ -102,6 +102,8 @@ type fake struct {
 	networks   map[string]string
 	vgs        []map[string]interface{}
 	pds        []map[string]interface{}
+	pdsx       *pdState // protection domains made through the API (pd_fake_test.go)
+	noID       bool     // GET /cluster without "id"
 	calls      []string
 	injects    map[string]*inject // "METHOD path" -> failures
 
@@ -356,7 +358,8 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 		writeJSON(w, 200, map[string]interface{}{"name": "fake-cluster", "uuid": "cl-uuid", "cluster_uuid": "cl-uuid", "version": "6.5.2",
 			"full_version": "el7.3-release-fraser-6.5.2-stable", "hypervisor_types": f.hypervisors, "cluster_functions": fn,
 			"is_registered_to_pc": true, "cluster_external_ipaddress": "192.0.2.10", "num_nodes": 3,
-			"cluster_external_data_services_ipaddress": f.dsip})
+			"cluster_external_data_services_ipaddress": f.dsip,
+			"id": f.clusterID(), "cluster_incarnation_id": fakeIncarnation})
 	case r.Method == "GET" && p == "/vms":
 		off, _ := strconv.Atoi(q.Get("offset"))
 		length, _ := strconv.Atoi(q.Get("length"))
@@ -425,8 +428,8 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 			ents = append(ents, map[string]interface{}{"name": fmt.Sprintf("node-%d", i+1), "service_vmexternal_ip": ip})
 		}
 		writeJSON(w, 200, map[string]interface{}{"metadata": meta(len(ents)), "entities": ents})
-	case r.Method == "GET" && p == "/protection_domains":
-		writeJSON(w, 200, map[string]interface{}{"metadata": meta(len(f.pds)), "entities": f.pds})
+	case seg[0] == "protection_domains":
+		f.pdCall(w, r, seg)
 	case r.Method == "POST" && len(seg) == 3 && seg[0] == "vms" && seg[2] == "set_power_state":
 		vm := f.vms[seg[1]]
 		if vm == nil {
@@ -585,6 +588,7 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 				Clone struct {
 					Addr struct {
 						VMDisk string `json:"vmdisk_uuid"`
+						Path   string `json:"ndfs_filepath"`
 					} `json:"disk_address"`
 					Group     string `json:"snapshot_group_uuid"`
 					Container string `json:"storage_container_uuid"`
@@ -611,6 +615,20 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 				return
 			}
 			var data []byte
+			if pth := d.Clone.Addr.Path; pth != "" {
+				// A protection-domain snapshot's file (seen on AOS 7.3).
+				if strings.HasPrefix(pth, "/") {
+					v2err(w, 400, "Invalid path for clone spec "+pth+", expected relative path from container")
+					return
+				}
+				data = f.pdFile("/" + f.ctrName(d.Clone.Container) + "/" + pth)
+				if data == nil {
+					v2err(w, 400, "File "+pth+" not found in container "+d.Clone.Container)
+					return
+				}
+				vg.disks[d.Index] = append([]byte(nil), data...)
+				continue
+			}
 			for _, sn := range f.snaps {
 				if sn.group != d.Clone.Group {
 					continue
@@ -633,7 +651,8 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 	case r.Method == "GET" && len(seg) == 2 && seg[0] == "volume_groups":
 		vg := f.vgroups[seg[1]]
 		if vg == nil {
-			v2err(w, 404, "Volume group does not exist")
+			// As a real AOS 7.3.0.6 answered for a deleted one.
+			v2err(w, 422, "Some VGs were not found: ["+seg[1]+"]; error code 2900")
 			return
 		}
 		writeJSON(w, 200, vgJSON(vg))
@@ -896,6 +915,9 @@ func (f *fake) v3(w http.ResponseWriter, r *http.Request, p string) {
 // snapDiskData finds the frozen data of a snapshot disk by its file path
 // (ndfs_filepath in the snapshot's vm_create_spec).
 func (f *fake) snapDiskData(path string) ([]byte, bool) {
+	if d := f.pdFile(path); d != nil {
+		return d, true
+	}
 	for _, sn := range f.snaps {
 		for id, d := range sn.disks {
 			if "/default-container/.acropolis/vmdisk/"+id == path {
@@ -926,6 +948,11 @@ func (f *fake) changedRegions(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.crtCalls++
+	if f.isLivePath(req.Snap) || f.isLivePath(req.Ref) {
+		writeJSON(w, 400, map[string]interface{}{"api_version": "3.1", "code": 400, "state": "ERROR",
+			"message_list": []map[string]interface{}{{"message": "Snapshot file pathname " + req.Snap + " is not valid", "reason": "kInvalidValue"}}})
+		return
+	}
 	cur, ok := f.snapDiskData(req.Snap)
 	if !ok {
 		v3err(w, 404, "ENTITY_NOT_FOUND", "snapshot file "+req.Snap+" not found")
@@ -973,7 +1000,9 @@ func (f *fake) changedRegions(w http.ResponseWriter, r *http.Request) {
 			}
 			o = ref[off:e]
 		}
-		if string(c) == string(o) {
+		if string(c) == string(o) || req.Ref == "" && isZero(c) {
+			// With no reference: the regions that hold data (a block of
+			// zeros stands for one never written here).
 			continue
 		}
 		typ := "REGULAR"

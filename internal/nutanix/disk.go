@@ -37,6 +37,14 @@ type Disk struct {
 	key        string
 	liveVMDisk string
 
+	// Protection-domain route (pd.go): delta is set once ChangedSince gave
+	// the regions of this pass, so the regions that hold data are not asked
+	// too; alloc is that answer (Allocated).
+	delta     atomic.Bool
+	allocOnce sync.Once
+	alloc     []transfer.Extent
+	allocOK   bool
+
 	// blk: the disk is read over iSCSI (vg.go) instead of the image.
 	blk interface {
 		ReadAt(p []byte, off int64) (int, error)

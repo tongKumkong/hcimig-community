@@ -19,7 +19,7 @@ var jobParamKeys = map[string]bool{
 	"virtio": true, "disk_bus": true, "nic_model": true, "guest_tools": true, "restore_ip": true,
 	"change_record": true, "catch_up": true, "shutdown_order": true,
 	"storage": true, "storage_policy": true, "network": true, "networks": true, "preallocate": true, "cpu": true,
-	"drop_dead_shadow_storage": true, "adapt": true, "firmware": true,
+	"drop_dead_shadow_storage": true, "adapt": true, "firmware": true, "nutanix_pd": true,
 }
 
 // jobFixKeys are the switches of the adaptation a job may turn: each one
@@ -52,6 +52,9 @@ func checkJobParams(p map[string]string) error {
 		}
 		if k == "adapt" && p[k] != "off" && p[k] != "on" {
 			return fmt.Errorf("a job's setting %q is off (the copied system is left as it is on the destination: no driver, ramdisk, name, network or tools change) or on (it is adapted, also on a destination that is a physical machine), not %q; without it the system is adapted, except on a destination that is a physical machine", k, p[k])
+		}
+		if k == "nutanix_pd" && p[k] != "auto" && p[k] != "existing" && p[k] != "off" {
+			return fmt.Errorf("a job's setting %q is auto (the default, a Nutanix VM: changes are tracked through a protection domain hcimig adds on the cluster for a VM in none, and removes when the migration ends; a VM already in one compares the whole disk), existing (as auto, and a VM already in a protection domain gets hcimig's own local snapshots in that domain) or off (no protection domain: every copy compares the whole disk), not %q", k, p[k])
 		}
 		if k == "firmware" && p[k] != "bios" && p[k] != "uefi" {
 			return fmt.Errorf("a job's setting %q is bios or uefi (for a source that is a disk image file, where the firmware is only read off the partition table), not %q", k, p[k])

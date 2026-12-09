@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"hcimig/internal/nutanix"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ func TestShortCutoverField(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 	// A source that can, whose last copy left a record: short, reads "written".
+	// (A Nutanix VM: its tracking follows its setting, auto by default.)
 	nx := &Node{ID: "n2", Machine: &inventory.Machine{Platform: "nutanix", Tracking: &inventory.Tracking{Short: true, How: "Nutanix changed regions", Why: "x"}}}
 	m.Nodes["n2"] = nx
 	end := time.Now().Add(-90 * time.Second)
@@ -28,13 +30,13 @@ func TestShortCutoverField(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 	f := m.forecastFor(j)
-	if f.Reads != "written" || f.How != "Nutanix changed regions" || f.LastCopyAt == nil || f.LastCopyAgeS < 85 || f.LastCopyAgeS > 100 {
+	if f.Reads != "written" || f.How != nutanix.PDTrackingHow || f.LastCopyAt == nil || f.LastCopyAgeS < 85 || f.LastCopyAgeS > 100 {
 		t.Fatalf("forecast %+v", f)
 	}
 	// The same source whose last copy could not use it: not short, and why.
 	j.Memo.Changes = []string{""}
 	s = m.shortCutover(nx, j)
-	if s.Short || s.Reads != "all" || !strings.Contains(s.Why, "Nutanix changed regions was not available") {
+	if s.Short || s.Reads != "all" || !strings.Contains(s.Why, nutanix.PDTrackingHow+" was not available") {
 		t.Fatalf("%+v", s)
 	}
 	// VMware with change tracking switched off in Settings.

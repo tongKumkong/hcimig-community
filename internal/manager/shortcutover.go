@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/nutanix"
 )
 
 // ShortCutover is a machine's "short cutover: yes/no, why": whether its
@@ -44,6 +45,12 @@ func (m *Manager) shortCutover(n *Node, j *Job) *ShortCutover {
 		// The inventory says nothing of its tracking (an older stored
 		// inventory, a reader that does not say): what its kind has.
 		s = kindTracking(recordKind(n))
+	}
+	if mach.Platform == "nutanix" {
+		// A Nutanix VM's tracking follows the job's setting (nutanix_pd)
+		// and the protection domain the VM is in, not what the last
+		// copy's inventory said.
+		s = nutanixTracking(mach, nutanixPDMode(j))
 	}
 	// One source of truth (round 10): proven, record and from are the
 	// trust rule's (recordTrust), the same that cutover-check shows, never
@@ -95,6 +102,39 @@ func (m *Manager) shortCutover(n *Node, j *Job) *ShortCutover {
 // checkedWords: why a record is checked (the trust rule's "checked").
 const checkedWords = "Not yet proven on real systems, so it is checked: each copy also compares a random sample outside what it reports, and before the cutover hcimig compares the whole disk while the machine keeps running"
 
+// nutanixPDMode: the job's setting nutanix_pd (auto when it has none: also
+// a job set up before the setting existed; and for a source without a job).
+func nutanixPDMode(j *Job) string {
+	if j != nil {
+		if v := j.Params["nutanix_pd"]; v != "" {
+			return v
+		}
+	}
+	return "auto"
+}
+
+// nutanixTracking: a Nutanix VM's short cutover for the setting mode and
+// the protection domain its inventory says it is in already.
+func nutanixTracking(mach *inventory.Machine, mode string) *ShortCutover {
+	pd := mach.ProtectionDomain
+	switch {
+	case mode == "off":
+		return &ShortCutover{Short: false,
+			Why: "tracking changes through a protection domain is switched off for this machine, and Prism Element reports changed regions only between protection-domain snapshots: every copy, the final one too, reads the whole disk and sends only the blocks that differ"}
+	case pd != nil && mode != "existing":
+		return &ShortCutover{Short: false,
+			Why: fmt.Sprintf("the VM is already in protection domain %q, and with the setting \"auto\" hcimig does not add snapshots to a domain it did not make: every copy compares the whole disk. Choose \"existing\" in its settings to track changes with hcimig's own local snapshots in that domain", pd.Name)}
+	case pd != nil && !pd.Usable:
+		return &ShortCutover{Short: false,
+			Why: fmt.Sprintf("the VM is in protection domain %q, which hcimig does not use (%s): every copy compares the whole disk", pd.Name, pd.Why)}
+	case pd != nil:
+		return &ShortCutover{Short: true, How: nutanix.PDTrackingHow,
+			Why: nutanix.ExistingPDWords(pd.Name, pd.VMs) + "; the final copy reads only the regions Prism says changed since hcimig's snapshot of the copy before. When that cannot be done for a copy, it compares the whole disk and its log says why"}
+	}
+	return &ShortCutover{Short: true, How: nutanix.PDTrackingHow,
+		Why: "each copy reads a snapshot of a protection domain hcimig adds on the cluster for this VM alone (removed when the migration ends); the final copy reads only the regions Prism says changed since the snapshot of the copy before. When that cannot be done for a copy (a call refused, the VM put into another domain), it compares the whole disk and its log says why"}
+}
+
 // kindTracking: what a kind of source has when its inventory does not say.
 func kindTracking(kind string) *ShortCutover {
 	switch kind {
@@ -105,8 +145,7 @@ func kindTracking(kind string) *ShortCutover {
 		return &ShortCutover{Short: true, How: "Hyper-V resilient change tracking",
 			Why: "Hyper-V records what is written between copies: the final copy reads only that"}
 	case "nutanix":
-		return &ShortCutover{Short: false,
-			Why: "Prism Element reports changed regions only for protection-domain snapshots, which hcimig does not make (seen on AOS 7.3): every copy, the final one too, reads the whole disk and sends only the blocks that differ. For a short cutover, run the agent inside the guest"}
+		return nutanixTracking(&inventory.Machine{Platform: "nutanix"}, "auto")
 	case "scp":
 		return &ShortCutover{Short: true, How: "Sangfor changed-block tracking",
 			Why: "the platform records what the VM writes between copies (switched on by the first copy when it is off): the final copy reads only that"}

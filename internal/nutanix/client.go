@@ -153,6 +153,16 @@ type Client struct {
 	// nothing better is known; lost when the process ends.
 	kmu           sync.Mutex
 	confirmedSnap map[string]string
+
+	// pdDir: "<cluster id>-<incarnation id>", the directory part of a
+	// protection-domain snapshot's files (pd.go); "" when the cluster did
+	// not say.
+	pdDir string
+
+	// pdMade: per VM and owner, the snapshot ids this process asked for in
+	// a protection domain hcimig did not make (pd.go); only those are ever
+	// deleted there.
+	pdMade map[string][]string
 }
 
 type readStats struct {
@@ -319,6 +329,10 @@ type clusterDTO struct {
 	RegisteredToPC  bool     `json:"is_registered_to_pc"`
 	ExternalIP      string   `json:"cluster_external_ipaddress"`
 	DataServicesIP  string   `json:"cluster_external_data_services_ipaddress"`
+	// ID ("<uuid-ish>::<cluster id>") and the incarnation id name the
+	// directory of a protection-domain snapshot (pd.go).
+	ID          string      `json:"id"`
+	Incarnation json.Number `json:"cluster_incarnation_id"`
 }
 
 func (c *Client) readCluster(ctx context.Context) error {
@@ -332,6 +346,7 @@ func (c *Client) readCluster(ctx context.Context) error {
 	if c.about.UUID == "" {
 		c.about.UUID = cl.ClusterUUID
 	}
+	c.pdDir = pdDirName(cl.ID, cl.Incarnation)
 	if cl.Name == "" && cl.UUID == "" && cl.ClusterUUID == "" && cl.Version == "" {
 		return fmt.Errorf("nutanix: GET %s/cluster at %s answered without a cluster name, uuid or version; this is not a Prism Element v2.0 API", v2Base, c.base)
 	}

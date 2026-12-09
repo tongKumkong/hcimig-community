@@ -39,8 +39,14 @@ package nutanix
 // token for another disk, a token naming a snapshot that is no longer kept
 // or is gone, or pages of the answer that do not fit together.
 //
-// The changed-regions request and answer, and the snapshot fields used, are
-// shaped from documentation, not yet seen from a real cluster.
+// With Options.ProtectionDomain (pd.go) the snapshots are those of a
+// protection domain made for the VM, the same keep rules hold, and the
+// tokens are of another format (tokenPrefixPD); a token of one route is
+// never used on the other.
+//
+// The changed-regions request and answer were seen from a real Prism
+// Element (AOS 7.3.0.6) for protection-domain snapshot files; the plain
+// snapshot fields used for tokenPrefix are shaped from documentation.
 
 import (
 	"context"
@@ -63,10 +69,14 @@ const maxKept = 2
 // later format be told apart.
 const tokenPrefix = "nutanix-crt1"
 
+// "nutanix-crt2" was the format of a Prism Central route that is gone: its
+// tokens are refused (the whole disk is compared once).
+
 // changeToken is what a token names: the snapshot this pass read, the disk
 // (bus.index and the VM's own vmdisk uuid, which stay the same from pass to
 // pass) and its size.
 type changeToken struct {
+	pd     bool // tokenPrefixPD (pd.go)
 	snap   string
 	disk   string
 	vmdisk string
@@ -74,15 +84,19 @@ type changeToken struct {
 }
 
 func (t changeToken) String() string {
+	if t.pd {
+		return fmt.Sprintf("%s snap=%s disk=%s vmdisk=%s size=%d", tokenPrefixPD, t.snap, t.disk, t.vmdisk, t.size)
+	}
 	return fmt.Sprintf("%s snap=%s disk=%s vmdisk=%s size=%d", tokenPrefix, t.snap, t.disk, t.vmdisk, t.size)
 }
 
 func parseChangeToken(s string) (changeToken, error) {
 	var t changeToken
 	f := strings.Fields(s)
-	if len(f) == 0 || f[0] != tokenPrefix {
-		return t, fmt.Errorf("the change token %q is not one of this reader's (%s ...)", s, tokenPrefix)
+	if len(f) == 0 || (f[0] != tokenPrefix && f[0] != tokenPrefixPD) {
+		return t, fmt.Errorf("the change token %q is not one of this reader's (%s or %s ...)", s, tokenPrefix, tokenPrefixPD)
 	}
+	t.pd = f[0] == tokenPrefixPD
 	seen := map[string]bool{}
 	for _, kv := range f[1:] {
 		i := strings.IndexByte(kv, '=')
@@ -117,6 +131,12 @@ func parseChangeToken(s string) (changeToken, error) {
 // snapshot of this pass is not kept for the next one (no Options.TrackChanges,
 // or Options.LastPass), or when the snapshot gives no file path for the disk.
 func (d *Disk) ChangeToken() string {
+	if d.s != nil && d.s.pdRoute {
+		if !d.s.keepsSnapshot() || d.snapPath == "" || d.snapUUID == "" {
+			return ""
+		}
+		return changeToken{pd: true, snap: d.snapUUID, disk: d.key, vmdisk: d.liveVMDisk, size: d.size}.String()
+	}
 	if d.s == nil || !d.s.keepsSnapshot() || d.snapPath == "" || d.snapUUID == "" {
 		return ""
 	}
@@ -141,7 +161,11 @@ func (d *Disk) ChangedSince(token string) ([]transfer.Extent, error) {
 	for _, e := range ext {
 		sum += e.Length
 	}
-	d.c.logf("nutanix: disk %s: %d bytes in %d region(s) changed since snapshot %q (Prism changed regions)", d.info.Name, sum, len(ext), name)
+	what := "snapshot"
+	if d.s != nil && d.s.pdRoute {
+		what = "protection-domain snapshot"
+	}
+	d.c.logf("nutanix: disk %s: %d bytes in %d region(s) changed since %s %q (Prism changed regions)", d.info.Name, sum, len(ext), what, name)
 	return ext, nil
 }
 
@@ -157,26 +181,48 @@ func (d *Disk) changedSince(token string) ([]transfer.Extent, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	switch {
+	case t.pd && !s.pdRoute:
+		return nil, "", errors.New("the last pass read a protection-domain snapshot, this one did not (the protection domain was not used for it)")
+	case !t.pd && s.pdRoute:
+		return nil, "", errors.New("the last pass did not read a protection-domain snapshot, this one does: there is nothing to compare with yet")
+	}
 	if t.disk != d.key || (t.vmdisk != "" && d.liveVMDisk != "" && t.vmdisk != d.liveVMDisk) {
 		return nil, "", fmt.Errorf("the change token is for disk %s (vmdisk %s), not for this disk %s (vmdisk %s)", t.disk, t.vmdisk, d.key, d.liveVMDisk)
 	}
 	if t.size != d.size {
 		return nil, "", fmt.Errorf("the disk size changed since the last pass (%d bytes then, %d now)", t.size, d.size)
 	}
-	k := s.keptByUUID(t.snap)
+	kind := "snapshot"
+	var k *object
+	if t.pd {
+		k = s.keptPD(t.snap)
+	} else {
+		k = s.keptByUUID(t.snap)
+	}
 	if k == nil {
 		if len(s.kept) == 0 {
-			return nil, "", fmt.Errorf("the snapshot named by the change token (%s) is not on the cluster any more (none of this manager's snapshots of the VM was kept)", t.snap)
+			return nil, "", fmt.Errorf("the %s named by the change token (%s) is not on the cluster any more (none of this manager's %ss of the VM was kept)", kind, t.snap, kind)
 		}
 		var l []string
 		for _, o := range s.kept {
 			l = append(l, o.String())
 		}
-		return nil, "", fmt.Errorf("the snapshot named by the change token (%s) is not on the cluster any more (kept: %s)", t.snap, strings.Join(l, ", "))
+		return nil, "", fmt.Errorf("the %s named by the change token (%s) is not on the cluster any more (kept: %s)", kind, t.snap, strings.Join(l, ", "))
 	}
 	// The memo names k: no other kept snapshot can be named again.
 	s.markAsked(k)
 	d.c.confirm(s.vm, s.owner, k.uuid)
+	if t.pd {
+		if t.snap == d.snapUUID {
+			return nil, k.name, errors.New("the change token names this pass's own snapshot")
+		}
+		ext, err := d.regionsSincePD(k)
+		if err == nil {
+			d.delta.Store(true)
+		}
+		return ext, k.name, err
+	}
 	ext, err := d.regionsSince(t)
 	return ext, k.name, err
 }
@@ -419,8 +465,9 @@ func (c *Client) confirmed(vm, owner string) string {
 
 // RemoveKept removes what this reader keeps of a VM between passes for
 // owner (the snapshots of earlier passes, kept with Options.TrackChanges,
-// including the one a last pass compared with) and any leftover image or
-// snapshot of that owner. Call it when the VM is no longer read: its job is
+// including the one a last pass compared with), any leftover image or
+// snapshot of that owner, and the protection domain made for the VM with
+// Options.ProtectionDomain (its snapshots, the VM's membership, the domain). Call it when the VM is no longer read: its job is
 // deleted, moved, or done after its last pass. Another manager's objects
 // are left alone (OtherManagerError).
 func (c *Client) RemoveKept(ctx context.Context, vm, owner string) error {
@@ -431,6 +478,21 @@ func (c *Client) RemoveKept(ctx context.Context, vm, owner string) error {
 	note, _, other := c.removeLeftovers(ctx, vm, "", mine, 0, "", owner, c.logf, nil, 30*time.Minute)
 	if other != nil {
 		return other
+	}
+	// The protection domain hcimig made for the VM (pd.go), with its
+	// snapshots and the VM's membership.
+	probs, pother := c.removePDs(ctx, vm, mine)
+	if pother != nil {
+		pother.VM = vm
+		return pother
+	}
+	if len(probs) > 0 {
+		pn := "protection domains of hcimig could not all be removed: " + strings.Join(probs, "; ")
+		if note != "" {
+			note += "; " + pn
+		} else {
+			note = pn
+		}
 	}
 	if note != "" {
 		return errors.New("nutanix: " + note)

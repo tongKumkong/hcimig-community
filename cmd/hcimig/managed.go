@@ -901,6 +901,7 @@ func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Comma
 	o.Sample, o.Audit, o.NoRecord = cmd.Sample, cmd.Audit, cmd.NoRecord
 	o.Last = cmd.Last // what the manager kept of the last good pass; this process's own memory of it wins
 	src.plain, src.plainIDs = cmd.PlainDisks, cmd.PlainIDs
+	src.pd = cmd.ProtectionDomain
 	if ctl.stopped() {
 		cs.Skip("the pass was stopped by the operator before it connected")
 		return nil, errStopped

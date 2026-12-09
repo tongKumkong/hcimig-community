@@ -633,8 +633,11 @@ function stateWith(jobs, extraNodes) {
       if (seen[p]) continue;
       seen[p] = true;
       await visit(win, '#/setup/' + src.id);
-      const has = mainText(win).indexOf(T('setup.freeze')) >= 0;
+      // A Linux agent flushes by default and offers the freeze as an extra
+      // (owner 2026-12-09); VMware keeps the quiesced snapshot, on.
+      const has = mainText(win).indexOf(T(p === 'linux' ? 'setup.freeze.linux' : 'setup.freeze')) >= 0;
       assert.strictEqual(has, p === 'linux' || p === 'vmware', p + ': offered = ' + has);
+      if (p === 'linux' || p === 'vmware') assert.strictEqual(!!A.forms.setup.freeze, p === 'vmware', p + ': on by default = ' + A.forms.setup.freeze);
     }
     assert.ok(seen.linux, 'the demo has a Linux source waiting to be set up');
   });
@@ -5095,6 +5098,61 @@ function stateWith(jobs, extraNodes) {
       const mac = r3k(form, 'input', 'js-mac');
       assert.ok(mac && mac.disabled && /You made this VM by hand with its cards/.test(form.textContent), 'keep MAC is not offered for a hand-made VM');
       assert.ok(!r3k(form, 'input', 'js-start'), 'nor starting it');
+    }
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  await test('a Nutanix VM: tracking through a protection domain is one setting (auto, existing, off), auto unless changed, sent as nutanix_pd; the hint names the domain the VM is in; no such setting for other sources', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en');
+    const A = win.HC.app, w = A.demo.world;
+    const main = () => win.document.getElementById('main');
+    const plat = (x) => ((w.nodes[x.source_node] || {}).machine || {}).platform;
+    const cands = Object.values(w.jobs).filter((x) => x.state === 'synced' && x.vm && !x.then_cutover);
+    let j = cands.filter((x) => plat(x) === 'nutanix')[0];
+    if (!j) { j = cands[0]; w.nodes[j.source_node].machine.platform = 'nutanix'; w.changed(); }
+    const o = cands.filter((x) => x !== j && plat(x) !== 'nutanix')[0];
+    const sent = []; const act = w.action;
+    w.action = function (id, action, arg) { if (action === 'settings') sent.push(JSON.parse(arg)); return act.apply(this, arguments); };
+    const open = async (id) => {
+      await visit(win, '#/machine/' + encodeURIComponent(id)); await win.timers.advance(1500);
+      return main();
+    };
+    await open(j.id);
+    const now = main().querySelector('[data-nutanix-pd]');
+    assert.ok(now && now.getAttribute('data-nutanix-pd') === 'auto' && /Automatic/.test(now.textContent), 'read as automatic by default');
+    r3k(main(), 'button', 'd-jset').click(); await win.timers.advance(200);
+    let form = main().querySelector('[data-form="jset"]');
+    let sel = r3k(form, 'select', 'js-nxpd');
+    assert.ok(sel && sel.querySelectorAll('option').length === 3 && form.querySelector('[data-nutanix-pd-field="auto"]'), 'one control with three values, automatic chosen');
+    assert.ok(/adds a protection domain holding only this VM/.test(form.textContent) && /removes it when the migration ends/.test(form.textContent), 'says what it does to the cluster');
+    sel.value = 'off'; sel.dispatchEvent(mkEvent('change')); await win.timers.advance(50);
+    form = main().querySelector('[data-form="jset"]');
+    assert.ok(/reads the whole disk/.test(form.textContent), 'off says every copy reads the whole disk');
+    // Another Nutanix VM the inventory knows is in a domain: the hint names it.
+    r3k(main(), 'button', 'js-cancel').click(); await win.timers.advance(50);
+    const k = cands.filter((x) => x !== j && x !== o && x.source_node !== j.source_node)[0];
+    w.nodes[k.source_node].machine.platform = 'nutanix';
+    w.nodes[k.source_node].machine.protection_domain = { name: 'pd-finance', vms: 3, usable: true }; w.changed();
+    await open(k.id);
+    if (!main().querySelector('[data-form="jset"]')) { r3k(main(), 'button', 'd-jset').click(); await win.timers.advance(200); }
+    form = main().querySelector('[data-form="jset"]');
+    assert.ok(form && form.querySelector('[data-nutanix-pd-in="pd-finance"][data-nutanix-pd-field="auto"]'), 'the form knows the domain, automatic');
+    assert.ok(/already in protection domain pd-finance/.test(form.textContent) && /compares the whole disk/.test(form.textContent), 'auto says the VM in a domain compares whole disks');
+    sel = r3k(form, 'select', 'js-nxpd'); sel.value = 'existing'; sel.dispatchEvent(mkEvent('change')); await win.timers.advance(50);
+    form = main().querySelector('[data-form="jset"]');
+    assert.ok(/existing protection domain pd-finance: hcimig adds snapshots there \(they cover all 3 VMs of it, stay local, are deleted by hcimig or expire after 7 days\)/.test(form.textContent), 'existing says what it adds to that domain');
+    r3k(main(), 'button', 'js-save').click(); await win.timers.advance(1500);
+    assert.deepStrictEqual(sent, [{ nutanix_pd: 'existing' }], 'only the setting is sent');
+    assert.strictEqual(w.jobs[k.id].params.nutanix_pd, 'existing', 'kept as the job param');
+    assert.strictEqual(main().querySelector('[data-nutanix-pd]').getAttribute('data-nutanix-pd'), 'existing', 'and read back');
+    assert.throws(() => w.action(k.id, 'settings', JSON.stringify({ nutanix_pd: true })), /auto, existing or off/);
+    if (o) {
+      await open(o.id);
+      assert.ok(!main().querySelector('[data-nutanix-pd]'), 'not on another source');
+      r3k(main(), 'button', 'd-jset').click(); await win.timers.advance(200);
+      assert.ok(!r3k(main().querySelector('[data-form="jset"]'), 'select', 'js-nxpd'), 'not offered for another source');
+      assert.throws(() => w.action(o.id, 'settings', JSON.stringify({ nutanix_pd: 'off' })), /only for a VM read from a Nutanix/);
     }
     assert.deepStrictEqual(badText(win), []);
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);

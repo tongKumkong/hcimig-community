@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"hcimig/internal/inventory"
@@ -106,12 +107,22 @@ func nutanixSource(a *agentFlags) *passSource {
 				lt.Infof("Nutanix snapshots through this API are crash-consistent: the guest is not quiesced. For an application-consistent final copy, shut the VM down before cutover.")
 			}
 			owner, _, adopt := getReaderOwner()
-			// No snapshot is kept between passes: Prism Element answers
-			// changed regions only for protection-domain snapshots (seen
-			// on AOS 7.3), so each pass reads the whole disk and sends
-			// only what differs. Snapshots kept by an older version are
-			// removed as leftovers by Open.
-			s, err := c.Open(vm.UUID, nutanix.Options{Trace: lt, Logf: logf, Owner: owner, Adopt: adopt})
+			// Prism Element answers changed regions only between
+			// protection-domain snapshots (seen on AOS 7.3). With the job's
+			// setting (auto unless switched off; or
+			// --nutanix-protection-domain by hand) each pass reads such a
+			// snapshot, kept until the next pass asks which regions changed
+			// since; the final pass keeps only the one it compared with, and
+			// the manager removes the rest at job end (RemoveKept). Off, each
+			// pass reads a plain snapshot, the whole disk, and sends only
+			// what differs (internal/nutanix pd.go).
+			mode := ps.pd
+			if mode == "" {
+				mode = a.nxPD
+			}
+			s, err := c.Open(vm.UUID, nutanix.Options{Trace: lt, Logf: logf, Owner: owner, Adopt: adopt,
+				LastPass: ps.final, ProtectionDomain: nutanix.PDMode(mode),
+				IgnoreAllocated: atomic.LoadInt32(&allocDistrust) == 1})
 			if err != nil {
 				return nil, nil, nil, err
 			}

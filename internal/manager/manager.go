@@ -95,6 +95,10 @@ type Command struct {
 	Owner     string   `json:"owner,omitempty"`
 	OwnerName string   `json:"owner_name,omitempty"`
 	Adopt     []string `json:"adopt,omitempty"`
+	// ProtectionDomain (sync, a Nutanix VM): auto | existing | off, the
+	// job's setting nutanix_pd (auto when it has none). A reader that does
+	// not know the field reads as with off.
+	ProtectionDomain string `json:"nutanix_pd,omitempty"`
 	// Disconnect (uninstall): take the source off the network after
 	// removing hcimig (its network cards are disabled, nothing is unplugged
 	// or reassigned).
@@ -3033,7 +3037,11 @@ func (m *Manager) startPass(j *Job, final bool) error {
 	j.FailedStep = ""
 	m.serve(j, rcv) // idempotent: makes sure the receiver expects this job
 	c := Command{Cmd: "sync", Job: j.ID, Token: j.Token, Final: final, Compress: !j.NoCompress, LimitMbps: m.limitFor(j),
-		Disks: j.Disks, PlainDisks: j.Plain, PlainIDs: j.PlainIDs, Options: map[string]string{}, Pass: j.PassNo, Last: j.Memo, NoAlloc: j.NoAlloc}
+		Disks: j.Disks, PlainDisks: j.Plain, PlainIDs: j.PlainIDs, Options: map[string]string{}, Pass: j.PassNo, Last: j.Memo, NoAlloc: j.NoAlloc,
+	}
+	if src.Machine != nil && src.Machine.Platform == "nutanix" {
+		c.ProtectionDomain = nutanixPDMode(j)
+	}
 	m.ownCommand(&c, j)
 	c.ShutdownFirst = final && shutdownFirst(j, src)
 	if j.NoMemo {

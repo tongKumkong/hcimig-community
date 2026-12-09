@@ -500,6 +500,8 @@ func openLocal(s *Session, o *Options) error {
 		}
 		s.Held = held
 		s.onClose(func() error { thaw(); return nil })
+	} else if len(o.Images) == 0 {
+		flushOnly(o)
 	}
 	// The cut that this pass's written areas are counted from, and the
 	// state of each disk (see writeState). Both come before the pass reads
@@ -958,5 +960,23 @@ func ThawGuard(args []string) {
 	}
 	for i := len(mounts) - 1; i >= 0; i-- {
 		ioctlFS(mounts[i], fiThaw)
+	}
+}
+
+// flushOnly writes out what the filesystems still hold in memory, without
+// stopping anyone from writing (owner 2026-12-09: a freeze holds every
+// writing program for the whole final copy, too much for a proof of
+// concept; for production the services are stopped first). It is what a
+// pass does when it does not freeze. A system that cannot finish in a
+// minute is read as it is.
+func flushOnly(o *Options) {
+	done := make(chan struct{})
+	t0 := time.Now()
+	go func() { syscall.Sync(); close(done) }()
+	select {
+	case <-done:
+		o.logf("flushed the filesystems to disk in %s (writes are not paused)", time.Since(t0).Round(time.Millisecond))
+	case <-time.After(time.Minute):
+		o.logf("flushing the filesystems to disk is still running after a minute: reading on (writes are not paused)")
 	}
 }

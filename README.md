@@ -243,7 +243,8 @@ The manager also runs as a program on Linux, macOS or Windows:
 | Sources and new VMs → manager (control) | TCP 8443, outbound from them |
 | Source → new VM (data), or both → manager relay | TCP 7443 |
 | Machines at other sites → manager | one public TCP port of your choice (for example 443) |
-| Manager → Sangfor HCI / SCP, vCenter / ESXi, Prism Element | TCP 443 |
+| Manager → Sangfor HCI / SCP, vCenter / ESXi | TCP 443 |
+| Manager → Prism Element | TCP 9440 |
 
 For VMware, the manager signs in to vCenter or ESXi itself (to list the VMs and to place a collector),
 so it must reach that address. The VMs being read need no connection to the manager at all.

@@ -60,6 +60,19 @@ type Options struct {
 	ISCSIDial func(ctx context.Context, addr string) (net.Conn, error)
 	// ISCSIInitiator overrides the iSCSI initiator name (tests).
 	ISCSIInitiator string
+	// ProtectionDomain: read the pass through a snapshot of a protection
+	// domain, so that Prism can say which regions changed since the last
+	// pass (pd.go): PDAuto (hcimig's own domain for a VM in none, removed
+	// by Client.RemoveKept), PDExisting (also the domain a VM is already
+	// in, changing nothing of it but adding snapshots), PDOff or "" (as
+	// before: no protection-domain route). Its snapshots are kept between
+	// passes as with TrackChanges, whatever TrackChanges says; LastPass
+	// applies. When the route cannot be used the pass reads a plain
+	// snapshot and says why.
+	ProtectionDomain PDMode
+	// IgnoreAllocated: do not say which regions of a disk hold data
+	// (Disk.Allocated); the list was caught wrong for this machine.
+	IgnoreAllocated bool
 }
 
 var ownerRe = regexp.MustCompile(`^m([0-9a-f]{8})-`)
@@ -97,29 +110,42 @@ type Session struct {
 	ctx    context.Context // cancelled by Close: stops reads in flight
 	cancel context.CancelFunc
 
-	snap    object
-	images  []*object
-	vgs     []*object       // volume groups made for the iSCSI route (vg.go)
-	is      *iscsi.Session  // the iSCSI session, when the disks are read over iSCSI
-	iqn     string          // our initiator name, opened on the volume group
-	track   bool            // Options.TrackChanges
-	keep    bool            // the snapshot stays at Close (under objMu)
-	opened  bool            // Open succeeded (under objMu)
-	owner   string          // Options.Owner
-	kept    []*object       // snapshots of earlier passes kept to compare with, newest first (at most maxKept)
-	asked   map[string]bool // uuids of kept snapshots named by a ChangedSince token (under objMu)
-	objMu   sync.Mutex
-	closed  int32
-	once    sync.Once
-	done    chan struct{}
-	err     error
-	removed []string
+	snap object // the snapshot (of the protection domain on the pdRoute)
+	// pdRoute: this pass reads a snapshot of protection domain pd (pd.go).
+	pdRoute     bool
+	pd          string     // the protection domain read through
+	pdForeign   bool       // pd is the VM's own domain, not hcimig's (PDExisting)
+	pdVMs       int        // how many VMs pd holds (pdForeign)
+	adoptMu     sync.Mutex // keptPD
+	ignoreAlloc bool       // Options.IgnoreAllocated
+	now         func() time.Time
+	images      []*object
+	vgs         []*object       // volume groups made for the iSCSI route (vg.go)
+	is          *iscsi.Session  // the iSCSI session, when the disks are read over iSCSI
+	iqn         string          // our initiator name, opened on the volume group
+	track       bool            // Options.TrackChanges
+	keep        bool            // the snapshot stays at Close (under objMu)
+	opened      bool            // Open succeeded (under objMu)
+	owner       string          // Options.Owner
+	kept        []*object       // snapshots of earlier passes kept to compare with, newest first (at most maxKept)
+	asked       map[string]bool // uuids of kept snapshots named by a ChangedSince token (under objMu)
+	objMu       sync.Mutex
+	closed      int32
+	once        sync.Once
+	done        chan struct{}
+	err         error
+	removed     []string
 }
 
 // object is a snapshot or an image this session created (or asked for).
 type object struct {
-	kind  string // "snapshot" | "image"
-	name  string
+	kind string // "snapshot" | "image" | "volume group" | "pd snapshot"
+	name string
+	// pd snapshot: its protection domain, the schedule id it was asked
+	// with, and the files of the VM's disks in it by vmdisk uuid.
+	pd    string
+	sched string
+	files map[string]string
 	uuid  string // the uuid we asked for
 	alt   string // another uuid the cluster reported for it, if different
 	sent  bool   // the create request was sent: it may exist
@@ -203,7 +229,8 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 		tl = c.cfg.Trace
 	}
 	sctx, cancel := context.WithCancel(ctx)
-	s := &Session{c: c, vm: vm, tl: tl, logf: logf, timeout: o.TaskTimeout, ctx: sctx, cancel: cancel, done: make(chan struct{}), track: o.TrackChanges, owner: o.Owner}
+	s := &Session{c: c, vm: vm, tl: tl, logf: logf, timeout: o.TaskTimeout, ctx: sctx, cancel: cancel, done: make(chan struct{}), track: o.TrackChanges, owner: o.Owner, now: o.Now,
+		ignoreAlloc: o.IgnoreAllocated}
 	ok := false
 	defer func() {
 		if !ok {
@@ -241,7 +268,8 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 	if o.Owner != "" {
 		own = "m" + o.Owner + "-"
 	}
-	s.snap = object{kind: "snapshot", name: NamePrefix(vm) + own + stamp, uuid: newUUID()}
+	name := NamePrefix(vm) + own + stamp
+	s.snap = object{kind: "snapshot", name: name, uuid: newUUID()}
 	sp := tl.Step("source.snapshot", trace.F{"vm": v.cfg.Name, "vm_uuid": vm, "power": strings.ToUpper(v.cfg.PowerState),
 		"snapshot": s.snap.name, "cluster": c.about.Name})
 	mine := map[string]bool{o.Owner: true, "": true}
@@ -260,6 +288,22 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 	if n != "" {
 		m.Notes = append(m.Notes, n)
 	}
+	// Protection domains of hcimig for this VM, from the list vmInfo read:
+	// an earlier run's go (the one in use stays). Nothing is asked of the
+	// cluster when there is none.
+	inUse := ""
+	if o.ProtectionDomain.On() {
+		inUse = pdName(vm, o.Owner)
+	}
+	if probs, other := c.pdLeftovers(sctx, v.pds, vm, inUse, mine, logf); other != nil {
+		other.VM = v.cfg.Name
+		return nil, sp.End(other)
+	} else if len(probs) > 0 {
+		pn := "leftover protection domains of hcimig could not all be removed (remove the VM from them and delete them in Prism > Data Protection): " + strings.Join(probs, "; ")
+		logf("nutanix: %s", pn)
+		sp.Warnf("%s", pn)
+		m.Notes = append(m.Notes, pn)
+	}
 	if len(kept) > 0 {
 		s.kept = kept
 		var names []string
@@ -269,93 +313,134 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 		sp.Set("kept_snapshot", strings.Join(names, ", "))
 		logf("nutanix: snapshot(s) %s of earlier passes kept to ask what changed since", strings.Join(names, ", "))
 	}
-	snap, err := s.createSnapshot(sctx)
-	if err != nil {
-		return nil, sp.End(err)
-	}
-	sp.Set("snapshot_uuid", s.SnapshotUUID())
-	sp.End(nil)
-	logf("nutanix: took snapshot %q (%s) of %q", s.snap.name, s.SnapshotUUID(), v.cfg.Name)
-
-	// 2. Find each disk in the snapshot.
-	// Its bus/index names it; failing that (a snapshot may give only the
-	// vmdisk of its own copy), the bus/index or the vmdisk of the live disk
-	// it came from (source_disk_address).
-	liveByVMDisk := map[string]string{}
-	for _, d := range v.disks {
-		if d.VMDiskUUID != "" {
-			liveByVMDisk[d.VMDiskUUID] = diskKey(d.Bus, d.Index)
-		}
-	}
-	snapDisks := snapshotDisks(snap.VMCreateSpec.specDisks(), liveByVMDisk)
-	if len(snapDisks) == 0 {
-		return nil, fmt.Errorf("nutanix: snapshot %q (%s) lists no disks (GET v2.0/snapshots/%s: no non-CD-ROM entry with a disk_address in vm_create_spec.vm_disk_info or vm_disks; the cluster sent: %s)",
-			s.snap.name, s.SnapshotUUID(), s.SnapshotUUID(), snap.specShown())
-	}
-
-	// 3. Check every disk against the snapshot.
-	for _, d := range v.disks {
-		sd, okd := snapDisks[diskKey(d.Bus, d.Index)]
-		if !okd {
-			return nil, fmt.Errorf("nutanix: disk %s of VM %q is not in snapshot %q; the VM's disks changed while the snapshot was taken, run again",
-				d.Label, v.cfg.Name, s.snap.name)
-		}
-		if sd.DiskAddress == nil || sd.DiskAddress.VMDiskUUID == "" {
-			return nil, fmt.Errorf("nutanix: snapshot %q reports disk %s without a vmdisk_uuid; it cannot be cloned (the cluster sent: %s)", s.snap.name, d.Label, snap.specShown())
-		}
-		if sd.DiskAddress.VMDiskUUID == d.VMDiskUUID && snap.GroupUUID == "" {
-			return nil, fmt.Errorf("nutanix: snapshot %q names disk %s by the VM's live vmdisk_uuid but gives no group_uuid; a clone of it would copy the running disk, not the snapshot", s.snap.name, d.Label)
-		}
-		if sz := sd.size(); sz > 0 && sz != d.Size {
-			return nil, fmt.Errorf("nutanix: disk %s is %d bytes in the snapshot but %d bytes in the VM configuration", d.Label, sz, d.Size)
-		}
-	}
-
-	// 4. Read the disks: over iSCSI from a volume group of the snapshot
-	// (vg.go) when that works, else through one temporary image per disk.
+	// With the option, the pass reads a snapshot of a protection domain
+	// (pd.go); when that cannot be done it reads as without it.
 	var disks []*Disk
 	route := ""
-	if o.NoISCSI {
-		route = "the image download (iSCSI turned off for this reader)"
-	} else if vd, err := s.openVGTries(sctx, o, v, snap, snapDisks, m.Disks); err == nil {
-		disks = vd
-		route = fmt.Sprintf("iSCSI from a temporary volume group (Data Services IP %s)", c.about.DataServices)
-	} else {
-		if sctx.Err() != nil {
-			return nil, sctx.Err()
+	if o.ProtectionDomain.On() {
+		pdDisks, pdKept, err := s.openPD(sctx, o, v, m.Disks, maxKept, logf)
+		if err != nil {
+			if sctx.Err() != nil {
+				return nil, sp.End(sctx.Err())
+			}
+			s.objMu.Lock()
+			s.pdRoute = false
+			s.snap = object{kind: "snapshot", name: name, uuid: newUUID()}
+			s.objMu.Unlock()
+			logf("nutanix: not tracking changes through a protection domain for this copy (%v); a plain snapshot is read and the whole disk compared", err)
+			sp.Warnf("not read through a protection-domain snapshot (%v): a plain snapshot is read, the whole disk compared", err)
+			m.Notes = append(m.Notes, "changes were not tracked through a protection domain for this copy ("+err.Error()+"): a plain snapshot was read and the whole disk compared")
+		} else {
+			disks = pdDisks
+			s.kept, s.track = pdKept, true
+			route = fmt.Sprintf("iSCSI from a temporary volume group of snapshot %s of protection domain %q (Data Services IP %s)", s.snap.uuid, s.pd, c.about.DataServices)
+			sp.Set("protection_domain", s.pd)
+			sp.Set("pd_snapshot", s.snap.uuid)
+			var names []string
+			for _, k := range pdKept {
+				names = append(names, k.uuid)
+			}
+			if len(names) > 0 {
+				sp.Set("kept_snapshot", strings.Join(names, ", "))
+				logf("nutanix: snapshot(s) %s of protection domain %q kept from earlier passes to ask what changed since", strings.Join(names, ", "), s.pd)
+			}
+			m.Tracking = &inventory.Tracking{Short: true, How: PDTrackingHow, Why: s.pdWords()}
 		}
-		route = "the image download, because iSCSI could not be used: " + err.Error()
-		logf("nutanix: not reading over iSCSI: %v; reading through the image download instead", err)
-		tl.Event(trace.Warn, "source.volume-group", "not read over iSCSI, read through the image download instead: "+err.Error(), trace.F{"error": err.Error()})
 	}
-	if disks == nil {
-		disks = make([]*Disk, len(v.disks))
+	var snap *snapshotDTO
+	var snapDisks map[string]vmDiskInfo
+	if snap == nil && !s.pdRoute {
+		var err error
+		snap, err = s.createSnapshot(sctx)
+		if err != nil {
+			return nil, sp.End(err)
+		}
+		sp.Set("snapshot_uuid", s.SnapshotUUID())
+		logf("nutanix: took snapshot %q (%s) of %q", s.snap.name, s.SnapshotUUID(), v.cfg.Name)
+	}
+	sp.End(nil)
+
+	if !s.pdRoute {
+		// 2. Find each disk in the snapshot.
+		// Its bus/index names it; failing that (a snapshot may give only the
+		// vmdisk of its own copy), the bus/index or the vmdisk of the live disk
+		// it came from (source_disk_address).
+		liveByVMDisk := map[string]string{}
+		for _, d := range v.disks {
+			if d.VMDiskUUID != "" {
+				liveByVMDisk[d.VMDiskUUID] = diskKey(d.Bus, d.Index)
+			}
+		}
+		if snapDisks == nil {
+			snapDisks = snapshotDisks(snap.VMCreateSpec.specDisks(), liveByVMDisk)
+		}
+		if len(snapDisks) == 0 {
+			return nil, fmt.Errorf("nutanix: snapshot %q (%s) lists no disks (GET v2.0/snapshots/%s: no non-CD-ROM entry with a disk_address in vm_create_spec.vm_disk_info or vm_disks; the cluster sent: %s)",
+				s.snap.name, s.SnapshotUUID(), s.SnapshotUUID(), snap.specShown())
+		}
+
+		// 3. Check every disk against the snapshot.
+		for _, d := range v.disks {
+			sd, okd := snapDisks[diskKey(d.Bus, d.Index)]
+			if !okd {
+				return nil, fmt.Errorf("nutanix: disk %s of VM %q is not in snapshot %q; the VM's disks changed while the snapshot was taken, run again",
+					d.Label, v.cfg.Name, s.snap.name)
+			}
+			if sd.DiskAddress == nil || sd.DiskAddress.VMDiskUUID == "" {
+				return nil, fmt.Errorf("nutanix: snapshot %q reports disk %s without a vmdisk_uuid; it cannot be cloned (the cluster sent: %s)", s.snap.name, d.Label, snap.specShown())
+			}
+			if sd.DiskAddress.VMDiskUUID == d.VMDiskUUID && snap.GroupUUID == "" {
+				return nil, fmt.Errorf("nutanix: snapshot %q names disk %s by the VM's live vmdisk_uuid but gives no group_uuid; a clone of it would copy the running disk, not the snapshot", s.snap.name, d.Label)
+			}
+			if sz := sd.size(); sz > 0 && sz != d.Size {
+				return nil, fmt.Errorf("nutanix: disk %s is %d bytes in the snapshot but %d bytes in the VM configuration", d.Label, sz, d.Size)
+			}
+		}
+
+		// 4. Read the disks: over iSCSI from a volume group of the snapshot
+		// (vg.go) when that works, else through one temporary image per disk.
+		if o.NoISCSI {
+			route = "the image download (iSCSI turned off for this reader)"
+		} else if vd, err := s.openVGTries(sctx, o, v, snap, snapDisks, m.Disks); err == nil {
+			disks = vd
+			route = fmt.Sprintf("iSCSI from a temporary volume group (Data Services IP %s)", c.about.DataServices)
+		} else {
+			if sctx.Err() != nil {
+				return nil, sctx.Err()
+			}
+			route = "the image download, because iSCSI could not be used: " + err.Error()
+			logf("nutanix: not reading over iSCSI: %v; reading through the image download instead", err)
+			tl.Event(trace.Warn, "source.volume-group", "not read over iSCSI, read through the image download instead: "+err.Error(), trace.F{"error": err.Error()})
+		}
+		if disks == nil {
+			disks = make([]*Disk, len(v.disks))
+			for i, d := range v.disks {
+				sd := snapDisks[diskKey(d.Bus, d.Index)]
+				if sd.DiskAddress.VMDiskUUID == d.VMDiskUUID {
+					logf("nutanix: disk %s: the image is cloned from vmdisk %s as it is in snapshot group %s", d.Label, d.VMDiskUUID, snap.GroupUUID)
+				}
+				img := &object{kind: "image", name: s.snap.name + "-" + d.Label, uuid: newUUID()}
+				s.objMu.Lock()
+				s.images = append(s.images, img)
+				s.objMu.Unlock()
+				isp := tl.Step("source.image", trace.F{"vm": v.cfg.Name, "disk": d.Label, "image": img.name, "size": d.Size,
+					"snapshot": s.snap.name})
+				dd, err := s.makeImage(sctx, img, d, sd, snap.GroupUUID, m.Disks[i])
+				if err != nil {
+					return nil, isp.End(err)
+				}
+				isp.Set("image_uuid", dd.imageUUID)
+				isp.Set("ranged", !dd.streaming())
+				isp.End(nil)
+				disks[i] = dd
+			}
+		}
 		for i, d := range v.disks {
 			sd := snapDisks[diskKey(d.Bus, d.Index)]
-			if sd.DiskAddress.VMDiskUUID == d.VMDiskUUID {
-				logf("nutanix: disk %s: the image is cloned from vmdisk %s as it is in snapshot group %s", d.Label, d.VMDiskUUID, snap.GroupUUID)
-			}
-			img := &object{kind: "image", name: s.snap.name + "-" + d.Label, uuid: newUUID()}
-			s.objMu.Lock()
-			s.images = append(s.images, img)
-			s.objMu.Unlock()
-			isp := tl.Step("source.image", trace.F{"vm": v.cfg.Name, "disk": d.Label, "image": img.name, "size": d.Size,
-				"snapshot": s.snap.name})
-			dd, err := s.makeImage(sctx, img, d, sd, snap.GroupUUID, m.Disks[i])
-			if err != nil {
-				return nil, isp.End(err)
-			}
-			isp.Set("image_uuid", dd.imageUUID)
-			isp.Set("ranged", !dd.streaming())
-			isp.End(nil)
-			disks[i] = dd
+			disks[i].snapUUID, disks[i].snapPath = s.SnapshotUUID(), sd.DiskAddress.NDFSFilepath
+			disks[i].key, disks[i].liveVMDisk = diskKey(d.Bus, d.Index), d.VMDiskUUID
 		}
-	}
-	for i, d := range v.disks {
-		sd := snapDisks[diskKey(d.Bus, d.Index)]
-		disks[i].snapUUID, disks[i].snapPath = s.SnapshotUUID(), sd.DiskAddress.NDFSFilepath
-		disks[i].key, disks[i].liveVMDisk = diskKey(d.Bus, d.Index), d.VMDiskUUID
-	}
+	} // !s.pdRoute
 	m.Notes = append(m.Notes, "disks read through "+route)
 
 	// Look at the contents: partition table, ESP, bootability. A boot disk
@@ -398,7 +483,9 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 	if strings.EqualFold(v.cfg.PowerState, "OFF") {
 		m.Notes = append(m.Notes, "VM is powered off; it was still read from a snapshot, so starting it meanwhile is harmless")
 	}
-	if o.TrackChanges {
+	if s.pdRoute {
+		m.Notes = append(m.Notes, "read from a snapshot of "+s.pdWords()+"; the regions changed since hcimig's snapshot of the last copy are asked from Prism; when the answer is not usable the whole disk is read and only differing blocks are sent")
+	} else if o.TrackChanges {
 		m.Notes = append(m.Notes, "changed regions between the snapshots of two passes are asked from Prism; when the answer is not usable the whole disk is read and only differing blocks are sent")
 	} else {
 		m.Notes = append(m.Notes, "changed regions are not tracked: every pass reads the whole disk and only differing blocks are sent")
@@ -411,7 +498,7 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 	s.Machine = m
 	s.objMu.Lock()
 	s.opened = true
-	s.keep = o.TrackChanges && !o.LastPass
+	s.keep = !o.LastPass && (s.pdRoute || o.TrackChanges)
 	s.objMu.Unlock()
 	ok = true
 	go func() {
@@ -776,6 +863,18 @@ func (c *Client) removeObject(o *object, timeout time.Duration, logf func(string
 			time.Sleep(c.backoff << uint(attempt))
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout+5*time.Minute)
+		if o.kind == pdKind {
+			err := c.removePDSnap(ctx, o)
+			cancel()
+			if err == nil {
+				o.gone = true
+				logf("nutanix: removed snapshot %s of protection domain %q", orWhat(o.uuid, "asked with schedule "+o.sched), o.pd)
+				return nil
+			}
+			last = err
+			logf("nutanix: removing snapshot %s of protection domain %q failed (attempt %d): %v", orWhat(o.uuid, "asked with schedule "+o.sched), o.pd, attempt+1, err)
+			continue
+		}
 		ids := []string{o.uuid}
 		if o.alt != "" {
 			ids = append(ids, o.alt)
@@ -807,6 +906,13 @@ func (c *Client) removeObject(o *object, timeout time.Duration, logf func(string
 		logf("nutanix: removing %s failed (attempt %d): %v", o, attempt+1, err)
 	}
 	return last
+}
+
+func orWhat(s, alt string) string {
+	if s == "" {
+		return alt
+	}
+	return s
 }
 
 func uniq(l []string) []string {

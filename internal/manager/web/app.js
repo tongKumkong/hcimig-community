@@ -2512,6 +2512,7 @@
       C.hasAgent(it.src) ? [t('setup.removeAgent'), yesNo(!j.keep_agent)] : null,
       [t('setup.keepMac'), yesNo(j.keep_mac)],
       it.manual ? null : [t('setup.virtio'), (j.params || {}).virtio === 'off' ? t('detail.virtioOff') : t('detail.virtioOn')],
+      isNutanix(it.src) ? [t('setup.nutanixPD'), el('span', { 'data-nutanix-pd': nxpdMode(j) }, t('nxpd.mode.' + nxpdMode(j)))] : null,
       [t('setup.disks'), (j.disks || []).length ? j.disks.join(', ') : t('setup.disksAll')],
       j.plain_disks ? [t('setup.raid'), el('ul', { class: 'dl-list', 'data-job-plain': '1' }, (j.plain_changes || []).map(function (c) { return el('li', null, t('setup.plainLine', { set: c.set, from: (c.from || []).join(', '), size: C.size(c.size) })); }))]
         : j.raid_as_is ? [t('setup.raid'), el('span', { 'data-job-plain': '0' }, t('detail.raidAsIs'))] : null,
@@ -2530,7 +2531,7 @@
     A.forms.jset = { id: j.id, limit_mbps: j.limit_mbps ? String(j.limit_mbps) : '', path: j.path || 'auto', freeze: !!j.freeze, start_destination: !!j.start_destination,
       remove_agent: !j.keep_agent, keep_mac: !!j.keep_mac, virtio: (j.params || {}).virtio !== 'off', after: C.sourceAfter(j), err: null, limErr: null,
       cpus: String((j.spec || {}).cpus || ''), mem_gb: (j.spec || {}).memory_mb ? String(Math.round((j.spec.memory_mb / 1024) * 100) / 100) : '', sizeErr: null,
-      record: (j.params || {}).change_record || 'default' };
+      record: (j.params || {}).change_record || 'default', nutanix_pd: nxpdMode(j) };
     A.forms.retarget = null; A.forms.rewave = null; render();
   }
   function settingsForm(it, F) {
@@ -2554,6 +2555,7 @@
       if (!it.manual && F.start_destination !== !!j.start_destination) ch.start_destination = F.start_destination;
       if (C.hasAgent(it.src) && F.remove_agent !== !j.keep_agent) ch.keep_agent = !F.remove_agent;
       if (!madeByHand && F.keep_mac !== !!j.keep_mac) ch.keep_mac = F.keep_mac;
+      if (isNutanix(it.src) && F.nutanix_pd !== nxpdMode(j)) ch.nutanix_pd = F.nutanix_pd;
       // The disk type after the cutover: with the rest when the manager
       // takes it there, else by its own action.
       var vChanged = !it.manual && F.virtio !== ((j.params || {}).virtio !== 'off'), vOwn = vChanged && !feat('settings.virtio');
@@ -2571,11 +2573,12 @@
     return el('div', { class: 'retarget', 'data-form': 'jset' }, el('p', { class: 'small muted' }, t('jset.intro')),
       U.field(t('setup.limit'), U.input(F, 'limit_mbps', { inputmode: 'numeric', placeholder: t('setup.limitNone'), key: 'js-limit' }), { hint: t('setup.limitHint'), error: F.limErr, optional: true }),
       U.field(t('setup.path'), U.select(F, 'path', [['auto', t('path.auto')], ['direct', t('path.direct')], ['relay', t('path.relay')]], { key: 'js-path' })),
-      canFreeze(m) ? U.checkbox(F, 'freeze', t('setup.freeze'), t(m.platform === 'vmware' ? 'setup.freezeHint.vmware' : 'setup.freezeHint.linux'), { key: 'js-freeze' }) : null,
+      canFreeze(m) ? U.checkbox(F, 'freeze', t(m.platform === 'linux' ? 'setup.freeze.linux' : 'setup.freeze'), t(m.platform === 'vmware' ? 'setup.freezeHint.vmware' : 'setup.freezeHint.linux'), { key: 'js-freeze' }) : null,
       it.manual ? null : U.checkbox(F, 'start_destination', t('setup.start'), t('setup.startHint'), { key: 'js-start' }),
       C.hasAgent(it.src) ? U.checkbox(F, 'remove_agent', t('setup.removeAgent'), t('setup.removeAgentHint'), { key: 'js-agent' }) : null,
       U.checkbox(F, 'keep_mac', t('setup.keepMac'), t(madeByHand ? 'jset.macByHand' : 'setup.keepMacHint'), { key: 'js-mac', disabled: madeByHand }),
       it.manual ? null : U.checkbox(F, 'virtio', t('setup.virtio'), t('setup.virtioHint'), { key: 'js-virtio' }),
+      isNutanix(it.src) ? nxpdField(F, it.src, 'js-nxpd') : null,
       canSize ? el('fieldset', { class: 'fs fs-inner', 'data-jset-size': '1' }, el('legend', { class: 'field-label' }, t('jset.size')),
         el('p', { class: 'field-hint' }, t('jset.sizeHint', { cpus: m.cpus || (j.spec || {}).cpus, mem: C.size(((m.memory_mb || (j.spec || {}).memory_mb) || 0) * 1048576) })),
         U.field(t('jset.cpus'), U.input(F, 'cpus', { inputmode: 'numeric', key: 'js-cpus' })),
@@ -3126,6 +3129,28 @@
   }
 
   function canFreeze(m) { return !!m && (m.platform === 'linux' || m.platform === 'vmware'); }
+  // A VM read from a Nutanix cluster: it tracks changes through a
+  // protection domain (job param nutanix_pd: auto, the default when unset;
+  // existing; off).
+  function isNutanix(n) { return !!n && (((n.machine || {}).platform || n.platform) === 'nutanix'); }
+  function nxpdMode(j) { var v = ((j && j.params) || {}).nutanix_pd; return v === 'existing' || v === 'off' ? v : 'auto'; }
+  // nxpdHint: what the chosen value does for this VM; when the inventory
+  // already knows the protection domain it is in, says so by name.
+  function nxpdHint(n, mode) {
+    var pd = ((n && n.machine) || {}).protection_domain;
+    if (mode === 'off') return t('nxpd.hint.off');
+    if (!pd) return t('nxpd.hint.own');
+    if (mode === 'auto') return t('nxpd.hint.inAuto', { name: pd.name });
+    if (!pd.usable) return t('nxpd.hint.unusable', { name: pd.name, why: pd.why || '' });
+    return t(pd.vms === 1 ? 'nxpd.hint.existing1' : 'nxpd.hint.existing', { name: pd.name, n: pd.vms });
+  }
+  function nxpdField(F, n, key) {
+    if (F.nutanix_pd !== 'existing' && F.nutanix_pd !== 'off') F.nutanix_pd = 'auto';
+    var pd = ((n && n.machine) || {}).protection_domain;
+    return el('div', { 'data-nutanix-pd-field': F.nutanix_pd, 'data-nutanix-pd-in': pd ? pd.name : '' },
+      U.field(t('setup.nutanixPD'), U.select(F, 'nutanix_pd', ['auto', 'existing', 'off'].map(function (k) { return [k, t('nxpd.mode.' + k)]; }),
+        { key: key, onChange: function () { render(); } }), { hint: nxpdHint(n, F.nutanix_pd) }));
+  }
   function setupScreen(id) {
     var it = A.M.sourceById(id);
     if (!it) {
@@ -3142,7 +3167,7 @@
     if (!f || f.source_node !== n.id) {
       var dests = A.S.destinations || [];
       var pref = dests.filter(function (d) { return d.driver !== 'manual'; })[0] || dests[0] || { name: 'manual' };
-      f = A.forms.setup = { source_node: n.id, name: '', auto_name: defaultVMName(n.name), destination: pref.name, interval_min: '30', freeze: true, source_after: 'keep', remove_agent: true, virtio: true, auto_start: true, also: {},
+      f = A.forms.setup = { source_node: n.id, name: '', auto_name: defaultVMName(n.name), destination: pref.name, interval_min: '30', freeze: ((n.machine || {}).platform || n.platform) !== 'linux', source_after: 'keep', remove_agent: true, virtio: true, auto_start: true, also: {},
         start_destination: true, keep_mac: false, path: 'auto', limit_mbps: '', disks: {}, advanced: false, errors: {}, plain: true };
     }
     // Software RAID the reader can turn into plain disks (m.plain): on by
@@ -3204,7 +3229,7 @@
       el('p', { class: 'fs-intro' }, t('setup.cutoverIntro')),
       // Offered only where it does something: a Linux agent freezes its
       // filesystems, a VMware VM gets a quiesced snapshot.
-      canFreeze(m) ? U.checkbox(f, 'freeze', t('setup.freeze'), t(m.platform === 'vmware' ? 'setup.freezeHint.vmware' : 'setup.freezeHint.linux')) : null,
+      canFreeze(m) ? U.checkbox(f, 'freeze', t(m.platform === 'linux' ? 'setup.freeze.linux' : 'setup.freeze'), t(m.platform === 'vmware' ? 'setup.freezeHint.vmware' : 'setup.freezeHint.linux')) : null,
       chosen && chosen.driver === 'manual' ? null : U.checkbox(f, 'start_destination', t('setup.start'), t('setup.startHint')),
       C.hasAgent(n) ? U.checkbox(f, 'remove_agent', t('setup.removeAgent'), t('setup.removeAgentHint')) : null,
       // The source is a production machine: nothing is done to it unless a
@@ -3219,6 +3244,9 @@
     var adv = el('div', { class: 'advanced', id: 'setup-adv', hidden: !f.advanced },
       U.checkbox(f, 'keep_mac', t('setup.keepMac'), t('setup.keepMacHint')),
       chosen && chosen.driver === 'manual' ? null : U.checkbox(f, 'virtio', t('setup.virtio'), t('setup.virtioHint'), { key: 'setup-virtio' }),
+      // Automatic unless changed: a protection domain of hcimig's own for
+      // a VM in none (removed at the end), nothing for a VM in one.
+      isNutanix(n) ? nxpdField(f, n, 'setup-nxpd') : null,
       // Rarely needed, so under More options: a destination that is a
       // physical machine, or a system that may be migrated back. For every
       // destination; on a VM the platform creates the hint adds what that
@@ -3250,6 +3278,7 @@
       if (plan && !f.plain) body.raid_as_is = true;
       if (f.virtio === false && !(chosen && chosen.driver === 'manual')) body.params = { virtio: 'off' };
       if (asIs) { body.params = body.params || {}; body.params.adapt = 'off'; if (plan) body.raid_as_is = true; }
+      if (f.nutanix_pd && f.nutanix_pd !== 'auto' && isNutanix(n)) { body.params = body.params || {}; body.params.nutanix_pd = f.nutanix_pd; }
       // An SCP pool: the target says where; the manager's refusal is shown
       // as it said it, before anything is copied.
       if (f.tgt && f.tgt.mode === 'pool') {
@@ -3291,7 +3320,8 @@
         return more.reduce(function (p, o) {
           return p.then(function () {
             var om = o.node.machine || { platform: o.node.platform, os: o.node.os };
-            var b2 = Object.assign({}, body, { source_node: o.id, name: defaultVMName(o.name), disks: [], freeze: !!f.freeze && canFreeze(om) });
+            var b2 = Object.assign({}, body, { source_node: o.id, name: defaultVMName(o.name), disks: [], freeze: canFreeze(om) && ((om || {}).platform === (m || {}).platform ? !!f.freeze : (om || {}).platform !== 'linux') });
+            if (body.params && body.params.nutanix_pd && om.platform !== 'nutanix') { b2.params = Object.assign({}, body.params); delete b2.params.nutanix_pd; }
             return api('/api/jobs', { method: 'POST', body: b2 }).then(function () { ok++; progress(ok + bad.length); }, function (e) { bad.push(o.name + ': ' + ((e && e.message) || e)); progress(ok + bad.length); });
           });
         }, Promise.resolve()).then(function () {

@@ -168,7 +168,17 @@ default.) Mapping rules, when they exist, are applied first (E); a
 `params` (here and in a batch's `setup.params`) takes only a job's own
 settings: `virtio`, `disk_bus`, `nic_model`, `guest_tools`, `restore_ip`,
 `change_record`, `catch_up`, `shutdown_order`, `storage`, `storage_policy`, `network`,
-`networks`, `preallocate`, `cpu`, `firmware` (`bios` or `uefi`, only for a source
+`networks`, `preallocate`, `cpu`, `nutanix_pd` (a VM read from a Nutanix
+cluster: `auto`, the default, also when the job has no such param: a VM in no
+protection domain is read through one hcimig adds on the cluster for it alone, so
+later copies and the cutover read only what changed, removed when the job is done
+or deleted; a VM already in a protection domain compares whole disks and its note
+says why; `existing`: as `auto`, and a VM already in a protection domain is read
+through hcimig's own local snapshots in that domain (they cover every VM of it,
+are deleted by hcimig or expire after 7 days; nothing else of the domain changes;
+not for a Metro Availability, synchronously replicated or inactive domain;
+untested on a real cluster); `off`: no protection domain, every copy compares the
+whole disks), `firmware` (`bios` or `uefi`, only for a source
 that is a disk image file: such a file cannot say how its machine started, the
 firmware is read off its partition table, and a disk with both a BIOS-boot and an
 EFI partition is taken as BIOS; every other source says it itself and the setting
@@ -1874,7 +1884,10 @@ guest was not adapted yet". Once the receiver adapts the guest
   `freeze`, `start_destination`, `keep_agent`, `keep_mac`, `virtio`
   (capability `settings.virtio`: false keeps the new VM on an IDE disk
   after the cutover, true is the normal rule; the same choice as action
-  `virtio`), and, until
+  `virtio`), `nutanix_pd` (a VM read from a Nutanix cluster only: `"auto"`,
+  `"existing"` or `"off"`, the job param of the same name; `"off"` goes
+  back to comparing whole disks and has the next copy remove the domain
+  hcimig added), and, until
   the new VM is made, `cpus` and `memory_mb` (the size it is made with;
   memory is rounded up to a multiple of 512 MB). Everything is
   checked before anything is changed; a change holds from the next copy

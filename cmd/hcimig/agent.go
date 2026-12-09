@@ -39,6 +39,7 @@ type agentFlags struct {
 	nodeFile                      string // set by the service: who this agent is (service.go)
 	nutanix, nxThumb              string
 	nxCredStdin                   bool
+	nxPD                          string
 	scp, scpFingerprint           string // a VM on Sangfor SCP read from outside (scpsrc.go)
 	scpServerName                 string
 	scpCredStdin, scpPlain        bool
@@ -114,6 +115,7 @@ func agentMain(args []string) {
 	fs.StringVar(&a.nutanix, "nutanix", "", "agentless Nutanix AHV source: URL of Prism (login from env NUTANIX_USER / NUTANIX_PASS)")
 	fs.StringVar(&a.nxThumb, "nutanix-thumbprint", "", "with --nutanix: pin the Prism certificate (SHA-256)")
 	fs.BoolVar(&a.nxCredStdin, "nutanix-cred-stdin", false, "with --nutanix: read the user name and the password as two lines from standard input")
+	fs.StringVar(&a.nxPD, "nutanix-protection-domain", "off", "with --nutanix: track changes through a protection domain so repeat copies read only what changed: auto (a VM in no protection domain gets one of hcimig's own, holding only it), existing (as auto, and a VM already in a protection domain gets hcimig's local snapshots in that domain), off. A reader run by the manager follows the machine's setting instead (auto unless switched off); run by hand nothing removes hcimig's protection domain afterwards, so the default here is off")
 	fs.StringVar(&a.scp, "scp", "", "agentless Sangfor SCP source (SCP and HCI "+scpMinVersion+" or newer): URL of SCP; reads a running VM without stopping it (keys from env SCP_ACCESS_KEY / SCP_SECRET_KEY, or SCP_USER / SCP_PASS)")
 	fs.StringVar(&a.scpFingerprint, "scp-fingerprint", "", "with --scp: pin SCP's certificate (SHA-256)")
 	fs.StringVar(&a.scpServerName, "scp-server-name", "", "with --scp: the name SCP answers under when the URL gives its address")

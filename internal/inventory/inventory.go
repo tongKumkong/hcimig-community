@@ -39,6 +39,9 @@ type Machine struct {
 	// between two copies, which is what keeps a cutover short whatever the
 	// size of the disks. nil: the reader does not say.
 	Tracking *Tracking `json:"tracking,omitempty"`
+	// ProtectionDomain (Nutanix): the protection domain the VM is already
+	// in, one hcimig did not make; nil when it is in none.
+	ProtectionDomain *ProtectionDomain `json:"protection_domain,omitempty"`
 	// Sets: what the system has put together from several disks (an md
 	// RAID set of Linux, a volume of Windows' disk management that is
 	// spanned, striped, mirrored or RAID-5). The disks are copied whole, so
@@ -105,6 +108,17 @@ type Tracking struct {
 	// Proven: false while the mechanism has not yet been run on a real
 	// system of that kind (built from documentation only).
 	Proven bool `json:"proven"`
+}
+
+// ProtectionDomain is a Nutanix protection domain that holds a VM.
+type ProtectionDomain struct {
+	Name string `json:"name"`
+	VMs  int    `json:"vms"` // how many VMs it holds
+	// Usable: hcimig can add its own local snapshots to it (not a Metro
+	// Availability or synchronously replicated domain, and active); Why
+	// says why not.
+	Usable bool   `json:"usable"`
+	Why    string `json:"why,omitempty"`
 }
 
 // Disk is one source disk. Index is the position in the transfer session and

@@ -442,6 +442,13 @@ type vmInfo struct {
 	boot     int // index in disks of the configured boot disk, -1 if none
 	notes    []string
 	networks map[string]string
+	// pds: the cluster's protection domains (pdErr when they could not be
+	// listed), read once for the notes and the protection-domain route.
+	pds   []pdDTO
+	pdErr error
+	// inPD: the protection domain hcimig did not make that holds the VM
+	// (nil when none does, or the list could not be read).
+	inPD *pdDTO
 }
 
 // vmInfo reads one VM (GET v2.0 /vms/{uuid} with disk and NIC
@@ -524,7 +531,9 @@ func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
 		vi.notes = append(vi.notes, "power state is "+ps)
 	}
 	vi.notes = append(vi.notes, c.volumeGroupNotes(ctx, id, vi.vgDisks)...)
-	vi.notes = append(vi.notes, c.protectionNotes(ctx, id, v.Name)...)
+	vi.pds, vi.pdErr = c.listPDs(ctx)
+	vi.notes = append(vi.notes, protectionNotes(vi.pds, vi.pdErr, id)...)
+	vi.inPD = foreignPD(vi.pds, id)
 	return vi, nil
 }
 
@@ -567,30 +576,16 @@ func (c *Client) volumeGroupNotes(ctx context.Context, vm string, vgDisks []vdis
 }
 
 // protectionNotes reports protection domains that list the VM (GET v2.0
-// /protection_domains, vms[].vm_id / vm_name).
-func (c *Client) protectionNotes(ctx context.Context, vm, name string) []string {
-	var l struct {
-		Entities []struct {
-			Name   string `json:"name"`
-			Active bool   `json:"active"`
-			VMs    []struct {
-				ID   string `json:"vm_id"`
-				Name string `json:"vm_name"`
-			} `json:"vms"`
-		} `json:"entities"`
-	}
-	if _, err := c.call(ctx, "GET", v2Base, "/protection_domains", nil, nil, &l); err != nil {
-		return []string{"could not check protection domains: " + err.Error()}
+// /protection_domains, vms[].vm_id / vm_name). hcimig's own (pd.go) are
+// said by the pass that uses them.
+func protectionNotes(pds []pdDTO, err error, vm string) []string {
+	if err != nil {
+		return []string{"could not check protection domains: " + strings.TrimPrefix(err.Error(), "listing protection domains: ")}
 	}
 	var notes []string
-	for _, pd := range l.Entities {
-		for _, v := range pd.VMs {
-			// vm_id's format is not documented; accept the uuid itself or
-			// an id that ends with it.
-			if v.ID != "" && (v.ID == vm || strings.HasSuffix(v.ID, vm)) {
-				notes = append(notes, fmt.Sprintf("the VM is protected by protection domain %q (active=%v); its own snapshots and replication continue, hcimig's snapshot is separate and temporary", pd.Name, pd.Active))
-				break
-			}
+	for _, pd := range pds {
+		if pd.holds(vm) && !isPDName(pd.Name, vm) {
+			notes = append(notes, fmt.Sprintf("the VM is protected by protection domain %q (active=%v); its own snapshots and replication continue", pd.Name, pd.Active))
 		}
 	}
 	return notes
@@ -605,7 +600,11 @@ func (v *vmInfo) machine() *inventory.Machine {
 		Platform: "nutanix", Hostname: cfg.Name, OS: cfg.GuestOS, Firmware: "bios", CPUs: cfg.cpus(), MemoryMB: int64(cfg.MemoryMB),
 		AgentInfo: "agentless Nutanix AHV (untested)",
 		Tracking: &inventory.Tracking{Short: false, How: "none (whole-disk compare)",
-			Why: "Prism Element reports changed regions only for protection-domain snapshots, which hcimig does not make (seen on AOS 7.3): every copy, the final one too, reads the whole disk and sends only the blocks that differ. For a short cutover, run the agent inside the guest"},
+			Why: "Prism Element reports changed regions only between protection-domain snapshots (seen on AOS 7.3), and this copy was not read through one: it read the whole disk and sent only the blocks that differ"},
+	}
+	if p := v.inPD; p != nil {
+		why := pdUnusable(p)
+		m.ProtectionDomain = &inventory.ProtectionDomain{Name: p.Name, VMs: len(p.VMs), Usable: why == "", Why: why}
 	}
 	if cfg.Boot != nil && cfg.Boot.UEFIBoot {
 		m.Firmware = "uefi"

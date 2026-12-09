@@ -22,10 +22,15 @@ import (
 //	virtio             the new VM starts from a VirtIO disk when its system
 //	                   has the driver (false: it stays on an IDE disk)
 //	cpus, memory_mb    the size the new VM is made with (until it is made)
+//	nutanix_pd         a Nutanix VM: auto | existing | off, how changes are
+//	                   tracked through a protection domain (job param
+//	                   nutanix_pd, absent = auto)
 //
 // All of them are read when a copy or the cutover starts, so a change
 // holds from the next copy. None can change once the cutover has started.
-// Nothing here touches the source or the new VM: it is what hcimig will do.
+// Nothing here touches the source or the new VM now: it is what hcimig will
+// do (nutanix_pd decides whether the next copy adds a protection domain on
+// the source cluster, or snapshots in the VM's own, or removes hcimig's).
 
 // setSettings applies arg to the job. m.mu held.
 func (m *Manager) setSettings(j *Job, arg string) error {
@@ -130,6 +135,30 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 	if err := flag("virtio", &virtio, "the new VM starts from a VirtIO disk when its system has the driver", "the new VM stays on an IDE disk after the cutover"); err != nil {
 		return err
 	}
+	// Change tracking through a protection domain: a Nutanix VM only.
+	pd := nutanixPDMode(j)
+	wasPD := pd
+	if raw, ok := in["nutanix_pd"]; ok {
+		if n := m.Nodes[j.SourceNode]; n == nil || n.Machine == nil || n.Machine.Platform != "nutanix" {
+			return errors.New("nutanix_pd: only for a VM read from a Nutanix AHV cluster")
+		}
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil || (v != "auto" && v != "existing" && v != "off") {
+			return errors.New("nutanix_pd: auto, existing or off")
+		}
+		if v != pd {
+			pd = v
+			f["nutanix_pd"] = v
+			switch v {
+			case "auto":
+				said = append(said, "changes are tracked through a protection domain hcimig adds on the Nutanix cluster for this VM when it is in none (removed when the migration ends)")
+			case "existing":
+				said = append(said, "changes are tracked through a protection domain: hcimig's own for a VM in none, else hcimig's local snapshots in the VM's existing domain")
+			default:
+				said = append(said, "changes are not tracked through a protection domain: every copy compares the whole disk (the one hcimig added is removed by the next copy)")
+			}
+		}
+	}
 	// The size of the new VM: what it is made with, so only until it is made.
 	cpus, memMB := 0, int64(0)
 	if j.Spec != nil {
@@ -176,9 +205,9 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 	}
 	for k := range in {
 		switch k {
-		case "limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb":
+		case "limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd":
 		default:
-			keys := []string{"limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb"}
+			keys := []string{"limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd"}
 			sort.Strings(keys)
 			return fmt.Errorf("settings: %q cannot be changed here (these can: %s)", k, strings.Join(keys, ", "))
 		}
@@ -201,6 +230,16 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 				j.Params = map[string]string{}
 			}
 			j.Params["virtio"] = "off"
+		}
+	}
+	if pd != wasPD {
+		if pd == "auto" {
+			delete(j.Params, "nutanix_pd")
+		} else {
+			if j.Params == nil {
+				j.Params = map[string]string{}
+			}
+			j.Params["nutanix_pd"] = pd
 		}
 	}
 	if j.Spec != nil && j.VM == nil {

@@ -116,6 +116,23 @@ func (s *Session) openVG(ctx context.Context, o Options, v *vmInfo, snap *snapsh
 	var list []map[string]interface{}
 	for i, d := range v.disks {
 		sd := snapDisks[diskKey(d.Bus, d.Index)]
+		if s.pdRoute {
+			// A snapshot of a protection domain (pd.go): its file, the
+			// path inside the disk's container (an absolute path is
+			// refused), in that container.
+			rel := ""
+			if sd.DiskAddress != nil {
+				rel = pdRelative(sd.DiskAddress.NDFSFilepath)
+			}
+			if rel == "" || sd.StorageContainerUUID == "" {
+				return nil, fmt.Errorf("the protection-domain snapshot gives no file or container for disk %s", d.Label)
+			}
+			list = append(list, map[string]interface{}{"index": i, "clone_config": map[string]interface{}{
+				"disk_address":           map[string]interface{}{"ndfs_filepath": rel},
+				"storage_container_uuid": sd.StorageContainerUUID,
+			}})
+			continue
+		}
 		if sd.DiskAddress == nil || sd.DiskAddress.VMDiskUUID == "" {
 			return nil, fmt.Errorf("snapshot %q gives no vmdisk_uuid for disk %s", s.snap.name, d.Label)
 		}
@@ -251,6 +268,13 @@ func (s *Session) dropVG(vg *object, iqn string) {
 	}
 }
 
+// vgGone: the error says the volume group does not exist: 404, or (seen
+// on AOS 7.3 for a GET of a deleted one) 422 "Some VGs were not found ...
+// error code 2900".
+func vgGone(err error) bool {
+	return IsStatus(err, 404) || (IsStatus(err, 422) && strings.Contains(err.Error(), "2900"))
+}
+
 func (c *Client) getVG(ctx context.Context, id string) (*vgDTO, error) {
 	q := url.Values{}
 	q.Set("include_disk_size", "true")
@@ -298,7 +322,7 @@ func (c *Client) openVGFor(ctx context.Context, id, iqn string, attach bool) err
 func (c *Client) deleteVG(ctx context.Context, id, name string, timeout time.Duration) error {
 	g, err := c.getVG(ctx, id)
 	if err != nil {
-		if IsStatus(err, 404) {
+		if vgGone(err) {
 			return nil
 		}
 		return err
@@ -307,13 +331,13 @@ func (c *Client) deleteVG(ctx context.Context, id, name string, timeout time.Dur
 		if !strings.HasPrefix(a.Initiator, "iqn.2026-12.org.hcimig:") {
 			return fmt.Errorf("volume group %q is attached to %s%s%s, not only to hcimig; left alone", name, a.Initiator, a.IP, a.VM)
 		}
-		if err := c.openVGFor(ctx, id, a.Initiator, false); err != nil && !IsStatus(err, 404) {
+		if err := c.openVGFor(ctx, id, a.Initiator, false); err != nil && !vgGone(err) {
 			return fmt.Errorf("closing volume group %q for %s: %w", name, a.Initiator, err)
 		}
 	}
 	task, err := c.startTask(ctx, "DELETE", "/volume_groups/"+url0(id), nil)
 	if err != nil {
-		if IsStatus(err, 404) {
+		if vgGone(err) {
 			return nil
 		}
 		return err

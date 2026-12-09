@@ -162,7 +162,8 @@ English: [README.md](README.md) · เริ่มใช้งาน: [docs/quic
 | ต้นทางและ VM ใหม่ → manager (control) | TCP 8443 ต่อออกจากเครื่องเหล่านั้น |
 | ต้นทาง → VM ใหม่ (ข้อมูล) หรือทั้งคู่ → relay ของ manager | TCP 7443 |
 | เครื่องที่ site อื่น → manager | TCP port สาธารณะหนึ่ง port ที่เลือกเอง (เช่น 443) |
-| manager → Sangfor HCI / SCP, vCenter / ESXi, Prism Element | TCP 443 |
+| manager → Sangfor HCI / SCP, vCenter / ESXi | TCP 443 |
+| manager → Prism Element | TCP 9440 |
 
 สำหรับ VMware ตัว manager เป็นผู้ sign in เข้า vCenter หรือ ESXi เอง (เพื่อดูรายการ VM และวาง collector)
 จึงต้องเข้าถึง address นั้นได้ ส่วน VM ที่ถูกอ่านไม่ต้องเชื่อมต่อกับ manager เลย

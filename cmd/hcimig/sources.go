@@ -57,6 +57,10 @@ type passSource struct {
 	// plainIDs: the sets' own ids from the manager, by the migration's
 	// names for them (source.Options.PlainIDs).
 	plainIDs map[string]string
+	// pd: set before open from the manager's word on reading a Nutanix VM
+	// through a protection domain (manager.Command.ProtectionDomain:
+	// auto | existing | off; "" from a manager that does not say).
+	pd string
 }
 
 func localSource(so source.Options) *passSource {

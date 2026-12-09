@@ -1830,9 +1830,16 @@
         if ('limit_mbps' in ch && !(ch.limit_mbps >= 0 && ch.limit_mbps <= 100000 && Math.floor(ch.limit_mbps) === ch.limit_mbps)) throw fail('limit_mbps: a whole number of Mbit/s, 0 for no limit');
         if ('keep_mac' in ch && !!ch.keep_mac !== !!j.keep_mac && j.vm && this.isManual(j)) throw fail('keep_mac: the new VM was made by hand with its cards: set their MAC addresses on the platform');
         Object.keys(ch).forEach(function (k) {
-          if (['limit_mbps', 'path', 'freeze', 'start_destination', 'keep_agent', 'keep_mac', 'virtio', 'cpus', 'memory_mb'].indexOf(k) < 0) throw fail('settings: "' + k + '" cannot be changed here');
+          if (['limit_mbps', 'path', 'freeze', 'start_destination', 'keep_agent', 'keep_mac', 'virtio', 'cpus', 'memory_mb', 'nutanix_pd'].indexOf(k) < 0) throw fail('settings: "' + k + '" cannot be changed here');
         });
         if ('virtio' in ch) { j.params = j.params || {}; if (ch.virtio) delete j.params.virtio; else j.params.virtio = 'off'; delete ch.virtio; }
+        // A Nutanix VM only: tracking through a protection domain (job param).
+        if ('nutanix_pd' in ch) {
+          var sn = this.nodes[j.source_node];
+          if (!sn || !sn.machine || sn.machine.platform !== 'nutanix') throw fail('nutanix_pd: only for a VM read from a Nutanix AHV cluster');
+          if (['auto', 'existing', 'off'].indexOf(ch.nutanix_pd) < 0) throw fail('nutanix_pd: auto, existing or off');
+          j.params = Object.assign({}, j.params); if (ch.nutanix_pd !== 'auto') j.params.nutanix_pd = ch.nutanix_pd; else delete j.params.nutanix_pd; delete ch.nutanix_pd;
+        }
         // The size: until the new VM is made.
         ['cpus', 'memory_mb'].forEach(function (k) {
           if (!(k in ch)) return;
