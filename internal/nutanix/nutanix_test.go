@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hcimig/internal/iscsi/iscsitest"
 	"io"
 	"math/rand"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -408,6 +411,11 @@ func checkClean(t *testing.T, f *fake) {
 	for _, sn := range f.snaps {
 		if strings.HasPrefix(sn.name, Prefix) {
 			t.Errorf("snapshot %q left behind", sn.name)
+		}
+	}
+	for _, vg := range f.vgroups {
+		if strings.HasPrefix(vg.name, Prefix) {
+			t.Errorf("volume group %q left behind", vg.name)
 		}
 	}
 	for _, im := range f.images {
@@ -1049,4 +1057,233 @@ func TestSnapshotSpecShapes(t *testing.T) {
 		}
 		checkClean(t, f)
 	})
+}
+
+// Prism ignoring Range (seen on AOS 7.3.0.6): opening a disk whose last
+// partition starts near its end must not stream the whole disk and then
+// start again from byte 0 for the copy.
+func TestRangeIgnoredOpenStaysNearStart(t *testing.T) {
+	oldW, oldL := streamWindow, probeStreamLimit
+	streamWindow, probeStreamLimit = 4, 2<<20 // 4 MiB window, checks see 2 MiB
+	defer func() { streamWindow, probeStreamLimit = oldW, oldL }()
+	f := newFake(t)
+	f.ignoreRange = true
+	vm := legacyVM()
+	d0 := vm.disks[1].data // scsi.0, 12 MiB: MBR with a partition at 1 MiB and one at 11 MiB (BitLocker)
+	d0[510], d0[511] = 0x55, 0xaa
+	for i, lba := range []uint32{2048, 11 * 2048} {
+		e := d0[446+i*16:]
+		e[4] = 0x07
+		binary.LittleEndian.PutUint32(e[8:], lba)
+		binary.LittleEndian.PutUint32(e[12:], 1024)
+	}
+	copy(d0[11<<20+3:], "-FVE-FS-")
+	f.addVM(vm)
+	c := connectT(t, f, nil)
+	s, err := c.Open(legacyUUID, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var big *Disk
+	for _, d := range s.Disks {
+		if d.Info().Name == "scsi.0" {
+			big = d.(*Disk)
+		}
+	}
+	if big.Info().Encrypted != "" {
+		t.Fatalf("the partition beyond the limit was read: %q", big.Info().Encrypted)
+	}
+	if !strings.Contains(strings.Join(s.Machine.Notes, "\n"), "were not checked for BitLocker") {
+		t.Fatalf("no note: %v", s.Machine.Notes)
+	}
+	f.mu.Lock()
+	gets := f.streamGETs
+	f.mu.Unlock()
+	buf := make([]byte, 1<<20)
+	if _, err := big.ReadAt(buf, 0); err != nil || !bytes.Equal(buf, d0[:len(buf)]) {
+		t.Fatalf("read at 0: %v", err)
+	}
+	f.mu.Lock()
+	again := f.streamGETs - gets
+	f.mu.Unlock()
+	if again != 0 {
+		t.Fatalf("the copy's first read restarted the stream (%d new requests): opening went too far", again)
+	}
+	s.Close()
+	checkClean(t, f)
+}
+
+// iscsiFake makes the fake cluster report a Data Services IP and serve
+// every volume group it opens from an iscsitest target that redirects, as
+// Nutanix does, from the Data Services IP to a controller VM address. The
+// returned dial maps those two made-up addresses to the fake's listeners.
+func iscsiFake(t *testing.T, f *fake) (dial func(ctx context.Context, addr string) (net.Conn, error), last func() *iscsitest.Target) {
+	f.mu.Lock()
+	f.dsip = "192.0.2.19"
+	var tg *iscsitest.Target
+	f.onVGOpen = func(vg *fVG) {
+		luns := map[uint64][]byte{}
+		for i, d := range vg.disks {
+			luns[uint64(i)] = d
+		}
+		tg = iscsitest.Start(t, iscsitest.Config{TargetName: "iqn.2010-06.com.nutanix:" + vg.target + "-tgt0", LUNs: luns,
+			RedirectFrom: true, RedirectAddress: "192.0.2.21:3260,1"})
+	}
+	f.mu.Unlock()
+	dial = func(ctx context.Context, addr string) (net.Conn, error) {
+		f.mu.Lock()
+		cur := tg
+		f.mu.Unlock()
+		if cur == nil {
+			return nil, fmt.Errorf("no fake target yet for %s", addr)
+		}
+		to := map[string]string{"192.0.2.19:3260": cur.Addr(), "192.0.2.21:3260": cur.TargetAddr()}[addr]
+		if to == "" {
+			return nil, fmt.Errorf("unexpected iSCSI address %s", addr)
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", to)
+	}
+	return dial, func() *iscsitest.Target { f.mu.Lock(); defer f.mu.Unlock(); return tg }
+}
+
+// The cluster has a Data Services IP: the disks are read over iSCSI from a
+// volume group of the snapshot, every byte the same as the snapshot, in
+// parallel and in any order; Close logs out, closes the volume group for
+// our initiator and deletes it, then the snapshot.
+func TestISCSIRoute(t *testing.T) {
+	f := newFake(t)
+	f.snapShape = "real"
+	vm := legacyVM()
+	f.addVM(vm)
+	dial, last := iscsiFake(t, f)
+	c := connectT(t, f, nil)
+	s, err := c.Open(legacyUUID, Options{Owner: "0a0b0c0d", ISCSIDial: dial})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if !strings.Contains(strings.Join(s.Machine.Notes, "\n"), "disks read through iSCSI from a temporary volume group (Data Services IP 192.0.2.19)") {
+		t.Fatalf("route not said: %v", s.Machine.Notes)
+	}
+	if f.count("POST "+v2Base+"/images") != 0 {
+		t.Fatalf("an image was made although iSCSI works: %v", f.calls)
+	}
+	for _, d := range s.Disks {
+		dd := d.(*Disk)
+		if dd.blk == nil {
+			t.Fatalf("disk %s not read over iSCSI", d.Info().Name)
+		}
+		want := diskData(vm, d.Info().Name)
+		if !bytes.Equal(readParallel(t, dd, 6), want) {
+			t.Fatalf("disk %s differs", d.Info().Name)
+		}
+		tail := make([]byte, 8192)
+		if n, err := dd.ReadAt(tail, int64(len(want))-4096); n != 4096 || err != io.EOF || !bytes.Equal(tail[:n], want[len(want)-4096:]) {
+			t.Fatalf("tail of %s: n=%d err=%v", d.Info().Name, n, err)
+		}
+	}
+	tg := last()
+	if names := tg.InitiatorNames(); len(names) != 1 || !strings.HasPrefix(names[0], "iqn.2026-12.org.hcimig:"+ShortID(legacyUUID)+"-") {
+		t.Fatalf("initiator names %v", names)
+	}
+	if tg.Redirects() == 0 {
+		t.Fatal("the Data Services IP's redirect was not followed")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if tg.Logouts() == 0 {
+		t.Fatal("no iSCSI logout at Close")
+	}
+	checkClean(t, f)
+}
+
+// Anything on the iSCSI way failing (port not reachable, Prism refusing
+// the volume group) falls back to the image download, says why, and
+// leaves no volume group behind.
+func TestISCSIFallsBack(t *testing.T) {
+	for _, tc := range []struct {
+		name, why string
+		set       func(f *fake)
+		dial      bool
+	}{
+		{"no data services ip", "no iSCSI Data Services IP", func(f *fake) { f.dsip = "" }, true},
+		{"port not reachable", "iSCSI login to 192.0.2.19:3260", func(f *fake) {}, false},
+		{"volume group refused", "creating volume group", func(f *fake) { f.vgFail = "kPermissionDenied" }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t)
+			f.snapShape = "real"
+			vm := legacyVM()
+			f.addVM(vm)
+			dial, _ := iscsiFake(t, f)
+			f.mu.Lock()
+			tc.set(f)
+			f.mu.Unlock()
+			if !tc.dial {
+				dial = func(ctx context.Context, addr string) (net.Conn, error) {
+					return nil, fmt.Errorf("dial tcp %s: connection refused", addr)
+				}
+			}
+			c := connectT(t, f, nil)
+			s, err := c.Open(legacyUUID, Options{ISCSIDial: dial})
+			if err != nil {
+				t.Fatal(err)
+			}
+			notes := strings.Join(s.Machine.Notes, "\n")
+			if !strings.Contains(notes, "disks read through the image download, because iSCSI could not be used") || !strings.Contains(notes, tc.why) {
+				t.Fatalf("fallback not said with its reason %q: %v", tc.why, s.Machine.Notes)
+			}
+			f.mu.Lock()
+			nvg := len(f.vgroups)
+			f.mu.Unlock()
+			if nvg != 0 {
+				t.Fatalf("%d volume group(s) left after the fallback", nvg)
+			}
+			for _, d := range s.Disks {
+				if !bytes.Equal(readAll(t, d.(*Disk)), diskData(vm, d.Info().Name)) {
+					t.Fatalf("disk %s differs", d.Info().Name)
+				}
+			}
+			s.Close()
+			checkClean(t, f)
+		})
+	}
+}
+
+// A volume group left by an interrupted run (still open for our initiator)
+// is closed and removed by the next Open; one attached to anyone else is
+// not ours to cut off and stays.
+func TestISCSILeftovers(t *testing.T) {
+	f := newFake(t)
+	f.snapShape = "real"
+	vm := legacyVM()
+	f.addVM(vm)
+	dial, _ := iscsiFake(t, f)
+	prefix := NamePrefix(legacyUUID)
+	f.mu.Lock()
+	f.vgroups["old-1"] = &fVG{uuid: "old-1", name: prefix + "20261201T000000Z", desc: vgAnnotation(legacyUUID, vm.name),
+		target: "volumegroup-old-1", disks: [][]byte{make([]byte, 4096)}, attached: []string{"iqn.2026-12.org.hcimig:x-old"}}
+	f.vgroups["foreign"] = &fVG{uuid: "foreign", name: "pvc-1234", desc: "kubernetes", target: "volumegroup-foreign",
+		disks: [][]byte{make([]byte, 4096)}, attached: []string{"iqn.1994-05.com.example:node1"}}
+	f.mu.Unlock()
+	c := connectT(t, f, nil)
+	s, err := c.Open(legacyUUID, Options{ISCSIDial: dial})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	f.mu.Lock()
+	_, old := f.vgroups["old-1"]
+	fg := f.vgroups["foreign"]
+	f.mu.Unlock()
+	if old {
+		t.Fatal("the leftover volume group was not removed")
+	}
+	if fg == nil || len(fg.attached) != 1 {
+		t.Fatal("a volume group that is not hcimig's was touched")
+	}
+	checkClean(t, f)
 }

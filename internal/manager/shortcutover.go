@@ -105,8 +105,8 @@ func kindTracking(kind string) *ShortCutover {
 		return &ShortCutover{Short: true, How: "Hyper-V resilient change tracking",
 			Why: "Hyper-V records what is written between copies: the final copy reads only that"}
 	case "nutanix":
-		return &ShortCutover{Short: true, How: "Nutanix changed regions between snapshots",
-			Why: "Nutanix reports what changed between the snapshots of two copies: the final copy reads only that"}
+		return &ShortCutover{Short: false,
+			Why: "Prism Element reports changed regions only for protection-domain snapshots, which hcimig does not make (seen on AOS 7.3): every copy, the final one too, reads the whole disk and sends only the blocks that differ. For a short cutover, run the agent inside the guest"}
 	case "scp":
 		return &ShortCutover{Short: true, How: "Sangfor changed-block tracking",
 			Why: "the platform records what the VM writes between copies (switched on by the first copy when it is off): the final copy reads only that"}

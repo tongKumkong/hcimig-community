@@ -37,6 +37,11 @@ type Disk struct {
 	key        string
 	liveVMDisk string
 
+	// blk: the disk is read over iSCSI (vg.go) instead of the image.
+	blk interface {
+		ReadAt(p []byte, off int64) (int, error)
+	}
+
 	mode  int32 // 0 ranged, 1 streaming
 	reads int64
 
@@ -410,6 +415,9 @@ func (d *Disk) ReadAt(p []byte, off int64) (int, error) {
 	}
 	if off >= d.size {
 		return 0, io.EOF
+	}
+	if d.blk != nil {
+		return d.readBlock(p, off)
 	}
 	n := int64(len(p))
 	var eof error

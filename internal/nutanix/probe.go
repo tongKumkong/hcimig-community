@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -134,6 +135,75 @@ func Probe(cfg Config, target string) *compat.Report {
 	}
 	list("snapshots", "Snapshot service (v2.0 /snapshots)", "/snapshots")
 	list("images", "Image service (v2.0 /images)", "/images")
+	list("volume-groups", "Volume groups (v2.0 /volume_groups)", "/volume_groups")
+	isc := compat.Spec{ID: "iscsi", Title: "Fast read over iSCSI (Data Services IP, port 3260)",
+		Blocks: "disks are read through the image download instead: one stream from the start of each disk, slower",
+		Fix:    "set a Data Services IP on the cluster (Prism: Settings > Cluster Details) and allow TCP 3260 to it and TCP 3205 to the controller VMs (the Data Services IP hands each login to one of them) from this manager or a collector; a collector running as a VM on the Nutanix cluster always can"}
+	if !skip(isc) {
+		rn.Run(isc, func(ck *compat.Check) error {
+			ip := strings.TrimSpace(cl.DataServicesIP)
+			if ip == "" {
+				ck.Status, ck.Detail = compat.Warn, "the cluster has no Data Services IP"
+				return nil
+			}
+			dial := cfg.ProbeDial
+			if dial == nil {
+				dial = func(ctx context.Context, addr string) (net.Conn, error) {
+					var d net.Dialer
+					return d.DialContext(ctx, "tcp", addr)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			addr := net.JoinHostPort(ip, iscsiPort)
+			conn, err := dial(ctx, addr)
+			if err != nil {
+				ck.Status, ck.Detail = compat.Warn, fmt.Sprintf("Data Services IP %s, but port %s is not reachable from here: %v", ip, iscsiPort, err)
+				return nil
+			}
+			conn.Close()
+			// The Data Services IP hands each login to a controller VM,
+			// on port 3205: every one of them must answer.
+			var hosts struct {
+				Entities []struct {
+					Name string `json:"name"`
+					CVM  string `json:"service_vmexternal_ip"`
+				} `json:"entities"`
+			}
+			hctx, hcancel := context.WithTimeout(context.Background(), 40*time.Second)
+			_, err = c.call(hctx, "GET", v2Base, "/hosts", nil, nil, &hosts)
+			hcancel()
+			if err != nil {
+				ck.Status, ck.Detail = compat.Warn, fmt.Sprintf("Data Services IP %s answers on port %s, but the controller VMs could not be listed to try port %s on them: %v", ip, iscsiPort, cvmISCSIPort, err)
+				return nil
+			}
+			var bad, good []string
+			for _, h := range hosts.Entities {
+				cvm := strings.TrimSpace(h.CVM)
+				if cvm == "" {
+					continue
+				}
+				dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+				cc, err := dial(dctx, net.JoinHostPort(cvm, cvmISCSIPort))
+				dcancel()
+				if err != nil {
+					bad = append(bad, cvm)
+					continue
+				}
+				cc.Close()
+				good = append(good, cvm)
+			}
+			if len(bad) > 0 {
+				ck.Status = compat.Warn
+				ck.Detail = fmt.Sprintf("Data Services IP %s answers on port %s, but controller VM(s) %s do not answer on port %s (the cluster can hand a login to any of them); disks are read through the image download until they do",
+					ip, iscsiPort, strings.Join(bad, ", "), cvmISCSIPort)
+				return nil
+			}
+			ck.Detail = fmt.Sprintf("Data Services IP %s (port %s) and the controller VMs %s (port %s) answer: disks are read over iSCSI from a temporary volume group",
+				ip, iscsiPort, strings.Join(good, ", "), cvmISCSIPort)
+			return nil
+		})
+	}
 	v3 := compat.Spec{ID: "v3-images", Title: "Image download endpoint (v3)", Needs: []string{compat.NeedRead},
 		Blocks: "VM disks cannot be downloaded (they are read through v3 /images/{uuid}/file)",
 		Fix:    "use the Prism Element address and an account that may use the v3 API"}

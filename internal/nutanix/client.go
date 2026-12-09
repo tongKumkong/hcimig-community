@@ -104,6 +104,8 @@ type Config struct {
 	// api.nutanix), task outcomes, and aggregated statistics of the disk
 	// reads every 30 s (step nutanix.read).
 	Trace *trace.Logger
+	// ProbeDial overrides how Probe tries the iSCSI port (tests).
+	ProbeDial func(ctx context.Context, addr string) (net.Conn, error)
 }
 
 // About describes the cluster (GET v2.0 /cluster).
@@ -116,6 +118,10 @@ type About struct {
 	Functions       []string // cluster_functions, e.g. NDFS
 	RegisteredToPC  bool     // is_registered_to_pc
 	ExternalAddress string   // cluster_external_ipaddress
+	// DataServices is the iSCSI Data Services IP of the cluster
+	// (cluster_external_data_services_ipaddress), where volume groups
+	// are reached on port 3260; empty when none is set.
+	DataServices string
 }
 
 // Client is a connection to one Prism Element cluster. It is safe for
@@ -309,6 +315,7 @@ type clusterDTO struct {
 	Functions       []string `json:"cluster_functions"`
 	RegisteredToPC  bool     `json:"is_registered_to_pc"`
 	ExternalIP      string   `json:"cluster_external_ipaddress"`
+	DataServicesIP  string   `json:"cluster_external_data_services_ipaddress"`
 }
 
 func (c *Client) readCluster(ctx context.Context) error {
@@ -317,7 +324,8 @@ func (c *Client) readCluster(ctx context.Context) error {
 		return fmt.Errorf("nutanix: %s does not answer as a Prism Element cluster: %w", c.base, err)
 	}
 	c.about = About{Name: cl.Name, UUID: cl.UUID, Version: cl.Version, FullVersion: cl.FullVersion,
-		Hypervisors: cl.HypervisorTypes, Functions: cl.Functions, RegisteredToPC: cl.RegisteredToPC, ExternalAddress: cl.ExternalIP}
+		Hypervisors: cl.HypervisorTypes, Functions: cl.Functions, RegisteredToPC: cl.RegisteredToPC, ExternalAddress: cl.ExternalIP,
+		DataServices: strings.TrimSpace(cl.DataServicesIP)}
 	if c.about.UUID == "" {
 		c.about.UUID = cl.ClusterUUID
 	}

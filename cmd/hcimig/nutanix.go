@@ -106,12 +106,12 @@ func nutanixSource(a *agentFlags) *passSource {
 				lt.Infof("Nutanix snapshots through this API are crash-consistent: the guest is not quiesced. For an application-consistent final copy, shut the VM down before cutover.")
 			}
 			owner, _, adopt := getReaderOwner()
-			// The snapshot of each pass is kept until the next one, which
-			// asks Prism what changed since (changed regions). The final
-			// pass of a cutover keeps only the snapshot it compared with,
-			// so that a retry still can; the manager removes it after the
-			// cutover (and when the job is deleted).
-			s, err := c.Open(vm.UUID, nutanix.Options{Trace: lt, Logf: logf, Owner: owner, Adopt: adopt, TrackChanges: true, LastPass: ps.final})
+			// No snapshot is kept between passes: Prism Element answers
+			// changed regions only for protection-domain snapshots (seen
+			// on AOS 7.3), so each pass reads the whole disk and sends
+			// only what differs. Snapshots kept by an older version are
+			// removed as leftovers by Open.
+			s, err := c.Open(vm.UUID, nutanix.Options{Trace: lt, Logf: logf, Owner: owner, Adopt: adopt})
 			if err != nil {
 				return nil, nil, nil, err
 			}

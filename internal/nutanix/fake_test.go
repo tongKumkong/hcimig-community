@@ -54,6 +54,12 @@ type fSnap struct {
 	live                  map[string]string // live vmdisk uuid -> snapshot vmdisk uuid
 }
 
+type fVG struct {
+	uuid, name, desc, target string
+	disks                    [][]byte // by index: the frozen snapshot data
+	attached                 []string // initiator names
+}
+
 type fImage struct {
 	uuid, name, annotation string
 	data                   []byte
@@ -110,12 +116,20 @@ type fake struct {
 	// sent), "clone" (vm_disks with the address under vm_disk_clone),
 	// "none" (no disks at all).
 	snapShape string
-	noGroup   bool // snapshots answered without group_uuid
-	fileFail       func(off int64) int
-	deleteFail     map[string]int // uuid -> status
-	hook           func(method, path string)
-	streamGETs     int
-	rangeGETs      int
+	// Volume groups (vg.go): dsip is the Data Services IP the cluster
+	// reports ("" = none); vgroups the volume groups made by hcimig; vgFail answers POST
+	// /volume_groups with this error; onVGOpen is called (lock held) when
+	// a volume group is opened for an initiator, to start a fake target.
+	dsip       string
+	vgroups    map[string]*fVG
+	vgFail     string
+	onVGOpen   func(vg *fVG)
+	noGroup    bool // snapshots answered without group_uuid
+	fileFail   func(off int64) int
+	deleteFail map[string]int // uuid -> status
+	hook       func(method, path string)
+	streamGETs int
+	rangeGETs  int
 
 	// Changed regions (POST v3/data/changed_regions): crtBlock is the
 	// granularity of the comparison (default 64 KiB), crtPage the most
@@ -129,7 +143,7 @@ type fake struct {
 
 func newFake(t *testing.T) *fake {
 	f := &fake{t: t, vms: map[string]*fVM{}, snaps: map[string]*fSnap{}, images: map[string]*fImage{}, tasks: map[string]*fTask{},
-		networks: map[string]string{}, injects: map[string]*inject{}, deleteFail: map[string]int{}, taskPolls: 1,
+		networks: map[string]string{}, vgroups: map[string]*fVG{}, injects: map[string]*inject{}, deleteFail: map[string]int{}, taskPolls: 1,
 		hypervisors: []string{"kKvm"}}
 	f.srv = httptest.NewTLSServer(f)
 	t.Cleanup(f.srv.Close)
@@ -315,7 +329,8 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 		}
 		writeJSON(w, 200, map[string]interface{}{"name": "fake-cluster", "uuid": "cl-uuid", "cluster_uuid": "cl-uuid", "version": "6.5.2",
 			"full_version": "el7.3-release-fraser-6.5.2-stable", "hypervisor_types": f.hypervisors, "cluster_functions": fn,
-			"is_registered_to_pc": true, "cluster_external_ipaddress": "192.0.2.10", "num_nodes": 3})
+			"is_registered_to_pc": true, "cluster_external_ipaddress": "192.0.2.10", "num_nodes": 3,
+			"cluster_external_data_services_ipaddress": f.dsip})
 	case r.Method == "GET" && p == "/vms":
 		off, _ := strconv.Atoi(q.Get("offset"))
 		length, _ := strconv.Atoi(q.Get("length"))
@@ -341,7 +356,17 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 		}
 		writeJSON(w, 200, map[string]interface{}{"metadata": meta(len(ents)), "entities": ents})
 	case r.Method == "GET" && p == "/volume_groups":
-		writeJSON(w, 200, map[string]interface{}{"metadata": meta(len(f.vgs)), "entities": f.vgs})
+		ents := append([]map[string]interface{}{}, f.vgs...)
+		for _, vg := range f.vgroups {
+			ents = append(ents, vgJSON(vg))
+		}
+		writeJSON(w, 200, map[string]interface{}{"metadata": meta(len(ents)), "entities": ents})
+	case r.Method == "GET" && p == "/hosts":
+		var ents []map[string]interface{}
+		for i, ip := range []string{"192.0.2.21", "192.0.2.23", "192.0.2.24"} {
+			ents = append(ents, map[string]interface{}{"name": fmt.Sprintf("node-%d", i+1), "service_vmexternal_ip": ip})
+		}
+		writeJSON(w, 200, map[string]interface{}{"metadata": meta(len(ents)), "entities": ents})
 	case r.Method == "GET" && p == "/protection_domains":
 		writeJSON(w, 200, map[string]interface{}{"metadata": meta(len(f.pds)), "entities": f.pds})
 	case r.Method == "POST" && len(seg) == 3 && seg[0] == "vms" && seg[2] == "set_power_state":
@@ -492,6 +517,105 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 			delete(f.images, seg[1])
 		}
 		writeJSON(w, 200, map[string]interface{}{"task_uuid": f.newTask("kDelete", "", false)})
+	case r.Method == "POST" && p == "/volume_groups":
+		var body struct {
+			UUID, Name, Description string
+			Disks                   []struct {
+				Index int `json:"index"`
+				Clone struct {
+					Addr struct {
+						VMDisk string `json:"vmdisk_uuid"`
+					} `json:"disk_address"`
+					Group     string `json:"snapshot_group_uuid"`
+					Container string `json:"storage_container_uuid"`
+				} `json:"clone_config"`
+			} `json:"disk_list"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Name == "" || len(body.Disks) == 0 {
+			v2err(w, 400, "bad volume group spec")
+			return
+		}
+		if f.vgFail != "" {
+			v2err(w, 400, f.vgFail)
+			return
+		}
+		vg := &fVG{uuid: body.UUID, name: body.Name, desc: body.Description}
+		if vg.uuid == "" {
+			vg.uuid = fid()
+		}
+		vg.target = "volumegroup-" + vg.uuid
+		vg.disks = make([][]byte, len(body.Disks))
+		for _, d := range body.Disks {
+			if d.Clone.Container == "" {
+				v2err(w, 400, "storage_container_uuid is required to clone a snapshot vmdisk")
+				return
+			}
+			var data []byte
+			for _, sn := range f.snaps {
+				if sn.group != d.Clone.Group {
+					continue
+				}
+				if cid, ok := sn.live[d.Clone.Addr.VMDisk]; ok {
+					data = sn.disks[cid]
+				} else if x, ok := sn.disks[d.Clone.Addr.VMDisk]; ok {
+					data = x
+				}
+			}
+			if data == nil || d.Index < 0 || d.Index >= len(body.Disks) {
+				v2err(w, 400, "vmdisk "+d.Clone.Addr.VMDisk+" not found in snapshot group "+d.Clone.Group)
+				return
+			}
+			vg.disks[d.Index] = data
+		}
+		f.vgroups[vg.uuid] = vg
+		writeJSON(w, 200, map[string]interface{}{"task_uuid": f.newTask("kVolumeGroupCreate", "", false,
+			map[string]interface{}{"entity_id": vg.uuid, "entity_type": "VOLUME_GROUP"})})
+	case r.Method == "GET" && len(seg) == 2 && seg[0] == "volume_groups":
+		vg := f.vgroups[seg[1]]
+		if vg == nil {
+			v2err(w, 404, "Volume group does not exist")
+			return
+		}
+		writeJSON(w, 200, vgJSON(vg))
+	case r.Method == "POST" && len(seg) == 3 && seg[0] == "volume_groups" && (seg[2] == "open" || seg[2] == "close"):
+		vg := f.vgroups[seg[1]]
+		if vg == nil {
+			v2err(w, 404, "Volume group does not exist")
+			return
+		}
+		var body struct {
+			Client struct {
+				Addr string `json:"client_address"`
+			} `json:"iscsi_client"`
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		if seg[2] == "open" {
+			vg.attached = append(vg.attached, body.Client.Addr)
+			if f.onVGOpen != nil {
+				f.onVGOpen(vg)
+			}
+		} else {
+			var keep []string
+			for _, a := range vg.attached {
+				if a != body.Client.Addr {
+					keep = append(keep, a)
+				}
+			}
+			vg.attached = keep
+		}
+		writeJSON(w, 200, map[string]interface{}{"value": true})
+	case r.Method == "DELETE" && len(seg) == 2 && seg[0] == "volume_groups":
+		vg := f.vgroups[seg[1]]
+		if vg == nil {
+			v2err(w, 404, "Volume group does not exist")
+			return
+		}
+		if len(vg.attached) > 0 {
+			v2err(w, 400, "Volume group is attached to iSCSI clients "+strings.Join(vg.attached, ", "))
+			return
+		}
+		delete(f.vgroups, seg[1])
+		writeJSON(w, 200, map[string]interface{}{"task_uuid": f.newTask("kVolumeGroupDelete", "", false)})
 	case r.Method == "POST" && p == "/images":
 		var body struct {
 			UUID, Name, Annotation string
@@ -838,4 +962,21 @@ func uefiVM() *fVM {
 			{bus: "SCSI", index: 2, vmdisk: "vd-vg-0", vg: "vg-uuid-1", data: randData(1<<20, 6)},
 		},
 		nics: []fNIC{{mac: "50:6b:8d:00:00:09", net: "33333333-0000-4000-8000-000000000000"}}}
+}
+
+func vgJSON(vg *fVG) map[string]interface{} {
+	var dl []map[string]interface{}
+	for i, d := range vg.disks {
+		dl = append(dl, map[string]interface{}{"index": i, "vmdisk_uuid": fmt.Sprintf("vgd-%s-%d", vg.uuid, i), "vmdisk_size_bytes": len(d),
+			"vmdisk_path": fmt.Sprintf("/default-container/.stargate/castor/vgdisk/vgd-%s-%d", vg.uuid, i)})
+	}
+	m := map[string]interface{}{"uuid": vg.uuid, "name": vg.name, "description": vg.desc, "iscsi_target": vg.target, "disk_list": dl, "is_shared": false}
+	var al []map[string]interface{}
+	for _, a := range vg.attached {
+		al = append(al, map[string]interface{}{"client_uuid": "cl-" + a, "iscsi_initiator_name": a})
+	}
+	if al != nil {
+		m["attachment_list"] = al
+	}
+	return m
 }

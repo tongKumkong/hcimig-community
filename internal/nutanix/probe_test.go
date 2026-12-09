@@ -2,7 +2,10 @@ package nutanix
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"strings"
 	"testing"
 
@@ -10,7 +13,11 @@ import (
 )
 
 func probeN(f *fake, pass string) (*compat.Report, map[string]compat.Check) {
-	r := Probe(Config{URL: f.srv.URL, User: testUser, Password: pass, Insecure: true}, "ntnx")
+	return probeDial(f, pass, nil)
+}
+
+func probeDial(f *fake, pass string, dial func(ctx context.Context, addr string) (net.Conn, error)) (*compat.Report, map[string]compat.Check) {
+	r := Probe(Config{URL: f.srv.URL, User: testUser, Password: pass, Insecure: true, ProbeDial: dial}, "ntnx")
 	m := map[string]compat.Check{}
 	for _, c := range r.Checks {
 		m[c.ID] = c
@@ -60,5 +67,50 @@ func TestProbeWrongPassword(t *testing.T) {
 	}
 	if b, _ := json.Marshal(r); bytes.Contains(b, []byte("Bad-Nx-pass-77")) || bytes.Contains(b, []byte(testPass)) {
 		t.Fatal("password in the report")
+	}
+}
+
+// "Fast read over iSCSI": the Data Services IP on 3260 and every
+// controller VM on 3205 must answer; one that does not is named.
+func TestProbeISCSI(t *testing.T) {
+	f := newFake(t)
+	_, c := probeN(f, testPass)
+	if c["iscsi"].Status != compat.Warn || !strings.Contains(c["iscsi"].Detail, "no Data Services IP") {
+		t.Fatalf("no DSIP: %+v", c["iscsi"])
+	}
+	f.dsip = "192.0.2.19"
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			cn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			cn.Close()
+		}
+	}()
+	blocked := "192.0.2.23:3205"
+	dial := func(ctx context.Context, addr string) (net.Conn, error) {
+		if addr == blocked {
+			return nil, errors.New("connection timed out")
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", ln.Addr().String())
+	}
+	_, c = probeDial(f, testPass, dial)
+	if c["iscsi"].Status != compat.Warn || !strings.Contains(c["iscsi"].Detail, "controller VM(s) 192.0.2.23 do not answer on port 3205") {
+		t.Fatalf("blocked CVM: %+v", c["iscsi"])
+	}
+	blocked = ""
+	_, c = probeDial(f, testPass, dial)
+	if c["iscsi"].Status != compat.OK || !strings.Contains(c["iscsi"].Detail, "192.0.2.21, 192.0.2.23, 192.0.2.24 (port 3205)") {
+		t.Fatalf("all open: %+v", c["iscsi"])
+	}
+	if f.count("POST") != 0 || f.count("DELETE") != 0 {
+		t.Fatalf("the check must not write: %v", f.calls)
 	}
 }

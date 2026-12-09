@@ -455,7 +455,7 @@ SETTINGS BY HAND" ในกรณีหลัง
 | ไซต์ VMware | collector VM `hcimig-collector-...` และ ISO ใน `[datastore] hcimig/` | อยู่ต่อตราบที่เครื่องอื่นยังใช้ กด **Remove** ที่การเชื่อมต่อ vCenter/ESXi เพื่อลบ VM, ISO และโฟลเดอร์ `hcimig` ที่ว่างแล้ว |
 | VM บน Hyper-V (ยังไม่ได้ทดสอบ) | checkpoint ชั่วคราวในแต่ละรอบ | ลบหลังจบแต่ละรอบ |
 | Hyper-V host (ยังไม่ได้ทดสอบ) | host agent `hcimig.exe`, startup task `hcimig-hyperv-host`, ไฟล์ตัวตน `hyperv-host.json` และ log spool | กด **Remove** ที่ host ในหน้า เพิ่มเครื่อง › Hyper-V VM ถ้าไม่มี manager แล้ว รัน `hyperv-host --uninstall` บน host (`docs/changes.th.md`) |
-| VM บน Nutanix (ยังไม่ได้ทดสอบ) | snapshot และ image ดิสก์ชั่วคราวในแต่ละรอบ | ลบหลังจบแต่ละรอบ |
+| VM บน Nutanix (ยังไม่ได้ทดสอบ) | snapshot และ volume group ชั่วคราวในแต่ละรอบ (อ่านผ่าน iSCSI) หรือ image ดิสก์ชั่วคราวเมื่อเข้าถึง iSCSI ไม่ได้ | ลบหลังจบแต่ละรอบ |
 | VM ที่เปิดอยู่บน Sangfor SCP (ทดสอบกับ SCP 6.12.0 เท่านั้น) | snapshot ชั่วคราวในแต่ละรอบ ระหว่างคัดลอก VM จะแสดงเป็น "Backing up" และเปิด changed-block tracking ของ VM | ลบ snapshot และปลดล็อกหลังจบแต่ละรอบ tracking ยังเปิดอยู่ (ปิดใน SCP ได้ถ้าไม่มีระบบอื่นใช้) |
 | VM ต้นทางบน HCI (ยังไม่ได้ทดสอบ) | ISO ของ hcimig ในไดรฟ์ CD, ลำดับบูต CD ก่อน, เปิดเครื่องอยู่ | คืนค่าเมื่อการย้ายเสร็จหรือถูกลบ: ปิดเครื่อง (เฉพาะเมื่อ hcimig เป็นผู้เปิด) และคืนไดรฟ์ CD กับลำดับบูตตามเดิม ไฟล์ image ยังอยู่บน datastore |
 | เครื่องจริงที่บูตจาก boot image | ไม่มีการติดตั้งอะไร เครื่องรัน image จาก memory | ปิดเครื่องเอง หรือเลือก "ปิดเครื่อง" ใน "เครื่องต้นทางตอน Cutover" |

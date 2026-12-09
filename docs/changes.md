@@ -35,7 +35,7 @@ Examples use the documentation address ranges `192.0.2.0/24` and `198.51.100.0/2
 | Source platform (VMware) | collector VM and its ISO | only when an operator deploys one | Yes, until removed | VM annotation "hcimig collector" | **Remove** on the connection (`collector.remove`, `cleanup.collector-iso`) |
 | Source platform (Hyper-V, untested) | checkpoint per copy, RCT reference points, host agent service (task `hcimig-hyperv-host`) | each copy / while the host agent is installed | Checkpoints no; reference points until the job's cutover, or until the job is detached or the host agent removed | step `source.snapshot`, `source.refpoint` | automatic; **Remove** on the host (`cleanup.host-agent`) |
 | Source platform (Hyper-V, untested) | VM Notes text and NICs disconnected from their switch | cutover, only if "disconnect" chosen | Yes | VM Notes | reconnect each adapter to the switch named in the Notes |
-| Source platform (Nutanix, untested) | snapshot and one temporary image per disk | each copy | No; up to 2 kept snapshots per VM while change tracking is on, removed after the cutover | step `source.snapshot`, `source.image` | automatic; names start with `hcimig-` |
+| Source platform (Nutanix, untested) | snapshot, then a temporary volume group opened for an hcimig iSCSI name (or, when iSCSI cannot be used, one temporary image per disk) | each copy | No: removed at the end of each copy | step `source.snapshot`, `source.volume-group`, `source.image` | automatic; names start with `hcimig-` |
 | Source platform (HCI source, untested) | CD drive set to the boot image, boot order CD first, VM powered on | start of the migration of a powered-off VM | No: put back when the job is done or deleted (`hci-source.restore`). The image file stays on the datastore | the job's list of changes | automatic; by hand from the recorded original values |
 | Source platform (Sangfor SCP source, run on SCP 6.12.0 only) | temporary snapshot `hcimig-m<id>-<time>`; the VM locked "for backup" (shown as "Backing up"); one read-only disk port per disk on a cluster node | each copy, also of a running VM | No: ports closed, lock ended and snapshot removed at the end of the pass. The lock ends by itself within 5 minutes after a reader that died | step `source.snapshot`, `source.snapshot-remove`; SCP's operation log | automatic; a leftover snapshot is removed by the next copy, or delete it by name in SCP |
 | Source platform (Sangfor SCP source, run on SCP 6.12.0 only) | changed-block tracking (CBT) switched on for the VM | first copy, unless switched off in Settings; never when it is already on | **Yes** | SCP: the VM's CBT state | switch it off in SCP when no backup product uses it |
@@ -333,8 +333,10 @@ against a real host.
 
 | Change | When | Stays? | Notes |
 |---|---|---|---|
-| Snapshot and one temporary image per disk, named `hcimig-<vm>-m<owner>-<time>` | each copy, also of a powered-off VM | No: deleted at the end of the pass | step `source.snapshot`, `source.image` |
-| Kept snapshots | with change tracking: up to 2 per VM | until the cutover is done, then removed (`source.snapshot-remove`) | otherwise removed by the next copy; delete by name `hcimig-` in Prism |
+| Snapshot, named `hcimig-<vm>-m<owner>-<time>` | each copy, also of a powered-off VM | No: deleted at the end of the pass | step `source.snapshot` |
+| Temporary volume group of the snapshot's disks, same name, description naming the VM's uuid; opened for one iSCSI initiator `iqn.2026-12.org.hcimig:<vm>-<time>` and read over iSCSI (read-only commands only) from the cluster's Data Services IP, port 3260, which hands the login to a controller VM on port 3205 | each copy, when the cluster has a Data Services IP and port 3260 answers | No: logged out, closed for that initiator and deleted at the end of the pass, also right away when the copy falls back to images | step `source.volume-group`; a volume group attached to any initiator that is not hcimig's is never touched |
+| One temporary image per disk, same name plus the disk | each copy where iSCSI cannot be used (the machine's notes say why) | No: deleted at the end of the pass | step `source.image` |
+| Kept snapshots | none since this version: Prism Element reports changed regions only for protection-domain snapshots | – | snapshots kept by an older version are removed by the next copy; delete by name `hcimig-` in Prism |
 | `shutdown` | cutover, if chosen | Yes | ACPI shutdown, then power off |
 | `disconnect` | | | **refused**: "disconnect its cards in Prism, or choose to shut it down" |
 
@@ -766,7 +768,8 @@ reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion" /v DevicePath
 
 - VMware: no snapshot whose name starts with `hcimig-`; CBT on or off as agreed; NICs "Connected".
 - Hyper-V: no checkpoint `hcimig-*`; VM Notes; adapters connected.
-- Nutanix: no snapshot or image whose name starts with `hcimig-`.
+- Nutanix: no snapshot, image or volume group whose name starts with `hcimig-`; no iSCSI client
+  `iqn.2026-12.org.hcimig:...` attached to any volume group.
 - HCI source: CD drive and boot order as before; the boot image file on the datastore.
 - Sangfor SCP source: no snapshot whose name starts with `hcimig-`; the VM no longer "Backing up";
   CBT on or off as agreed; the platform's own backup and DR policies unchanged.

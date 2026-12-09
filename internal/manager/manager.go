@@ -3088,6 +3088,23 @@ func (m *Manager) startPass(j *Job, final bool) error {
 	return nil
 }
 
+// syncWait is how long a job waits after a good pass before its next
+// scheduled one: its interval, but never less than the pass itself took.
+// A source that is read in full each pass (no changed-block record, e.g.
+// Nutanix through the image service) keeps the platform's storage busy for
+// the whole pass; this keeps it busy at most half of the time, whatever
+// interval was set, and is said in the trail when it stretches the wait.
+func (m *Manager) syncWait(j *Job, p *Pass) time.Duration {
+	w := time.Duration(j.IntervalMin) * time.Minute
+	took := time.Duration(p.Seconds * float64(time.Second)).Round(time.Minute)
+	if took > w {
+		m.jt(j).Event(trace.Info, "schedule", fmt.Sprintf("next scheduled copy in %s instead of %d min: the last one took that long, and the source's storage is given as much rest as the copy took", took, j.IntervalMin),
+			trace.F{"interval_min": j.IntervalMin, "wait_s": int64(took.Seconds())})
+		return took
+	}
+	return w
+}
+
 func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 	j.Stopping = nil // a pass that ended by itself before a stop took effect
 	if len(j.Passes) == 0 {
@@ -3285,7 +3302,7 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 	if !p.Final {
 		j.State, j.Detail = "synced", ""
 		if j.IntervalMin > 0 {
-			j.NextSync = time.Now().Add(time.Duration(j.IntervalMin) * time.Minute)
+			j.NextSync = time.Now().Add(m.syncWait(j, p))
 		}
 		if j.ThenCutover && p.RecordMissed > 0 {
 			// The record was caught wrong on the way to the cutover: the

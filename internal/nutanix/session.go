@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/iscsi"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
@@ -50,6 +53,13 @@ type Options struct {
 	// about stays (the pass may be run again with the same token); it goes
 	// with Client.RemoveKept when the VM is no longer read.
 	LastPass bool
+	// NoISCSI: read through the image download only, never over iSCSI.
+	NoISCSI bool
+	// ISCSIDial connects to an iSCSI portal or the controller VM it hands
+	// the session to (tests, tunnels); nil dials TCP directly.
+	ISCSIDial func(ctx context.Context, addr string) (net.Conn, error)
+	// ISCSIInitiator overrides the iSCSI initiator name (tests).
+	ISCSIInitiator string
 }
 
 var ownerRe = regexp.MustCompile(`^m([0-9a-f]{8})-`)
@@ -89,6 +99,9 @@ type Session struct {
 
 	snap    object
 	images  []*object
+	vgs     []*object       // volume groups made for the iSCSI route (vg.go)
+	is      *iscsi.Session  // the iSCSI session, when the disks are read over iSCSI
+	iqn     string          // our initiator name, opened on the volume group
 	track   bool            // Options.TrackChanges
 	keep    bool            // the snapshot stays at Close (under objMu)
 	opened  bool            // Open succeeded (under objMu)
@@ -280,52 +293,94 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 			s.snap.name, s.SnapshotUUID(), s.SnapshotUUID(), snap.specShown())
 	}
 
-	// 3. One image per disk, 4. read it.
-	disks := make([]*Disk, len(v.disks))
-	for i, d := range v.disks {
+	// 3. Check every disk against the snapshot.
+	for _, d := range v.disks {
 		sd, okd := snapDisks[diskKey(d.Bus, d.Index)]
 		if !okd {
 			return nil, fmt.Errorf("nutanix: disk %s of VM %q is not in snapshot %q; the VM's disks changed while the snapshot was taken, run again",
 				d.Label, v.cfg.Name, s.snap.name)
 		}
 		if sd.DiskAddress == nil || sd.DiskAddress.VMDiskUUID == "" {
-			return nil, fmt.Errorf("nutanix: snapshot %q reports disk %s without a vmdisk_uuid; it cannot be cloned into an image (the cluster sent: %s)", s.snap.name, d.Label, snap.specShown())
+			return nil, fmt.Errorf("nutanix: snapshot %q reports disk %s without a vmdisk_uuid; it cannot be cloned (the cluster sent: %s)", s.snap.name, d.Label, snap.specShown())
 		}
 		if sd.DiskAddress.VMDiskUUID == d.VMDiskUUID && snap.GroupUUID == "" {
-			return nil, fmt.Errorf("nutanix: snapshot %q names disk %s by the VM's live vmdisk_uuid but gives no group_uuid; an image cloned from it would copy the running disk, not the snapshot", s.snap.name, d.Label)
-		}
-		if sd.DiskAddress.VMDiskUUID == d.VMDiskUUID {
-			logf("nutanix: disk %s: the image is cloned from vmdisk %s as it is in snapshot group %s", d.Label, d.VMDiskUUID, snap.GroupUUID)
+			return nil, fmt.Errorf("nutanix: snapshot %q names disk %s by the VM's live vmdisk_uuid but gives no group_uuid; a clone of it would copy the running disk, not the snapshot", s.snap.name, d.Label)
 		}
 		if sz := sd.size(); sz > 0 && sz != d.Size {
 			return nil, fmt.Errorf("nutanix: disk %s is %d bytes in the snapshot but %d bytes in the VM configuration", d.Label, sz, d.Size)
 		}
-		img := &object{kind: "image", name: s.snap.name + "-" + d.Label, uuid: newUUID()}
-		s.objMu.Lock()
-		s.images = append(s.images, img)
-		s.objMu.Unlock()
-		isp := tl.Step("source.image", trace.F{"vm": v.cfg.Name, "disk": d.Label, "image": img.name, "size": d.Size,
-			"snapshot": s.snap.name})
-		dd, err := s.makeImage(sctx, img, d, sd, snap.GroupUUID, m.Disks[i])
-		if err != nil {
-			return nil, isp.End(err)
-		}
-		dd.snapUUID, dd.snapPath = s.SnapshotUUID(), sd.DiskAddress.NDFSFilepath
-		dd.key, dd.liveVMDisk = diskKey(d.Bus, d.Index), d.VMDiskUUID
-		isp.Set("image_uuid", dd.imageUUID)
-		isp.Set("ranged", !dd.streaming())
-		isp.End(nil)
-		disks[i] = dd
 	}
+
+	// 4. Read the disks: over iSCSI from a volume group of the snapshot
+	// (vg.go) when that works, else through one temporary image per disk.
+	var disks []*Disk
+	route := ""
+	if o.NoISCSI {
+		route = "the image download (iSCSI turned off for this reader)"
+	} else if vd, err := s.openVG(sctx, o, v, snap, snapDisks, m.Disks); err == nil {
+		disks = vd
+		route = fmt.Sprintf("iSCSI from a temporary volume group (Data Services IP %s)", c.about.DataServices)
+	} else {
+		if sctx.Err() != nil {
+			return nil, sctx.Err()
+		}
+		route = "the image download, because iSCSI could not be used: " + err.Error()
+		logf("nutanix: not reading over iSCSI: %v; reading through the image download instead", err)
+		tl.Event(trace.Warn, "source.volume-group", "not read over iSCSI, read through the image download instead: "+err.Error(), trace.F{"error": err.Error()})
+	}
+	if disks == nil {
+		disks = make([]*Disk, len(v.disks))
+		for i, d := range v.disks {
+			sd := snapDisks[diskKey(d.Bus, d.Index)]
+			if sd.DiskAddress.VMDiskUUID == d.VMDiskUUID {
+				logf("nutanix: disk %s: the image is cloned from vmdisk %s as it is in snapshot group %s", d.Label, d.VMDiskUUID, snap.GroupUUID)
+			}
+			img := &object{kind: "image", name: s.snap.name + "-" + d.Label, uuid: newUUID()}
+			s.objMu.Lock()
+			s.images = append(s.images, img)
+			s.objMu.Unlock()
+			isp := tl.Step("source.image", trace.F{"vm": v.cfg.Name, "disk": d.Label, "image": img.name, "size": d.Size,
+				"snapshot": s.snap.name})
+			dd, err := s.makeImage(sctx, img, d, sd, snap.GroupUUID, m.Disks[i])
+			if err != nil {
+				return nil, isp.End(err)
+			}
+			isp.Set("image_uuid", dd.imageUUID)
+			isp.Set("ranged", !dd.streaming())
+			isp.End(nil)
+			disks[i] = dd
+		}
+	}
+	for i, d := range v.disks {
+		sd := snapDisks[diskKey(d.Bus, d.Index)]
+		disks[i].snapUUID, disks[i].snapPath = s.SnapshotUUID(), sd.DiskAddress.NDFSFilepath
+		disks[i].key, disks[i].liveVMDisk = diskKey(d.Bus, d.Index), d.VMDiskUUID
+	}
+	m.Notes = append(m.Notes, "disks read through "+route)
 
 	// Look at the contents: partition table, ESP, bootability. A boot disk
 	// named in the VM's boot configuration wins; otherwise the first
 	// bootable disk, falling back to the lowest bus/index.
+	//
+	// Seen on AOS 7.3.0.6 (2026-12-09): the image download ignores Range,
+	// so a disk is one forward stream. The encryption check reads the first
+	// sector of every partition, and a recovery partition near the end of
+	// a 200 GB disk made opening it stream nearly the whole disk, after
+	// which the copy started the download again from byte 0. On a streamed
+	// disk these checks see only the first probeStreamLimit bytes.
 	explicitBoot := v.boot >= 0
 	for i, dd := range disks {
 		di := &m.Disks[i]
-		di.Table, di.HasESP, di.Bootable, di.BIOSBoot = inventory.ProbeDisk(dd, 512)
-		di.Encrypted = inventory.ProbeEncrypted(dd, 512)
+		var r io.ReaderAt = dd
+		if dd.streaming() {
+			r = &capReader{r: dd, lim: probeStreamLimit}
+		}
+		di.Table, di.HasESP, di.Bootable, di.BIOSBoot = inventory.ProbeDisk(r, 512)
+		di.Encrypted = inventory.ProbeEncrypted(r, 512)
+		if cr, ok := r.(*capReader); ok && cr.cut {
+			m.Notes = append(m.Notes, fmt.Sprintf("disk %s: Prism sends it only as one stream from the start (no HTTP Range), so partitions that start after the first %s were not checked for BitLocker/LUKS before the copy",
+				dd.info.Name, transfer.Human(probeStreamLimit)))
+		}
 		if !explicitBoot {
 			di.Boot = false
 		}
@@ -372,6 +427,34 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 		}
 	}()
 	return s, nil
+}
+
+// probeStreamLimit bounds the checks at open of a disk that can only be
+// streamed (tunable in tests).
+var probeStreamLimit int64 = 1 << 30
+
+// capReader serves reads below lim and answers EOF beyond it, noting that
+// it did.
+type capReader struct {
+	r   io.ReaderAt
+	lim int64
+	cut bool
+}
+
+func (c *capReader) ReadAt(p []byte, off int64) (int, error) {
+	if off >= c.lim {
+		c.cut = true
+		return 0, io.EOF
+	}
+	if max := c.lim - off; int64(len(p)) > max {
+		c.cut = true
+		n, err := c.r.ReadAt(p[:max], off)
+		if err == nil {
+			err = io.EOF
+		}
+		return n, err
+	}
+	return c.r.ReadAt(p, off)
 }
 
 // snapshotDisks keys the non-CD-ROM disks of a snapshot's spec by the
@@ -617,7 +700,19 @@ func (s *Session) Close() error {
 
 func (s *Session) cleanup() error {
 	s.objMu.Lock()
+	is := s.is
+	s.is = nil
+	s.objMu.Unlock()
+	if is != nil {
+		is.Close() // before the volume group is closed for it
+	}
+	s.objMu.Lock()
 	var objs []*object
+	for _, o := range s.vgs {
+		if o.sent && !o.gone {
+			objs = append(objs, o)
+		}
+	}
 	for _, o := range s.images {
 		if o.sent && !o.gone {
 			objs = append(objs, o)
@@ -728,6 +823,9 @@ func uniq(l []string) []string {
 
 // deleteOne deletes by uuid and waits for the task. 404 means gone.
 func (c *Client) deleteOne(ctx context.Context, kind, id, name string, timeout time.Duration) error {
+	if kind == "volume group" {
+		return c.deleteVG(ctx, id, name, timeout)
+	}
 	path := "/images/" + url0(id)
 	if kind == "snapshot" {
 		path = "/snapshots/" + url0(id)
@@ -755,6 +853,18 @@ func (c *Client) findByName(ctx context.Context, o *object) ([]string, error) {
 		for _, sn := range snaps {
 			if sn.Name == o.name && sn.UUID != "" && !sn.Deleted {
 				ids = append(ids, sn.UUID)
+			}
+		}
+		return ids, nil
+	}
+	if o.kind == "volume group" {
+		vgs, err := c.listVGs(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, g := range vgs {
+			if g.Name == o.name && g.UUID != "" {
+				ids = append(ids, g.UUID)
 			}
 		}
 		return ids, nil
@@ -826,6 +936,23 @@ func (c *Client) removeLeftovers(ctx context.Context, vm, current string, mine m
 			return "", nil, &OtherManagerError{Object: fmt.Sprintf("image %q", im.Name), Owner: id}
 		}
 		objs = append(objs, &object{kind: "image", name: im.Name, uuid: im.UUID, found: true, sent: true})
+	}
+	vgs, err := c.listVGs(ctx)
+	if err != nil {
+		problems = append(problems, err.Error())
+	}
+	for _, g := range vgs {
+		if g.UUID == "" || !strings.HasPrefix(g.Name, prefix) || g.Name == current {
+			continue
+		}
+		if !strings.Contains(g.Description, "vm "+vm+")") {
+			logf("nutanix: volume group %q (%s) has this VM's name prefix but not its uuid in the description; left alone", g.Name, g.UUID)
+			continue
+		}
+		if id := nameOwner(g.Name, prefix); !mine[id] {
+			return "", nil, &OtherManagerError{Object: fmt.Sprintf("volume group %q", g.Name), Owner: id}
+		}
+		objs = append(objs, &object{kind: "volume group", name: g.Name, uuid: g.UUID, found: true, sent: true})
 	}
 	snaps, err := c.listSnapshots(ctx, vm)
 	if err != nil {

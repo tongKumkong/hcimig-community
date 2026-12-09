@@ -604,10 +604,8 @@ func (v *vmInfo) machine() *inventory.Machine {
 	m := &inventory.Machine{
 		Platform: "nutanix", Hostname: cfg.Name, OS: cfg.GuestOS, Firmware: "bios", CPUs: cfg.cpus(), MemoryMB: int64(cfg.MemoryMB),
 		AgentInfo: "agentless Nutanix AHV (untested)",
-		// Prism is asked at the second copy; a cluster without the call
-		// makes that copy (and the log) say so.
-		Tracking: &inventory.Tracking{Short: true, How: "Nutanix changed regions",
-			Why: "the snapshot of each copy is kept until the next one, which asks Prism what changed since: the final copy reads only that (a Prism version without the changed-regions call compares the whole disk, and says so)"},
+		Tracking: &inventory.Tracking{Short: false, How: "none (whole-disk compare)",
+			Why: "Prism Element reports changed regions only for protection-domain snapshots, which hcimig does not make (seen on AOS 7.3): every copy, the final one too, reads the whole disk and sends only the blocks that differ. For a short cutover, run the agent inside the guest"},
 	}
 	if cfg.Boot != nil && cfg.Boot.UEFIBoot {
 		m.Firmware = "uefi"

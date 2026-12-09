@@ -184,3 +184,26 @@ func TestCutoverCatchesUpFirst(t *testing.T) {
 		t.Fatalf("an ordinary copy after a failed catch-up was followed by: %v", got)
 	}
 }
+
+// A pass that took longer than the interval stretches the wait before the
+// next scheduled one to its own length (a source read in full each pass
+// keeps its storage busy at most half of the time).
+func TestSyncWaitAtLeastThePass(t *testing.T) {
+	m, _ := collectorManager(t, t.TempDir())
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	mk := func(interval int, took time.Duration) time.Duration {
+		j := &Job{ID: "j1", Name: "j1", SourceNode: "s", Receiver: "r", State: "syncing", Destination: "manual", Path: "auto",
+			Spec: &dest.VMSpec{Name: "j1"}, PassNo: 1, IntervalMin: interval,
+			Passes: []Pass{{Start: time.Now().Add(-took)}}}
+		m.Jobs["j1"] = j
+		m.passDone(j, &transfer.SendResult{}, "")
+		return time.Until(j.NextSync)
+	}
+	if w := mk(30, 2*time.Minute); w < 29*time.Minute || w > 31*time.Minute {
+		t.Fatalf("short pass: next in %s, want the 30 min interval", w)
+	}
+	if w := mk(30, 90*time.Minute); w < 89*time.Minute || w > 91*time.Minute {
+		t.Fatalf("90 min pass: next in %s, want 90 min", w)
+	}
+}
