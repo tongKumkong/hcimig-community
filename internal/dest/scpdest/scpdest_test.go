@@ -717,3 +717,46 @@ func TestUEFIOneCoreCopiesWithTwo(t *testing.T) {
 		}
 	}
 }
+
+// The cards are VirtIO while the VM copies; at the switch to its disk a
+// system without the VirtIO network driver gets e1000, with the source's
+// MAC addresses as well; one with the driver keeps VirtIO. A refusal never
+// stops the switch: the VM says what to set by hand.
+func TestSCPRouteNICModelAtTheSwitch(t *testing.T) {
+	d, f := newDriver(t, nil)
+	spec := &dest.VMSpec{Name: "hcimig-mig-nic", CPUs: 2, MemoryMB: 2048, Firmware: "bios", DiskMB: []int64{10240}, DiskBus: "virtio",
+		OS: "CentOS Linux 5.11", NICs: []dest.NICSpec{{Model: dest.CopyNICModel, Connect: true, MAC: "00:50:56:aa:bb:cc"}}}
+	vm, err := d.Create(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.Server(spec.Name); got.Model != "virtio" {
+		t.Fatalf("made with a %q card, want virtio", got.Model)
+	}
+	if err := d.BootDisk(vm, dest.BootOptions{Virtio: true, OS: spec.OS, NICModel: "e1000", MACs: []string{"00:50:56:aa:bb:cc"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.Server(spec.Name); got.Model != "e1000" || !strings.EqualFold(got.MAC, "00:50:56:aa:bb:cc") || vm.NICModel != "e1000" || vm.NICNote != "" {
+		t.Fatalf("after the switch: %+v; VM says %q %q", got, vm.NICModel, vm.NICNote)
+	}
+
+	vm2, err := d.Create(&dest.VMSpec{Name: "hcimig-mig-nic2", CPUs: 2, MemoryMB: 2048, Firmware: "bios", DiskMB: []int64{10240}, DiskBus: "virtio",
+		OS: "Ubuntu 22.04", NICs: []dest.NICSpec{{Model: dest.CopyNICModel, Connect: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.BootDisk(vm2, dest.BootOptions{Virtio: true, OS: "Ubuntu 22.04", NICModel: "virtio"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.Server("hcimig-mig-nic2"); got.Model != "virtio" || vm2.NICModel != "virtio" {
+		t.Fatalf("with the driver: %+v %q", got, vm2.NICModel)
+	}
+
+	f.RefuseModel = "e1000"
+	if err := d.BootDisk(vm2, dest.BootOptions{Virtio: true, OS: "Ubuntu 22.04", NICModel: "e1000"}); err != nil {
+		t.Fatalf("a refused model stopped the switch: %v", err)
+	}
+	if vm2.NICModel != "virtio" || !strings.Contains(vm2.NICNote, "SCP did not change the network cards to e1000") {
+		t.Fatalf("refused: %q %q", vm2.NICModel, vm2.NICNote)
+	}
+}

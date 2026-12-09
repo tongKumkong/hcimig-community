@@ -496,4 +496,62 @@ lroot builtin; rm -rf "$L/lib/modules/5.14.0-1/kernel"; echo 'kernel/drivers/cha
 : > "$T/log"; HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L" > "$T/log" 2>&1
 is "$TOOLS_SCHEDULED" linux "Linux with the VirtIO serial driver built in: tools scheduled"
 
+# The VirtIO network driver (win_virtio_net): the cards are VirtIO while the
+# VM copies, and the migrated Windows gets VirtIO cards only when it has
+# netkvm, or gets it installed at its first start before the network
+# settings are given back; else e1000.
+TOOLS_STAGE=$T/no-stage; export HCIMIG_TOOLS_DIR=$TOOLS
+applynet() { # what fix_windows does: disk driver, network driver, first-start script
+  : > "$T/log"; REG=$T/out.reg; printf 'Windows Registry Editor Version 5.00\r\n\r\n' > "$REG"
+  win_virtio "$R" "$H" ControlSet001 "$REG"
+  win_virtio_net "$R" "$H" ControlSet001
+  TOOLS_SCHEDULED=""; NET_SCHEDULED=${1:-}
+  firstboot_windows "$R" ControlSet001 "$REG"
+}
+# N1. Windows Server 2022, nothing inside, tools image: staged, installed first thing.
+winroot n1 "$SYS10" "$SW10" 64
+applynet 1
+is "$WIN_NETKVM" staged "no netkvm in Windows, tools image there: staged for the first start"
+[ -s "$R/Windows/Drivers/hcimig-virtio/netkvm/netkvm.inf" ] && [ -s "$R/Windows/Drivers/hcimig-virtio/netkvm/netkvm.sys" ] && ok "the netkvm package is in the system" || fail "netkvm package missing"
+is "$(cat "$R/Windows/Drivers/hcimig-virtio/netkvm/netkvm.sys" 2>/dev/null)" "netkvm Win10 amd64 sys" "the package for this Windows version and architecture"
+RUN=$(tr -d '\r' < "$R/Windows/Temp/hcimig-firstboot/hcimig-run.cmd" 2>/dev/null)
+lno() { printf '%s\n' "$RUN" | grep -n -F -- "$1" | head -1 | cut -d: -f1; }
+[ -n "$(lno 'pnputil /add-driver "%NETKVM%" /install')" ] && [ -n "$(lno 'pnputil -i -a "%NETKVM%"')" ] && [ "$(lno 'pnputil /add-driver "%NETKVM%" /install')" -lt "$(lno 'call "%FB%\hcimig-net.cmd"')" ] && ok "netkvm is installed (pnputil, the form by Windows version) before the network settings are given back" || fail "run script: $RUN"
+printf '%s\n' "$RUN" | grep -qx 'set NETKVM=%SystemRoot%\\Drivers\\hcimig-virtio\\netkvm\\netkvm.inf' && ok "the script names the package's path in the system" || fail "NETKVM path"
+# N2. Only the network driver to install (tools and settings off): the script is still placed.
+winroot n2 "$SYS10" "$SW10" 64
+OPT=([guest_tools]=0); applynet ""; OPT=()
+is "$FIRSTBOOT_PLACED" 1 "netkvm alone places the one-time script"
+grep -q 'set LOG=%SystemRoot%\\Temp\\hcimig-net.log' "$R/Windows/Temp/hcimig-firstboot/hcimig-run.cmd" && ok "its log is the network log" || fail "log of the netkvm-only script"
+# N3. Installed before the migration: present, nothing copied, nothing scheduled.
+SYSN="$SYS10$(K "$S" ControlSet001 Services netkvm)[$S\\\\ControlSet001\\\\Services\\\\netkvm]\r\n\"Start\"=dword:00000003\r\n\r\n"
+winroot n3 "$SYSN" "$SW10" 64; echo "vendor netkvm" > "$R/Windows/System32/drivers/NETKVM.SYS"
+applynet ""
+is "$WIN_NETKVM" present "netkvm.sys and its service: present"
+is "$NETKVM_SCHEDULED" "" "present: nothing to install at the first start"
+# N4. The file without its service is not taken for an installed driver.
+winroot n4 "$SYS10" "$SW10" 64; echo x > "$R/Windows/System32/drivers/netkvm.sys"
+applynet ""
+is "$WIN_NETKVM" staged "netkvm.sys without its service: not counted as installed, staged instead"
+# N5. Windows Server 2003 (5.2): no, whatever the image has.
+SYS52="$SEL$(K "$S" ControlSet001 Control CriticalDeviceDatabase)"
+SW52="$(NT 5.2 '"CurrentBuildNumber"="3790"\r\n')$CV"
+winroot n5 "$SYS52" "$SW52"
+applynet ""
+is "$WIN_NETKVM" "" "Windows Server 2003: no VirtIO network card"
+case "$WIN_NETKVM_WHY" in *"older than Vista"*) ok "the reason names the Windows version" ;; *) fail "why: $WIN_NETKVM_WHY" ;; esac
+[ ! -d "$R/Windows/Drivers/hcimig-virtio/netkvm" ] || ! grep -q NETKVM "$R/Windows/Temp/hcimig-firstboot/hcimig-run.cmd" 2>/dev/null && ok "Server 2003: nothing scheduled for netkvm" || fail "netkvm scheduled on Server 2003"
+# N6. The disk driver was installed before, netkvm was not: taken from the image.
+SYSV="$SYS10$(K "$S" ControlSet001 Services viostor)[$S\\\\ControlSet001\\\\Services\\\\viostor]\r\n\"Start\"=dword:00000000\r\n\r\n"
+winroot n6 "$SYSV" "$SW10" 64; echo x > "$R/Windows/System32/drivers/viostor.sys"
+applynet ""
+is "$WIN_VIRTIO/$WIN_NETKVM" present/staged "viostor installed, netkvm not: netkvm copied from the image"
+[ -s "$R/Windows/Drivers/hcimig-virtio/netkvm/netkvm.inf" ] && ok "netkvm package copied on its own" || fail "netkvm not copied"
+# N7. Nothing inside and no tools image: no, with the reason.
+winroot n7 "$SYS10" "$SW10" 64
+HCIMIG_TOOLS_DIR=$T/none applynet ""
+is "$WIN_NETKVM" "" "no netkvm and no tools image: e1000"
+case "$WIN_NETKVM_WHY" in *"no tools image"*) ok "the reason says there is no tools image" ;; *) fail "why: $WIN_NETKVM_WHY" ;; esac
+unset HCIMIG_TOOLS_DIR
+
 [ "$FAILS" = 0 ] && echo "PASS" || { echo "$FAILS check(s) failed"; exit 1; }

@@ -354,7 +354,7 @@ type Disk struct {
 	snapshot moRef // zero for a cold (powered-off) read
 	// nfc: the disk is read over the host's NFC service, because /folder
 	// refused it (nfcread.go); nil: read through url.
-	nfc *nfcDisk
+	nfc      *nfcDisk
 	changeID string
 	useCBT   bool
 	// skipUnused: Options.SkipUnused, and tracking is in use.

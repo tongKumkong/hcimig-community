@@ -2322,10 +2322,20 @@
   function busLabel(b) { b = String(b || '').toLowerCase(); return b === 'virtio' ? t('vm.busVirtio') : b.toUpperCase(); }
   function back(href, label) { return el('a', { class: 'back', href: href }, icon('back'), label); }
   function progressBlock(it) {
-    return el('div', { class: 'progress-block' }, live(it, progressNow),
+    return el('div', { class: 'progress-block' }, live(it, progressNow), live(it, cpuNote),
       el('p', { class: 'muted small' }, t(it.status === 'cutting-over' ? 'story.cutting.note' : 'story.copying.note')),
       live(it, function (x) { var tb = travelBlock(x); return tb ? fold('travel-' + x.id, t('travel.title'), tb, 'fold-quiet', 'globe') : el('span', { hidden: true }); }),
       stopLine(it, 'd-'));
+  }
+  // cpuNote: the running copy is held back by the CPU of the machine that
+  // hashes and compresses (the manager reports it, cpuwatch.go): which
+  // machine, and what more CPUs there would do.
+  function cpuNote(it) {
+    var j = it.job, cb = j && j.cpu_bound;
+    if (!cb || (j.state !== 'syncing' && j.state !== 'cutover')) return el('span', { hidden: true });
+    var where = { vmware: 'vSphere', nutanix: 'Prism', scp: 'SCP' }[it.platform] || 'HCI';
+    return el('div', { 'data-cpu': cb.who }, U.callout('warn', t('cpu.title.' + cb.who, { name: cb.name || '', pct: cb.pct }),
+      el('p', null, t('cpu.do.' + cb.who, { name: cb.name || '', where: where })), { cls: 'callout-sm', icon: 'info' }));
   }
   function progressNow(it) {
     var e = etaOf(it), p = it.job.progress;
@@ -2890,7 +2900,13 @@
     var j = it.job, s = j.spec, d = it.dest || {}, p = d.params || {};
     if (!s) return null;
     var disks = (s.disk_mb || []).map(function (mb, i) { return t(i === 0 ? 'vm.diskBoot' : 'vm.disk', { n: i + 1, size: C.size(mb * 1048576), bus: busLabel(s.disk_bus) }); });
-    var nics = (s.nics || []).map(function (n, i) { return t('vm.nic', { n: i + 1, model: n.model || 'e1000', mac: n.mac ? n.mac : t(it.manual ? 'vm.macManual' : 'vm.macAuto') }); });
+    // The cards' model: what the VM copies with, and after the cutover what
+    // the migrated system got and why (VirtIO when it carries the driver).
+    var nicModel = function (n) {
+      if (j.nic_after) return t('vm.nicAfter.' + (j.nic_why || 'no-driver'), { model: j.nic_after === 'virtio' ? 'VirtIO' : j.nic_after });
+      return (n.model || 'e1000') === 'virtio' ? t('vm.nicVirtio') : n.model || 'e1000';
+    };
+    var nics = (s.nics || []).map(function (n, i) { return t('vm.nic', { n: i + 1, model: nicModel(n), mac: n.mac ? n.mac : t(it.manual ? 'vm.macManual' : 'vm.macAuto') }); });
     var rcv = it.rcv, placed = placedOn(it);
     return U.section(t('vm.title'), U.dl([
       [t('vm.name'), s.name],
@@ -4637,7 +4653,7 @@
     var colOpen = !!(A.forms.col && A.forms.col.conn === c.name);
     var calm = !hv && c.kind !== 'hci' && c.unlocked && !c.sign_in_refused && !c.certificate_changed && !refused && !!c.check
       && HC.check.stateOf(c.check, c.checking) === 'ok' && !(c.sources || []).some(function (x) { return x.error; });
-    var foldCol = calm && c.kind === 'vsphere' && !c.collector && !colOpen;
+    var foldCol = calm && hasCollector(c) && !c.collector && !colOpen;
     // "Ready" already says it is signed in: the second badge only when it says something else.
     if (!calm && badges) badges.appendChild(state);
     if (calm) {
@@ -4665,7 +4681,7 @@
       card.appendChild(unlockForm(c));
       if (c.collector) card.appendChild(collectorBlock(c));
     } else {
-      if (c.kind === 'vsphere' && !foldCol) card.appendChild(collectorBlock(c));
+      if (hasCollector(c) && !foldCol) card.appendChild(collectorBlock(c));
       // The VM list is what the person came for: it opens by itself for the
       // server on show (one list at a time), without a button to find first.
       if (c.kind !== 'hci') {
@@ -4694,8 +4710,26 @@
     return card;
   }
   // ----------------------------------------- collector at the VMware site
-  // A small VM next to vSphere that reads the VMs there, so a slow link
-  // carries only what changed. One quiet line until someone wants one.
+  // A small VM next to vSphere (or on a Nutanix cluster, through Prism)
+  // that reads the VMs there, so a slow link carries only what changed.
+  // One quiet line until someone wants one.
+  function hasCollector(c) { return c.kind === 'vsphere' || c.kind === 'nutanix' || c.kind === 'scp'; }
+  // ct: a text of the collector card in the words of the connection's
+  // platform: the key with ".nx" for a Nutanix cluster (Prism, storage
+  // container, cluster) or ".scp" for Sangfor SCP (resource pool, classic
+  // network) when there is one, instead of vSphere, datastore, host.
+  var collSuffix = { nutanix: '.nx', scp: '.scp' };
+  function ct(c, key, vars) {
+    var sfx = c && collSuffix[c.kind];
+    return t(sfx && HC.hasText(key + sfx) ? key + sfx : key, vars);
+  }
+  // A collector on Nutanix or SCP has not run on a real platform yet.
+  function collectorUntested(c) {
+    if (!c || (c.kind !== 'nutanix' && c.kind !== 'scp')) return null;
+    var b = U.badge('warn', t('untested.badge'));
+    b.setAttribute('data-untested', c.kind === 'scp' ? 'scp-collector' : 'nutanix-collector');
+    return b;
+  }
   // A node that starts readers for the manager: a collector at a VMware site
   // or the host agent on a Hyper-V host.
   function collectorOnline(name) {
@@ -4720,17 +4754,17 @@
     if (F && F.conn === c.name && c.unlocked && (!col || (col.state === 'failed' && !col.vm_ref && !up))) return collectorForm(c, F);
     if (!col) {
       return el('div', { class: 'collector-hint', 'data-collector-hint': c.name }, icon('info'),
-        el('span', { class: 'small' }, t('coll.hint')),
-        button(t('coll.put'), { variant: 'outline', size: 'sm', key: 'col-open-' + c.name, onClick: function () { return openCollectorForm(c); } }));
+        el('span', { class: 'small' }, ct(c, 'coll.hint')),
+        button(ct(c, 'coll.put'), { variant: 'outline', size: 'sm', key: 'col-open-' + c.name, onClick: function () { return openCollectorForm(c); } }));
     }
     if (up && up.state === 'failed' && col.pending) return el('div', { class: 'stack' }, collectorUpdating(c, col, up), collectorPending(c, col));
     if (up && (up.state === 'running' || up.state === 'failed')) return collectorUpdating(c, col, up);
     if (col.state === 'ready') {
       // The build it runs is named only when it is not the manager's.
-      var ver = col.version && col.manager_version && col.version !== col.manager_version ? el('span', { class: 'muted small', 'data-collector-version': col.version }, t('coll.version', { version: col.version })) : null;
+      var ver = col.version && col.manager_version && col.version !== col.manager_version ? el('span', { class: 'muted small', 'data-collector-version': col.version }, ct(c, 'coll.version', { version: col.version })) : null;
       var line = el('div', { class: 'collector-line', 'data-collector': col.name },
         U.badge(col.online ? 'ok' : 'bad', col.online ? t('common.online') : t('common.offline')),
-        el('span', { class: 'grow' }, t(col.online ? 'coll.reading' : 'coll.offline', { name: col.name }), ver ? ' ' : null, ver),
+        el('span', { class: 'grow' }, ct(c, col.online ? 'coll.reading' : 'coll.offline', { name: col.name }), ver ? ' ' : null, ver), collectorUntested(c),
         c.unlocked ? removeCollectorButton(c) : null);
       var pend = collectorPending(c, col);
       var where = collectorWhere(c, col);
@@ -4738,14 +4772,14 @@
       return el('div', { class: 'stack' }, line, where, up ? collectorUpdateLine(c, col, up) : null);
     }
     if (col.state === 'failed') {
-      return U.problem(t('coll.failed', { name: col.name }), col.detail, t(col.vm_ref ? 'coll.failedRemove' : 'coll.failedRetry'),
-        c.unlocked ? [col.vm_ref ? removeCollectorButton(c) : button(t('coll.retry'), { variant: 'secondary', size: 'sm', key: 'col-retry-' + c.name, onClick: function () { return openCollectorForm(c); } })] : null);
+      return U.problem(ct(c, 'coll.failed', { name: col.name }), col.detail, ct(c, col.vm_ref ? 'coll.failedRemove' : 'coll.failedRetry'),
+        c.unlocked ? [col.vm_ref ? removeCollectorButton(c) : button(ct(c, 'coll.retry'), { variant: 'secondary', size: 'sm', key: 'col-retry-' + c.name, onClick: function () { return openCollectorForm(c); } })] : null);
     }
-    var label = col.state === 'removing' && col.step && HC.hasText('coll.step.' + col.step) ? t('coll.step.' + col.step, { name: col.name }) : t('coll.state.' + col.state, { name: col.name, pct: col.progress || 0 });
+    var label = col.state === 'removing' && col.step && HC.hasText('coll.step.' + col.step) ? ct(c, 'coll.step.' + col.step, { name: col.name }) : ct(c, 'coll.state.' + col.state, { name: col.name, pct: col.progress || 0 });
     var line = el('div', { class: 'collector-line is-busy', role: 'status', 'data-collector': col.name, 'data-state': col.state, 'data-step': col.step || null },
       el('span', { class: 'spinner', 'aria-hidden': 'true' }), el('span', { class: 'grow' }, label),
       col.state === 'uploading' ? U.progress(col.progress || 0, label) : null);
-    if (col.state === 'waiting' && col.late) return el('div', { class: 'stack' }, line, U.callout('warn', t('coll.late.title'), el('p', null, t('coll.late.text', { name: col.name }))));
+    if (col.state === 'waiting' && col.late) return el('div', { class: 'stack' }, line, U.callout('warn', ct(c, 'coll.late.title'), el('p', null, ct(c, 'coll.late.text', { name: col.name }))));
     return line;
   }
   // Where a collector runs, as it was put there: asked when its host is
@@ -4754,14 +4788,14 @@
   function collectorWhere(c, col) {
     if (!col.place && !col.datastore && !col.network) return null;
     var a = col.address, ips = (col.ips || []).join(', ');
-    var addr = a && a.ip ? t('coll.where.static', { ip: a.ip, gw: a.gw || '—', dns: a.dns || '—' }) : ips ? t('coll.where.dhcp', { ip: ips }) : t('coll.where.dhcpNone');
-    return fold('col-where-' + c.name, t('coll.where.title'), U.dl([
-      [t('coll.where.place'), el('span', { class: 'server-text', 'data-collector-place': col.place || '' }, col.place || '—')],
-      [t('coll.where.datastore'), el('span', { class: 'server-text' }, col.datastore || '—')],
-      [t('coll.where.network'), el('span', { class: 'server-text' }, col.network || '—')],
-      [t('coll.where.address'), el('span', { 'data-collector-address': a && a.ip ? 'static' : 'dhcp' }, addr)],
-      col.vm_ref ? [t('coll.where.vm'), el('span', { class: 'mono' }, col.vm_ref)] : null,
-      col.remote ? [t('coll.where.site'), t('coll.where.remote')] : null
+    var addr = a && a.ip ? ct(c, 'coll.where.static', { ip: a.ip, gw: a.gw || '—', dns: a.dns || '—' }) : ips ? ct(c, 'coll.where.dhcp', { ip: ips }) : ct(c, 'coll.where.dhcpNone');
+    return fold('col-where-' + c.name, ct(c, 'coll.where.title'), U.dl([
+      [ct(c, 'coll.where.place'), el('span', { class: 'server-text', 'data-collector-place': col.place || '' }, col.place || '—')],
+      [ct(c, 'coll.where.datastore'), el('span', { class: 'server-text' }, col.datastore || '—')],
+      [ct(c, 'coll.where.network'), el('span', { class: 'server-text' }, col.network || '—')],
+      [ct(c, 'coll.where.address'), el('span', { 'data-collector-address': a && a.ip ? 'static' : 'dhcp' }, addr)],
+      col.vm_ref ? [ct(c, 'coll.where.vm'), el('span', { class: 'mono' }, col.vm_ref)] : null,
+      col.remote ? [ct(c, 'coll.where.site'), ct(c, 'coll.where.remote')] : null
     ]), 'fold-quiet');
   }
   function placeOf(F) { return (F.places || []).filter(function (p) { return p.name === F.place; })[0] || null; }
@@ -4782,23 +4816,23 @@
   function collectorForm(c, F) {
     var close = function () { A.forms.col = null; render(); };
     var box = el('form', { class: 'subcard collector-form', 'data-form': 'collector', novalidate: true, on: { submit: function (e) { e.preventDefault(); } } },
-      el('h3', { class: 'card-title' }, t('coll.title')),
-      el('p', { class: 'small' }, t('coll.what')));
+      el('h3', { class: 'card-title' }, ct(c, 'coll.title'), collectorUntested(c) ? ' ' : null, collectorUntested(c)),
+      el('p', { class: 'small' }, ct(c, 'coll.what')));
     if (F.loading) { box.appendChild(U.skeleton(2, t('load.places', { name: c.name }))); return box; }
     if (F.error) {
-      box.appendChild(U.problem(t('coll.placesErr'), F.error.message, t('vs.listTodo'), [
+      box.appendChild(U.problem(ct(c, 'coll.placesErr'), F.error.message, t('vs.listTodo'), [
         button(t('act.retry'), { variant: 'secondary', size: 'sm', onClick: function () { return openCollectorForm(c); } }),
         button(t('common.cancel'), { variant: 'quiet', size: 'sm', onClick: close })]));
       return box;
     }
     var p = placeOf(F) || { datastores: [], networks: [] };
     box.appendChild(el('div', { class: 'field-row' },
-      U.field(t('coll.place'), U.select(F, 'place', F.places.map(function (x) { return [x.name, x.cluster ? t('coll.cluster', { name: x.name }) : x.name]; }), { key: 'col-place', onChange: function () { collectorDefaults(F); render(); } })),
-      U.field(t('coll.datastore'), U.select(F, 'datastore', p.datastores.map(function (d) { return [d.name, d.name + ' · ' + t('coll.free', { size: C.size(d.free_bytes) })]; }), { key: 'col-ds' })),
-      U.field(t('coll.network'), U.select(F, 'network', p.networks.map(function (n) { return [n.name, n.name]; }), { key: 'col-net' }))));
-    box.appendChild(el('button', { type: 'button', class: 'disclosure', 'aria-expanded': F.open ? 'true' : 'false', 'aria-controls': 'col-static', on: { click: function () { F.open = !F.open; render(); } } }, icon('next', 'disclosure-icon'), t('coll.static')));
+      U.field(ct(c, 'coll.place'), U.select(F, 'place', F.places.map(function (x) { return [x.name, x.cluster ? ct(c, 'coll.cluster', { name: x.name }) : x.name]; }), { key: 'col-place', onChange: function () { collectorDefaults(F); render(); } })),
+      U.field(ct(c, 'coll.datastore'), U.select(F, 'datastore', p.datastores.map(function (d) { return [d.name, d.name + ' · ' + ct(c, 'coll.free', { size: C.size(d.free_bytes) })]; }), { key: 'col-ds' })),
+      U.field(ct(c, 'coll.network'), U.select(F, 'network', p.networks.map(function (n) { return [n.name, n.name]; }), { key: 'col-net' }))));
+    box.appendChild(el('button', { type: 'button', class: 'disclosure', 'aria-expanded': F.open ? 'true' : 'false', 'aria-controls': 'col-static', on: { click: function () { F.open = !F.open; render(); } } }, icon('next', 'disclosure-icon'), ct(c, 'coll.static')));
     box.appendChild(el('div', { id: 'col-static', hidden: !F.open, class: 'advanced' },
-      el('p', { class: 'field-hint' }, t('coll.staticHint')),
+      el('p', { class: 'field-hint' }, ct(c, 'coll.staticHint')),
       el('div', { class: 'field-row' },
         U.field(t('iso.ip'), U.input(F, 'ip', { placeholder: '10.0.0.50/24', key: 'col-ip' })),
         U.field(t('iso.gw'), U.input(F, 'gw', { placeholder: '10.0.0.1', key: 'col-gw' })),
@@ -4807,15 +4841,15 @@
     var wanBlocked = F.remote && (!wanReady() || F.wanOff);
     if (wanBlocked) box.appendChild(wanOffNote('collector'));
     box.appendChild(el('div', { class: 'row' },
-      button(t('coll.deploy'), { variant: 'primary', key: 'col-go-' + c.name, disabled: !F.place || !F.datastore || !F.network || wanBlocked, onClick: function () {
+      button(ct(c, 'coll.deploy'), { variant: 'primary', key: 'col-go-' + c.name, disabled: !F.place || !F.datastore || !F.network || wanBlocked, onClick: function () {
         if (isOffline()) { U.toast(t('conn.actionOffline'), 'bad'); return null; }
         var body = { place: F.place, datastore: F.datastore, network: F.network };
         if (F.open) { body.ip = String(F.ip || '').trim(); body.gw = String(F.gw || '').trim(); body.dns = String(F.dns || '').trim(); }
         if (F.remote) body.remote = true;
         return api('/api/connections/' + enc(c.name) + '/collector', { method: 'POST', body: body }).then(function (r) {
           A.forms.col = null;
-          if (r.join_expires) U.toast(t('coll.deployingRemote', { name: r.name, time: C.when(r.join_expires, Date.now()) }), 'ok');
-          else U.toast(t('coll.deploying', { name: r.name }), 'ok');
+          if (r.join_expires) U.toast(ct(c, 'coll.deployingRemote', { name: r.name, time: C.when(r.join_expires, Date.now()) }), 'ok');
+          else U.toast(ct(c, 'coll.deploying', { name: r.name }), 'ok');
           return load();
         }, function (e) { if (e && e.code === 'wan_off') { F.wanOff = true; render(); return; } failToast(e, 'err.action'); });
       } }),
@@ -4824,8 +4858,8 @@
   }
   function removeCollectorButton(c) {
     var col = c.collector;
-    return button(t('coll.remove'), { variant: 'quiet-danger', size: 'sm', key: 'col-remove-' + c.name, onClick: function () {
-      return U.dialog({ title: t('coll.remove.title', { name: col.name }), lines: [t('coll.remove.text')], confirm: t('coll.remove'), danger: true }).then(function (ok) {
+    return button(ct(c, 'coll.remove'), { variant: 'quiet-danger', size: 'sm', key: 'col-remove-' + c.name, onClick: function () {
+      return U.dialog({ title: ct(c, 'coll.remove.title', { name: col.name }), lines: [ct(c, 'coll.remove.text')], confirm: ct(c, 'coll.remove'), danger: true }).then(function (ok) {
         if (!ok) return;
         return askCollector(c, 'remove');
       });
@@ -4835,30 +4869,30 @@
   // or for the sign-in after a manager restart), running or failed.
   function collectorUpdateLine(c, col, up) {
     var vars = { from: up.from || '?', to: up.to || '?', job: up.job || '', conn: c.name, name: col.name };
-    var text = [t('coll.up.available', vars)], act = null, tone = 'info';
-    if (up.state === 'waiting-signin') { text.push(t('coll.up.waitSignin', vars)); tone = 'warn'; }
+    var text = [ct(c, 'coll.up.available', vars)], act = null, tone = 'info';
+    if (up.state === 'waiting-signin') { text.push(ct(c, 'coll.up.waitSignin', vars)); tone = 'warn'; }
     else if (up.state === 'waiting-copy') {
-      text.push(t('coll.up.waitCopy', vars));
-      act = button(t('coll.up.now'), { variant: 'outline', size: 'sm', key: 'col-update-' + c.name, onClick: function () { return askCollector(c, 'update'); } });
+      text.push(ct(c, 'coll.up.waitCopy', vars));
+      act = button(ct(c, 'coll.up.now'), { variant: 'outline', size: 'sm', key: 'col-update-' + c.name, onClick: function () { return askCollector(c, 'update'); } });
     } else {
       text.push(t(up.auto ? 'coll.up.autoSoon' : 'coll.up.autoOff'));
-      act = button(t('coll.up.go'), { variant: 'outline', size: 'sm', key: 'col-update-' + c.name, onClick: function () { return askCollector(c, 'update'); } });
+      act = button(ct(c, 'coll.up.go'), { variant: 'outline', size: 'sm', key: 'col-update-' + c.name, onClick: function () { return askCollector(c, 'update'); } });
     }
     return el('div', { class: 'collector-line', 'data-collector-update': up.state },
-      U.badge(tone, t('coll.up.badge')), el('span', { class: 'grow small' }, text.join(' ')), c.unlocked ? act : null);
+      U.badge(tone, ct(c, 'coll.up.badge')), el('span', { class: 'grow small' }, text.join(' ')), c.unlocked ? act : null);
   }
   function collectorUpdating(c, col, up) {
     if (up.state === 'failed') {
-      return el('div', { 'data-collector-update': 'failed' }, U.problem(t('coll.up.failed', { name: col.name }), up.detail, t('coll.up.failedTodo'),
-        c.unlocked ? [button(t('coll.retry'), { variant: 'secondary', size: 'sm', key: 'col-update-' + c.name, onClick: function () { return askCollector(c, 'update'); } })]
-          : [el('span', { class: 'small' }, t('coll.up.waitSignin', { conn: c.name, to: up.to || '?' }))]));
+      return el('div', { 'data-collector-update': 'failed' }, U.problem(ct(c, 'coll.up.failed', { name: col.name }), up.detail, ct(c, 'coll.up.failedTodo'),
+        c.unlocked ? [button(ct(c, 'coll.retry'), { variant: 'secondary', size: 'sm', key: 'col-update-' + c.name, onClick: function () { return askCollector(c, 'update'); } })]
+          : [el('span', { class: 'small' }, ct(c, 'coll.up.waitSignin', { conn: c.name, to: up.to || '?' }))]));
     }
     var step = up.step || 'upload';
-    var label = t('coll.up.step.' + step, { name: col.name, pct: up.progress || 0 });
+    var label = ct(c, 'coll.up.step.' + step, { name: col.name, pct: up.progress || 0 });
     var line = el('div', { class: 'collector-line is-busy', role: 'status', 'data-collector': col.name, 'data-collector-update': 'running', 'data-step': step },
-      el('span', { class: 'spinner', 'aria-hidden': 'true' }), el('span', { class: 'grow' }, label, ' ', el('span', { class: 'muted small' }, t('coll.up.versions', { from: up.from || '?', to: up.to || '?' }))),
+      el('span', { class: 'spinner', 'aria-hidden': 'true' }), el('span', { class: 'grow' }, label, ' ', el('span', { class: 'muted small' }, ct(c, 'coll.up.versions', { from: up.from || '?', to: up.to || '?' }))),
       step === 'upload' ? U.progress(up.progress || 0, label) : null);
-    if (up.late) return el('div', { class: 'stack' }, line, U.callout('warn', t('coll.late.title'), el('p', null, t('coll.late.text', { name: col.name }))));
+    if (up.late) return el('div', { class: 'stack' }, line, U.callout('warn', ct(c, 'coll.late.title'), el('p', null, ct(c, 'coll.late.text', { name: col.name }))));
     return line;
   }
   // askCollector: a person's update or removal of a collector (round 7).
@@ -4883,15 +4917,15 @@
       return colCall(c, action, 'wait').then(function (r) {
         if (r && r.pending === false) return done();
         Q[c.name] = { action: action, jobs: busy ? (e.jobs || (e.job ? [e.job] : [])) : [], cutover: cut };
-        U.toast(t('coll.wait.toast.' + action, { name: name }), 'ok');
+        U.toast(ct(c, 'coll.wait.toast.' + action, { name: name }), 'ok');
         return load();
       }, function (e2) { failToast(e2, 'err.action'); });
     });
   }
   function forceCollector(c, action, jobs) {
     var col = c.collector;
-    return U.dialog({ title: t('coll.force.title.' + action, { name: col.name }), lines: [tn('coll.force.l1', jobs.length || 1, { names: jobs.join(', ') || t('coll.up.aCopy'), n: jobs.length }), t('coll.force.l2'), action === 'update' ? t('coll.up.confirm.what') : t('coll.remove.text')],
-      confirm: t('coll.force.go.' + action), danger: true }).then(function (ok) {
+    return U.dialog({ title: ct(c, 'coll.force.title.' + action, { name: col.name }), lines: [tn('coll.force.l1', jobs.length || 1, { names: jobs.join(', ') || ct(c, 'coll.up.aCopy'), n: jobs.length }), ct(c, 'coll.force.l2'), action === 'update' ? ct(c, 'coll.up.confirm.what') : ct(c, 'coll.remove.text')],
+      confirm: ct(c, 'coll.force.go.' + action), danger: true }).then(function (ok) {
       if (!ok) return null;
       return colCall(c, action, 'force').then(function () {
         if (A.colAsk) delete A.colAsk[c.name];
@@ -4907,8 +4941,8 @@
     var text = jobs.length ? tn('coll.wait.copies.' + p.action, jobs.length, { n: jobs.length, names: jobs.slice(0, 10).join(', ') + (jobs.length > 10 ? ' …' : '') })
       : t(q.cutover ? 'coll.wait.cutover.' + p.action : 'coll.wait.any.' + p.action);
     return el('div', { class: 'collector-line', role: 'status', 'data-collector-pending': p.action },
-      U.badge('info', t('coll.wait.badge')), el('span', { class: 'grow small' }, text, ' ', el('span', { class: 'muted' }, t('coll.wait.since', { time: C.when(p.asked, Date.now()) }))),
-      c.unlocked && !q.cutover ? button(t('coll.force.ask'), { variant: 'quiet', size: 'sm', key: 'col-force-' + c.name, onClick: function () { return forceCollector(c, p.action, jobs); } }) : null);
+      U.badge('info', ct(c, 'coll.wait.badge')), el('span', { class: 'grow small' }, text, ' ', el('span', { class: 'muted' }, ct(c, 'coll.wait.since', { time: C.when(p.asked, Date.now()) }))),
+      c.unlocked && !q.cutover ? button(ct(c, 'coll.force.ask'), { variant: 'quiet', size: 'sm', key: 'col-force-' + c.name, onClick: function () { return forceCollector(c, p.action, jobs); } }) : null);
   }
   // itemForVM: the machine in the list that a platform VM became (a source
   // waiting to be set up, or a migration), found by its name and platform.

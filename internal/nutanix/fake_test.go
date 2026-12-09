@@ -45,6 +45,8 @@ type fVM struct {
 	disks                    []*fDisk
 	nics                     []fNIC
 	gpu                      bool
+	desc                     string                 // "" = "fake <name>"
+	created                  map[string]interface{} // POST /vms body (collector VMs)
 }
 
 type fSnap struct {
@@ -63,6 +65,10 @@ type fVG struct {
 type fImage struct {
 	uuid, name, annotation string
 	data                   []byte
+	// An ISO image made empty and filled by an upload (collectorvm.go).
+	iso       bool
+	uploaded  bool
+	container string // X-Nutanix-Destination-Container of the upload
 }
 
 type fTask struct {
@@ -139,12 +145,30 @@ type fake struct {
 	crtPage  int64
 	crtEdit  func(ans map[string]interface{})
 	crtCalls int
+
+	// Collector VMs (collectorvm.go): containers listed by GET
+	// /storage_containers; noV08: the v0.8 API answers 404 (the v3 upload
+	// is used); v2ISOFail: POST v2.0 /images refuses an image without a
+	// source (v0.8 makes it); bootRefused: POST /vms refuses "boot";
+	// uploadHdr: the headers of the last upload.
+	containers  []map[string]interface{}
+	noV08       bool
+	v2ISOFail   bool
+	bootRefused bool
+	uploadHdr   http.Header
+	uploadVia   string
+	vmCreates   []map[string]interface{}
 }
 
 func newFake(t *testing.T) *fake {
 	f := &fake{t: t, vms: map[string]*fVM{}, snaps: map[string]*fSnap{}, images: map[string]*fImage{}, tasks: map[string]*fTask{},
 		networks: map[string]string{}, vgroups: map[string]*fVG{}, injects: map[string]*inject{}, deleteFail: map[string]int{}, taskPolls: 1,
-		hypervisors: []string{"kKvm"}}
+		hypervisors: []string{"kKvm"},
+		containers: []map[string]interface{}{
+			{"storage_container_uuid": "ctr-1", "name": "default-container", "usage_stats": map[string]interface{}{"storage.user_free_bytes": "1000000000"}},
+			{"storage_container_uuid": "ctr-2", "name": "images", "usage_stats": map[string]interface{}{"storage.user_free_bytes": "5000000000"}},
+			{"storage_container_uuid": "ctr-3", "name": "NutanixManagementShare", "usage_stats": map[string]interface{}{"storage.user_free_bytes": "9000000000"}},
+		}}
 	f.srv = httptest.NewTLSServer(f)
 	t.Cleanup(f.srv.Close)
 	return f
@@ -225,6 +249,8 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.v2(w, r, strings.TrimPrefix(r.URL.Path, v2Base))
 	case strings.HasPrefix(r.URL.Path, v3Base+"/"):
 		f.v3(w, r, strings.TrimPrefix(r.URL.Path, v3Base))
+	case strings.HasPrefix(r.URL.Path, v08Base+"/"):
+		f.v08(w, r, strings.TrimPrefix(r.URL.Path, v08Base))
 	default:
 		http.NotFound(w, r)
 	}
@@ -265,7 +291,7 @@ func diskAddr(d *fDisk, vmdisk string) map[string]interface{} {
 func (f *fake) vmJSON(vm *fVM, disks, nics bool, vmdisks map[*fDisk]string) map[string]interface{} {
 	m := map[string]interface{}{
 		"uuid": vm.uuid, "name": vm.name, "power_state": vm.power, "num_vcpus": vm.vcpus, "num_cores_per_vcpu": vm.cores,
-		"memory_mb": vm.mem, "description": "fake " + vm.name, "vm_logical_timestamp": 3, "allow_live_migrate": true,
+		"memory_mb": vm.mem, "description": orDesc(vm), "vm_logical_timestamp": 3, "allow_live_migrate": true,
 		"host_uuid": "host-1", "machine_type": "PC", "timezone": "UTC", "gpus_assigned": vm.gpu,
 	}
 	if vm.guest != "" {
@@ -349,6 +375,38 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 			return
 		}
 		writeJSON(w, 200, f.vmJSON(vm, q.Get("include_vm_disk_config") == "true", q.Get("include_vm_nic_config") == "true", nil))
+	case r.Method == "GET" && p == "/storage_containers":
+		writeJSON(w, 200, map[string]interface{}{"metadata": meta(len(f.containers)), "entities": f.containers})
+	case r.Method == "POST" && p == "/vms":
+		var body map[string]interface{}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			v2err(w, 400, "bad VM spec")
+			return
+		}
+		f.vmCreates = append(f.vmCreates, body)
+		if _, ok := body["boot"]; ok && f.bootRefused {
+			v2err(w, 400, "Invalid boot device configuration")
+			return
+		}
+		name, _ := body["name"].(string)
+		desc, _ := body["description"].(string)
+		vm := &fVM{uuid: fid(), name: name, power: "off", desc: desc, vcpus: 2, cores: 1, mem: 4096, created: body}
+		f.vms[vm.uuid] = vm
+		f.order = append(f.order, vm.uuid)
+		writeJSON(w, 201, map[string]interface{}{"task_uuid": f.newTask("kVmCreate", "", false, map[string]interface{}{"entity_id": vm.uuid, "entity_type": "kVM"})})
+	case r.Method == "DELETE" && len(seg) == 2 && seg[0] == "vms":
+		if f.vms[seg[1]] == nil {
+			v2err(w, 404, "VM "+seg[1]+" does not exist")
+			return
+		}
+		delete(f.vms, seg[1])
+		for i, id := range f.order {
+			if id == seg[1] {
+				f.order = append(f.order[:i:i], f.order[i+1:]...)
+				break
+			}
+		}
+		writeJSON(w, 200, map[string]interface{}{"task_uuid": f.newTask("kVmDelete", "", false)})
 	case r.Method == "GET" && p == "/networks":
 		var ents []map[string]interface{}
 		for id, n := range f.networks {
@@ -387,6 +445,8 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 			}
 		case "OFF":
 			vm.power = "off"
+		case "ON":
+			vm.power = "on"
 		default:
 			v2err(w, 400, "bad transition "+body.Transition)
 			return
@@ -628,7 +688,20 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 				Container string `json:"storage_container_uuid"`
 			} `json:"vm_disk_clone_spec"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Clone == nil || body.Type != "DISK_IMAGE" {
+		if err := json.NewDecoder(r.Body).Decode(&body); err == nil && body.Clone == nil && body.Type == "ISO_IMAGE" {
+			if f.v2ISOFail {
+				v2err(w, 400, "image_import_spec or vm_disk_clone_spec is required")
+				return
+			}
+			id := body.UUID
+			if id == "" {
+				id = fid()
+			}
+			f.images[id] = &fImage{uuid: id, name: body.Name, annotation: body.Annotation, iso: true}
+			writeJSON(w, 201, map[string]interface{}{"task_uuid": f.newTask("kImageCreate", "", false, map[string]interface{}{"entity_id": id, "entity_type": "kImage"})})
+			return
+		}
+		if body.Clone == nil || body.Type != "DISK_IMAGE" {
 			v2err(w, 400, "bad image spec")
 			return
 		}
@@ -707,9 +780,23 @@ func (f *fake) snapJSON(sn *fSnap) map[string]interface{} {
 	return m
 }
 
+func orDesc(vm *fVM) string {
+	if vm.desc != "" {
+		return vm.desc
+	}
+	return "fake " + vm.name
+}
+
 func (f *fake) imageJSON(im *fImage, sizes bool) map[string]interface{} {
 	m := map[string]interface{}{"uuid": im.uuid, "name": im.name, "annotation": im.annotation, "image_type": "DISK_IMAGE",
 		"image_state": "ACTIVE", "deleted": false, "vm_disk_id": "vd-" + im.uuid, "storage_container_uuid": "ctr-1", "logical_timestamp": 1}
+	if im.iso {
+		m["image_type"] = "ISO_IMAGE"
+		if !im.uploaded {
+			m["image_state"] = "INACTIVE"
+			delete(m, "vm_disk_id")
+		}
+	}
 	if sizes {
 		m["vm_disk_size"] = len(im.data)
 	}
@@ -725,6 +812,10 @@ func (f *fake) v3(w http.ResponseWriter, r *http.Request, p string) {
 	seg := strings.Split(strings.Trim(p, "/"), "/")
 	if r.Method == "POST" && p == "/data/changed_regions" {
 		f.changedRegions(w, r)
+		return
+	}
+	if r.Method == "PUT" && len(seg) == 3 && seg[0] == "images" && seg[2] == "file" {
+		f.upload(w, r, seg[1], "v3")
 		return
 	}
 	if !(r.Method == "GET" && len(seg) == 3 && seg[0] == "images" && seg[2] == "file") {
@@ -979,4 +1070,69 @@ func vgJSON(vg *fVG) map[string]interface{} {
 		m["attachment_list"] = al
 	}
 	return m
+}
+
+// v08 answers the v0.8 image calls a collector image is made with.
+func (f *fake) v08(w http.ResponseWriter, r *http.Request, p string) {
+	seg := strings.Split(strings.Trim(p, "/"), "/")
+	f.mu.Lock()
+	no := f.noV08
+	f.mu.Unlock()
+	if no {
+		http.NotFound(w, r)
+		return
+	}
+	switch {
+	case r.Method == "POST" && p == "/images":
+		var body struct {
+			Name, Annotation string
+			Type             string `json:"imageType"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Type != "ISO_IMAGE" {
+			v2err(w, 400, "bad v0.8 image spec")
+			return
+		}
+		f.mu.Lock()
+		id := fid()
+		f.images[id] = &fImage{uuid: id, name: body.Name, annotation: body.Annotation, iso: true}
+		task := f.newTask("kImageCreate", "", false, map[string]interface{}{"entity_id": id, "entity_type": "kImage"})
+		f.mu.Unlock()
+		writeJSON(w, 200, map[string]interface{}{"taskUuid": task})
+	case r.Method == "PUT" && len(seg) == 3 && seg[0] == "images" && seg[2] == "upload":
+		f.upload(w, r, seg[1], "v0.8")
+	default:
+		v2err(w, 404, "no such fake v0.8 call "+r.Method+" "+p)
+	}
+}
+
+// upload fills an ISO image with the request body.
+func (f *fake) upload(w http.ResponseWriter, r *http.Request, id, via string) {
+	b, err := io.ReadAll(r.Body)
+	if err != nil {
+		v2err(w, 400, "reading the upload: "+err.Error())
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	im := f.images[id]
+	if im == nil {
+		v2err(w, 404, "Image "+id+" does not exist")
+		return
+	}
+	if r.ContentLength != int64(len(b)) || r.Header.Get("Content-Type") != "application/octet-stream" {
+		v2err(w, 400, "bad upload framing")
+		return
+	}
+	ct := r.Header.Get("X-Nutanix-Destination-Container")
+	if via == "v0.8" && ct == "" {
+		v2err(w, 400, "X-Nutanix-Destination-Container is required")
+		return
+	}
+	f.uploadHdr, f.uploadVia = r.Header.Clone(), via
+	im.data, im.uploaded, im.container = b, true, ct
+	if via == "v3" {
+		w.WriteHeader(202)
+		return
+	}
+	writeJSON(w, 200, map[string]interface{}{"taskUuid": f.newTask("kImageUpload", "", false)})
 }

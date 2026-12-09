@@ -38,9 +38,9 @@ type fakeHV struct {
 	// parent). The next checkpoint makes Hyper-V merge it, so the new
 	// file's parent is the parent. staleCP: for so many more answers the
 	// checkpoint's own list still names the leftover file.
-	leftover map[string]string
-	staleCP  int
-	onOp     func(op string)
+	leftover    map[string]string
+	staleCP     int
+	onOp        func(op string)
 	cpWarnings  []string
 	listRaw     string // answer for "list" (raw)
 	staleDrives []interface{}

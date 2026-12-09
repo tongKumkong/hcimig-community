@@ -72,6 +72,9 @@ const DefaultPort = "9440"
 const (
 	v2Base = "/PrismGateway/services/rest/v2.0"
 	v3Base = "/api/nutanix/v3"
+	// v08Base is the older Prism Element API whose image upload takes the
+	// bytes in the request body (collectorvm.go).
+	v08Base = "/api/nutanix/v0.8"
 )
 
 // Config says how to reach a Prism Element cluster.
@@ -468,8 +471,11 @@ func (c *Client) call(ctx context.Context, method, api, path string, q url.Value
 }
 
 func apiName(api string) string {
-	if api == v3Base {
+	switch api {
+	case v3Base:
 		return "v3"
+	case v08Base:
+		return "v0.8"
 	}
 	return "v2.0"
 }

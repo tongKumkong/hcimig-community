@@ -1287,3 +1287,73 @@ func TestISCSILeftovers(t *testing.T) {
 	}
 	checkClean(t, f)
 }
+
+// The cluster serves a volume group from a controller VM this machine
+// cannot reach: the reader drops it and makes a new one, which the cluster
+// serves from another; after vgTries unreachable ones it falls back.
+func TestISCSIRetriesOtherCVM(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		badFirst int // how many volume groups land on the unreachable CVM
+		iscsi    bool
+	}{{"second lands elsewhere", 1, true}, {"all land on it", 99, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t)
+			f.snapShape = "real"
+			vm := legacyVM()
+			f.addVM(vm)
+			f.mu.Lock()
+			f.dsip = "192.0.2.19"
+			var tg *iscsitest.Target
+			made := 0
+			f.onVGOpen = func(vg *fVG) {
+				made++
+				red := "192.0.2.23:3205,1"
+				if made <= tc.badFirst {
+					red = "192.0.2.21:3205,1"
+				}
+				luns := map[uint64][]byte{}
+				for i, d := range vg.disks {
+					luns[uint64(i)] = d
+				}
+				tg = iscsitest.Start(t, iscsitest.Config{TargetName: "iqn.2010-06.com.nutanix:" + vg.target + "-tgt0", LUNs: luns,
+					Redirect: true, RedirectAddress: red})
+			}
+			f.mu.Unlock()
+			dial := func(ctx context.Context, addr string) (net.Conn, error) {
+				f.mu.Lock()
+				cur := tg
+				f.mu.Unlock()
+				to := map[string]string{"192.0.2.19:3260": cur.Addr(), "192.0.2.23:3205": cur.TargetAddr()}[addr]
+				if to == "" {
+					return nil, fmt.Errorf("dial tcp %s: connection refused", addr)
+				}
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", to)
+			}
+			c := connectT(t, f, nil)
+			s, err := c.Open(legacyUUID, Options{ISCSIDial: dial})
+			if err != nil {
+				t.Fatal(err)
+			}
+			notes := strings.Join(s.Machine.Notes, "\n")
+			got := strings.Contains(notes, "disks read through iSCSI")
+			if got != tc.iscsi {
+				t.Fatalf("iSCSI used=%v, want %v: %v", got, tc.iscsi, s.Machine.Notes)
+			}
+			if !tc.iscsi && (made != vgTries || !strings.Contains(notes, "3 volume groups tried; controller VM(s) 192.0.2.21:3205 could not be reached")) {
+				t.Fatalf("made %d volume groups; notes %v", made, s.Machine.Notes)
+			}
+			if tc.iscsi && made != 2 {
+				t.Fatalf("made %d volume groups, want 2", made)
+			}
+			for _, d := range s.Disks {
+				if !bytes.Equal(readAll(t, d.(*Disk)), diskData(vm, d.Info().Name)) {
+					t.Fatalf("disk %s differs", d.Info().Name)
+				}
+			}
+			s.Close()
+			checkClean(t, f)
+		})
+	}
+}

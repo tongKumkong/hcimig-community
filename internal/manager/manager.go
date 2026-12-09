@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -231,6 +232,10 @@ type Pass struct {
 	// Virtio: the guest adaptation proved the guest can start from a
 	// VirtIO disk (Linux with the driver in every ramdisk).
 	Virtio bool `json:"virtio,omitempty"`
+	// VirtioNet: the guest adaptation found the VirtIO network driver in
+	// the system (Linux: virtio_net for every kernel; Windows: netkvm
+	// installed, or put in to be installed at the first start).
+	VirtioNet bool `json:"virtio_net,omitempty"`
 	// Tools: the guest adaptation scheduled the platform's guest tools to
 	// install themselves at the first start.
 	Tools bool `json:"tools,omitempty"`
@@ -469,6 +474,14 @@ type Job struct {
 	// because the VM ended on IDE disks and IDE shows only so many
 	// (dest.IDELimiter). 0 when all are seen.
 	IDEHidden int `json:"ide_hidden,omitempty"`
+	// NICAfter: the model of the new VM's network cards after the cutover
+	// ("virtio", "e1000"), as the platform took it; NICWhy why: "driver"
+	// (the adaptation found the VirtIO network driver), "no-driver", "job"
+	// (the job's nic_model setting), "platform" (the platform did not take
+	// the model asked for; the record says what to set by hand). Empty
+	// before the cutover and on a destination a person operates.
+	NICAfter string `json:"nic_after,omitempty"`
+	NICWhy   string `json:"nic_why,omitempty"`
 
 	State  string       `json:"state"` // new | provisioned | ready | syncing | synced | cutover | done | failed
 	Detail string       `json:"detail,omitempty"`
@@ -478,8 +491,11 @@ type Job struct {
 	Test     *TestRun           `json:"test,omitempty"`
 	Receiver string             `json:"receiver,omitempty"`
 	Progress *transfer.Progress `json:"progress,omitempty"`
-	Passes   []Pass             `json:"passes,omitempty"`
-	NextSync time.Time          `json:"next_sync,omitempty"`
+	// CPUBound: the running copy is held back by the sending machine's
+	// CPU (cpuwatch.go).
+	CPUBound *CPUBound `json:"cpu_bound,omitempty"`
+	Passes   []Pass    `json:"passes,omitempty"`
+	NextSync time.Time `json:"next_sync,omitempty"`
 	// Log: the last logTail lines (the whole log is joblogs/<id>.jsonl,
 	// joblog.go; state.json does not carry it).
 	Log     []string  `json:"log,omitempty"`
@@ -601,10 +617,10 @@ type Job struct {
 	// tools image is in a new VM that had none (notools.go).
 	noToolsAsking bool
 	noToolsAsked  time.Time
-	toolsErr    string
-	toolsHinted bool // the "what to look at" line was written
-	final       bool
-	tl          *trace.Logger
+	toolsErr      string
+	toolsHinted   bool // the "what to look at" line was written
+	final         bool
+	tl            *trace.Logger
 	// What the copy read from its source and how long that took, added up
 	// over disks and passes (pace.go).
 	paceBytes, paceMS     int64
@@ -638,6 +654,9 @@ type Destination struct {
 
 // Config is given at start-up.
 type Config struct {
+	// SelfRoot: where to read /sys for the manager's own network cards
+	// (tests); "" = "/" on Linux.
+	SelfRoot  string
 	DataDir   string
 	Advertise string // host or IP nodes use to reach the manager
 	HTTPPort  int
@@ -661,8 +680,10 @@ type Config struct {
 
 // Manager holds all state. Everything is guarded by mu.
 type Manager struct {
-	cfg Config
-	mu  sync.Mutex
+	// slowNIC: the manager's own emulated network cards (selfnic.go).
+	slowNIC []string
+	cfg     Config
+	mu      sync.Mutex
 	// cmpStarts: when the compares before planned cutovers start
 	// (trust.go), worked out at most every 5 s.
 	cmpStarts   map[string]time.Time
@@ -882,6 +903,11 @@ func New(cfg Config) (*Manager, error) {
 		Codes: map[string]*JoinCode{}, now: time.Now, pubLimits: defaultListenLimits, pubHeaderTimeout: 10 * time.Second, authTimeout: 10 * time.Second,
 		tick: 15 * time.Second, retryBackoff: defaultRetryBackoff, silentAfter: 3 * time.Minute, maxPark: 15 * time.Minute}
 	m.guard = newGuard(func() time.Time { return m.now() })
+	if cfg.SelfRoot != "" {
+		m.slowNIC = slowNICs(cfg.SelfRoot)
+	} else if runtime.GOOS == "linux" {
+		m.slowNIC = slowNICs("/")
+	}
 	capMB := int64(cfg.LogCapMB)
 	if capMB <= 0 {
 		fmt.Sscan(os.Getenv("HCIMIG_LOG_CAP_MB"), &capMB)
@@ -1828,6 +1854,9 @@ func (m *Manager) report(id, secret string, r *Report) error {
 	}
 	if r.Progress != nil {
 		j.paceFeed(r.Progress)
+		if r.Pass == 0 || r.Pass == j.PassNo {
+			m.cpuWatch(j, n, r.Progress)
+		}
 		moved := progressAdvanced(j.Progress, r.Progress)
 		j.Progress = r.Progress
 		if moved && (r.Pass == 0 || r.Pass == j.PassNo) {
@@ -3205,6 +3234,7 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 		}
 		p.Finalize, p.Finalized = res.FinalizeLog, res.FinalizeOK
 		p.Virtio = res.FinalizeOK && strings.Contains(res.FinalizeLog, "RESULT virtio=yes")
+		p.VirtioNet = res.FinalizeOK && strings.Contains(res.FinalizeLog, "RESULT virtio_net=yes")
 		p.Tools = res.FinalizeOK && toolsScheduled(res.FinalizeLog)
 		if p.Final && !p.Tools {
 			j.ToolsKey = nil // nothing in the new VM will report: the code goes
@@ -3894,6 +3924,36 @@ func (m *Manager) startDestination(j *Job, st dest.Starter, told bool) error {
 	return nil
 }
 
+// recordNICModel keeps on the job what its new VM's network cards became
+// at the switch to its own disk, and says it in the record. m.mu held.
+func (m *Manager) recordNICModel(j *Job, asked, why string) {
+	if asked == "" {
+		return
+	}
+	j.NICAfter, j.NICWhy = asked, why
+	if j.VM.NICModel != "" {
+		j.NICAfter = j.VM.NICModel
+	}
+	if j.VM.NICNote != "" {
+		j.NICWhy = "platform"
+		j.logStep(trace.Warn, "boot.nic-model", "", j.VM.NICNote, trace.F{"nic_model": j.NICAfter, "asked": asked})
+		j.addLog("WARNING: " + j.VM.NICNote)
+		return
+	}
+	j.logStep(trace.Info, "boot.nic-model", "", nicModelText(j.NICAfter, why), trace.F{"nic_model": j.NICAfter, "why": why})
+}
+
+// nicModelText: the record's sentence for the network cards' model.
+func nicModelText(model, why string) string {
+	switch why {
+	case "driver":
+		return "network cards: " + model + " (the migrated system carries the VirtIO network driver)"
+	case "job":
+		return "network cards: " + model + " (this machine's setting nic_model)"
+	}
+	return "network cards: " + model + " (the migrated system was not found to carry the VirtIO network driver; e1000 is one every system knows)"
+}
+
 // cutoverDone records a finished cutover on a destination hcimig operates.
 // m.mu held.
 func (m *Manager) cutoverDone(j *Job, drv dest.Driver, started bool) {
@@ -4094,7 +4154,8 @@ func (m *Manager) switchDestination(j *Job, start, finish bool) error {
 	}
 	m.traceDriver(drv, j)
 	if drv.Manual() {
-		j.State, j.Detail = "done", dest.AfterCutover(j.Spec, len(j.Passes) > 0 && j.Passes[len(j.Passes)-1].Virtio)
+		nm, _ := dest.CutoverNICModel(j.Params["nic_model"], len(j.Passes) > 0 && j.Passes[len(j.Passes)-1].VirtioNet)
+		j.State, j.Detail = "done", dest.AfterCutover(j.Spec, len(j.Passes) > 0 && j.Passes[len(j.Passes)-1].Virtio, nm)
 		m.networkNote(j)
 		lt.Skipped("boot.switch-to-disk", "manual destination: "+j.Detail, nil)
 		j.logf("CUTOVER complete. %s", j.Detail)
@@ -4120,6 +4181,11 @@ func (m *Manager) switchDestination(j *Job, start, finish bool) error {
 	if lim := m.ideDisks(j); virtio && lim > 0 && len(j.Spec.DiskMB) > lim {
 		bo.MustVirtio = true
 	}
+	// The network cards: VirtIO when the adaptation found the driver,
+	// e1000 otherwise; the job's nic_model wins. Separate from the disk:
+	// virtio=off keeps the disk on IDE and says nothing about the cards.
+	nicWhy := ""
+	bo.NICModel, nicWhy = dest.CutoverNICModel(j.Params["nic_model"], len(j.Passes) > 0 && j.Passes[len(j.Passes)-1].VirtioNet)
 	if dest.CopyCores(j.Spec) != j.Spec.CPUs {
 		// The VM copied with more cores than its system gets
 		// (dest.MinCopyCoresUEFI): the system's own number from here on.
@@ -4149,6 +4215,7 @@ func (m *Manager) switchDestination(j *Job, start, finish bool) error {
 		// Not a fault: a plain line of the record, with the machine.
 		j.addLog("new VM: " + j.VM.DiskHint)
 	}
+	m.recordNICModel(j, bo.NICModel, nicWhy)
 	if j.VM.DiskNote != "" {
 		// What the platform really did with the disk type (read back by
 		// the driver): the record and the machine's line go by that, not
@@ -4215,6 +4282,17 @@ func (m *Manager) adaptOptions(j *Job, src, rcv *Node, o map[string]string, test
 		if !test {
 			j.logStep(trace.Info, "finalize.as-is", "", line, trace.F{"adapt": "on", "destination_hardware": rcv.Hardware})
 		}
+	}
+	// The network card model the system meets at its first start, for the
+	// adaptation's own records of the card (finalize.sh nic_final_model):
+	// a physical machine keeps its real cards; else the job's setting, or
+	// (nothing said) VirtIO when the adaptation finds the driver, e1000
+	// otherwise, which is what the cutover then sets.
+	switch {
+	case rcv != nil && rcv.Hardware != nil && rcv.Hardware.Physical:
+		o["nic_model"] = "asis"
+	case j.Params["nic_model"] != "":
+		o["nic_model"] = j.Params["nic_model"]
 	}
 	if test {
 		// Why, for the adaptation's own line: not "switched off in

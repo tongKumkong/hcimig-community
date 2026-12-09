@@ -139,6 +139,9 @@ func Probe(cfg Config, target string) *compat.Report {
 	isc := compat.Spec{ID: "iscsi", Title: "Fast read over iSCSI (Data Services IP, port 3260)",
 		Blocks: "disks are read through the image download instead: one stream from the start of each disk, slower",
 		Fix:    "set a Data Services IP on the cluster (Prism: Settings > Cluster Details) and allow TCP 3260 to it and TCP 3205 to the controller VMs (the Data Services IP hands each login to one of them) from this manager or a collector; a collector running as a VM on the Nutanix cluster always can"}
+	// collectorFix: what to do when this manager cannot reach the iSCSI
+	// ports. The collector is optional: copies work without it.
+	collectorFix := "allow TCP %s to the Data Services IP and TCP %s to every controller VM from this manager, or put a collector on the cluster (the button on this connection): it reads and compares the disks there and sends only changes"
 	if !skip(isc) {
 		rn.Run(isc, func(ck *compat.Check) error {
 			ip := strings.TrimSpace(cl.DataServicesIP)
@@ -159,6 +162,7 @@ func Probe(cfg Config, target string) *compat.Report {
 			conn, err := dial(ctx, addr)
 			if err != nil {
 				ck.Status, ck.Detail = compat.Warn, fmt.Sprintf("Data Services IP %s, but port %s is not reachable from here: %v", ip, iscsiPort, err)
+				ck.Fix = fmt.Sprintf(collectorFix, iscsiPort, cvmISCSIPort)
 				return nil
 			}
 			conn.Close()
@@ -195,8 +199,9 @@ func Probe(cfg Config, target string) *compat.Report {
 			}
 			if len(bad) > 0 {
 				ck.Status = compat.Warn
-				ck.Detail = fmt.Sprintf("Data Services IP %s answers on port %s, but controller VM(s) %s do not answer on port %s (the cluster can hand a login to any of them); disks are read through the image download until they do",
-					ip, iscsiPort, strings.Join(bad, ", "), cvmISCSIPort)
+				ck.Detail = fmt.Sprintf("Data Services IP %s answers on port %s, but controller VM(s) %s do not answer on port %s. The cluster serves each copy's volume group from one controller VM: a copy that lands on one of these tries a new volume group, up to %d times, then reads through the slower image download",
+					ip, iscsiPort, strings.Join(bad, ", "), cvmISCSIPort, vgTries)
+				ck.Fix = fmt.Sprintf(collectorFix, iscsiPort, cvmISCSIPort)
 				return nil
 			}
 			ck.Detail = fmt.Sprintf("Data Services IP %s (port %s) and the controller VMs %s (port %s) answer: disks are read over iSCSI from a temporary volume group",
@@ -228,6 +233,30 @@ func Probe(cfg Config, target string) *compat.Report {
 				ck.Fix = "if copies fail when the disks are downloaded, send the diagnostics file"
 				return nil
 			}
+		})
+	}
+	cp := compat.Spec{ID: "collector-places", Title: "Storage containers and networks (for a collector VM)", Needs: []string{compat.NeedCollector},
+		Blocks: "a collector VM cannot be put on this cluster (no storage container for its image or no network for it)",
+		Fix:    "use an account that can list storage containers and networks, and give the cluster at least one network"}
+	if !skip(cp) {
+		rn.Run(cp, func(ck *compat.Check) error {
+			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+			defer cancel()
+			cts, err := c.containers(ctx)
+			if err != nil {
+				return err
+			}
+			nets, err := c.networks(ctx)
+			if err != nil {
+				return err
+			}
+			if len(cts) == 0 || len(nets) == 0 {
+				ck.Status = compat.Warn
+				ck.Detail = fmt.Sprintf("%d storage container(s) and %d network(s) found; a collector VM needs one of each", len(cts), len(nets))
+				return nil
+			}
+			ck.Detail = fmt.Sprintf("%d storage container(s), %d network(s); nothing is created by this check", len(cts), len(nets))
+			return nil
 		})
 	}
 	rn.Skip(compat.Spec{ID: "role", Title: "Role of the account"},

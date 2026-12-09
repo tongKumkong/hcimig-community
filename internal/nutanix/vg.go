@@ -22,6 +22,7 @@ package nutanix
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -56,6 +57,16 @@ type vgDTO struct {
 
 // iscsiPort is where the Data Services IP serves volume groups.
 const iscsiPort = "3260"
+
+// iscsiConnectTimeout: how long a TCP connect to the portal or a
+// controller VM may take.
+const iscsiConnectTimeout = 10 * time.Second
+
+// vgTries: how many volume groups are made when the cluster hands the
+// login to a controller VM this machine cannot reach. Each volume group is
+// served by one controller VM the cluster picks, so a new one often lands
+// on another; each try costs about a second when the port is refused.
+const vgTries = 3
 
 // cvmISCSIPort: the port the Data Services IP redirects each login to, on
 // one of the controller VMs (seen on AOS 7.3).
@@ -171,7 +182,20 @@ func (s *Session) openVG(ctx context.Context, o Options, v *vmInfo, snap *snapsh
 	s.objMu.Unlock()
 
 	portal := net.JoinHostPort(c.about.DataServices, iscsiPort)
-	dial := o.ISCSIDial
+	base := o.ISCSIDial
+	if base == nil {
+		base = func(ctx context.Context, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", addr)
+		}
+	}
+	// A blocked port is often dropped, not refused: do not wait the whole
+	// command timeout to learn that a controller VM cannot be reached.
+	dial := func(ctx context.Context, addr string) (net.Conn, error) {
+		cctx, cancel := context.WithTimeout(ctx, iscsiConnectTimeout)
+		defer cancel()
+		return base(cctx, addr)
+	}
 	is, err := iscsi.Dial(ctx, iscsi.Config{Portal: portal, InitiatorName: iqn, TargetHint: got.Target, Dial: dial,
 		Timeout: 60 * time.Second, Logf: func(f string, a ...interface{}) { s.logf("nutanix: iscsi: "+f, a...) }})
 	if err != nil {
@@ -308,4 +332,31 @@ func (d *Disk) readBlock(p []byte, off int64) (int, error) {
 		return n, fmt.Errorf("nutanix: disk %s (%s): %w", d.info.Name, d.imageName, err)
 	}
 	return n, err
+}
+
+// openVGTries is openVG, again with a new volume group (up to vgTries) when
+// the cluster handed the login to a controller VM that cannot be reached:
+// another volume group is often served by another one.
+func (s *Session) openVGTries(ctx context.Context, o Options, v *vmInfo, snap *snapshotDTO, snapDisks map[string]vmDiskInfo, infos []inventory.Disk) ([]*Disk, error) {
+	var bad []string
+	for try := 1; ; try++ {
+		disks, err := s.openVG(ctx, o, v, snap, snapDisks, infos)
+		if err == nil {
+			if len(bad) > 0 {
+				s.logf("nutanix: read over iSCSI on try %d; controller VM(s) %s could not be reached on port %s", try, strings.Join(bad, ", "), cvmISCSIPort)
+			}
+			return disks, nil
+		}
+		var ue *iscsi.UnreachableError
+		if !errors.As(err, &ue) || !ue.Redirected || try >= vgTries || ctx.Err() != nil {
+			if len(bad) > 0 {
+				return nil, fmt.Errorf("%w (%d volume groups tried; controller VM(s) %s could not be reached on port %s)", err, try, strings.Join(bad, ", "), cvmISCSIPort)
+			}
+			return nil, err
+		}
+		if !strings.Contains(","+strings.Join(bad, ",")+",", ","+ue.Addr+",") {
+			bad = append(bad, ue.Addr)
+		}
+		s.logf("nutanix: the cluster served the volume group from %s, which cannot be reached from here; trying a new volume group (%d of %d)", ue.Addr, try+1, vgTries)
+	}
 }

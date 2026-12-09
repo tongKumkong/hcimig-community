@@ -1,14 +1,14 @@
 package manager
 
-// A collector is a small VM the manager puts at a VMware site, booted from
-// the hcimig ISO in COLLECTOR mode. It runs the agentless VMware readers
-// there, next to vSphere, so a slow link to the HCI site carries only the
-// blocks that changed. A vSphere connection has at most one; attaching a VM
-// goes through it while it reports in, and is done by the manager itself
-// otherwise.
+// A collector is a small VM the manager puts at a VMware site or on a
+// Nutanix AHV cluster, booted from the hcimig ISO in COLLECTOR mode. It runs
+// the agentless readers there, next to vSphere or Prism, so a slow link to
+// the HCI site carries only the blocks that changed. A vSphere or Nutanix
+// connection has at most one; attaching a VM goes through it while it
+// reports in, and is done by the manager itself otherwise. The platform
+// calls are behind collectorSite (collectorsite.go).
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,17 +24,19 @@ import (
 	"hcimig/internal/vmware"
 )
 
-// Collector is the collector of one vSphere connection. It is kept in
-// state.json; the login it needs is not (see Connection).
+// Collector is the collector of one vSphere or Nutanix connection. It is
+// kept in state.json; the login it needs is not (see Connection). For a
+// Nutanix one, Place is the cluster, Datastore the storage container, ISO
+// the image's name in Prism and VMRef the VM's uuid (collectorsite.go).
 type Collector struct {
 	// Pending: an update or removal asked with wait (collectorask.go).
 	Pending   *CollectorPending `json:"pending,omitempty"`
 	Name      string            `json:"name"`
-	VMRef     string            `json:"vm_ref,omitempty"` // the collector VM in vSphere
+	VMRef     string            `json:"vm_ref,omitempty"` // the collector VM in vSphere (or its uuid in Prism)
 	Place     string            `json:"place"`
 	Datastore string            `json:"datastore"`
 	Network   string            `json:"network"`
-	ISO       string            `json:"iso,omitempty"` // path inside the datastore
+	ISO       string            `json:"iso,omitempty"` // path inside the datastore (Prism: the image's name)
 	IP        string            `json:"ip,omitempty"`
 	GW        string            `json:"gw,omitempty"`
 	DNS       string            `json:"dns,omitempty"`
@@ -233,6 +235,21 @@ func (m *Manager) attachSpec(c *Connection, ref, name string) *collector.Attach 
 	if c.Kind == "hyperv" {
 		return &collector.Attach{Kind: "hyperv", Connection: c.Name, VM: ref, Name: name}
 	}
+	if c.Kind == "nutanix" {
+		// The reader the manager would start (nutanixKind.agentArgs), with
+		// the same address, login and certificate pin.
+		return &collector.Attach{Kind: "nutanix", Connection: c.Name, URL: c.URL, Thumbprint: c.Thumbprint, User: c.User, Password: c.password, VM: ref, Name: name}
+	}
+	if c.Kind == "scp" {
+		// The reader the manager would start (scpKind.agentArgs): the same
+		// address, keys or password, certificate pin and server name.
+		auth := "keys"
+		if c.Auth == "password" {
+			auth = "password"
+		}
+		return &collector.Attach{Kind: "scp", Connection: c.Name, URL: c.URL, Thumbprint: c.Thumbprint, ServerName: c.ServerName, Auth: auth,
+			User: c.User, Password: c.password, VM: ref, Name: name, EnableCBT: !m.Options.NoChangeTracking}
+	}
 	return &collector.Attach{Connection: c.Name, URL: c.URL, Thumbprint: c.Thumbprint, User: c.User, Password: c.password, VM: ref, Name: name,
 		EnableCBT: !m.Options.NoChangeTracking, SkipUnused: !m.Options.NoChangeTracking && m.Options.SkipUnused}
 }
@@ -254,7 +271,7 @@ func (m *Manager) attachViaCollector(c *Connection, ref, name string) (handled b
 			return true, fmt.Errorf("the hcimig host agent on %s is not reporting: run the command from Add a machine > Hyper-V VM on it again", col.Name)
 		}
 		if col.wants(ref) {
-			return true, fmt.Errorf("VM %s is read through the collector %s at the VMware site, which is not reporting; open its console in vSphere", ref, col.Name)
+			return true, fmt.Errorf("VM %s is read through the collector %s %s, which is not reporting; open its console in %s", ref, col.Name, siteWhere(c.Kind), siteConsole(c.Kind))
 		}
 		return false, nil // as without a collector
 	}
@@ -272,7 +289,7 @@ func (m *Manager) attachViaCollector(c *Connection, ref, name string) (handled b
 	}
 	col.sent[ref] = time.Now()
 	m.enqueue(n, Command{Cmd: "attach", Attach: m.attachSpec(c, ref, name)})
-	where := fmt.Sprintf("collector %q at the VMware site", col.Name)
+	where := fmt.Sprintf("collector %q %s", col.Name, siteWhere(c.Kind))
 	if c.Kind == "hyperv" {
 		where = fmt.Sprintf("the hcimig host agent on Hyper-V host %q", col.Name)
 	}
@@ -389,8 +406,8 @@ type CollectorReq struct {
 // deployCollector checks the request and starts the deployment in the
 // background; its progress is the connection's collector state.
 func (m *Manager) deployCollector(c *Connection, in CollectorReq) (*Collector, error) {
-	if c.Kind != "vsphere" {
-		return nil, errors.New("a collector is for vCenter or ESXi connections")
+	if !collectorKind(c.Kind) {
+		return nil, errors.New("a collector is for vCenter, ESXi, Nutanix AHV or Sangfor SCP connections")
 	}
 	m.mu.Lock()
 	if old := c.Collector; old != nil {
@@ -398,19 +415,19 @@ func (m *Manager) deployCollector(c *Connection, in CollectorReq) (*Collector, e
 			wasFailed, oldName := old.State == "failed", old.Name // read under the lock: its deployment may still write them
 			m.mu.Unlock()
 			if wasFailed {
-				return nil, fmt.Errorf("remove the collector %s that failed first (its VM exists in vSphere)", oldName)
+				return nil, fmt.Errorf("remove the collector %s that failed first (its VM exists in %s)", oldName, siteConsole(c.Kind))
 			}
 			return nil, fmt.Errorf("this connection already has the collector %s", oldName)
 		}
 	}
 	m.mu.Unlock()
-	cl, err := m.vsphere(c)
+	cl, err := m.openSite(c)
 	if err != nil {
 		return nil, err
 	}
-	ps, err := cl.Places()
+	ps, err := cl.places()
 	if err != nil {
-		cl.Close()
+		cl.close()
 		return nil, err
 	}
 	pj := placesJSON(ps)
@@ -419,7 +436,13 @@ func (m *Manager) deployCollector(c *Connection, in CollectorReq) (*Collector, e
 	}
 	p, ok := findPlace(ps, in.Place)
 	if !ok {
-		cl.Close()
+		cl.close()
+		if c.Kind == "nutanix" {
+			return nil, fmt.Errorf("this connection is the cluster %q, not %q", pj["default_place"], in.Place)
+		}
+		if c.Kind == "scp" {
+			return nil, fmt.Errorf("SCP has no HCI resource pool named %q", in.Place)
+		}
 		return nil, fmt.Errorf("no host or cluster named %q", in.Place)
 	}
 	for _, x := range pj["places"].([]map[string]interface{}) {
@@ -440,7 +463,13 @@ func (m *Manager) deployCollector(c *Connection, in CollectorReq) (*Collector, e
 		netOK = netOK || n.Name == in.Network
 	}
 	if !dsOK || !netOK {
-		cl.Close()
+		cl.close()
+		if c.Kind == "nutanix" {
+			return nil, fmt.Errorf("the cluster %s has no storage container %q or no network %q", p.Name, in.Datastore, in.Network)
+		}
+		if c.Kind == "scp" {
+			return nil, fmt.Errorf("resource pool %s has no datastore %q or the admin project has no network %q there", p.Name, in.Datastore, in.Network)
+		}
 		return nil, fmt.Errorf("%s has no datastore %q or no network %q", p.Name, in.Datastore, in.Network)
 	}
 	in.IP, in.GW, in.DNS = strings.TrimSpace(in.IP), strings.TrimSpace(in.GW), strings.TrimSpace(in.DNS)
@@ -448,12 +477,13 @@ func (m *Manager) deployCollector(c *Connection, in CollectorReq) (*Collector, e
 		in.IP += "/24"
 	}
 	name := "hcimig-collector-" + proto.NewToken()[:4]
-	col := &Collector{Name: name, Place: p.Name, Datastore: in.Datastore, Network: in.Network, ISO: "hcimig/" + name + ".iso",
+	col := &Collector{Name: name, Place: p.Name, Datastore: in.Datastore, Network: in.Network,
 		IP: in.IP, GW: in.GW, DNS: in.DNS, State: "uploading", Started: time.Now(), Remote: in.Remote, Built: m.cfg.Version}
+	col.ISO = cl.isoName(col, nil, "")
 	m.mu.Lock()
 	if c.Collector != nil && c.Collector.State != "failed" {
 		m.mu.Unlock()
-		cl.Close()
+		cl.close()
 		return nil, errors.New("a collector is already being deployed for this connection")
 	}
 	{
@@ -463,7 +493,7 @@ func (m *Manager) deployCollector(c *Connection, in CollectorReq) (*Collector, e
 		code, jc, err := m.collectorCodeLocked(name, in.Remote)
 		if err != nil {
 			m.mu.Unlock()
-			cl.Close()
+			cl.close()
 			return nil, err
 		}
 		col.JoinCode, col.joinCode = jc.ID, code
@@ -477,7 +507,7 @@ func (m *Manager) deployCollector(c *Connection, in CollectorReq) (*Collector, e
 	m.mu.Unlock()
 	m.tr.Event(trace.Info, "collector.upload", fmt.Sprintf("deploying collector %s on %s (%s, %s, network %s)", name, c.Name, p.Name, in.Datastore, in.Network),
 		trace.F{"collector": name, "connection": c.Name, "place": p.Name, "datastore": in.Datastore, "network": in.Network, "ip": in.IP, "gw": in.GW})
-	go m.runDeploy(c, col, cl, p)
+	go m.runDeploy(c, col, cl)
 	return col, nil
 }
 
@@ -501,9 +531,9 @@ func (p *progressReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-func (m *Manager) runDeploy(c *Connection, col *Collector, cl *vmware.Client, p vmware.Place) {
-	defer cl.Close()
-	f := trace.F{"collector": col.Name, "connection": c.Name, "place": p.Name, "datastore": col.Datastore, "network": col.Network}
+func (m *Manager) runDeploy(c *Connection, col *Collector, cl collectorSite) {
+	defer cl.close()
+	f := trace.F{"collector": col.Name, "connection": c.Name, "place": col.Place, "datastore": col.Datastore, "network": col.Network, "platform": cl.console()}
 	set := func(state string) bool {
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -541,8 +571,8 @@ func (m *Manager) runDeploy(c *Connection, col *Collector, cl *vmware.Client, p 
 		return
 	}
 	sp.Set("bytes", len(iso))
-	sp.Set("path", "["+col.Datastore+"] "+col.ISO)
-	pr := &progressReader{r: bytes.NewReader(iso), size: int64(len(iso)), every: func(pct int) {
+	sp.Set("path", cl.isoShown(col, col.ISO))
+	every := func(pct int) {
 		m.mu.Lock()
 		col.Progress = pct
 		m.mu.Unlock()
@@ -550,8 +580,8 @@ func (m *Manager) runDeploy(c *Connection, col *Collector, cl *vmware.Client, p 
 		if pct%5 == 0 {
 			m.nudge()
 		}
-	}}
-	if err := sp.End(cl.Upload(p, col.Datastore, col.ISO, pr, int64(len(iso)))); err != nil {
+	}
+	if err := sp.End(cl.upload(col, col.ISO, iso, every)); err != nil {
 		failed(err)
 		return
 	}
@@ -561,9 +591,11 @@ func (m *Manager) runDeploy(c *Connection, col *Collector, cl *vmware.Client, p 
 	}
 	m.nudge()
 	sp = m.tr.Step("collector.create", f)
-	ref, err := cl.CreateCollector(p, vmware.CollectorSpec{Name: col.Name, Datastore: col.Datastore, Network: col.Network, ISO: col.ISO})
+	ref, err := cl.create(col, col.ISO)
 	sp.Set("vm_ref", ref)
 	if err := sp.End(err); err != nil {
+		// Its ISO is of no use without the VM: a new try uploads its own.
+		m.removeCollectorISO(cl, nil, col, c.Kind)
 		failed(err)
 		return
 	}
@@ -577,7 +609,7 @@ func (m *Manager) runDeploy(c *Connection, col *Collector, cl *vmware.Client, p 
 	}
 	m.nudge()
 	sp = m.tr.Step("collector.power-on", trace.F{"collector": col.Name, "vm_ref": ref})
-	if err := sp.End(cl.PowerOn(ref, 5*time.Minute)); err != nil {
+	if err := sp.End(cl.powerOn(ref)); err != nil {
 		failed(err)
 		return
 	}
@@ -598,8 +630,8 @@ func (m *Manager) runDeploy(c *Connection, col *Collector, cl *vmware.Client, p 
 		}
 		if time.Now().After(deadline) {
 			col.Late = true
-			col.Detail = fmt.Sprintf("The collector VM %s was started %s ago but has not reported in. Open its console in vSphere: "+
-				"the screen there shows its network status and lets you set an address (key 2) or the manager's address (key 3).", col.Name, m.collectorWait.Round(time.Second))
+			col.Detail = fmt.Sprintf("The collector VM %s was started %s ago but has not reported in. Open its console in %s: "+
+				"the screen there shows its network status and lets you set an address (key 2) or the manager's address (key 3).", col.Name, m.collectorWait.Round(time.Second), siteConsole(c.Kind))
 			m.save()
 			m.mu.Unlock()
 			m.tr.Event(trace.Warn, "collector.enroll", col.Detail, trace.F{"collector": col.Name, "connection": c.Name, "vm_ref": ref})
@@ -623,7 +655,7 @@ func (m *Manager) removeCollectorAsk(c *Connection, force, wait bool) (pending b
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	col, n := m.collectorOf(c)
-	if col == nil || c.Kind != "vsphere" {
+	if col == nil || !collectorKind(c.Kind) {
 		return false, errors.New("this connection has no collector")
 	}
 	if col.deploying() || col.State == "removing" {
@@ -695,11 +727,11 @@ func (m *Manager) runRemove(c *Connection, col *Collector, n *Node) {
 	m.save()
 	m.mu.Unlock()
 	m.nudge()
-	var cl *vmware.Client
+	var cl collectorSite
 	var connErr error
 	if col.VMRef != "" || (col.ISO != "" && cur.password != "") {
 		var err error
-		cl, err = m.vsphere(cur)
+		cl, err = m.openSite(cur)
 		connErr = err
 		if err != nil && col.VMRef != "" {
 			m.tr.Step("collector.remove", trace.F{"collector": col.Name, "vm_ref": col.VMRef}).End(err)
@@ -712,11 +744,11 @@ func (m *Manager) runRemove(c *Connection, col *Collector, n *Node) {
 		}
 	}
 	if cl != nil {
-		defer cl.Close()
+		defer cl.close()
 	}
 	if col.VMRef != "" {
 		rs := m.tr.Step("collector.remove", trace.F{"collector": col.Name, "vm_ref": col.VMRef})
-		if err := rs.End(cl.RemoveCollector(col.VMRef)); err != nil {
+		if err := rs.End(cl.removeVM(col.VMRef)); err != nil {
 			m.mu.Lock()
 			col.State, col.Step, col.Detail = "failed", "", "could not delete the collector VM: "+err.Error()
 			m.save()
@@ -725,7 +757,7 @@ func (m *Manager) runRemove(c *Connection, col *Collector, n *Node) {
 			return
 		}
 	}
-	isoNote := m.removeCollectorISO(cl, connErr, col)
+	isoNote := m.removeCollectorISO(cl, connErr, col, c.Kind)
 	m.mu.Lock()
 	if n != nil && m.Nodes[n.ID] == n {
 		delete(m.Nodes, n.ID)
@@ -746,28 +778,37 @@ func (m *Manager) runRemove(c *Connection, col *Collector, n *Node) {
 
 // removeCollectorISO deletes the ISO the manager uploaded for this collector
 // (exactly that file) and then the hcimig folder on the datastore when
-// nothing else is in it. A failure is a warning: the collector is gone
-// either way. It returns what happened, for the closing event.
-func (m *Manager) removeCollectorISO(cl *vmware.Client, connErr error, col *Collector) string {
+// nothing else is in it; on Prism, the collector's ISO image. A failure is
+// a warning: the collector is gone either way. It returns what happened,
+// for the closing event.
+func (m *Manager) removeCollectorISO(cl collectorSite, connErr error, col *Collector, kind string) string {
 	if col.ISO == "" {
 		return "it had no ISO file on the datastore"
 	}
+	con := siteConsole(kind)
 	path := "[" + col.Datastore + "] " + col.ISO
+	if cl != nil {
+		path = cl.isoShown(col, col.ISO)
+	} else if kind == "nutanix" {
+		path = (&nutanixSite{}).isoShown(col, col.ISO)
+	} else if kind == "scp" {
+		path = (&scpSite{}).isoShown(col, col.ISO)
+	}
 	sp := m.tr.Step("cleanup.collector-iso", trace.F{"collector": col.Name, "datastore": col.Datastore, "path": path})
 	if cl == nil {
 		if connErr != nil {
-			sp.Skip("cannot sign in to vSphere (" + connErr.Error() + "): the ISO is left on the datastore; delete " + path + " in vSphere")
-			return "its ISO " + path + " is left on the datastore (vSphere could not be reached)"
+			sp.Skip("cannot sign in to " + con + " (" + connErr.Error() + "): the ISO is left on the datastore; delete " + path + " in " + con)
+			return "its ISO " + path + " is left on the datastore (" + con + " could not be reached)"
 		}
-		sp.Skip("the vSphere password is not known (manager restarted): the ISO is left on the datastore; delete " + path + " in vSphere")
+		sp.Skip("the " + con + " password is not known (manager restarted): the ISO is left on the datastore; delete " + path + " in " + con)
 		return "its ISO " + path + " is left on the datastore (sign in again to have it deleted)"
 	}
-	res, err := cl.DeleteCollectorISO(col.Datastore, col.ISO)
+	res, err := cl.deleteISO(col, col.ISO)
 	sp.Set("iso", res.ISO)
 	sp.Set("folder", res.Folder)
 	sp.Set("folder_files", res.FolderFiles)
 	if err != nil {
-		sp.Event(trace.Warn, "the collector's ISO could not be deleted: "+err.Error()+"; delete "+path+" in vSphere", nil)
+		sp.Event(trace.Warn, "the collector's ISO could not be deleted: "+err.Error()+"; delete "+path+" in "+con, nil)
 		sp.EndMsg(nil, "ISO left on the datastore")
 		return "its ISO " + path + " could not be deleted: " + err.Error()
 	}

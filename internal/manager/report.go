@@ -79,6 +79,10 @@ type reportMachine struct {
 	VMName, VMID                    string
 	VMMACs                          []string
 	Bus                             string // virtio | ide | "" (not cut over)
+	// NIC: the model of the network cards after the cutover (virtio,
+	// e1000, ...) and why (Job.NICWhy); "" = not cut over, or a VM a
+	// person operates.
+	NIC, NICWhy string
 
 	// Options
 	Freeze, Shutdown, Start, KeepMAC, KeepAgent, HasAgent, VirtioOff bool
@@ -197,6 +201,7 @@ func (m *Manager) reportOf(j *Job) *reportMachine {
 	if j.VM != nil {
 		r.VMName, r.VMID, r.VMMACs = j.VM.Name, j.VM.ID, j.VM.MACs
 	}
+	r.NIC, r.NICWhy = j.NICAfter, j.NICWhy
 	wrongSeen := false
 	for i, p := range j.Passes {
 		c := reportCopy{No: j.PassNo - len(j.Passes) + i + 1, Start: p.Start, Seconds: p.Seconds, Final: p.Final, Compared: p.Compared,
@@ -332,7 +337,11 @@ var reportWords = map[string]map[string]string{
 		"source": "Source", "newvm": "New VM on the destination", "options": "Options chosen", "numbers": "Numbers", "os": "System", "platform": "Read through",
 		"firmware": "Firmware", "cpu": "CPU and memory", "disks": "Disks", "nics": "Network cards", "dest": "Destination", "network": "Network", "storage": "Storage",
 		"pool": "SCP resource pool", "tenant": "Tenant", "vmgroup": "VM group", "handover": "Hand-over to SCP", "ho_waiting": "at the cutover", "ho_running": "running now", "ho_done": "done: the VM is in its tenant", "ho_failed": "failed: not yet in its tenant",
-		"vmid": "VM id", "macs": "MAC addresses", "bus": "Disk after the cutover", "freeze": "Pause the source for the final copy", "shutdown": "The source at cutover", "after.keep": "left running, on the network", "after.disconnect": "network cards disabled, left running", "after.shutdown": "shut down",
+		"vmid": "VM id", "macs": "MAC addresses", "bus": "Disk after the cutover", "nic": "Network cards after the cutover",
+		"nic.driver": "%s: the system carries the VirtIO network driver", "nic.no-driver": "%s: the system was not found to carry the VirtIO network driver",
+		"nic.job": "%s: this machine's setting", "nic.platform": "%s: the platform did not take the model asked for; see the warnings",
+		"a.virtionet.yes": "Network driver: the system has the VirtIO network driver; the new VM's network cards are VirtIO.", "a.virtionet.no": "Network driver: the system has no VirtIO network driver; the new VM's network cards are e1000.",
+		"freeze": "Pause the source for the final copy", "shutdown": "The source at cutover", "after.keep": "left running, on the network", "after.disconnect": "network cards disabled, left running", "after.shutdown": "shut down",
 		"start": "Start the new VM after cutover", "keepmac": "Same MAC addresses as the source", "agent": "Remove the agent from the source", "schedule": "Copy on a schedule",
 		"yes": "Yes", "no": "No", "every": "every %d minutes", "off": "off", "num": "No.", "started": "Started", "took": "Took", "kind": "Kind", "compared": "Compared",
 		"changed": "Changed", "wire": "Sent", "result": "Result", "copy": "copy", "final": "final copy", "ok": "done", "failed": "FAILED", "stopped": "stopped by a person",
@@ -383,7 +392,11 @@ var reportWords = map[string]map[string]string{
 		"source": "เครื่องต้นทาง", "newvm": "VM ใหม่บนปลายทาง", "options": "ตัวเลือกที่ใช้", "numbers": "ตัวเลข", "os": "ระบบ", "platform": "อ่านผ่าน",
 		"firmware": "Firmware", "cpu": "CPU และหน่วยความจำ", "disks": "ดิสก์", "nics": "การ์ดเครือข่าย", "dest": "ปลายทาง", "network": "เครือข่าย", "storage": "Storage",
 		"pool": "Resource pool ของ SCP", "tenant": "Tenant", "vmgroup": "VM group", "handover": "การส่งมอบให้ SCP", "ho_waiting": "ตอน cutover", "ho_running": "กำลังทำ", "ho_done": "เสร็จแล้ว: VM อยู่ใน tenant", "ho_failed": "ล้มเหลว: ยังไม่อยู่ใน tenant",
-		"vmid": "VM id", "macs": "MAC address", "bus": "ดิสก์หลัง Cutover", "freeze": "หยุดเครื่องต้นทางชั่วคราวในรอบสุดท้าย", "shutdown": "เครื่องต้นทางตอน Cutover", "after.keep": "เปิดทำงานต่อ อยู่บนเครือข่าย", "after.disconnect": "ปิดการ์ดเครือข่าย เครื่องยังทำงานต่อ", "after.shutdown": "ปิดเครื่อง",
+		"vmid": "VM id", "macs": "MAC address", "bus": "ดิสก์หลัง Cutover", "nic": "การ์ดเครือข่ายหลัง Cutover",
+		"nic.driver": "%s: ระบบมีไดรเวอร์เครือข่าย VirtIO", "nic.no-driver": "%s: ไม่พบไดรเวอร์เครือข่าย VirtIO ในระบบ",
+		"nic.job": "%s: ตามค่าที่ตั้งไว้ของเครื่องนี้", "nic.platform": "%s: แพลตฟอร์มไม่รับรุ่นที่ขอ ดูคำเตือน",
+		"a.virtionet.yes": "ไดรเวอร์เครือข่าย: ระบบมีไดรเวอร์เครือข่าย VirtIO การ์ดเครือข่ายของ VM ใหม่เป็น VirtIO", "a.virtionet.no": "ไดรเวอร์เครือข่าย: ระบบไม่มีไดรเวอร์เครือข่าย VirtIO การ์ดเครือข่ายของ VM ใหม่เป็น e1000",
+		"freeze": "หยุดเครื่องต้นทางชั่วคราวในรอบสุดท้าย", "shutdown": "เครื่องต้นทางตอน Cutover", "after.keep": "เปิดทำงานต่อ อยู่บนเครือข่าย", "after.disconnect": "ปิดการ์ดเครือข่าย เครื่องยังทำงานต่อ", "after.shutdown": "ปิดเครื่อง",
 		"start": "เปิด VM ใหม่หลัง Cutover", "keepmac": "ใช้ MAC address เดียวกับต้นทาง", "agent": "ลบ agent ออกจากเครื่องต้นทาง", "schedule": "คัดลอกตามรอบเวลา",
 		"yes": "ใช่", "no": "ไม่", "every": "ทุก %d นาที", "off": "ปิด", "num": "รอบที่", "started": "เริ่ม", "took": "ใช้เวลา", "kind": "ชนิด", "compared": "เทียบแล้ว",
 		"changed": "ที่เปลี่ยน", "wire": "ส่ง", "result": "ผล", "copy": "คัดลอก", "final": "รอบสุดท้าย", "ok": "สำเร็จ", "failed": "ล้มเหลว", "stopped": "ผู้ใช้สั่งหยุด",
@@ -561,6 +574,7 @@ ul{margin:4px 0 12px;padding-left:20px}pre{font:12px/1.45 ui-monospace,Menlo,Con
 {{if .M.Storage}}<tr><th>{{$.W.storage}}</th><td>{{.M.Storage}}</td></tr>{{end}}
 {{if .M.VMMACs}}<tr><th>{{$.W.macs}}</th><td>{{join .M.VMMACs}}</td></tr>{{end}}
 <tr><th>{{$.W.bus}}</th><td>{{.BusText}}</td></tr>
+{{if .NICText}}<tr><th>{{$.W.nic}}</th><td>{{.NICText}}</td></tr>{{end}}
 <tr><th>{{$.W.tools}}</th><td>{{.ToolsText}}</td></tr>
 </table>
 <h3>{{$.W.options}}</h3>
@@ -621,6 +635,7 @@ type reportView struct {
 	StateClass string
 	ToolsText  string
 	BusText    string
+	NICText    string // the network cards after the cutover, and why
 	Copies     []reportCopyView
 	Todo       []string
 	Adapt      []string // the adaptation's results as sentences
@@ -671,6 +686,9 @@ func reportViews(ms []*reportMachine, w map[string]string) []reportView {
 		v.BusText = w["notyet"]
 		if r.Bus != "" {
 			v.BusText = w[r.Bus]
+		}
+		if r.NIC != "" {
+			v.NICText = nicReportText(r.NIC, r.NICWhy, w)
 		}
 		for _, c := range r.Copies {
 			cv := reportCopyView{C: c, Kind: w["copy"], Result: w[c.Result]}
@@ -770,7 +788,7 @@ func renderReportCSV(ms []*reportMachine) ([]byte, error) {
 		"changed_bytes", "sent_bytes", "first_copy", "cutover_at", "cutover_seconds", "disk_after_cutover", "hci_tools", "warnings",
 		"verified_at", "verify_compared_bytes", "verify_repaired_bytes", "unreadable_bytes", "unreadable_accepted",
 		// Added at the end, so that a sheet built on the columns before keeps working.
-		"scp_pool", "scp_tenant", "scp_group", "scp_handover", "scp_handover_at", "network", "datastore"})
+		"scp_pool", "scp_tenant", "scp_group", "scp_handover", "scp_handover_at", "network", "datastore", "nic_after_cutover"})
 	ts := func(t time.Time) string {
 		if t.IsZero() {
 			return ""
@@ -786,7 +804,7 @@ func renderReportCSV(ms []*reportMachine) ([]byte, error) {
 		cw.Write(proto.CSVRow([]string{r.Name, r.Source, r.Platform, r.OS, r.State, r.VMName, r.VMID, r.Destination, fmt.Sprint(r.DiskBytes), fmt.Sprint(len(r.Copies)),
 			fmt.Sprint(int64(r.CopySeconds)), fmt.Sprint(r.Changed), fmt.Sprint(r.Wire), ts(r.FirstCopy), ts(r.CutoverAt), fmt.Sprint(int64(r.CutoverSecs)),
 			r.Bus, r.Tools, fmt.Sprint(len(r.Warnings)), ts(r.Verified), verifyNum(r, r.VerifyCompared), verifyNum(r, r.VerifyRepaired), unread, accepted,
-			r.Pool, r.Tenant, r.VMGroup, r.Handover, ts(r.HandoverAt), r.Network, r.Storage}))
+			r.Pool, r.Tenant, r.VMGroup, r.Handover, ts(r.HandoverAt), r.Network, r.Storage, r.NIC}))
 	}
 	cw.Flush()
 	return b.Bytes(), cw.Error()

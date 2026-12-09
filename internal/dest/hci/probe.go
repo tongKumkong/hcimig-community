@@ -341,7 +341,7 @@ func deep(rn *compat.Runner, d *driver, c *Client, st *storage, net *network, s 
 		spec := &dest.VMSpec{Name: name, OS: "linux", CPUs: 1, MemoryMB: 512, DiskMB: []int64{1024}, Firmware: "bios", DiskBus: "virtio"} // VirtIO, as the VMs of a migration are created
 		p := &plan{st: st, policy: c.policy(st.ID, d.p["storage_policy"]), net: net, iso: "none,media=cdrom"}
 		if net != nil {
-			spec.NICs = []dest.NICSpec{{Model: "e1000", Connect: false}}
+			spec.NICs = []dest.NICSpec{{Model: dest.CopyNICModel, Connect: false}} // as a migration creates its cards
 		}
 		var steps []string
 		defer func() {
@@ -401,6 +401,21 @@ func deep(rn *compat.Runner, d *driver, c *Client, st *storage, net *network, s 
 			return fmt.Errorf("editing it (the change a cutover makes for a Windows system: Windows guest type, IDE disk): %v", eerr)
 		}
 		steps = append(steps, "edited as for a Windows system (IDE)")
+		// The network card of a system without the VirtIO network driver:
+		// from the copy's VirtIO to e1000, the VM powered off (BootDisk,
+		// nicModels). Not a failure of the destination when refused: the
+		// cutover then says what to set by hand.
+		if net != nil {
+			if cfg, cerr := c.config(vm.ID); cerr == nil {
+				if cur, ok := cfg["net0"].(string); ok {
+					if eerr := c.edit(vm.ID, map[string]string{"net0": cardModel(cur, dest.FallbackNICModel), "use_vblk": "no"}); eerr != nil {
+						steps = append(steps, fmt.Sprintf("HCI did NOT change the network card from %s to %s (%v): a migrated system without the VirtIO network driver will need its cards set by hand", cardModelOf(cur), dest.FallbackNICModel, eerr))
+					} else {
+						steps = append(steps, fmt.Sprintf("network card changed from %s to %s (as for a system without the VirtIO network driver)", cardModelOf(cur), dest.FallbackNICModel))
+					}
+				}
+			}
+		}
 		if eerr := c.edit(vm.ID, map[string]string{"use_vblk": "yes", "ostype": copyOSType}); eerr != nil {
 			return fmt.Errorf("editing it (the change a cutover makes for a Linux system: Linux guest type, VirtIO disk): %v", eerr)
 		}

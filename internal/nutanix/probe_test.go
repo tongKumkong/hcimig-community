@@ -102,7 +102,7 @@ func TestProbeISCSI(t *testing.T) {
 		return d.DialContext(ctx, "tcp", ln.Addr().String())
 	}
 	_, c = probeDial(f, testPass, dial)
-	if c["iscsi"].Status != compat.Warn || !strings.Contains(c["iscsi"].Detail, "controller VM(s) 192.0.2.23 do not answer on port 3205") {
+	if c["iscsi"].Status != compat.Warn || !strings.Contains(c["iscsi"].Detail, "controller VM(s) 192.0.2.23 do not answer on port 3205") || !strings.Contains(c["iscsi"].Fix, "or put a collector on the cluster") {
 		t.Fatalf("blocked CVM: %+v", c["iscsi"])
 	}
 	blocked = ""

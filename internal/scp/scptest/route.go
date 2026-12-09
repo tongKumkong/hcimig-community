@@ -104,6 +104,34 @@ func (f *Fake) AddImage(name, pool string) string {
 	return id
 }
 
+// SetCores gives a VM other cores and memory, as a person does in SCP.
+func (f *Fake) SetCores(id string, cores int, memMB int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s := f.server(id); s != nil {
+		s["cores"], s["memory_mb"] = float64(cores), float64(memMB)
+	}
+}
+
+// Deleted lists the VMs deleted ("<id> force=<value>").
+func (f *Fake) Deleted() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.deleted...)
+}
+
+// ImageData is the file uploaded for the image with that name (nil: none).
+func (f *Fake) ImageData(name string) []byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, im := range f.images {
+		if im["name"] == name {
+			return f.imageData[fmt.Sprint(im["id"])]
+		}
+	}
+	return nil
+}
+
 // Record is a copy of the fake's record of a VM (nil: none).
 func (f *Fake) Record(id string) map[string]interface{} {
 	f.mu.Lock()
@@ -165,6 +193,10 @@ func (f *Fake) route(w http.ResponseWriter, r *http.Request, p string, parts []s
 			if im["id"] == parts[3] {
 				im["status"], im["size_mb"] = "active", float64(len(body))/(1<<20)
 				f.uploads++
+				if f.imageData == nil {
+					f.imageData = map[string][]byte{}
+				}
+				f.imageData[parts[3]] = body
 				f.reply(w, 200, 0, "", nil)
 				return true
 			}

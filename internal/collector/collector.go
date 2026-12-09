@@ -1,7 +1,8 @@
-// Package collector is the supervisor of a collector: a small VM at the
-// VMware site that runs the agentless VMware readers ("hcimig agent
-// --vsphere ...") next to vSphere, so that only changed, compressed blocks
-// cross a slow link to the HCI site.
+// Package collector is the supervisor of a collector: a small VM at a
+// VMware site, on a Nutanix AHV cluster or in a Sangfor SCP resource pool
+// that runs the agentless readers ("hcimig agent --vsphere ...",
+// "--nutanix ..." or "--scp ...") next to the platform, so that only
+// changed, compressed blocks cross a slow link to the HCI site.
 //
 // The manager sends "attach" (with the vSphere login) and "detach"; the
 // supervisor starts one child per VM, restarts it with a growing pause when
@@ -29,9 +30,14 @@ import (
 )
 
 // Attach is the manager's instruction to read one VM. URL and Thumbprint
-// are the vSphere connection exactly as the manager holds it. Kind selects
-// the reader: "" or "vsphere" (a collector at a VMware site, login needed),
-// "hyperv" (a Hyper-V host reading its own VMs: no login).
+// are the connection exactly as the manager holds it. Kind selects the
+// reader: "" or "vsphere" (a collector at a VMware site, login needed),
+// "nutanix" (a collector on a Nutanix AHV cluster: the Prism Element
+// address and login; an empty Thumbprint accepts the certificate as the
+// manager does), "scp" (a collector on a Sangfor SCP resource pool: the
+// SCP address, its keys or user and password, reading running VMs through
+// the platform's backup interface), "hyperv" (a Hyper-V host reading its
+// own VMs: no login).
 type Attach struct {
 	Kind       string `json:"kind,omitempty"`
 	Connection string `json:"connection"`
@@ -39,6 +45,11 @@ type Attach struct {
 	Thumbprint string `json:"thumbprint,omitempty"`
 	User       string `json:"user"`
 	Password   string `json:"password"`
+	// ServerName and Auth: for an SCP reader ("scp"), the name SCP's
+	// certificate is checked against and whether User and Password are an
+	// access key and secret key ("keys") or a user name and password.
+	ServerName string `json:"server_name,omitempty"`
+	Auth       string `json:"auth,omitempty"`
 	VM         string `json:"vm"`             // VM reference (or name)
 	Name       string `json:"name,omitempty"` // name the source is shown under
 	EnableCBT  bool   `json:"enable_cbt,omitempty"`
@@ -194,6 +205,17 @@ func (s *Supervisor) Attach(a Attach) error {
 		if a.VM == "" || a.URL == "" || a.User == "" || a.Password == "" {
 			return errors.New("attach needs the vSphere address, user, password and VM")
 		}
+	case "nutanix":
+		if a.VM == "" || a.URL == "" || a.User == "" || a.Password == "" {
+			return errors.New("attach needs the Prism address, user, password and VM")
+		}
+	case "scp":
+		if a.VM == "" || a.URL == "" || a.User == "" || a.Password == "" {
+			return errors.New("attach needs the SCP address, keys (or user and password) and VM")
+		}
+		if a.Auth != "" && a.Auth != "keys" && a.Auth != "password" {
+			return fmt.Errorf("attach: unknown SCP sign-in %q", a.Auth)
+		}
 	case "hyperv":
 		if a.VM == "" {
 			return errors.New("attach needs the VM")
@@ -327,6 +349,42 @@ func (s *Supervisor) Args(a Attach) []string {
 		}
 		return args
 	}
+	if a.Kind == "scp" {
+		// The same reader the manager starts for an SCP VM
+		// (scpKind.agentArgs), run next to the resource pool.
+		args := []string{"agent", "--scp", a.URL, "--vm", a.VM, "--scp-cred-stdin", "--manager", s.Manager, "--no-log-spool"}
+		if a.Thumbprint != "" {
+			args = append(args, "--scp-fingerprint", a.Thumbprint)
+		}
+		if a.ServerName != "" {
+			args = append(args, "--scp-server-name", a.ServerName)
+		}
+		if a.Name != "" {
+			args = append(args, "--name", a.Name)
+		}
+		if s.Self != "" {
+			args = append(args, "--via-collector", s.Self)
+		}
+		if a.EnableCBT {
+			args = append(args, "--enable-cbt")
+		}
+		return args
+	}
+	if a.Kind == "nutanix" {
+		// The same reader the manager starts for a Nutanix VM
+		// (nutanixKind.agentArgs), run next to the cluster.
+		args := []string{"agent", "--nutanix", a.URL, "--vm", a.VM, "--nutanix-cred-stdin", "--manager", s.Manager, "--no-log-spool"}
+		if a.Thumbprint != "" {
+			args = append(args, "--nutanix-thumbprint", a.Thumbprint)
+		}
+		if a.Name != "" {
+			args = append(args, "--name", a.Name)
+		}
+		if s.Self != "" {
+			args = append(args, "--via-collector", s.Self)
+		}
+		return args
+	}
 	args := []string{"agent", "--vsphere", a.URL, "--vm", a.VM, "--vsphere-cred-stdin", "--manager", s.Manager, "--no-log-spool"}
 	if a.Thumbprint != "" {
 		args = append(args, "--vsphere-thumbprint", a.Thumbprint)
@@ -349,7 +407,7 @@ func (s *Supervisor) Args(a Attach) []string {
 	return args
 }
 
-// childEnv is this process's environment without any vSphere login, plus
+// childEnv is this process's environment without any platform login, plus
 // the enrollment secret the child needs to join the manager.
 func (s *Supervisor) childEnv(enroll string) []string {
 	var env []string
@@ -359,7 +417,9 @@ func (s *Supervisor) childEnv(enroll string) []string {
 			k = kv[:i]
 		}
 		switch strings.ToUpper(k) {
-		case "VSPHERE_USER", "VSPHERE_PASS", "HCIMIG_VSPHERE_USER", "HCIMIG_VSPHERE_PASS", "HCIMIG_ENROLL", "HCIMIG_TOKEN", "HCIMIG_ADMIN_TOKEN":
+		case "VSPHERE_USER", "VSPHERE_PASS", "HCIMIG_VSPHERE_USER", "HCIMIG_VSPHERE_PASS",
+			"NUTANIX_USER", "NUTANIX_PASS", "HCIMIG_NUTANIX_USER", "HCIMIG_NUTANIX_PASS",
+			"SCP_ACCESS_KEY", "SCP_SECRET_KEY", "SCP_USER", "SCP_PASS", "HCIMIG_ENROLL", "HCIMIG_TOKEN", "HCIMIG_ADMIN_TOKEN":
 			continue
 		}
 		env = append(env, kv)
@@ -397,6 +457,18 @@ func (s *Supervisor) run(e *entry) {
 		spec := ChildSpec{Path: s.Exe, Args: s.Args(a), Env: s.childEnv(enroll), Stdin: []byte(a.User + "\n" + a.Password + "\n"), Label: "[" + label + "] "}
 		f := trace.F{"vm": a.VM, "connection": a.Connection, "name": a.Name, "vsphere": a.URL, "attempt": attempt + 1}
 		from := a.URL
+		if a.Kind == "nutanix" {
+			f = trace.F{"vm": a.VM, "connection": a.Connection, "name": a.Name, "kind": "nutanix", "prism": a.URL, "attempt": attempt + 1}
+		}
+		if a.Kind == "scp" {
+			// Three lines, as scpKind.agentArgs gives them.
+			auth := a.Auth
+			if auth == "" {
+				auth = "keys"
+			}
+			spec.Stdin = []byte(auth + "\n" + a.User + "\n" + a.Password + "\n")
+			f = trace.F{"vm": a.VM, "connection": a.Connection, "name": a.Name, "kind": "scp", "scp": a.URL, "attempt": attempt + 1}
+		}
 		if a.Kind == "hyperv" {
 			spec.Stdin, spec.StopViaStdin = nil, true
 			f = trace.F{"vm": a.VM, "connection": a.Connection, "name": a.Name, "kind": "hyperv", "attempt": attempt + 1}

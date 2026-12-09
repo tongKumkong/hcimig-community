@@ -278,3 +278,85 @@ func TestHypervAttachNeedsNoLogin(t *testing.T) {
 	}
 	s.Detach("", "")
 }
+
+// A collector on a Nutanix cluster starts the Nutanix reader with the
+// Prism login on its standard input, never on its command line.
+func TestNutanixAttachStartsNutanixReader(t *testing.T) {
+	fs := &fakeStarter{}
+	s, _, _ := newSup(t, fs)
+	s.Self = "hcimig-collector-ab12"
+	const nxPW = "Prism-Secret-pw-77"
+	if err := s.Attach(Attach{Kind: "nutanix", Connection: "ntnx", URL: "https://192.0.2.50:9440", User: "admin", VM: "uuid-1"}); err == nil {
+		t.Fatal("attach without a password accepted")
+	}
+	a := Attach{Kind: "nutanix", Connection: "ntnx", URL: "https://192.0.2.50:9440", Thumbprint: "ab12", User: "admin", Password: nxPW, VM: "0a1b2c3d-0000-4000-8000-000000000001", Name: "db01"}
+	if err := s.Attach(a); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "start", func() bool { st := s.Status(); return len(st.VMs) == 1 && st.VMs[0].Running })
+	sp := fs.specs[0]
+	want := "agent --nutanix https://192.0.2.50:9440 --vm 0a1b2c3d-0000-4000-8000-000000000001 --nutanix-cred-stdin --manager https://mgr:8443#sha256=ab --no-log-spool --nutanix-thumbprint ab12 --name db01 --via-collector hcimig-collector-ab12"
+	if strings.Join(sp.Args, " ") != want {
+		t.Fatalf("args %q", sp.Args)
+	}
+	if string(sp.Stdin) != "admin\n"+nxPW+"\n" || sp.StopViaStdin {
+		t.Fatalf("stdin %q stop-via-stdin %v", sp.Stdin, sp.StopViaStdin)
+	}
+	for _, x := range append(sp.Args, sp.Env...) {
+		if strings.Contains(x, nxPW) {
+			t.Fatalf("password in %q", x)
+		}
+	}
+	// No pin: the certificate is taken as the manager takes it.
+	a.Thumbprint, a.VM = "", "0a1b2c3d-0000-4000-8000-000000000002"
+	s.Attach(a)
+	waitFor(t, "second", func() bool { return fs.n() == 2 })
+	if strings.Contains(strings.Join(fs.specs[1].Args, " "), "thumbprint") {
+		t.Fatalf("args %q", fs.specs[1].Args)
+	}
+	s.Detach("", "")
+}
+
+func TestSCPAttachStartsSCPReader(t *testing.T) {
+	fs := &fakeStarter{}
+	s, _, _ := newSup(t, fs)
+	s.Self = "hcimig-collector-cd34"
+	const sk = "SCP-Secret-key-91"
+	if err := s.Attach(Attach{Kind: "scp", Connection: "scp", URL: "https://192.0.2.60", User: "AK1", VM: "srv-1"}); err == nil {
+		t.Fatal("attach without the secret key accepted")
+	}
+	if err := s.Attach(Attach{Kind: "scp", Connection: "scp", URL: "https://192.0.2.60", User: "AK1", Password: sk, VM: "srv-1", Auth: "token"}); err == nil {
+		t.Fatal("unknown sign-in accepted")
+	}
+	a := Attach{Kind: "scp", Connection: "scp", URL: "https://192.0.2.60", Thumbprint: "cd34", ServerName: "scp.example.com", Auth: "keys",
+		User: "AK1", Password: sk, VM: "6f1d2c7e-8a44-4f0b-9c1e-2b7a5d0e9f31", Name: "web01", EnableCBT: true}
+	if err := s.Attach(a); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "start", func() bool { st := s.Status(); return len(st.VMs) == 1 && st.VMs[0].Running })
+	sp := fs.specs[0]
+	want := "agent --scp https://192.0.2.60 --vm 6f1d2c7e-8a44-4f0b-9c1e-2b7a5d0e9f31 --scp-cred-stdin --manager https://mgr:8443#sha256=ab --no-log-spool --scp-fingerprint cd34 --scp-server-name scp.example.com --name web01 --via-collector hcimig-collector-cd34 --enable-cbt"
+	if strings.Join(sp.Args, " ") != want {
+		t.Fatalf("args %q", sp.Args)
+	}
+	if string(sp.Stdin) != "keys\nAK1\n"+sk+"\n" || sp.StopViaStdin {
+		t.Fatalf("stdin %q stop-via-stdin %v", sp.Stdin, sp.StopViaStdin)
+	}
+	for _, x := range append(sp.Args, sp.Env...) {
+		if strings.Contains(x, sk) {
+			t.Fatalf("secret key in %q", x)
+		}
+	}
+	// A user name and password; no pin, no server name, no change tracking.
+	b := Attach{Kind: "scp", Connection: "scp", URL: "https://192.0.2.60", Auth: "password", User: "admin", Password: sk, VM: "srv-2"}
+	s.Attach(b)
+	waitFor(t, "second", func() bool { return fs.n() == 2 })
+	got := strings.Join(fs.specs[1].Args, " ")
+	if strings.Contains(got, "fingerprint") || strings.Contains(got, "server-name") || strings.Contains(got, "cbt") {
+		t.Fatalf("args %q", got)
+	}
+	if string(fs.specs[1].Stdin) != "password\nadmin\n"+sk+"\n" {
+		t.Fatalf("stdin %q", fs.specs[1].Stdin)
+	}
+	s.Detach("", "")
+}

@@ -32,9 +32,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"path"
 	"io"
 	"os"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -935,6 +935,8 @@ func (d *Driver) BootDisk(vm *dest.VM, o dest.BootOptions) error {
 		}
 	}
 	d.sourceCores(ctx, vm, o.CPUs)
+	vm.NICModel, vm.NICNote = "", ""
+	d.nicModels(ctx, vm, o.NICModel)
 	d.sourceMACs(ctx, vm, o.MACs)
 	// The boot image carries a credential (the new VMs' key): the migrated
 	// system must never see it.
@@ -979,6 +981,55 @@ func (d *Driver) sourceCores(ctx context.Context, vm *dest.VM, want int) {
 		return
 	}
 	d.tl.Infof("VM %s set to %d core(s), the source's number (it had %d while the boot image copied)", vm.ID, want, dest.MinCopyCoresUEFI)
+}
+
+// nicModels gives the stopped VM's network cards the model the migrated
+// system gets (BootOptions.NICModel), each card otherwise as SCP has it
+// (address, network, connect state: Place sends back what SCP returned).
+// Read back. A refusal never stops the cutover; the record says what to set
+// by hand, as for the MAC addresses.
+func (d *Driver) nicModels(ctx context.Context, vm *dest.VM, model string) {
+	if model == "" {
+		return
+	}
+	s, err := d.server(ctx, vm)
+	was := ""
+	if err == nil {
+		cards := append([]scp.Card(nil), s.Cards...)
+		change := false
+		for i := range cards {
+			if m := strings.ToLower(cards[i].Model); m != "" && m != model {
+				cards[i].Model, was, change = model, m, true
+			}
+		}
+		vm.NICModel = model
+		if !change {
+			return
+		}
+		_, err = d.c.Place(ctx, vm.ID, "", cards)
+	}
+	if err != nil {
+		vm.NICModel = was
+		vm.NICNote = fmt.Sprintf("SCP did not change the network cards to %s (%v): they stay %s. Set the model of each card to %s in SCP (edit the VM, network card; keep its MAC address) before the system is used", model, err, orText(was, "as they are"), model)
+		d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("VM %s: %s", vm.ID, vm.NICNote), trace.F{"server": vm.ID, "nic_model": model, "error": err.Error()})
+		return
+	}
+	if s2, rerr := d.server(ctx, vm); rerr == nil {
+		var off []string
+		for _, c := range s2.Cards {
+			if m := strings.ToLower(c.Model); m != "" && m != model {
+				off = append(off, c.VIFID+" "+m)
+				vm.NICModel = m
+			}
+		}
+		if len(off) > 0 {
+			vm.NICNote = fmt.Sprintf("SCP kept network cards on another model than %s although it took the change (%s). Set the model of each card to %s in SCP (edit the VM, network card; keep its MAC address) before the system is used", model, strings.Join(off, ", "), model)
+			d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("VM %s: %s", vm.ID, vm.NICNote), trace.F{"server": vm.ID, "nic_model": model, "cards": off})
+			return
+		}
+	}
+	d.tl.Event(trace.Info, "boot.switch-to-disk", fmt.Sprintf("network cards of VM %s set to %s (they were %s while the boot image copied)", vm.ID, model, was),
+		trace.F{"server": vm.ID, "nic_model": model, "nic_model_was": was})
 }
 
 // sourceMACs gives the stopped VM's cards the source's addresses. A

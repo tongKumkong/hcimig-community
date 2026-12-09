@@ -166,6 +166,16 @@ func cutoverSteps(evs []trace.Event, pass int) []reportStep {
 	return kept
 }
 
+// nicReportText: the network cards' model after the cutover and why, in
+// the report's language.
+func nicReportText(model, why string, w map[string]string) string {
+	f := w["nic."+why]
+	if f == "" {
+		return model
+	}
+	return fmt.Sprintf(f, model)
+}
+
 // adaptText turns one result line of the adaptation ("virtio=yes (...)")
 // into a sentence in the report's language. A line it does not know is
 // shown as recorded.
@@ -180,6 +190,10 @@ func adaptText(l string, w map[string]string) string {
 		return w["a.virtio.yes"]
 	case head == "virtio=no":
 		return w["a.virtio.no"]
+	case head == "virtio_net=yes":
+		return w["a.virtionet.yes"]
+	case head == "virtio_net=no":
+		return w["a.virtionet.no"]
 	case head == "tools=scheduled":
 		return w["a.tools"]
 	case head == "network=scheduled":

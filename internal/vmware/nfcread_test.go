@@ -47,7 +47,7 @@ func (c *fakeNFCConn) Read(h, off uint64, buf []byte) error {
 	copy(buf, c.data[off:])
 	return nil
 }
-func (c *fakeNFCConn) Err() error                { c.f.mu.Lock(); defer c.f.mu.Unlock(); return c.dead }
+func (c *fakeNFCConn) Err() error               { c.f.mu.Lock(); defer c.f.mu.Unlock(); return c.dead }
 func (c *fakeNFCConn) CloseDisk(h uint64) error { return nil }
 func (c *fakeNFCConn) Close() error {
 	c.f.mu.Lock()

@@ -20,10 +20,11 @@ package manager
 // A failed step puts the old collector back (its VM, or a VM created again
 // from the old ISO, started again) and says what failed; the list of VMs is
 // never touched. Recreating the VM rather than changing the CD of the
-// existing one uses no vSphere call that has not run on a real ESXi.
+// existing one uses no vSphere call that has not run on a real ESXi. A
+// collector on a Nutanix cluster is updated the same way through Prism
+// (collectorsite.go): its ISO is an image named after its content.
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -36,7 +37,6 @@ import (
 	"time"
 
 	"hcimig/internal/trace"
-	"hcimig/internal/vmware"
 )
 
 // CollectorUpdate is a running or failed update of a collector.
@@ -232,8 +232,8 @@ func (m *Manager) updateCollector(c *Connection, interrupt bool) error {
 // updateCollectorAsk: interrupt (force) goes ahead over running copies;
 // wait keeps the update pending until they end (collectorask.go).
 func (m *Manager) updateCollectorAsk(c *Connection, interrupt, wait bool) (pending bool, err error) {
-	if c.Kind != "vsphere" {
-		return false, errors.New("only a collector at a VMware site can be updated")
+	if !collectorKind(c.Kind) {
+		return false, errors.New("only a collector at a VMware site or on a Nutanix cluster can be updated")
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -285,7 +285,7 @@ func (m *Manager) autoUpdateCollector(n *Node) {
 	}
 	for _, c := range m.Conns {
 		col := c.Collector
-		if c.Kind != "vsphere" || col == nil || col.NodeID != n.ID || col.State != "ready" || col.Update != nil ||
+		if !collectorKind(c.Kind) || col == nil || col.NodeID != n.ID || col.State != "ready" || col.Update != nil ||
 			c.password == "" || !m.outdated(col, n) || m.collectorBusy(col) != nil || time.Now().Before(col.updateAfter) || m.collectorKeep(col, false) != "" {
 			continue
 		}
@@ -364,11 +364,12 @@ func (m *Manager) runUpdate(c *Connection, col *Collector, u *CollectorUpdate) {
 		m.tr.Event(trace.Error, "collector.update", fmt.Sprintf("updating collector %s failed: %s", col.Name, why), f)
 		m.nudge()
 	}
+	con := siteConsole(c.Kind)
 	unchanged := func() string {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if col.VMRef == "" {
-			return "Nothing was changed in vSphere."
+			return "Nothing was changed in " + con + "."
 		}
 		return "Nothing was changed; the collector runs as before."
 	}
@@ -380,22 +381,21 @@ func (m *Manager) runUpdate(c *Connection, col *Collector, u *CollectorUpdate) {
 
 	// 1. The new ISO, next to the old one.
 	sp := m.tr.Step("collector.update.upload", ff(trace.F{"datastore": col.Datastore}))
-	cl, err := m.vsphere(cur)
+	cl, err := m.openSite(cur)
 	if err != nil {
 		sp.End(err)
-		failed("signing in to vSphere: " + err.Error() + ". " + unchanged())
+		failed("signing in to " + con + ": " + err.Error() + ". " + unchanged())
 		return
 	}
-	ps, err := cl.Places()
+	ok, err := cl.findPlace(col.Place)
 	if err != nil {
-		cl.Close()
+		cl.close()
 		sp.End(err)
 		failed("listing the hosts: " + err.Error() + ". " + unchanged())
 		return
 	}
-	p, ok := findPlace(ps, col.Place)
 	if !ok {
-		cl.Close()
+		cl.close()
 		err := fmt.Errorf("the host or cluster %s is not in vSphere any more", col.Place)
 		sp.End(err)
 		failed(err.Error() + ". Nothing was changed; remove the collector and put one there again.")
@@ -416,7 +416,7 @@ func (m *Manager) runUpdate(c *Connection, col *Collector, u *CollectorUpdate) {
 		}
 		m.mu.Unlock()
 		if err != nil {
-			cl.Close()
+			cl.close()
 			sp.End(err)
 			failed("a new join code is needed for a collector at another site: " + err.Error() + ". Nothing was changed.")
 			return
@@ -426,19 +426,19 @@ func (m *Manager) runUpdate(c *Connection, col *Collector, u *CollectorUpdate) {
 	}
 	iso, err := m.SiteISO(extra)
 	if err != nil {
-		cl.Close()
+		cl.close()
 		sp.End(fmt.Errorf("preparing the collector ISO: %v", err))
 		failed("preparing the collector ISO: " + err.Error() + ". " + unchanged())
 		return
 	}
-	newISO := collectorISOName(col.Name, iso, u.OldISO)
+	newISO := cl.isoName(col, iso, u.OldISO)
 	m.mu.Lock()
 	u.NewISO = newISO
 	m.save()
 	m.mu.Unlock()
 	sp.Set("bytes", len(iso))
-	sp.Set("path", "["+col.Datastore+"] "+newISO)
-	pr := &progressReader{r: bytes.NewReader(iso), size: int64(len(iso)), every: func(pct int) {
+	sp.Set("path", cl.isoShown(col, newISO))
+	every := func(pct int) {
 		m.mu.Lock()
 		u.Progress = pct
 		m.mu.Unlock()
@@ -446,10 +446,10 @@ func (m *Manager) runUpdate(c *Connection, col *Collector, u *CollectorUpdate) {
 		if pct%5 == 0 {
 			m.nudge()
 		}
-	}}
-	if err := sp.End(cl.Upload(p, col.Datastore, newISO, pr, int64(len(iso)))); err != nil {
+	}
+	if err := sp.End(cl.upload(col, newISO, iso, every)); err != nil {
 		m.updateDeleteISO(cl, col, newISO, "the partly uploaded new ISO")
-		cl.Close()
+		cl.close()
 		failed("uploading the new ISO: " + err.Error() + ". " + unchanged())
 		return
 	}
@@ -470,7 +470,7 @@ func (m *Manager) runUpdate(c *Connection, col *Collector, u *CollectorUpdate) {
 	m.mu.Unlock()
 	if why != "" {
 		m.updateDeleteISO(cl, col, newISO, "the new ISO of the update that was put off")
-		cl.Close()
+		cl.close()
 		m.tr.Event(trace.Info, "collector.update", fmt.Sprintf("the update of collector %s is put off: %s. The collector runs on as before; the update is tried again when nothing runs through it", col.Name, why),
 			ff(trace.F{"why": why}))
 		m.nudge()
@@ -478,7 +478,7 @@ func (m *Manager) runUpdate(c *Connection, col *Collector, u *CollectorUpdate) {
 	}
 	// 2b. The old VM goes (the name must be free for the new one).
 	if !step("remove") {
-		cl.Close()
+		cl.close()
 		return
 	}
 	m.mu.Lock()
@@ -486,10 +486,10 @@ func (m *Manager) runUpdate(c *Connection, col *Collector, u *CollectorUpdate) {
 	m.mu.Unlock()
 	if oldRef != "" {
 		sp = m.tr.Step("collector.update.remove", ff(trace.F{"vm_ref": oldRef}))
-		if err := sp.End(cl.RemoveCollector(oldRef)); err != nil {
+		if err := sp.End(cl.removeVM(oldRef)); err != nil {
 			note := m.updateRestartOld(cl, col, oldRef)
 			m.updateDeleteISO(cl, col, newISO, "the new ISO")
-			cl.Close()
+			cl.close()
 			failed("deleting the old collector VM: " + err.Error() + ". " + note)
 			return
 		}
@@ -498,20 +498,20 @@ func (m *Manager) runUpdate(c *Connection, col *Collector, u *CollectorUpdate) {
 		m.save()
 		m.mu.Unlock()
 	} else {
-		m.tr.Step("collector.update.remove", ff(nil)).Skip("the collector has no VM in vSphere (an earlier attempt deleted it)")
+		m.tr.Step("collector.update.remove", ff(nil)).Skip("the collector has no VM in " + con + " (an earlier attempt deleted it)")
 	}
 
 	// 3. The VM again, same name and settings, new ISO.
 	if !step("create") {
-		cl.Close()
+		cl.close()
 		return
 	}
-	sp = m.tr.Step("collector.update.create", ff(trace.F{"place": p.Name, "datastore": col.Datastore, "network": col.Network, "iso": newISO}))
-	ref, err := cl.CreateCollector(p, vmware.CollectorSpec{Name: col.Name, Datastore: col.Datastore, Network: col.Network, ISO: newISO})
+	sp = m.tr.Step("collector.update.create", ff(trace.F{"place": col.Place, "datastore": col.Datastore, "network": col.Network, "iso": newISO}))
+	ref, err := cl.create(col, newISO)
 	sp.Set("vm_ref", ref)
 	if err := sp.End(err); err != nil {
-		note := m.updateRecreateOld(cl, p, col, u, "")
-		cl.Close()
+		note := m.updateRecreateOld(cl, col, u, "")
+		cl.close()
 		failed("creating the new collector VM: " + err.Error() + ". " + note)
 		return
 	}
@@ -522,18 +522,18 @@ func (m *Manager) runUpdate(c *Connection, col *Collector, u *CollectorUpdate) {
 
 	// 4. Start it.
 	if !step("power-on") {
-		cl.Close()
+		cl.close()
 		return
 	}
 	sp = m.tr.Step("collector.update.power-on", ff(trace.F{"vm_ref": ref}))
-	if err := sp.End(cl.PowerOn(ref, 5*time.Minute)); err != nil {
-		note := m.updateRecreateOld(cl, p, col, u, ref)
-		cl.Close()
+	if err := sp.End(cl.powerOn(ref)); err != nil {
+		note := m.updateRecreateOld(cl, col, u, ref)
+		cl.close()
 		failed("starting the new collector VM: " + err.Error() + ". " + note)
 		return
 	}
 	poweredAt := time.Now()
-	cl.Close() // the wait can be longer than a vSphere session lives
+	cl.close() // the wait can be longer than a vSphere session lives
 
 	// 5. Wait until it reports in.
 	if !step("enroll") {
@@ -560,8 +560,8 @@ func (m *Manager) runUpdate(c *Connection, col *Collector, u *CollectorUpdate) {
 		now := time.Now()
 		if now.After(deadline) && !u.Late {
 			u.Late = true
-			u.Detail = fmt.Sprintf("The new collector VM %s was started %s ago but has not reported in. Open its console in vSphere: "+
-				"the screen there shows its network status and lets you set an address (key 2) or the manager's address (key 3).", col.Name, m.collectorWait.Round(time.Second))
+			u.Detail = fmt.Sprintf("The new collector VM %s was started %s ago but has not reported in. Open its console in %s: "+
+				"the screen there shows its network status and lets you set an address (key 2) or the manager's address (key 3).", col.Name, m.collectorWait.Round(time.Second), con)
 			m.save()
 			m.mu.Unlock()
 			sp.Event(trace.Warn, u.Detail, nil)
@@ -570,8 +570,8 @@ func (m *Manager) runUpdate(c *Connection, col *Collector, u *CollectorUpdate) {
 		}
 		if now.After(giveUp) {
 			u.State, u.Progress = "failed", 0
-			u.Detail = fmt.Sprintf("The new collector VM %s was started %s ago and has not reported in. Open its console in vSphere to see why; "+
-				"the old ISO %s is kept on the datastore.", col.Name, (4 * m.collectorWait).Round(time.Second), u.OldISO)
+			u.Detail = fmt.Sprintf("The new collector VM %s was started %s ago and has not reported in. Open its console in %s to see why; "+
+				"the old ISO %s is kept on the datastore.", col.Name, (4 * m.collectorWait).Round(time.Second), con, u.OldISO)
 			m.save()
 			m.mu.Unlock()
 			sp.End(errors.New("the new collector VM did not report in"))
@@ -607,10 +607,10 @@ func (m *Manager) runUpdate(c *Connection, col *Collector, u *CollectorUpdate) {
 	}
 	note := "no old ISO to delete"
 	if len(drop) > 0 {
-		cl, err := m.vsphere(cur)
+		cl, err := m.openSite(cur)
 		if err != nil {
 			m.tr.Step("collector.update.cleanup", ff(trace.F{"paths": drop})).Skip(
-				"cannot sign in to vSphere (" + err.Error() + "): the old ISO is left on the datastore " + col.Datastore + "; delete " + strings.Join(drop, ", ") + " there in vSphere")
+				"cannot sign in to " + con + " (" + err.Error() + "): the old ISO is left on the datastore " + col.Datastore + "; delete " + strings.Join(drop, ", ") + " there in " + con)
 			note = "the old ISO is left on the datastore"
 		} else {
 			for i, x := range drop {
@@ -622,7 +622,7 @@ func (m *Manager) runUpdate(c *Connection, col *Collector, u *CollectorUpdate) {
 					note = r
 				}
 			}
-			cl.Close()
+			cl.close()
 		}
 	}
 	if stale {
@@ -666,10 +666,10 @@ func collectorISOName(name string, iso []byte, old string) string {
 
 // updateRestartOld starts the old VM again after deleting it failed (it may
 // have been powered off). It returns what happened, for the card.
-func (m *Manager) updateRestartOld(cl *vmware.Client, col *Collector, ref string) string {
+func (m *Manager) updateRestartOld(cl collectorSite, col *Collector, ref string) string {
 	sp := m.tr.Step("collector.update.restore", trace.F{"collector": col.Name, "vm_ref": ref, "how": "start the old VM again"})
-	if err := sp.End(cl.PowerOn(ref, 5*time.Minute)); err != nil {
-		return "The old collector VM could not be started again either (" + err.Error() + "); start it in vSphere."
+	if err := sp.End(cl.powerOn(ref)); err != nil {
+		return "The old collector VM could not be started again either (" + err.Error() + "); start it in " + cl.console() + "."
 	}
 	return "The old collector runs again."
 }
@@ -677,36 +677,36 @@ func (m *Manager) updateRestartOld(cl *vmware.Client, col *Collector, ref string
 // updateRecreateOld puts the old collector back after the new VM could not
 // be created or started: the new VM (newRef, if any) is deleted and a VM is
 // created again from the old ISO and started. m.mu not held.
-func (m *Manager) updateRecreateOld(cl *vmware.Client, p vmware.Place, col *Collector, u *CollectorUpdate, newRef string) string {
+func (m *Manager) updateRecreateOld(cl collectorSite, col *Collector, u *CollectorUpdate, newRef string) string {
 	iso := u.OldISO
 	if iso == "" {
 		iso = u.NewISO // nothing older to go back to
 	}
 	sp := m.tr.Step("collector.update.restore", trace.F{"collector": col.Name, "iso": iso, "new_vm_ref": newRef, "how": "create the VM again from the old ISO"})
 	if newRef != "" {
-		if err := cl.RemoveCollector(newRef); err != nil {
+		if err := cl.removeVM(newRef); err != nil {
 			sp.End(fmt.Errorf("deleting the new VM: %v", err))
-			return "The new VM " + col.Name + " is left in vSphere and could not be deleted (" + err.Error() + "); try again."
+			return "The new VM " + col.Name + " is left in " + cl.console() + " and could not be deleted (" + err.Error() + "); try again."
 		}
 		m.mu.Lock()
 		col.VMRef = ""
 		m.save()
 		m.mu.Unlock()
 	}
-	ref, err := cl.CreateCollector(p, vmware.CollectorSpec{Name: col.Name, Datastore: col.Datastore, Network: col.Network, ISO: iso})
+	ref, err := cl.create(col, iso)
 	if err == nil {
 		m.mu.Lock()
 		col.VMRef, col.ISO = ref, iso
 		m.save()
 		m.mu.Unlock()
-		err = cl.PowerOn(ref, 5*time.Minute)
+		err = cl.powerOn(ref)
 	}
 	sp.Set("vm_ref", ref)
 	if sp.End(err) != nil {
 		if ref == "" {
 			return "The collector could not be created again from the old ISO either (" + err.Error() + "): it is not running. Try again."
 		}
-		return "The collector was created again from the old ISO but could not be started (" + err.Error() + "); start it in vSphere or try again."
+		return "The collector was created again from the old ISO but could not be started (" + err.Error() + "); start it in " + cl.console() + " or try again."
 	}
 	if iso != u.NewISO && u.NewISO != "" {
 		m.updateDeleteISO(cl, col, u.NewISO, "the new ISO")
@@ -716,14 +716,14 @@ func (m *Manager) updateRecreateOld(cl *vmware.Client, p vmware.Place, col *Coll
 
 // updateDeleteISO deletes one ISO of the collector (never its folder while
 // another ISO is in it). A failure is a warning. It returns what happened.
-func (m *Manager) updateDeleteISO(cl *vmware.Client, col *Collector, rel, what string) string {
-	path := "[" + col.Datastore + "] " + rel
+func (m *Manager) updateDeleteISO(cl collectorSite, col *Collector, rel, what string) string {
+	path := cl.isoShown(col, rel)
 	sp := m.tr.Step("collector.update.cleanup", trace.F{"collector": col.Name, "path": path, "what": what})
-	res, err := cl.DeleteCollectorISO(col.Datastore, rel)
+	res, err := cl.deleteISO(col, rel)
 	sp.Set("iso", res.ISO)
 	sp.Set("folder", res.Folder)
 	if err != nil {
-		sp.Event(trace.Warn, what+" could not be deleted: "+err.Error()+"; delete "+path+" in vSphere", nil)
+		sp.Event(trace.Warn, what+" could not be deleted: "+err.Error()+"; delete "+path+" in "+cl.console(), nil)
 		sp.EndMsg(nil, what+" left on the datastore")
 		return what + " " + path + " could not be deleted: " + err.Error()
 	}
@@ -738,7 +738,7 @@ func (m *Manager) updateDeleteISO(cl *vmware.Client, col *Collector, rel, what s
 // updateView is the collector's update for the console, nil when there is
 // nothing to say. m.mu held.
 func (m *Manager) updateView(c *Connection, col *Collector, n *Node) map[string]interface{} {
-	if c.Kind != "vsphere" {
+	if !collectorKind(c.Kind) {
 		return nil
 	}
 	auto := !m.Options.NoCollectorAutoUpdate

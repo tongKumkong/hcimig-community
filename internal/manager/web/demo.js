@@ -419,6 +419,15 @@
     var esx = conn.indexOf('esxi') === 0;
     var ds = function (n, t, g) { return { name: n, type: t, free_bytes: g * GB }; };
     var net = function (n, v, d) { return { name: n, vms: v, distributed: !!d }; };
+    var nc = this.conns && this.conns[conn];
+    // A Nutanix cluster: one place, its storage containers and AHV networks.
+    if (nc && nc.kind === 'nutanix') return { default_place: 'PE-BKK-01', places: [{ name: 'PE-BKK-01', datacenter: '', cluster: true,
+      datastores: [ds('default-container', 'container', 3100), ds('images', 'container', 820)], networks: [net('vlan20-servers', 27), net('vlan10-mgmt', 4)], default_datastore: 'default-container', default_network: 'vlan20-servers' }] };
+    // An SCP: its HCI resource pools, their datastores and the admin
+    // project's classic networks there.
+    if (nc && nc.kind === 'scp') return { default_place: 'HCI-Bangkok', places: [
+      { name: 'HCI-Bangkok', datacenter: '', cluster: true, datastores: [ds('vs-asan-1', 'vs', 2140), ds('SAN-LUN', 'iscsi', 900)], networks: [net('migration-copy', 0), net('management', 0)], default_datastore: 'vs-asan-1', default_network: 'migration-copy' },
+      { name: 'HCI-Old', datacenter: '', cluster: true, datastores: [ds('vs-asan-old', 'vs', 610)], networks: [net('management', 0)], default_datastore: 'vs-asan-old', default_network: 'management' }] };
     if (esx) return { default_place: 'esxi-cnx.lab.local', places: [{ name: 'esxi-cnx.lab.local', datacenter: 'ha-datacenter', cluster: false,
       datastores: [ds('datastore1', 'VMFS', 812), ds('local-ssd', 'VMFS', 140)], networks: [net('Mgmt', 2), net('VM Network', 14)], default_datastore: 'datastore1', default_network: 'VM Network' }] };
     return { default_place: 'Cluster-BKK', places: [
@@ -519,7 +528,7 @@
   W.spec = function (n, name, keepMac) {
     var m = n.machine;
     return { name: name, cpus: m.cpus, memory_mb: m.memory_mb, firmware: m.firmware, disk_mb: m.disks.map(function (d) { return Math.ceil(d.size / MB); }), disk_bus: 'virtio',
-      nics: m.nics.map(function (x) { return { mac: keepMac ? x.mac : '', model: 'e1000', connect: true }; }), os: m.os };
+      nics: m.nics.map(function (x) { return { mac: keepMac ? x.mac : '', model: 'virtio', connect: true }; }), os: m.os };
   };
   W.preflight = function (m) {
     var w = [];
@@ -549,7 +558,7 @@
     if (o.state !== 'new' && !(o.state === 'failed' && o.noVm)) {
       j.vm = { id: 'vm-' + (4000 + this.seq), name: j.name, macs: this.dests[j.destination] && this.dests[j.destination].driver === 'hci' ? ['fe:fc:fe:' + (this.seq % 89 + 10) + ':00:01'] : [] };
       j.made = this.madeWith(j, t0 + 60000);
-      if (this.isManual(j)) this.jobLog(j, t0 + 60000, 'manual destination. Create a VM named "' + j.name + '" with ' + j.spec.cpus + ' CPU, ' + j.spec.memory_mb + ' MB memory, ' + j.spec.firmware.toUpperCase() + ' firmware, disks ' + j.spec.disk_mb.map(function (x) { return Math.round(x / 1024) + ' GB'; }).join(', ') + ' on IDE, network card e1000; start it from hcimig-site.iso');
+      if (this.isManual(j)) this.jobLog(j, t0 + 60000, 'manual destination. Create a VM named "' + j.name + '" with ' + j.spec.cpus + ' CPU, ' + j.spec.memory_mb + ' MB memory, ' + j.spec.firmware.toUpperCase() + ' firmware, disks ' + j.spec.disk_mb.map(function (x) { return Math.round(x / 1024) + ' GB'; }).join(', ') + ' on VirtIO, network card virtio; start it from hcimig-site.iso');
       else this.jobLog(j, t0 + 60000, 'VM "' + j.name + '" created on ' + j.destination + ' and booted from the hcimig ISO');
     }
     var needRcv = ['ready', 'syncing', 'synced', 'cutover', 'done'].indexOf(o.state) >= 0 || (o.state === 'failed' && !o.noVm && !o.noRcv);
@@ -586,6 +595,9 @@
       // What ran the boot image in the new VM stopped at the switch to its
       // own disk: it is not "online" any more (as the manager has it).
       if (this.nodes[j.receiver]) { this.nodes[j.receiver].online = false; this.nodes[j.receiver].last_seen = iso(this.now - (o.doneMin || 600) * 60000); }
+      // The cards the system got (the manager's nic_after): VirtIO where the
+      // adaptation found the driver, e1000 for the odd old system.
+      if (!this.isManual(j)) { var oldOS = /2003|XP|CentOS 5|RHEL 5/i.test(j.spec && j.spec.os || ''); j.nic_after = oldOS ? 'e1000' : 'virtio'; j.nic_why = oldOS ? 'no-driver' : 'driver'; }
       j.detail = this.isManual(j) ? 'Remove the hcimig ISO from the VM\'s CD drive, set it to boot from disk 1 and start it. Then install the Sangfor tools.' : 'the new VM boots from its own disk';
       this.jobLog(j, this.now - (o.doneMin || 600) * 60000, 'CUTOVER complete: VM "' + j.name + '" now boots from disk 1 (started: ' + j.start_destination + ')');
       // Guest tools as the platform reports them (round 11 J): no deadline.
@@ -662,7 +674,7 @@
           ev(at + 2200, 'manager', 0, 'provision.create', 'start', 'info', 'creating VM "' + j.name + '"');
           api(at + 2500, '/vapi/extjs/cluster/qemu/create', 200, 310, { method: 'POST', params: 'name ostype cores sockets memory boot bootdisk uefi_bios ide0 net0' });
           api(at + 9000, '/vapi/json/log/process', 200, 35, { upid: upid, state: 'done' });
-          ev(at + 9100, 'manager', 0, 'provision.create', 'ok', 'info', 'VM created', { dur: 6900, f: { vmid: vmid, upid: upid, name: j.name, cores: j.spec.cpus, memory: j.spec.memory_mb, uefi_bios: j.spec.firmware === 'uefi' ? 1 : 0, disks_gb: (j.spec.disk_mb || []).map(function (x) { return Math.ceil(x / 1024); }).join(','), bus: 'ide', nic: 'e1000' } });
+          ev(at + 9100, 'manager', 0, 'provision.create', 'ok', 'info', 'VM created', { dur: 6900, f: { vmid: vmid, upid: upid, name: j.name, cores: j.spec.cpus, memory: j.spec.memory_mb, uefi_bios: j.spec.firmware === 'uefi' ? 1 : 0, disks_gb: (j.spec.disk_mb || []).map(function (x) { return Math.ceil(x / 1024); }).join(','), bus: 'virtio', nic: 'virtio' } });
           if (failedStep === 'provision.attach-iso') {
             ev(at + 9300, 'manager', 0, 'provision.attach-iso', 'fail', 'error', 'attaching the boot image failed', { dur: 200, err: 'ISO "hcimig-site.iso" is not in the image library', f: { vmid: vmid, iso: 'hcimig-site.iso' } });
           } else {
@@ -1939,7 +1951,7 @@
       j.state = 'done'; j.detail = 'Remove the hcimig ISO from the VM\'s CD drive, set it to boot from disk 1 and start it. Then install the Sangfor tools.';
       this.jobLog(j, Date.now(), 'CUTOVER complete. ' + j.detail);
     } else {
-      j.state = 'done'; j.detail = 'the new VM boots from its own disk';
+      j.state = 'done'; j.detail = 'the new VM boots from its own disk'; j.nic_after = 'virtio'; j.nic_why = 'driver';
       this.jobLog(j, Date.now(), 'CUTOVER complete: VM "' + j.name + '" now boots from disk 1 (started: ' + j.start_destination + ')');
     }
   };

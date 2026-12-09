@@ -93,8 +93,11 @@ with a key sets it; `0` goes back to the default.
 
 ### A connection's collector
 
-`collector` in a vSphere connection has `place`, `datastore`, `network`,
-`vm_ref` and the `ips` it reports. Capability `collector.where` adds
+`collector` in a vSphere, Nutanix AHV or Sangfor SCP connection has
+`place`, `datastore`, `network`, `vm_ref` and the `ips` it reports (on
+Nutanix: the cluster, the storage container, the AHV network; on SCP: the
+resource pool, its datastore, the admin project's classic network or
+"Edge/port group", and SCP's id of the VM). Capability `collector.where` adds
 `address` (`{"ip", "gw", "dns"}`, only when it was given an address by
 hand; without it the collector asks DHCP) and `remote: true` for a
 collector at another site.
@@ -1193,9 +1196,14 @@ the VM runs).
 - `verified`, `verify`: when SCP was last asked whether the started VM
   runs, and its answer (`running`, or what SCP said instead); set by the
   start at the cutover and by `start-vm`.
-- **Network card model**: hcimig creates the new VM's cards on HCI as
-  **`e1000`** (works in every guest, also before VirtIO drivers are in).
-  The hand-over never changes the model: `scp.place` sends each card back
+- **Network card model**: hcimig creates the new VM's cards as
+  **`virtio`** while the boot image copies, and at the cutover sets them to
+  `virtio` when the adaptation found the VirtIO network driver in the
+  system, else **`e1000`** (works in every guest); the job's `nic_model`
+  (`virtio`, `e1000` or `rtl8139`; anything else is refused) sets both. The
+  job says what the cards became: `nic_after` (the model) and `nic_why`
+  (`driver`, `no-driver`, `job`, or `platform` when the platform did not take
+  the model asked for). The hand-over never changes the model: `scp.place` sends each card back
   with every field SCP returned for it (model, jumbo frames and anything
   else) except its network (VPC/subnet or switch, fixed address), so a
   place changes nothing nobody asked for. Change the model on HCI or in

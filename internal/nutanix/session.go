@@ -317,7 +317,7 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 	route := ""
 	if o.NoISCSI {
 		route = "the image download (iSCSI turned off for this reader)"
-	} else if vd, err := s.openVG(sctx, o, v, snap, snapDisks, m.Disks); err == nil {
+	} else if vd, err := s.openVGTries(sctx, o, v, snap, snapDisks, m.Disks); err == nil {
 		disks = vd
 		route = fmt.Sprintf("iSCSI from a temporary volume group (Data Services IP %s)", c.about.DataServices)
 	} else {

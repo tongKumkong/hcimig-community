@@ -56,6 +56,9 @@ func checkJobParams(p map[string]string) error {
 		if k == "firmware" && p[k] != "bios" && p[k] != "uefi" {
 			return fmt.Errorf("a job's setting %q is bios or uefi (for a source that is a disk image file, where the firmware is only read off the partition table), not %q", k, p[k])
 		}
+		if k == "nic_model" && p[k] != "virtio" && p[k] != "e1000" && p[k] != "rtl8139" {
+			return fmt.Errorf("a job's setting %q is virtio, e1000 or rtl8139 (the model of the new VM's network cards, while it copies and after the cutover), not %q; without it the cards are VirtIO while the VM copies and, after the cutover, VirtIO when the migrated system carries the driver, else e1000", k, p[k])
+		}
 		if jobParamKeys[k] {
 			continue
 		}

@@ -349,6 +349,9 @@ func (m *Manager) notices() []Notice {
 			Text:   "Install commands copied before this update stop working on " + d + ". Machines already added are not affected; for new ones copy the command again from Add a machine.",
 			TextTH: "คำสั่งติดตั้งที่คัดลอกไว้ก่อนการอัปเดตนี้จะใช้ไม่ได้ตั้งแต่ " + d + " เครื่องที่เพิ่มไว้แล้วไม่ได้รับผลกระทบ สำหรับเครื่องใหม่ให้คัดลอกคำสั่งอีกครั้งจาก Add a machine"})
 	}
+	if n := nicNotice(m.slowNIC); n != nil {
+		out = append(out, *n)
+	}
 	return out
 }
 

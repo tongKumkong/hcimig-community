@@ -1073,6 +1073,69 @@ BOOT_FILES() {
 }
 
 # BEGIN nics ------------------------------------------------------------------
+# Can this system use a VirtIO network card? The new VM has VirtIO cards
+# while the boot image copies (the image always has the driver); at the
+# switch to its own disk the platform gives it VirtIO cards only when this
+# says yes, else e1000, which every system of the last twenty years knows.
+# A Linux needs virtio_net and virtio_pci for every kernel it may start,
+# built in or as a module; unlike the disk driver they need not be in the
+# ramdisk (the card is brought up after the root file system is mounted).
+# The kernels: those with a kernel image or a ramdisk under /boot; when
+# /boot names none, every module tree with a modules.dep.
+VIRTIO_NET_OK=0; VIRTIO_NET_WHY=""
+check_virtio_net() {
+  local d k n=0 m f miss="" list="" kerns
+  VIRTIO_NET_OK=0; VIRTIO_NET_WHY=""
+  for d in "$R"/lib/modules/*/; do
+    [ -e "${d}modules.dep" ] || continue
+    k=$(basename "$d")
+    for f in vmlinuz-"$k" vmlinux-"$k" initrd.img-"$k" initramfs-"$k".img initrd-"$k" initrd-"$k".img; do
+      [ -e "$R/boot/$f" ] && { list="$list $k"; break; }
+    done
+  done
+  kerns=$list
+  if [ -z "$kerns" ]; then
+    for d in "$R"/lib/modules/*/; do [ -e "${d}modules.dep" ] && kerns="$kerns $(basename "$d")"; done
+  fi
+  for k in $kerns; do
+    n=$((n+1)); d="$R/lib/modules/$k"
+    for m in virtio_net virtio_pci; do
+      grep -qs "/$m\.ko" "$d/modules.builtin" && continue
+      [ -n "$(find "$d" -name "$m.ko*" -print -quit 2>/dev/null)" ] && continue
+      miss="$miss $k:$m"
+    done
+  done
+  if [ "$n" = 0 ]; then
+    VIRTIO_NET_WHY="no kernel with its modules was found"
+  elif [ -n "$miss" ]; then
+    VIRTIO_NET_WHY="a kernel lacks the VirtIO network driver (${miss# })"
+  else
+    VIRTIO_NET_OK=1; VIRTIO_NET_WHY="all $n kernel(s) carry virtio_net"
+  fi
+  fact nics virtio_net "$([ "$VIRTIO_NET_OK" = 1 ] && echo yes || echo no): $VIRTIO_NET_WHY"
+}
+
+# nic_final_model: the card model this system meets at its first start.
+# The option nic_model: "asis" (hcimig does not switch the card: a VM a
+# person made, a physical machine), a model the job asked for, or nothing
+# (the platform gets VirtIO when check_virtio_net said yes, else e1000).
+nic_final_model() {
+  case "$(opt nic_model "")" in
+    asis) echo "" ;;
+    virtio) echo virtio ;; e1000) echo e1000 ;; rtl8139) echo rtl8139 ;;
+    *) [ "$VIRTIO_NET_OK" = 1 ] && echo virtio || echo e1000 ;;
+  esac
+}
+# nic_model_ids MODEL: the PCI ids the platform's card of that model has
+# (vendor device subvendor subdevice; QEMU's, as Sangfor HCI shows them).
+nic_model_ids() {
+  case "$1" in
+    virtio)  echo "1af4 1000 1af4 0001" ;;
+    e1000)   echo "8086 100e 1af4 1100" ;;
+    rtl8139) echo "10ec 8139 1af4 1100" ;;
+  esac
+}
+
 # The network cards of this VM, in hardware order (one MAC address a line).
 # HCIMIG_LOCAL_MACS replaces the list in tests.
 local_macs() {
@@ -1290,7 +1353,7 @@ guest_driver_for() {
 
 NICS_SKIP=; NICS_DONE=
 fix_nics() {
-  local n i name old new rules="$R/etc/udev/rules.d/70-hcimig-net.rules" body="" nics pinned="" moved=0 rule=write drv cur ids f
+  local n i name old new rules="$R/etc/udev/rules.d/70-hcimig-net.rules" body="" nics pinned="" moved=0 rule=write drv cur ids f fm fids
   NICS_SKIP=; NICS_DONE="interface names pinned to the new MAC addresses"
   local gnames cold; gnames=$(guest_nic_names | tr '\n' ' ')
   cold=$(jq -r '.machine.boot_image // false' "$JOB")
@@ -1400,6 +1463,14 @@ fix_nics() {
       # has that address yet: the card in the same place is the one.)
       ids=$(local_nic_id "$new"); drv=
       [ -n "$ids" ] || ids=$(local_nic_id "$(local_macs | sed -n "$((i+1))p")")
+      # The card this system meets is the model the platform gives it at
+      # the switch to its own disk, which may not be the one it copies
+      # with (VirtIO while copying, e1000 for a system without the driver).
+      fm=$(nic_final_model)
+      if [ -n "$fm" ] && [ -n "$ids" ]; then
+        set -- $ids; fids=$(nic_model_ids "$fm")
+        [ "$(printf '%s %s' "$1" "$2" | tr A-F a-f)" = "$(echo "$fids" | cut -d' ' -f1-2)" ] || ids=$fids
+      fi
       [ -n "$ids" ] && drv=$(guest_driver_for $ids)
       kudzu_nic "$name" "$old" "$new" "$ids" "$drv"
       for f in "$R/etc/modules.conf" "$R/etc/modprobe.conf"; do
@@ -1605,6 +1676,8 @@ fix_linux_root() { # device [mount options]
   check_virtio
   # One fixed line the manager looks for (it only gets this script's log).
   if [ "$VIRTIO_OK" = 1 ]; then log "RESULT virtio=yes (the guest can start from a VirtIO disk)"; else log "RESULT virtio=no (the disk stays on IDE)"; fi
+  check_virtio_net
+  if [ "$VIRTIO_NET_OK" = 1 ]; then log "RESULT virtio_net=yes ($VIRTIO_NET_WHY)"; else log "RESULT virtio_net=no ($VIRTIO_NET_WHY; the network cards stay e1000)"; fi
   mark nics start
   fix_nics
   nic_linkdelay
@@ -1772,6 +1845,69 @@ win_virtio() {
   WIN_VIRTIO=injected
   log "Windows: VirtIO disk driver (viostor, $folder/$arch) copied from the tools image and registered as a boot driver"
   fact registry virtio "driver injected from the tools image ($folder/$arch)"
+}
+
+# win_virtio_net ROOT SYSTEMHIVE CS: can this Windows use a VirtIO network
+# card (netkvm)? The new VM has VirtIO cards while the boot image copies;
+# at the switch to its own disk the platform gives it VirtIO cards only
+# when this says yes, else e1000 (Windows has a driver of its own for it).
+# Sets WIN_NETKVM to:
+#   present  the driver is installed in the system (netkvm.sys and its
+#            service: the platform's tools were installed before);
+#   staged   the driver package for this Windows version is in
+#            %SystemRoot%\Drivers\hcimig-virtio\netkvm (copied by win_virtio,
+#            or here from the tools image) and the one-time first-start
+#            script installs it with pnputil before it gives back the fixed
+#            network settings (NETKVM_SCHEDULED; Windows also finds it there
+#            by itself, DevicePath). Never on a Windows before Vista /
+#            Server 2008: no pnputil there, and the platform's drivers are
+#            not installed unattended on it (see tools_firstboot_windows);
+#   ""       no: WIN_NETKVM_WHY says why; the cards become e1000.
+WIN_NETKVM=""; WIN_NETKVM_WHY=""; NETKVM_SCHEDULED=""
+win_virtio_net() {
+  local root=$1 hive=$2 cs=$3 win drv sw ver="" bld="" arch=x86 ddb=0 folder tools src dst
+  WIN_NETKVM=""; WIN_NETKVM_WHY=""; NETKVM_SCHEDULED=""
+  win=$(ci "$root" Windows) || win=$(ci "$root" WINNT) || { WIN_NETKVM_WHY="no Windows folder"; return; }
+  drv=$(ci "$win" System32 drivers) || { WIN_NETKVM_WHY="no System32\\drivers folder"; return; }
+  if ci "$drv" netkvm.sys >/dev/null && hivexget "$hive" "\\$cs\\Services\\netkvm" Start >/dev/null 2>&1; then
+    WIN_NETKVM=present
+    log "Windows: the VirtIO network driver (netkvm) is already installed in this system"
+    fact registry virtio_net "driver already in the system"
+    return
+  fi
+  sw=$(ci "$(dirname "$hive")" SOFTWARE) && {
+    ver=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' CurrentVersion 2>/dev/null | tr -d '\r' | head -1)
+    bld=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber 2>/dev/null | tr -dc '0-9')
+    hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' CurrentMajorVersionNumber >/dev/null 2>&1 && ver=10.0
+  }
+  case "$ver" in 5.*) bld=${bld:-2600} ;; esac
+  if [ -n "$bld" ] && [ "$bld" -lt 6000 ]; then
+    WIN_NETKVM_WHY="Windows older than Vista / Server 2008 (build $bld): hcimig does not install network drivers there"
+    return
+  fi
+  hivexsh "$hive" <<<'cd \DriverDatabase' >/dev/null 2>&1 && ddb=1
+  ci "$root" Windows SysWOW64 >/dev/null && arch=amd64
+  folder=$(win_driver_folder "$ddb" "$ver")
+  dst="$win/Drivers/hcimig-virtio/netkvm"
+  if ! ci "$dst" netkvm.inf >/dev/null 2>&1; then
+    tools=$(tools_dir)
+    src=""
+    [ -n "$tools" ] && [ -n "$folder" ] && src=$(ci "$tools" netkvm "$folder" "$arch")
+    if [ -z "$src" ] || ! ci "$src" netkvm.inf >/dev/null || ! ci "$src" netkvm.sys >/dev/null; then
+      if [ -z "$tools" ]; then
+        WIN_NETKVM_WHY="no VirtIO network driver in this Windows and no tools image in a CD drive of this VM"
+      else
+        WIN_NETKVM_WHY="the tools image has no VirtIO network driver for this Windows (version ${ver:-unknown}, $arch)"
+      fi
+      return
+    fi
+    mkdir -p "$dst" && cp -f "$src"/* "$dst/" 2>/dev/null
+    ci "$dst" netkvm.inf >/dev/null 2>&1 || { WIN_NETKVM_WHY="could not copy the VirtIO network driver into the system"; return; }
+    log "Windows: VirtIO network driver package (netkvm, $folder/$arch) copied from the tools image"
+  fi
+  WIN_NETKVM=staged; NETKVM_SCHEDULED=1
+  log "Windows: the VirtIO network driver (netkvm) is installed at the first start, before the network settings are given back"
+  fact registry virtio_net "driver package in the system, installed at the first start"
 }
 
 # win_device_path SOFTWAREHIVE: let Windows find the copied driver packages.
@@ -2855,7 +2991,7 @@ FIRSTBOOT_PLACED=""
 firstboot_windows() {
   local root=$1 cs=$2 reg=$3 win fb K='HKEY_LOCAL_MACHINE\SYSTEM'
   FIRSTBOOT_PLACED=""
-  [ -n "$TOOLS_SCHEDULED$NET_SCHEDULED${HW_SCHEDULED:-}${VSS_SCHEDULED:-}${DISKS_SCHEDULED:-}" ] || return 0
+  [ -n "$TOOLS_SCHEDULED$NET_SCHEDULED${NETKVM_SCHEDULED:-}${HW_SCHEDULED:-}${VSS_SCHEDULED:-}${DISKS_SCHEDULED:-}" ] || return 0
   win=$(ci "$root" Windows) || win=$(ci "$root" WINNT) || return 0
   fb="$win/Temp/hcimig-firstboot"
   mkdir -p "$fb" || { warn "first start: could not create the folder for the one-time script${DISKS_SCHEDULED:+; the new-disk policy of this Windows stays \"online\" (set it back with diskpart, command san)}"; return 0; }
@@ -2867,7 +3003,7 @@ firstboot_windows() {
       'setlocal'
     if [ "$TOOLS_SCHEDULED" = windows ]; then
       printf '%s\r\n' 'set LOG=%SystemRoot%\Temp\hcimig-vmtools.log' 'set RES=%SystemRoot%\Temp\VMOptimizationToolsInstallResult'
-    elif [ -n "$NET_SCHEDULED" ]; then
+    elif [ -n "$NET_SCHEDULED${NETKVM_SCHEDULED:-}" ]; then
       printf '%s\r\n' 'set LOG=%SystemRoot%\Temp\hcimig-net.log'
     elif [ -n "${HW_SCHEDULED:-}" ]; then
       printf '%s\r\n' 'set LOG=%SystemRoot%\Temp\hcimig-hw.log'
@@ -2885,6 +3021,22 @@ firstboot_windows() {
         'set REP=rem' \
         'if exist "%FB%\report.conf" icacls "%FB%\report.conf" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F >nul 2>&1 || del /f /q "%FB%\report.conf" >nul 2>&1' \
         'if exist "%FB%\report.conf" if exist "%FB%\hcimig-report.ps1" set REP=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%FB%\hcimig-report.ps1"'
+    fi
+    if [ -n "${NETKVM_SCHEDULED:-}" ]; then
+      # The VirtIO network driver first (win_virtio_net): the new VM's
+      # cards are VirtIO cards, and the network settings below wait for a
+      # card with the right address, which Windows lists only once it has
+      # the card's driver. pnputil's form follows the Windows version, as
+      # for the serial-port driver in tools_cmd_lines.
+      printf '%s\r\n' \
+        'set NETKVM=%SystemRoot%\Drivers\hcimig-virtio\netkvm\netkvm.inf' \
+        'set NKLOG=%SystemRoot%\Temp\hcimig-net.log' \
+        'set NKNEW=0' \
+        'ver | find "Version 10." >nul && set NKNEW=1' \
+        'if exist "%NETKVM%" echo %DATE% %TIME% hcimig: network: installing the VirtIO network driver (netkvm) for the new network cards >> "%NKLOG%"' \
+        'if exist "%NETKVM%" if "%NKNEW%"=="1" pnputil /add-driver "%NETKVM%" /install >> "%NKLOG%" 2>&1' \
+        'if exist "%NETKVM%" if "%NKNEW%"=="0" pnputil -i -a "%NETKVM%" >> "%NKLOG%" 2>&1' \
+        'if exist "%NETKVM%" echo %DATE% %TIME% hcimig: network: pnputil ended with status %ERRORLEVEL% >> "%NKLOG%"'
     fi
     if [ -n "$NET_SCHEDULED" ]; then
       printf '%s\r\n' \
@@ -3404,6 +3556,8 @@ EOF
   # VirtIO disk driver: already in the system, or taken from the tools image.
   win_virtio "$P" "$hive" "$cs" "$reg"
   [ "$WIN_VIRTIO" = injected ] && n=$((n+1))
+  # VirtIO network driver: already in the system, or installed at the first start.
+  win_virtio_net "$P" "$hive" "$cs"
   # The platform's tools, installed by themselves at the first start.
   tools_firstboot_windows "$P" "$cs"
   # The fixed network settings, given back at the first start.
@@ -3427,7 +3581,7 @@ EOF
     fact registry boot_start "${enabled:-}"
     mark registry ok "boot-start enabled for inbox storage drivers:${enabled:-} ($cs)"
     WINDOWS_DONE=1
-    if [ "$WIN_VIRTIO" = injected ]; then
+    if [ "$WIN_VIRTIO" = injected ] || [ "$WIN_NETKVM" = staged ]; then
       local swh; swh=$(ci "$cfg" SOFTWARE) && { win_device_path "$swh" || warn "Windows: could not tell Windows where the other VirtIO drivers are ($(tail -1 /tmp/hivex-sw.log 2>/dev/null)); the disk driver itself is in place"; }
       # A Windows before Vista: so that it can install them by itself.
       [ -n "$swh" ] && win_trust_drivers "$swh"
@@ -3440,8 +3594,19 @@ EOF
       fact registry virtio "no: $WIN_VIRTIO_WHY"
       log "RESULT virtio=no (the disk stays on IDE)"
     fi
+    case "$WIN_NETKVM" in
+      present) log "RESULT virtio_net=yes (Windows carries the VirtIO network driver: present)" ;;
+      staged)  log "RESULT virtio_net=yes (Windows gets the VirtIO network driver at its first start: staged)" ;;
+      *)       log "Windows: the network cards stay e1000: $WIN_NETKVM_WHY"
+               fact registry virtio_net "no: $WIN_NETKVM_WHY"
+               log "RESULT virtio_net=no ($WIN_NETKVM_WHY; the network cards stay e1000)" ;;
+    esac
     [ -n "$NET_RESULT" ] && log "RESULT network=$NET_RESULT"
   else
+    # The one-time service is not registered: nothing installs a driver
+    # that is only staged.
+    if [ "$WIN_NETKVM" = present ]; then log "RESULT virtio_net=yes (Windows carries the VirtIO network driver: present)"
+    else log "RESULT virtio_net=no (the registry could not be changed; the network cards stay e1000)"; fi
     if [ -n "$NET_SCHEDULED" ]; then
       warn "network: the fixed settings are NOT given back: the one-time service could not be registered"
       log "RESULT network=not-restored (the registry could not be changed)"

@@ -285,10 +285,11 @@ has 'alias eth0 e1000' "$R/etc/modprobe.conf" "same MAC: the alias line names th
 has 'HWADDR=00:50:56:AA:BB:01' "$R/etc/sysconfig/network-scripts/ifcfg-eth0" "same MAC: ifcfg keeps its address"
 OPT=()
 
-# 16. A driver that this system's kernels do not have for the new card:
-#     the alias is left as it is, and the record says so.
+# 16. A driver that this system's kernels do not have for the new card
+#     (the job asked for rtl8139 cards): the alias is left as it is, and
+#     the record says so.
 oldguest nodrv; mkdir -p "$R/etc/udev/rules.d"; printf 'KERNEL SYSFS{\n' > "$R/sbin/udevd"
-OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:07" HCIMIG_LOCAL_NIC_IDS="fe:fc:fe:00:00:07=10ec:8139" fix_nics > "$OUT" 2>&1
+OPT=([nic_model]=rtl8139); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:07" HCIMIG_LOCAL_NIC_IDS="fe:fc:fe:00:00:07=10ec:8139" fix_nics > "$OUT" 2>&1
 has 'alias eth0 pcnet32' "$R/etc/modprobe.conf" "no driver known for the new card: the alias is not guessed"
 has 'left as it is' "$OUT" "and the record says the alias was left"
 
@@ -357,5 +358,52 @@ printf 'LINKDELAY\n' > "$NS/network-functions"
 OPT=([fix_linkdelay]=0); nic_linkdelay > "$OUT" 2>&1
 lacks 'LINKDELAY' "$NS/ifcfg-eth0" "fix_linkdelay=0: nothing written"
 OPT=()
+
+# 22. The VirtIO network driver (check_virtio_net): every kernel the system
+#     may start has virtio_net and virtio_pci, built in or as a module.
+vnguest() { R=$T/root.vn.$1; rm -rf "$R"; mkdir -p "$R/boot"; }
+vnkern() { # kver builtin|module|none
+  local d="$R/lib/modules/$1"; mkdir -p "$d/kernel/drivers/net" "$d/kernel/drivers/virtio"; : > "$d/modules.dep"; : > "$R/boot/vmlinuz-$1"
+  case "$2" in
+    builtin) printf 'kernel/drivers/virtio/virtio_pci.ko\nkernel/drivers/net/virtio_net.ko\n' > "$d/modules.builtin" ;;
+    module)  : > "$d/kernel/drivers/net/virtio_net.ko.xz"; : > "$d/kernel/drivers/virtio/virtio_pci.ko" ;;
+  esac
+}
+vnguest a; vnkern 6.8.0-1 module; vnkern 6.8.0-2 builtin
+check_virtio_net > "$OUT" 2>&1
+[ "$VIRTIO_NET_OK" = 1 ] && ok "virtio_net: a module in one kernel, built into the other: yes" || fail "virtio_net: want yes: $VIRTIO_NET_WHY"
+has 'all 2 kernel(s) carry virtio_net' "$OUT" "virtio_net: said in the record"
+vnguest b; vnkern 6.8.0-1 module; vnkern 2.6.18-8.el5 none
+check_virtio_net > "$OUT" 2>&1
+[ "$VIRTIO_NET_OK" = 0 ] && ok "virtio_net: one kernel without it: no" || fail "virtio_net: want no"
+case "$VIRTIO_NET_WHY" in *2.6.18-8.el5:virtio_net*) ok "virtio_net: the kernel without it is named" ;; *) fail "virtio_net: why: $VIRTIO_NET_WHY" ;; esac
+vnguest c; vnkern 6.8.0-1 module; mkdir -p "$R/lib/modules/5.4.0-old"; : > "$R/lib/modules/5.4.0-old/modules.dep"
+check_virtio_net > "$OUT" 2>&1
+[ "$VIRTIO_NET_OK" = 1 ] && ok "virtio_net: a module tree of a kernel no longer in /boot does not count" || fail "virtio_net: leftover tree counted: $VIRTIO_NET_WHY"
+vnguest d; check_virtio_net > "$OUT" 2>&1
+[ "$VIRTIO_NET_OK" = 0 ] && ok "virtio_net: no kernel found: no" || fail "virtio_net: no kernel: yes"
+VIRTIO_NET_OK=0
+
+# 23. kudzu and the driver alias describe the card the system meets at its
+#     first start, not the one it copies with: VirtIO while copying, e1000
+#     after the cutover for a system without the VirtIO network driver.
+oldguest vn1; mkdir -p "$R/etc/udev/rules.d"; printf 'udevd 095: KERNEL SUBSYSTEM DRIVER SYSFS{ ENV{ NAME\n' > "$R/sbin/udevd"
+VIRTIO_NET_OK=0; OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:51" HCIMIG_LOCAL_NIC_IDS="fe:fc:fe:00:00:51=1af4:1000:1af4:0001" fix_nics > "$OUT" 2>&1
+has 'driver: e1000' "$R/etc/sysconfig/hwconf" "no VirtIO driver: kudzu's record names e1000, the card it meets"
+has 'vendorId: 8086' "$R/etc/sysconfig/hwconf" "no VirtIO driver: kudzu's record has e1000's vendor"
+has 'deviceId: 100e' "$R/etc/sysconfig/hwconf" "no VirtIO driver: kudzu's record has e1000's device"
+has 'alias eth0 e1000' "$R/etc/modprobe.conf" "no VirtIO driver: the alias names e1000"
+oldguest vn2; mkdir -p "$R/etc/udev/rules.d" "$R/lib/modules/2.6.18-164.el5/kernel/drivers/net"; printf 'udevd 095: KERNEL SUBSYSTEM DRIVER SYSFS{ ENV{ NAME\n' > "$R/sbin/udevd"
+: > "$R/lib/modules/2.6.18-164.el5/kernel/drivers/net/virtio_net.ko"
+VIRTIO_NET_OK=1; OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:52" HCIMIG_LOCAL_NIC_IDS="fe:fc:fe:00:00:52=1af4:1000:1af4:0001" fix_nics > "$OUT" 2>&1
+has 'driver: virtio_net' "$R/etc/sysconfig/hwconf" "with the driver: kudzu's record names virtio_net"
+has 'vendorId: 1af4' "$R/etc/sysconfig/hwconf" "with the driver: kudzu's record keeps the VirtIO card"
+has 'alias eth0 virtio_net' "$R/etc/modprobe.conf" "with the driver: the alias names virtio_net"
+oldguest vn3; mkdir -p "$R/etc/udev/rules.d"; printf 'udevd 095: KERNEL SUBSYSTEM DRIVER SYSFS{ ENV{ NAME\n' > "$R/sbin/udevd"
+VIRTIO_NET_OK=0; OPT=([nic_model]=asis); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:53" HCIMIG_LOCAL_NIC_IDS="fe:fc:fe:00:00:53=8086:10d3" fix_nics > "$OUT" 2>&1
+has 'deviceId: 10d3' "$R/etc/sysconfig/hwconf" "a physical machine (asis): the card it has is the one it meets"
+VIRTIO_NET_OK=1; OPT=([nic_model]=e1000)
+[ "$(nic_final_model)" = e1000 ] && ok "the job's model wins over the driver check" || fail "job's model: $(nic_final_model)"
+VIRTIO_NET_OK=0; OPT=()
 
 [ "$FAILS" = 0 ] && echo "PASS" || { echo "$FAILS FAILED"; exit 1; }

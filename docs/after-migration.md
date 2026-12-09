@@ -38,7 +38,7 @@ Every change hcimig makes, also on the source and its platform, with the overrid
 | Disks and data | Its disks | The same content, block for block, up to the moment the final copy read it. Files the adaptation changes (sections 3 and 4) are the only differences. | Yes | Stop the services on the source, or treat them as down, from the start of the final copy until the new VM is up: what the source writes after the final copy has read it does not reach the new VM. |
 | Disk size | As on the source | Rounded up to whole GiB. A larger GPT disk gets its backup header moved to the new end. Partitions and file systems are **not** grown. | Partly | Grow partitions yourself if you want the extra space. |
 | Disk controller | Whatever the source had (VMware PVSCSI/LSI, Hyper-V, physical RAID, ...) | VirtIO disk (HCI "Support VirtIO") when the copied system was found to carry the VirtIO disk driver; emulated IDE otherwise. | Yes | If the VM is on IDE, see sections 3 and 4: it starts slowly (minutes of black screen in the boot loader). |
-| Network card model | Whatever the source had | Intel e1000 for every card. | Yes (fixed choice) | Nothing. A different model can only be set through the API (`nic_model`). |
+| Network card model | Whatever the source had | VirtIO for every card when the copied system was found to carry the VirtIO network driver (Linux: `virtio_net` for every kernel; Windows: `netkvm` installed, or put in from HCI's tools image and installed at the first start); Intel e1000 otherwise (Windows XP / Server 2003, very old Linux). The machine's page and the report say which, and why. | Yes | Nothing. A fixed model for one machine can be set through the API (`nic_model`). |
 | Network the card is on | The source's networks | **Every card** of the new VM is connected to the one network chosen in the destination. | Yes | Move cards to other networks in HCI if the source had cards on several networks. |
 | MAC address | The source's | New addresses from HCI. With "Give the new VM the same MAC addresses": the source's addresses. On HCI the new VM has addresses of its own while it copies and gets the source's at cutover, when it is switched to its own disk; on a destination you operate yourself, from the moment you create the VM. | Yes | On HCI: choose "taken off the network" or "shut down" for the source at cutover. By default hcimig does nothing to the source (see "The source machine" below): the new VM then starts beside it with the same MAC addresses, and you must take the source off the network yourself first, or cut over with the new VM left off. On a destination you operate yourself: keep the new VM on a network the source is not on until the source is off. |
 | IP settings | Linux and Windows: what the system's own settings say | Linux: the system's own settings, unchanged, except that old MAC addresses written in them are replaced by the new ones. Windows: the new card is new hardware and starts with DHCP; **fixed IPv4 settings are set again on it at the first start** when it is certain which card they belong to (section 4.4; built, not yet proven on a real Windows). HCI's own address injection is not used (its fields are sent empty). | Windows: yes, when the card is certain (switchable) | A DHCP system gets an address from DHCP for the new MAC (a reservation by MAC no longer matches unless the MAC was kept). A **Windows** system with a fixed address: read the machine's page. "fixed IP settings: given back" means check the address after the first start; "NOT given back" means type the settings the record lists (section 4.4). |
@@ -70,7 +70,7 @@ once more at cutover (`BootDisk`).
 | Disks | one per source disk, boot disk first (slots `ide0`, `ide1`, `ide3`, ...; `ide2` is the CD drive), qcow2, thin with metadata preallocated, on the datastore and storage policy of the destination | unchanged |
 | Disk type | VirtIO ("Support VirtIO" on), guest type Linux (`l2664`): the boot image runs in the VM | VirtIO when the adaptation reported `RESULT virtio=yes`, IDE otherwise. For a Windows system HCI shows "Support VirtIO" as off until its tools are installed, although the disks are VirtIO: do not save a change to the VM's settings on HCI before then, or HCI moves the disks to IDE (the record says so at `boot.switch-to-disk`). If HCI refuses VirtIO for the guest type, IDE (the record says so in `boot.switch-to-disk`) |
 | Guest type | Linux 64-bit | the migrated system's type, taken from the system name the source reported (for example "Windows Server 2016" gives `ws1664`) |
-| Network cards | one e1000 card per source card (one card if the source reported none), all on the destination's network, connected | unchanged |
+| Network cards | one VirtIO card per source card (one card if the source reported none), all on the destination's network, connected: the boot image has the driver, and a VirtIO card is not limited to an emulated 1 Gbit link | VirtIO when the adaptation reported `RESULT virtio_net=yes`, e1000 otherwise; each card keeps its MAC address, network and connect state (set in an edit of its own while the VM is powered off; the record says so at `boot.switch-to-disk` and `boot.nic-model`). A job's `nic_model` sets one model for both |
 | MAC addresses | generated by HCI, or the source's with "Give the new VM the same MAC addresses" | unchanged |
 | CD drive `ide2` | the hcimig boot image, boot order CD first | emptied, boot order disk first |
 | Second CD drive (HCI tools image) | loaded at the start of Cut over (step `tools.load`), see section 5 | the VM is powered off at cutover; HCI says this image is gone after a power-off (not yet checked on the lab) |
@@ -84,7 +84,7 @@ while the VM runs), `timing_sync_vm_clock_enable=0`, `tpm_enabled=0`, `graphic_t
 **Through SCP (a pool with no HCI sign-in) the VM is made by SCP and differs in a few settings**
 (`internal/scp/config.go`): memory and disks are rounded up to whole GB; memory ballooning, NUMA and
 CPU and memory hot-add are off; the board is Q35 (the only one SCP 6.12's call takes); the CPU model is
-whatever SCP and its HCI give a new VM (hcimig does not send one); a new BIOS UUID as well. The cards are e1000 on both routes. A team that wants one
+whatever SCP and its HCI give a new VM (hcimig does not send one); a new BIOS UUID as well. The cards are VirtIO while the VM copies and VirtIO or e1000 after the cutover on both routes (the model is set with SCP's edit of the VM's cards, which keeps each card's address and network). A team that wants one
 standard for every migrated VM sets these in HCI or SCP after the cutover. On a lab HCI 6.12 with 60
 hand-made VMs both values of each of these settings were in use, so neither route's choice is unusual.
 
@@ -196,6 +196,19 @@ settings (netplan, `ifcfg-*`, NetworkManager, `/etc/network/interfaces`, systemd
 How to check: `ip addr` shows the expected names; `cat /etc/udev/rules.d/70-hcimig-net.rules` shows the
 pinning. On an old system without that rule (section 3.8), `HWADDR=` in `ifcfg-ethN` carries the new MAC.
 
+**The card model.** The new VM copies with VirtIO cards. The adaptation checks every kernel the system
+may start (those with a kernel or ramdisk in `/boot`): each must carry `virtio_net` and `virtio_pci`,
+built in (`modules.builtin`) or as a module. The network driver does not have to be in the ramdisk: the
+card is brought up after the root file system is mounted. The record says `RESULT virtio_net=yes (all N
+kernel(s) carry virtio_net)` or `RESULT virtio_net=no (a kernel lacks the VirtIO network driver
+(<kernel>:<module>))`, and the cutover gives the cards VirtIO or e1000 accordingly. The interface names
+do not depend on the model: the naming rule matches the card's MAC address (and `DRIVERS=="?*"`, which
+any driver satisfies), and a predictable name (`ens18`) comes from the card's PCI slot, which the
+platform keeps. On an old system that names a card's driver (section 3.8: `alias ethN` in
+`modprobe.conf`, kudzu's `hwconf`), the adaptation writes the driver and PCI ids of the card the system
+meets at its first start, not of the card it copies with (e1000, `8086:100e`, when the system has no
+`virtio_net`).
+
 ### 3.6 What else changes on Linux
 
 Nothing. The adaptation does not touch the host name, `/etc/hosts`, `/etc/machine-id`, SSH host keys,
@@ -243,7 +256,9 @@ record says why).
 CentOS 3.9 and 4.8 run from an IDE disk on the new VM (`hda`); CentOS 5.4 started from a VirtIO disk
 (release 69).
 
-**RHEL/CentOS 5 and 6: the card's link at the first start after the tools.** After the platform's tools
+**RHEL/CentOS 5 and 6: the card's link at the first start after the tools.** A system with `virtio_net`
+gets VirtIO cards at the cutover (section 3.5), so this change no longer happens there; the rest of this
+paragraph is about a system whose cards are e1000. After the platform's tools
 are installed, HCI changes the VM's network card from e1000 to VirtIO at the next start. At that one start
 the card's link came 8.1 to 8.5 s after the system's network service asked for it (lab, CentOS 6.6, five
 runs, 2026-12-05); the service waits 5 s, then gives up for good ("Determining IP information for eth0...
@@ -338,6 +353,25 @@ minutes after power-on from a VirtIO disk and about 7 minutes from IDE.
 HCI's console greys out VirtIO for a Windows guest type without vmTools; its API accepted it on HCI 6.12.
 Should HCI refuse it, the manager falls back to IDE and the record says so (`boot.switch-to-disk`, WARN).
 
+**The VirtIO network driver (`netkvm`).** The new VM copies with VirtIO cards. The migrated Windows keeps
+them only when it can drive them (step `finalize.registry`, line `registry virtio_net`):
+
+1. **Installed already**: `System32\drivers\netkvm.sys` and the `netkvm` service exist (the platform's
+   tools were installed before). `RESULT virtio_net=yes (... present)`.
+2. **Put in**: Windows Vista / Server 2008 or later, and HCI's tools image has `netkvm` for this version
+   (the folder `netkvm\<Windows folder>\<arch>`, as for `viostor` in the table above). The package is
+   copied to `%SystemRoot%\Drivers\hcimig-virtio\netkvm` (also when the disk driver was installed
+   already) and named in `DevicePath`; the one-time first-start script installs it with `pnputil` (the
+   form by Windows version, as for the serial-port driver in section 5) **before** it gives back the fixed
+   network settings (section 4.4), which wait for the card. Its lines are in
+   `%SystemRoot%\Temp\hcimig-net.log`. `RESULT virtio_net=yes (... staged)`.
+3. **Otherwise** (Windows XP / Server 2003: no `pnputil`, and the platform's drivers are not installed
+   unattended there; no tools image; no package for this version): `RESULT virtio_net=no (<why>; the
+   network cards stay e1000)`, and the cutover gives the cards e1000, which Windows has a driver for.
+
+Case 2 is built and tested with stand-in registry hives only: that Windows takes `netkvm` this way at its
+first start, unattended, is still to be proven on the lab (Windows Server 2008 R2 to 2025).
+
 ### 4.3 Which Windows systems
 
 | | State |
@@ -353,7 +387,7 @@ The cause is not established (TASKS 2c).
 
 ### 4.4 Fixed IP settings (built, not yet proven on a real Windows)
 
-Windows sees the new VM's e1000 card as new hardware. It gives it a new adapter with DHCP, usually named
+Windows sees the new VM's network card (VirtIO, or e1000; section 4.2) as new hardware. It gives it a new adapter with DHCP, usually named
 "Ethernet 2" or similar, while the old adapter, with the fixed settings, stays in the registry as a hidden
 device. Without this step the engineer types address, mask, gateway and DNS again for every server.
 
@@ -406,7 +440,7 @@ on the console", and the Activity log has "TYPE THE FIXED IP SETTINGS BY HAND" i
 
 **Open questions for the lab** (TASKS 26): whether `netsh` sets an address that the hidden old adapter
 still holds without complaint (Windows' own dialog warns about it; `netsh` is not known to), whether
-`getmac` lists the e1000 adapter at the first start, and the whole on Windows Server 2008 R2 to 2025.
+`getmac` lists the new adapter (VirtIO once `netkvm` is installed, or e1000) at the first start, and the whole on Windows Server 2008 R2 to 2025.
 
 ## 5. HCI guest tools (vmTools): automatic install on and off
 
@@ -625,6 +659,9 @@ Taken from the project's test record (lab: VMware vCenter 6.7 / ESXi 6.5 and HCI
 - UEFI guests end to end on HCI.
 - Keeping the source's MAC addresses.
 - Several network cards; `ifcfg`, NetworkManager, ifupdown, networkd guests; `by-id`/`by-path` names.
+- VirtIO network cards after the cutover (section 3.5 and 4.2): the platform's change of the cards'
+  model at the switch (HCI and SCP), Linux with `virtio_net`, Windows with `netkvm` installed at the
+  first start, and the e1000 fallback on Windows Server 2003 and an old Linux.
 - The Windows agent (never run on Windows); Hyper-V, Nutanix and HCI-as-a-source routes.
 - Whether HCI's tools CD is still attached to the new VM after cutover.
 - Fixed IP settings of Windows given back at the first start (section 4.4): **built, tested with stand-in

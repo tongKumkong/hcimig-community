@@ -508,14 +508,19 @@ func TestProbeDeepCreatesAndRemovesTestVM(t *testing.T) {
 		t.Fatalf("test VM left behind: %v", f.vms)
 	}
 	// The cutover outcomes are tried: Windows guest type on VirtIO (the
-	// usual one), Windows guest type on IDE, then Linux guest type on
-	// VirtIO.
-	if len(f.edits) != 3 || f.edits[0].Get("boot") != "cd" || f.edits[0].Get("ide2") != "none,media=cdrom" || f.edits[0].Get("use_vblk") != "yes" ||
+	// usual one), Windows guest type on IDE, the network card from the
+	// copy's VirtIO to e1000 (a system without the VirtIO network
+	// driver), then Linux guest type on VirtIO.
+	if len(f.edits) != 4 || f.edits[0].Get("boot") != "cd" || f.edits[0].Get("ide2") != "none,media=cdrom" || f.edits[0].Get("use_vblk") != "yes" ||
 		f.edits[0].Get("ostype") != "ws1964" || f.edits[1].Get("use_vblk") != "no" || f.edits[1].Get("ostype") != "ws1964" ||
-		f.edits[2].Get("use_vblk") != "yes" || f.edits[2].Get("ostype") != copyOSType {
+		!strings.HasPrefix(f.edits[2].Get("net0"), "e1000=") || f.edits[2].Get("use_vblk") != "no" ||
+		f.edits[3].Get("use_vblk") != "yes" || f.edits[3].Get("ostype") != copyOSType {
 		t.Errorf("edit: %v", f.edits)
 	}
-	if !strings.Contains(vc.Detail, "edited as for a Windows system (VirtIO), edited as for a Windows system (IDE), edited as for a Linux system (VirtIO)") {
+	if !strings.HasPrefix(created["net0"], "virtio=") {
+		t.Errorf("the test VM's card is made as a migration makes it (VirtIO): %q", created["net0"])
+	}
+	if !strings.Contains(vc.Detail, "edited as for a Windows system (VirtIO), edited as for a Windows system (IDE), network card changed from virtio to e1000 (as for a system without the VirtIO network driver), edited as for a Linux system (VirtIO)") {
 		t.Errorf("detail: %q", vc.Detail)
 	}
 	// An HCI that gives a Windows guest type no VirtIO disk: the

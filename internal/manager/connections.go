@@ -463,14 +463,14 @@ func (m *Manager) hConnection(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		m.hConnTree(w, r, c)
-	case len(parts) == 2 && parts[1] == "places" && r.Method == http.MethodGet && c.Kind == "vsphere":
-		cl, err := m.vsphere(c)
+	case len(parts) == 2 && parts[1] == "places" && r.Method == http.MethodGet && collectorKind(c.Kind):
+		cl, err := m.openSite(c)
 		if err != nil {
 			fail(w, 400, err)
 			return
 		}
-		defer cl.Close()
-		ps, err := cl.Places()
+		defer cl.close()
+		ps, err := cl.places()
 		if err != nil {
 			fail(w, 400, err)
 			return

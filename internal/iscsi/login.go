@@ -132,6 +132,21 @@ func newISID() [6]byte {
 	return isid
 }
 
+// UnreachableError: a TCP connection to Addr could not be made. Redirected:
+// Addr is where the portal sent the login, not the portal itself (on
+// Nutanix, the controller VM that serves this volume group).
+type UnreachableError struct {
+	Addr       string
+	Redirected bool
+	Err        error
+}
+
+func (e *UnreachableError) Error() string {
+	return fmt.Sprintf("iscsi: could not connect to %s: %v. Check the address and that this machine can reach its TCP port", e.Addr, e.Err)
+}
+
+func (e *UnreachableError) Unwrap() error { return e.Err }
+
 // login logs in at the portal and follows redirects, at most maxRedirects.
 func login(ctx context.Context, cfg *Config, isid [6]byte, discovery bool, target string) (*conn, error) {
 	addr := cfg.Portal
@@ -139,6 +154,10 @@ func login(ctx context.Context, cfg *Config, isid [6]byte, discovery bool, targe
 	for redirects := 0; ; redirects++ {
 		c, redirect, err := loginOnce(ctx, cfg, addr, isid, discovery, target)
 		if err != nil {
+			var ue *UnreachableError
+			if redirects > 0 && errors.As(err, &ue) {
+				ue.Redirected = true
+			}
 			return nil, err
 		}
 		if redirect == "" {
@@ -246,7 +265,7 @@ func loginOnce(ctx context.Context, cfg *Config, addr string, isid [6]byte, disc
 		if ctx.Err() != nil {
 			return nil, "", ctx.Err()
 		}
-		return nil, "", fmt.Errorf("iscsi: could not connect to %s: %w. Check the address and that this machine can reach its TCP port", addr, err)
+		return nil, "", &UnreachableError{Addr: addr, Err: err}
 	}
 	ok := false
 	// Cancelling ctx during the login unblocks the reads and writes.

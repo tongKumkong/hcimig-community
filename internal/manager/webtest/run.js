@@ -2207,6 +2207,31 @@ function stateWith(jobs, extraNodes) {
   }
 
   for (const lang of ['en', 'th']) {
+    await test('machine page: a copy held back by a CPU says whose and what helps (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, T = (k, v) => win.HC.t(k, v);
+      const it = A.M.jobs.filter((x) => x.job && x.job.progress && x.job.progress.total_size > 0 && (x.job.state === 'syncing' || x.job.state === 'cutover'))[0];
+      assert.ok(it, 'a machine that is being copied');
+      A.jobOpened = it.id;
+      delete it.job.cpu_bound;
+      await visit(win, '#/machine/' + encodeURIComponent(it.id));
+      assert.ok(!win.document.getElementById('main').querySelector('[data-cpu]'), 'nothing said while the CPU is not the slow part');
+      for (const [who, name] of [['manager', ''], ['collector', 'hcimig-collector-ab12'], ['hyperv-host', 'HV01'], ['source', '']]) {
+        it.job.cpu_bound = { who: who, name: name, pct: 72, pass: 1 };
+        win.HC.appInternals.render();
+        const box = win.document.getElementById('main').querySelector('[data-cpu]');
+        assert.ok(box && box.getAttribute('data-cpu') === who, who + ': the notice is shown');
+        assert.ok(box.textContent.indexOf(T('cpu.title.' + who, { name: name, pct: 72 })) >= 0, who + ': whose CPU, and how much: ' + box.textContent);
+        assert.ok(box.textContent.indexOf(name) >= 0, who + ': named');
+      }
+      it.job.state = 'synced';
+      win.HC.appInternals.render();
+      assert.ok(!win.document.getElementById('main').querySelector('[data-cpu]'), 'gone once the copy ended');
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), [], 'missing translations');
+    });
+  }
+
+  for (const lang of ['en', 'th']) {
     await test('machine page: how the copy travels (route, encryption, compression, slowest part) (' + lang + ')', async () => {
       const win = await bootDemo('?demo=1&all=1', lang);
       const A = win.HC.app, T = (k, v) => win.HC.t(k, v);
@@ -2425,6 +2450,71 @@ function stateWith(jobs, extraNodes) {
     W.changed(); await visit(win, '#/add');
     assert.deepStrictEqual(untestedIn(main).sort(), ['hyperv', 'nutanix'], 'old manager: the default');
   });
+
+  for (const lang of ['en', 'th']) {
+    await test('Nutanix: the collector button puts one on the cluster, in Prism words, marked untested (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, T = (k, v) => win.HC.t(k, v);
+      await visit(win, '#/add/nutanix');
+      await tab(win, 'prism.lab.local');
+      const main = win.document.getElementById('main');
+      const byKey = (k) => main.querySelectorAll('button,input,select').filter((x) => x.getAttribute('data-key') === k)[0];
+      const open = byKey('col-open-prism.lab.local');
+      assert.ok(open, 'the button is there for a Nutanix connection');
+      assert.ok(main.textContent.indexOf(T('coll.hint.nx')) >= 0, 'Nutanix hint');
+      open.click(); await win.timers.advance(1500);
+      const form = main.querySelector('[data-form="collector"]');
+      assert.ok(form && form.textContent.indexOf(T('coll.title.nx')) >= 0, 'Nutanix title');
+      assert.ok(form.querySelector('[data-untested="nutanix-collector"]'), 'marked untested');
+      assert.ok(form.textContent.indexOf(T('coll.datastore.nx')) >= 0 && form.textContent.indexOf(T('coll.place.nx')) >= 0, 'container and cluster words');
+      assert.ok(!/VMware|vSphere/.test(form.textContent), 'no VMware words: ' + form.textContent);
+      const F = A.forms.col;
+      assert.deepStrictEqual([F.place, F.datastore, F.network], ['PE-BKK-01', 'default-container', 'vlan20-servers']);
+      byKey('col-go-prism.lab.local').click();
+      const conn = () => A.S.connections.filter((c) => c.name === 'prism.lab.local')[0];
+      for (let i = 0; i < 40 && !(conn().collector && conn().collector.state === 'ready'); i++) await win.timers.advance(400);
+      assert.strictEqual(conn().collector.state, 'ready');
+      const card = main.querySelectorAll('[data-conn]').filter((x) => x.getAttribute('data-conn') === 'prism.lab.local')[0];
+      assert.ok(card.querySelector('[data-collector]') && card.querySelector('[data-untested="nutanix-collector"]'), 'ready line, still marked untested');
+      assert.ok(!/vSphere/.test(card.textContent), 'no vSphere words on the card');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), [], 'missing translations');
+    });
+  }
+
+  for (const lang of ['en', 'th']) {
+    await test('SCP: the optional collector goes on the source platform, in SCP words, marked untested (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, T = (k, v) => win.HC.t(k, v);
+      A.demo.world.conns['scp.lab.local'] = { name: 'scp.lab.local', kind: 'scp', url: 'https://scp.lab.local', user: 'ak', about: 'Sangfor SCP 6.12.0', unlocked: true, sources: [] };
+      A.demo.world.changed(); await win.timers.advance(3000);
+      await visit(win, '#/add/scp');
+      await win.timers.advance(1500);
+      const main = win.document.getElementById('main');
+      const byKey = (k) => main.querySelectorAll('button,input,select').filter((x) => x.getAttribute('data-key') === k)[0];
+      const open = byKey('col-open-scp.lab.local');
+      assert.ok(open, 'the button is there for an SCP connection');
+      assert.strictEqual(open.textContent, T('coll.put.scp'));
+      assert.ok(main.textContent.indexOf(T('coll.hint.scp')) >= 0, 'the hint says it is optional and when it helps');
+      open.click(); await win.timers.advance(1500);
+      const form = main.querySelector('[data-form="collector"]');
+      assert.ok(form && form.textContent.indexOf(T('coll.title.scp')) >= 0, 'SCP title');
+      assert.ok(form.querySelector('[data-untested="scp-collector"]'), 'marked untested');
+      assert.ok(form.textContent.indexOf(T('coll.place.scp')) >= 0 && form.textContent.indexOf(T('coll.network.scp')) >= 0, 'resource pool and classic network words');
+      assert.ok(!/VMware|vSphere|Prism/.test(form.textContent), 'no VMware or Nutanix words: ' + form.textContent);
+      const F = A.forms.col;
+      assert.deepStrictEqual([F.place, F.datastore, F.network], ['HCI-Bangkok', 'vs-asan-1', 'migration-copy']);
+      byKey('col-go-scp.lab.local').click();
+      const conn = () => A.S.connections.filter((c) => c.name === 'scp.lab.local')[0];
+      for (let i = 0; i < 40 && !(conn().collector && conn().collector.state === 'ready'); i++) await win.timers.advance(400);
+      assert.strictEqual(conn().collector.state, 'ready');
+      const card = main.querySelectorAll('[data-conn]').filter((x) => x.getAttribute('data-conn') === 'scp.lab.local')[0];
+      assert.ok(card.querySelector('[data-collector]') && card.querySelector('[data-untested="scp-collector"]'), 'ready line, still marked untested');
+      assert.ok(!/vSphere|Prism/.test(card.textContent), 'no vSphere or Prism words on the card');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), [], 'missing translations');
+    });
+  }
 
   for (const lang of ['en', 'th']) {
     await test('Nutanix: picker badge; "not available in this build" is a calm note, not a failure; sign-in then VM list (' + lang + ')', async () => {
@@ -4737,6 +4827,30 @@ function stateWith(jobs, extraNodes) {
     assert.ok(!main().querySelector('[data-plan-missed]'), 'the note is gone from the page');
     assert.deepStrictEqual(badText(win), []);
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  await test('the machine page says the network card model: VirtIO while copying, and after the cutover the model and why, in both languages', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, w = A.demo.world, T = win.HC.t;
+      const main = () => win.document.getElementById('main');
+      const copying = Object.values(w.jobs).filter((x) => x.state === 'synced' && x.spec && (x.spec.nics || []).length && !w.isManual(x))[0];
+      assert.ok(copying, 'a copied machine with cards');
+      await visit(win, '#/machine/' + encodeURIComponent(copying.id)); await win.timers.advance(1500);
+      assert.ok(main().textContent.indexOf(T('vm.nic', { n: 1, model: T('vm.nicVirtio'), mac: '' }).replace(/, $/, '')) >= 0, lang + ': VirtIO while copying');
+      const done = Object.values(w.jobs).filter((x) => x.state === 'done' && x.spec && (x.spec.nics || []).length && !w.isManual(x))[0];
+      assert.ok(done, 'a finished machine');
+      done.nic_after = 'e1000'; done.nic_why = 'no-driver'; w.changed();
+      await visit(win, '#/machine/' + encodeURIComponent(done.id)); await win.timers.advance(1500);
+      const want = T('vm.nicAfter.no-driver', { model: 'e1000' });
+      assert.ok(main().textContent.indexOf(want) >= 0, lang + ': after the cutover, the model and why: ' + want);
+      done.nic_after = 'virtio'; done.nic_why = 'driver'; w.changed();
+      await visit(win, '#/machine/' + encodeURIComponent(copying.id)); await win.timers.advance(1500);
+      await visit(win, '#/machine/' + encodeURIComponent(done.id)); await win.timers.advance(1500);
+      assert.ok(main().textContent.indexOf(T('vm.nicAfter.driver', { model: 'VirtIO' })) >= 0, lang + ': VirtIO with the driver');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
   });
 
   await test('the machine page shows its own network and datastore: as the VM was made, or the destination\'s setting before; a made VM\'s datastore is not a choice', async () => {

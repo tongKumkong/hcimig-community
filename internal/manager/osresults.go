@@ -44,6 +44,7 @@ type osAdapt struct {
 	Edition    string   `json:"edition,omitempty"`
 	Initramfs  string   `json:"initramfs,omitempty"` // "<tool> ok|failed"
 	Virtio     *bool    `json:"virtio,omitempty"`
+	VirtioNet  *bool    `json:"virtio_net,omitempty"`
 	Network    string   `json:"network,omitempty"` // scheduled | dhcp | not-restored | off
 	ToolsSched bool     `json:"tools_scheduled"`
 	NotAdapted string   `json:"not_adapted,omitempty"`
@@ -107,6 +108,9 @@ func adaptOf(p *Pass, names ...string) *osAdapt {
 		case strings.HasPrefix(l, "RESULT virtio="):
 			v := strings.HasPrefix(strings.TrimPrefix(l, "RESULT virtio="), "yes")
 			a.Virtio = &v
+		case strings.HasPrefix(l, "RESULT virtio_net="):
+			v := strings.HasPrefix(strings.TrimPrefix(l, "RESULT virtio_net="), "yes")
+			a.VirtioNet = &v
 		case strings.HasPrefix(l, "RESULT network="):
 			a.Network = strings.Fields(strings.TrimPrefix(l, "RESULT network=") + " ")[0]
 		case strings.HasPrefix(l, "RESULT adapted=none"):
@@ -171,6 +175,13 @@ func (m *Manager) osResultOf(j *Job) *osResult {
 	r.Adapt.Seconds = int(j.AdaptSec)
 	if j.ToolsSince != nil {
 		r.NewVM = map[string]interface{}{"started": true}
+	}
+	if j.NICAfter != "" {
+		// The cards the system met at its first start, and why.
+		if r.NewVM == nil {
+			r.NewVM = map[string]interface{}{}
+		}
+		r.NewVM["nic_model"], r.NewVM["nic_why"] = j.NICAfter, j.NICWhy
 	}
 	if fp.Tools || j.Tools != "" || j.ToolsReport != nil {
 		t := &osTools{Platform: j.Tools, Result: "no-report"}

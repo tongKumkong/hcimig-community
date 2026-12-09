@@ -73,3 +73,28 @@ func TestCopyCores(t *testing.T) {
 		}
 	}
 }
+
+// The cards: VirtIO while copying (also the one made when the source
+// reported none); at cutover VirtIO with the driver, e1000 without, the
+// job's setting over both.
+func TestNICModels(t *testing.T) {
+	if s := SpecFor(&inventory.Machine{}, "x", false); len(s.NICs) != 1 || s.NICs[0].Model != "virtio" {
+		t.Errorf("no card reported: %+v", s.NICs)
+	}
+	for _, c := range []struct {
+		job        string
+		net        bool
+		model, why string
+	}{{"", true, "virtio", "driver"}, {"", false, "e1000", "no-driver"}, {"e1000", true, "e1000", "job"}, {"rtl8139", false, "rtl8139", "job"}} {
+		if m, w := CutoverNICModel(c.job, c.net); m != c.model || w != c.why {
+			t.Errorf("job %q driver %v: %s (%s), want %s (%s)", c.job, c.net, m, w, c.model, c.why)
+		}
+	}
+	s := &VMSpec{Name: "x"}
+	if a := AfterCutover(s, true, "e1000"); !strings.Contains(a, "change the model of each card to e1000") {
+		t.Errorf("a person is not told to set e1000: %s", a)
+	}
+	if a := AfterCutover(s, true, "virtio"); strings.Contains(a, "network cards") {
+		t.Errorf("VirtIO cards stay as made, nothing to say: %s", a)
+	}
+}

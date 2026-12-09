@@ -65,6 +65,9 @@ type Fake struct {
 	// FailCreate: the task of every VM made from a configuration ends
 	// with this text. FailDelete: every delete of a VM is refused with it.
 	FailCreate, FailDelete string
+	// RefuseModel: an edit that sets a network card to this model is
+	// refused (the SCP route sets the model at the switch to disk).
+	RefuseModel string
 	// FailCores: an edit of a VM's cores is refused with this text.
 	FailCores string
 	// FailStops: the next N power-offs are refused the way SCP 6.12.0 did
@@ -93,7 +96,9 @@ type Fake struct {
 	// the SCP route (route.go)
 	images  []map[string]interface{}
 	uploads int
-	deleted []string
+	// imageData: the file uploaded for each image (by id).
+	imageData map[string][]byte
+	deleted   []string
 
 	// the backup interface (backup.go)
 	backups    map[string]*bkVM
@@ -241,6 +246,7 @@ type ServerState struct {
 	CardNetwork                string // "vpc:<subnet>", "classic:<switch>" or "" (detached)
 	MAC, IP                    string
 	Jumbo                      string // the card's jumbo_frame setting
+	Model                      string // the first card's model ("virtio", "e1000")
 }
 
 // Server is the state of the VM called name ("" ID: none).
@@ -255,6 +261,7 @@ func (f *Fake) Server(name string) ServerState {
 		c := s["networks"].([]interface{})[0].(map[string]interface{})
 		st.MAC = fmt.Sprint(c["mac_address"])
 		st.Jumbo = fmt.Sprint(c["jumbo_frame"])
+		st.Model = fmt.Sprint(c["model"])
 		if ip, _ := c["ip_address"].(string); ip != "" {
 			st.IP = ip
 		}
@@ -669,6 +676,15 @@ func (f *Fake) edit(w http.ResponseWriter, id string, in map[string]interface{})
 				// The SCP route gives a VM the source's addresses at the switch.
 				card["mac_address"] = m
 				changes = append(changes, fmt.Sprintf("NIC%v MAC -> %s", nm["vif_id"], m))
+			}
+			if m, _ := nm["model"].(string); m != "" && !strings.EqualFold(m, fmt.Sprint(card["model"])) {
+				// The SCP route sets the card model of the migrated system at the switch.
+				if f.RefuseModel != "" && strings.EqualFold(m, f.RefuseModel) {
+					f.reply(w, 400, 400, "网卡型号不支持: "+m, nil)
+					return
+				}
+				card["model"] = strings.ToLower(m)
+				changes = append(changes, fmt.Sprintf("NIC%v model -> %s", nm["vif_id"], m))
 			}
 			if v, _ := nm["vpc_id"].(string); v != "" {
 				card["vpc_id"], card["subnet_id"], card["network_type"], card["device_id"], card["name"] = v, nm["subnet_id"], "vpc", nil, ""

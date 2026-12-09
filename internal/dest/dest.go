@@ -62,6 +62,12 @@ type VM struct {
 	// that is not a fault (the platform shows a setting otherwise than the
 	// disks are, and what not to do meanwhile). A plain line of the record.
 	DiskHint string `json:"disk_hint,omitempty"`
+	// NICModel: the model of the VM's network cards after BootDisk, as
+	// the driver read it back ("virtio", "e1000"); "" = not known or not
+	// changed. NICNote: the driver's sentence when the platform did not
+	// take the model asked for (BootOptions.NICModel).
+	NICModel string `json:"nic_model,omitempty"`
+	NICNote  string `json:"nic_note,omitempty"`
 }
 
 // ToolsDropper is a driver whose Reimage takes the platform's tools image
@@ -156,6 +162,13 @@ type BootOptions struct {
 	// Disconnect: every network card of the VM is disconnected at this
 	// switch (a test copy of a new VM, started beside the running source).
 	Disconnect bool
+	// NICModel: the model every network card gets at this switch, while
+	// the VM is powered off: "virtio" when the guest adaptation proved the
+	// system carries the VirtIO network driver, else "e1000"; the job's
+	// nic_model setting wins. Each card keeps its MAC address (or gets the
+	// one in MACs), its network and its connect state. "" = the cards stay
+	// as they are.
+	NICModel string
 }
 
 // TestCloner is a driver whose platform can make a copy of a migration's
@@ -341,13 +354,15 @@ func New(driver string, params map[string]string) (Driver, error) {
 	return f(params)
 }
 
-// SpecFor derives the VM to create from the source inventory. The network
-// card is one every operating system knows (e1000). The disks are VirtIO
-// WHILE COPYING: the boot image has the driver, and on HCI an emulated IDE
-// disk reads and writes at 15-20 MB/s where VirtIO does 160 (measured on the
-// lab, 2026-12-02: the whole copy was limited by the new VM's IDE disk).
-// What the migrated system gets afterwards is decided at cutover, when the
-// guest adaptation knows whether it carries the VirtIO driver.
+// SpecFor derives the VM to create from the source inventory. The disks
+// and the network cards are VirtIO WHILE COPYING: the boot image has both
+// drivers, and on HCI an emulated IDE disk reads and writes at 15-20 MB/s
+// where VirtIO does 160 (measured on the lab, 2026-12-02: the whole copy
+// was limited by the new VM's IDE disk); an emulated e1000 card is a 1 Gbit
+// link that costs the host CPU for every packet. What the migrated system
+// gets afterwards is decided at cutover, when the guest adaptation knows
+// whether it carries the VirtIO drivers (BootOptions.Virtio, NICModel):
+// without them, an IDE disk and e1000 cards.
 func SpecFor(m *inventory.Machine, name string, keepMAC bool) *VMSpec {
 	s := &VMSpec{Name: name, CPUs: m.CPUs, MemoryMB: m.MemoryMB, Firmware: m.Firmware, DiskBus: "virtio", OS: m.OS}
 	if s.CPUs < 1 {
@@ -368,16 +383,39 @@ func SpecFor(m *inventory.Machine, name string, keepMAC bool) *VMSpec {
 		s.DiskMB = append(s.DiskMB, (d.Size+(1<<20)-1)>>20)
 	}
 	for _, n := range m.NICs {
-		nic := NICSpec{Model: "e1000", Connect: true, Network: n.Network}
+		nic := NICSpec{Model: CopyNICModel, Connect: true, Network: n.Network}
 		if keepMAC {
 			nic.MAC = n.MAC
 		}
 		s.NICs = append(s.NICs, nic)
 	}
 	if len(s.NICs) == 0 {
-		s.NICs = []NICSpec{{Model: "e1000", Connect: true}}
+		s.NICs = []NICSpec{{Model: CopyNICModel, Connect: true}}
 	}
 	return s
+}
+
+// CopyNICModel is the network card model of a new VM while the boot image
+// copies (SpecFor). FallbackNICModel is the one a migrated system gets
+// when it was not found to carry the VirtIO network driver: every system
+// of the last twenty years has a driver for it.
+const (
+	CopyNICModel     = "virtio"
+	FallbackNICModel = "e1000"
+)
+
+// CutoverNICModel is the model the network cards of the migrated system
+// get at the switch to its own disk, and why: the job's setting ("job"),
+// VirtIO when the guest adaptation found the driver ("driver"), else e1000
+// ("no-driver").
+func CutoverNICModel(jobSetting string, virtioNet bool) (model, why string) {
+	switch {
+	case jobSetting != "":
+		return jobSetting, "job"
+	case virtioNet:
+		return CopyNICModel, "driver"
+	}
+	return FallbackNICModel, "no-driver"
 }
 
 // ---------------------------------------------------------------------------
@@ -447,13 +485,17 @@ func windowsGuest(os string) bool { return strings.Contains(strings.ToLower(os),
 
 // AfterCutover is what a person does once the final pass is finalized.
 // virtio: the guest adaptation found the VirtIO driver in the migrated
-// system (false: it must start from an IDE disk).
-func AfterCutover(s *VMSpec, virtio bool) string {
+// system (false: it must start from an IDE disk). nicModel: the model its
+// network cards must have (CutoverNICModel); "" says nothing about them.
+func AfterCutover(s *VMSpec, virtio bool, nicModel string) string {
 	// The VM switches itself off after the final pass (the manager tells it
 	// to), so there is no "power off" step for the person.
 	t := fmt.Sprintf("VM %q switches itself off. Set its boot order to disk first (disk 1), or detach the hcimig ISO, then power it on.", s.Name)
 	if !virtio {
 		t += " This system does not carry the VirtIO disk driver: if the VM's disk is VirtIO, change it to IDE first (on HCI: turn off \"Support VirtIO\" in the VM's advanced settings)."
+	}
+	if nicModel != "" && nicModel != CopyNICModel {
+		t += fmt.Sprintf(" Its network cards must be %s: change the model of each card to %s before you power it on (keep its MAC address and network); the system was not found to carry the VirtIO network driver.", nicModel, nicModel)
 	}
 	return t
 }

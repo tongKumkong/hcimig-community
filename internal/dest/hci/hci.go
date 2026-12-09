@@ -1648,9 +1648,9 @@ func (d *driver) createVM(c *Client, p *plan, spec *dest.VMSpec) (*dest.VM, erro
 	for k, v := range map[string]string{
 		"name": spec.Name, "ostype": ostype(spec.OS), "cores": fmt.Sprint(cores), "sockets": fmt.Sprint(sockets), "memory": fmt.Sprint(spec.MemoryMB),
 		"boot": "dc", "bootdisk": "ide0", "uefi_bios": uefi, "cfgstorage": p.st.ID, "cpu": cpu.Model, "graphic_type": displayFor(uefi == "1"),
-		// The e1000 card works everywhere. use_vblk ("Support VirtIO") is
-		// set below from the spec: on while the boot image copies, decided
-		// again for the migrated system at cutover (BootDisk).
+		// use_vblk ("Support VirtIO") is set below from the spec: on while
+		// the boot image copies, decided again for the migrated system at
+		// cutover (BootDisk), as the network cards' model is.
 		"use_vblk": "no", "use_vhost_user_block": "0",
 		"schedopt": "0", "host_gpu": "0", "abnormal_recovery": "1", "onboot": "0", "logo": "0", "invtsc": "0", "numa": "1", "cpu_exclusive": "0",
 		"cpu_reserve": "0", "hugepage": "0", "hotplug": "3", "set_net": "0", "mouse_type": "usb", "splash_time": "0", "ha_enable": "1",
@@ -1695,7 +1695,7 @@ func (d *driver) createVM(c *Client, p *plan, spec *dest.VMSpec) (*dest.VM, erro
 		mac := gen[i]
 		model := n.Model
 		if model == "" {
-			model = "e1000"
+			model = dest.CopyNICModel
 		}
 		connect := "on"
 		if !n.Connect {
@@ -1897,7 +1897,7 @@ func (d *driver) BootDisk(vm *dest.VM, o dest.BootOptions) error {
 			coresWas = 0
 		}
 	}
-	vm.IDEKept, vm.DiskNote, vm.DiskHint = false, "", ""
+	vm.IDEKept, vm.DiskNote, vm.DiskHint, vm.NICModel, vm.NICNote = false, "", "", "", ""
 	if err := c.edit(vm.ID, change); err != nil {
 		// HCI refuses to move a disk from IDE to VirtIO for a Windows guest
 		// type whose tools are not installed ("VirtIO disks can be used on
@@ -1984,6 +1984,7 @@ func (d *driver) BootDisk(vm *dest.VM, o dest.BootOptions) error {
 		d.tl.Event(trace.Info, "boot.switch-to-disk", fmt.Sprintf("VM %s: display adapter set to Standard VGA (it was Cirrus). With Cirrus, HCI's UEFI firmware leaves a system no memory below 1 MB and some systems do not start", vm.ID),
 			trace.F{"vmid": vm.ID, "display": displayUEFI, "display_was": displayWas})
 	}
+	d.nicModels(c, vm, o.NICModel, keepBus)
 	d.sourceMACs(c, vm, o.MACs, keepBus)
 	// The boot image carries a credential (the new VMs' key): the migrated
 	// system must never see it. Confirmed out of every CD drive before the
@@ -2007,6 +2008,95 @@ func (d *driver) BootDisk(vm *dest.VM, o dest.BootOptions) error {
 		return nil // started by Start, or left off as the job asks
 	}
 	return d.Start(vm)
+}
+
+// cardModel returns a network card's setting (model=MAC,key=value,...)
+// with another model; everything after the model (the MAC address, the
+// network, connect) is kept. cardModelOf is the model of a setting.
+func cardModel(s, model string) string {
+	if eq := strings.Index(s, "="); eq > 0 {
+		return model + s[eq:]
+	}
+	return s
+}
+
+func cardModelOf(s string) string {
+	if eq := strings.Index(s, "="); eq > 0 {
+		return s[:eq]
+	}
+	return ""
+}
+
+// netSlots: the VM's network cards (net0, net1, ...) in order.
+func netSlots(cfg Config) []string {
+	var keys []string
+	for k, v := range cfg {
+		if _, ok := v.(string); ok && isSlot(k, "net") {
+			keys = append(keys, k)
+		}
+	}
+	sort.Slice(keys, func(a, b int) bool {
+		x, _ := strconv.Atoi(keys[a][3:])
+		y, _ := strconv.Atoi(keys[b][3:])
+		return x < y
+	})
+	return keys
+}
+
+// nicModels gives the powered-off VM's network cards the model the
+// migrated system gets (BootOptions.NICModel), in an edit of its own after
+// the one that switched the VM to its disk, as the MAC addresses are
+// (sourceMACs): that edit stays what it always was. Each card keeps its
+// address, network and connect state. Read back. A refusal never stops
+// the cutover: the system starts, and the record says what to set by hand
+// (a system without the VirtIO network driver has no network on a VirtIO
+// card).
+func (d *driver) nicModels(c *Client, vm *dest.VM, model, keepBus string) {
+	if model == "" {
+		return
+	}
+	cfg, err := c.config(vm.ID)
+	if err != nil {
+		vm.NICNote = fmt.Sprintf("the VM's network cards could not be read to set their model to %s (%v): check them on HCI (edit the VM, network card, model) before the system is used", model, err)
+		d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("VM %s: %s", vm.ID, vm.NICNote), trace.F{"vmid": vm.ID, "nic_model": model, "error": err.Error()})
+		return
+	}
+	slots := netSlots(cfg)
+	ch := map[string]string{}
+	was := ""
+	for _, k := range slots {
+		cur := cfg[k].(string)
+		if m := cardModelOf(cur); m != "" && m != model {
+			ch[k], was = cardModel(cur, model), m
+		}
+	}
+	vm.NICModel = model
+	if len(ch) == 0 {
+		return // made with that model (the copy's VirtIO, for a system with the driver)
+	}
+	ch["use_vblk"] = keepBus // see BootDisk's read-back
+	if err := c.edit(vm.ID, ch); err != nil {
+		vm.NICModel = was
+		vm.NICNote = fmt.Sprintf("HCI did not change the network cards to %s (%v): they stay %s. Set the model of each card to %s on HCI (edit the VM, network card; keep its MAC address) before the system is used", model, err, was, model)
+		d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("VM %s: %s", vm.ID, vm.NICNote), trace.F{"vmid": vm.ID, "nic_model": model, "nic_model_was": was, "error": err.Error()})
+		return
+	}
+	if cfg2, err := c.config(vm.ID); err == nil {
+		var off []string
+		for _, k := range netSlots(cfg2) {
+			if m := cardModelOf(cfg2[k].(string)); m != model {
+				off = append(off, k+" "+m)
+				vm.NICModel = m
+			}
+		}
+		if len(off) > 0 {
+			vm.NICNote = fmt.Sprintf("HCI kept network cards on another model than %s although it took the change (%s). Set the model of each card to %s on HCI (edit the VM, network card; keep its MAC address) before the system is used", model, strings.Join(off, ", "), model)
+			d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("VM %s: %s", vm.ID, vm.NICNote), trace.F{"vmid": vm.ID, "nic_model": model, "cards": off})
+			return
+		}
+	}
+	d.tl.Event(trace.Info, "boot.switch-to-disk", fmt.Sprintf("network cards of VM %s set to %s (they were %s while the boot image copied)", vm.ID, model, was),
+		trace.F{"vmid": vm.ID, "nic_model": model, "nic_model_was": was, "cards": len(ch) - 1})
 }
 
 // cardConnect returns a network card's setting (model=MAC,key=value,...)
