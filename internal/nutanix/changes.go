@@ -206,14 +206,11 @@ func (d *Disk) regionsSince(t changeToken) ([]transfer.Extent, error) {
 		return nil, fmt.Errorf("the snapshot of the last pass (%s) belongs to VM %s, not %s", t.snap, prev.VMCreateSpec.UUID, s.vm)
 	}
 	var ref string
-	if prev.VMCreateSpec != nil {
-		for _, pd := range prev.VMCreateSpec.VMDiskInfo {
-			if pd.cdrom() || pd.DiskAddress == nil || diskKey(pd.DiskAddress.bus(), pd.DiskAddress.index()) != d.key {
-				continue
-			}
-			if sz := pd.size(); sz > 0 && sz != d.size {
-				return nil, fmt.Errorf("the disk is %d bytes in the snapshot of the last pass but %d bytes now", sz, d.size)
-			}
+	if pd, ok := snapshotDisks(prev.VMCreateSpec.specDisks(), map[string]string{d.liveVMDisk: d.key})[d.key]; ok {
+		if sz := pd.size(); sz > 0 && sz != d.size {
+			return nil, fmt.Errorf("the disk is %d bytes in the snapshot of the last pass but %d bytes now", sz, d.size)
+		}
+		if pd.DiskAddress != nil {
 			ref = pd.DiskAddress.NDFSFilepath
 		}
 	}

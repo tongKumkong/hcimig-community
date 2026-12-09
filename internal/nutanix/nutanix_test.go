@@ -996,3 +996,43 @@ func TestShutdownThroughPrism(t *testing.T) {
 		t.Fatal("an unknown VM must be an error")
 	}
 }
+
+// A real cluster (AOS, 2026-12-09) answered GET v2.0/snapshots/{uuid}
+// without vm_disk_info in vm_create_spec: the create-spec shape lists the
+// disks as vm_disks, possibly with the address under vm_disk_clone.
+func TestSnapshotSpecShapes(t *testing.T) {
+	for _, shape := range []string{"vm_disks", "clone", "nobus", "byvmdisk"} {
+		t.Run(shape, func(t *testing.T) {
+			f := newFake(t)
+			f.snapShape = shape
+			f.addVM(uefiVM())
+			c := connectT(t, f, nil)
+			s, err := c.Open(uefiUUID, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if len(s.Disks) != 3 {
+				t.Fatalf("%d disks", len(s.Disks))
+			}
+			for _, d := range s.Disks {
+				if !bytes.Equal(readAll(t, d), diskData(uefiVM(), d.Info().Name)) {
+					t.Fatalf("disk %s differs", d.Info().Name)
+				}
+			}
+			s.Close()
+			checkClean(t, f)
+		})
+	}
+	t.Run("none", func(t *testing.T) {
+		f := newFake(t)
+		f.snapShape = "none"
+		f.addVM(uefiVM())
+		c := connectT(t, f, nil)
+		_, err := c.Open(uefiUUID, Options{})
+		if err == nil || !strings.Contains(err.Error(), "lists no disks") || !strings.Contains(err.Error(), `"vm_nics"`) {
+			t.Fatalf("want the error to show what the cluster sent: %v", err)
+		}
+		checkClean(t, f)
+	})
+}

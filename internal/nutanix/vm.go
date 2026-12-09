@@ -84,6 +84,37 @@ type vmDiskInfo struct {
 	Shared               bool         `json:"shared"`
 	Size                 *num         `json:"size"`
 	StorageContainerUUID string       `json:"storage_container_uuid"`
+	// SourceDiskAddress is where the disk came from (in a snapshot: the
+	// VM's live disk, per the v2.0 VmDiskInfoDTO).
+	SourceDiskAddress *diskAddress `json:"source_disk_address"`
+	// The create-spec shape (vm_disks of a snapshot's vm_create_spec) may
+	// carry the address and size under vm_disk_clone or vm_disk_create.
+	VMDiskClone  *vmDiskClone  `json:"vm_disk_clone"`
+	VMDiskCreate *vmDiskCreate `json:"vm_disk_create"`
+}
+
+type vmDiskClone struct {
+	DiskAddress *diskAddress `json:"disk_address"`
+	MinimumSize *num         `json:"minimum_size"`
+}
+
+type vmDiskCreate struct {
+	Size *num `json:"size"`
+}
+
+// filled returns d with the address and size taken from vm_disk_clone or
+// vm_disk_create where the entry itself gives none.
+func (d vmDiskInfo) filled() vmDiskInfo {
+	if d.DiskAddress == nil && d.VMDiskClone != nil {
+		d.DiskAddress = d.VMDiskClone.DiskAddress
+	}
+	if d.Size == nil && d.VMDiskClone != nil {
+		d.Size = d.VMDiskClone.MinimumSize
+	}
+	if d.Size == nil && d.VMDiskCreate != nil {
+		d.Size = d.VMDiskCreate.Size
+	}
+	return d
 }
 
 func (d *vmDiskInfo) cdrom() bool {
@@ -139,9 +170,27 @@ type vmConfig struct {
 	HostUUID        string       `json:"host_uuid"`
 	Boot            *bootConfig  `json:"boot"`
 	VMDiskInfo      []vmDiskInfo `json:"vm_disk_info"`
+	VMDisks         []vmDiskInfo `json:"vm_disks"` // a snapshot's vm_create_spec lists them here
 	VMNICs          []vmNIC      `json:"vm_nics"`
 	GPUsAssigned    bool         `json:"gpus_assigned"`
 	VMGPUs          []vmGPU      `json:"vm_gpus"`
+}
+
+// specDisks returns the disks of a snapshot's vm_create_spec, whichever
+// of vm_disk_info or vm_disks the cluster filled.
+func (v *vmConfig) specDisks() []vmDiskInfo {
+	if v == nil {
+		return nil
+	}
+	src := v.VMDiskInfo
+	if len(src) == 0 {
+		src = v.VMDisks
+	}
+	out := make([]vmDiskInfo, 0, len(src))
+	for _, d := range src {
+		out = append(out, d.filled())
+	}
+	return out
 }
 
 func (v *vmConfig) cpus() int {
@@ -194,6 +243,7 @@ type vdisk struct {
 	VMDiskUUID string
 	Size       int64
 	Shared     bool
+	Container  string // storage_container_uuid
 }
 
 func diskKey(bus string, index int) string { return bus + "." + strconv.Itoa(index) }
@@ -207,7 +257,7 @@ func sortedDisks(v *vmConfig) (disks []vdisk, vgDisks []vdisk, notes []string) {
 			continue
 		}
 		a := d.DiskAddress
-		vd := vdisk{Bus: a.bus(), Index: a.index(), Label: a.label(), Size: d.size(), Shared: d.Shared}
+		vd := vdisk{Bus: a.bus(), Index: a.index(), Label: a.label(), Size: d.size(), Shared: d.Shared, Container: d.StorageContainerUUID}
 		if a != nil {
 			vd.VMDiskUUID = a.VMDiskUUID
 		}

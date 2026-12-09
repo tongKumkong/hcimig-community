@@ -2,6 +2,7 @@ package nutanix
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -264,18 +265,19 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 	logf("nutanix: took snapshot %q (%s) of %q", s.snap.name, s.SnapshotUUID(), v.cfg.Name)
 
 	// 2. Find each disk in the snapshot.
-	snapDisks := map[string]vmDiskInfo{}
-	if snap.VMCreateSpec != nil {
-		for _, d := range snap.VMCreateSpec.VMDiskInfo {
-			if d.cdrom() || d.DiskAddress == nil {
-				continue
-			}
-			snapDisks[diskKey(d.DiskAddress.bus(), d.DiskAddress.index())] = d
+	// Its bus/index names it; failing that (a snapshot may give only the
+	// vmdisk of its own copy), the bus/index or the vmdisk of the live disk
+	// it came from (source_disk_address).
+	liveByVMDisk := map[string]string{}
+	for _, d := range v.disks {
+		if d.VMDiskUUID != "" {
+			liveByVMDisk[d.VMDiskUUID] = diskKey(d.Bus, d.Index)
 		}
 	}
+	snapDisks := snapshotDisks(snap.VMCreateSpec.specDisks(), liveByVMDisk)
 	if len(snapDisks) == 0 {
-		return nil, fmt.Errorf("nutanix: snapshot %q (%s) lists no disks (GET v2.0/snapshots/%s: vm_create_spec.vm_disk_info is empty)",
-			s.snap.name, s.SnapshotUUID(), s.SnapshotUUID())
+		return nil, fmt.Errorf("nutanix: snapshot %q (%s) lists no disks (GET v2.0/snapshots/%s: no non-CD-ROM entry with a disk_address in vm_create_spec.vm_disk_info or vm_disks; the cluster sent: %s)",
+			s.snap.name, s.SnapshotUUID(), s.SnapshotUUID(), snap.specShown())
 	}
 
 	// 3. One image per disk, 4. read it.
@@ -286,8 +288,11 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 			return nil, fmt.Errorf("nutanix: disk %s of VM %q is not in snapshot %q; the VM's disks changed while the snapshot was taken, run again",
 				d.Label, v.cfg.Name, s.snap.name)
 		}
-		if sd.DiskAddress.VMDiskUUID == "" {
-			return nil, fmt.Errorf("nutanix: snapshot %q reports disk %s without a vmdisk_uuid; it cannot be cloned into an image", s.snap.name, d.Label)
+		if sd.DiskAddress == nil || sd.DiskAddress.VMDiskUUID == "" {
+			return nil, fmt.Errorf("nutanix: snapshot %q reports disk %s without a vmdisk_uuid; it cannot be cloned into an image (the cluster sent: %s)", s.snap.name, d.Label, snap.specShown())
+		}
+		if sd.DiskAddress.VMDiskUUID == d.VMDiskUUID {
+			logf("nutanix: snapshot %q gives disk %s the same vmdisk_uuid as the VM's live disk; the image is cloned from it within snapshot group %s", s.snap.name, d.Label, snap.GroupUUID)
 		}
 		if sz := sd.size(); sz > 0 && sz != d.Size {
 			return nil, fmt.Errorf("nutanix: disk %s is %d bytes in the snapshot but %d bytes in the VM configuration", d.Label, sz, d.Size)
@@ -366,6 +371,33 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 	return s, nil
 }
 
+// snapshotDisks keys the non-CD-ROM disks of a snapshot's spec by the
+// bus.index of the VM disk each one copies: its own disk_address, else
+// source_disk_address, else the live disk whose vmdisk_uuid
+// source_disk_address names.
+func snapshotDisks(l []vmDiskInfo, liveByVMDisk map[string]string) map[string]vmDiskInfo {
+	out := map[string]vmDiskInfo{}
+	for _, d := range l {
+		if d.cdrom() || (d.SourceDiskAddress != nil && d.SourceDiskAddress.IsCDROM) {
+			continue
+		}
+		key := ""
+		for _, a := range []*diskAddress{d.DiskAddress, d.SourceDiskAddress} {
+			if a != nil && a.bus() != "" && a.index() >= 0 {
+				key = diskKey(a.bus(), a.index())
+				break
+			}
+		}
+		if key == "" && d.SourceDiskAddress != nil {
+			key = liveByVMDisk[d.SourceDiskAddress.VMDiskUUID]
+		}
+		if key != "" {
+			out[key] = d
+		}
+	}
+	return out
+}
+
 // snapshotDTO is get.dto.acropolis.SnapshotInfoDTO.
 type snapshotDTO struct {
 	UUID         string    `json:"uuid"`
@@ -374,6 +406,37 @@ type snapshotDTO struct {
 	Deleted      bool      `json:"deleted"`
 	CreatedTime  num       `json:"created_time"`
 	VMCreateSpec *vmConfig `json:"vm_create_spec"`
+	// raw is vm_create_spec as the cluster sent it, for the error when no
+	// disk can be found in it.
+	raw json.RawMessage
+}
+
+func (s *snapshotDTO) UnmarshalJSON(b []byte) error {
+	type plain snapshotDTO
+	var p plain
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	var r struct {
+		Spec json.RawMessage `json:"vm_create_spec"`
+	}
+	_ = json.Unmarshal(b, &r)
+	*s = snapshotDTO(p)
+	s.raw = r.Spec
+	return nil
+}
+
+// specShown is vm_create_spec as sent (it holds names, uuids and file
+// paths, no secrets), cut to 4 KB.
+func (s *snapshotDTO) specShown() string {
+	t := strings.TrimSpace(string(s.raw))
+	if t == "" || t == "null" {
+		return "no vm_create_spec at all"
+	}
+	if len(t) > 4096 {
+		t = t[:4096] + "...(cut)"
+	}
+	return t
 }
 
 func (s *Session) createSnapshot(ctx context.Context) (*snapshotDTO, error) {
@@ -451,6 +514,15 @@ func (s *Session) makeImage(ctx context.Context, img *object, d vdisk, sd vmDisk
 	clone := map[string]interface{}{"disk_address": map[string]interface{}{"vmdisk_uuid": sd.DiskAddress.VMDiskUUID}}
 	if group != "" {
 		clone["snapshot_group_uuid"] = group
+	}
+	// Required by the v2.0 spec when the source is a snapshot vmdisk: the
+	// container the image is made in (the disk's own).
+	if ct := sd.StorageContainerUUID; ct != "" {
+		clone["storage_container_uuid"] = ct
+	} else if d.Container != "" {
+		clone["storage_container_uuid"] = d.Container
+	} else {
+		return nil, fmt.Errorf("nutanix: neither the snapshot nor the VM names the storage container of disk %s (storage_container_uuid); Prism needs it to clone a snapshot disk into an image", d.Label)
 	}
 	body := map[string]interface{}{
 		"uuid": img.uuid, "name": img.name, "annotation": annotation(s.vm, s.vmName, d.Label),

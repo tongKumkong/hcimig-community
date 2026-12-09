@@ -104,6 +104,11 @@ type fake struct {
 	snapTaskNever  bool
 	imageTaskFail  string
 	imageTaskNever bool
+	// snapShape: how a snapshot's vm_create_spec lists disks: "" as
+	// vm_disk_info, "vm_disks" (the create-spec shape a real cluster
+	// sent), "clone" (vm_disks with the address under vm_disk_clone),
+	// "none" (no disks at all).
+	snapShape string
 	fileFail       func(off int64) int
 	deleteFail     map[string]int // uuid -> status
 	hook           func(method, path string)
@@ -394,6 +399,37 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 				sn.disks[cid] = append([]byte(nil), d.data...)
 			}
 			sn.spec = f.vmJSON(vm, true, true, ids)
+			switch f.snapShape {
+			case "vm_disks", "clone":
+				l, _ := sn.spec["vm_disk_info"].([]map[string]interface{})
+				delete(sn.spec, "vm_disk_info")
+				if f.snapShape == "clone" {
+					for _, e := range l {
+						e["vm_disk_clone"] = map[string]interface{}{"disk_address": e["disk_address"], "minimum_size": e["size"]}
+						delete(e, "disk_address")
+						delete(e, "size")
+					}
+				}
+				sn.spec["vm_disks"] = l
+			case "none":
+				delete(sn.spec, "vm_disk_info")
+			case "nobus", "byvmdisk":
+				// The snapshot's own copy named by vmdisk only; where it
+				// came from in source_disk_address (bus/index, or only the
+				// live vmdisk).
+				l, _ := sn.spec["vm_disk_info"].([]map[string]interface{})
+				for i, e := range l {
+					a, _ := e["disk_address"].(map[string]interface{})
+					d := vm.disks[i]
+					src := map[string]interface{}{"vmdisk_uuid": d.vmdisk, "is_cdrom": d.cdrom}
+					if f.snapShape == "nobus" {
+						src["device_bus"], src["device_index"] = d.bus, d.index
+					}
+					e["source_disk_address"] = src
+					delete(a, "device_bus")
+					delete(a, "device_index")
+				}
+			}
 			f.snaps[id] = sn
 		}
 		writeJSON(w, 200, map[string]interface{}{"task_uuid": f.newTask("kSnapshotCreate", f.snapTaskFail, f.snapTaskNever,
@@ -441,11 +477,16 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 				Addr struct {
 					VMDisk string `json:"vmdisk_uuid"`
 				} `json:"disk_address"`
-				Group string `json:"snapshot_group_uuid"`
+				Group     string `json:"snapshot_group_uuid"`
+				Container string `json:"storage_container_uuid"`
 			} `json:"vm_disk_clone_spec"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Clone == nil || body.Type != "DISK_IMAGE" {
 			v2err(w, 400, "bad image spec")
+			return
+		}
+		if body.Clone.Container == "" { // required by the v2.0 spec for a snapshot vmdisk
+			v2err(w, 400, "storage_container_uuid is required to clone a snapshot vmdisk")
 			return
 		}
 		var data []byte
