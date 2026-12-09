@@ -160,6 +160,11 @@ func TestPDThreePasses(t *testing.T) {
 		if _, ok := d.Allocated(); ok {
 			t.Fatalf("disk %s: allocated regions asked although the changes are known", d.key)
 		}
+		// A pass that reads the whole disk all the same (the compare before
+		// a cutover) gets them when it asks.
+		if ext, ok := d.AllocatedForFull(); !ok || len(ext) == 0 {
+			t.Fatalf("disk %s: no allocated regions for a pass that reads everything: %v %v", d.key, ext, ok)
+		}
 		if !bytes.Equal(readAll(t, d), diskData(f.vms[legacyUUID], d.info.Name)) {
 			t.Fatalf("disk %s differs", d.key)
 		}
@@ -406,4 +411,56 @@ func TestPDFakeRefusesAbsolutePath(t *testing.T) {
 		t.Fatalf("absolute path: %v", err)
 	}
 	_ = f
+}
+
+// Seen at a site (AOS 7.3.0.6, 2026-12-09): the delete of hcimig's domain
+// answered 204 and the domain was still listed right after, so the manager
+// warned that it "could not be removed" although Prism removed it. A deleted
+// domain is asked for again for a while, a domain Prism marks as being
+// removed counts as gone, and one that stays listed is still an error.
+func TestPDDeleteStaysListedForAWhile(t *testing.T) {
+	oldWait, oldEvery := pdGoneWait, pdGoneEvery
+	pdGoneWait, pdGoneEvery = 2*time.Second, 5*time.Millisecond
+	defer func() { pdGoneWait, pdGoneEvery = oldWait, oldEvery }()
+	for _, tc := range []struct {
+		name   string
+		linger int
+		marked bool
+		ok     bool
+	}{
+		{"listed three more times, then gone", 3, false, true},
+		{"marked for removal", 1000, true, true},
+		{"stays listed", 100000, false, false},
+	} {
+		f, c, dial := pdFake(t)
+		s := pdPass(t, c, dial, false)
+		s.Close()
+		f.mu.Lock()
+		st := f.pdst()
+		st.linger, st.marked = tc.linger, tc.marked
+		var p *fPD
+		for _, d := range st.doms {
+			p = d
+		}
+		f.mu.Unlock()
+		if p == nil {
+			t.Fatalf("%s: the pass left no domain to remove", tc.name)
+		}
+		if tc.ok {
+			pdGoneWait = 2 * time.Second
+		} else {
+			pdGoneWait = 50 * time.Millisecond
+		}
+		q, err := c.getPD(context.Background(), p.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = c.dropPD(context.Background(), *q, legacyUUID, func(string, ...interface{}) {})
+		if tc.ok && err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if !tc.ok && (err == nil || !strings.Contains(err.Error(), "still listed")) {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+	}
 }

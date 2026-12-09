@@ -167,6 +167,16 @@ function stateWith(jobs, extraNodes) {
     assert.ok(e.stalled && e.left === null, 'no new data for a minute: stalled, no ETA');
     R.update('j', p(1), t0 + 80000); // a new pass started: history reset
     assert.strictEqual(R.eta('j', p(1), t0 + 80000).left, null);
+    // A first copy that skips never-written areas (a site, 2026-12-09: "2 h
+    // 31 min left" for a copy of 10 minutes): the time left is what is
+    // still to read at the read speed, not the disk size.
+    const q = (done, read, left) => ({ total_size: 200 * GB, total_done: done * GB, read_bytes: read * GB, read_left: left * GB });
+    R.update('k', q(0, 0, 46), t0);
+    R.update('k', q(1, 1, 45), t0 + 10000);
+    e = R.eta('k', q(1, 1, 45), t0 + 10000);
+    assert.strictEqual(Math.round(e.left), 450, '45 GB to read at 0.1 GB/s, not 199 GB');
+    e = R.eta('k', { total_size: 200 * GB, total_done: 1 * GB, read_bytes: 1 * GB }, t0 + 10000);
+    assert.strictEqual(Math.round(e.left), 1990, 'an older reader without read_left: as before');
     R.forget({});
     assert.deepStrictEqual(plain(Object.keys(R.m)), []);
     assert.deepStrictEqual(plain(R.eta('x', null, 0)), { pct: 0, bps: 0, left: null, stalled: false });
@@ -2292,15 +2302,14 @@ function stateWith(jobs, extraNodes) {
   // ------------------------------------------- Hyper-V, Nutanix, untested
   const untestedIn = (root) => root.querySelectorAll('[data-untested]').map((b) => b.getAttribute('data-untested'));
   for (const lang of ['en', 'th']) {
-    await test('add a machine: Hyper-V and Nutanix choices carry the Untested badge, the others do not (' + lang + ')', async () => {
+    await test('add a machine: the Hyper-V choice carries the Untested badge, the others do not (Nutanix since the site migration of 2026-12-09) (' + lang + ')', async () => {
       const win = await bootDemo('?demo=1&all=1', lang);
       await visit(win, '#/add');
       const main = win.document.getElementById('main');
       const cards = main.querySelectorAll('a.route-card');
       const badgeOf = (route) => untestedIn(cards.filter((a) => a.getAttribute('href') === '#/add/' + route)[0]);
       assert.deepStrictEqual(badgeOf('hyperv'), ['hyperv']);
-      assert.deepStrictEqual(badgeOf('nutanix'), ['nutanix']);
-      ['linux', 'windows', 'vmware', 'iso'].forEach((r) => assert.deepStrictEqual(badgeOf(r), [], r + ' has no badge'));
+      ['linux', 'windows', 'vmware', 'iso', 'nutanix'].forEach((r) => assert.deepStrictEqual(badgeOf(r), [], r + ' has no badge'));
       assert.ok(cards.filter((a) => a.getAttribute('data-untested') == null).every((a) => a.querySelectorAll('[data-untested]').every((b) => b.textContent === win.HC.t('untested.badge'))));
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
     });
@@ -2438,7 +2447,7 @@ function stateWith(jobs, extraNodes) {
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
   });
 
-  await test('the platforms table from the manager decides the badge; without it Hyper-V and Nutanix are untested', async () => {
+  await test('the platforms table from the manager decides the badge; without it Hyper-V is untested', async () => {
     const win = await bootDemo('?demo=1&all=1', 'en');
     const A = win.HC.app, W = A.demo.world;
     const main = win.document.getElementById('main');
@@ -2448,14 +2457,14 @@ function stateWith(jobs, extraNodes) {
     W.changed(); await visit(win, '#/machine/' + encodeURIComponent(hv.id));
     assert.deepStrictEqual(untestedIn(main), [], 'tested now: no badge');
     await visit(win, '#/add');
-    assert.deepStrictEqual(untestedIn(main).sort(), ['linux', 'nutanix'], 'follows the table');
+    assert.deepStrictEqual(untestedIn(main).sort(), ['linux'], 'follows the table');
     W.state = () => { const s = orig(); delete s.platforms; return s; };
     W.changed(); await visit(win, '#/add');
-    assert.deepStrictEqual(untestedIn(main).sort(), ['hyperv', 'nutanix'], 'old manager: the default');
+    assert.deepStrictEqual(untestedIn(main).sort(), ['hyperv'], 'old manager: the default');
   });
 
   for (const lang of ['en', 'th']) {
-    await test('Nutanix: the collector button puts one on the cluster, in Prism words, marked untested (' + lang + ')', async () => {
+    await test('Nutanix: the collector button puts one on the cluster, in Prism words, no longer marked untested (' + lang + ')', async () => {
       const win = await bootDemo('?demo=1&all=1', lang);
       const A = win.HC.app, T = (k, v) => win.HC.t(k, v);
       await visit(win, '#/add/nutanix');
@@ -2468,7 +2477,7 @@ function stateWith(jobs, extraNodes) {
       open.click(); await win.timers.advance(1500);
       const form = main.querySelector('[data-form="collector"]');
       assert.ok(form && form.textContent.indexOf(T('coll.title.nx')) >= 0, 'Nutanix title');
-      assert.ok(form.querySelector('[data-untested="nutanix-collector"]'), 'marked untested');
+      assert.ok(!form.querySelector('[data-untested]'), 'not marked untested: it ran a whole migration at a site');
       assert.ok(form.textContent.indexOf(T('coll.datastore.nx')) >= 0 && form.textContent.indexOf(T('coll.place.nx')) >= 0, 'container and cluster words');
       assert.ok(!/VMware|vSphere/.test(form.textContent), 'no VMware words: ' + form.textContent);
       const F = A.forms.col;
@@ -2478,7 +2487,7 @@ function stateWith(jobs, extraNodes) {
       for (let i = 0; i < 40 && !(conn().collector && conn().collector.state === 'ready'); i++) await win.timers.advance(400);
       assert.strictEqual(conn().collector.state, 'ready');
       const card = main.querySelectorAll('[data-conn]').filter((x) => x.getAttribute('data-conn') === 'prism.lab.local')[0];
-      assert.ok(card.querySelector('[data-collector]') && card.querySelector('[data-untested="nutanix-collector"]'), 'ready line, still marked untested');
+      assert.ok(card.querySelector('[data-collector]') && !card.querySelector('[data-untested="nutanix-collector"]'), 'ready line, no untested mark');
       assert.ok(!/vSphere/.test(card.textContent), 'no vSphere words on the card');
       assert.deepStrictEqual(badText(win), []);
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), [], 'missing translations');
@@ -2520,15 +2529,15 @@ function stateWith(jobs, extraNodes) {
   }
 
   for (const lang of ['en', 'th']) {
-    await test('Nutanix: picker badge; "not available in this build" is a calm note, not a failure; sign-in then VM list (' + lang + ')', async () => {
+    await test('Nutanix: no untested badge; "not available in this build" is a calm note, not a failure; sign-in then VM list (' + lang + ')', async () => {
       const win = await bootDemo('?demo=1&all=1', lang);
       const A = win.HC.app, T = (k, v) => win.HC.t(k, v);
       await visit(win, '#/add/nutanix');
       const main = win.document.getElementById('main');
       const byKey = (k) => main.querySelectorAll('button,input').filter((x) => x.getAttribute('data-key') === k)[0];
       const card = main.querySelectorAll('[data-conn]').filter((x) => x.getAttribute('data-conn') === 'prism.lab.local')[0];
-      assert.ok(card && untestedIn(card).indexOf('nutanix') >= 0, 'picker badge');
-      assert.ok(main.textContent.indexOf(T('untested.note')) >= 0);
+      assert.ok(card && untestedIn(card).indexOf('nutanix') < 0, 'no picker badge: the route is tested');
+      assert.ok(main.textContent.indexOf(T('untested.note')) < 0, 'no untested note');
       await tab(win, '+');
       const fill = (url, pw) => {
         byKey('nx-url').value = url; byKey('nx-url').dispatchEvent(mkEvent('input'));
@@ -6007,6 +6016,20 @@ function stateWith(jobs, extraNodes) {
       await win.timers.advance(1500);
       const nt = main().querySelector('[data-manager-notice]');
       assert.ok(nt && nt.getAttribute('data-manager-notice') === 'legacy-install' && nt.textContent.indexOf(lang === 'th' ? w.notices[0].text_th : w.notices[0].text) >= 0, 'notice: ' + (nt && nt.textContent));
+      // The manager's clock and this computer's disagree by hours: said
+      // once, quietly; within five minutes nothing is said.
+      assert.ok(!main().querySelectorAll('[data-manager-notice]').some((x) => x.getAttribute('data-manager-notice') === 'manager-clock'), 'clocks agree: no notice');
+      {
+        const st0 = w.state.bind(w);
+        w.state = () => { const s = st0(); s.now = new Date(win.Date.now() + 7 * 3600 * 1000).toISOString(); return s; };
+        w.changed(); await visit(win, '#/all'); await visit(win, '#/'); await win.timers.advance(1500);
+        const ck = main().querySelectorAll('[data-manager-notice]').filter((x) => x.getAttribute('data-manager-notice') === 'manager-clock')[0];
+        assert.ok(ck && ck.textContent === T('notice.clockAhead', { off: win.HC.core.duration(7 * 3600) }), 'clock notice: ' + (ck && ck.textContent));
+        w.state = () => { const s = st0(); s.now = new Date(win.Date.now() - 3 * 60 * 1000).toISOString(); return s; };
+        w.changed(); await visit(win, '#/all'); await visit(win, '#/'); await win.timers.advance(1500);
+        assert.ok(!main().querySelectorAll('[data-manager-notice]').some((x) => x.getAttribute('data-manager-notice') === 'manager-clock'), 'three minutes: no notice');
+        w.state = st0; w.changed(); await win.timers.advance(800);
+      }
       // A hand-made new VM: its own image from the machine page.
       const mj = Object.keys(w.jobs).map((k) => w.jobs[k]).filter((x) => x.state === 'provisioned' && w.isManual(x))[0];
       assert.ok(mj, 'a hand-made new VM waits'); {
@@ -6704,7 +6727,7 @@ function stateWith(jobs, extraNodes) {
     const inUp = up.querySelectorAll('input').filter((i) => i.getAttribute('type') === 'checkbox');
     assert.ok(inUp.length >= 1 && inUp.length <= 2, 'its switches: ' + inUp.length);
     assert.strictEqual(main().querySelectorAll('section').filter((s2) => s2.getAttribute('data-options') === 'collector' || s2.getAttribute('data-options') === 'agent').length, 0, 'no card with one switch any more');
-    assert.ok(/collectors at VMware sites/.test(up.textContent), 'the switch says what it updates');
+    assert.ok(/Update collectors automatically/.test(up.textContent), 'the switch says what it updates (collectors of every platform since 2026-12-09)');
     // Join codes: live ones in sight, the rest behind one line.
     const codes = main().querySelector('[data-wan-codes]');
     if (codes && codes.querySelectorAll('[data-code]').length) {

@@ -336,6 +336,10 @@
     (s.jobs || []).forEach(function (j) { keep[j.id] = 1; if (j.progress) A.rates.update(j.id, j.progress, now); });
     A.rates.forget(keep);
     A.S = s; A.M = C.model(s); A.ctx = null;
+    // How far the manager's clock is from this computer's (ms; null: an
+    // older manager that does not say its time).
+    var mnow = s && s.now ? Date.parse(s.now) : NaN;
+    A.clockOff = isNaN(mnow) ? null : mnow - Date.now();
     A.dataSig = stateSig(s);
     if (A.route && A.route.name === 'settings' && !A.wanLoading && A.wan) loadWan(); // remote machines reporting in
     // A VM just chosen with Migrate: its set-up form once it reports in.
@@ -953,7 +957,7 @@
   // comes from the manager (/api/state platforms); an older manager does not
   // send it, and then the two agentless routes built from documentation only
   // are untested.
-  var UNTESTED_DEFAULT = { hyperv: true, nutanix: true };
+  var UNTESTED_DEFAULT = { hyperv: true };
   function isUntested(id) {
     var ps = A.S && A.S.platforms;
     if (!ps || !ps.length) return !!UNTESTED_DEFAULT[id];
@@ -2357,7 +2361,7 @@
     if (!p || !p.total_size) return null;
     var rows = [], via = src.via;
     var route = p.mode === 'relay' ? t('travel.relay') : p.mode === 'direct' ? t('travel.direct') : '';
-    if (via) route = t(it.platform === 'hyperv' ? 'travel.viaHost' : 'travel.viaCollector', { name: via }) + (route ? ' · ' + route : '');
+    if (via) route = t(it.platform === 'hyperv' ? 'travel.viaHost' : 'travel.viaCollector', { name: via, where: collWhere(it.platform || src.platform) }) + (route ? ' · ' + route : '');
     if (route) rows.push([t('travel.route'), route]);
     rows.push([t('travel.protection'), p.secure ? t('travel.secure', { how: p.secure }) : t('travel.secureAlways')]);
     if (p.sent_bytes > 0 && p.wire_bytes > 0 && p.wire_bytes < p.sent_bytes * 0.97) {
@@ -3058,7 +3062,7 @@
       [t('vm.disks'), el('ul', { class: 'dl-list' }, (m.disks || []).map(function (d) { return el('li', null, d.name + ' · ' + C.size(d.size) + (d.boot ? ' · ' + t('src.boot') : '')); }))],
       [t('vm.nics'), el('ul', { class: 'dl-list' }, (m.nics || []).map(function (x) { return el('li', null, [x.name, x.mac, (x.addrs || []).join(', ')].filter(Boolean).join(' · ')); }))],
       [t('src.status'), el('span', null, U.badge(n.online ? 'ok' : 'bad', n.online ? t('common.online') : t('common.offline')), ' ', t('src.seen', { ago: C.ago(n.last_seen, Date.now()) }))],
-      n.via ? [t('src.via'), el('span', { 'data-via': n.via }, viaIsHyperv(n.via) ? t('src.viaHyperv', { name: n.via }) : t('src.viaText', { name: n.via }), ' ', U.badge(collectorOnline(n.via) ? 'ok' : 'bad', collectorOnline(n.via) ? t('common.online') : t('common.offline')))] : null,
+      n.via ? [t('src.via'), el('span', { 'data-via': n.via }, viaIsHyperv(n.via) ? t('src.viaHyperv', { name: n.via }) : t('src.viaText', { name: n.via, where: collWhere((n.machine || {}).platform || n.platform) }), ' ', U.badge(collectorOnline(n.via) ? 'ok' : 'bad', collectorOnline(n.via) ? t('common.online') : t('common.offline')))] : null,
       [t('src.address'), n.remote || '—'],
       clockRow(n),
       [t('src.version'), el('span', null, n.version || '—', agentRunsAs(n), agentUpdating(n) || agentOlder(n))]
@@ -3128,6 +3132,8 @@
     return 'mig_' + name + '_' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes());
   }
 
+  // collWhere: where a collector reads, by the platform of what it reads.
+  function collWhere(p) { return t(p === 'nutanix' ? 'coll.where.nx' : p === 'scp' ? 'coll.where.scp' : 'coll.where.vmware'); }
   function canFreeze(m) { return !!m && (m.platform === 'linux' || m.platform === 'vmware'); }
   // A VM read from a Nutanix cluster: it tracks changes through a
   // protection domain (job param nutanix_pd: auto, the default when unset;
@@ -4139,12 +4145,24 @@
   // 11: legacy-install, until when install commands copied before the
   // upgrade still work), in the chosen language, with its end.
   function managerNotices(s) {
-    return ((s && s.notices) || []).filter(function (n) { return n && (n.text || n.text_th); }).map(function (n) {
+    var out = ((s && s.notices) || []).filter(function (n) { return n && (n.text || n.text_th); }).map(function (n) {
       var txt = HC.lang() === 'th' && n.text_th ? n.text_th : n.text || n.text_th;
       return U.callout('info', null, el('p', null, txt, n.until ? el('span', { class: 'muted' }, ' ' + t('notice.until', { when: C.when(n.until, Date.now()) })) : null),
         { icon: 'info', cls: 'notice callout-sm', attrs: null });
     }).map(function (c, i) { c.setAttribute('data-manager-notice', (s.notices[i] && s.notices[i].id) || '1'); return c; });
+    // The manager's clock and this computer's disagree (a site, 2026-12-09:
+    // a manager 7 hours ahead for days, seen by nobody). Which one is wrong
+    // the console cannot know; it says so, and what follows the manager's.
+    var off = A.clockOff;
+    if (off != null && Math.abs(off) >= CLOCK_NOTICE_MS) {
+      var c = U.callout('info', null, el('p', null, t(off > 0 ? 'notice.clockAhead' : 'notice.clockBehind', { off: C.duration(Math.abs(off) / 1000) })),
+        { icon: 'info', cls: 'notice callout-sm', attrs: null });
+      c.setAttribute('data-manager-notice', 'manager-clock');
+      out.push(c);
+    }
+    return out;
   }
+  var CLOCK_NOTICE_MS = 5 * 60 * 1000;
   function recordMissedNotice(s) {
     var rm = s && s.record_missed;
     if (AC.limited() || !rm) return null;
@@ -4753,11 +4771,12 @@
     var sfx = c && collSuffix[c.kind];
     return t(sfx && HC.hasText(key + sfx) ? key + sfx : key, vars);
   }
-  // A collector on Nutanix or SCP has not run on a real platform yet.
+  // A collector on SCP has not run on a real platform yet (the one on a
+  // Nutanix cluster has: a whole migration at a site, 2026-12-09).
   function collectorUntested(c) {
-    if (!c || (c.kind !== 'nutanix' && c.kind !== 'scp')) return null;
+    if (!c || c.kind !== 'scp') return null;
     var b = U.badge('warn', t('untested.badge'));
-    b.setAttribute('data-untested', c.kind === 'scp' ? 'scp-collector' : 'nutanix-collector');
+    b.setAttribute('data-untested', 'scp-collector');
     return b;
   }
   // A node that starts readers for the manager: a collector at a VMware site

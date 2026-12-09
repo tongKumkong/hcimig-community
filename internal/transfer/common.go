@@ -173,9 +173,15 @@ type Progress struct {
 	// ReadMS it says how fast the source answers; the manager uses the two
 	// to find how many copies a platform host takes at once.
 	ReadBytes int64 `json:"read_bytes,omitempty"`
-	WaitMS    int64 `json:"wait_ms,omitempty"`
-	PackMS    int64 `json:"pack_ms,omitempty"`
-	SendMS    int64 `json:"send_ms,omitempty"`
+	// ReadLeft: on a pass that reads whole disks but skips the areas the
+	// source platform says were never written, the bytes it still has to
+	// read (0: not such a pass). The time left follows from it and the
+	// read speed, not from the disk size (a site, 2026-12-09: "2 h 31 min
+	// left" for a first copy that took 10 minutes).
+	ReadLeft int64 `json:"read_left,omitempty"`
+	WaitMS   int64 `json:"wait_ms,omitempty"`
+	PackMS   int64 `json:"pack_ms,omitempty"`
+	SendMS   int64 `json:"send_ms,omitempty"`
 	// Mode: "direct" (straight to the new VM) or "relay" (through the
 	// manager). Secure: how the connection is protected ("TLS 1.3").
 	Mode   string `json:"mode,omitempty"`
@@ -228,6 +234,15 @@ type SourceDisk interface {
 // A nil slice with ok=false means "no information, read everything".
 type AllocHinter interface {
 	Allocated() (extents []Extent, ok bool)
+}
+
+// FullAllocHinter is optionally implemented by a SourceDisk whose Allocated
+// gives no answer for a pass that knows what changed (it would cost a call
+// nobody needs). When such a pass reads the whole disk after all (a
+// compare-everything copy before a cutover), the sender asks here, so the
+// never-written areas are still not read. Same promise as AllocHinter.
+type FullAllocHinter interface {
+	AllocatedForFull() (extents []Extent, ok bool)
 }
 
 // FreeSpaceHinter is optionally implemented by a SourceDisk that knows which

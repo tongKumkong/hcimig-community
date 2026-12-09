@@ -85,9 +85,11 @@ hcimig จะสร้าง VM ใหม่และคัดลอกครั
 
 หน้าจอบอกว่าผิดพลาดตรงไหนและต้องทำอะไร ในประโยคเดียว ถ้ายังแก้ไม่ได้ ส่งไฟล์ diagnostics ให้ผู้ที่ดูแลคุณ:
 
-- **เครื่องเดียว:** เปิดหน้าเครื่อง แท็บ **Activity** กด **Download diagnostics**
-- **ตัว manager เอง** (การเข้าสู่ระบบ การเชื่อมต่อ หรือ console): หน้า **Settings** หัวข้อ
-  **Troubleshooting** กด **Download diagnostics**
+- **ทั้งหมด** (log ของ manager และ log การคัดลอกของทุกเครื่องใน 24 ชั่วโมงล่าสุด): ไอคอนดาวน์โหลด
+  ด้านบนของ console หรือหน้า **Settings** หัวข้อ **Troubleshooting** กด **Download diagnostics**
+  ถ้าไม่แน่ใจ ส่งไฟล์นี้
+- **เฉพาะเครื่องเดียว** (ประวัติทั้งหมดของเครื่องนั้น): เปิดหน้าเครื่อง แท็บ **Activity** กด
+  **Download diagnostics**
 
 ไฟล์มีชื่อเครื่องและ IP address แต่ไม่มีรหัสผ่านและไม่มี token เขียนเพิ่มหนึ่งประโยคว่าทำอะไรไป
 และคาดว่าจะเกิดอะไร
@@ -104,7 +106,8 @@ hcimig จะสร้าง VM ใหม่และคัดลอกครั
 | Linux (agent) | แล้ว: Debian 12, Ubuntu 22.04, Rocky Linux 9 |
 | Windows (agent) | แล้ว: Windows Server 2019 เท่านั้น |
 | Powered-off machine (boot ISO) | แล้ว |
-| Hyper-V VM, Nutanix AHV VM, VM บน Sangfor HCI แบบมีแค่ HCI | **ยัง** สร้างจากเอกสารของผู้ผลิต ยังไม่ควรใช้กับการย้ายจริง |
+| VM บน Nutanix AHV (เปิดอยู่) | แล้ว: Windows Server 2022 1 ดิสก์ บน cluster 1 แห่ง (AOS 7.3) |
+| Hyper-V VM, VM บน Sangfor HCI แบบมีแค่ HCI | **ยัง** สร้างจากเอกสารของผู้ผลิต ยังไม่ควรใช้กับการย้ายจริง |
 
 ## 8. ควรรู้
 

@@ -284,7 +284,7 @@ func TestCollectorPlacesSharedPool(t *testing.T) {
 	free := map[string]interface{}{"storage.user_free_bytes": "5593833713135"}
 	f.mu.Lock()
 	f.containers = nil
-	for i, n := range []string{"SelfServiceContainer", "objectsl750a3ec316fb495a403596c460a63839", "NutanixMetadataContainer", "app-data", "default-container-25869", "NutanixManagementShare"} {
+	for i, n := range []string{"SelfServiceContainer", "objectsl0000aaaa1111bbbb2222cccc3333dddd", "NutanixMetadataContainer", "app-data", "default-container-01", "NutanixManagementShare"} {
 		f.containers = append(f.containers, map[string]interface{}{"storage_container_uuid": fmt.Sprintf("ctr-%d", i), "name": n, "usage_stats": free})
 	}
 	f.mu.Unlock()
@@ -297,7 +297,7 @@ func TestCollectorPlacesSharedPool(t *testing.T) {
 	for _, ct := range p.Containers {
 		names = append(names, ct.Name)
 	}
-	if strings.Join(names, ",") != "default-container-25869,app-data" {
+	if strings.Join(names, ",") != "default-container-01,app-data" {
 		t.Fatalf("containers offered: %v", names)
 	}
 }

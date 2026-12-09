@@ -61,7 +61,7 @@ func TestVersionCheck(t *testing.T) {
 		tested                 bool
 	}{
 		{"vmware", "VMware ESXi", "6.5.0", true}, {"vmware", "VMware ESXi", "6.50.1", false}, {"vmware", "VMware vCenter Server", "6.5.0", false},
-		{"vmware", "VMware ESXi", "7.0.3", false}, {"hci", "Sangfor HCI", "6.12.0", true}, {"hci", "Sangfor HCI", "6.12", true}, {"hci", "Sangfor HCI", "6.11.1", false},
+		{"vmware", "VMware ESXi", "7.0.3", false}, {"hci", "Sangfor HCI", "6.12.0", true}, {"hci", "Sangfor HCI", "6.12", true}, {"hci", "Sangfor HCI", "6.11.3", true}, {"hci", "Sangfor HCI", "6.10.1", false}, {"nutanix", "Nutanix AOS", "7.3.0.6", true}, {"nutanix", "Nutanix AOS", "6.10", false},
 		{"nutanix", "Nutanix AOS", "6.5.2", false},
 	} {
 		r := &Report{Product: c.product, Version: c.version}

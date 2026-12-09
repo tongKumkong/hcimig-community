@@ -483,34 +483,45 @@ func TrailLineIn(e *trace.Event, l *time.Location) string {
 	return strings.ReplaceAll(b.String(), "\n", " ⏎ ")
 }
 
-// prepareBundle writes the bundle's files into tmp. Every event is decoded
-// and redacted again on the way (defence in depth).
-func (m *Manager) prepareBundle(tmp, id string, snap *bundleSnap) error {
+// writeTrail writes a job's trail.txt and steps.txt into dir, and
+// trail.jsonl when jsonl is set: the events from since on (zero: all of
+// them). steps.txt counts every event either way. Every event is decoded
+// and redacted again on the way (defence in depth). last is the receive
+// time of the job's newest event.
+func (m *Manager) writeTrail(dir, id string, snap *bundleSnap, jsonl bool, since time.Time) (last time.Time, err error) {
 	create := func(name string) (*os.File, *bufio.Writer, error) {
-		f, err := os.OpenFile(filepath.Join(tmp, name), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		f, err := os.OpenFile(filepath.Join(dir, name), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 		if err != nil {
 			return nil, nil, err
 		}
 		return f, bufio.NewWriterSize(f, 256<<10), nil
 	}
-	jf, jw, err := create("trail.jsonl")
-	if err != nil {
-		return err
+	var jf *os.File
+	var jw *bufio.Writer
+	if jsonl {
+		if jf, jw, err = create("trail.jsonl"); err != nil {
+			return last, err
+		}
 	}
 	tf, tw, err := create("trail.txt")
 	if err != nil {
-		jf.Close()
-		return err
+		if jf != nil {
+			jf.Close()
+		}
+		return last, err
 	}
 	var steps stepTable
-	written, skipped := 0, 0
-	var last time.Time
+	written, skipped, before := 0, 0, 0
 	scanFiles(m.store.jobFiles(id), func(e *trace.Event, _ []byte) bool {
 		if e.RT.After(last) {
 			last = e.RT
 		}
 		r := e.Redacted()
 		steps.add(&r)
+		if !since.IsZero() && e.RT.Before(since) {
+			before++
+			return true
+		}
 		// Past the cap only what a person reads: info and above, no
 		// progress ticks. Warnings and failures are always in.
 		if written > bundleTrailCap && (trace.LevelRank(r.Level) < 1 || r.Ph == trace.PhProgress) {
@@ -519,10 +530,15 @@ func (m *Manager) prepareBundle(tmp, id string, snap *bundleSnap) error {
 		}
 		line := trace.MarshalLine(&r)
 		written += len(line)
-		jw.Write(line)
+		if jsonl {
+			jw.Write(line)
+		}
 		tw.WriteString(TrailLine(&r) + "\n")
 		return true
 	})
+	if before > 0 {
+		fmt.Fprintf(tw, "(%d earlier events of this machine are not in this file: it holds the events since %s; steps.txt counts them all, and the machine's own diagnostics has every one)\n", before, since.In(showZone()).Format("2006-01-02 15:04 -07:00"))
+	}
 	if skipped > 0 {
 		fmt.Fprintf(tw, "(%d debug and progress events after the first %d MB are not in this bundle: the bundle is kept small enough to send)\n", skipped, bundleTrailCap>>20)
 	}
@@ -530,17 +546,28 @@ func (m *Manager) prepareBundle(tmp, id string, snap *bundleSnap) error {
 		f *os.File
 		w *bufio.Writer
 	}{{jf, jw}, {tf, tw}} {
+		if c.f == nil {
+			continue
+		}
 		c.w.Flush()
 		c.f.Close()
 	}
 	sf, sw, err := create("steps.txt")
 	if err != nil {
-		return err
+		return last, err
 	}
 	steps.write(sw, snap, id)
 	sw.Flush()
-	sf.Close()
+	return last, sf.Close()
+}
 
+// prepareBundle writes the bundle's files into tmp. Every event is decoded
+// and redacted again on the way (defence in depth).
+func (m *Manager) prepareBundle(tmp, id string, snap *bundleSnap) error {
+	last, err := m.writeTrail(tmp, id, snap, true, time.Time{})
+	if err != nil {
+		return err
+	}
 	// The manager's own events, and the job's nodes' events that belong to
 	// no job, from 10 minutes before the job was created until it ended
 	// (plus 10 minutes) or now: the newest part when there is more than the

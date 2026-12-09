@@ -464,6 +464,11 @@ type sendDisk struct {
 	// check blocks are read.
 	delta     []Extent
 	haveDelta bool
+	// skip: on a pass over the whole disk, the areas that hold data (sorted);
+	// the rest is not read but for the check reads. Set under mu; for the
+	// time left (Progress.ReadLeft).
+	skip      []Extent
+	haveSkip  bool
 	probeDiff int64 // check blocks outside delta that differed: the report is wrong
 	// probeSent: check blocks sent while the report was being tested. When
 	// the report proves wrong and the whole disk is compared, they are not
@@ -1143,6 +1148,19 @@ func (s *sender) sendDisk(sd *sendDisk) error {
 		sd.delta, sd.haveDelta = nil, true // nothing can differ
 	}
 	full := !sd.haveDelta || s.distrust
+	if full && !haveAlloc {
+		// The source did not say which areas hold data because the pass
+		// knew what changed; it reads the whole disk after all.
+		if h, ok := sd.src.(FullAllocHinter); ok {
+			alloc, haveAlloc = h.AllocatedForFull()
+			sort.Slice(alloc, func(i, j int) bool { return alloc[i].Offset < alloc[j].Offset })
+		}
+	}
+	if full && haveAlloc && !s.o.AuditAlloc {
+		sd.mu.Lock()
+		sd.skip, sd.haveSkip = alloc, true
+		sd.mu.Unlock()
+	}
 	if !full {
 		// Source and destination agree on what can differ: the areas the
 		// source platform reports as written since the last pass (none at
@@ -1801,6 +1819,40 @@ func readFull(d SourceDisk, p []byte, off int64, strict bool) (bad, first int64,
 	return bad, first, nil
 }
 
+// readLeft: the bytes of disk sd a whole-disk pass still reads from offset
+// from on: what holds data, and the share of the rest that is read to check
+// the source's word. ok is false when the pass skips nothing.
+func (s *sender) readLeft(sd *sendDisk, from int64) (int64, bool) {
+	sd.mu.Lock()
+	ext, have := sd.skip, sd.haveSkip
+	sd.mu.Unlock()
+	if !have || from >= sd.size {
+		return 0, false
+	}
+	var data int64
+	for i := sort.Search(len(ext), func(i int) bool { return ext[i].Offset+ext[i].Length > from }); i < len(ext); i++ {
+		a, b := ext[i].Offset, ext[i].Offset+ext[i].Length
+		if a < from {
+			a = from
+		}
+		if b > sd.size {
+			b = sd.size
+		}
+		if b > a {
+			data += b - a
+		}
+	}
+	every := int64(allocCheckEvery)
+	if s.o.Rehash || s.o.Audit {
+		every = allocCheckVerify
+	}
+	rest := sd.size - from - data
+	if rest < 0 {
+		rest = 0
+	}
+	return data + rest/every, true
+}
+
 func overlaps(ext []Extent, off, ln int64) bool {
 	i := sort.Search(len(ext), func(i int) bool { return ext[i].Offset+ext[i].Length > off })
 	return i < len(ext) && ext[i].Offset < off+ln
@@ -1858,7 +1910,15 @@ func (s *sender) progress(sd *sendDisk, disks int, done int64) (stop func()) {
 		if s.o.Progress == nil {
 			return
 		}
-		s.o.Progress(Progress{Disk: sd.idx, Disks: disks, DiskSize: sd.size, Scanned: sc,
+		var left int64
+		if rl, ok := s.readLeft(sd, sc); ok {
+			// The disks after this one: all of them, as far as is known.
+			if later := get(&s.planTotal) - done - get(&sd.plan); later > 0 {
+				rl += later
+			}
+			left = rl
+		}
+		s.o.Progress(Progress{Disk: sd.idx, Disks: disks, DiskSize: sd.size, Scanned: sc, ReadLeft: left,
 			SentBytes: get(&sd.stats.SentBytes), WireBytes: get(&sd.stats.WireBytes),
 			TotalSize: get(&s.planTotal), TotalDone: done + sc, Phase: "syncing", ReadErrors: get(&sd.stats.ReadErrors),
 			ReadMS: get(&sd.tRead) / 1e6, WaitMS: get(&sd.tWait) / 1e6, PackMS: get(&sd.tPack) / 1e6, SendMS: get(&sd.tSend) / 1e6,

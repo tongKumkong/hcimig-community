@@ -344,7 +344,7 @@ func TestNetworksEdges(t *testing.T) {
 // contain only letters, digits, and hyphens (-)". The create sends no host
 // name (optional; the migrated system keeps its own); the VM keeps its name.
 func TestConfigNoHostName(t *testing.T) {
-	s := ConfigSpec{Name: "mig_Window_Server_Temp_20261204-1800", PoolID: "pool", DatastoreID: "ds", Cores: 2, MemoryMB: 4096, DiskMB: []int64{1024},
+	s := ConfigSpec{Name: "mig_app-server-01_20261204-1800", PoolID: "pool", DatastoreID: "ds", Cores: 2, MemoryMB: 4096, DiskMB: []int64{1024},
 		Cards: []ConfigCard{{SwitchID: "edge-1", PortID: "pg-40"}}}
 	b, err := s.configBody()
 	if err != nil {

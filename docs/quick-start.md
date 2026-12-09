@@ -90,9 +90,11 @@ Changed your mind before the cutover? Nothing happened to the source. Remove the
 The page says what went wrong and what to do, in one sentence. If that does not solve it, send the
 diagnostics file to whoever supports you:
 
-- **One machine:** open the machine, tab **Activity**, press **Download diagnostics**.
-- **The manager itself** (sign-in, a connection, the console): **Settings**, section
-  **Troubleshooting**, press **Download diagnostics**.
+- **Everything** (the manager's log and every machine's copy log of the last 24 hours): the
+  download icon at the top of the console, or **Settings**, section **Troubleshooting**,
+  **Download diagnostics**. When in doubt, send this one.
+- **One machine only** (its whole history): open the machine, tab **Activity**, press
+  **Download diagnostics**.
 
 The files have host names and IP addresses in them. They have no passwords and no tokens. Add one
 sentence: what you did, and what you expected.
@@ -109,7 +111,8 @@ All of this was run on one lab (VMware ESXi 6.5 with vCenter 6.7, Sangfor HCI 6.
 | Linux (agent) | Yes: Debian 12, Ubuntu 22.04, Rocky Linux 9 |
 | Windows (agent) | Yes: Windows Server 2019 only |
 | Powered-off machine (boot ISO) | Yes |
-| Hyper-V VM, Nutanix AHV VM, Sangfor HCI VM through HCI only | **Not yet.** Built from the vendors' documentation. Do not use them for a real migration yet. |
+| Nutanix AHV VM (running) | Yes: Windows Server 2022, one disk, on one cluster (AOS 7.3) |
+| Hyper-V VM, Sangfor HCI VM through HCI only | **Not yet.** Built from the vendors' documentation. Do not use them for a real migration yet. |
 
 ## 8. Good to know
 

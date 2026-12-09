@@ -28,7 +28,7 @@ var Routes = []Route{
 	{ID: "image", Name: "Boot ISO (cold) or image files", Support: Tested},
 	{ID: "vmware", Name: "VMware agentless (also through a collector)", Support: Tested, Agentless: true},
 	{ID: "hyperv", Name: "Hyper-V agentless", Support: Untested, Agentless: true},
-	{ID: "nutanix", Name: "Nutanix AHV agentless", Support: Untested, Agentless: true},
+	{ID: "nutanix", Name: "Nutanix AHV agentless", Support: Tested, Agentless: true},
 	{ID: "scp", Name: "Sangfor SCP agentless (a running VM on SCP or its HCI clusters, 6.11.3 or newer)", Support: Tested, Agentless: true},
 }
 
@@ -53,11 +53,11 @@ var Features = []Feature{
 	{Route: "windows", ID: "write-tracking", Name: "Windows agent: reading only the areas written since the pass before (kernel disk trace, ETW)",
 		Support: Untested, Note: "run on a real Windows Server 2022 (private trace session) through two whole migrations under load (large files made and deleted, shadow copies made and deleted, a growing page file, a defragmentation, a steady writer): every later copy read only what was written, and the compare of the whole disk before each cutover found nothing missed. Run once on a real Windows 7 SP1 (the one NT Kernel Logger session) without a missed write. Not yet on Windows Server 2012 / 2016 / 2019 or with more than one disk, so the compare before the cutover stays"},
 	{Route: "hyperv", ID: "write-tracking", Name: "Hyper-V: reading only the areas written since the pass before (resilient change tracking, reference points)",
-		Support: Untested, Note: "built from Microsoft's documentation of the WMI provider, not yet run on a real Hyper-V host"},
+		Support: Untested, Note: "run on one real host on the lab (Windows Server 2022, Linux guests of generation 1 and 2, 2026-12-06 and 07): after the first copy every copy read only what was written, also across a merge Hyper-V failed, and the migrated files matched; not yet with a Windows guest, a cluster or another host version, so the compare before the cutover stays"},
 	{Route: "nutanix", ID: "write-tracking", Name: "Nutanix AHV: reading only the areas written since the pass before (changed regions between protection-domain snapshots)",
-		Support: Untested, Note: "every Prism call of it was run on a real AOS 7.3 cluster: hcimig's own protection domain, its snapshots, volume groups cloned from two of them read over iSCSI, and the changed regions between them checked against the data (nothing differed outside them); a whole migration through it has not run yet, nor a VM that is already in a protection domain (setting \"existing\") or disks in several storage containers"},
+		Support: Tested, Note: "proven at a site (2026-12-09, AOS 7.3.0.6, Prism Element): a whole migration of a running Windows Server 2022 VM with a 200 GiB disk, read by a collector on the cluster; three copies read only what Prism named (74 s, 50 s and 52 s instead of the whole disk), each with 512 check blocks elsewhere, and the compare of the whole disk before the cutover found nothing missed; the new VM started. Not yet run: a VM that is already in a protection domain (setting \"existing\"), disks in several storage containers, a Linux guest"},
 	{Route: "scp", ID: "write-tracking", Name: "Sangfor SCP: reading only the areas written since the pass before (the platform's changed-block tracking, checkpoints)",
-		Support: Untested, Note: "run through two whole migrations on a real SCP 6.12.0 (Rocky Linux 9 and Windows Server 2019, both running, one disk each): every later copy read only the areas SCP named, and the compare of the whole disk before each cutover found nothing missed; not yet on more than one disk, a busy VM or another SCP version, so the compare before the cutover stays"},
+		Support: Tested, Note: "run through two whole migrations on a real SCP 6.12.0 (Rocky Linux 9 and Windows Server 2019, both running, one disk each): every later copy read only the areas SCP named, and the compare of the whole disk before each cutover found nothing missed; not yet on more than one disk, a busy VM or another SCP version"},
 	{Route: "vmware", ID: "write-tracking", Name: "VMware, running VM: reading only the areas written since the pass before (changed-block tracking)",
 		Support: Tested, Note: "proven on the lab (ESXi 6.5 through vCenter 6.7): two running VMs, Ubuntu and Windows Server 2022 with 3.3 GiB written between copies, each compared whole before its cutover and nothing was missed"},
 	{Route: "vmware", ID: "unchanged-check", Name: "VMware, powered-off VM: not reading again a disk that did not change (256 check blocks)",
@@ -117,6 +117,8 @@ type TestedVersion struct {
 // warning, never a failure). Add a line here when a version has been run.
 var TestedVersions = []TestedVersion{
 	{Platform: "hci", Product: "Sangfor HCI", Version: "6.12"},
+	{Platform: "hci", Product: "Sangfor HCI", Version: "6.11"},
+	{Platform: "nutanix", Product: "Nutanix AOS", Version: "7.3"},
 	{Platform: "vmware", Product: "VMware ESXi", Version: "6.5"},
 	{Platform: "scp", Product: "Sangfor SCP", Version: "6.12"},
 }

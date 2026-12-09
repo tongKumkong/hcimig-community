@@ -368,9 +368,13 @@ func (s *statusWriter) Flush() {
 	}
 }
 
+// quietReadUnder: a successful read faster than this leaves no log line.
+const quietReadUnder = time.Second
+
 // accessLog records an admin API request: method, path (no query values),
 // status, duration, remote address. Never tokens or bodies. Requests that
-// change something are info (who/what/when); reads are debug.
+// change something are info (who/what/when); reads are debug, and only
+// the slow or refused ones are kept.
 func (m *Manager) accessLog(r *http.Request, code int, n int64, d time.Duration) {
 	if code == 0 {
 		code = 200
@@ -378,6 +382,13 @@ func (m *Manager) accessLog(r *http.Request, code int, n int64, d time.Duration)
 	lvl := trace.Debug
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		lvl = trace.Info
+	}
+	// A read that went well and fast is not written down: an open console
+	// asks every few seconds, and at a site (2026-12-09) those lines were
+	// 5,000 of the 6,500 events in the manager's log. Slow reads, refused
+	// ones and everything that changes something stay.
+	if lvl == trace.Debug && code < 400 && d < quietReadUnder {
+		return
 	}
 	if code >= 400 {
 		lvl = trace.Warn

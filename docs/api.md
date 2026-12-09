@@ -1668,7 +1668,8 @@ account with role `admin`).
   that are inside on the other side too, not every machine that touches
   it. The job bundle (`/api/jobs/{id}/bundle`) for a limited account holds
   only the connections in its scope and only this job's own events (no
-  manager-wide tail); `/api/bundle` (the whole manager) is admin only.
+  manager-wide tail); `/api/bundle` (the whole manager, with every machine's
+  copy log of the last 24 hours) is admin only.
   Lists
   are filtered by the manager (`/api/machines`, `/api/summary`,
   `/api/waves`, connections, batches); a machine outside the scope answers

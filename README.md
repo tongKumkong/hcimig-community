@@ -73,7 +73,7 @@ Operations guide: [docs/operations.md](docs/operations.md) · Reference: [docs/r
 | **VMware vSphere VM** (vCenter or ESXi) | agentless: snapshot, read over HTTPS, changed-block tracking | nothing | Run against ESXi 6.5 and vCenter 6.7 |
 | **VMware site on a slow or remote link** | a small collector VM at the VMware site reads the VMs there | nothing | Run through vCenter 6.7 |
 | **Microsoft Hyper-V VM** | agentless: a service on the Hyper-V host, checkpoints, built-in VHDX/VHD reader | nothing | First runs on one Windows Server 2022 host; still labelled *Untested* |
-| **Nutanix AHV VM** | agentless through Prism Element | nothing | *Untested*: built from the published API |
+| **Nutanix AHV VM** | agentless through Prism Element | nothing | One real cluster (AOS 7.3): a running Windows Server 2022 VM, with change tracking |
 | **Sangfor HCI / SCP VM, running** (SCP and HCI 6.11.3 or newer) | agentless through the platform's backup interface | nothing | Run on SCP 6.12 |
 | **Sangfor HCI VM, powered off** (HCI only) | the manager starts it from the boot image and puts it back | nothing | *Untested* on a real HCI |
 
@@ -286,7 +286,8 @@ hcimig says plainly what has run on real systems and what is only built and test
 | Hyper-V | One Windows Server 2022 host: Linux guests of generation 1 and 2, the host service, change tracking | Windows guests, clusters, other host versions |
 | Sangfor SCP | SCP 6.12: tenants, VPC subnets, fixed IP, hand-over, UEFI systems, a running SCP VM as a source | Other SCP versions, a second pool |
 | Remote sites | Through a real address translation on a lab: agents, a Hyper-V host, a VMware collector, new VMs in tenant networks, two tenants as two customers, an outage in the middle of a copy | The internet itself, a proxy device, a VMware site the manager cannot reach |
-| Nutanix AHV, Sangfor HCI as a powered-off source | – | Never run against a real system |
+| Nutanix AHV | One cluster on AOS 7.3 through Prism Element: a running Windows Server 2022 VM (BIOS, one 200 GiB disk) migrated whole, read by a collector on the cluster, change tracking through a protection domain of hcimig's own | Linux guests, UEFI, several disks or storage containers, a VM that is already in a protection domain, other AOS versions |
+| Sangfor HCI as a powered-off source | – | Never run against a real system |
 | Linux adaptation | Debian, Ubuntu, Rocky, AlmaLinux, CentOS 3 to 6, Fedora, openSUSE (BIOS and UEFI, Btrfs) | Arch, SLES, Secure Boot, unified kernel images |
 
 All of this ran on one lab. Treat a platform version that is not listed as untested, run the built-in

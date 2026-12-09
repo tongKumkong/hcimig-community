@@ -27,7 +27,8 @@ import (
 const managerBundleReadme = `hcimig manager diagnostics
 ==========================
 
-One file with the manager's own log, to send to whoever helps you.
+One file with everything of the last 24 hours, to send to whoever helps you:
+the manager's own log and the copy log of every machine.
 
   manager.jsonl      the manager's events of the last 24 hours (at most 20 000),
                      one JSON line each: sign-ins to HCI / vSphere / Nutanix,
@@ -36,6 +37,15 @@ One file with the manager's own log, to send to whoever helps you.
   node-<id>.jsonl    the same for each node's events not tied to a machine
                      (the 200 nodes that wrote last, at most 2 000 events each;
                      nodes-omitted.txt names the others)
+  machines/<name>-<id>/
+                     one folder per machine that wrote in the last 24 hours
+                     (the 50 that wrote last, about 300 MB of text at most;
+                     machines-omitted.txt names the others):
+                       steps.txt   every step of the migration: how often, how
+                                   long, the last result (the whole migration)
+                       trail.txt   every event of the last 24 hours, one line
+                                   each: the manager, the source, the new VM
+                       job.json    the machine's settings and state
   system.log         the system log of the manager's own machine (network,
                      disks, start and stop of services), kept across restarts
                      on its data disk; only when the manager runs from the
@@ -57,7 +67,8 @@ It contains host names, IP and MAC addresses, VM names and the like. It does
 not contain passwords, admin tokens, enrollment secrets, join codes, node
 secrets, job tokens, proxy passwords, session tickets or cookies: they are
 masked (***) before anything is logged, and again when this file is built.
-For one machine's migration, download its own diagnostics from its page.
+For one machine only (its whole history, also as JSON lines), download its
+own diagnostics from its page.
 `
 
 // Tail limits of the manager bundle.
@@ -69,6 +80,79 @@ const (
 	mbundleMaxNodes     = 200
 	mbundleMaxNodeEvent = 2000
 )
+
+// The machines' copy logs in the manager bundle: those that wrote last, and
+// no more text than one can still send (it compresses about tenfold).
+var (
+	mbundleMaxJobs        = 50
+	mbundleJobBytes int64 = 300 << 20
+)
+
+// addMachineTrails writes machines/<name>-<id>/{steps.txt,trail.txt,job.json}
+// for the jobs that wrote since `since`, newest first, and returns the
+// files in bundle order.
+func (m *Manager) addMachineTrails(tmp string, since time.Time) ([]string, error) {
+	type ref struct {
+		id, name string
+		mod      time.Time
+	}
+	var refs []ref
+	m.mu.Lock()
+	for id, j := range m.Jobs {
+		refs = append(refs, ref{id: id, name: j.Name})
+	}
+	m.mu.Unlock()
+	live := refs[:0]
+	for _, r := range refs {
+		for _, p := range m.store.jobFiles(r.id) {
+			if fi, err := os.Stat(p); err == nil && fi.ModTime().After(r.mod) {
+				r.mod = fi.ModTime()
+			}
+		}
+		if !r.mod.IsZero() && !r.mod.Before(since) {
+			live = append(live, r)
+		}
+	}
+	sort.Slice(live, func(a, b int) bool {
+		if !live[a].mod.Equal(live[b].mod) {
+			return live[a].mod.After(live[b].mod)
+		}
+		return live[a].id < live[b].id
+	})
+	var order, omitted []string
+	var total int64
+	for i, r := range live {
+		if i >= mbundleMaxJobs || total >= mbundleJobBytes {
+			omitted = append(omitted, r.name+" ("+r.id+")")
+			continue
+		}
+		snap, _ := m.snapshot(r.id)
+		dir := "machines/" + safeName(r.name) + "-" + safeID(r.id)
+		if err := os.MkdirAll(filepath.Join(tmp, dir), 0o700); err != nil {
+			return nil, err
+		}
+		if _, err := m.writeTrail(filepath.Join(tmp, dir), r.id, snap, false, since); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(tmp, dir, "job.json"), append(trace.RedactJSON(snap.job), '\n'), 0o600); err != nil {
+			return nil, err
+		}
+		for _, n := range []string{"steps.txt", "trail.txt", "job.json"} {
+			if fi, err := os.Stat(filepath.Join(tmp, dir, n)); err == nil {
+				total += fi.Size()
+			}
+			order = append(order, dir+"/"+n)
+		}
+	}
+	if len(omitted) > 0 {
+		txt := fmt.Sprintf("%d machines that wrote in the last 24 hours are not in this file (they wrote longest ago, and the file is kept small enough to send). Each has its own diagnostics on its page:\n%s\n", len(omitted), strings.Join(omitted, "\n"))
+		if err := os.WriteFile(filepath.Join(tmp, "machines-omitted.txt"), []byte(trace.Redact(txt)), 0o600); err != nil {
+			return nil, err
+		}
+		order = append(order, "machines-omitted.txt")
+	}
+	return order, nil
+}
 
 func (m *Manager) hManagerBundle(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -171,6 +255,12 @@ func (m *Manager) prepareManagerBundle(tmp string) ([]string, error) {
 		}
 		order = append(order, "nodes-omitted.txt")
 	}
+
+	mo, err := m.addMachineTrails(tmp, since)
+	if err != nil {
+		return nil, err
+	}
+	order = append(order, mo...)
 
 	m.pubMu.Lock()
 	running, perr := m.pub != nil, m.pubErr

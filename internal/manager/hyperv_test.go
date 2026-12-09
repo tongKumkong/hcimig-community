@@ -52,7 +52,7 @@ func TestHypervHostListAttachRestart(t *testing.T) {
 		pm := p.(map[string]interface{})
 		untested[pm["id"].(string)] = pm["support"] == "untested"
 	}
-	if !untested["hyperv"] || !untested["nutanix"] || untested["vmware"] || untested["linux"] {
+	if !untested["hyperv"] || untested["nutanix"] || untested["vmware"] || untested["linux"] {
 		t.Fatalf("platforms %v", st["platforms"])
 	}
 	code, vms := api(t, m, srv, "GET", "/api/connections/HV01/vms", nil)

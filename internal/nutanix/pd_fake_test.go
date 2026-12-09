@@ -47,6 +47,9 @@ type pdState struct {
 	never    bool   // a snapshot asked for never appears
 	refuse   string // "create", "protect", "oob": that call answers 500
 	quirk    bool   // DELETE answers 500 1202 although the domain goes
+	linger   int    // a deleted domain is still listed for this many more GETs
+	marked   bool   // ... and says marked_for_removal meanwhile
+	deleted  map[string]*fPD
 	ctrNames map[string]string
 	now      func() time.Time
 }
@@ -185,6 +188,11 @@ func (f *fake) pdCall(w http.ResponseWriter, r *http.Request, seg []string) {
 		d := &fPD{name: body.Value}
 		st.doms[d.name] = d
 		writeJSON(w, 200, f.pdJSON(d))
+	case r.Method == "GET" && len(seg) == 2 && st.doms[seg[1]] == nil && st.deleted[seg[1]] != nil && st.linger > 0:
+		st.linger--
+		j := f.pdJSON(st.deleted[seg[1]])
+		j["marked_for_removal"] = st.marked
+		writeJSON(w, 200, j)
 	case len(seg) >= 2 && st.doms[seg[1]] == nil:
 		if r.Method == "DELETE" && len(seg) == 2 {
 			v2err(w, 422, "Specified protection domain "+seg[1]+" does not exist; error code 1103")
@@ -194,6 +202,10 @@ func (f *fake) pdCall(w http.ResponseWriter, r *http.Request, seg []string) {
 	case r.Method == "GET" && len(seg) == 2:
 		writeJSON(w, 200, f.pdJSON(st.doms[seg[1]]))
 	case r.Method == "DELETE" && len(seg) == 2:
+		if st.deleted == nil {
+			st.deleted = map[string]*fPD{}
+		}
+		st.deleted[seg[1]] = st.doms[seg[1]]
 		delete(st.doms, seg[1])
 		if st.quirk {
 			v2err(w, 500, "Entity does not exist in the cluster; error code 1202")

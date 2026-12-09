@@ -534,7 +534,7 @@ So that nobody assumes it:
 | VMware site | the collector VM `hcimig-collector-...` and its ISO in `[datastore] hcimig/` | stays while other machines use it; **Remove** on the vCenter/ESXi connection deletes the VM, the ISO and the empty `hcimig` folder |
 | Hyper-V VM (untested) | a temporary checkpoint per copy | removed after each copy |
 | Hyper-V host (untested) | `hcimig.exe` host agent, its startup task `hcimig-hyperv-host`, its identity file `hyperv-host.json` and its log spools | **Remove** on the host under Add a machine › Hyper-V VM; without the manager, `hyperv-host --uninstall` on the host (`docs/changes.md`) |
-| Nutanix VM (untested) | a snapshot and a temporary volume group per copy (read over iSCSI), or temporary disk images when iSCSI cannot be reached | removed after each copy |
+| Nutanix VM | a snapshot and a temporary volume group per copy (read over iSCSI), or temporary disk images when iSCSI cannot be reached | removed after each copy |
 | Running VM on Sangfor SCP (run on SCP 6.12.0 only) | a temporary snapshot per copy; while a copy runs the VM shows as "Backing up"; changed-block tracking switched on in the VM | snapshot and lock removed after each copy; tracking stays on (switch it off in SCP if nothing else uses it) |
 | Source VM on HCI (untested) | the hcimig image in its CD drive, CD first in its boot order, powered on | put back when the migration is finished or deleted: powered off (only if hcimig started it), CD drive and boot order as before. The image file stays on the datastore |
 | Physical machine started from the boot image | nothing installed; it runs the image from memory | shut it down, or choose "Shut it down" under "The source machine at cutover" |

@@ -160,7 +160,7 @@ is "$WARNINGS" 0 "DHCP only: no warning"
 seed
 iface "$G1" 0 "10.2.0.5" "255.255.0.0" "" "" "LAN-B"
 iface "$G2" 0 "10.1.0.5" "255.255.255.0" "10.1.0.1" "10.1.0.53" "LAN-A"
-iface "$G3" 0 "172.16.9.9" "255.255.255.0" "172.16.9.1" "" "Old card"
+iface "$G3" 0 "198.51.100.9" "255.255.255.0" "198.51.100.1" "" "Old card"
 AGENT='{"machine":{"platform":"windows","nics":[{"name":"LAN-A","mac":"00:50:56:aa:00:01","addrs":["10.1.0.5/24","fe80::1/64"]},{"name":"LAN-B","mac":"00:50:56:aa:00:02","addrs":["10.2.0.5/16"]}]},"options":{}}'
 win agent "$AGENT"
 OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01 fe:fc:fe:00:00:02" run
@@ -168,8 +168,8 @@ is "$NET_SCHEDULED" 1 "two cards with the agent's addresses: scheduled"
 is "$NET_RESULT" "scheduled (LAN-B: 10.2.0.5/16; LAN-A: 10.1.0.5/24 gw 10.1.0.1 dns 10.1.0.53)" "both cards in the RESULT line"
 [ "$(printf '%s\n' "$NET" | grep -A2 -x 'set MAC=FE-FC-FE-00-00-02' | grep -cx 'set OLD=LAN-B')" = 1 ] && [ "$(printf '%s\n' "$NET" | grep -A2 -x 'set MAC=FE-FC-FE-00-00-01' | grep -cx 'set OLD=LAN-A')" = 1 ] && ok "each configuration goes to the card that had its address on the source (card 1 -> new card 1)" || fail "pairing: $NET"
 printf '%s\n' "$NET" | sed -n '/^:set1$/,/^exit/p' | grep -q 'address=10.2.0.5 mask=255.255.0.0 >>' && ok "a configuration without a gateway sets none" || fail "no-gateway card: $NET"
-has 'no card of the source had 172.16.9.9' "$T/log" "a fixed configuration on no card of the source (an old adapter) is named and left alone"
-lacks '172.16.9.9 mask' "$NETC_F" "and it is not applied"
+has 'no card of the source had 198.51.100.9' "$T/log" "a fixed configuration on no card of the source (an old adapter) is named and left alone"
+lacks '198.51.100.9 mask' "$NETC_F" "and it is not applied"
 # The same from a machine read from the boot image: those addresses are the image's.
 win bootimg "$(echo "$AGENT" | jq -c '.machine.boot_image = true')"
 OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01 fe:fc:fe:00:00:02" run

@@ -362,7 +362,7 @@
       r = this.m[id] = { size: p.total_size, samples: [], lastDone: p.total_done };
     }
     var s = r.samples;
-    if (!s.length || s[s.length - 1].d !== p.total_done) s.push({ t: now, d: p.total_done });
+    if (!s.length || s[s.length - 1].d !== p.total_done) s.push({ t: now, d: p.total_done, r: p.read_bytes || 0 });
     while (s.length > 2 && now - s[0].t > 120000) s.shift();
     r.lastDone = p.total_done;
   };
@@ -382,6 +382,14 @@
       stalled = now - b.t > 60000;
     }
     var left = bps > 0 && !stalled ? (p.total_size - p.total_done) / bps : null;
+    // A first copy that skips never-written areas: the time left is what
+    // is still to read at the speed the source is read, not the disk size
+    // at the speed of the start (read_left; a site said "2 h 31 min" for
+    // a copy of 10 minutes).
+    if (left != null && p.read_left > 0) {
+      var a2 = r.samples[0], b2 = r.samples[r.samples.length - 1], dt2 = (b2.t - a2.t) / 1000;
+      if (dt2 >= 3 && b2.r > a2.r) left = Math.min(left, p.read_left / ((b2.r - a2.r) / dt2));
+    }
     return { pct: pct, bps: bps, left: left, stalled: stalled };
   };
 

@@ -1,0 +1,116 @@
+package transfer
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"hcimig/internal/inventory"
+)
+
+// fullAllocDisk keeps a record of what changed and, like the Nutanix
+// reader, says which areas hold data only when asked for a pass that reads
+// the whole disk.
+type fullAllocDisk struct {
+	*trackDisk
+	ext        []Extent
+	fullAsked  int
+	plainAsked int
+}
+
+func (d *fullAllocDisk) Allocated() ([]Extent, bool) { d.plainAsked++; return nil, false }
+func (d *fullAllocDisk) AllocatedForFull() ([]Extent, bool) {
+	d.fullAsked++
+	return d.ext, true
+}
+
+// Seen at a site (2026-12-09): the compare of the whole disk before a
+// cutover read all 200 GiB of a disk of which 46 held data, because the
+// reader gives its list of data areas only to a pass that does not know
+// what changed. A pass that knows and reads everything all the same now
+// asks for the list: the never-written areas are not read but for the
+// check reads, and what the record missed is still counted.
+func TestCompareEverythingSkipsNeverWritten(t *testing.T) {
+	dir := t.TempDir()
+	const bs = 64 << 10
+	const size = 64 << 20 // 1024 blocks
+	const blocks = size / bs
+	src := filepath.Join(dir, "s.img")
+	data := make([]byte, size)
+	copy(data[8<<20:], bytes.Repeat([]byte("data"), 1<<20)) // 4 MiB = 64 blocks hold data
+	if err := os.WriteFile(src, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ext := []Extent{{Offset: 8 << 20, Length: 4 << 20}}
+	open := func(token string, written map[string][]Extent) *fullAllocDisk {
+		fd, err := OpenImage(src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { fd.Close() })
+		return &fullAllocDisk{trackDisk: &trackDisk{FileDisk: fd, token: token, written: written}, ext: ext}
+	}
+	dstPath := filepath.Join(dir, "t.img")
+	td, err := OpenImageTarget(dstPath, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { td.Close() })
+	r := &Receiver{Disks: []TargetDisk{td}, Finalize: func(*inventory.Machine, []TargetInfo, map[string]string) (string, error) { return "", nil }}
+
+	// The first copy: nothing is known, the list is asked for.
+	d := open("c1", nil)
+	res, _ := passDisks(t, r, []SourceDisk{d}, SendOptions{BlockSize: bs, Workers: 2})
+	same(t, src, dstPath, size)
+	if d.fullAsked != 1 || d.reads > 64+allocCheckFirst+blocks/allocCheckEvery+1 {
+		t.Fatalf("first copy: asked %d, %d reads", d.fullAsked, d.reads)
+	}
+	memo := res.Memo
+
+	// The compare before a cutover: one reported write, one the record missed.
+	f, _ := os.OpenFile(src, os.O_RDWR, 0)
+	f.WriteAt([]byte{1, 2, 3}, 9<<20)  // reported
+	f.WriteAt([]byte{4, 5, 6}, 10<<20) // missed, inside the data area
+	f.Close()
+	d = open("c2", map[string][]Extent{"c1": {{Offset: 9 << 20, Length: 3}}})
+	res, _ = passDisks(t, r, []SourceDisk{d}, SendOptions{BlockSize: bs, Workers: 2, Last: memo, Audit: true})
+	same(t, src, dstPath, size)
+	st := res.Disks[0]
+	want := int64(64 + allocCheckFirst + (blocks-64)/allocCheckVerify + 1)
+	if d.fullAsked != 1 || d.reads > want || d.reads < 64 || !st.Audited || st.RecordMissed != 1 || st.Unallocated != blocks-64 {
+		t.Fatalf("compare: asked %d, %d reads (at most %d), stats %+v", d.fullAsked, d.reads, want, st)
+	}
+
+	// A later copy that only reads what changed does not ask.
+	res, _ = passDisks(t, r, []SourceDisk{open("c3", nil)}, SendOptions{BlockSize: bs, Workers: 2})
+	d = open("c4", map[string][]Extent{"c3": nil})
+	passDisks(t, r, []SourceDisk{d}, SendOptions{BlockSize: bs, Workers: 2, Last: res.Memo})
+	if d.fullAsked != 0 {
+		t.Fatalf("a copy of the changes asked for the data areas %d time(s)", d.fullAsked)
+	}
+}
+
+// The time left of such a pass follows from what is still to read.
+func TestReadLeft(t *testing.T) {
+	s := &sender{bs: 1 << 20}
+	sd := &sendDisk{size: 200 << 30}
+	if _, ok := s.readLeft(sd, 0); ok {
+		t.Fatal("a pass that skips nothing reports what is left to read")
+	}
+	sd.skip, sd.haveSkip = []Extent{{Offset: 0, Length: 40 << 30}, {Offset: 100 << 30, Length: 6 << 30}}, true
+	for _, c := range []struct{ from, want int64 }{
+		{0, 46<<30 + (154<<30)/allocCheckEvery},
+		{20 << 30, 26<<30 + (154<<30)/allocCheckEvery},
+		{103 << 30, 3<<30 + (94<<30)/allocCheckEvery},
+		{150 << 30, (50 << 30) / allocCheckEvery},
+	} {
+		if got, ok := s.readLeft(sd, c.from); !ok || got != c.want {
+			t.Fatalf("from %d: %d, want %d", c.from, got, c.want)
+		}
+	}
+	s.o.Audit = true
+	if got, _ := s.readLeft(sd, 0); got != 46<<30+(154<<30)/allocCheckVerify {
+		t.Fatalf("compare-everything: %d", got)
+	}
+}

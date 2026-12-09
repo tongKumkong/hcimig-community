@@ -52,7 +52,7 @@ English: [README.md](README.md) · เริ่มใช้งาน: [docs/quic
 | **VM บน VMware vSphere** (vCenter หรือ ESXi) | agentless: snapshot, อ่านผ่าน HTTPS, changed-block tracking | ไม่มี | ESXi 6.5 และ vCenter 6.7 |
 | **VMware site ที่ link ช้าหรืออยู่ไกล** | collector VM ขนาดเล็กที่ site นั้นเป็นผู้อ่าน | ไม่มี | ผ่าน vCenter 6.7 |
 | **VM บน Microsoft Hyper-V** | agentless: service บน Hyper-V host, checkpoint, ตัวอ่าน VHDX/VHD ในตัว | ไม่มี | host Windows Server 2022 หนึ่งเครื่อง ยังติดป้าย *Untested* |
-| **VM บน Nutanix AHV** | agentless ผ่าน Prism Element | ไม่มี | *Untested*: สร้างจาก API ที่เผยแพร่ |
+| **VM บน Nutanix AHV** | agentless ผ่าน Prism Element | ไม่มี | cluster จริง 1 แห่ง (AOS 7.3): VM Windows Server 2022 ที่เปิดอยู่ พร้อมการติดตามการเปลี่ยนแปลง |
 | **VM บน Sangfor HCI / SCP ที่กำลังทำงาน** (SCP และ HCI 6.11.3 ขึ้นไป) | agentless ผ่าน backup interface ของ platform | ไม่มี | SCP 6.12 |
 | **VM บน Sangfor HCI ที่ปิดอยู่** (HCI อย่างเดียว) | manager start VM จาก boot image แล้วคืนค่าเดิมให้ | ไม่มี | *Untested* บน HCI จริง |
 

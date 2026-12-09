@@ -374,7 +374,7 @@ func TestProbeWrongPasswordBlocksAndSkips(t *testing.T) {
 
 func TestProbeDestinationObjects(t *testing.T) {
 	f, u := newProbeFake(t)
-	f.version = "6.11.1"
+	f.version = "6.10.1"
 	ok := Probe(ProbeOptions{URL: u, User: "admin", Password: probePass, Target: "to-hci",
 		Params: map[string]string{"storage": "DS1", "network": "DefaultEdge", "storage_policy": "3_replica"}})
 	c := byID(ok)

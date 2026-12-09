@@ -126,7 +126,17 @@ type recordTrust struct {
 
 // recordTrust works it out. m.mu held.
 func (m *Manager) recordTrust(j *Job) recordTrust {
-	return m.recordTrustOf(recordKind(m.Nodes[j.SourceNode]), memoMech(j.Memo), j.Params)
+	t := m.recordTrustOf(recordKind(m.Nodes[j.SourceNode]), memoMech(j.Memo), j.Params)
+	if t.Kind == "nutanix" && t.Proven && nutanixPDMode(j) == "existing" {
+		// Proven is hcimig's own protection domain. Snapshots inside a
+		// domain somebody else made have not run on a real cluster.
+		t.Proven = false
+		t.Note = "proven with a protection domain of hcimig's own; hcimig's snapshots inside the VM's existing protection domain (setting \"existing\") have not run on a real cluster yet"
+		if t.From == "default" {
+			t.Mode = RecordChecked
+		}
+	}
+	return t
 }
 
 // recordTrustOf: the rule for a kind of source, the record its last copy

@@ -244,11 +244,21 @@ type pdDTO struct {
 	Name   string `json:"name"`
 	Active bool   `json:"active"`
 	VMs    []pdVM `json:"vms"`
+	// Marked: Prism took the delete and is removing the domain; it stays
+	// listed for a while.
+	Marked bool `json:"marked_for_removal"`
 	// Metro Availability and synchronous replication: null or empty when
 	// the domain has neither.
 	Metro json.RawMessage `json:"metro_avail"`
 	Sync  json.RawMessage `json:"sync_replications"`
 }
+
+// How long a deleted protection domain may stay listed, and how often it
+// is asked for (variables for tests).
+var (
+	pdGoneWait  = 30 * time.Second
+	pdGoneEvery = time.Second
+)
 
 // rawSet: a JSON value that is not null, empty, false or zero.
 func rawSet(b json.RawMessage) bool {
@@ -440,13 +450,33 @@ func (c *Client) dropPD(ctx context.Context, p pdDTO, vm string, logf func(strin
 	// although the domain went, then 422 (1103) on a retry. It is sent once
 	// and what is left is asked afterwards.
 	_, derr := c.callOnce(ctx, "DELETE", v2Base, "/protection_domains/"+url0(p.Name), nil, nil, nil)
-	if _, err := c.getPD(ctx, p.Name); err == nil {
-		if derr != nil {
-			return fmt.Errorf("deleting protection domain %q: %w", p.Name, derr)
+	// Seen at a site (AOS 7.3.0.6, 2026-12-09): the DELETE answered 204 and
+	// the domain was still listed 160 ms later. Prism removes it in the
+	// background: it is asked again for a while, and a domain Prism marks
+	// as being removed counts as gone.
+	for end := time.Now().Add(pdGoneWait); ; {
+		q, err := c.getPD(ctx, p.Name)
+		if err != nil {
+			if !pdGone(err) {
+				return fmt.Errorf("checking that protection domain %q is gone: %w", p.Name, err)
+			}
+			break
 		}
-		return fmt.Errorf("protection domain %q is still listed after it was deleted", p.Name)
-	} else if !pdGone(err) {
-		return fmt.Errorf("checking that protection domain %q is gone: %w", p.Name, err)
+		if derr == nil && q.Marked {
+			logf("nutanix: protection domain %q is deleted; Prism still lists it while it removes it", p.Name)
+			return nil
+		}
+		if time.Now().After(end) {
+			if derr != nil {
+				return fmt.Errorf("deleting protection domain %q: %w", p.Name, derr)
+			}
+			return fmt.Errorf("protection domain %q is still listed %s after it was deleted", p.Name, pdGoneWait)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pdGoneEvery):
+		}
 	}
 	if derr != nil {
 		logf("nutanix: deleting protection domain %q answered %v; it is gone", p.Name, derr)
@@ -899,9 +929,22 @@ var _ transfer.AllocHinter = (*Disk)(nil)
 // (ChangedSince), nor with Options.IgnoreAllocated. An error means "not
 // known": the whole disk is read.
 func (d *Disk) Allocated() ([]transfer.Extent, bool) {
+	if d.delta.Load() {
+		return nil, false
+	}
+	return d.AllocatedForFull()
+}
+
+var _ transfer.FullAllocHinter = (*Disk)(nil)
+
+// AllocatedForFull (transfer.FullAllocHinter): the same list for a pass
+// that knows what changed and reads the whole disk all the same, the
+// compare before a cutover. Seen at a site (2026-12-09): that compare read
+// all 200 GiB of a disk of which 46 held data, 31 minutes instead of 11.
+func (d *Disk) AllocatedForFull() ([]transfer.Extent, bool) {
 	d.allocOnce.Do(func() {
 		s := d.s
-		if s == nil || !s.pdRoute || s.ignoreAlloc || d.snapPath == "" || d.closed() || d.delta.Load() {
+		if s == nil || !s.pdRoute || s.ignoreAlloc || d.snapPath == "" || d.closed() {
 			return
 		}
 		t0 := time.Now()
