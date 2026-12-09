@@ -17,6 +17,10 @@ Linux และ Windows (ทั้ง VM และเครื่อง physical
 เริ่มได้ด้วยไฟล์เดียว: boot VM จาก `hcimig-manager.iso` เปิด web console เพิ่มเครื่อง ปล่อยให้คัดลอกระหว่างที่เครื่อง
 ยังใช้งานอยู่ แล้ว cutover ในช่วง maintenance window
 
+![console ของ hcimig: เพิ่ม VM จาก VMware คัดลอกระหว่างใช้งาน แล้ว cutover ไป Sangfor HCI จากนั้นย้าย VM ไป Sangfor SCP แบบไม่มี tenant และแบบเข้า tenant](docs/img/demo.gif)
+
+*เดโมราวหนึ่งนาทีจากแล็บ (เร่งความเร็ว): เพิ่ม VM จาก VMware คัดลอกครั้งแรกระหว่างที่เครื่องยังใช้งาน มี order ใหม่เข้าเครื่องต้นทาง วางแผน cutover แล้ว cutover เริ่มเอง VM ใหม่บน HCI แสดง order เดียวกัน จากนั้นย้ายไป SCP สองแบบ: **ไม่มี tenant** และ **เข้า tenant** (เลือก tenant, group และ VPC subnet ในฟอร์ม)*
+
 English: [README.md](README.md) · เริ่มใช้งาน: [docs/quick-start.th.md](docs/quick-start.th.md) ·
 คู่มือปฏิบัติงาน: [docs/operations.th.md](docs/operations.th.md)
 

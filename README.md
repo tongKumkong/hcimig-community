@@ -18,6 +18,10 @@ need; the [release page](https://github.com/tongKumkong/hcimig-community/release
 One file is enough to start: boot a VM from `hcimig-manager.iso`, open its web console, add machines,
 let them copy while they stay in use, and cut over in a maintenance window.
 
+![hcimig console: a VMware VM added, copied while in use and cut over to Sangfor HCI, then two VMs moved to Sangfor SCP, one without a tenant and one into a tenant](docs/img/demo.gif)
+
+*About a minute from the lab, sped up: add a VMware VM, first copy while it stays in use, a new order lands on the source, plan the cutover, the cutover runs by itself and the new VM on HCI serves the same order. Then two VMs to SCP: one **without a tenant** and one **into a tenant** (tenant, group and VPC subnet picked in the form).*
+
 ภาษาไทย: [README.th.md](README.th.md) · Quick start: [docs/quick-start.md](docs/quick-start.md) ·
 Operations guide: [docs/operations.md](docs/operations.md) · Reference: [docs/reference.md](docs/reference.md)
 
