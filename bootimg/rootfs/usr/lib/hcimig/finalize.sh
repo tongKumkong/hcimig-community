@@ -2555,6 +2555,14 @@ tools_firstboot_windows() {
   #     at most five times.
   #   - Once the installer was started and Windows went down under it (it
   #     may restart Windows itself), it is never started again.
+  #   - The wait before the installer counts only when it really waited.
+  #     Lab, 2026-12-10 (Windows Server 2022 from Hyper-V): Windows went
+  #     down for its restart for the new disk device 40 s into the wait,
+  #     the wait ended, the script still wrote "installer started", was
+  #     ended a moment later, and the next start read "Windows restarted
+  #     while the installer ran": the tools were never installed. A wait
+  #     that ends with an error now leaves no mark, and the next start of
+  #     Windows begins again.
   # The script itself is written by firstboot_windows (tools_cmd_lines).
   TOOLS_SCHEDULED=windows
   log "guest tools: the platform's tools will be installed by themselves at the first start of this Windows (result in %SystemRoot%\\Temp\\hcimig-vmtools.log)"
@@ -2580,6 +2588,11 @@ tools_cmd_lines() {
     '%REP% start 0 na na %N% <nul >> "%LOG%" 2>&1' \
     'echo %DATE% %TIME% hcimig: start %N% of Windows; waiting until it has finished starting >> "%LOG%"' \
     'ping -n 61 127.0.0.1 >nul' \
+    'set WAITRC=%ERRORLEVEL%' \
+    'rem A wait that ended with an error did not wait: Windows is going down (it restarts itself once for new hardware), or ping cannot run here.' \
+    'rem A second way to wait tells the two apart; when Windows is going down it fails at once too, and this start does not count as an install.' \
+    'if not "%WAITRC%"=="0" powershell -NoProfile -Command "Start-Sleep -Seconds 60" >nul 2>&1 && set WAITRC=0' \
+    'if not "%WAITRC%"=="0" goto waitcut' \
     'echo x> hcimig-started.flag' \
     'set TRY=0' \
     ':again' \
@@ -2625,6 +2638,9 @@ tools_cmd_lines() {
     'echo %DATE% %TIME% hcimig: RESULT failed after %TRY% attempts; install the tools by hand >> "%LOG%"' \
     '%REP% gave-up %TRY% %RC% vendor-result-file <nul >> "%LOG%" 2>&1' \
     'goto remove' \
+    ':waitcut' \
+    'echo %DATE% %TIME% hcimig: the wait before the installer was cut short (Windows is going down, as it does once for new hardware): the installer was not started; the next start of Windows tries again >> "%LOG%"' \
+    'exit /b 0' \
     ':interrupted' \
     'echo %DATE% %TIME% hcimig: RESULT unknown: Windows restarted while the installer ran; it is not started again >> "%LOG%"' \
     '%REP% gave-up 0 na restarted-during-install <nul >> "%LOG%" 2>&1' \

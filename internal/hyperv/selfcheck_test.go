@@ -46,6 +46,23 @@ func TestSelfCheckReady(t *testing.T) {
 	if c["version"].Status != compat.Warn || !strings.Contains(c["list-vms"].Detail, "3 VM") || !strings.Contains(c["checkpoint-space"].Detail, "100 GB free") {
 		t.Errorf("%+v %+v %+v", c["version"], c["list-vms"], c["checkpoint-space"])
 	}
+	// A Windows version the route was not run on: said in Windows' own
+	// names, and no longer "untested as a whole".
+	if d := c["version"].Detail; !strings.Contains(d, "10.0.17763: not tested with this Windows version (tested: Windows Server 2022)") || strings.Contains(d, "as a whole") {
+		t.Errorf("version detail %q", d)
+	}
+}
+
+// Windows Server 2022 is the host version the route was run on (the lab,
+// 2026-12-06 to 2026-12-10): no warning there.
+func TestSelfCheckTestedWindows(t *testing.T) {
+	r, c := selfCheckWith(t, `{"os":"Microsoft Windows Server 2022 Standard","os_version":"10.0.20348","build":"20348","ps_version":"5.1.20348.2849","module":true,"elevated":true,"hv_admin":false,"checkpoint_cmd":true,"vms":3,"space":[{"path":"C:\\","free":107374182400}]}`, nil)
+	if r.Verdict != compat.Ready || !r.Tested {
+		t.Fatalf("%s %v %+v", r.Verdict, r.Tested, r.Checks)
+	}
+	if v := c["version"]; v.Status != compat.OK || v.Detail != "Microsoft Windows Server 2022 Standard 10.0.20348" {
+		t.Errorf("%+v", v)
+	}
 }
 
 func TestSelfCheckNotElevated(t *testing.T) {

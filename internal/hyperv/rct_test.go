@@ -133,7 +133,12 @@ func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
 			}
 			ids = append(ids, "rctX:"+rp+":"+p)
 		}
-		return json.Marshal(map[string]interface{}{"ref_point": rp, "ids": ids})
+		// The reference point's own list of drives, in the order of the ids.
+		var dids []interface{}
+		for i := range ids {
+			dids = append(dids, fmt.Sprintf(`Microsoft:%s\CTRL\0\%d\L`, vmID, i))
+		}
+		return json.Marshal(map[string]interface{}{"ref_point": rp, "ids": ids, "drive_ids": dids})
 	case "rct-match":
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -515,9 +520,30 @@ func TestRCTScriptsAsTheHostNeedsThem(t *testing.T) {
 	if strings.Contains(cv, "GetVirtualDiskChanges") {
 		t.Fatalf("the conversion asks about the disk files:\n%s", cv)
 	}
-	mt := scriptRCTMatch([]string{`D:\a.vhdx`}, []string{"id-1", "id-2"})
+	mt := scriptRCTMatch(vmID, []string{`D:\a.vhdx`}, []string{"id-1", "id-2"}, []string{`Microsoft:V\C\0\0\L`, `Microsoft:V\C\0\1\L`})
 	if strings.Contains(mt, "$ims.GetVirtualDiskChanges(") || !strings.Contains(mt, "$ims.InvokeMethod('GetVirtualDiskChanges', $in, $null)") || !strings.Contains(mt, "$in.LimitId = [string]$x") || !strings.Contains(mt, "[int]$q.ReturnValue -eq 0") || !strings.Contains(mt, "'id-1','id-2'") {
 		t.Fatalf("ids are not matched by a call with named arguments:\n%s", mt)
+	}
+	// The id the reference point names for the file's drive is asked about
+	// first and alone; every id is asked about only when that did not give
+	// a fit (a question with another disk's id leaves Error events in
+	// Hyper-V's own log). The answer 0 stays the only fit, and the script
+	// changes nothing.
+	for _, want := range []string{"Get-VM -Id '" + vmID + "'", "Get-VMHardDiskDrive -VM $vm", "$dids.Count -eq $ids.Count", "$tried = [string]$ids[$hit[0]]; if(Fits $p $tried){", "if($by -ne 'drive'){ foreach($x in $ids){ if([string]$x -ne $tried -and (Fits $p $x)){", `'Microsoft:V\C\0\0\L','Microsoft:V\C\0\1\L'`, "by=$by"} {
+		if !strings.Contains(mt, want) {
+			t.Fatalf("the match script lacks %q:\n%s", want, mt)
+		}
+	}
+	if strings.Index(mt, "if(Fits $p $tried)") > strings.Index(mt, "foreach($x in $ids)") || strings.Count(mt, "foreach($x in $ids)") != 1 {
+		t.Fatalf("every id is asked about before the drive's own:\n%s", mt)
+	}
+	for _, bad := range []string{"Set-VM", "Remove-", "Stop-VM", "Start-VM", "Checkpoint-VM", "DestroyReferencePoint", "ConvertToReferencePoint"} {
+		if strings.Contains(mt, bad) {
+			t.Fatalf("the match script changes something (%s):\n%s", bad, mt)
+		}
+	}
+	if strings.Count(mt, "{") != strings.Count(mt, "}") || strings.Count(mt, "(") != strings.Count(mt, ")") {
+		t.Fatalf("unbalanced script:\n%s", mt)
 	}
 	mf := scriptMergeFailed(vmID, 90)
 	if !strings.Contains(mf, "Id=19100,19080") || !strings.Contains(mf, "Sort-Object TimeCreated -Descending") || !strings.Contains(mf, "$ev[0].Id -eq 19100") || !strings.Contains(mf, "Microsoft-Windows-Hyper-V-VMMS-Admin") || !strings.Contains(mf, "$_.Properties[1].Value -ieq '"+vmID+"'") || !strings.Contains(mf, "AddSeconds(-90)") {

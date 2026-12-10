@@ -60,7 +60,8 @@ type psSelf struct {
 // SelfCheck checks, read-only, what the host agent needs on this Hyper-V
 // host. Nothing is created: whether a checkpoint can be taken is judged
 // from the cmdlet and the rights (a real checkpoint is taken by the first
-// copy of a running VM). Hyper-V is an untested platform as a whole.
+// copy of a running VM). The route was run on Windows Server 2022; another
+// Windows version is said to be not tested (a warning, never a failure).
 func (c *Client) SelfCheck(ctx context.Context, target string) *compat.Report {
 	rn := compat.NewRunner("hyperv", target, false, c.tl())
 	r := rn.R
@@ -96,8 +97,11 @@ func (c *Client) SelfCheck(ctx context.Context, target string) *compat.Report {
 		r.About = strings.TrimSpace("Hyper-V on " + s.OS)
 		rn.Run(vs, func(ck *compat.Check) error {
 			*ck = r.VersionCheck("hyperv")
-			ck.Detail = strings.TrimSpace(s.OS+" "+s.OSVersion) + ": reading Hyper-V VMs is untested as a whole"
-			ck.Fix = "for an important machine, use the agent inside the guest instead; if a step fails, send the diagnostics file"
+			ck.Detail = strings.TrimSpace(s.OS + " " + s.OSVersion)
+			if !r.Tested {
+				// In Windows' own names: the list holds build numbers.
+				ck.Detail += ": not tested with this Windows version (tested: Windows Server 2022)"
+			}
 			if s.OSError != "" {
 				ck.Detail = "could not read the Windows version: " + s.OSError
 			}

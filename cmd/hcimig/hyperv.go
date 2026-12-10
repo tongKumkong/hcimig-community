@@ -192,6 +192,11 @@ func hypervSourceWith(c *hyperv.Client, ref string) *passSource {
 			logf("shutting down source VM %q through Hyper-V", vm.Name)
 			return c.Shutdown(ctx, vm.ID)
 		},
+		isOff: func() (bool, error) { return c.IsOff(ctx, vm.ID) },
+		start: func() error {
+			logf("starting source VM %q again through Hyper-V", vm.Name)
+			return c.Start(ctx, vm.ID)
+		},
 		// Hyper-V has no "connected" setting: an adapter is taken off its
 		// virtual switch. Which switch that was is written into the VM's
 		// notes and into the record.

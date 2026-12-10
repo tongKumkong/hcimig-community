@@ -250,7 +250,7 @@ func scriptStatusDisks(id string) string {
 
 // cmdletsOf names the cmdlets a script calls, for the trail (never the
 // script itself).
-var cmdletRE = regexp.MustCompile(`\b(Get|Checkpoint|Remove|Test|Set|Disconnect)-(VM[A-Za-z]*|VHD|Path|WmiObject)\b`)
+var cmdletRE = regexp.MustCompile(`\b(Get|Checkpoint|Remove|Test|Set|Disconnect|Start|Stop)-(VM[A-Za-z]*|VHD|Path|WmiObject)\b`)
 
 func cmdletsOf(script string) []string {
 	seen := map[string]bool{}
@@ -268,6 +268,16 @@ func cmdletsOf(script string) []string {
 // services (Stop-VM without -TurnOff) and waits for it.
 func scriptShutdown(id string) string {
 	return prelude + psVM(id) + `if([string]$vm.State -ne 'Off'){ Stop-VM -VM $vm -Force }
+$vm = Get-VM -Id '` + id + `'
+Out-Json @{ state=[string]$vm.State }
+`
+}
+
+// scriptStart starts a VM that is off: the way back for a source that was
+// shut down for a cutover which then did not happen. A VM in any other
+// state is left as it is and its state is returned.
+func scriptStart(id string) string {
+	return prelude + psVM(id) + `if([string]$vm.State -eq 'Off'){ Start-VM -VM $vm }
 $vm = Get-VM -Id '` + id + `'
 Out-Json @{ state=[string]$vm.State }
 `

@@ -82,8 +82,8 @@ Commands:
                                 what is done to the source at cutover. Default keep: nothing, it keeps
                                 running on the network. disconnect: its network cards are disabled (it
                                 keeps running, nothing is unplugged). shutdown: it is shut down (a
-                                VMware VM before the final copy, so nothing it writes is missed; it
-                                is started again if the cutover does not happen). With
+                                VMware or Hyper-V VM before the final copy, so nothing it writes is
+                                missed; it is started again if the cutover does not happen). With
                                 either, the new VM starts when that is done. With keep the new VM
                                 starts beside the running source (same name, same fixed address):
                                 take the source off the network yourself, or add --no-start.
@@ -1060,7 +1060,7 @@ func ctlMain(args []string) {
 		c.emit(map[string]string{"ok": "source-after", "source_after": v}, func() {
 			fmt.Println(map[string]string{"keep": "nothing is done to the source at cutover: it keeps running, on the network",
 				"disconnect": "at cutover the source's network cards are disabled: it keeps running, nothing is unplugged",
-				"shutdown":   "at cutover the source is shut down (a VMware VM before the final copy, so nothing it writes is missed; it is started again if the cutover does not happen)"}[v])
+				"shutdown":   "at cutover the source is shut down (a VMware or Hyper-V VM before the final copy, so nothing it writes is missed; it is started again if the cutover does not happen)"}[v])
 		})
 	case "takeover":
 		j := job()

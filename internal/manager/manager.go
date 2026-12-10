@@ -3253,15 +3253,18 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 	if p.Rehash && errText == "" && res != nil {
 		// The verify's result, once: by the copy that ended well with it
 		// (a lost one is retried as a verify again, RehashNext).
-		msg := fmt.Sprintf("compared every block: %s, differences repaired: %s", transfer.Human(p.Compared), transfer.Human(p.Changed))
+		// Which of the repaired differences the source's record had named
+		// stands right after their sum (lab, 2026-12-10: after the sentence
+		// on unused space it read as if it were about the zeros).
+		vf := trace.F{"compared": p.Compared, "repaired": p.Changed, "unused": p.Unused, "unused_read": p.UnusedRead, "unused_on_its_word": p.Unused - p.UnusedRead}
+		split := verifySplit(res, vf)
+		msg := fmt.Sprintf("compared every block: %s, differences repaired: %s%s", transfer.Human(p.Compared), transfer.Human(p.Changed), split)
 		if p.Unused > 0 {
 			// Said plainly: what was read, and what rests on the platform's
 			// word that it was never written.
-			msg = fmt.Sprintf("compared %s with the source, differences repaired: %s. Of %s the source platform calls unused, %s were read as a sample and held nothing; %s were taken on its word as zeros",
-				transfer.Human(p.Compared-p.Unused+p.UnusedRead), transfer.Human(p.Changed), transfer.Human(p.Unused), transfer.Human(p.UnusedRead), transfer.Human(p.Unused-p.UnusedRead))
+			msg = fmt.Sprintf("compared %s with the source, differences repaired: %s%s. Of %s the source platform calls unused, %s were read as a sample and held nothing; %s were taken on its word as zeros",
+				transfer.Human(p.Compared-p.Unused+p.UnusedRead), transfer.Human(p.Changed), split, transfer.Human(p.Unused), transfer.Human(p.UnusedRead), transfer.Human(p.Unused-p.UnusedRead))
 		}
-		vf := trace.F{"compared": p.Compared, "repaired": p.Changed, "unused": p.Unused, "unused_read": p.UnusedRead, "unused_on_its_word": p.Unused - p.UnusedRead}
-		msg += verifySplit(res, vf)
 		if p.FSFree > 0 {
 			msg += fmt.Sprintf(". %s of it is free space of the source's file system: compared as zeros, not read", transfer.Human(p.FSFree))
 			vf["fs_free"] = p.FSFree

@@ -14,9 +14,15 @@ package manager
 // products people know.
 //
 // Only where the reader's path for a powered-off VM uses the platform's
-// record of changes (VMware): elsewhere a final copy of a VM that is off
-// could mean reading every disk in full with the source down. The job
-// setting shutdown_order=after keeps the old order.
+// record of changes (VMware; Hyper-V, whose reader takes its checkpoint of
+// a VM that is off too and asks what was written): elsewhere a final copy
+// of a VM that is off could mean reading every disk in full with the
+// source down. The job setting shutdown_order=after keeps the old order.
+//
+// Hyper-V was added after the lab run of 2026-12-10 (a Windows Server 2022
+// guest, generation 1): shut down after the cutover, the source had run 63
+// s past the final copy's checkpoint, and three rounds of its writer were
+// on the old VM only, with the job "done" and no word of it.
 //
 // If the cutover then does not happen (the final copy failed for good or
 // was stopped, the guest could not be adapted, the new VM could not be
@@ -78,5 +84,5 @@ func shutdownFirst(j *Job, src *Node) bool {
 	if src == nil || src.Machine == nil || src.AgentFiles != nil {
 		return false // an agent in the guest cannot outlive its machine's shutdown
 	}
-	return src.Machine.Platform == "vmware"
+	return src.Machine.Platform == "vmware" || src.Machine.Platform == "hyperv"
 }

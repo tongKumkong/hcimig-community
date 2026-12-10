@@ -191,9 +191,9 @@ adaptation's switches `fix_linux`, `fix_windows`, `fix_names`, `fix_uefi`,
 `fix_disks_online=0`: a migrated Windows keeps its new-disk policy at the first
 start, and data disks may come up offline; the manager refused
 the first six from the release that listed a job's settings until 2026-12-06,
-although this page named them). (`shutdown_order=after`: a VMware source
+although this page named them). (`shutdown_order=after`: a VMware or Hyper-V source
 with "shut down" chosen is shut down after the cutover, as before release
-71, instead of before the final copy.) Anything else is `400`, the batch before
+71 (Hyper-V: before release 128), instead of before the final copy.) Anything else is `400`, the batch before
 any VM is added: a destination's own key (`connection`, `url`,
 `thumbprint`, `user`, `pass`, `user_env`, `pass_env`, `iso`,
 `iso_unlisted`, `pool`, `group`, `image`, ...) gets "a job may not set

@@ -954,10 +954,10 @@
   }
   var PLATFORM_LABEL = { linux: 'platform.linux', windows: 'platform.windows', vmware: 'platform.vmware', image: 'platform.image', hyperv: 'platform.hyperv', nutanix: 'platform.nutanix', scp: 'platform.scp' };
   // Which source routes are not yet proven against a real system. The table
-  // comes from the manager (/api/state platforms); an older manager does not
-  // send it, and then the two agentless routes built from documentation only
-  // are untested.
-  var UNTESTED_DEFAULT = { hyperv: true };
+  // comes from the manager (/api/state platforms). Every route in it has
+  // run on a real system (Hyper-V since the lab runs of 2026-12-10), so
+  // without the table nothing is marked.
+  var UNTESTED_DEFAULT = {};
   function isUntested(id) {
     var ps = A.S && A.S.platforms;
     if (!ps || !ps.length) return !!UNTESTED_DEFAULT[id];

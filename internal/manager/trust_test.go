@@ -9,6 +9,7 @@ import (
 
 	"hcimig/internal/dest"
 	"hcimig/internal/inventory"
+	"hcimig/internal/platform"
 	"hcimig/internal/transfer"
 )
 
@@ -20,6 +21,7 @@ import (
 // compare. A record caught wrong (by the sample or by the compare) is
 // distrusted for good, said loudly and counted per kind.
 func TestChangeRecordTrust(t *testing.T) {
+	unprovenRecord(t, "hyperv")
 	m, _ := collectorManager(t, t.TempDir())
 	const gb = int64(1) << 30
 	m.mu.Lock()
@@ -233,6 +235,7 @@ func TestChangeRecordTrust(t *testing.T) {
 // one host are stacked one after the other; a wave's plan says when they
 // start and which cannot end in time.
 func TestCompareBeforePlannedCutover(t *testing.T) {
+	unprovenRecord(t, "hyperv")
 	m, _ := collectorManager(t, t.TempDir())
 	const gb = int64(1) << 30
 	tracked := &transfer.PassMemo{Seal: "x", BlockSize: 1 << 20, Tokens: []string{"cid"}, Sizes: []int64{10 * gb}, Changes: []string{"rct/7"}}
@@ -309,4 +312,22 @@ func TestCompareBeforePlannedCutover(t *testing.T) {
 	if need || ja.AuditNext {
 		t.Fatalf("after the compare: need %v, audit next %v", need, ja.AuditNext)
 	}
+}
+
+// unprovenRecord makes a kind's record of writes unproven for one test:
+// the tests of the rule for an unproven record (checked by default, a
+// compare before the cutover) say so themselves, whichever source's
+// record is proven in the platform table today.
+func unprovenRecord(t *testing.T, kind string) {
+	t.Helper()
+	for i := range platform.Features {
+		f := &platform.Features[i]
+		if f.Route == kind && f.ID == platform.RecordWrites {
+			was := f.Support
+			f.Support = platform.Untested
+			t.Cleanup(func() { f.Support = was })
+			return
+		}
+	}
+	t.Fatalf("no record of writes in the platform table for %q", kind)
 }

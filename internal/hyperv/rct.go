@@ -293,10 +293,10 @@ Out-Json @{ checkpoint_id=([string]$snap.InstanceID -replace '^Microsoft:',''); 
 }
 
 // scriptRCTConvert turns the recovery checkpoint cpID into a reference
-// point and reports its id and, per file read, the RCT id that belongs to
-// it. Hyper-V gives the RCT ids as one list without saying which disk each
-// is; each is tried against each file with a one-byte question, and only an
-// id that exactly one file accepts is used. The question is asked with its
+// point and reports its id, its RCT ids and, in the same order, the drives
+// it names for them. Which id belongs to which file read is settled
+// afterwards (scriptRCTMatch): a one-byte question about the file with the
+// id, and only an id the file accepts is used. The question is asked with its
 // arguments by name: by position the WMI adapter takes them in its own
 // (alphabetical) order and every id seemed to fit every file (seen on
 // Windows Server 2022). Only the return value 0 is a fit; an id of another
@@ -325,7 +325,8 @@ if(-not $rp){
   else { Out-Json @{ ref_point=''; unsure=@($new | ForEach-Object { [string]$_.InstanceID }) }; exit 0 }
 }
 $ids = @($rp.ResilientChangeTrackingIdentifiers)
-Out-Json @{ ref_point=[string]$rp.InstanceID; ids=@($ids | ForEach-Object { [string]$_ }) }
+$dids = @($rp.VirtualDiskIdentifiers)
+Out-Json @{ ref_point=[string]$rp.InstanceID; ids=@($ids | ForEach-Object { [string]$_ }); drive_ids=@($dids | ForEach-Object { [string]$_ }) }
 `
 }
 
@@ -338,22 +339,42 @@ Out-Json @{ ref_point=[string]$rp.InstanceID; ids=@($ids | ForEach-Object { [str
 // same second with "the file is being used by another process" and the
 // machine stayed on its differencing file (my reading of the two, from the
 // times; the merge's failure is Hyper-V's own event 19100).
-func scriptRCTMatch(paths, ids []string) string {
-	return prelude + wmiPrelude + `$ims = Get-WmiObject -Namespace $ns -Class Msvm_ImageManagementService
+//
+// Which id is asked about: the reference point lists its drives beside its
+// ids, in the same order (VirtualDiskIdentifiers, e.g.
+// Microsoft:<vm>\<controller>\0\1\L; the drive itself is ...\0\1\D: seen
+// on Windows Server 2022). The id of the drive that holds the file is asked
+// about first, alone. Only when that list cannot be used, or its id does
+// not fit, the other ids are asked about as before. A question with another
+// disk's id makes Hyper-V write two Error events into its own log (16000
+// "no change tracking data", 15268): with every id asked about every disk,
+// each copy of a VM with two disks left four of them there (the lab,
+// 2026-12-10). The answer 0 is still the only thing that makes a fit.
+func scriptRCTMatch(vm string, paths, ids, driveIDs []string) string {
+	return prelude + wmiPrelude + psVM(vm) + `$ims = Get-WmiObject -Namespace $ns -Class Msvm_ImageManagementService
 $ids = @(` + psStrings(ids) + `)
-$disks = @()
-foreach($p in @(` + psStrings(paths) + `)){
-  $ok = @()
-  foreach($x in $ids){ try {
+$dids = @(` + psStrings(driveIDs) + `)
+function Fits($p, $x){ try {
     $in = $ims.GetMethodParameters('GetVirtualDiskChanges')
     $in.Path = $p
     $in.LimitId = [string]$x
     $in.ByteOffset = [uint64]0
     $in.ByteLength = [uint64]1
     $q = $ims.InvokeMethod('GetVirtualDiskChanges', $in, $null)
-    if([int]$q.ReturnValue -eq 0){ $ok += [string]$x }
-  } catch {} }
-  $disks += @{ path=$p; rct=$(if($ok.Count -eq 1){ $ok[0] } else { '' }); matched=$ok.Count }
+    return ([int]$q.ReturnValue -eq 0)
+  } catch { return $false } }
+$place = @{}
+try { foreach($d in @(Get-VMHardDiskDrive -VM $vm)){ if($d.Path){ $place[([string]$d.Path).ToLower()] = (([string]$d.Id) -replace '\\[^\\]*$','') } } } catch {}
+$disks = @()
+foreach($p in @(` + psStrings(paths) + `)){
+  $ok = @(); $by = 'asked'; $tried = $null
+  $k = $place[([string]$p).ToLower()]
+  if($k -and $ids.Count -gt 0 -and $dids.Count -eq $ids.Count){
+    $hit = @(0..($ids.Count - 1) | Where-Object { ((([string]$dids[$_]) -replace '\\[^\\]*$','') -ieq $k) })
+    if($hit.Count -eq 1){ $tried = [string]$ids[$hit[0]]; if(Fits $p $tried){ $ok = @($tried); $by = 'drive' } }
+  }
+  if($by -ne 'drive'){ foreach($x in $ids){ if([string]$x -ne $tried -and (Fits $p $x)){ $ok += [string]$x } } }
+  $disks += @{ path=$p; rct=$(if($ok.Count -eq 1){ $ok[0] } else { '' }); matched=$ok.Count; by=$by }
 }
 Out-Json @{ disks=$disks }
 `
@@ -416,10 +437,13 @@ type psRCTConvert struct {
 	RefPoint string       `json:"ref_point"`
 	Unsure   list[string] `json:"unsure"`
 	IDs      list[string] `json:"ids"`
+	// DriveIDs: the reference point's drives, in the order of IDs.
+	DriveIDs list[string] `json:"drive_ids"`
 	Disks    list[struct {
 		Path    string `json:"path"`
 		RCT     string `json:"rct"`
 		Matched num    `json:"matched"`
+		By      string `json:"by"` // drive: the id the reference point names for that drive; asked: every id was asked about
 	}] `json:"disks"`
 }
 
@@ -584,10 +608,17 @@ func (s *Session) convertOwn(ctx context.Context) error {
 	asked := false
 	if merged && err == nil && len(r.IDs) > 0 {
 		var mr psRCTConvert
-		if merr := c.run(ctx, s.tl, "rct-match", scriptRCTMatch(paths, r.IDs), &mr); merr != nil {
+		if merr := c.run(ctx, s.tl, "rct-match", scriptRCTMatch(s.vm, paths, r.IDs, r.DriveIDs), &mr); merr != nil {
 			s.tl.Event(trace.Warn, "source.refpoint", "Hyper-V's change tracking ids could not be asked about: "+merr.Error(), nil)
 		} else {
 			r.Disks, asked = mr.Disks, true
+			byDrive := 0
+			for _, x := range mr.Disks {
+				if x.By == "drive" {
+					byDrive++
+				}
+			}
+			s.tl.Event(trace.Debug, "source.refpoint", fmt.Sprintf("change tracking ids: %d of %d disk(s) got the id the reference point names for their drive; for the others every id was asked about", byDrive, len(mr.Disks)), trace.F{"by_drive": byDrive, "disks": len(mr.Disks), "ids": len(r.IDs), "drive_ids": len(r.DriveIDs)})
 		}
 	} else if len(r.IDs) > 0 {
 		s.tl.Event(trace.Info, "source.refpoint", "the checkpoint's file is not merged yet: the change tracking ids are not asked about now (it would open the disk files); the next copy compares the disks whole", nil)

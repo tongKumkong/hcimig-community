@@ -15,7 +15,7 @@ func TestShortCutoverField(t *testing.T) {
 	hv := &Node{ID: "n1", Machine: &inventory.Machine{Platform: "hyperv", Tracking: &inventory.Tracking{Short: false, How: "Hyper-V resilient change tracking",
 		Why: "this VM's configuration version is 5.0: every copy compares the whole disk; upgrade the configuration version"}}}
 	s := m.shortCutover(hv, nil)
-	if s == nil || s.Short || !strings.Contains(s.Why, "5.0") || s.Proven {
+	if s == nil || s.Short || !strings.Contains(s.Why, "5.0") || !s.Proven {
 		t.Fatalf("%+v", s)
 	}
 	// A source that can, whose last copy left a record: short, reads "written".

@@ -51,7 +51,7 @@ Open **Add** and choose what the machine is.
 | A powered-off VM on Sangfor HCI without SCP (untested) | **Sangfor HCI VM**, then **HCI only** | Sign in to HCI. Press **Migrate** on the VM. A running VM has to be shut down first. |
 | Any Linux machine | **Linux** | Copy the one line shown. Run it on the machine as root. |
 | Any Windows machine | **Windows** | Copy the one line shown. Run it in PowerShell as Administrator. |
-| A VM on Hyper-V (untested) | **Hyper-V VM** | Copy the one line shown. Run it on the Hyper-V host in PowerShell as Administrator. It installs a service on the host (nothing in the VMs), and the window can then be closed. The service was run on the lab on one host (Windows Server 2022). With `--foreground` added, it runs in the window instead and stops when the window is closed. |
+| A VM on Hyper-V | **Hyper-V VM** | Copy the one line shown. Run it on the Hyper-V host in PowerShell as Administrator. It installs a service on the host (nothing in the VMs), and the window can then be closed. Tested on one host version so far (Windows Server 2022); the check on the host says so on another. With `--foreground` added, it runs in the window instead and stops when the window is closed. |
 | A machine that is switched off, or too old for the agent | **Powered-off machine** | Start it from the boot ISO the page offers. |
 
 The machine then appears in the console with a set-up form.
@@ -112,7 +112,8 @@ All of this was run on one lab (VMware ESXi 6.5 with vCenter 6.7, Sangfor HCI 6.
 | Windows (agent) | Yes: Windows Server 2019 only |
 | Powered-off machine (boot ISO) | Yes |
 | Nutanix AHV VM (running) | Yes: Windows Server 2022, one disk, on one cluster (AOS 7.3) |
-| Hyper-V VM, Sangfor HCI VM through HCI only | **Not yet.** Built from the vendors' documentation. Do not use them for a real migration yet. |
+| Hyper-V VM (running) | Yes: Windows Server 2022 guests of generation 1 and 2, and Linux guests, on one host (Windows Server 2022) |
+| Sangfor HCI VM through HCI only | **Not yet.** Built from the vendor's documentation. Do not use it for a real migration yet. |
 
 ## 8. Good to know
 

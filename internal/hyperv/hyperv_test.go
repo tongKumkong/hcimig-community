@@ -191,6 +191,11 @@ func (f *fakeHV) Run(ctx context.Context, op, script string) ([]byte, error) {
 	case "shutdown":
 		f.state = "Off"
 		out = map[string]interface{}{"state": "Off"}
+	case "start":
+		if f.state == "Off" {
+			f.state = "Running"
+		}
+		out = map[string]interface{}{"state": f.state}
 	case "disconnect":
 		// One adapter: ConvertTo-Json gives the list of one as a list (@()).
 		out = map[string]interface{}{"noted": true, "was": []map[string]string{{"name": "Network Adapter", "switch": "Prod vSwitch", "mac": "00155D010203", "vlan": "120"}}}
@@ -546,7 +551,7 @@ func TestFindAndScripts(t *testing.T) {
 	if _, err := c.Find(context.Background(), "nope"); err == nil {
 		t.Fatal("unknown VM found")
 	}
-	for _, s := range []string{scriptList(), scriptInventory(vmID), scriptCheckpoint(vmID, "hcimig-x-1"), scriptRemove(vmID, vmID), scriptStatus(vmID), scriptShutdown(vmID), scriptDisconnect(vmID)} {
+	for _, s := range []string{scriptList(), scriptInventory(vmID), scriptCheckpoint(vmID, "hcimig-x-1"), scriptRemove(vmID, vmID), scriptStatus(vmID), scriptShutdown(vmID), scriptStart(vmID), scriptDisconnect(vmID)} {
 		if strings.Count(s, "{") != strings.Count(s, "}") || strings.Count(s, "(") != strings.Count(s, ")") {
 			t.Errorf("unbalanced script:\n%s", s)
 		}
@@ -562,6 +567,31 @@ func TestFindAndScripts(t *testing.T) {
 	}
 	if err := c.Shutdown(context.Background(), vmID); err != nil {
 		t.Fatal(err)
+	}
+	// The way back for a source that was shut down before a final copy
+	// whose cutover did not happen: off is seen, the VM is started, and
+	// the start script touches nothing but a VM that is off.
+	if off, err := c.IsOff(context.Background(), vmID); err != nil || !off {
+		t.Fatalf("off after the shutdown: %v %v", off, err)
+	}
+	if err := c.Start(context.Background(), vmID); err != nil {
+		t.Fatal(err)
+	}
+	if off, err := c.IsOff(context.Background(), vmID); err != nil || off {
+		t.Fatalf("off after the start: %v %v", off, err)
+	}
+	if err := c.Start(context.Background(), vmID); err != nil {
+		t.Fatalf("starting a VM that runs: %v", err)
+	}
+	ss := scriptStart(vmID)
+	if !strings.Contains(ss, "-eq 'Off'){ Start-VM -VM $vm }") || strings.Contains(ss, "Stop-VM") || strings.Contains(ss, "Remove-") {
+		t.Fatalf("start script:\n%s", ss)
+	}
+	if got := strings.Join(cmdletsOf(ss), ","); !strings.Contains(got, "Start-VM") {
+		t.Fatalf("cmdlets %s", got)
+	}
+	if got := strings.Join(cmdletsOf(scriptShutdown(vmID)), ","); !strings.Contains(got, "Stop-VM") {
+		t.Fatalf("cmdlets %s", got)
 	}
 	// Taking a VM off the network: where each adapter was is read and
 	// written into the notes before anything is disconnected, and only

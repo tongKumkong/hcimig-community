@@ -2299,17 +2299,16 @@ function stateWith(jobs, extraNodes) {
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
   });
 
-  // ------------------------------------------- Hyper-V, Nutanix, untested
+  // ------------------------------------------- Hyper-V, Nutanix, the Untested badge
   const untestedIn = (root) => root.querySelectorAll('[data-untested]').map((b) => b.getAttribute('data-untested'));
   for (const lang of ['en', 'th']) {
-    await test('add a machine: the Hyper-V choice carries the Untested badge, the others do not (Nutanix since the site migration of 2026-12-09) (' + lang + ')', async () => {
+    await test('add a machine: no choice carries the Untested badge (Nutanix since the site migration of 2026-12-09, Hyper-V since the lab runs of 2026-12-10) (' + lang + ')', async () => {
       const win = await bootDemo('?demo=1&all=1', lang);
       await visit(win, '#/add');
       const main = win.document.getElementById('main');
       const cards = main.querySelectorAll('a.route-card');
       const badgeOf = (route) => untestedIn(cards.filter((a) => a.getAttribute('href') === '#/add/' + route)[0]);
-      assert.deepStrictEqual(badgeOf('hyperv'), ['hyperv']);
-      ['linux', 'windows', 'vmware', 'iso', 'nutanix'].forEach((r) => assert.deepStrictEqual(badgeOf(r), [], r + ' has no badge'));
+      ['linux', 'windows', 'vmware', 'iso', 'nutanix', 'hyperv'].forEach((r) => assert.deepStrictEqual(badgeOf(r), [], r + ' has no badge'));
       assert.ok(cards.filter((a) => a.getAttribute('data-untested') == null).every((a) => a.querySelectorAll('[data-untested]').every((b) => b.textContent === win.HC.t('untested.badge'))));
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
     });
@@ -2326,11 +2325,11 @@ function stateWith(jobs, extraNodes) {
       assert.ok(cmd.querySelectorAll('button').some((b) => b.textContent === T('common.copy')), 'Copy button');
       // Round 11: the Hyper-V command carries a one-use code of its own, not the secret.
       assert.ok(main.querySelector('[data-hyperv-code]') && main.textContent.indexOf(T('secret.title')) < 0, 'one-use code, no secret');
-      assert.ok(main.textContent.indexOf(T('untested.note')) >= 0, 'the one sentence');
+      assert.ok(main.textContent.indexOf(T('untested.note')) < 0, 'no untested note: the route is tested');
       await tab(win, 'HV-BKK-01');
       const card = main.querySelectorAll('[data-conn]').filter((x) => x.getAttribute('data-conn') === 'HV-BKK-01')[0];
       assert.ok(card, 'host card');
-      assert.deepStrictEqual(untestedIn(card), ['hyperv'], 'picker badge');
+      assert.deepStrictEqual(untestedIn(card), [], 'no picker badge: the route is tested');
       assert.ok(card.textContent.indexOf(T('common.online')) >= 0, 'host online');
       assert.ok(!main.querySelector('[data-hv-waiting]'), 'no waiting line once a host reported');
       byKey('vs-browse-HV-BKK-01').click(); await win.timers.advance(1500);
@@ -2422,14 +2421,14 @@ function stateWith(jobs, extraNodes) {
     assert.ok(/hyperv-host/.test(main.textContent), 'command shown while waiting');
   });
 
-  await test('machine page: Untested badge and sentence on a Hyper-V machine only; the host agent is named as the reader', async () => {
+  await test('machine page: no Untested badge or sentence, on a Hyper-V machine either; the host agent is named as the reader', async () => {
     const win = await bootDemo('?demo=1&all=1', 'en');
     const A = win.HC.app, T = (k, v) => win.HC.t(k, v);
     const main = win.document.getElementById('main');
     const hv = A.M.jobs.filter((x) => x.name === 'fin-hv')[0];
     await visit(win, '#/machine/' + encodeURIComponent(hv.id));
-    assert.ok(untestedIn(main.querySelector('.detail-head')).indexOf('hyperv') >= 0, 'badge near the title');
-    assert.strictEqual(main.textContent.split(T('untested.note')).length - 1, 1, 'the sentence once');
+    assert.deepStrictEqual(untestedIn(main), [], 'no badge: the route is tested');
+    assert.ok(main.textContent.indexOf(T('untested.note')) < 0, 'no sentence');
     assert.ok(main.textContent.indexOf(T('platform.hyperv')) >= 0);
     assert.ok(main.textContent.indexOf(T('src.viaHyperv', { name: 'HV-BKK-01' })) >= 0, 'read by the host agent');
     for (const name of ['web01', 'erp-db01', 'intranet']) {
@@ -2447,20 +2446,23 @@ function stateWith(jobs, extraNodes) {
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
   });
 
-  await test('the platforms table from the manager decides the badge; without it Hyper-V is untested', async () => {
+  await test('the platforms table from the manager decides the badge; without it nothing is marked', async () => {
     const win = await bootDemo('?demo=1&all=1', 'en');
     const A = win.HC.app, W = A.demo.world;
     const main = win.document.getElementById('main');
     const hv = A.M.jobs.filter((x) => x.name === 'fin-hv')[0];
     const orig = W.state.bind(W);
-    W.state = () => { const s = orig(); s.platforms = s.platforms.map((p) => Object.assign({}, p, { support: p.id === 'hyperv' ? 'tested' : p.id === 'linux' ? 'untested' : p.support })); return s; };
     W.changed(); await visit(win, '#/machine/' + encodeURIComponent(hv.id));
-    assert.deepStrictEqual(untestedIn(main), [], 'tested now: no badge');
+    assert.deepStrictEqual(untestedIn(main), [], 'tested: no badge');
+    W.state = () => { const s = orig(); s.platforms = s.platforms.map((p) => Object.assign({}, p, { support: p.id === 'hyperv' || p.id === 'linux' ? 'untested' : p.support })); return s; };
+    W.changed(); await visit(win, '#/machine/' + encodeURIComponent(hv.id));
+    assert.ok(untestedIn(main.querySelector('.detail-head')).indexOf('hyperv') >= 0, 'a route the manager calls untested gets the badge near the title');
+    assert.strictEqual(main.textContent.split(win.HC.t('untested.note')).length - 1, 1, 'and the sentence once');
     await visit(win, '#/add');
-    assert.deepStrictEqual(untestedIn(main).sort(), ['linux'], 'follows the table');
+    assert.deepStrictEqual(untestedIn(main).sort(), ['hyperv', 'linux'], 'follows the table');
     W.state = () => { const s = orig(); delete s.platforms; return s; };
     W.changed(); await visit(win, '#/add');
-    assert.deepStrictEqual(untestedIn(main).sort(), ['hyperv'], 'old manager: the default');
+    assert.deepStrictEqual(untestedIn(main).sort(), [], 'no table: nothing is marked');
   });
 
   for (const lang of ['en', 'th']) {

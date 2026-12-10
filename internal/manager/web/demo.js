@@ -182,7 +182,7 @@
     } else if (c.kind === 'hyperv') {
       r.product = 'Windows Hyper-V'; r.version = '17763'; r.tested = false;
       C.push(chk('powershell', ok, 'PowerShell answers', 'Windows PowerShell 5.1.17763.316'));
-      C.push(chk('version', 'warn', 'Windows version', 'Microsoft Windows Server 2019 Datacenter 10.0.17763: reading Hyper-V VMs is untested as a whole', { fix: 'for an important machine, use the agent inside the guest instead; if a step fails, send the diagnostics file' }));
+      C.push(chk('version', 'warn', 'Windows version', 'Microsoft Windows Server 2019 Datacenter 10.0.17763: not tested with this Windows version (tested: Windows Server 2022)', { fix: 'it will probably work; the checks below show what this version answered. If a step fails later, send the diagnostics file' }));
       C.push(chk('hyperv-module', ok, 'Hyper-V PowerShell module', 'installed'));
       C.push(chk('elevated', ok, 'Allowed to manage Hyper-V', 'running as administrator'));
       C.push(chk('list-vms', ok, 'List the VMs', '6 VM(s)'));
@@ -711,7 +711,6 @@
         ev(t + 300, 'source', n, 'connect', 'ok', 'info', 'sending directly to the destination VM', { dur: 300, f: { mode: 'direct', target: target } });
       }
       t += 5000;
-      if (plat === 'hyperv') ev(t - 4000, 'source', n, 'platform', '', 'info', 'untested source route: built from the vendor documentation, not yet run against a real system', { f: { platform: plat, support: 'untested' } });
       if (plat === 'hyperv') {
         t = span(t, 'source', n, 'source.snapshot', 6000 + r() * 4000, 'temporary checkpoint taken', { startMsg: 'taking a temporary checkpoint', f: { checkpoint: 'hcimig-' + j.id + '-' + n, type: 'Production', vm: src.name } });
         ev(t + 200, 'source', n, 'api.hyperv', '', 'debug', 'PowerShell checkpoint → ok', { dur: 5200, f: { op: 'checkpoint', cmdlets: 'Checkpoint-VM, Get-VMSnapshot, Get-VMHardDiskDrive, Get-VHD', ok: true } });
@@ -1247,7 +1246,7 @@
   var PLATFORMS = [
     { id: 'linux', support: 'tested', agentless: false }, { id: 'windows', support: 'tested', agentless: false },
     { id: 'image', support: 'tested', agentless: false }, { id: 'vmware', support: 'tested', agentless: true },
-    { id: 'hyperv', support: 'untested', agentless: true }, { id: 'nutanix', support: 'tested', agentless: true }];
+    { id: 'hyperv', support: 'tested', agentless: true }, { id: 'nutanix', support: 'tested', agentless: true }];
   function fail(msg, status, code) { var e = new Error(msg); e.status = status || 400; if (code) e.code = code; return e; }
   // GET /api/wan: the settings, the one firewall rule, who connected, the join codes.
   W.wanView = function () {

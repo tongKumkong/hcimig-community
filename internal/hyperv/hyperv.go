@@ -426,6 +426,35 @@ func (c *Client) Shutdown(ctx context.Context, id string) error {
 	return nil
 }
 
+// IsOff says whether the VM is off right now (not saved, not paused).
+func (c *Client) IsOff(ctx context.Context, id string) (bool, error) {
+	if !IsGUID(id) {
+		return false, fmt.Errorf("hyperv: %q is not a VM id", id)
+	}
+	st, err := c.status(ctx, nil, id)
+	if err != nil {
+		return false, err
+	}
+	return strings.EqualFold(st.State, "Off"), nil
+}
+
+// Start starts a VM that is off and waits until Hyper-V calls it running:
+// for a source that was shut down before a final copy whose cutover then
+// did not happen.
+func (c *Client) Start(ctx context.Context, id string) error {
+	if !IsGUID(id) {
+		return fmt.Errorf("hyperv: %q is not a VM id", id)
+	}
+	var st psStatus
+	if err := c.run(ctx, nil, "start", scriptStart(id), &st); err != nil {
+		return err
+	}
+	if !isRunning(st.State) {
+		return fmt.Errorf("hyperv: the VM is still %s after the start request", st.State)
+	}
+	return nil
+}
+
 // WasConnected is where one network adapter of a VM was connected before
 // DisconnectNICs.
 type WasConnected struct {

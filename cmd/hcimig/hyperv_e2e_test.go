@@ -129,7 +129,8 @@ func TestHypervPassEndToEnd(t *testing.T) {
 			steps = append(steps, e.Step)
 		}
 	}
-	if s := strings.Join(steps, " "); !strings.Contains(s, "platform source.snapshot") || !strings.Contains(s, "source.snapshot-remove") {
+	// No "platform" line: the route is tested, so nothing says Untested.
+	if s := strings.Join(steps, " "); strings.Contains(s, "platform") || !strings.HasPrefix(s, "source.snapshot") || !strings.Contains(s, "source.snapshot-remove") {
 		t.Fatalf("trail steps: %s", s)
 	}
 	t.Logf("pass: %d blocks, %d unallocated skipped, %d bytes sent", res.Disks[0].Blocks, res.Disks[0].Unallocated, res.Disks[0].SentBytes)

@@ -27,7 +27,7 @@ var Routes = []Route{
 	{ID: "windows", Name: "Windows agent", Support: Tested},
 	{ID: "image", Name: "Boot ISO (cold) or image files", Support: Tested},
 	{ID: "vmware", Name: "VMware agentless (also through a collector)", Support: Tested, Agentless: true},
-	{ID: "hyperv", Name: "Hyper-V agentless", Support: Untested, Agentless: true},
+	{ID: "hyperv", Name: "Hyper-V agentless", Support: Tested, Agentless: true},
 	{ID: "nutanix", Name: "Nutanix AHV agentless", Support: Tested, Agentless: true},
 	{ID: "scp", Name: "Sangfor SCP agentless (a running VM on SCP or its HCI clusters, 6.11.3 or newer)", Support: Tested, Agentless: true},
 }
@@ -53,7 +53,7 @@ var Features = []Feature{
 	{Route: "windows", ID: "write-tracking", Name: "Windows agent: reading only the areas written since the pass before (kernel disk trace, ETW)",
 		Support: Untested, Note: "run on a real Windows Server 2022 (private trace session) through two whole migrations under load (large files made and deleted, shadow copies made and deleted, a growing page file, a defragmentation, a steady writer): every later copy read only what was written, and the compare of the whole disk before each cutover found nothing missed. Run once on a real Windows 7 SP1 (the one NT Kernel Logger session) without a missed write. Not yet on Windows Server 2012 / 2016 / 2019 or with more than one disk, so the compare before the cutover stays"},
 	{Route: "hyperv", ID: "write-tracking", Name: "Hyper-V: reading only the areas written since the pass before (resilient change tracking, reference points)",
-		Support: Untested, Note: "run on one real host on the lab (Windows Server 2022, Linux guests of generation 1 and 2, 2026-12-06 and 07): after the first copy every copy read only what was written, also across a merge Hyper-V failed, and the migrated files matched; not yet with a Windows guest, a cluster or another host version, so the compare before the cutover stays"},
+		Support: Tested, Note: "proven on one real host on the lab (Windows Server 2022, VM version 10.0): Linux guests of generation 1 and 2 (2026-12-06 and 07, also across a merge Hyper-V failed) and two running Windows Server 2022 guests under steady writes (2026-12-10: generation 2 with two disks, generation 1): every copy after the first read only what Hyper-V reported, on each disk and across a restart of the guest, and the compare of the whole disk before each cutover found nothing missed. Not yet run: a failover cluster, another host version, disks of several VMs on shared storage; a disk whose id Hyper-V does not accept (seen on a .vhd file) is compared whole"},
 	{Route: "nutanix", ID: "write-tracking", Name: "Nutanix AHV: reading only the areas written since the pass before (changed regions between protection-domain snapshots)",
 		Support: Tested, Note: "proven at a site (2026-12-09, AOS 7.3.0.6, Prism Element): a whole migration of a running Windows Server 2022 VM with a 200 GiB disk, read by a collector on the cluster; three copies read only what Prism named (74 s, 50 s and 52 s instead of the whole disk), each with 512 check blocks elsewhere, and the compare of the whole disk before the cutover found nothing missed; the new VM started. Not yet run: a VM that is already in a protection domain (setting \"existing\"), disks in several storage containers, a Linux guest"},
 	{Route: "scp", ID: "write-tracking", Name: "Sangfor SCP: reading only the areas written since the pass before (the platform's changed-block tracking, checkpoints)",
@@ -119,6 +119,7 @@ var TestedVersions = []TestedVersion{
 	{Platform: "hci", Product: "Sangfor HCI", Version: "6.12"},
 	{Platform: "hci", Product: "Sangfor HCI", Version: "6.11"},
 	{Platform: "nutanix", Product: "Nutanix AOS", Version: "7.3"},
+	{Platform: "hyperv", Product: "Windows Hyper-V", Version: "20348"}, // the Windows build number: Windows Server 2022
 	{Platform: "vmware", Product: "VMware ESXi", Version: "6.5"},
 	{Platform: "scp", Product: "Sangfor SCP", Version: "6.12"},
 }

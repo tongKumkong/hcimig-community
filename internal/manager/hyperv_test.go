@@ -52,7 +52,7 @@ func TestHypervHostListAttachRestart(t *testing.T) {
 		pm := p.(map[string]interface{})
 		untested[pm["id"].(string)] = pm["support"] == "untested"
 	}
-	if !untested["hyperv"] || untested["nutanix"] || untested["vmware"] || untested["linux"] {
+	if untested["hyperv"] || untested["nutanix"] || untested["vmware"] || untested["linux"] {
 		t.Fatalf("platforms %v", st["platforms"])
 	}
 	code, vms := api(t, m, srv, "GET", "/api/connections/HV01/vms", nil)
@@ -100,17 +100,15 @@ func TestHypervHostListAttachRestart(t *testing.T) {
 	if strings.Contains(pf, "no boot signature") {
 		t.Fatalf("agentless source warned about its boot signature: %s", pf)
 	}
-	found := false
+	// The route is tested (the lab runs up to 2026-12-10): its jobs carry
+	// no "Untested" line.
 	for _, e := range m.tr.Recent(500) {
 		if e.Job == j.ID && e.Step == "platform" && strings.Contains(e.Msg, "Untested") {
-			found = true
+			t.Fatalf("a tested route's job says Untested: %s", e.Msg)
 		}
 	}
-	if !found {
-		t.Fatal("no support-level event in the job's trail")
-	}
 	snap, _ := m.snapshot(j.ID)
-	if !strings.Contains(snap.versions, "hyperv source: untested") {
+	if strings.Contains(snap.versions, "untested") || !strings.Contains(snap.versions, `platform  hyperv "HV01"`) {
 		t.Fatalf("versions.txt: %s", snap.versions)
 	}
 

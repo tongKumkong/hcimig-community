@@ -173,7 +173,11 @@ func TestShutdownFirstOnlyWhereItFits(t *testing.T) {
 		{"VMware, disconnected", &Job{SourceAfter: "disconnect"}, vm, false},
 		{"VMware, the old order by the job's setting", &Job{SourceAfter: "shutdown", Params: map[string]string{"shutdown_order": "after"}}, vm, false},
 		{"a machine with the agent", &Job{SourceAfter: "shutdown"}, &Node{Machine: &inventory.Machine{Platform: "linux"}, AgentFiles: &inventory.AgentFiles{}}, false},
-		{"Hyper-V", &Job{SourceAfter: "shutdown"}, &Node{Machine: &inventory.Machine{Platform: "hyperv"}}, false},
+		{"Hyper-V, shut down", &Job{SourceAfter: "shutdown"}, &Node{Machine: &inventory.Machine{Platform: "hyperv"}}, true},
+		{"Hyper-V, kept", &Job{SourceAfter: "keep"}, &Node{Machine: &inventory.Machine{Platform: "hyperv"}}, false},
+		{"Hyper-V, the old order by the job's setting", &Job{SourceAfter: "shutdown", Params: map[string]string{"shutdown_order": "after"}}, &Node{Machine: &inventory.Machine{Platform: "hyperv"}}, false},
+		{"Nutanix", &Job{SourceAfter: "shutdown"}, &Node{Machine: &inventory.Machine{Platform: "nutanix"}}, false},
+		{"SCP", &Job{SourceAfter: "shutdown"}, &Node{Machine: &inventory.Machine{Platform: "scp"}}, false},
 		{"no source", &Job{SourceAfter: "shutdown"}, nil, false},
 	} {
 		if got := shutdownFirst(c.j, c.src); got != c.want {
