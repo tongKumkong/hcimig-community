@@ -120,7 +120,7 @@ func (m *Manager) goBack(j *Job, typed string) error {
 		}
 		b.VM = fmt.Sprintf("the new VM %q was powered off through its platform (not deleted; its disks are as they were at that moment)", j.VM.Name)
 	}
-	b.Source, b.ByHand = m.goBackSource(j, cutAfter(j), "going back")
+	b.Source, b.ByHand = m.goBackSource(j, cutAfter(j), leadGoingBack)
 	b.LeftOff = strings.HasPrefix(b.Source, leftOffSaid)
 	if n := len(j.Passes); n > 0 {
 		j.Passes[n-1].GivenUp = true
@@ -174,8 +174,10 @@ func (m *Manager) goBackSource(j *Job, after, lead string) (said string, byHand 
 			return leftOffSaid + left, left != ""
 		case reader && src.online():
 			m.enqueue(src, Command{Cmd: "start-source", Job: j.ID, Pass: j.PassNo})
-			j.logStep(trace.Info, "power.source-on", trace.PhStart, lead+": the source, which was shut down for the cutover, is started again by its reader", trace.F{"source": src.Name})
-			return "The source's reader was told to start the source VM again" + goBackAsked + left, false
+			j.logStep(trace.Info, "power.source-on", trace.PhStart, lead+": the source, which was shut down for the cutover, is asked to start again by its reader", trace.F{"source": src.Name})
+			said = "The source's reader was told to start the source VM again" + goBackAsked
+			m.srcBackAsked(j, lead, said, false)
+			return said + left, false
 		case reader:
 			return "THE SOURCE IS STILL OFF: its reader is not reporting, so hcimig cannot start it. Start it on its own platform by hand" + left, true
 		}
@@ -184,11 +186,13 @@ func (m *Manager) goBackSource(j *Job, after, lead string) (said string, byHand 
 		switch {
 		case reader && src.online() && len(j.SrcNetCards) > 0:
 			m.enqueue(src, Command{Cmd: "reconnect-source", Job: j.ID, Pass: j.PassNo, Cards: j.SrcNetCards})
-			j.logStep(trace.Info, "power.source-on", trace.PhStart, fmt.Sprintf(lead+": the source's %d network card(s) that were disconnected for the cutover are connected again by its reader", len(j.SrcNetCards)),
+			j.logStep(trace.Info, "power.source-on", trace.PhStart, fmt.Sprintf(lead+": the source's %d network card(s) that were disconnected for the cutover are asked to be connected again by its reader", len(j.SrcNetCards)),
 				trace.F{"source": src.Name, "how": "reconnect", "cards": len(j.SrcNetCards)})
 			n := len(j.SrcNetCards)
 			j.SrcNetCards = nil
-			return fmt.Sprintf("The source's reader was told to connect again the %d network card(s) it had disconnected", n) + goBackAsked + left, false
+			said = fmt.Sprintf("The source's reader was told to connect again the %d network card(s) it had disconnected", n) + goBackAsked
+			m.srcBackAsked(j, lead, said, true)
+			return said + left, false
 		case reader && !src.online():
 			return "THE SOURCE IS STILL OFF THE NETWORK: its reader is not reporting, so hcimig cannot connect its network cards. Connect them on its own platform by hand" + left, true
 		case reader:
@@ -224,10 +228,20 @@ func agentRemovedBy(src *Node, j *Job) bool {
 // or connected its cards, after a person went back (step power.source-on):
 // the record of the going back says it from then on, instead of "was told
 // (the record says whether it did)" (lab, 2026-12-10). m.mu held.
+//
+// The same answer to a source put back for a cutover that did not happen
+// (a held cutover given up, alone or with its group, or a cutover that
+// failed or was stopped) goes to givenUpSourceEvent: the record said "is
+// started again" and the machine's line "was told ... (the record says
+// whether it did)", although the reader had answered that the source was
+// running already (the lab, release 148).
 func (m *Manager) backSourceEvent(j *Job, e *trace.Event) bool {
-	b := j.Back
-	if b == nil || j.State != "failed" || j.FailedStep != stepGoBack || e.Step != "power.source-on" || e.Role != "source" || (e.Ph != trace.PhOK && e.Ph != trace.PhFail) {
+	if e.Step != "power.source-on" || e.Role != "source" || (e.Ph != trace.PhOK && e.Ph != trace.PhFail) {
 		return false
+	}
+	b := j.Back
+	if b == nil || j.State != "failed" || j.FailedStep != stepGoBack {
+		return m.givenUpSourceEvent(j, e)
 	}
 	at := e.When().UTC().Format("15:04:05 MST")
 	what := "started the source VM again"
@@ -235,9 +249,17 @@ func (m *Manager) backSourceEvent(j *Job, e *trace.Event) bool {
 		what = "connected the source's network cards again"
 	}
 	old := b.Source
-	if e.Ph == trace.PhOK {
+	switch {
+	case e.Ph == trace.PhOK && fieldTrue(e.F, "was_running"):
+		// The reader found it running: somebody started it outside
+		// hcimig (the lab, release 148). An older reader sends no field
+		// and keeps the sentence below.
+		b.Source, b.ByHand, b.SourceAt = "The source VM was running already when hcimig went back (started outside hcimig): nothing was started. Check that its application answers and that nothing else took its address", false, ptrTime(e.When().UTC())
+	case e.Ph == trace.PhOK && fieldTrue(e.F, "already_connected"):
+		b.Source, b.ByHand, b.SourceAt = "The source's network cards were connected already when hcimig went back (connected outside hcimig): nothing was changed. Check that its application answers and that nothing else took its address", false, ptrTime(e.When().UTC())
+	case e.Ph == trace.PhOK:
 		b.Source, b.ByHand, b.SourceAt = "The source's reader "+what+" at "+at+". Check that its application answers and that nothing else took its address", false, ptrTime(e.When().UTC())
-	} else {
+	default:
 		why := orText(e.Err, e.Msg)
 		b.Source, b.ByHand = "THE SOURCE WAS NOT BROUGHT BACK: its reader could not do it ("+why+"). Do it on its own platform by hand", true
 	}
@@ -254,6 +276,82 @@ func (m *Manager) backSourceEvent(j *Job, e *trace.Event) bool {
 }
 
 func ptrTime(t time.Time) *time.Time { return &t }
+
+// SrcBackAsk: the source's reader was told to start the source again, or
+// to connect its cards again (Net), for a cutover that did not happen, and
+// has not answered yet. Pass: the copy the order was given with; Said: the
+// sentence of the machine's line that waits for the answer ("" where the
+// line does not speak of the source); Lead: what the record's lines begin
+// with.
+type SrcBackAsk struct {
+	At   time.Time `json:"at"`
+	Pass int       `json:"pass,omitempty"`
+	Net  bool      `json:"net,omitempty"`
+	Lead string    `json:"lead,omitempty"`
+	Said string    `json:"said,omitempty"`
+}
+
+// leadGoingBack: what the record's lines of going back begin with. Going
+// back takes the reader's answer into its own record (WentBack).
+const leadGoingBack = "going back"
+
+// srcBackAsked keeps that the reader was told to put the source back for
+// a cutover that did not happen, so that its answer reaches the record
+// and the machine's line (givenUpSourceEvent). m.mu held.
+func (m *Manager) srcBackAsked(j *Job, lead, said string, net bool) {
+	if lead == leadGoingBack {
+		j.SrcBackAsk = nil
+		return
+	}
+	j.SrcBackAsk = &SrcBackAsk{At: time.Now().UTC(), Pass: j.PassNo, Net: net, Lead: lead, Said: said}
+}
+
+// givenUpSourceEvent takes the reader's answer to the order of
+// srcBackAsked: the record says what was done, and the machine's line
+// says it instead of "was told". An older reader that sends no field for
+// a source found running keeps "started again". m.mu held.
+func (m *Manager) givenUpSourceEvent(j *Job, e *trace.Event) bool {
+	a := j.SrcBackAsk
+	if a == nil || e.Pass != a.Pass {
+		return false
+	}
+	j.SrcBackAsk = nil
+	at := e.When().UTC().Format("15:04:05 MST")
+	var said string
+	byHand := false
+	switch {
+	case e.Ph == trace.PhOK && fieldTrue(e.F, "was_running"):
+		said = "The source VM was running already when its reader was to start it again (started outside hcimig): nothing was started. Check that its application answers"
+	case e.Ph == trace.PhOK && fieldTrue(e.F, "already_connected"):
+		said = "The source's network cards were connected already when its reader was to connect them again (connected outside hcimig): nothing was changed. Check that its application answers"
+	case e.Ph == trace.PhOK && a.Net:
+		said = "The source's reader connected the source's network cards again at " + at + ". Check that its application answers"
+	case e.Ph == trace.PhOK:
+		said = "The source's reader started the source VM again at " + at + ". Check that its application answers"
+	case a.Net:
+		said, byHand = "THE SOURCE'S NETWORK CARDS COULD NOT BE CONNECTED AGAIN: its reader could not do it ("+orText(e.Err, e.Msg)+"). Connect them on its own platform by hand", true
+	default:
+		said, byHand = "THE SOURCE COULD NOT BE STARTED AGAIN: its reader could not do it ("+orText(e.Err, e.Msg)+"). Start it on its own platform by hand", true
+	}
+	if a.Said != "" {
+		// The line may say it as a sentence or after a semicolon.
+		if strings.Contains(j.Detail, a.Said) {
+			in := said
+			if a.Said[0] >= 'a' && a.Said[0] <= 'z' && strings.HasPrefix(in, "The ") {
+				in = "the " + in[4:]
+			}
+			j.Detail = strings.Replace(j.Detail, a.Said, in, 1)
+		} else {
+			j.Detail = strings.Replace(j.Detail, sentenceStart(a.Said), said, 1)
+		}
+	}
+	lvl := trace.Info
+	if byHand {
+		lvl = trace.Warn
+	}
+	j.logStep(lvl, "", "", a.Lead+": "+said, trace.F{"by_hand": byHand})
+	return true
+}
 
 // leftOffSaid: what going back (or giving up a held cutover) says of a
 // source that was off already before the final copy. The lab, release

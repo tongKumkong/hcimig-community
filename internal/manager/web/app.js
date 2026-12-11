@@ -2980,7 +2980,7 @@
   // ------------------------------------------------------------ Clean up
   // A finished machine: each thing hcimig created for it and its state.
   var CLEAN_TONE = { removed: 'ok', nothing: 'ok', detached: 'ok', agentless: 'ok', bootimage: 'ok', none: 'ok', vss: 'ok', there: 'warn', kept: 'neutral', removing: 'info',
-    partial: 'warn', refused: 'bad', unreachable: 'bad', unknown: 'neutral', 'not-run': 'warn', manual: 'warn', collector: 'info', host: 'info' };
+    partial: 'warn', refused: 'bad', unreachable: 'bad', unknown: 'neutral', 'not-run': 'warn', manual: 'warn', collector: 'info', host: 'info', decrypted: 'warn' };
   // cleanOpen: a clean-up row that still asks something of a person (a
   // state that is not fine, a button, a command to run).
   function cleanOpen(r) { var tone = CLEAN_TONE[r.state] || 'neutral'; return tone === 'warn' || tone === 'bad' || !!r.can || !!r.command; }
@@ -3669,7 +3669,7 @@
           else U.toast(more.length ? t(auto ? 'done.setupManyAuto' : 'done.setupMany', { n: ok }) : t(auto ? 'done.setupAuto' : 'done.setup', { name: body.name }), 'ok');
           return load().then(function () { go(more.length ? '#/machines' : '#/machine/' + enc(r.id)); });
         });
-      }, function (e) { if ((body.target || body.destination === '' || body.wave) && e && e.status === 400) { f.tgtErr = e.message; render(); return; } failToast(e, 'err.setup'); });
+      }, function (e) { if ((body.target || body.destination === '' || body.wave) && e && (e.status === 400 || e.status === 403)) { f.tgtErr = e.message; render(); return; } failToast(e, 'err.setup'); });
     };
     // Save and start: on a destination hcimig operates, nothing is left to
     // click between this form and the first copy.
@@ -5097,6 +5097,7 @@
       card.appendChild(U.problem(t('vs.childErr', { vm: x.name || x.vm }), x.error, t(K.childTodo)));
     });
     if (hv && !c.online) card.appendChild(el('p', { class: 'small' }, t('hv.offline', { name: c.name })));
+    if (hv && c.host && c.host.update) card.appendChild(hostUpdateLine(c, c.host.update));
     if (hv && c.removing) {
       card.appendChild(el('div', { class: 'collector-line is-busy', role: 'status', 'data-hv-removing': c.name }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), el('span', { class: 'grow' }, t('hv.removing', { name: c.name }))));
       return card;
@@ -5296,6 +5297,22 @@
   }
   // A newer hcimig for the collector: offered, waiting (for a copy to end,
   // or for the sign-in after a manager restart), running or failed.
+  // The Hyper-V host service's own update (manager: hostupdate.go): under
+  // way, put off, failed, or a build that is installed again by hand.
+  function hostUpdateLine(c, up) {
+    var vars = { name: c.name, from: up.from || '?', to: up.to || '?' };
+    if (up.state === 'updating') {
+      return el('div', { class: 'collector-line is-busy', role: 'status', 'data-hv-update': 'updating' },
+        el('span', { class: 'spinner', 'aria-hidden': 'true' }), el('span', { class: 'grow' }, t('hv.up.updating', vars)));
+    }
+    if (up.state === 'failed') {
+      return el('div', { 'data-hv-update': 'failed' }, U.problem(t('hv.up.failed', vars), up.error || '', t('hv.up.failedTodo')));
+    }
+    var text = up.state === 'put-off' ? t('hv.up.putOff', vars) + ' ' : '';
+    return el('div', { class: 'collector-line', 'data-hv-update': up.state },
+      U.badge(up.state === 'manual' ? 'warn' : 'info', t('hv.up.badge')),
+      el('span', { class: 'grow small' }, up.state === 'manual' ? t('hv.up.manual', vars) : text, up.state === 'put-off' && up.why ? el('span', { class: 'server-text' }, up.why) : null));
+  }
   function collectorUpdateLine(c, col, up) {
     var vars = { from: up.from || '?', to: up.to || '?', job: up.job || '', conn: c.name, name: col.name };
     var text = [ct(c, 'coll.up.available', vars)], act = null, tone = 'info';

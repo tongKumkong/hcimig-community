@@ -215,18 +215,19 @@ func (m *Manager) startBatch(req BatchReq) (*Batch, bool, error) {
 		m.mu.Lock()
 		ok := m.connIn(a, req.Connection)
 		m.mu.Unlock()
+		// Refusals for the account: answered 403, as POST /api/jobs.
 		switch {
 		case a.Role != RoleOperator:
-			return nil, false, fmt.Errorf("your account %s (%s) may not add machines", a.Name, a.Role)
+			return nil, false, scopeErr{fmt.Errorf("your account %s (%s) may not add machines", a.Name, a.Role)}
 		case !ok:
-			return nil, false, fmt.Errorf("your account %s may not add machines of %s", a.Name, req.Connection)
+			return nil, false, scopeErr{fmt.Errorf("your account %s may not add machines of %s", a.Name, req.Connection)}
 		case req.Wave != "" && !listHas(a.Scope.Waves, req.Wave):
-			return nil, false, fmt.Errorf("your account %s may not use wave %s", a.Name, req.Wave)
+			return nil, false, scopeErr{fmt.Errorf("your account %s may not use wave %s", a.Name, req.Wave)}
 		case req.Setup != nil && trustedAdminOnly(a, req.Setup.Params["change_record"]) != nil:
-			return nil, false, trustedAdminOnly(a, req.Setup.Params["change_record"])
+			return nil, false, scopeErr{trustedAdminOnly(a, req.Setup.Params["change_record"])}
 		}
 		if err := m.groupArgAllowed(a, req.AppGroup); err != nil {
-			return nil, false, err
+			return nil, false, scopeErr{err}
 		}
 	}
 	if req.Key != "" {
@@ -641,7 +642,7 @@ func (m *Manager) hBatch(w http.ResponseWriter, r *http.Request) {
 		}
 		m.auditResult(r, "jobs.batch", req.Connection, res, trace.F{"refs": len(req.Refs), "select": req.Select, "selects": len(req.Selects), "wave": req.Wave, "key": req.Key})
 		if err != nil {
-			fail(w, 400, err)
+			fail(w, statusOf(err, 400), err)
 			return
 		}
 		m.bt.mu.Lock()
@@ -652,7 +653,9 @@ func (m *Manager) hBatch(w http.ResponseWriter, r *http.Request) {
 			code = 200
 		}
 		writeJSON(w, code, m.batchAnswer(r, v))
-	case rest == "" && r.Method == http.MethodGet:
+	case rest == "" && r.Method != http.MethodGet:
+		wrongMethod(w, "GET or POST")
+	case rest == "":
 		sees := m.batchFilter(acctOf(r))
 		m.bt.mu.Lock()
 		out := []Batch{}
@@ -693,9 +696,19 @@ func (m *Manager) hBatch(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, map[string]bool{"ok": true})
 			return
 		}
-		if action != "" || r.Method != http.MethodGet {
+		if action != "" && action != "cancel" {
 			m.bt.mu.Unlock()
-			fail(w, 400, errors.New("GET /api/jobs/batch/<id> or POST /api/jobs/batch/<id>/cancel"))
+			noSuchCall(w, r, "a batch has GET /api/jobs/batch/{id} and POST /api/jobs/batch/{id}/cancel")
+			return
+		}
+		if action == "cancel" {
+			m.bt.mu.Unlock()
+			wrongMethod(w, "POST")
+			return
+		}
+		if r.Method != http.MethodGet {
+			m.bt.mu.Unlock()
+			wrongMethod(w, "GET")
 			return
 		}
 		var v Batch

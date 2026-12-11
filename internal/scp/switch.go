@@ -120,6 +120,10 @@ func (c *Client) SwitchToDisk(ctx context.Context, serverID string, opt SwitchOp
 	if now := biosType(after); !strings.EqualFold(now, before) {
 		return desc, fmt.Errorf("VM %q: the switch to its disk changed its firmware from %s to %s: set it back to %s on SCP before starting it", string(st.Name), before, orText(now, "none"), before)
 	}
+	if recordTPM(raw["advance_param"]) == "2.0" && recordTPM(after["advance_param"]) == "none" {
+		c.tr.Event(trace.Warn, "api.scp", fmt.Sprintf("VM %q: its record said it has a TPM before the switch to its disk and says it has none after it: switch its TPM 2.0 on again on SCP before starting it", string(st.Name)),
+			trace.F{"server": serverID})
+	}
 	return desc, nil
 }
 
@@ -245,12 +249,10 @@ func switchBody(raw map[string]json.RawMessage, opt SwitchOptions) (map[string]i
 	if json.Unmarshal(raw["advance_param"], &was) == nil && len(was["bios"]) > 0 {
 		adv["bios"] = was["bios"]
 	}
-	// A VM with a TPM keeps it: sent back as read, only when it is on
-	// (any other VM's edit is as it was before hcimig gave TPMs).
-	var tpm int
-	if json.Unmarshal(was["tpm_enabled"], &tpm) == nil && tpm == 1 {
-		adv["tpm_enabled"] = 1
-	}
+	// No TPM field is sent: SCP keeps a VM's TPM through this edit (seen
+	// on SCP 6.12, a stopped VM with advance_param.tpm 1). Which name the
+	// edit would take is not known. SwitchToDisk says when the record read
+	// back shows it lost.
 	// A UEFI VM with the Cirrus display adapter gets Standard VGA. With
 	// Cirrus the platform's UEFI firmware leaves a system no usable memory
 	// below 1 MB: a migrated Debian 12 stayed in its boot loader ("cannot

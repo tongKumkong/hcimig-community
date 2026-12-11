@@ -39,8 +39,17 @@ type rctFake struct {
 	mergeFailed string // != "": Hyper-V's log says the background merge failed, in these words
 	mergeScript string // the last question about a failed merge
 	changes     func(r map[string]interface{})
+	failPath    string // != "": GetVirtualDiskChanges fails for this file only
 	n           int
 	destroys    []string
+	// names: the name each reference point carries (the checkpoint's);
+	// vms: the VM of a reference point when not vmID; byHand: points a
+	// person destroyed outside hcimig whose change tracking ids Hyper-V
+	// still answers for (seen on the lab).
+	names  map[string]string
+	vms    map[string]string
+	byHand map[string]int
+	lists  int
 }
 
 type rctWrite struct {
@@ -52,7 +61,24 @@ type rctWrite struct {
 func newRCTFake(t *testing.T, state string) *rctFake {
 	f := newFake(t, 2, state)
 	f.vm["version"] = "9.0"
-	return &rctFake{fakeHV: f, rps: map[string]int{}, fail: map[string]error{}}
+	return &rctFake{fakeHV: f, rps: map[string]int{}, fail: map[string]error{}, names: map[string]string{}, vms: map[string]string{}, byHand: map[string]int{}}
+}
+
+// foreign puts a reference point of another product (or of a person) on
+// the VM.
+func (r *rctFake) foreign(id, name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rps[id], r.names[id] = r.seq, name
+}
+
+// removeByHand destroys a reference point outside hcimig; Hyper-V still
+// answers for its change tracking ids.
+func (r *rctFake) removeByHand(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.byHand[id] = r.rps[id]
+	delete(r.rps, id)
 }
 
 // write records a write of the guest to the file path (the base file).
@@ -108,6 +134,14 @@ func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
 		return json.Marshal(m)
 	case "rct-convert":
 		id := reMSID.FindStringSubmatch(script)[1]
+		cpName := ""
+		r.fakeHV.mu.Lock()
+		for _, cp := range r.fakeHV.checkpoints {
+			if cp["id"] == id {
+				cpName, _ = cp["name"].(string)
+			}
+		}
+		r.fakeHV.mu.Unlock()
 		out, err := r.fakeHV.Run(ctx, "remove-checkpoint", prelude+"[string]$_.Id -eq '"+id+"'")
 		if err != nil {
 			return nil, err
@@ -123,6 +157,7 @@ func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
 		r.n++
 		rp := fmt.Sprintf("Microsoft:rp-%d", r.n)
 		r.rps[rp] = r.seq
+		r.names[rp] = cpName
 		if strings.Contains(script, "GetVirtualDiskChanges") {
 			// The conversion starts Hyper-V's merge: a question that opens
 			// the disk files in the same script is what made it fail.
@@ -175,8 +210,14 @@ func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
 		defer r.mu.Unlock()
 		p := strings.SplitN(limit, ":", 3)
 		since, ok := r.rps[p[1]+":"+strings.SplitN(p[2], ":", 2)[0]]
+		if !ok && len(p) == 3 {
+			since, ok = r.byHand[p[1]+":"+strings.SplitN(p[2], ":", 2)[0]]
+		}
 		if len(p) != 3 || !ok || !strings.HasSuffix(limit, ":"+path) {
 			return nil, errors.New("GetVirtualDiskChanges failed with code 32768")
+		}
+		if r.failPath != "" && path == r.failPath {
+			return nil, errors.New("GetVirtualDiskChanges failed with code 32775")
 		}
 		var offs, lens []string
 		calls := 1
@@ -194,6 +235,41 @@ func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
 			r.changes(m)
 		}
 		return json.Marshal(m)
+	case "selfcheck":
+		// The host check lists Hyper-V's reference points named hcimig-*.
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if !strings.Contains(script, "Where-Object { [string]$_.ElementName -like 'hcimig-*' }") {
+			return nil, errors.New("the self-check does not ask for reference points named hcimig-*")
+		}
+		var rps []interface{}
+		for id, name := range r.names {
+			if _, ok := r.rps[id]; ok && strings.HasPrefix(name, "hcimig-") {
+				rps = append(rps, map[string]interface{}{"id": id, "name": name, "vm": strings.ToUpper(vmID), "vm_name": "erp-hv"})
+			}
+		}
+		return json.Marshal(map[string]interface{}{"os": "Windows Server 2022", "ps_version": "5.1", "module": true, "elevated": true, "checkpoint_cmd": true, "vms": 1,
+			"space": []interface{}{}, "refpoints": rps, "refpoints_asked": true})
+	case "rct-list":
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.lists++
+		want := ""
+		if m := regexp.MustCompile(`VirtualSystemIdentifier='([^']+)'`).FindStringSubmatch(script); m != nil {
+			want = m[1]
+		}
+		var rps []interface{}
+		for id := range r.rps {
+			vm := r.vms[id]
+			if vm == "" {
+				vm = vmID
+			}
+			if want != "" && !strings.EqualFold(want, vm) {
+				continue
+			}
+			rps = append(rps, map[string]interface{}{"id": id, "name": r.names[id], "vm": strings.ToUpper(vm), "vm_name": "erp-hv"})
+		}
+		return json.Marshal(map[string]interface{}{"asked": true, "rps": rps})
 	case "rct-destroy":
 		id := reRPID.FindStringSubmatch(script)[1]
 		r.mu.Lock()
@@ -362,7 +438,7 @@ func TestRCTAnyDoubtComparesEverything(t *testing.T) {
 		{"reference point gone", func(r *rctFake, c **Client, tok []string) []string {
 			r.rps = map[string]int{}
 			return tok
-		}, "32768"},
+		}, "is no longer on this host"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -751,7 +827,7 @@ func TestRCTCopyOfNothingKeepsTheLastGoodPoint(t *testing.T) {
 	if strings.Count(r.opList(), "rct-convert") != 1 || len(r.destroys) != 0 {
 		t.Fatalf("a copy of nothing became a reference point: ops %s, destroyed %v", r.opList(), r.destroys)
 	}
-	if !strings.Contains(said.String(), "this copy did not finish (refused, stopped, paused or failed): its checkpoint is removed, not kept as a reference point") || strings.Contains(said.String(), "copied nothing") {
+	if !strings.Contains(said.String(), "this copy did not finish and leaves nothing for the next one to go on from (refused, failed, or paused or stopped before it had compared a whole block): its checkpoint is removed, not kept as a reference point") || strings.Contains(said.String(), "copied nothing") {
 		t.Fatalf("record:\n%s", said.String())
 	}
 	r.write(bootBase, 4096, 512)

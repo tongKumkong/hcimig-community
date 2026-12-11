@@ -173,6 +173,11 @@ type reportMachine struct {
 	Roles        []string
 	RoleNames    string // the labels alone, for the CSV
 	RoleAccepted bool
+	// RolesBlind: the look could not read the system, it is encrypted
+	// (Job.RolesBlind); RolesBlindNeed: a rule for such machines would have
+	// changed the cutover as it is set up (said under what needs you).
+	RolesBlind     string
+	RolesBlindNeed bool
 
 	Tools      string // running | installed (the guest's own report) | waiting | not-known | vm-gone | missing | unknown (older jobs) | scheduled | ""
 	Adaptation []string
@@ -180,11 +185,18 @@ type reportMachine struct {
 	AgentCopy  string
 	ListWrong  bool
 	NotAdapted string // see Job.NotAdapted
-	IDEHidden  int    // see Job.IDEHidden
-	DiskCount  int    // disks of the new VM
-	Record     []string
-	FinalNo    int          // number of the final copy that ended the migration
-	Steps      []reportStep // the cutover's steps (reportSteps)
+	// BitLocker: volumes the agent inside Windows copied decrypted
+	// (Job.BitLockerAgent): BitLocker is to be turned on again.
+	BitLocker []string
+	// Encrypted: the source's encrypted volumes as its inventory names
+	// them ("Hard disk 0:0 (BitLocker, partition 3)"); a reader through the
+	// platform knows them from its first copy on.
+	Encrypted []string
+	IDEHidden int // see Job.IDEHidden
+	DiskCount int // disks of the new VM
+	Record    []string
+	FinalNo   int          // number of the final copy that ended the migration
+	Steps     []reportStep // the cutover's steps (reportSteps)
 	// Handoff: the hand-off record (handoff.go): the source's ids, every
 	// card of both machines, what people wrote about the VM. nil for a
 	// machine archived before the record existed.
@@ -192,12 +204,12 @@ type reportMachine struct {
 
 	// What the page since 2026-12-10 (reportpage.go) states, each with what
 	// it rests on. All of it is the job's own record; nothing is guessed.
-	Check      *AfterCheck // the check after the cutover (aftercheck.go); nil = none was made
-	Back       *WentBack   // a person went back after the cutover (goback.go) and nothing was started since
+	Check *AfterCheck // the check after the cutover (aftercheck.go); nil = none was made
+	Back  *WentBack   // a person went back after the cutover (goback.go) and nothing was started since
 	// RanOutside: the source, off for the final copy, was seen running (or
 	// on the network) after it, started outside hcimig (Job.SrcStarted).
 	RanOutside *SrcStarted
-	FinalOK    bool        // its final copy ended well (also when the cutover then waits for a person)
+	FinalOK    bool // its final copy ended well (also when the cutover then waits for a person)
 	FinalStart time.Time
 	AdaptWarn  []string // the adaptation's own warnings (they are in Warnings too)
 	// The look for the source's address on the new VM's network before the
@@ -236,7 +248,7 @@ func (m *Manager) reportOf(j *Job) *reportMachine {
 	r := &reportMachine{ID: j.ID, Name: j.Name, State: j.State, Detail: j.Detail, Created: j.Created, Wave: j.Wave, AppGroup: j.AppGroup, AppTier: j.AppTier,
 		Destination: j.Destination, Freeze: j.Freeze, Shutdown: cutAfter(j) == "shutdown", SourceAfter: cutAfter(j), Start: j.StartDest, KeepMAC: j.KeepMAC,
 		KeepAgent: j.KeepAgent, Schedule: j.IntervalMin, VirtioOff: j.Params["virtio"] == "off", Done: j.State == "done",
-		Tools: j.Tools, ListWrong: j.NoAlloc, NotAdapted: j.NotAdapted, IDEHidden: j.IDEHidden}
+		Tools: j.Tools, ListWrong: j.NoAlloc, NotAdapted: j.NotAdapted, IDEHidden: j.IDEHidden, BitLocker: j.BitLockerAgent}
 	r.Handoff = m.handoffOf(j)
 	r.FailedStep, r.StartedBy, r.AddrMode, r.mark = j.FailedStep, j.CutoverBy, m.addrMode(j), fmt.Sprint(j.PassNo, "/", j.logN, "/", j.State)
 	r.SvcHeard, r.SvcStopped = j.SrcSvcHeard, j.SrcSvcStopped
@@ -329,6 +341,11 @@ func (m *Manager) reportOf(j *Job) *reportMachine {
 			for _, d := range copied {
 				r.Disks = append(r.Disks, d.Name+" "+transfer.Human(d.Bytes))
 				r.DiskBytes += d.Bytes
+			}
+			for _, d := range mc.Disks {
+				if d.Encrypted != "" && (len(j.Disks) == 0 || containsFold(j.Disks, d.Name)) {
+					r.Encrypted = append(r.Encrypted, d.Name+" ("+d.Encrypted+")")
+				}
 			}
 			for i, c := range mc.NICs {
 				addrs := c.Addrs
@@ -523,7 +540,11 @@ func (m *Manager) reportOf(j *Job) *reportMachine {
 		}
 	}
 	r.RoleNames = roleNames(rolesOf(j))
-	if r.RolesLooked = j.GuestRoles != nil; r.RolesLooked && r.RoleNames == "" {
+	if r.RolesLooked = j.GuestRoles != nil; r.RolesLooked && r.RoleNames == "" && j.RolesBlind != "" {
+		// Looked, and nothing could be read: the system is encrypted.
+		r.RolesBlind, r.RoleNames = j.RolesBlind, "not known (encrypted)"
+		r.RolesBlindNeed = m.rolesBlindMatters(j)
+	} else if r.RolesLooked && r.RoleNames == "" {
 		r.RoleNames = "none found" // looked, and nothing that decides how it is migrated
 	}
 	if n := m.Nodes[j.SourceNode]; n != nil && n.Conn != "" && n.VMRef != "" {
@@ -607,7 +628,7 @@ var reportWords = map[string]map[string]string{
 		"s.source.services": "Chosen services stopped on the source",
 		"s.pass.start":      "Final copy started", "s.source.freeze": "Writes on the source held", "s.source.vss": "Shadow copy taken on the source (VSS)", "s.source.snapshot": "Snapshot of the source taken",
 		"s.disk.send": "Disk compared and sent", "s.source.snapshot-remove": "Snapshot of the source removed", "s.source.thaw": "Writes on the source released", "s.finalize": "Copied system adapted for HCI",
-		"s.pass.done": "Final copy finished", "s.cleanup.agent": "hcimig removed from the source", "s.boot.switch-to-disk": "New VM switched to its own disk", "s.power.source-off": "Source shut down", "s.power.source-keep": "Source not shut down", "s.power.source-on": "Source started again", "s.power.source-wasoff": "Source was off already: nothing was shut down", "s.power.source-leftoff": "Source left off: it was off before the cutover",
+		"s.pass.done": "Final copy finished", "s.cleanup.agent": "hcimig removed from the source", "s.boot.switch-to-disk": "New VM switched to its own disk", "s.power.source-off": "Source shut down", "s.power.source-keep": "Source not shut down", "s.power.source-on": "Source started again", "s.power.source-wasoff": "Source was off already: nothing was shut down", "s.power.source-leftoff": "Source left off: it was off before the cutover", "s.power.source-wasback": "Source found running already: put back outside hcimig",
 		"s.power.dest-on": "New VM started", "s.tools.load": "HCI's tools image put into the new VM",
 		"title": "Migration report", "made": "Made", "by": "by hcimig build", "machines": "Machines", "none": "No machine has been set up for migration yet.",
 		"groups": "Application groups", "g.group": "Group", "g.tier": "Tier", "g.part": "In the group's cutover", "g.started": "New VM started", "g.up": "Counted as up", "g.how": "How that was decided",
@@ -668,6 +689,7 @@ var reportWords = map[string]map[string]string{
 		"do.asis.ide":   "The new VM runs on an IDE disk and stays on it: \"Support VirtIO\" in HCI needs the VirtIO driver inside the system, and none was added.",
 		"do.notadapted": "NOT ADAPTED: no Linux or Windows system was recognized on the copied disks, so nothing was changed for HCI. Start the new VM and check that it runs; drivers, network settings and the HCI tools are work by hand.",
 		"do.encrypted":  "NOT ADAPTED: the system is on an encrypted volume (BitLocker or LUKS). It was copied as it is and nothing inside it was changed for HCI. Have the recovery key or passphrase at hand for the first start; the HCI tools, the VirtIO driver and the network settings are work by hand.",
+		"do.bitlocker":  "BitLocker: the new VM's volumes %s are not encrypted on HCI (Windows handed the agent the volumes decrypted). Turn BitLocker on again in the new VM; a TPM protector needs a TPM on the new VM (this machine's setting \"TPM 2.0 on the new VM\").",
 		"do.ide":        "The new VM runs on an IDE disk: once the HCI tools run, \"Support VirtIO\" can be switched on in HCI.", "do.licence": "Check licences and activation that are tied to hardware or a MAC address.",
 		"do.list": "VMware's list of unused disk areas was caught being wrong for this machine; every copy after that read the whole disk.", "do.none": "Nothing.",
 		"foot": "Numbers are what the manager recorded. \"Compared\" is how much of the disks a copy covered: a copy that goes by the source's record of what was written reads only that and some check places, counts the rest as covered without reading it again, and says so in its note; \"Changed\" is what differed and was written to the new VM; \"Sent\" is what crossed the network after compression.",
@@ -682,7 +704,7 @@ var reportWords = map[string]map[string]string{
 		"s.source.services": "หยุดบริการที่เลือกไว้บนเครื่องต้นทาง",
 		"s.pass.start":      "เริ่มคัดลอกรอบสุดท้าย", "s.source.freeze": "พักการเขียนบนเครื่องต้นทาง", "s.source.vss": "สร้าง shadow copy บนเครื่องต้นทาง (VSS)", "s.source.snapshot": "สร้าง snapshot ของเครื่องต้นทาง",
 		"s.disk.send": "เทียบและส่งดิสก์", "s.source.snapshot-remove": "ลบ snapshot ของเครื่องต้นทาง", "s.source.thaw": "ปล่อยการเขียนบนเครื่องต้นทาง", "s.finalize": "ปรับระบบที่คัดลอกมาให้เข้ากับ HCI",
-		"s.pass.done": "จบการคัดลอกรอบสุดท้าย", "s.cleanup.agent": "ลบ hcimig ออกจากเครื่องต้นทาง", "s.boot.switch-to-disk": "สลับ VM ใหม่ไปบูตจากดิสก์ของตัวเอง", "s.power.source-off": "ปิดเครื่องต้นทาง", "s.power.source-keep": "ไม่ได้ปิดเครื่องต้นทาง", "s.power.source-on": "เปิดเครื่องต้นทางอีกครั้ง", "s.power.source-wasoff": "เครื่องต้นทางปิดอยู่แล้ว: ไม่ได้สั่งปิด", "s.power.source-leftoff": "ปล่อยเครื่องต้นทางปิดไว้: ปิดอยู่ก่อน Cutover แล้ว",
+		"s.pass.done": "จบการคัดลอกรอบสุดท้าย", "s.cleanup.agent": "ลบ hcimig ออกจากเครื่องต้นทาง", "s.boot.switch-to-disk": "สลับ VM ใหม่ไปบูตจากดิสก์ของตัวเอง", "s.power.source-off": "ปิดเครื่องต้นทาง", "s.power.source-keep": "ไม่ได้ปิดเครื่องต้นทาง", "s.power.source-on": "เปิดเครื่องต้นทางอีกครั้ง", "s.power.source-wasoff": "เครื่องต้นทางปิดอยู่แล้ว: ไม่ได้สั่งปิด", "s.power.source-leftoff": "ปล่อยเครื่องต้นทางปิดไว้: ปิดอยู่ก่อน Cutover แล้ว", "s.power.source-wasback": "เครื่องต้นทางทำงานอยู่แล้ว: มีคนนำกลับมานอก hcimig",
 		"s.power.dest-on": "เปิด VM ใหม่", "s.tools.load": "ใส่ image เครื่องมือของ HCI ใน VM ใหม่",
 		"title": "รายงานการย้ายเครื่อง", "made": "จัดทำเมื่อ", "by": "โดย hcimig build", "machines": "จำนวนเครื่อง", "none": "ยังไม่มีเครื่องที่ตั้งค่าการย้าย",
 		"groups": "กลุ่มแอปพลิเคชัน", "g.group": "กลุ่ม", "g.tier": "ลำดับชั้น", "g.part": "ในการ cutover ของกลุ่ม", "g.started": "เปิด VM ใหม่เมื่อ", "g.up": "นับว่าพร้อมใช้งานเมื่อ", "g.how": "ตัดสินจากอะไร",
@@ -760,6 +782,7 @@ var reportWords = map[string]map[string]string{
 		"do.asis.ide":   "VM ใหม่ใช้ดิสก์ IDE และจะใช้ต่อไป: \"Support VirtIO\" ใน HCI ต้องมีไดรเวอร์ VirtIO อยู่ในระบบ ซึ่งไม่ได้เพิ่มให้",
 		"do.notadapted": "ไม่ได้ปรับระบบ: ไม่พบระบบ Linux หรือ Windows บนดิสก์ที่คัดลอกมา จึงไม่มีการปรับอะไรสำหรับ HCI เปิด VM ใหม่แล้วตรวจว่าทำงานได้ ส่วนไดรเวอร์ การตั้งค่าเครือข่าย และเครื่องมือของ HCI ต้องทำเอง",
 		"do.encrypted":  "ไม่ได้ปรับระบบ: ระบบอยู่บนโวลุ่มที่เข้ารหัส (BitLocker หรือ LUKS) ถูกคัดลอกมาตามเดิมและไม่มีการปรับอะไรข้างในสำหรับ HCI เตรียม recovery key หรือ passphrase ไว้สำหรับการเปิดเครื่องครั้งแรก ส่วนเครื่องมือของ HCI ไดรเวอร์ VirtIO และการตั้งค่าเครือข่ายต้องทำเอง",
+		"do.bitlocker":  "BitLocker: โวลุ่ม %s ของ VM ใหม่ไม่ได้เข้ารหัสบน HCI (Windows ส่งโวลุ่มให้ agent แบบถอดรหัสแล้ว) ให้เปิด BitLocker อีกครั้งใน VM ใหม่ ถ้าจะใช้ TPM protector ต้องให้ VM ใหม่มี TPM (การตั้งค่าของเครื่องนี้ \"TPM 2.0 บน VM ใหม่\")",
 		"do.ide":        "VM ใหม่ใช้ดิสก์ IDE เมื่อเครื่องมือของ HCI ทำงานแล้ว เปิด \"Support VirtIO\" ใน HCI ได้", "do.licence": "ตรวจไลเซนส์และ activation ที่ผูกกับฮาร์ดแวร์หรือ MAC address",
 		"do.list": "พบว่ารายการพื้นที่ว่างของ VMware ไม่ถูกต้องสำหรับเครื่องนี้ ทุกรอบหลังจากนั้นอ่านทั้งดิสก์", "do.none": "ไม่มี",
 		"foot": "ตัวเลขเป็นค่าที่ manager บันทึกไว้ \"เทียบแล้ว\" คือปริมาณดิสก์ที่รอบนั้นครอบคลุม: รอบที่เชื่อบันทึกการเขียนของต้นทางจะอ่านเฉพาะส่วนนั้นกับจุดตรวจบางจุด นับส่วนที่เหลือว่าครอบคลุมแล้วโดยไม่อ่านซ้ำ และระบุไว้ในหมายเหตุ \"ที่เปลี่ยน\" คือส่วนที่ต่างและถูกเขียนลง VM ใหม่ \"ส่ง\" คือปริมาณที่ผ่านเครือข่ายหลังบีบอัด",
@@ -789,6 +812,9 @@ func (r *reportMachine) todo(w map[string]string) []string {
 		t = append(t, w["do.notadapted"])
 	} else if r.NotAdapted != "" {
 		t = append(t, w["do.encrypted"])
+	}
+	if len(r.BitLocker) > 0 {
+		t = append(t, fmt.Sprintf(w["do.bitlocker"], strings.Join(r.BitLocker, ", ")))
 	}
 	if !asIs && r.ToolsInstalling {
 		t = append(t, w["do.tools.running"])
@@ -1094,7 +1120,7 @@ func renderReportCSV(ms []*reportMachine) ([]byte, error) {
 
 func (m *Manager) hMigrationReport(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		fail(w, 405, fmt.Errorf("GET"))
+		wrongMethod(w, "GET")
 		return
 	}
 	q := r.URL.Query()

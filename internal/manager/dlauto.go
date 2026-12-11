@@ -154,6 +154,11 @@ func (m *Manager) hAutoDownload(w http.ResponseWriter, r *http.Request) {
 	f["served"] = name
 	m.tr.Event(trace.Info, "download", fmt.Sprintf("%s downloaded %s (asked os=%s arch=%s version=%s)", r.RemoteAddr, name, clip(osName), clip(arch), clip(ver)), f)
 	w.Header().Set("X-Hcimig-File", name)
+	// The program's checksum: a self-update (an agent, the Hyper-V host
+	// service) checks its download against it before it puts it in place.
+	if sum := buildSumOf(filepath.Join(m.cfg.DistDir, name)); sum != "" {
+		w.Header().Set(BuildSumHeader, sum)
+	}
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	http.ServeFile(w, r, filepath.Join(m.cfg.DistDir, name))
 }
@@ -189,6 +194,9 @@ func downloadsView(base string) []map[string]string {
 	return out
 }
 
+// BuildSumHeader: /dl/auto's header with the SHA-256 of the program served.
+const BuildSumHeader = "X-Hcimig-Sha256"
+
 // buildSums caches the SHA-256 of the dist files by size and time, so the
 // install command is built without reading the builds each time.
 var buildSums struct {
@@ -218,28 +226,44 @@ func linuxBuildSums(dir string) []string {
 				continue
 			}
 			seen[name] = true
-			p := filepath.Join(dir, name)
-			st, err := os.Stat(p)
-			if err != nil || !st.Mode().IsRegular() {
-				continue
+			if sum := buildSumLocked(filepath.Join(dir, name)); sum != "" {
+				out = append(out, sum)
 			}
-			c, ok := buildSums.m[p]
-			if !ok || c.size != st.Size() || !c.mod.Equal(st.ModTime()) {
-				f, err := os.Open(p)
-				if err != nil {
-					continue
-				}
-				h := sha256.New()
-				_, err = io.Copy(h, f)
-				f.Close()
-				if err != nil {
-					continue
-				}
-				c = buildSum{size: st.Size(), mod: st.ModTime(), sum: hex.EncodeToString(h.Sum(nil))}
-				buildSums.m[p] = c
-			}
-			out = append(out, c.sum)
 		}
 	}
 	return out
+}
+
+// buildSumOf: the SHA-256 of one dist file ("" when it cannot be read).
+func buildSumOf(p string) string {
+	buildSums.Lock()
+	defer buildSums.Unlock()
+	if buildSums.m == nil {
+		buildSums.m = map[string]buildSum{}
+	}
+	return buildSumLocked(p)
+}
+
+// buildSumLocked: buildSumOf with buildSums held.
+func buildSumLocked(p string) string {
+	st, err := os.Stat(p)
+	if err != nil || !st.Mode().IsRegular() {
+		return ""
+	}
+	c, ok := buildSums.m[p]
+	if !ok || c.size != st.Size() || !c.mod.Equal(st.ModTime()) {
+		f, err := os.Open(p)
+		if err != nil {
+			return ""
+		}
+		h := sha256.New()
+		_, err = io.Copy(h, f)
+		f.Close()
+		if err != nil {
+			return ""
+		}
+		c = buildSum{size: st.Size(), mod: st.ModTime(), sum: hex.EncodeToString(h.Sum(nil))}
+		buildSums.m[p] = c
+	}
+	return c.sum
 }

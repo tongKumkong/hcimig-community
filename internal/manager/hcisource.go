@@ -771,7 +771,7 @@ func (m *Manager) hRoleOn(public bool) http.HandlerFunc {
 			return
 		}
 		if r.Method != http.MethodPost {
-			fail(w, 405, errors.New("POST"))
+			wrongMethod(w, "POST")
 			return
 		}
 		cred := strings.TrimSpace(r.Header.Get("X-Hcimig-Enroll"))

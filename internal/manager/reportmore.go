@@ -335,6 +335,11 @@ func trailFacts(evs []trace.Event, pass int, since time.Time) []reportFact {
 			// "Source started again" was false (the lab, release 145).
 			step = "power.source-leftoff"
 		}
+		if step == "power.source-on" && (fieldTrue(e.F, "was_running") || fieldTrue(e.F, "already_connected")) {
+			// Found as it should be, put back outside hcimig: nothing
+			// was started or connected (the lab, release 148).
+			step = "power.source-wasback"
+		}
 		out = append(out, reportFact{At: at, Step: step, Ph: e.Ph, Warn: trace.LevelRank(e.Level) >= trace.LevelRank(trace.Warn), Msg: clip(trace.Redact(msg), 400)})
 	}
 	sort.SliceStable(out, func(a, b int) bool { return out[a].At.Before(out[b].At) })
@@ -622,7 +627,7 @@ func (m *Manager) hReportSettings(w http.ResponseWriter, r *http.Request) {
 		m.mu.Unlock()
 		m.tr.Event(trace.Info, "api", "the report's customer name or logo was changed", trace.F{"customer": in.Customer != nil, "logo": in.Logo != nil})
 	} else if r.Method != http.MethodGet {
-		fail(w, 405, errors.New("GET or POST"))
+		wrongMethod(w, "GET or POST")
 		return
 	}
 	m.mu.Lock()

@@ -462,7 +462,8 @@ func (f *Fake) createFromConfig(w http.ResponseWriter, in map[string]interface{}
 		"status": "stopped", "power_state": "off", "host_name": "<自动选择>", "cores": cpu["cores"], "memory_mb": num(mem["size_gb"]) * 1024,
 		"os_type": osType(osv), "os_name": osv["distribution_name"], "_kernel": osv["kernel_name"], "vtool_installed": 0,
 		"disks": rec, "networks": nets, "cdroms": cds, "_made": "config", "storage_policy_id": policy, "_tpm": adv["tpm_enabled"],
-		"advance_param": map[string]interface{}{"boot_order": bios["boot_order"], "boot_disk": bios["boot_disk"], "use_vblk": vblk,
+		// SCP 6.12 reads a TPM given at the create back as advance_param.tpm.
+		"advance_param": map[string]interface{}{"boot_order": bios["boot_order"], "boot_disk": bios["boot_disk"], "use_vblk": vblk, "tpm": tpmOr0(adv["tpm_enabled"]),
 			"bios": map[string]interface{}{"bios_type": bios["bios_type"], "path": "", "boot_delay_seconds": 0}},
 	})
 	t := f.newTask("finish", "")
@@ -477,4 +478,12 @@ func num(v interface{}) float64 {
 		return float64(x)
 	}
 	return 0
+}
+
+// tpmOr0: the create body's tpm_enabled as the record reads it back.
+func tpmOr0(v interface{}) interface{} {
+	if v == nil {
+		return 0
+	}
+	return v
 }

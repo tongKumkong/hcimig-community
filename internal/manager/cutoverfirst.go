@@ -49,7 +49,26 @@ import (
 
 // cutoverFirst: j's final copy runs and reads its source now. m.mu held.
 func (m *Manager) cutoverFirst(j *Job) bool {
-	return j != nil && running(j) && j.State == "cutover" && j.final && j.Stopping == nil && !m.adapting(j)
+	return j != nil && running(j) && j.State == "cutover" && j.final && j.Stopping == nil && !m.adapting(j) && !m.finalHasRead(j)
+}
+
+// finalHasRead: j's final copy has read its source: the new VM has
+// adapted the copy (or is adapting it), or the pass has ended. The job
+// stays "cutover" after that (the switch to its own disk, the hand-over
+// to SCP, the wait for its application group, the start), and until
+// release 146 cutoverFirst was true again then: a copy that had been told
+// "the cutover of X is over" was told 15 s later "gives way to the
+// cutover of X", and 30 s later again that it was over. m.mu held.
+func (m *Manager) finalHasRead(j *Job) bool {
+	if n := len(j.Passes); n > 0 {
+		if p := j.Passes[n-1]; p.Final && (p.OK || p.Error != "" || p.Seconds > 0 || p.Finalized) {
+			return true
+		}
+	}
+	if st, ok := m.receiverStatus(j); ok && st.Phase == "finalized" {
+		return true
+	}
+	return false
 }
 
 // givesWay: a copy that gives way to a final copy (not a cutover's own

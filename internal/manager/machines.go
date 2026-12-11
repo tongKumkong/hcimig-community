@@ -84,7 +84,7 @@ type machineRow struct {
 	// ShortCutover: whether the source can say what was written between
 	// copies, so that the cutover stays short whatever the size; and why.
 	ShortCutover *ShortCutover `json:"short_cutover,omitempty"`
-	// What the Pipeline view shows (docs/api.md C1).
+	// What the Pipeline view shows (docs/api-reference.md, "The machine row").
 	IntervalMin int        `json:"interval_min,omitempty"`
 	NextSync    *time.Time `json:"next_sync,omitempty"`
 	Step        string     `json:"step,omitempty"`  // the latest step logged (a stepname.* key)
@@ -931,7 +931,7 @@ func selectMachines(set *machineSet, mq machineQuery, facets bool) ([]*machineRo
 // hMachines is GET /api/machines.
 func (m *Manager) hMachines(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		fail(w, 405, fmt.Errorf("GET only"))
+		wrongMethod(w, "GET")
 		return
 	}
 	page, size, err := pageOf(r, 1000)
@@ -1014,7 +1014,7 @@ type problemGroup struct {
 // hSummary is GET /api/summary: what Today shows.
 func (m *Manager) hSummary(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		fail(w, 405, fmt.Errorf("GET only"))
+		wrongMethod(w, "GET")
 		return
 	}
 	t0 := time.Now()
@@ -1174,7 +1174,7 @@ func nodeRowOf(n *Node) nodeRow {
 
 func (m *Manager) hNodes(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		fail(w, 405, fmt.Errorf("GET only"))
+		wrongMethod(w, "GET")
 		return
 	}
 	qv := r.URL.Query()

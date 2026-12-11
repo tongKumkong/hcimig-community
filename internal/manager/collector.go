@@ -888,6 +888,6 @@ func (m *Manager) hCollector(w http.ResponseWriter, r *http.Request, c *Connecti
 		}
 		writeJSON(w, 200, out)
 	default:
-		fail(w, 405, errors.New("GET, POST or DELETE"))
+		wrongMethod(w, "GET, POST or DELETE")
 	}
 }

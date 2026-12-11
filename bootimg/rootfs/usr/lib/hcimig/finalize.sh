@@ -4048,28 +4048,87 @@ fix_esp() { # device
 # adapted (no driver, no tools, no network settings). It is recognized by its
 # first bytes, so that the record says this and not "no system found".
 # BitLocker also when it is suspended or waiting to be switched on: the
-# volume is in the BitLocker format either way.
-encrypted_of() { # device or file -> "BitLocker" | "LUKS" | nothing
+# volume is in the BitLocker format either way; such a volume keeps its key
+# in the clear (bitlocker_clear_key) and is "BitLocker-suspended".
+encrypted_of() { # device or file -> "BitLocker" | "BitLocker-suspended" | "LUKS" | nothing
   local sig
   sig=$(dd if="$1" bs=1 skip=3 count=8 2>/dev/null | tr -d '\0')
-  [ "$sig" = "-FVE-FS-" ] && { echo BitLocker; return; }
+  if [ "$sig" = "-FVE-FS-" ]; then
+    if bitlocker_clear_key "$1"; then echo BitLocker-suspended; else echo BitLocker; fi
+    return
+  fi
   sig=$(dd if="$1" bs=1 count=4 2>/dev/null | tr -d '\0')
   [ "$sig" = "LUKS" ] && { echo LUKS; return; }
   case "$(fstype_of "$1")" in BitLocker) echo BitLocker ;; crypto_LUKS) echo LUKS ;; esac
 }
-ENC_BITLOCKER=""; ENC_LUKS=""
-note_encrypted() { # device kind: remembered; said after the walk (report_encrypted)
-  case "$2" in BitLocker) ENC_BITLOCKER="$ENC_BITLOCKER $1" ;; LUKS) ENC_LUKS="$ENC_LUKS $1" ;; esac
+# bitlocker_clear_key: does this BitLocker volume keep its key in the clear
+# (protection suspended, or not switched on yet)? Windows then opens it at
+# the start without asking for a key. The same reading as the manager's
+# (inventory.BitLockerClearKey): Windows 7 / Server 2008 R2 and later only
+# (the identifier at byte 160); the metadata copies named at bytes 176, 184
+# and 192; the first that reads whole decides; a key protector of type 0 is
+# the clear key. Anything that does not read as such: no (the safe side).
+bitlocker_clear_key() { # device or file -> exit 0 when suspended
+  local h o i k b shift_by
+  h=$(dd if="$1" bs=8 skip=20 count=5 2>/dev/null | od -An -v -tu1 | tr -s ' \n' ' ')
+  # shellcheck disable=SC2086
+  set -- "$1" $h
+  [ $# -eq 41 ] || return 1
+  [ "${2}.${3}.${4}.${5}.${6}.${7}.${8}.${9}.${10}.${11}.${12}.${13}.${14}.${15}.${16}.${17}" = "59.214.103.73.41.46.216.74.131.153.246.163.57.227.208.1" ] || return 1
+  for i in 0 1 2; do
+    shift_by=$((18 + 8 * i))
+    o=0
+    for k in 7 6 5 4 3 2 1 0; do
+      eval "b=\${$((shift_by + k))}"
+      o=$(( (o << 8) | b ))
+    done
+    [ "$o" -gt 0 ] && [ $((o % 512)) = 0 ] || continue
+    case $(dd if="$1" bs=512 skip=$((o / 512)) count=128 2>/dev/null | od -An -v -tu1 | awk '
+      { for (i = 1; i <= NF; i++) b[n++] = $i + 0 }
+      function u16(p) { return b[p] + 256 * b[p+1] }
+      function u32(p) { return u16(p) + 65536 * u16(p+2) }
+      END {
+        if (n < 112) { print "bad"; exit }
+        sig = sprintf("%c%c%c%c%c%c%c%c", b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7])
+        if (sig != "-FVE-FS-" || u16(10) != 2) { print "bad"; exit }
+        size = u32(64)
+        if (u32(68) != 1 || u32(72) != 48 || size < 48 || 64 + size > n) { print "bad"; exit }
+        end = 64 + size
+        for (p = 112; p + 8 <= end; p += es) {
+          es = u16(p)
+          if (es < 8 || p + es > end) break
+          if (u16(p+2) == 2 && u16(p+4) == 8 && es >= 36 && u16(p+34) == 0) { print "clear"; exit }
+        }
+        print "keyed"
+      }') in
+      clear) return 0 ;;
+      keyed) return 1 ;;
+    esac
+  done
+  return 1
 }
+ENC_BITLOCKER=""; ENC_LUKS=""; ENC_BL_SUSPENDED=""
+note_encrypted() { # device kind: remembered; said after the walk (report_encrypted)
+  case "$2" in
+    BitLocker) ENC_BITLOCKER="$ENC_BITLOCKER $1" ;;
+    BitLocker-suspended) ENC_BITLOCKER="$ENC_BITLOCKER $1"; ENC_BL_SUSPENDED="$ENC_BL_SUSPENDED $1" ;;
+    LUKS) ENC_LUKS="$ENC_LUKS $1" ;;
+  esac
+}
+bl_suspended() { case " $ENC_BL_SUSPENDED " in *" $1 "*) return 0 ;; esac; return 1; }
 # What an encrypted volume means depends on whether the system itself could
 # be read: a data volume next to a readable system is only named.
 report_encrypted() {
   local d
   for d in $ENC_BITLOCKER; do
-    if [ "${WINDOWS_DONE:-0}" != 0 ]; then
+    if [ "${WINDOWS_DONE:-0}" != 0 ] && bl_suspended "$d"; then
+      warn "$d is a BitLocker volume (not the Windows system volume): it was copied exactly as it is, still encrypted. Windows itself was adapted. BitLocker is suspended on it: Windows opens it without asking for a key; run Resume-BitLocker for it on the new VM afterwards"
+    elif [ "${WINDOWS_DONE:-0}" != 0 ]; then
       warn "$d is a BitLocker volume (not the Windows system volume): it was copied exactly as it is, still encrypted. Windows itself was adapted. The volume is unlocked the way it was on the source; have its password or recovery key at hand"
+    elif bl_suspended "$d"; then
+      warn "$d is a BitLocker volume: it was copied exactly as it is, still encrypted, and cannot be read here. Nothing in it was adapted: no VirtIO disk driver, no HCI tools, the disk stays on IDE. BitLocker is suspended on it: Windows starts without asking for the key; run Resume-BitLocker on the new VM afterwards (a volume whose key is kept by a TPM needs the new VM's TPM 2.0). For an adapted system, migrate it through the agent inside Windows"
     else
-      warn "$d is a BitLocker volume: it was copied exactly as it is, still encrypted, and cannot be read here. Nothing in it was adapted: no VirtIO disk driver, no HCI tools, the disk stays on IDE. At its first start on HCI, Windows asks for the BitLocker recovery key if the key was kept by a TPM. To have the system adapted, turn BitLocker off on the source (manage-bde -off, wait until it is fully decrypted), copy again and cut over; turn it on again afterwards"
+      warn "$d is a BitLocker volume: it was copied exactly as it is, still encrypted, and cannot be read here. Nothing in it was adapted: no VirtIO disk driver, no HCI tools, the disk stays on IDE. At its first start on HCI Windows asks for the BitLocker recovery key: that is expected, have the key at hand. To start without the prompt, suspend BitLocker on the source before the final copy and resume it on the new VM. For an adapted system, migrate it through the agent inside Windows"
     fi
   done
   for d in $ENC_LUKS; do

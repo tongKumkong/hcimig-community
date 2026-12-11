@@ -1,6 +1,6 @@
 package manager
 
-// Waves (docs/api.md, F): named groups of machines that copy and cut over
+// Waves (docs/api.md, "Waves"): named groups of machines that copy and cut over
 // together, with their own copy interval, cutover window, limits within the
 // global ones and an optional target default.
 
@@ -432,10 +432,19 @@ func (m *Manager) hWaves(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]interface{}{"name": to, "was": parts[0], "machines": n})
 	case len(parts) == 2 && r.Method == http.MethodPost:
 		m.hWaveAction(w, r, parts[0], parts[1])
+	case rest == "":
+		wrongMethod(w, "GET or POST")
+	case len(parts) == 1:
+		wrongMethod(w, "GET, PUT or DELETE")
+	case parts[1] == "rename" || listHas(waveActions, parts[1]):
+		wrongMethod(w, "POST")
 	default:
-		fail(w, 405, errors.New("GET|POST /api/waves, GET|PUT|DELETE /api/waves/<name>, POST /api/waves/<name>/rename, POST /api/waves/<name>/<action>"))
+		noSuchCall(w, r, "a wave's actions are rename, "+andList(waveActions))
 	}
 }
+
+// waveActions: the actions hWaveAction takes (rename is hWaves' own).
+var waveActions = []string{"add", "remove", "start-copies", "plan-cutover", "pause", "resume", "release-hold"}
 
 // hWaveAction: add, remove (machines), start-copies, plan-cutover, pause,
 // resume.
@@ -452,6 +461,12 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 		fail(w, 404, errors.New("no such wave"))
 		return
 	}
+	if !listHas(waveActions, action) {
+		// Refused also when the wave has no machine to act on.
+		m.mu.Unlock()
+		noSuchCall(w, r, "a wave's actions are rename, "+andList(waveActions))
+		return
+	}
 	if action == "release-hold" {
 		// A person lets the wave's planned cutovers go on although one of
 		// its machines needs a look after its cutover (goback.go).
@@ -466,12 +481,17 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 		writeJSON(w, 200, map[string]interface{}{"ok": true})
 		return
 	}
+	// An account with a scope acts only on machines it sees: one named
+	// outside its scope is refused as if it did not exist, and the wave's
+	// own machines outside its scope are left alone (as /api/machines/act).
+	acct := acctOf(r)
+	sees := func(j *Job) bool { return j != nil && m.seesJob(acct, j) }
 	var ids []string
 	if action == "add" || action == "remove" {
 		ids = in.IDs
 	} else {
 		for _, j := range m.Jobs {
-			if j.Wave == name {
+			if j.Wave == name && sees(j) {
 				ids = append(ids, j.ID)
 			}
 		}
@@ -508,7 +528,7 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 			m.mu.Lock()
 			j := m.Jobs[id]
 			switch {
-			case j == nil:
+			case !sees(j):
 				err = errors.New("no such job")
 			case action == "remove" && j.Wave != name:
 				err = errors.New("not in this wave")
@@ -550,7 +570,7 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 		case "pause", "resume":
 			err = m.Action(id, action, "")
 		default:
-			fail(w, 400, errors.New("actions: add, remove, start-copies, plan-cutover, pause, resume, release-hold"))
+			noSuchCall(w, r, "a wave's actions are rename, "+andList(waveActions)) // not reached: checked above
 			return
 		}
 		if err != nil {

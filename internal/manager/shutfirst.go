@@ -61,15 +61,47 @@ const srcShutAllow = 17 * time.Minute
 // shut down before the final copy (srcBackOnTick then starts it again).
 func srcUntouched(j *Job, usual string) string {
 	if j.SrcOffFirst {
-		return "the source, which was shut down before the final copy, is started again (see the record for the result)"
+		return srcBackOffSaid
 	}
 	if j.SrcNetOffFirst {
-		return "the source, which was taken off the network before the final copy, gets its network cards connected again (see the record for the result)"
+		return srcBackNetSaid
 	}
 	if j.SrcWasOff && j.SrcStarted == nil {
 		return "the source, which was off already before the final copy, stays off: hcimig did not shut it down and does not start it"
 	}
 	return usual
+}
+
+// srcBackOffSaid, srcBackNetSaid: what the machine's line says of a source
+// put back for a cutover that did not happen until its reader answers
+// (givenUpSourceEvent).
+const (
+	srcBackOffSaid = "the source, which was shut down before the final copy, is asked to start again by its reader (see the record for the result)"
+	srcBackNetSaid = "the source, which was taken off the network before the final copy, is asked to have its network cards connected again by its reader (see the record for the result)"
+)
+
+// srcUntouchedNow is srcUntouched for a source that is to be left as it is
+// and that hcimig knows is off: said, so that a person is not left to
+// assume that it runs (the lab, release 146: "Nothing was done to the
+// source" of a VM that was off). usual's first letter decides the case of
+// the sentence. m.mu held.
+func (m *Manager) srcUntouchedNow(j *Job, usual string) string {
+	s := srcUntouched(j, usual)
+	if s != usual || !m.keptOff(j) {
+		return s
+	}
+	if usual != "" && usual[0] >= 'A' && usual[0] <= 'Z' {
+		return sentenceStart(keptOffText)
+	}
+	return keptOffText
+}
+
+const keptOffText = "nothing was done to the source: it was off before the cutover and stays off"
+
+// keptOff: j's source is to be left as it is, and hcimig knows it is off
+// and has not seen it started during this cutover. m.mu held.
+func (m *Manager) keptOff(j *Job) bool {
+	return j.after() == "keep" && j.SrcStarted == nil && m.srcKnownOff(j)
 }
 
 // heldSourceBack: a cutover that waited for a person is given up (Stop on
@@ -85,7 +117,7 @@ func srcUntouched(j *Job, usual string) string {
 func (m *Manager) heldSourceBack(j *Job, usual string) string {
 	cut := j.CutSrc
 	if cut == "" {
-		return srcUntouched(j, usual)
+		return m.srcUntouchedNow(j, usual)
 	}
 	j.CutSrc = ""
 	j.SrcOffFirst, j.SrcNetOffFirst = false, false // put back here, not again by srcBackOnTick
@@ -128,7 +160,7 @@ func (m *Manager) givenUpReimage(j *Job, why, step string, f trace.F) {
 // before-start hook) says of the source while it waits: the state the
 // order left it in, how long it stays so, and what a give-up does. m.mu
 // held.
-func heldSrcState(j *Job) string {
+func (m *Manager) heldSrcState(j *Job) string {
 	watched := ""
 	if srcMeantOff(j) {
 		watched = ". Its platform is asked about once a minute whether it still is; a change meanwhile is said here, and the new VM is not started from this copy then"
@@ -143,6 +175,9 @@ func heldSrcState(j *Job) string {
 		return "the source was taken off the network for this cutover and STAYS OFF THE NETWORK while the cutover waits (for as long as it waits; there is no time limit)" + back + watched
 	case j.CutSrc == "was-off":
 		return "the source was off already before the final copy (hcimig did not shut it down, and does not start it): it stays off while the cutover waits, and also if the cutover is given up" + watched
+	}
+	if m.keptOff(j) {
+		return keptOffText + ", while the cutover waits and also if it is given up"
 	}
 	return "nothing was done to the source: it stays as it is while the cutover waits"
 }
@@ -251,7 +286,8 @@ func (m *Manager) srcBackOnTick() {
 				j.logStep(trace.Warn, "power.source-on", "", "THE SOURCE IS STILL OFF: it was shut down before the final copy, the cutover did not happen, and its reader is not reporting, so hcimig cannot start it again. Start it on its own platform", nil)
 			} else {
 				m.enqueue(src, Command{Cmd: "start-source", Job: j.ID, Pass: j.PassNo})
-				j.logStep(trace.Info, "power.source-on", trace.PhStart, "the cutover did not happen: the source, which was shut down before the final copy, is started again", trace.F{"source": src.Name})
+				j.logStep(trace.Info, "power.source-on", trace.PhStart, "the cutover did not happen: the source, which was shut down before the final copy, is asked to start again by its reader", trace.F{"source": src.Name})
+				m.srcBackAsked(j, "the cutover did not happen", srcBackOffSaid, false)
 			}
 		}
 		if wasNetOff {
@@ -259,7 +295,8 @@ func (m *Manager) srcBackOnTick() {
 				j.logStep(trace.Warn, "power.source-on", "", "THE SOURCE IS STILL OFF THE NETWORK: its network cards were disconnected before the final copy, the cutover did not happen, and its reader is not reporting, so hcimig cannot connect them again. Connect them on its own platform (the record of the disconnect names each card and where it was)", trace.F{"how": "reconnect"})
 			} else {
 				m.enqueue(src, Command{Cmd: "reconnect-source", Job: j.ID, Pass: j.PassNo, Cards: j.SrcNetCards})
-				j.logStep(trace.Info, "power.source-on", trace.PhStart, "the cutover did not happen: the source, which was taken off the network before the final copy, gets its network cards connected again", trace.F{"source": src.Name, "how": "reconnect", "cards": len(j.SrcNetCards)})
+				j.logStep(trace.Info, "power.source-on", trace.PhStart, "the cutover did not happen: the source, which was taken off the network before the final copy, is asked to have its network cards connected again by its reader", trace.F{"source": src.Name, "how": "reconnect", "cards": len(j.SrcNetCards)})
+				m.srcBackAsked(j, "the cutover did not happen", srcBackNetSaid, true)
 			}
 			j.SrcNetCards = nil
 		}

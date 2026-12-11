@@ -54,7 +54,13 @@ func notAdaptedText(why string) string {
 	if kind == "" {
 		kind = why
 	}
-	return "the system is on an encrypted volume (" + kind + "). It was copied exactly as it is, still encrypted, and nothing inside it was changed for HCI: no VirtIO driver, no network settings, no HCI tools. The new VM starts from an IDE disk; have the recovery key or passphrase at hand for its first start"
+	t := "the system is on an encrypted volume (" + kind + "). It was copied exactly as it is, still encrypted, and nothing inside it was changed for HCI: no VirtIO driver, no network settings, no HCI tools. The new VM starts from an IDE disk; have the recovery key or passphrase at hand for its first start"
+	if strings.Contains(why, "bitlocker") {
+		// The owner's decision (2026-12-11): the recovery screen is expected;
+		// the ways around it are options, never a condition.
+		t += ". Windows asks for the BitLocker recovery key there, as expected, unless BitLocker was suspended on the source before the final copy (then it starts without the key: run Resume-BitLocker on the new VM). For an adapted system, migrate it through the agent inside Windows"
+	}
+	return t
 }
 
 // asIsWhat says what "left as it is" leaves out, and the one thing that is

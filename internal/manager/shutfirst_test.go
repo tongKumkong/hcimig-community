@@ -74,13 +74,13 @@ func TestShutdownBeforeTheFinalCopy(t *testing.T) {
 	}
 	m.srcBackOnTick()
 	m.mu.Unlock()
-	if c := lastCmd(m, src); c.Cmd != "start-source" || j.SrcOffFirst || logged("is started again") != 1 {
-		t.Fatalf("after the tick: last command %q, off first %v, %d line(s)\n%s", c.Cmd, j.SrcOffFirst, logged("is started again"), strings.Join(j.Log, "\n"))
+	if c := lastCmd(m, src); c.Cmd != "start-source" || j.SrcOffFirst || logged("is asked to start again") != 1 {
+		t.Fatalf("after the tick: last command %q, off first %v, %d line(s)\n%s", c.Cmd, j.SrcOffFirst, logged("is asked to start again"), strings.Join(j.Log, "\n"))
 	}
 	m.mu.Lock()
 	m.srcBackOnTick() // once only
 	m.mu.Unlock()
-	if logged("is started again") != 1 {
+	if logged("is asked to start again") != 1 {
 		t.Fatal("the source is started again a second time")
 	}
 }
@@ -126,7 +126,7 @@ func TestSourceOffFirstWhatFollows(t *testing.T) {
 	m.Action(j.ID, "stop", "")
 	m.report(src.ID, src.Secret, &Report{Job: j.ID, Pass: j.PassNo, Done: true, Stopped: true, Error: "stopped by the operator"})
 	m.mu.Lock()
-	if !strings.Contains(j.Detail, "is started again") {
+	if !strings.Contains(j.Detail, "is asked to start again") {
 		t.Fatalf("detail after the stop: %q", j.Detail)
 	}
 	m.srcBackOnTick()

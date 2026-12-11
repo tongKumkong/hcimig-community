@@ -263,6 +263,14 @@ func Open(o Options) (*Session, error) {
 	return s, nil
 }
 
+// LocalKernel: the kernel release (Linux) or system version (Windows,
+// "10.0.20348") of this machine, as the inventory says it: for the
+// manager to pick the build a self-update downloads (/dl/auto).
+func LocalKernel() string {
+	_, k, _ := localOS()
+	return k
+}
+
 func baseMachine() *inventory.Machine {
 	m := &inventory.Machine{Platform: runtime.GOOS, Arch: runtime.GOARCH, CPUs: runtime.NumCPU()}
 	m.Hostname, _ = os.Hostname()

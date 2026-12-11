@@ -18,7 +18,7 @@ import (
 // Target says where a machine goes: a destination (and its datastore and
 // networks), and for an SCP resource pool the tenant, group and networks
 // it is handed to at the cutover (scpjob.go). Rules, site defaults, a job
-// request and the job itself use this shape (docs/api.md, E).
+// request and the job itself use this shape (docs/api-reference.md, "Mappings").
 type Target struct {
 	Destination  string            `json:"destination,omitempty"`
 	Datastore    string            `json:"datastore,omitempty"`
@@ -671,7 +671,7 @@ func (m *Manager) hMappings(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write(b)
 	default:
-		fail(w, 405, errors.New("GET or PUT"))
+		wrongMethod(w, "GET or PUT")
 	}
 }
 
@@ -811,7 +811,7 @@ func cardViews(t *Target, nics []dest.NICSpec, o *Origin) ([]resolveCard, int) {
 // hResolve: POST /api/mappings/resolve, a dry run.
 func (m *Manager) hResolve(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "POST")
 		return
 	}
 	var req ResolveReq

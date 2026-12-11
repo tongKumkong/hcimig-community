@@ -31,6 +31,9 @@ type fakeSCP struct {
 	t   *testing.T
 	srv *httptest.Server
 
+	// tpmLost: the edit drops a VM's TPM (what SCP 6.12 was not seen to do).
+	tpmLost bool
+
 	// edges: classic-bvswitches rows (none unless a test sets them).
 	edges []map[string]interface{}
 	// loseEdits: the tasks of the next N VM edits can never be read (SCP
@@ -779,6 +782,13 @@ func (f *fakeSCP) edit(w http.ResponseWriter, id string, in map[string]interface
 		s["cdroms"] = cds
 	}
 	if adv, ok := in["advance_param"].(map[string]interface{}); ok {
+		// SCP 6.12 keeps a VM's TPM through this edit when it is not sent.
+		if cur, _ := s["advance_param"].(map[string]interface{}); cur != nil && cur["tpm"] != nil && adv["tpm"] == nil {
+			adv["tpm"] = cur["tpm"]
+			if f.tpmLost {
+				adv["tpm"] = 0
+			}
+		}
 		s["advance_param"] = adv
 		changes = append(changes, fmt.Sprintf("Boot order: %q", adv["boot_order"]))
 	}

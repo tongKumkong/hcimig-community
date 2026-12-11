@@ -76,6 +76,9 @@ func (m *Manager) noteMachine(id, secret string, mc *inventory.Machine) {
 		m.save()
 		return
 	}
+	if job != nil && m.encryptedSeen(job, was, is) {
+		defer m.save()
+	}
 	if len(added)+len(gone) == 0 && disksNow == disksBefore {
 		// Something small (free space, an address): kept, not said. A job
 		// refused for its disks is still told when they fit again: the
@@ -110,6 +113,92 @@ func (m *Manager) noteMachine(id, secret string, mc *inventory.Machine) {
 		m.diskSetFitsAgain(job, n, is)
 	}
 	m.save()
+}
+
+// encryptedSeen: encrypted volumes that the source's inventory names now
+// and did not before are said as lines of the machine's check before
+// starting, once, as when the job was set up. A reader through the
+// platform learns them only when a copy opens the disks (cmd/hcimig,
+// withSeen): the lab (2026-12-11, Hyper-V) heard of BitLocker first at the
+// cutover. job's disks only. Whether anything was said. m.mu held.
+func (m *Manager) encryptedSeen(j *Job, was, is *inventory.Machine) bool {
+	before := map[string]string{}
+	for _, d := range was.Disks {
+		before[d.Name] = d.Encrypted
+	}
+	said := false
+	for _, d := range is.Disks {
+		if d.Encrypted == "" || d.Encrypted == before[d.Name] || len(j.Disks) > 0 && !containsFold(j.Disks, d.Name) {
+			continue
+		}
+		// Compared with what the record said last of this disk, not with
+		// any earlier line: locked, suspended and locked again says the
+		// last word (the lab, release 148: the record ended on
+		// "suspended" after a resume). A reader started again that finds
+		// the same word says nothing.
+		last, known := j.EncSaid[d.Name]
+		if known && last == d.Encrypted {
+			continue
+		}
+		prev := map[string]bool{}
+		if known {
+			pd := d
+			pd.Encrypted = last
+			for _, l := range encryptedLines(is, pd) {
+				prev[l] = true
+			}
+		}
+		if j.EncSaid == nil {
+			j.EncSaid = map[string]string{}
+		}
+		j.EncSaid[d.Name] = d.Encrypted
+		for _, l := range encryptedLines(is, d) {
+			if prev[l] || !known && logHolds(j, "preflight: "+l) {
+				continue // said already: unchanged, or (a record from before EncSaid) somewhere in the log
+			}
+			j.addLog("preflight: " + l)
+			m.jt(j).Event(trace.Warn, "preflight", "preflight: "+l, trace.F{"encrypted": d.Encrypted, "disk": d.Name, "seen_by": "copy"})
+			said = true
+		}
+	}
+	return said
+}
+
+// encryptedFromCopy takes what a copy's opening of the disks found
+// encrypted (Report.SourceEncrypted) into the source's record and says it
+// as encryptedSeen does, when the copy starts instead of after it. m.mu
+// held.
+func (m *Manager) encryptedFromCopy(j *Job, n *Node, enc map[string]string) {
+	if n.Machine == nil || j.State == "done" {
+		return
+	}
+	old := n.Machine
+	nm := *old
+	nm.Disks = append([]inventory.Disk(nil), old.Disks...)
+	changed := false
+	for i, d := range nm.Disks {
+		if e := enc[d.Name]; e != "" && e != d.Encrypted {
+			nm.Disks[i].Encrypted, changed = e, true
+		}
+	}
+	if !changed {
+		return
+	}
+	n.Machine = &nm
+	if m.encryptedSeen(j, jobMachine(j, old), jobMachine(j, &nm)) {
+		m.save()
+	}
+}
+
+// logHolds: is msg a line of j's log already (whatever its time)?
+func logHolds(j *Job, msg string) bool {
+	msg = trace.Redact(msg)
+	for _, l := range j.Log {
+		if strings.HasSuffix(l, " "+msg) {
+			return true
+		}
+	}
+	return false
 }
 
 // notesDiff: the notes that are new and those that are gone. Notes that

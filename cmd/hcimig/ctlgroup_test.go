@@ -12,7 +12,7 @@ import (
 )
 
 // hcimig ctl app-group through ctlMain against a fake manager: each verb
-// makes the call docs/api.md F.1 describes, with the body it needs (a
+// makes the call docs/api-reference.md "Application groups" describes, with the body it needs (a
 // clash of flags would panic here, a wrong path or body is only seen when
 // the command runs).
 func TestCtlAppGroupSendsTheRightCalls(t *testing.T) {

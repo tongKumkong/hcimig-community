@@ -92,6 +92,17 @@ func (m *Manager) auditWrite(r *http.Request, action, target, result string, f t
 	m.aud.mu.Unlock()
 }
 
+// auditSignInFailed records a sign-in by name that failed: nobody is
+// signed in yet, so the actor is "anonymous" and the name tried is the
+// target (the account did not act).
+func (m *Manager) auditSignInFailed(r *http.Request, name, result string, f trace.F) {
+	m.auditActor(actorAnonymous, r.RemoteAddr, "account.login", name, result, f)
+	m.auditSync()
+}
+
+// actorAnonymous: the actor of a failed sign-in.
+const actorAnonymous = "anonymous"
+
 // auditNode records what a machine (not a person) tried: actor "node".
 func (m *Manager) auditNode(remote, action, target, result string, f trace.F) {
 	m.auditActor("node", remote, action, target, result, f)
@@ -113,6 +124,10 @@ func (m *Manager) auditActor(actor, remote, action, target, result string, f tra
 
 // hAudit: GET /api/audit?limit=N&target=X: the newest entries first.
 func (m *Manager) hAudit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		wrongMethod(w, "GET")
+		return
+	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 || limit > 5000 {
 		limit = 200
@@ -154,13 +169,21 @@ func (m *Manager) hAudit(w http.ResponseWriter, r *http.Request) {
 			}
 			out = append(out, e)
 			if len(out) > 4*limit {
-				out = append(out[:0], out[len(out)-limit:]...)
+				out = append(out[:0], out[len(out)-2*limit:]...)
 			}
 		}
 		fh.Close()
 	}
+	full := len(out) >= limit
 	if len(out) > limit {
-		out = out[len(out)-limit:]
+		// Entries that share the time of the oldest one given come on
+		// this page too: the next page starts before that time, and would
+		// otherwise skip them.
+		cut := len(out) - limit
+		for cut > 0 && out[cut-1].At.Equal(out[cut].At) {
+			cut--
+		}
+		out = out[cut:]
 	}
 	for a, b := 0, len(out)-1; a < b; a, b = a+1, b-1 {
 		out[a], out[b] = out[b], out[a]
@@ -170,7 +193,7 @@ func (m *Manager) hAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	// The next page: entries before the oldest one given (newest first).
 	next := ""
-	if len(out) == limit {
+	if full {
 		next = out[len(out)-1].At.UTC().Format(time.RFC3339Nano)
 	}
 	writeJSON(w, 200, map[string]interface{}{"entries": out, "next_before": next})

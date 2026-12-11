@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strings"
 
 	"hcimig/internal/trace"
 )
@@ -85,7 +86,7 @@ type ActResult struct {
 
 func (m *Manager) hMachinesAct(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "POST")
 		return
 	}
 	var req ActReq
@@ -113,7 +114,7 @@ func (m *Manager) act(r *http.Request, req ActReq) (*ActResult, int, error) {
 			names = append(names, k)
 		}
 		sort.Strings(names)
-		return nil, 400, fmt.Errorf("action is one of: %v", names)
+		return nil, 400, fmt.Errorf("action is one of: %s", strings.Join(names, ", "))
 	}
 	if (len(req.IDs) == 0) == (req.Filter == nil) {
 		return nil, 400, errors.New("give either ids or a filter")

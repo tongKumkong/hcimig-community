@@ -307,3 +307,59 @@ func TestStoppedVerifyIsNotRepeated(t *testing.T) {
 		t.Fatal("a compare the tool itself needs was dropped by a stop")
 	}
 }
+
+// The lab, 2026-12-11: a person paused a machine while its copy ran, and
+// the manager's lines said the copy was stopped by the operator. They say
+// what it was: a pause.
+func TestPersonsPauseIsSaidAsAPause(t *testing.T) {
+	m, j, src, _ := retryRig(t)
+	m.stopWait = time.Hour
+	if err := m.Action(j.ID, "sync", ""); err != nil {
+		t.Fatal(err)
+	}
+	pass := j.PassNo
+	if err := m.Action(j.ID, "pause", ""); err != nil {
+		t.Fatal(err)
+	}
+	// The source and the new VM are told that it is a person's pause, so
+	// that they say paused as the manager does.
+	if c := lastCmd(m, src); c.Cmd != "abort" || !c.PersonPause || c.Paused {
+		t.Fatalf("the source's order: %+v", c)
+	}
+	if c := lastCmd(m, m.Nodes[j.Receiver]); c.Cmd != "drop" || !c.PersonPause || c.Paused {
+		t.Fatalf("the new VM's order: %+v", c)
+	}
+	if err := m.report(src.ID, src.Secret, &Report{Job: j.ID, Pass: pass, Done: true, Stopped: true, Error: "stopped by the operator"}); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	j.Passes[len(j.Passes)-1].Compared = 1 << 20
+	e := earlierPass(j)
+	m.mu.Unlock()
+	if e == nil || e.How != "paused" {
+		t.Fatalf("the next copy's word for it: %+v", e)
+	}
+	var said []string
+	for _, e := range m.tr.Recent(5000) {
+		if e.Step == "pass.stop" || e.Step == "pass.done" {
+			said = append(said, e.Msg)
+		}
+	}
+	all := strings.Join(said, "\n")
+	if !strings.Contains(all, "pause asked by the operator (nothing starts by itself until it is resumed): the source ends pass") ||
+		!strings.Contains(all, "copy paused by the operator; the source confirmed") || !strings.Contains(all, "pass paused by the operator (blocks already copied are kept)") ||
+		strings.Contains(all, "stopped by the operator") || !strings.HasPrefix(j.Detail, "the copy was paused by the operator") {
+		t.Fatalf("lines:\n%s\ndetail: %q", all, j.Detail)
+	}
+	// A person's stop is still said as a stop.
+	m.Action(j.ID, "resume", "")
+	m.Action(j.ID, "sync", "")
+	m.Action(j.ID, "stop", "")
+	if c := lastCmd(m, src); c.Cmd != "abort" || c.PersonPause {
+		t.Fatalf("a stop's order: %+v", c)
+	}
+	m.report(src.ID, src.Secret, &Report{Job: j.ID, Pass: j.PassNo, Done: true, Stopped: true, Error: "stopped by the operator"})
+	if !strings.HasPrefix(j.Detail, "the copy was stopped by the operator") {
+		t.Fatalf("a stop: %q", j.Detail)
+	}
+}

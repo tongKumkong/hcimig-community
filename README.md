@@ -30,8 +30,8 @@ Operations guide: [docs/operations.md](docs/operations.md) · Reference: [docs/r
 - [Why hcimig](#why-hcimig)
 - [What you can migrate](#what-you-can-migrate)
 - [Where machines can go](#where-machines-can-go)
-- [Features](#features)
 - [Quick start](#quick-start)
+- [Features](#features)
 - [How it works](#how-it-works)
 - [Requirements and ports](#requirements-and-ports)
 - [Command line and API](#command-line-and-api)
@@ -67,7 +67,7 @@ Operations guide: [docs/operations.md](docs/operations.md) · Reference: [docs/r
 
 | Source | How it is read | In the source system | Proof so far |
 |---|---|---|---|
-| **Linux server** (kernel 2.6.32 and newer; VM or physical) | hcimig agent, one command | a program file, removed after cutover; no driver, no restart | Run on Debian 12, Rocky Linux 9.6, CentOS 6.6 |
+| **Linux server** (kernel 2.6.32 and newer; VM or physical) | hcimig agent, one command | a program file, removed after cutover; no driver, no restart | Run on Debian 12, Ubuntu 24.04, Rocky Linux 9.6, CentOS 6.6 |
 | **Windows server or PC** (Windows 7 / Server 2008 R2 and newer) | hcimig agent with VSS shadow copies, one PowerShell line | a program file, removed after cutover; no driver, no restart | Run on Windows Server 2019, 2022 and Windows 7 SP1 |
 | **Any machine, switched off** (old Windows and Linux, appliances, physical servers) | started from the boot ISO in SOURCE mode, or its disk image files | nothing | Run for Windows Server 2003 R2, CentOS 3.9 / 4.8 / 5.4, Ubuntu, Fedora, openSUSE |
 | **VMware vSphere VM** (vCenter or ESXi) | agentless: snapshot, read over HTTPS, changed-block tracking | nothing | Run against ESXi 6.5 and vCenter 6.7 |
@@ -89,6 +89,39 @@ untested platform, use the agent inside the guest: it works on any platform.
 | **Manual: any platform** | Tells you which VM to create; you create it and start it from the hcimig ISO; everything else is automatic |
 | **A physical server** | Start the server from the boot image as the destination. The copied system is left as it is by default |
 
+## Quick start
+
+The same steps with every choice explained: [docs/quick-start.md](docs/quick-start.md)
+([ภาษาไทย](docs/quick-start.th.md)).
+
+1. **Start the manager.** [Download `hcimig-manager.iso`](https://github.com/tongKumkong/hcimig-community/releases/latest/download/hcimig-manager.iso) and put it where your platform keeps ISO
+   images. Create a VM
+   with 2 vCPU, 4 GB of memory, the ISO as its CD, one small empty disk (5 GB) and a network card on a
+   network that sources and new VMs can reach. Secure Boot off. Start it.
+2. **Open the console.** The VM's screen shows the address and an 8-digit setup code. Open
+   `https://<address>:8443`, enter the code and choose a password.
+3. **Say where machines go.** Under *Destinations*, press *Add a Sangfor HCI* and sign in, or *Add an
+   SCP* with an access key. The manager checks the connection and uploads its boot image.
+4. **Add a machine.** Press *Add a machine* and choose what it is:
+   - Linux or Windows: run the one line the console shows on the source.
+   - VMware or Nutanix: sign in to the platform and pick VMs from its list.
+   - Hyper-V: run the one line on the Hyper-V host and pick VMs from its list.
+   - Old or switched-off machine: start it from `hcimig-source.iso`, which the page offers.
+5. **Copy.** Press *Save and start*. The manager creates the new VM and starts the first copy. Leave
+   it copying on the schedule you chose.
+6. **Cut over.** In your maintenance window press *Cut over…*. The last changes are copied, the system
+   is adapted, and the new VM starts from its own disk.
+
+Without a platform sign-in the **manual** destination works everywhere: create the VM hcimig describes
+and start it from `hcimig-site.iso`.
+
+The manager also runs as a program on Linux, macOS or Windows:
+
+```sh
+./hcimig manager --advertise 10.0.0.5 --dist dist
+#   To set up: open https://10.0.0.5:8443 and enter the setup code it prints
+```
+
 ## Features
 
 **Copy engine**
@@ -101,7 +134,8 @@ untested platform, use the agent inside the guest: it works on any platform.
 - **Verify**: a copy that reads and compares every block of the new VM and repairs what differs.
 - Copies on a schedule (for example every 30 minutes) until the cutover.
 - Direct data path from source to new VM, or through the manager's relay when direct is blocked.
-- A broken connection is retried by itself and continues where it stopped; nothing is sent twice.
+- A broken connection is retried by itself and continues where it stopped; nothing is sent twice. A
+  copy that was paused or stopped part way goes on from there at the next copy.
 - The boot disk is always sent first and lands on the VM's first disk slot.
 
 **Cutover**
@@ -109,14 +143,15 @@ untested platform, use the agent inside the guest: it works on any platform.
 - One click, or **planned for a date and time**; waves and cutover windows for many machines.
 - **Application groups**: the machines of one service are cut over as one order: sources off in reverse
   start order, no new VM started until every final copy is good, then the new VMs tier by tier; a failure
-  holds the group and asks (built and tested against test platforms, not yet run on a real service).
+  holds the group and asks.
 - Final copy with the source quiesced: Linux filesystem freeze with an automatic thaw guard, Windows VSS
   shadow copies, quiesced VMware snapshots, Hyper-V production checkpoints.
 - **What happens to the source is your choice**: keep it running (default), disable its network cards
   in place, or shut it down.
 - **Test start before cutover**: a clone of the new VM is adapted and started with its network cards
   disconnected; the source is not asked anything (Sangfor HCI).
-- Going back after a cutover is described step by step in the operations guide.
+- **Go back** after a cutover: the new VM is powered off (not deleted) and the source is brought back
+  the way hcimig took it off.
 
 **Guest adaptation (done offline by the boot image, at cutover)**
 
@@ -130,9 +165,13 @@ untested platform, use the agent inside the guest: it works on any platform.
   HCI and SCP; GPT backup header moved when the new disk is larger.
 - **Sangfor guest tools (vmTools) installed by themselves** at the first start, Linux and Windows.
 - Software RAID (Linux md, Windows dynamic disks) arrives as plain disks by default; "as it is" on request.
-- Encrypted volumes (BitLocker, LUKS) are copied as they are and reported.
-- **Virtual TPM 2.0 on the new VM** when the source has a TPM (or on request): a new, empty TPM, so
-  suspend BitLocker on the source before the final copy.
+- Encrypted volumes (BitLocker, LUKS) read through the platform or the boot image are copied as they
+  are and named in the record, locked and suspended BitLocker told apart; a BitLocker system volume
+  asks for its recovery key at the new VM's first start (expected). Through the agent inside Windows,
+  BitLocker volumes arrive decrypted, the record says which, and you turn BitLocker on again there.
+- **Virtual TPM 2.0 on the new VM** when the source has a TPM (or on request): a new, empty TPM.
+  BitLocker suspended on the source before the final copy starts without a key and is resumed against
+  this TPM.
 - Optional: keep the source's MAC addresses; keep the new VM on an IDE disk; leave the system unadapted.
 
 **Scale and operations**
@@ -150,7 +189,8 @@ untested platform, use the agent inside the guest: it works on any platform.
 - **Connection check**: every call hcimig will need on a platform is tried when you sign in; an
   optional deep check creates and deletes a test VM or snapshot.
 - Backup and restore of the manager; several managers side by side; taking over from a lost manager.
-- Upgrades: replace the ISO and restart; collectors and new VMs are brought to the manager's build.
+- Upgrades: replace the ISO and restart; collectors, Hyper-V host services and new VMs are brought to
+  the manager's build.
 
 **Remote sites and service providers (WAN)**
 
@@ -178,39 +218,6 @@ untested platform, use the agent inside the guest: it works on any platform.
 - `hcimig ctl` does everything the console does, prints JSON and has testable exit codes.
 - A documented REST API ([docs/api.md](docs/api.md)).
 - The console and the documentation are in **English and Thai**.
-
-## Quick start
-
-The same steps with every choice explained: [docs/quick-start.md](docs/quick-start.md)
-([ภาษาไทย](docs/quick-start.th.md)).
-
-1. **Start the manager.** [Download `hcimig-manager.iso`](https://github.com/tongKumkong/hcimig-community/releases/latest/download/hcimig-manager.iso) and put it where your platform keeps ISO
-   images. Create a VM
-   with 2 vCPU, 4 GB of memory, the ISO as its CD, one small empty disk (5 GB) and a network card on a
-   network that sources and new VMs can reach. Secure Boot off. Start it.
-2. **Open the console.** The VM's screen shows the address and an 8-digit setup code. Open
-   `https://<address>:8443`, enter the code and choose a password.
-3. **Say where machines go.** Under *Where machines go*, sign in to your Sangfor HCI or add your SCP
-   with an access key. The manager checks the connection and uploads its boot image.
-4. **Add a machine.** Press *Add a machine* and choose what it is:
-   - Linux or Windows: run the one line the console shows on the source.
-   - VMware or Nutanix: sign in to the platform and pick VMs from its list.
-   - Hyper-V: run the one line on the Hyper-V host and pick VMs from its list.
-   - Old or switched-off machine: start it from the ISO and choose SOURCE.
-5. **Copy.** Press *Save and start*. The manager creates the new VM and starts the first copy. Leave
-   it copying on the schedule you chose.
-6. **Cut over.** In your maintenance window press *Cut over…*. The last changes are copied, the system
-   is adapted, and the new VM starts from its own disk.
-
-Without a platform sign-in the **manual** destination works everywhere: create the VM hcimig describes
-and start it from `hcimig-site.iso`.
-
-The manager also runs as a program on Linux, macOS or Windows:
-
-```sh
-./hcimig manager --advertise 10.0.0.5 --dist dist
-#   To set up: open https://10.0.0.5:8443 and enter the setup code it prints
-```
 
 ## How it works
 
@@ -252,7 +259,9 @@ The manager also runs as a program on Linux, macOS or Windows:
 | Source → new VM (data), or both → manager relay | TCP 7443 |
 | Machines at other sites → manager | one public TCP port of your choice (for example 443) |
 | Manager → Sangfor HCI / SCP, vCenter / ESXi | TCP 443 |
-| Manager → Prism Element | TCP 9440 |
+| Manager or collector → ESXi host, for a running VM on ESXi 7 and later | TCP 902 |
+| Manager → Prism Element; the reader → the cluster's Data Services IP | TCP 9440; TCP 3260 (without it, disks are read through Prism, more slowly) |
+| Manager → a Sangfor cluster node, when a running Sangfor VM is the source | the disk port SCP names for each copy |
 
 For VMware, the manager signs in to vCenter or ESXi itself (to list the VMs and to place a collector),
 so it must reach that address. The VMs being read need no connection to the manager at all.
@@ -270,6 +279,8 @@ hcimig ctl trail web01                 # every step, from every component
 hcimig ctl bundle web01 -o web01.tar.gz   # diagnostics for a support ticket
 ```
 
+`hcimig ctl` reads the admin token from `hcimig-data/admin-token` or the file named by `--token-file`;
+on a manager VM, key **7** on its screen shows the token.
 Exit codes: 0 ok, 1 error, 3 timed out, 4 job failed, 5 some machines refused. `--json` prints JSON.
 The cheat sheet is in [docs/operations.md](docs/operations.md), the HTTP API in [docs/api.md](docs/api.md).
 
@@ -289,12 +300,14 @@ hcimig says plainly what has run on real systems and what is only built and test
 | Area | Run for real | Not yet |
 |---|---|---|
 | VMware → Sangfor HCI | ESXi 6.5 and vCenter 6.7 to HCI 6.12: Ubuntu and Windows Server end to end, changed-block tracking, the collector | Distributed port groups, other vSphere versions |
-| Agents | Debian 12, Rocky Linux 9.6, CentOS 6.6; Windows Server 2019, 2022, Windows 7 | Windows Server 2008 R2 / 2012, RHEL and SLES themselves |
+| Agents | Debian 12, Ubuntu 24.04, Rocky Linux 9.6, CentOS 6.6; Windows Server 2019, 2022 (a domain controller with SQL Server under load: VSS writers, services stopped for the final copy), Windows 7 | Windows Server 2008 R2 / 2012, RHEL and SLES themselves |
+| Application groups | Three Rocky Linux 9.6 machines with the agent (database, application, web): order, start by tier, give up, try again, start the good ones; no confirmed request lost | Machines read without an agent, an SCP member |
 | Old systems, switched off | Windows Server 2003 R2, CentOS 3.9 / 4.8 / 5.4 | Windows XP, other distributions of that age |
-| Hyper-V | One Windows Server 2022 host: running Windows Server 2022 guests (generation 2 with two disks, generation 1) migrated whole under steady writes, Linux guests of generation 1 and 2, the host service, change tracking, the source shut down or taken off the network before the final copy | Failover clusters and shared storage, other host versions, older Windows guests read this way |
+| Hyper-V | One Windows Server 2022 host: running Windows Server 2022 guests (generation 2 with two disks, generation 1) migrated whole under steady writes, Linux guests of generation 1 and 2, the host service (it also updates itself with the manager), change tracking, a paused or stopped copy that goes on where it stopped, left-over reference points listed and removed, the source shut down or taken off the network before the final copy | Failover clusters and shared storage, other host versions, older Windows guests read this way |
 | Sangfor SCP | SCP 6.12: tenants, VPC subnets, fixed IP, hand-over, UEFI systems, a running SCP VM as a source, that source shut down or taken off the network before the final copy | Other SCP versions, a second pool |
 | Remote sites | Through a real address translation on a lab: agents, a Hyper-V host, a VMware collector, new VMs in tenant networks, two tenants as two customers, an outage in the middle of a copy | The internet itself, a proxy device, a VMware site the manager cannot reach |
 | Nutanix AHV | One cluster on AOS 7.3 through Prism Element: a running Windows Server 2022 VM (BIOS, one 200 GiB disk) migrated whole, read by a collector on the cluster, change tracking through a protection domain of hcimig's own | Linux guests, UEFI, several disks or storage containers, a VM that is already in a protection domain, other AOS versions |
+| BitLocker and TPM | Windows Server with C: and D: under BitLocker: through the agent the volumes arrive decrypted; through Hyper-V the recovery screen at the first start, and suspended on the source then resumed on the new VM without a key; locked and suspended told apart. A virtual TPM 2.0 made on the new VM on HCI and through SCP 6.12 | The TPM made because the source has one, end to end; what follows a typed recovery key; the TPM read on VMware, Nutanix, SCP and the agents |
 | Sangfor HCI as a powered-off source | – | Never run against a real system |
 | Linux adaptation | Debian, Ubuntu, Rocky, AlmaLinux, CentOS 3 to 6, Fedora, openSUSE (BIOS and UEFI, Btrfs) | Arch, SLES, Secure Boot, unified kernel images |
 
@@ -322,8 +335,9 @@ machine migrated from the boot ISO is switched off for its whole copy.
 
 ### Does anything need to be installed on the source?
 
-For VMware, Hyper-V, Nutanix and Sangfor VMs read from the platform: nothing inside the VM. For the
-agent: one program file, started with one command, no driver and no restart, removed after the cutover.
+For VMware, Hyper-V, Nutanix and Sangfor VMs read from the platform: nothing inside the VM (for
+Hyper-V, a service on the host). For the agent: one program file, started with one command, no driver
+and no restart, removed after the cutover.
 
 ### Does the source need to reach the internet or the manager?
 
@@ -334,7 +348,8 @@ For VMware the manager must be able to reach vCenter or ESXi.
 ### Can I migrate Windows Server 2003, Windows XP or CentOS 5?
 
 Yes, switched off: start the machine from the boot ISO in SOURCE mode or send its disk image. The
-copied system is adapted like any other, including the VirtIO driver for Windows Server 2003.
+copied system is adapted like any other, including the VirtIO driver for Windows Server 2003. Windows
+Server 2003 R2 and CentOS 3 to 5 have run on the lab; Windows XP has not yet.
 
 ### Can I migrate a physical server (P2V)?
 
@@ -354,8 +369,9 @@ is listed for audit in [docs/changes.md](docs/changes.md).
 
 ### Can I go back after a cutover?
 
-By default the source is left as it was, so going back means stopping the new VM and using the source
-again. The operations guide has the steps for each choice.
+Yes. *Go back* on the machine's page (`hcimig ctl go-back`) powers the new VM off (it is not deleted)
+and brings the source back the way hcimig took it off; what was written on the new VM since stays
+there. The operations guide has the details for each choice.
 
 ### Does it work for a service provider with many tenants?
 
@@ -393,7 +409,8 @@ lines that matter, with names and addresses replaced.
 | [docs/changes.md](docs/changes.md) · [ไทย](docs/changes.th.md) | Every change hcimig makes on sources, platforms and new VMs, for OS and application teams to audit |
 | [docs/hardware.md](docs/hardware.md) · [ไทย](docs/hardware.th.md) | Physical servers: what the boot image carries, VLAN tags and bonds, a physical destination |
 | [docs/security.md](docs/security.md) | What is stored where, who may do what, credentials, sign-in protection |
-| [docs/api.md](docs/api.md) | The manager's HTTP API |
+| [docs/api.md](docs/api.md) | The manager's HTTP API: where to start, recipes with curl, a table of every call |
+| [docs/api-reference.md](docs/api-reference.md) | Every API call in detail, the objects, the rules behind the answers |
 | [docs/reference.md](docs/reference.md) | Status per part, trail step names, collector, remote sites and threat model, boot image, consistency, removal, logs |
 
 ## Build from source

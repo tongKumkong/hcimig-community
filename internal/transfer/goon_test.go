@@ -180,6 +180,33 @@ func TestStoppedCompareGoesOnWhereTheSourceIsTheSame(t *testing.T) {
 	}
 }
 
+// D4a, the lab, release 146: a copy that went on from a paused one said
+// "the copy paused at ..." and in its next line "the part the stopped copy
+// compared": one word for one copy.
+func TestGoOnLinesNameTheEarlierCopyOneWay(t *testing.T) {
+	const bs, size = 64 << 10, 64 << 20
+	const blocks = size / bs
+	_, _, r, open := goOnWorld(t)
+	var lines []string
+	var mu sync.Mutex
+	o := SendOptions{BlockSize: bs, Workers: 1, Logf: func(f string, a ...interface{}) {
+		mu.Lock()
+		lines = append(lines, fmt.Sprintf(f, a...))
+		mu.Unlock()
+	}}
+	d := open()
+	d.token, d.cutAt = "off-A", blocks*3/4
+	u := brokenPass(t, r, d, o)
+	d = open()
+	d.token = "off-A"
+	o.Before, o.Seen, o.Earlier = u, NewSeen(), &EarlierPass{At: time.Now(), How: "paused"}
+	passDisks(t, r, []SourceDisk{d}, o)
+	all := strings.Join(lines, "\n")
+	if !strings.Contains(all, "the copy paused at") || !strings.Contains(all, "the part the paused copy compared") || strings.Contains(all, "stopped copy") {
+		t.Fatalf("the words for the earlier copy:\n%s", all)
+	}
+}
+
 // A running source without a record of writes: what the stopped pass read
 // belongs to a state that is gone; everything is compared again, and the
 // line says why. A write made meanwhile reaches the new VM.
@@ -244,6 +271,23 @@ func TestStoppedCompareGoesOnWithTheRecordOfWrites(t *testing.T) {
 	passDisks(t, r, []SourceDisk{d}, o)
 	if d.reads != blocks {
 		t.Fatalf("an unproven record: read %d of %d blocks, want all", d.reads, blocks)
+	}
+}
+
+// Reach: how far a stopped pass got on each disk, for a record on the
+// source's side (a Hyper-V reference point kept for going on).
+func TestUnfinishedReach(t *testing.T) {
+	const bs, size = 64 << 10, 64 << 20
+	_, _, r, open := goOnWorld(t)
+	d := open()
+	d.cutAt = size / bs / 4
+	u := brokenPass(t, r, d, SendOptions{BlockSize: bs, Workers: 1})
+	re := u.Reach()
+	if len(re) != 1 || re[0].Kept != u.Bytes() || re[0].UpTo < re[0].Kept || re[0].UpTo > size || re[0].UpTo%bs != 0 {
+		t.Fatalf("reach %+v, kept %d", re, u.Bytes())
+	}
+	if (*Unfinished)(nil).Reach() != nil {
+		t.Fatal("nothing kept, something reached")
 	}
 }
 

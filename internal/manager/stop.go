@@ -96,7 +96,7 @@ func (m *Manager) stopPass(j *Job, retryWasPending bool) error {
 	src, rcv := m.Nodes[j.SourceNode], m.Nodes[j.Receiver]
 	f := trace.F{"final": j.final, "wait_s": int64(m.stopWait.Seconds())}
 	if src != nil {
-		m.enqueue(src, Command{Cmd: "abort", Job: j.ID, Pass: pass, Paused: j.pacePaused != ""})
+		m.enqueue(src, Command{Cmd: "abort", Job: j.ID, Pass: pass, Paused: j.pacePaused != "", PersonPause: j.personPause && j.pacePaused == ""})
 		f["source"] = src.Name
 	}
 	// The destination VM drops the session at once during an ordinary copy.
@@ -107,21 +107,26 @@ func (m *Manager) stopPass(j *Job, retryWasPending bool) error {
 	if rcv != nil {
 		f["receiver"] = rcv.Name
 		if !final {
-			m.enqueue(rcv, Command{Cmd: "drop", Job: j.ID, Pass: pass, Paused: j.pacePaused != ""})
+			m.enqueue(rcv, Command{Cmd: "drop", Job: j.ID, Pass: pass, Paused: j.pacePaused != "", PersonPause: j.personPause && j.pacePaused == ""})
 		}
 	}
 	who := "stop asked by the operator"
+	if j.personPause {
+		// The lab, 2026-12-11: a person's pause was said as a stop.
+		who = "pause asked by the operator (nothing starts by itself until it is resumed)"
+		f["person_pause"] = true
+	}
 	if j.pacePaused != "" {
 		who = "paused by the manager (" + j.pacePaused + ")"
 		f["paused"] = true
 	}
 	j.logStep(trace.Info, "pass.stop", trace.PhStart, fmt.Sprintf("%s: the source ends pass %d and releases what it holds, the destination VM drops the session", who, pass), f)
-	id, wait, rcvID := j.ID, m.stopWait, j.Receiver
+	id, wait, rcvID, person := j.ID, m.stopWait, j.Receiver, j.personPause && j.pacePaused == ""
 	time.AfterFunc(wait, func() {
 		m.mu.Lock()
 		if j := m.Jobs[id]; j != nil && j.Stopping != nil && j.Stopping.Pass == pass {
 			if r := m.Nodes[rcvID]; r != nil && final {
-				m.enqueue(r, Command{Cmd: "drop", Job: id, Pass: pass})
+				m.enqueue(r, Command{Cmd: "drop", Job: id, Pass: pass, PersonPause: person})
 			}
 			m.passStopped(j, false, "")
 			m.save()
@@ -144,6 +149,13 @@ func (m *Manager) passStopped(j *Job, confirmed bool, note string) {
 	p.OK, p.Error, p.Stopped = false, StoppedByOperator, true
 	paused := j.pacePaused
 	j.pacePaused = ""
+	personPause := j.personPause && paused == ""
+	j.personPause = false
+	ended := "stopped" // how the operator ended the copy, in its lines
+	if personPause {
+		ended = "paused"
+		p.PersonPaused = true
+	}
 	if paused == "" || p.Final {
 		j.yieldTo, j.yieldKey = "", ""
 	}
@@ -161,12 +173,12 @@ func (m *Manager) passStopped(j *Job, confirmed bool, note string) {
 	j.State = stateBeforePass(j)
 	j.FailedStep = ""
 	if p.Final {
-		j.Detail = "the cutover was stopped before the guest adaptation: nothing was switched; " + srcUntouched(j, "the source keeps running") + "; blocks already copied are kept"
+		j.Detail = "the cutover was stopped before the guest adaptation: nothing was switched; " + m.srcUntouchedNow(j, "the source keeps running") + "; blocks already copied are kept"
 	} else if p.CompareAll {
 		_, next := pausedGoesOn(p, m.readerGoesOn(j))
-		j.Detail = "the copy was stopped by the operator; blocks already copied are kept: " + next
+		j.Detail = "the copy was " + ended + " by the operator; blocks already copied are kept: " + next
 	} else {
-		j.Detail = "the copy was stopped by the operator; blocks already copied are kept: the next copy reads again what the source wrote since the last good copy (all of it where the source keeps no record of its writes) and sends only what the new VM does not have yet"
+		j.Detail = "the copy was " + ended + " by the operator; blocks already copied are kept: the next copy reads again what the source wrote since the last good copy (all of it where the source keeps no record of its writes) and sends only what the new VM does not have yet"
 	}
 	if j.RehashAsked && p.Rehash && paused == "" {
 		// A compare of everything that a person asked for and a person
@@ -229,11 +241,11 @@ func (m *Manager) passStopped(j *Job, confirmed bool, note string) {
 		if note != "" {
 			f["source_said"] = note
 		}
-		j.logStep(trace.Info, "pass.stop", trace.PhOK, "copy stopped by the operator; the source confirmed and released what it held for the copy (a snapshot, checkpoint or freeze, where it took one)", f)
+		j.logStep(trace.Info, "pass.stop", trace.PhOK, "copy "+ended+" by the operator; the source confirmed and released what it held for the copy (a snapshot, checkpoint or freeze, where it took one)", f)
 	} else {
 		j.logStep(trace.Warn, "pass.stop", trace.PhOK, fmt.Sprintf("the source did not confirm the stop within %s; the pass is closed on the manager anyway (check the source: its next copy starts once it is free)", m.stopWait), f)
 	}
-	lt.Log(trace.Event{Level: trace.Info, Step: "pass.done", Ph: trace.PhSkip, Msg: "pass " + StoppedByOperator + " (blocks already copied are kept)", DurMS: int64(p.Seconds * 1000), F: f})
+	lt.Log(trace.Event{Level: trace.Info, Step: "pass.done", Ph: trace.PhSkip, Msg: "pass " + ended + " by the operator (blocks already copied are kept)", DurMS: int64(p.Seconds * 1000), F: f})
 	if r := j.RecordLost; r != nil && r.Copy && !j.Paused && !p.Final {
 		// A person's stop (not a pause, which resume undoes): the copy the
 		// manager started by itself to make the record again is over.
@@ -312,7 +324,7 @@ func earlierPass(j *Job) *transfer.EarlierPass {
 	}
 	e := &transfer.EarlierPass{At: lp.Start.Add(time.Duration(lp.Seconds * float64(time.Second))).UTC(), How: "broke off"}
 	switch {
-	case lp.Paused:
+	case lp.Paused, lp.PersonPaused:
 		e.How = "paused"
 	case lp.Stopped:
 		e.How = "stopped"

@@ -6,6 +6,7 @@ import (
 	"crypto/rsa"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -293,6 +294,75 @@ func TestHypervHostSelfCheckAndLiveGate(t *testing.T) {
 	}
 }
 
+// The lab, 2026-12-11: ctl check printed the report of two hours before as
+// the answer. The manager says when it asked (ctl check prints only a
+// report made after that), and an operator's clean-up of reference points
+// left over on the host is passed to the host agent with the check.
+func TestHypervCheckSaysWhenAskedAndPassesTheCleanUp(t *testing.T) {
+	m, srv := collectorManager(t, t.TempDir())
+	m.hostListWait = 300 * time.Millisecond
+	n, err := m.register(&RegisterReq{Kind: "hyperv-host", Name: "HV01", Version: "test"}, "10.1.1.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st collector.Status
+	json.Unmarshal(hostStatus(time.Now()), &st)
+	old := time.Now().UTC().Add(-2 * time.Hour)
+	st.Host.Check = &compat.Report{Kind: "hyperv", Target: "HV01", When: old, Checks: []compat.Check{{ID: "powershell", Title: "PowerShell answers", Status: compat.OK}}}
+	st.Host.Check.Finish()
+	b, _ := json.Marshal(st)
+	pollCmds(t, m, n, b)
+	before := time.Now().UTC()
+	code, out := api(t, m, srv, "POST", "/api/connections/HV01/check", map[string]interface{}{"remove_left_over": true})
+	if code != 200 {
+		t.Fatalf("%d %v", code, out)
+	}
+	asked, err := time.Parse(time.RFC3339Nano, fmt.Sprint(out["asked"]))
+	rep, _ := out["report"].(map[string]interface{})
+	when, _ := time.Parse(time.RFC3339Nano, fmt.Sprint(rep["when"]))
+	if err != nil || asked.Before(before.Add(-time.Second)) || !when.Before(asked) {
+		t.Fatalf("asked %v (%v), report of %v", out["asked"], err, rep["when"])
+	}
+	var got *Command
+	for _, c := range pollCmds(t, m, n, nil) {
+		if c.Cmd == "check" {
+			c := c
+			got = &c
+		}
+	}
+	if got == nil || got.Options["remove_left_over"] != "1" {
+		t.Fatalf("the host agent was not asked to remove what is left over: %+v", got)
+	}
+	// The host's answer says what it removed: one line in the record for
+	// the connection, each point named, once.
+	st.Host.Check = &compat.Report{Kind: "hyperv", Target: "HV01", When: time.Now().UTC(), Checks: []compat.Check{{ID: "powershell", Title: "PowerShell answers", Status: compat.OK},
+		{ID: "left-over-removed", Title: "Reference points left over from an earlier copy or job, removed on request", Status: compat.OK,
+			Detail: "1 removed: hcimig-job-a-20261206T092537Z on VM erp-hv (job job-a)"}}}
+	st.Host.Check.Finish()
+	b, _ = json.Marshal(st)
+	pollCmds(t, m, n, b)
+	pollCmds(t, m, n, b)
+	lines := 0
+	for _, e := range m.tr.Recent(5000) {
+		if e.Step == "check" && strings.Contains(e.Msg, "connection HV01: reference points left over from an earlier copy or job, removed on request: 1 removed: hcimig-job-a-20261206T092537Z on VM erp-hv (job job-a)") {
+			lines++
+		}
+	}
+	if lines != 1 {
+		t.Fatalf("the clean-up's result is in the record %d times", lines)
+	}
+	// A plain check does not ask for the clean-up.
+	code, out = api(t, m, srv, "POST", "/api/connections/HV01/check", nil)
+	if code != 200 {
+		t.Fatalf("%d %v", code, out)
+	}
+	for _, c := range pollCmds(t, m, n, nil) {
+		if c.Cmd == "check" && c.Options["remove_left_over"] != "" {
+			t.Fatalf("a plain check asked for the clean-up: %+v", c)
+		}
+	}
+}
+
 func TestCollectorReachIsPartOfTheCheck(t *testing.T) {
 	m, _ := collectorManager(t, t.TempDir())
 	f := newESX(t)
@@ -436,5 +506,82 @@ func TestDestinationBlockedWhenImageRefused(t *testing.T) {
 	}
 	if b, _ := json.Marshal(r); bytes.Contains(b, []byte(hciPW)) {
 		t.Fatal("password in the report")
+	}
+}
+
+// A Hyper-V host whose clock is behind the manager's: its answer to a check
+// carries the host's time, which is before the manager's time of the
+// request. The manager goes by when IT took the report in, hands the fresh
+// report back at once (not after the whole wait), and says that time
+// ("got") so that ctl check does not wait for a report "made after" the
+// request by the host's clock, which never comes.
+func TestHypervCheckWithAHostClockBehind(t *testing.T) {
+	m, srv := collectorManager(t, t.TempDir())
+	m.hostListWait = 5 * time.Second
+	n, err := m.register(&RegisterReq{Kind: "hyperv-host", Name: "HV01", Version: "test"}, "10.1.1.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	behind := func() time.Time { return time.Now().UTC().Add(-5 * time.Minute) }
+	withCheck := func(when time.Time, detail string) json.RawMessage {
+		var st collector.Status
+		json.Unmarshal(hostStatus(time.Now()), &st)
+		rep := &compat.Report{Kind: "hyperv", Target: "HV01", When: when, Product: "Windows Hyper-V", Checks: []compat.Check{
+			{ID: "powershell", Title: "PowerShell answers", Status: compat.OK, Detail: detail}}}
+		rep.Finish()
+		st.Host.Check = rep
+		b, _ := json.Marshal(st)
+		return b
+	}
+	first := behind()
+	pollCmds(t, m, n, withCheck(first, "first"))
+	if r, _ := connCheck(m, "HV01"); r == nil || r.Got == nil {
+		t.Fatalf("the report taken in carries no time of the manager's own: %+v", r)
+	}
+	// The same report sent again with the next status is not a new one.
+	m.mu.Lock()
+	got0 := *m.Conns["HV01"].Check.Got
+	m.mu.Unlock()
+	time.Sleep(20 * time.Millisecond)
+	pollCmds(t, m, n, withCheck(first, "first"))
+	m.mu.Lock()
+	if g := m.Conns["HV01"].Check.Got; g == nil || !g.Equal(got0) {
+		m.mu.Unlock()
+		t.Fatalf("the same report was taken as a new one: %v then %v", got0, g)
+	}
+	m.mu.Unlock()
+	go func() {
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, c := range pollCmds(t, m, n, nil) {
+				if c.Cmd == "check" {
+					pollCmds(t, m, n, withCheck(behind(), "second"))
+					return
+				}
+			}
+		}
+	}()
+	t0 := time.Now()
+	code, out := api(t, m, srv, "POST", "/api/connections/HV01/check", nil)
+	took := time.Since(t0)
+	rep, _ := out["report"].(map[string]interface{})
+	if code != 200 || rep == nil {
+		t.Fatalf("%d %v", code, out)
+	}
+	cs, _ := rep["checks"].([]interface{})
+	if len(cs) == 0 || cs[0].(map[string]interface{})["detail"] != "second" {
+		t.Fatalf("not the fresh report: %v", rep)
+	}
+	if took > 3*time.Second {
+		t.Fatalf("the fresh answer was there, and the request still waited %s", took)
+	}
+	asked, err1 := time.Parse(time.RFC3339Nano, out["asked"].(string))
+	got, err2 := time.Parse(time.RFC3339Nano, fmt.Sprint(rep["got"]))
+	when, _ := time.Parse(time.RFC3339Nano, fmt.Sprint(rep["when"]))
+	if err1 != nil || err2 != nil || got.Before(asked) {
+		t.Fatalf("got %v is not after asked %v (%v %v)", rep["got"], out["asked"], err1, err2)
+	}
+	if !when.Before(asked) {
+		t.Fatalf("the test's host clock is not behind: when %v asked %v", when, asked)
 	}
 }

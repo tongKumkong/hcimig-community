@@ -51,7 +51,7 @@ func TestNewVMTPMFollowsTheSourceAndTheSetting(t *testing.T) {
 		if c.line != "" && (!strings.Contains(log, "preflight: ") || !strings.Contains(log, c.line)) {
 			t.Errorf("source %q, setting %q: the record lacks %q:\n%s", c.src, c.param, c.line, log)
 		}
-		if c.want && !strings.Contains(log, "Suspend-BitLocker -RebootCount 0") {
+		if c.want && !strings.Contains(log, "It is a new, empty TPM") {
 			t.Errorf("source %q, setting %q: what the TPM means is not said:\n%s", c.src, c.param, log)
 		}
 		// The spec as it is kept: a VM without a TPM is described as before.

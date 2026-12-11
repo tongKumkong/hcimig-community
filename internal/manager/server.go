@@ -325,6 +325,58 @@ func fail(w http.ResponseWriter, code int, err error) {
 	writeJSON(w, code, map[string]string{"error": err.Error()})
 }
 
+// wrongMethod answers 405 with a sentence that names the method or methods
+// the call takes ("GET", "GET or POST"), and the same in Allow.
+func wrongMethod(w http.ResponseWriter, takes string) {
+	w.Header().Set("Allow", strings.ReplaceAll(takes, " or ", ", "))
+	fail(w, http.StatusMethodNotAllowed, fmt.Errorf("this call takes %s only", takes))
+}
+
+// noSuchCall answers 404 for a path under a known call that names nothing
+// the manager has (an unknown sub-path or action), with a sentence.
+func noSuchCall(w http.ResponseWriter, r *http.Request, has string) {
+	msg := "there is no call " + r.URL.Path
+	if has != "" {
+		msg += ": " + has
+	}
+	fail(w, http.StatusNotFound, errors.New(msg))
+}
+
+// andList says names as a sentence does: "a, b and c".
+func andList(l []string) string {
+	if len(l) < 2 {
+		return strings.Join(l, "")
+	}
+	return strings.Join(l[:len(l)-1], ", ") + " and " + l[len(l)-1]
+}
+
+// Refusals with a status of their own, whatever handler gives them: what
+// the request names is not there (404), exists already (409), or lies
+// outside the caller's account (403). The text is the error's own.
+type notFoundErr struct{ error }
+type existsErr struct{ error }
+type scopeErr struct{ error }
+
+func (e notFoundErr) Unwrap() error { return e.error }
+func (e existsErr) Unwrap() error   { return e.error }
+func (e scopeErr) Unwrap() error    { return e.error }
+
+// statusOf: the status for a refusal, def when it has none of its own.
+func statusOf(err error, def int) int {
+	var nf notFoundErr
+	var ex existsErr
+	var sc scopeErr
+	switch {
+	case errors.As(err, &sc):
+		return http.StatusForbidden
+	case errors.As(err, &nf), errors.Is(err, errNoSuchJob), errors.Is(err, errNoSuchDest):
+		return http.StatusNotFound
+	case errors.As(err, &ex):
+		return http.StatusConflict
+	}
+	return def
+}
+
 // lockedJSON encodes v while m.mu is held: v may point into the live state,
 // which must not be read after the lock is let go.
 func lockedJSON(v interface{}) json.RawMessage {
@@ -477,6 +529,10 @@ func (m *Manager) admin(h http.HandlerFunc) http.HandlerFunc {
 }
 
 func (m *Manager) hState(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		wrongMethod(w, "GET")
+		return
+	}
 	q := r.URL.Query()
 	b := m.view(stateOpts{slim: q.Get("slim") == "1", noJobs: q.Get("jobs") == "0", ids: splitIDs(q.Get("ids"))})
 	w.Header().Set("Content-Type", "application/json")
@@ -486,7 +542,7 @@ func (m *Manager) hState(w http.ResponseWriter, r *http.Request) {
 
 func (m *Manager) hJobs(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "POST")
 		return
 	}
 	var j Job
@@ -507,7 +563,7 @@ func (m *Manager) hJobs(w http.ResponseWriter, r *http.Request) {
 		acct: acctOf(r), Account: actorAccount(r), zone: reqZone(r)})
 	if err != nil {
 		m.auditResult(r, "job.create", j.SourceNode, err.Error(), trace.F{"destination": j.Destination})
-		fail(w, 400, err)
+		fail(w, statusOf(err, 400), err) // 403 outside the account's scope, 409 a source that has a job
 		return
 	}
 	if seen != "" {
@@ -550,6 +606,13 @@ type jobNodeRow struct {
 	Status  json.RawMessage    `json:"status,omitempty"`
 }
 
+// jobActions: the names POST /api/jobs/{id}/{action} takes, each one a
+// case of Action (a test holds the two together).
+var jobActions = []string{"sync", "cutover", "provision", "resume", "start", "stop", "stop-retry", "handover", "start-anyway", "set-wave", "set-app-group",
+	"pause", "takeover", "remove-half-made", "reimage", "test-start", "accept-role", "accept-live", "test-end", "claim-keep", "claim-recreate", "bind",
+	"verify", "cutover-at", "interval", "source-after", "settings", "rename", "virtio", "accept-unreadable", "change-record", "boot", "source-off",
+	"start-vm", "go-back", "delete"}
+
 func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/jobs/"), "/")
 	if len(parts) == 2 && parts[1] == "target" {
@@ -582,6 +645,7 @@ func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
 			b = lockedJSON(struct {
 				*Job
 				Token      string           `json:"token,omitempty"`
+				ToolsKey   *struct{}        `json:"tools_key,omitempty"` // the hashed tools report code: never shown, as in /api/state
 				FailedStep string           `json:"failed_step,omitempty"`
 				Adapting   bool             `json:"adapting,omitempty"`
 				Forecast   *CutoverForecast `json:"cutover_forecast,omitempty"`
@@ -595,7 +659,11 @@ func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
 				// answer carries it, and the console's own calls for a job
 				// (Today reads a few at sign-in) stay as small as they were.
 				Handoff *Handoff `json:"handoff,omitempty"`
-			}{Job: j, FailedStep: fs, Adapting: m.adapting(j), Forecast: m.forecastFor(j), Log: m.fullLog(j), passSummary: summarizePasses(j), Nodes: m.jobNodes(j), Handoff: ho})
+				// PauseHold: as in /api/state (pausehold.go); hcimig ctl
+				// cutover reads it from here.
+				PauseHold *PauseHoldView `json:"pause_hold"`
+				NextSync  *time.Time     `json:"next_sync,omitempty"` // left out when there is none
+			}{NextSync: nextSyncOf(j), PauseHold: pauseHoldViewOf(j, m.Nodes[j.SourceNode]), Job: j, FailedStep: fs, Adapting: m.adapting(j), Forecast: m.forecastFor(j), Log: m.fullLog(j), passSummary: summarizePasses(j), Nodes: m.jobNodes(j), Handoff: ho})
 		}
 		m.mu.Unlock()
 		if j == nil {
@@ -618,8 +686,20 @@ func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if len(parts) != 2 || r.Method != http.MethodPost {
-		fail(w, 400, errors.New("POST /api/jobs/<id>/<action>"))
+	// What is left: an action (POST), else a wrong method or a path that
+	// names nothing.
+	switch {
+	case len(parts) == 1:
+		wrongMethod(w, "GET")
+		return
+	case len(parts) == 2 && (parts[1] == "trail" || parts[1] == "bundle" || parts[1] == "vm-state" || parts[1] == "cutover-check"):
+		wrongMethod(w, "GET")
+		return
+	case len(parts) != 2 || !listHas(jobActions, parts[1]):
+		noSuchCall(w, r, "a job has GET /api/jobs/{id}, its trail, bundle, vm-state and cutover-check, PUT .../target and POST .../{action}")
+		return
+	case r.Method != http.MethodPost:
+		wrongMethod(w, "POST")
 		return
 	}
 	if parts[1] == "change-record" {
@@ -711,7 +791,7 @@ func (m *Manager) hDestinations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "GET or POST")
 		return
 	}
 	var d Destination
@@ -779,13 +859,17 @@ func (m *Manager) hNodeDelete(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/api/nodes/")
 	if i := strings.Index(id, "/"); i >= 0 {
 		// POST /api/nodes/<id>/uninstall[?forget=1]
-		if id[i+1:] != "uninstall" || r.Method != http.MethodPost {
-			fail(w, 404, errors.New("POST /api/nodes/<id>/uninstall"))
+		if id[i+1:] != "uninstall" {
+			noSuchCall(w, r, "a node has GET and DELETE /api/nodes/{id} and POST .../uninstall")
+			return
+		}
+		if r.Method != http.MethodPost {
+			wrongMethod(w, "POST")
 			return
 		}
 		cmd, err := m.UninstallNode(id[:i], r.URL.Query().Get("forget") == "1")
 		if err != nil {
-			writeJSON(w, 400, map[string]string{"error": err.Error(), "command": cmd})
+			writeJSON(w, statusOf(err, 400), map[string]string{"error": err.Error(), "command": cmd})
 			return
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
@@ -807,8 +891,12 @@ func (m *Manager) hNodeDelete(w http.ResponseWriter, r *http.Request) {
 		}{&c, n.online(), ManualCommand(n.AgentFiles)})
 		return
 	}
-	if n == nil || r.Method != http.MethodDelete {
+	if n == nil {
 		fail(w, 404, errors.New("no such node"))
+		return
+	}
+	if r.Method != http.MethodDelete {
+		wrongMethod(w, "GET or DELETE")
 		return
 	}
 	m.auditAs(r, "node.remove", id, trace.F{"name": n.Name, "kind": n.Kind})
@@ -948,6 +1036,10 @@ func (m *Manager) hDownload(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, filepath.Join(m.cfg.DistDir, name))
 }
 
+// errNoBaseImage: the boot image to write a download from is not in the
+// manager's files. An answer over the network says so without the path.
+var errNoBaseImage = errors.New("the manager has no base boot image (hcimig-boot.iso) to prepare the download from")
+
 const slotMarker = "#HCIMIG-CONFIG-SLOT-v1#\n"
 const slotSize = 16360
 
@@ -957,7 +1049,7 @@ const slotSize = 16360
 func (m *Manager) SiteISO(extra map[string]string) ([]byte, error) {
 	b, err := os.ReadFile(filepath.Join(m.cfg.DistDir, "hcimig-boot.iso"))
 	if err != nil {
-		return nil, fmt.Errorf("base image not found in %s: %v", m.cfg.DistDir, err)
+		return nil, fmt.Errorf("%w: base image not found in %s: %v", errNoBaseImage, m.cfg.DistDir, err)
 	}
 	i := bytes.Index(b, []byte(slotMarker))
 	if i < 0 {
@@ -1031,6 +1123,11 @@ func (m *Manager) hSiteISO(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Hcimig-Code-Id", jc.ID)
 	b, err := m.SiteISO(extra)
 	if err != nil {
+		if errors.Is(err, errNoBaseImage) {
+			// Where it looked is for the manager's log, not the caller.
+			m.logf("site image: %v", err)
+			err = fmt.Errorf("%v; the manager's log says where it looked", errNoBaseImage)
+		}
 		fail(w, 500, err)
 		return
 	}
@@ -1072,7 +1169,10 @@ func (m *Manager) hPoll(w http.ResponseWriter, r *http.Request) {
 	if in.Machine != nil {
 		m.noteMachine(id, secret, in.Machine)
 	}
-	cmds, err := m.poll(id, secret, in.Status, PollWait)
+	cmds, err := m.pollCtx(r.Context(), id, secret, in.Status, PollWait)
+	if err != nil && r.Context().Err() != nil {
+		return // the node is gone; what is queued waits for its next poll
+	}
 	if err != nil {
 		fail(w, http.StatusUnauthorized, err)
 		return

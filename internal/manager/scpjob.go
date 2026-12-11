@@ -1,6 +1,6 @@
 package manager
 
-// SCP as a destination, the admin route (docs/api.md, H): the new VM is
+// SCP as a destination, the admin route (docs/api-reference.md, "The SCP route"): the new VM is
 // made and copied on the HCI cluster of an SCP resource pool by that
 // HCI's destination, as always; at the cutover, after it was switched to
 // its own disk and before it is started, SCP finds it, hands it to the

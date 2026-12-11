@@ -35,6 +35,9 @@ import (
 type checkOpts struct {
 	VM   string       // deep vSphere check: the VM to snapshot
 	Dest *Destination // HCI: check this destination's settings too
+	// RemoveLeftOver: a Hyper-V host first removes the reference points
+	// with hcimig's name that its record does not hold.
+	RemoveLeftOver bool
 }
 
 // ImageState is the boot image of an HCI destination: put on its datastore
@@ -120,16 +123,26 @@ func (hypervKind) check(m *Manager, c *Connection, deep bool, o checkOpts) *comp
 		r.Finish()
 		return r
 	}
-	m.enqueue(n, Command{Cmd: "check"})
+	cmd := Command{Cmd: "check"}
+	if o.RemoveLeftOver {
+		cmd.Options = map[string]string{"remove_left_over": "1"}
+	}
+	m.enqueue(n, cmd)
 	m.mu.Unlock()
 	for deadline := time.Now().Add(m.hostListWait); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		// The answer is the report the manager took in after it asked, by
+		// the manager's own clock (nodeChecks): the report's own time is
+		// the host's clock, which may be behind.
 		m.mu.Lock()
-		h := collectorStatus(n).Host
+		var fresh *compat.Report
+		if cur := m.Conns[c.Name]; cur != nil && cur.Check != nil && cur.Check.Got != nil && !cur.Check.Got.Before(start) {
+			r := *cur.Check
+			r.Checks = append([]compat.Check(nil), cur.Check.Checks...)
+			fresh = &r
+		}
 		m.mu.Unlock()
-		if h != nil && h.Check != nil && !h.Check.When.Before(start) {
-			r := *h.Check
-			r.Target = c.Name
-			return &r
+		if fresh != nil {
+			return fresh
 		}
 	}
 	m.mu.Lock()
@@ -703,6 +716,24 @@ func (m *Manager) prepareImage(name string) {
 // ---------------------------------------------------------------------------
 // Results reported by nodes
 
+// leftOverRecord: a host check that carries the result of an operator's
+// clean-up of reference points left over (ctl check --remove-left-over)
+// gets one line in the record for the connection, each removed point
+// named; until then only the host's own log said it. m.mu held.
+func (m *Manager) leftOverRecord(c *Connection, r *compat.Report) {
+	for _, x := range r.Checks {
+		if x.ID != "left-over-removed" {
+			continue
+		}
+		lvl := trace.Info
+		if x.Status != compat.OK {
+			lvl = trace.Warn
+		}
+		m.tr.Event(lvl, "check", "connection "+c.Name+": reference points left over from an earlier copy or job, removed on request: "+x.Detail,
+			trace.F{"connection": c.Name, "left_over": x.Status})
+	}
+}
+
 // nodeChecks stores what a collector or Hyper-V host reported about its
 // checks. m.mu held.
 func (m *Manager) nodeChecks(n *Node) {
@@ -713,10 +744,30 @@ func (m *Manager) nodeChecks(n *Node) {
 			continue
 		}
 		if h := st.Host; h != nil && h.Check != nil && c.Kind == "hyperv" {
-			if c.Check == nil || h.Check.When.After(c.Check.When) {
+			// A report is new when its time differs from the last one taken
+			// from this host. That time is the host's clock: it is compared
+			// with itself only, never with the manager's (a host behind the
+			// manager's clock was never "after" what the manager had made).
+			same := h.Check.When.Equal(c.hostCheckWhen)
+			if c.hostCheckWhen.IsZero() && c.Check != nil && c.Check.Kind == "hyperv" && h.Check.When.Equal(c.Check.When) {
+				same = true // the one stored before the manager was started again
+			}
+			if !same {
+				now := time.Now().UTC()
 				r := *h.Check
+				r.Checks = append([]compat.Check(nil), h.Check.Checks...)
 				r.Target = c.Name
+				r.Got = &now
+				c.hostCheckWhen = h.Check.When
 				c.Check = &r
+				changed = true
+				m.leftOverRecord(c, &r)
+			}
+		}
+		if c.Kind == "hyperv" {
+			// A build older than the manager's that cannot update itself
+			// (hostupdate.go).
+			if m.hostBuildCheck(c, n) {
 				changed = true
 			}
 			continue
@@ -807,8 +858,9 @@ func (m *Manager) hConnCheck(w http.ResponseWriter, r *http.Request, c *Connecti
 		writeJSON(w, 200, out)
 	case http.MethodPost:
 		var in struct {
-			Deep bool   `json:"deep"`
-			VM   string `json:"vm"`
+			Deep           bool   `json:"deep"`
+			VM             string `json:"vm"`
+			RemoveLeftOver bool   `json:"remove_left_over"`
 		}
 		if r.ContentLength != 0 {
 			if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&in); err != nil && err != io.EOF {
@@ -816,20 +868,27 @@ func (m *Manager) hConnCheck(w http.ResponseWriter, r *http.Request, c *Connecti
 				return
 			}
 		}
+		if in.RemoveLeftOver && c.Kind != "hyperv" {
+			fail(w, 400, errors.New("only a Hyper-V host keeps reference points: removing those left over is asked of a Hyper-V connection"))
+			return
+		}
 		m.mu.Lock()
 		c.rechecks, c.recheckAt = 0, nil // a person asked: the automatic repeats start over
 		m.mu.Unlock()
-		rep, err := m.checkConnection(c.Name, in.Deep, checkOpts{VM: in.VM})
+		// asked: a report made before it is not the answer to this request
+		// (a host agent answers on its own time; ctl check waits for one).
+		asked := time.Now().UTC()
+		rep, err := m.checkConnection(c.Name, in.Deep, checkOpts{VM: in.VM, RemoveLeftOver: in.RemoveLeftOver})
 		if err != nil {
 			fail(w, 400, err)
 			return
 		}
 		m.mu.Lock() // the report is the connection's own now: others change it
-		out := lockedJSON(map[string]interface{}{"report": rep})
+		out := lockedJSON(map[string]interface{}{"report": rep, "asked": asked})
 		m.mu.Unlock()
 		writeJSON(w, 200, out)
 	default:
-		fail(w, 405, errors.New("GET or POST"))
+		wrongMethod(w, "GET or POST")
 	}
 }
 
@@ -971,8 +1030,15 @@ func (m *Manager) hDestination(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, errors.New("no such destination"))
 		return
 	}
-	if len(parts) != 2 || parts[1] != "check" {
-		fail(w, 400, errors.New("GET or POST /api/destinations/<name>/check, POST /api/destinations/<name>/rename, or DELETE /api/destinations/<name>"))
+	switch {
+	case len(parts) == 1:
+		wrongMethod(w, "DELETE")
+		return
+	case parts[1] == "rename":
+		wrongMethod(w, "POST")
+		return
+	case parts[1] != "check":
+		noSuchCall(w, r, "a destination has GET or POST .../check, POST .../rename and DELETE")
 		return
 	}
 	switch r.Method {
@@ -1001,7 +1067,7 @@ func (m *Manager) hDestination(w http.ResponseWriter, r *http.Request) {
 		m.mu.Unlock()
 		writeJSON(w, 200, out)
 	default:
-		fail(w, 405, errors.New("GET or POST"))
+		wrongMethod(w, "GET or POST")
 	}
 }
 

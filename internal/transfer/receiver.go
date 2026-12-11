@@ -366,6 +366,10 @@ func (r *Receiver) MarkDropped(c *proto.Conn) { r.markDropped(c, StoppedStep) }
 // (to go on later): its steps end as paused, not as failed.
 func (r *Receiver) MarkPaused(c *proto.Conn) { r.markDropped(c, PausedStep) }
 
+// MarkPersonPaused: c is about to be closed because a person paused the
+// copy: its steps end as paused by the operator.
+func (r *Receiver) MarkPersonPaused(c *proto.Conn) { r.markDropped(c, PersonPausedStep) }
+
 func (r *Receiver) markDropped(c *proto.Conn, why string) { r.dropped.Store(c, why) }
 
 // wasDropped: c was closed by a stop or a pause; why says which.
@@ -599,7 +603,7 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 				// The sender ends the session on purpose: a person's stop
 				// or the manager's pause (SayStop). Its steps end that way.
 				why := m.Error
-				if why != PausedStep {
+				if why != PausedStep && why != PersonPausedStep {
 					why = StoppedStep
 				}
 				r.markDropped(c, why)
@@ -886,9 +890,15 @@ func (r *Receiver) look(tl *trace.Logger, targets []TargetInfo) {
 	if g == nil {
 		g = &inventory.GuestLook{}
 	}
-	if g.Facts == nil {
+	switch {
+	case g.Facts == nil && g.Encrypted != "":
+		sp.Set("encrypted", g.Encrypted)
+		sp.EndMsg(nil, "the copied disks were looked at (read only): the system is on an encrypted volume ("+g.Encrypted+"), so what it runs could not be looked at")
+	case g.Facts == nil && g.Platform == "":
+		sp.EndMsg(nil, "the copied disks were looked at (read only): no Linux or Windows system was recognised on them, so what it runs could not be looked at")
+	case g.Facts == nil:
 		sp.EndMsg(nil, "the copied disks were looked at (read only): nothing that decides how this machine may be migrated was found")
-	} else {
+	default:
 		sp.Set("product_type", g.Facts.ProductType)
 		sp.Set("services", g.Facts.Services)
 		sp.Set("units", g.Facts.Units)

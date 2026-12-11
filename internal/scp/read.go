@@ -544,6 +544,10 @@ type Server struct {
 	Cards       []Card
 	CDs         []CD
 	TagIDs      []string // the VM's tags, by id (tags.go)
+	// TPM: the VM's virtual TPM as its record says it: "2.0"
+	// (advance_param.tpm 1), "none" (the field is there and 0), "" (the
+	// record does not carry it: not known).
+	TPM string
 	// ToolsInstalled: vtool_installed is 1. The same flag HCI shows as
 	// "vmTools: Running"; ToolsKnown when the record has the field.
 	ToolsInstalled, ToolsKnown bool
@@ -579,6 +583,30 @@ func truthy(raw json.RawMessage) bool {
 		return false
 	}
 	return true
+}
+
+// recordTPM: a VM's TPM from its record's advance_param (GET
+// /janus/20220725/servers/{id}): "tpm", seen on SCP 6.12 as 1 on VMs with
+// a TPM and 0 on the others (a VM made with advanced_option.tpm_enabled 1
+// reads back tpm 1), or "tpm_enabled" in the same block as a second name.
+// The value may be a number, a bool or a string. "2.0" on, "none" off, ""
+// when the block carries neither (the older reads carry no TPM field at
+// all) or the value is not one of those. As a source read: not yet run on
+// a real SCP.
+func recordTPM(advParam json.RawMessage) string {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(advParam, &m) != nil {
+		return ""
+	}
+	for _, k := range []string{"tpm", "tpm_enabled"} {
+		switch strings.ToLower(strings.Trim(strings.TrimSpace(string(m[k])), `"`)) {
+		case "1", "true":
+			return "2.0"
+		case "0", "false":
+			return "none"
+		}
+	}
+	return ""
 }
 
 // countItems is the length of a JSON list (0 for anything else).
@@ -660,7 +688,9 @@ type serverRow struct {
 	Schedules   json.RawMessage `json:"schedule_policies"`
 	BackupFiles num             `json:"backup_file_count"`
 	VTool       json.RawMessage `json:"vtool_installed"`
-	CDRoms      []struct {
+	// The VM's TPM is in advance_param (recordTPM).
+	AdvParam json.RawMessage `json:"advance_param"`
+	CDRoms   []struct {
 		ID       str `json:"id"`
 		ImageID  str `json:"image_id"`
 		Location str `json:"location"`
@@ -716,6 +746,7 @@ func (r serverRow) server() Server {
 	if len(r.VTool) > 0 && string(r.VTool) != "null" {
 		s.ToolsKnown, s.ToolsInstalled = true, strings.Trim(strings.TrimSpace(string(r.VTool)), `"`) == "1" // -1 failed, -2 not supported
 	}
+	s.TPM = recordTPM(r.AdvParam)
 	for _, cd := range r.CDRoms {
 		s.CDs = append(s.CDs, CD{ID: string(cd.ID), ImageID: string(cd.ImageID), Location: string(cd.Location)})
 	}

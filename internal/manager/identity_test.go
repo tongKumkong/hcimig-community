@@ -16,6 +16,10 @@ import (
 // orders of that one machine; orders are in the audit record.
 func TestManagerIdentityAndTakeOver(t *testing.T) {
 	m, j, src, _ := retryRig(t)
+	m.mu.Lock()
+	m.Conns["vc"] = &Connection{Name: "vc", Kind: "vsphere"} // a VM read through vSphere: takeover has an effect
+	j.Origin = &Origin{Connection: "vc"}
+	m.mu.Unlock()
 	if !vmware.ValidOwner(m.ID) {
 		t.Fatalf("id %q", m.ID)
 	}

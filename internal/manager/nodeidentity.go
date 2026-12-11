@@ -177,7 +177,7 @@ func (m *Manager) sameMachineAgain(r *RegisterReq, s *enrolScope) *Node {
 	text := fmt.Sprintf("the hcimig agent installed again on %q is source %s (%s): it takes that source's place, with its migrations", r.Name, best.ID, how)
 	m.tr.Event(trace.Info, "enroll", text, trace.F{"node_id": best.ID, "node": r.Name})
 	if j := m.jobOfSource(best.ID); j != nil {
-		j.logStep(trace.Info, "enroll", trace.PhOK, text+". The next copy goes on from it", trace.F{"node_id": best.ID})
+		j.logStep(trace.Info, "enroll", trace.PhOK, text+". The next copy reads the source through it", trace.F{"node_id": best.ID})
 	}
 	return best
 }
@@ -198,7 +198,7 @@ func (m *Manager) sourceAgain(n *Node, r *RegisterReq) {
 	if j == nil {
 		return
 	}
-	text := fmt.Sprintf("the hcimig agent installed again on %q is this migration's source again (source %s: the same name and network cards, enrolled before by the same install command). The next copy goes on from it", r.Name, n.ID)
+	text := fmt.Sprintf("the hcimig agent installed again on %q is this migration's source again (source %s: the same name and network cards, enrolled before by the same install command). The next copy reads the source through it", r.Name, n.ID)
 	via := r.Via
 	if via == "" {
 		via = n.Via
@@ -209,7 +209,7 @@ func (m *Manager) sourceAgain(n *Node, r *RegisterReq) {
 		// host that runs it (the lab, release 143: after the host service
 		// started a reader the manager asked for, the trail said "the
 		// hcimig agent installed again").
-		text = fmt.Sprintf("the reader of %q was started again by %s and is this migration's source again (source %s: the same VM, by its name and network cards). Nothing was installed. The next copy goes on from it", r.Name, via, n.ID)
+		text = fmt.Sprintf("the reader of %q was started again by %s and is this migration's source again (source %s: the same VM, by its name and network cards). Nothing was installed. The next copy reads the source through it", r.Name, via, n.ID)
 	}
 	j.logStep(trace.Info, "enroll", trace.PhOK, text, trace.F{"node_id": n.ID})
 }
@@ -247,7 +247,7 @@ func (m *Manager) adoptWentBack(n *Node) {
 			old.JobID = ""
 		}
 		j.SourceNode, n.JobID = n.ID, j.ID
-		j.logStep(trace.Info, "enroll", trace.PhOK, fmt.Sprintf("the hcimig agent installed again on %q has the machine identity this migration's source had at its cutover: it is this migration's source from now on (it was node %s, which no longer reports). The next copy goes on from it", n.Name, was),
+		j.logStep(trace.Info, "enroll", trace.PhOK, fmt.Sprintf("the hcimig agent installed again on %q has the machine identity this migration's source had at its cutover: it is this migration's source from now on (it was node %s, which no longer reports). The next copy reads the source through it", n.Name, was),
 			trace.F{"node_id": n.ID, "was": was})
 		m.save()
 		return

@@ -77,7 +77,7 @@ var installEnvKeys = []string{"os_name", "os_id", "os_version", "kernel", "arch"
 // hNodeInstall: POST /api/node/install (node credentials).
 func (m *Manager) hNodeInstall(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "POST")
 		return
 	}
 	id, secret := nodeAuth(r)
@@ -206,15 +206,27 @@ func (m *Manager) installReport(n *Node, in *InstallReport, now time.Time) (map[
 		return map[string]interface{}{"ok": true}, nil
 	case "update-failed":
 		why := clean(in.Reason, 600, false)
+		f["to"], f["reason"] = clean(in.Version, 40, false), why
+		if n.Kind == "hyperv-host" {
+			if u := n.Updating; u != nil {
+				u.Error, u.committed = "the host service says: "+why, false
+			}
+			m.tr.Event(trace.Warn, "hyperv-host.update-failed", fmt.Sprintf("the Hyper-V host service on %s could not update itself to %s: %s; the old service goes on, and its readers are started again", n.Name, clean(in.Version, 40, false), why), f)
+			m.save()
+			return map[string]interface{}{"ok": true}, nil
+		}
 		if u := n.Updating; u != nil {
 			u.Error = "the agent says: " + why
 		}
-		f["to"], f["reason"] = clean(in.Version, 40, false), why
 		m.tr.Event(trace.Warn, "agent.update-failed", fmt.Sprintf("the agent %s could not update itself to %s: %s", n.Name, clean(in.Version, 40, false), why), f)
 		m.save()
 		return map[string]interface{}{"ok": true}, nil
+	case "update-ready":
+		// A Hyper-V host service has the new program and asks whether it
+		// may stop its readers now (hostupdate.go).
+		return m.hostUpdateReady(n, clean(in.Version, 40, false)), nil
 	}
-	return nil, errors.New("phase: begin | wait | done | uninstall | update-failed")
+	return nil, errors.New("phase: begin | wait | done | uninstall | update-failed | update-ready")
 }
 
 func secsOr(s *int) string {

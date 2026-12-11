@@ -70,7 +70,25 @@ type Session struct {
 	diffs  map[string]string // slot -> the differencing file the checkpoint gave the disk
 	// nothing: the pass copied nothing (refused, stopped, failed): its
 	// checkpoint is removed, not kept as a reference point (NothingCopied).
-	nothing  bool
+	nothing bool
+	// unfinished: the pass was paused or stopped part way after it had
+	// compared whole blocks (KeepUnfinished): Close keeps its checkpoint as
+	// a reference point marked unfinished, for the next copy to go on from.
+	unfinished *unfinishedEnd
+	// The answer to a copy that goes on from one that stopped (goOnAnswer).
+	goMu    sync.Mutex
+	goAsked bool
+	goCP    string
+	goExt   map[string][]transfer.Extent
+	goErr   error
+	// What Hyper-V has of this VM's reference points, asked once per pass
+	// (refPointUsable), and the reason found for each point that cannot be
+	// used, by checkpoint.
+	rpMu     sync.Mutex
+	rpAsked  bool
+	rpHave   map[string]bool
+	rpErr    error
+	rpGone   map[string]error
 	disks    []*Disk
 	opened   time.Time
 	once     sync.Once
@@ -766,4 +784,37 @@ func goneDiskText(slot, file, diff, cpID string) string {
 // kept per job, refused tries pushed out the last good copy's (the lab,
 // 2026-12-11: the next copy compared 48 GiB in full). The last good
 // copy's point stays, and the next copy reads what was written since it.
-func (s *Session) NothingCopied() { s.nothing = true }
+func (s *Session) NothingCopied() { s.nothing, s.unfinished = true, nil }
+
+// unfinishedEnd is how a pass that did not finish ended, for its
+// reference point: "paused" or "stopped", and per slot how far it had
+// compared.
+type unfinishedEnd struct {
+	how   string
+	reach map[string]int64
+}
+
+// KeepUnfinished tells the session that its pass was paused by the manager
+// or stopped by a person part way, after it had compared the whole blocks
+// that reach names (transfer.Unfinished.Reach): Close keeps its checkpoint
+// as a reference point marked unfinished, so that the next copy of the
+// same reader can go on from it (AskChangedSince). It is never a good
+// copy's: the reference points of the last good copies stay as they are.
+// how: "paused" or "stopped". A pass that failed, or that had compared
+// nothing, calls NothingCopied instead; so does an empty reach here.
+func (s *Session) KeepUnfinished(how string, reach []transfer.DiskReach) {
+	m := map[string]int64{}
+	for _, r := range reach {
+		if r.Kept > 0 {
+			m[strings.TrimPrefix(r.Name, "Hard disk ")] = r.UpTo
+		}
+	}
+	if len(m) == 0 {
+		s.NothingCopied()
+		return
+	}
+	if how != "paused" {
+		how = "stopped"
+	}
+	s.nothing, s.unfinished = false, &unfinishedEnd{how: how, reach: m}
+}

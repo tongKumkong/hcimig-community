@@ -790,7 +790,7 @@ func (m *Manager) updateView(c *Connection, col *Collector, n *Node) map[string]
 // {"interrupt": true} to go ahead while a copy runs through it.
 func (m *Manager) hCollectorUpdate(w http.ResponseWriter, r *http.Request, c *Connection) {
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "POST")
 		return
 	}
 	var in struct {
@@ -813,6 +813,61 @@ func (m *Manager) hCollectorUpdate(w http.ResponseWriter, r *http.Request, c *Co
 		trace.F{"connection": c.Name, "interrupt": force, "wait": in.Wait, "pending": pending})
 	m.audit(r, "collector.update", c.Name, trace.F{"force": force, "wait": in.Wait, "pending": pending})
 	writeJSON(w, 200, map[string]bool{"ok": true, "pending": pending})
+}
+
+// optionLimit: a number setting of POST /api/options and its bounds.
+type optionLimit struct {
+	v    *int
+	max  int
+	what string
+}
+
+// optionCeilings: the ceilings, in the order hOptions hands them over.
+var optionCeilings = []optionLimit{{nil, 1000, "copies at once writing to one datastore"},
+	{nil, 1000, "copies at once read at one other site"},
+	{nil, 10000, "copies at once in all"},
+	{nil, 100, "new VMs created at once on one destination"},
+	{nil, 500, "readers a batch add starts at once"},
+	{nil, 100, "hand-overs to SCP at once"},
+	{nil, 3650, "days before a finished machine is archived"}}
+
+// optionFloors: the room kept free on a source datastore.
+var optionFloors = []optionLimit{{nil, spaceguard.MaxSharePct, "per cent of a source datastore kept free while a snapshot is held"},
+	{nil, spaceguard.MaxAmountGiB, "GiB kept free on a source datastore while a snapshot is held"}}
+
+// checkOptionsIn: every field of POST /api/options that can be refused, in
+// the order they were refused before: nil when all of them can be applied.
+func checkOptionsIn(record map[string]string, perHost, perHostMax, tell *int, tz *string, ceilings, floors []*int) error {
+	if len(record) > 0 {
+		if err := checkRecordModes(record); err != nil {
+			return err
+		}
+	}
+	if perHost != nil && (*perHost < 0 || *perHost > 16) {
+		return errors.New("copies at the same time from one host: a number from 1 to 16, or 0 to let the manager find it")
+	}
+	if perHostMax != nil && (*perHostMax < 0 || *perHostMax > 16) {
+		return errors.New("the most copies at the same time from one host the manager goes to by itself: a number from 1 to 16, or 0 for the default (4)")
+	}
+	for i, v := range ceilings {
+		if c := optionCeilings[i]; v != nil && (*v < 0 || *v > c.max) {
+			return fmt.Errorf("the most %s: a number from 1 to %d, or 0 for the default", c.what, c.max)
+		}
+	}
+	for i, v := range floors {
+		if c := optionFloors[i]; v != nil && (*v < 0 || *v > c.max) {
+			return fmt.Errorf("the %s: a number from 1 to %d, or 0 for the default", c.what, c.max)
+		}
+	}
+	if tell != nil && (*tell < 0 || *tell > 24*60) {
+		return errors.New("check_tell_minutes: 0 (by how long this destination's new VMs take) to 1440")
+	}
+	if tz != nil {
+		if t := strings.TrimSpace(*tz); t != "" && zoneOf(t) == nil {
+			return fmt.Errorf("time_zone: a zone name such as Asia/Bangkok, an offset such as +07:00, or empty for the zone of whoever asks (not %q)", t)
+		}
+	}
+	return nil
 }
 
 // hOptions: GET /api/options, POST {"collector_auto_update": bool}.
@@ -866,6 +921,14 @@ func (m *Manager) hOptions(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			m.auditAs(r, "settings.change", "", trace.F{"set": set})
+		}
+		// Every field is checked before any is applied: a refused request
+		// changes nothing.
+		if err := checkOptionsIn(in.ChangeRecord, in.CopiesPerHost, in.CopiesPerHostMax, in.CheckTellMinutes, in.TimeZone,
+			[]*int{in.CopiesPerDatastoreMax, in.CopiesPerSiteMax, in.CopiesTotalMax, in.CreatesPerDestinationMax, in.BatchParallelMax, in.HandoverParallelMax, in.ArchiveAfterDays},
+			[]*int{in.SourceFreePct, in.SourceFreeGiB}); err != nil {
+			fail(w, 400, err)
+			return
 		}
 		if in.AgentAutoUpdate != nil {
 			m.mu.Lock()
@@ -948,49 +1011,29 @@ func (m *Manager) hOptions(w http.ResponseWriter, r *http.Request) {
 			m.mu.Unlock()
 			m.tr.Event(trace.Info, "api", fmt.Sprintf("the most copies at once from one host the manager goes to by itself set to %d", m.paceCeil()), trace.F{"copies_per_host_max": *in.CopiesPerHostMax})
 		}
-		for _, c := range []struct {
-			v    *int
-			to   *int
-			max  int
-			what string
-		}{{in.CopiesPerDatastoreMax, &m.Options.CopiesPerDatastoreMax, 1000, "copies at once writing to one datastore"},
-			{in.CopiesPerSiteMax, &m.Options.CopiesPerSiteMax, 1000, "copies at once read at one other site"},
-			{in.CopiesTotalMax, &m.Options.CopiesTotalMax, 10000, "copies at once in all"},
-			{in.CreatesPerDestinationMax, &m.Options.CreatesPerDestinationMax, 100, "new VMs created at once on one destination"},
-			{in.BatchParallelMax, &m.Options.BatchParallelMax, 500, "readers a batch add starts at once"},
-			{in.HandoverParallelMax, &m.Options.HandoverParallelMax, 100, "hand-overs to SCP at once"},
-			{in.ArchiveAfterDays, &m.Options.ArchiveAfterDays, 3650, "days before a finished machine is archived"}} {
+		for i, to := range []*int{&m.Options.CopiesPerDatastoreMax, &m.Options.CopiesPerSiteMax, &m.Options.CopiesTotalMax,
+			&m.Options.CreatesPerDestinationMax, &m.Options.BatchParallelMax, &m.Options.HandoverParallelMax, &m.Options.ArchiveAfterDays} {
+			c := optionCeilings[i]
+			c.v = []*int{in.CopiesPerDatastoreMax, in.CopiesPerSiteMax, in.CopiesTotalMax, in.CreatesPerDestinationMax, in.BatchParallelMax, in.HandoverParallelMax, in.ArchiveAfterDays}[i]
 			if c.v == nil {
 				continue
 			}
-			if *c.v < 0 || *c.v > c.max {
-				fail(w, 400, fmt.Errorf("the most %s: a number from 1 to %d, or 0 for the default", c.what, c.max))
-				return
-			}
 			m.mu.Lock()
-			*c.to = *c.v
+			*to = *c.v
 			m.queueTick()
 			m.autoStartTick()
 			m.save()
 			m.mu.Unlock()
 			m.tr.Event(trace.Info, "api", fmt.Sprintf("the most %s set to %d (0 = the default)", c.what, *c.v), trace.F{"what": c.what, "value": *c.v})
 		}
-		for _, c := range []struct {
-			v    *int
-			to   *int
-			max  int
-			what string
-		}{{in.SourceFreePct, &m.Options.SourceFreePct, spaceguard.MaxSharePct, "per cent of a source datastore kept free while a snapshot is held"},
-			{in.SourceFreeGiB, &m.Options.SourceFreeGiB, spaceguard.MaxAmountGiB, "GiB kept free on a source datastore while a snapshot is held"}} {
+		for i, to := range []*int{&m.Options.SourceFreePct, &m.Options.SourceFreeGiB} {
+			c := optionFloors[i]
+			c.v = []*int{in.SourceFreePct, in.SourceFreeGiB}[i]
 			if c.v == nil {
 				continue
 			}
-			if *c.v < 0 || *c.v > c.max {
-				fail(w, 400, fmt.Errorf("the %s: a number from 1 to %d, or 0 for the default", c.what, c.max))
-				return
-			}
 			m.mu.Lock()
-			*c.to = *c.v
+			*to = *c.v
 			m.save()
 			m.mu.Unlock()
 			m.tr.Event(trace.Info, "api", fmt.Sprintf("the %s set to %d (0 = the default); it applies from the next copy that starts", c.what, *c.v), trace.F{"what": c.what, "value": *c.v})
@@ -1061,7 +1104,7 @@ func (m *Manager) hOptions(w http.ResponseWriter, r *http.Request) {
 				trace.F{"keep_signins": *in.KeepSignins})
 		}
 	default:
-		fail(w, 405, errors.New("GET or POST"))
+		wrongMethod(w, "GET or POST")
 		return
 	}
 	m.mu.Lock()

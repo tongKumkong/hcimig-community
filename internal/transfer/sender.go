@@ -90,6 +90,11 @@ const StoppedStep = "the copy was stopped by the operator"
 // after 20m24s" for a planned pause).
 const PausedStep = "the copy was paused by the manager; it goes on later"
 
+// PersonPausedStep is how a step ends that a person's pause of the copy
+// ended: it goes on when it is resumed. An older receiver takes it as a
+// stop (StoppedStep), as it said before.
+const PersonPausedStep = "the copy was paused by the operator; it goes on when it is resumed"
+
 // stopOp: the sender ends the session on purpose (Msg.Error: StoppedStep
 // or PausedStep), so the receiver ends its steps that way instead of as a
 // broken connection. A receiver older than it answers "unexpected message"
@@ -104,6 +109,8 @@ func stopWord(o SendOptions, err error) string {
 		return ""
 	case o.Paused != nil && o.Paused():
 		return PausedStep
+	case o.PersonPaused != nil && o.PersonPaused():
+		return PersonPausedStep
 	}
 	return StoppedStep
 }
@@ -116,6 +123,12 @@ func SayStop(c *proto.Conn, paused bool) error {
 	if paused {
 		why = PausedStep
 	}
+	return SayStopAs(c, why)
+}
+
+// SayStopAs is SayStop with the step's word (StoppedStep, PausedStep or
+// PersonPausedStep).
+func SayStopAs(c *proto.Conn, why string) error {
 	return c.WriteJSON(Msg{Op: stopOp, Error: why})
 }
 
@@ -187,6 +200,9 @@ type SendOptions struct {
 	// Paused (optional), with Stopped: the stop is the manager's pause (it
 	// goes on later), recorded as paused.
 	Paused func() bool
+	// PersonPaused (optional), with Stopped: the stop is a person's pause
+	// (it goes on when it is resumed), recorded as paused by the operator.
+	PersonPaused func() bool
 	// Pass is told to the receiver so its events carry the same number.
 	Pass int
 	// ResumeFinal: this final pass repeats one whose connection broke (see
@@ -833,7 +849,7 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 		}
 	}
 	if whole != "" && resumed {
-		whole += "; the part the stopped copy compared is not read again where it still stands (the line before)"
+		whole += "; the part " + earlierCopy(o.Earlier) + " compared is not read again where it still stands (the line before)"
 	}
 	if whole != "" {
 		o.Trace.Event(trace.Info, "source.changed-areas", "every disk is compared in full this time: "+whole, trace.F{"disks": len(disks)})

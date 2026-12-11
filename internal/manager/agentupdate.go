@@ -25,6 +25,12 @@ type AgentUpdate struct {
 	// Error: why the last try did not end on the new version (the agent's
 	// report, or "it reported in again on <from>").
 	Error string `json:"error,omitempty"`
+	// PutOff: a Hyper-V host service's update waits for what needs the
+	// host (hostupdate.go); committed: the manager told it to stop its
+	// readers and put the new program in place (at committedAt).
+	PutOff      string `json:"put_off,omitempty"`
+	committed   bool
+	committedAt time.Time
 }
 
 const (
@@ -101,6 +107,19 @@ func (m *Manager) agentUpdated(n *Node) {
 	if u == nil {
 		return
 	}
+	if n.Kind == "hyperv-host" {
+		if !m.hostOlder(n) {
+			m.tr.Event(trace.Info, "hyperv-host.updated", fmt.Sprintf("the Hyper-V host service on %s updated itself from %s to %s; its readers are started again", n.Name, u.From, n.Version),
+				trace.F{"node": n.Name, "node_id": n.ID, "from": u.From, "to": n.Version})
+			n.Updating = nil
+			return
+		}
+		if u.committed && u.Error == "" {
+			u.Error = "it reported in again on " + n.Version
+		}
+		u.committed = false
+		return
+	}
 	if !m.agentOlder(n) {
 		m.tr.Event(trace.Info, "agent.updated", fmt.Sprintf("the agent %s updated itself from %s to %s", n.Name, u.From, n.Version),
 			trace.F{"node": n.Name, "node_id": n.ID, "from": u.From, "to": n.Version})
@@ -130,6 +149,12 @@ func agentOlderText(src *Node, mv string) string {
 		// image it was started from (the lab, 2026-12-05: told to run an
 		// install command that refuses that system).
 		return fmt.Sprintf("%s was started from an older hcimig boot image than this manager (%s, the manager %s): the copy runs on it. To bring it up to date, restart the machine from the current source boot ISO; nothing has to be done while this one works", src.Name, src.Version, mv)
+	}
+	if src.Via != "" {
+		// A reader started by a collector or a Hyper-V host service runs
+		// that program: it is brought up to date with it (hostupdate.go,
+		// collectorupdate.go), not on the source machine.
+		return fmt.Sprintf("the reader of %s runs the program of %s, which is older than the manager (%s, the manager %s): the copy runs on it; it comes up to date when %s is updated (by itself when no copy runs through it, or by running its install command again)", src.Name, src.Via, src.Version, mv, src.Via)
 	}
 	return fmt.Sprintf("the agent on %s is older than the manager (%s, the manager %s): the copy runs on it; it updates itself between copies when it runs as the service, otherwise run the install command again on that machine", src.Name, src.Version, mv)
 }

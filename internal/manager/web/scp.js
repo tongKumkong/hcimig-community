@@ -1,5 +1,5 @@
-/* hcimig console: SCP as a destination (docs/api.md H) and the mapping
-   rules (E): the SCP connection and its pools, the target part of every
+/* hcimig console: SCP as a destination (docs/api-reference.md, SCP) and the mapping
+   rules (Mappings): the SCP connection and its pools, the target part of every
    set-up (destination or pool, tenant, group, a network per card, storage
    class, the quota left), the rules page with its dry run, and the
    hand-over on a machine's page. Made by app.js with its kit (K). */

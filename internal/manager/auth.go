@@ -359,7 +359,7 @@ func readAuth(r *http.Request) authReq {
 // hSetup (POST /api/setup {code, password}): first use.
 func (m *Manager) hSetup(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "POST")
 		return
 	}
 	ip := hostOf(r.RemoteAddr)
@@ -402,6 +402,7 @@ func (m *Manager) hSetup(w http.ResponseWriter, r *http.Request) {
 			tooMany(w, d)
 			return
 		}
+		m.auditActor(actorAnonymous, r.RemoteAddr, "console.setup", "admin", "wrong setup code", trace.F{"remote": r.RemoteAddr, "code_replaced": replaced})
 		writeJSON(w, 401, map[string]string{"error": "wrong setup code", "code": "wrong_code"})
 		return
 	}
@@ -421,13 +422,15 @@ func (m *Manager) hSetup(w http.ResponseWriter, r *http.Request) {
 	m.authMu.Unlock()
 	setSessionCookie(w, m.newSession())
 	m.tr.Event(trace.Info, "api", "console password set (first use) from "+r.RemoteAddr, trace.F{"remote": r.RemoteAddr})
+	// The first set-up is in the audit record (never the password or the code).
+	m.auditResult(r, "console.setup", "admin", "", trace.F{"remote": r.RemoteAddr})
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
 // hLogin (POST /api/login {password} or {token}).
 func (m *Manager) hLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "POST")
 		return
 	}
 	ip := hostOf(r.RemoteAddr)
@@ -481,7 +484,7 @@ func (m *Manager) hLogin(w http.ResponseWriter, r *http.Request) {
 // hLogout (POST /api/logout) ends this browser's session on the manager.
 func (m *Manager) hLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "POST")
 		return
 	}
 	if id := sessionOf(r); id != "" {
@@ -500,7 +503,7 @@ func (m *Manager) hLogout(w http.ResponseWriter, r *http.Request) {
 // other browser is signed out.
 func (m *Manager) hPassword(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "POST")
 		return
 	}
 	ip := hostOf(r.RemoteAddr)

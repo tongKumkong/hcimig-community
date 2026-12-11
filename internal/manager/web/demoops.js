@@ -13,7 +13,7 @@
   function vals(o) { return Object.keys(o).map(function (k) { return o[k]; }); }
   var H = 3600000, D = 24 * H;
   // The calls this demo knows, as an up-to-date manager would list them.
-  // GET /api/capabilities, as docs/api.md lists them (round 5).
+  // GET /api/capabilities, as docs/api.md lists them.
   var FEATURES = ['after-check', 'notifications', 'hooks', 'accounts', 'accounts.sessions', 'archive', 'backup', 'batch', 'batch.selects', 'capabilities', 'machines.half-made', 'scp.deep-check', 'settings.virtio', 'destinations.rename', 'act.remove-with-vm', 'nodes.forget-stops-reader', 'collector.where', 'scp.route-policy-image', 'machines.no-tools', 'connections.server-name',
     'connections.tree', 'connections.tree.folder', 'connections.vms', 'jobs.target', 'jobs.time-zone',
     'machines', 'machines.act', 'machines.act.operations', 'machines.apply-rules', 'machines.pipeline', 'machines.plan', 'manager.new-vm-key', 'options.ceilings', 'options.source-free', 'manager.network',
@@ -131,7 +131,7 @@
       delete w.hold; this._rowsClean = false; this.changed();
       return { ok: true };
     }
-    else throw fail('unknown action "' + action + '"');
+    else throw fail('there is no call /api/waves/' + w.name + '/' + action, 404);
     this._rowsClean = false; this.changed();
     return { action: action, wave: w.name, done: done, refused: refused };
   };
@@ -495,7 +495,7 @@
       }
       if (method !== 'POST') throw fail('GET or POST', 405);
       check(body);
-      if (G[body.name]) throw fail('application group ' + body.name + ' exists already');
+      if (G[body.name]) throw fail('there is already an application group called "' + body.name + '"', 409);
       G[body.name] = { name: body.name, note: String(body.note || ''), account: this.limited() ? this.session.name : '', tier_wait_seconds: +body.tier_wait_seconds || 0, hold_after_minutes: +body.hold_after_minutes || 0,
         cutover_plan: null, plan_wait: '', plan_missed: null, created: iso(Date.now()) };
       this.changed();
@@ -530,7 +530,7 @@
     switch (action) {
       case 'rename':
         if (!GROUP_NAME.test(String(body.to || ''))) throw fail('an application group needs a name of letters, digits, . _ - (at most 64, no spaces)');
-        if (G[body.to]) throw fail('application group ' + body.to + ' exists already');
+        if (G[body.to]) throw fail('there is already an application group called "' + body.to + '"', 409);
         if (active) throw fail('application group ' + name + ' is being cut over: it cannot be renamed now');
         var moved = this.groupJobs(name);
         moved.forEach(function (j) { j.app_group = body.to; });
@@ -751,7 +751,7 @@
     if (p === '/api/audit' && method === 'GET') {
       this.auditSeed();
       var lim3 = Math.min(1000, +q.limit || 200);
-      // Filters and pages as docs/api.md (round 5): actor, action_prefix, since, until, before.
+      // Filters and pages as docs/api.md (GET /api/audit): actor, action_prefix, since, until, before.
       var got = this.audit.filter(function (x) {
         return (!q.target || x.target === q.target) && (!q.action || x.action === q.action) && (!q.actor || x.actor === q.actor) &&
           (!q.action_prefix || x.action.indexOf(q.action_prefix) === 0) && (!q.since || x.at >= q.since) && (!q.until || x.at <= q.until) && (!q.before || x.at < q.before);
@@ -892,7 +892,7 @@
   W.actOne = function (j, a, arg) {
     if (a === 'set-wave') {
       if (arg && !(this.waves || {})[arg]) throw fail('no such wave: ' + arg);
-      if (arg && this.session && !this.mayWave(arg)) throw fail('your account ' + this.session.name + ' may not use wave ' + arg);
+      if (arg && this.session && !this.mayWave(arg)) throw fail('your account ' + this.session.name + ' may not use wave ' + arg, 403);
       if (j.state === 'done') throw fail('the cutover is over');
       if (!arg && j.wave) delete j.cutover_plan; // out of its wave: the plan made for that night goes too
       j.wave = arg || ''; this._rowsClean = false; return;

@@ -3,11 +3,13 @@ package hyperv
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"hcimig/internal/compat"
+	"hcimig/internal/transfer"
 )
 
 // scriptSelfCheck reports what the host agent needs: the Windows and
@@ -25,7 +27,9 @@ $r.elevated=[bool]$p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administr
 $r.hv_admin=$false; try { $r.hv_admin=[bool]$p.IsInRole((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-578'))) } catch {}
 $r.checkpoint_cmd=[bool](Get-Command Checkpoint-VM -ErrorAction SilentlyContinue)
 $paths = @()
-try { $vms=@(Get-VM); $r.vms=$vms.Count; foreach($v in $vms){ if($v.SnapshotFileLocation){ $paths += [string]$v.SnapshotFileLocation } } } catch { $r.vms_error=[string]$_.Exception.Message }
+$names = @{}
+try { $vms=@(Get-VM); $r.vms=$vms.Count; foreach($v in $vms){ $names[([string]$v.Id).ToUpper()] = [string]$v.Name; if($v.SnapshotFileLocation){ $paths += [string]$v.SnapshotFileLocation } } } catch { $r.vms_error=[string]$_.Exception.Message }
+try { $r.refpoints = @(Get-WmiObject -Namespace 'root\virtualization\v2' -Class Msvm_VirtualSystemReferencePoint | Where-Object { [string]$_.ElementName -like 'hcimig-*' } | ForEach-Object { @{ id=[string]$_.InstanceID; name=[string]$_.ElementName; vm=[string]$_.VirtualSystemIdentifier; vm_name=[string]$names[([string]$_.VirtualSystemIdentifier).ToUpper()] } }); $r.refpoints_asked=$true } catch { $r.refpoints_error=[string]$_.Exception.Message }
 try { $paths += [string](Get-VMHost).VirtualHardDiskPath } catch {}
 $sp = @(); $seen = @{}
 foreach($x in $paths){
@@ -55,6 +59,16 @@ type psSelf struct {
 		Free  num    `json:"free"`
 		Error string `json:"error"`
 	}] `json:"space"`
+	// The reference points Hyper-V has whose name starts with hcimig-
+	// (refpoints_asked: the list was read; refpoints_error: why not).
+	RefPoints list[struct {
+		ID     string `json:"id"`
+		Name   string `json:"name"`
+		VM     string `json:"vm"`
+		VMName string `json:"vm_name"`
+	}] `json:"refpoints"`
+	RefPointsAsked flag   `json:"refpoints_asked"`
+	RefPointsError string `json:"refpoints_error"`
 }
 
 // SelfCheck checks, read-only, what the host agent needs on this Hyper-V
@@ -197,28 +211,121 @@ func (c *Client) SelfCheck(ctx context.Context, target string) *compat.Report {
 			ck.Status, ck.Detail = compat.Warn, "the record of reference points cannot be read: "+err.Error()
 			return nil
 		}
+		// Hyper-V's own list: points with hcimig's mark that the record
+		// does not hold (left over from an earlier copy or job).
+		var leftLine, leftFix string
+		if s != nil && bool(s.RefPointsAsked) {
+			var hv []hvRefPoint
+			for _, x := range s.RefPoints {
+				hv = append(hv, hvRefPoint{ID: x.ID, Name: x.Name, VM: x.VM, VMName: x.VMName})
+			}
+			if lo, lerr := c.leftOversOf(hv); lerr == nil && len(lo) > 0 {
+				leftLine = leftOverWords(lo)
+				leftFix = "remove them now with: hcimig ctl check <this host's connection> --remove-left-over (only reference points named by hcimig are removed; those of other products stay), or they go when hcimig is removed from this host"
+			}
+		} else if s != nil && s.RefPointsError != "" {
+			leftLine = "Hyper-V could not be asked for reference points left over from an earlier copy or job: " + s.RefPointsError
+		}
 		if len(rps) == 0 {
 			ck.Detail = "none"
+			if leftLine != "" {
+				ck.Status, ck.Detail, ck.Fix = compat.Warn, "none kept. "+leftLine, leftFix
+			}
 			return nil
 		}
-		var parts []string
+		var parts, unParts []string
 		old := false
 		for _, p := range rps {
 			n := p.VMName
 			if n == "" {
 				n = p.VM
 			}
-			parts = append(parts, fmt.Sprintf("%s (job %s, %s)", n, p.Job, p.Made.Format("2006-01-02 15:04")))
+			if p.Unfinished != "" {
+				var reach []string
+				slots := make([]string, 0, len(p.Reach))
+				for s := range p.Reach {
+					slots = append(slots, s)
+				}
+				sort.Strings(slots)
+				for _, s := range slots {
+					reach = append(reach, fmt.Sprintf("disk %s up to %s", s, transfer.Human(p.Reach[s])))
+				}
+				unParts = append(unParts, fmt.Sprintf("%s (job %s, %s, a copy %s part way; compared %s)", n, p.Job, p.Made.Format("2006-01-02 15:04"), p.Unfinished, strings.Join(reach, ", ")))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s (job %s, %s)", n, p.Job, p.Made.Format("2006-01-02 15:04")))
+			}
 			old = old || time.Since(p.Made) > refPointOld
 		}
-		ck.Detail = fmt.Sprintf("%d kept so that the next copy reads only what was written: %s", len(rps), strings.Join(parts, "; "))
+		var said []string
+		if len(parts) > 0 {
+			said = append(said, fmt.Sprintf("%d kept so that the next copy reads only what was written: %s", len(parts), strings.Join(parts, "; ")))
+		}
+		if len(unParts) > 0 {
+			said = append(said, fmt.Sprintf("%d of a copy that was paused or stopped part way, kept so that the next copy goes on from it (not a good copy: the next good copy removes it): %s", len(unParts), strings.Join(unParts, "; ")))
+		}
+		if leftLine != "" {
+			said = append(said, leftLine)
+		}
+		ck.Detail = strings.Join(said, ". ")
+		var fixes []string
 		if old {
+			fixes = append(fixes, "a reference point older than 14 days may be left behind: delete the job in the console (its reference points go with it) or remove hcimig from this host")
+		}
+		if leftFix != "" {
+			fixes = append(fixes, "for those left over: "+leftFix)
+		}
+		if old || leftLine != "" {
 			ck.Status = compat.Warn
-			ck.Fix = "a reference point older than 14 days may be left behind: delete the job in the console (its reference points go with it) or remove hcimig from this host"
+			ck.Fix = strings.Join(fixes, "; ")
 		}
 		return nil
 	})
 	return rn.Done()
+}
+
+// leftOverWords: "left over from an earlier copy or job: 3 reference points
+// on VM a (jobs x, y), 1 on VM b (job z), not in hcimig's record".
+func leftOverWords(lo []LeftOver) string {
+	type vmLeft struct {
+		n    int
+		jobs []string
+	}
+	by := map[string]*vmLeft{}
+	var order []string
+	for _, p := range lo {
+		n := p.VMName
+		if n == "" {
+			n = p.VM
+		}
+		v := by[n]
+		if v == nil {
+			v = &vmLeft{}
+			by[n] = v
+			order = append(order, n)
+		}
+		v.n++
+		seen := false
+		for _, j := range v.jobs {
+			seen = seen || j == p.Job
+		}
+		if !seen {
+			v.jobs = append(v.jobs, p.Job)
+		}
+	}
+	var parts []string
+	for i, n := range order {
+		v := by[n]
+		what := fmt.Sprint(v.n)
+		if i == 0 {
+			what += map[bool]string{true: " reference point", false: " reference points"}[v.n == 1]
+		}
+		jw := "job"
+		if len(v.jobs) > 1 {
+			jw = "jobs"
+		}
+		parts = append(parts, fmt.Sprintf("%s on VM %s (%s %s)", what, n, jw, strings.Join(v.jobs, ", ")))
+	}
+	return "left over from an earlier copy or job: " + strings.Join(parts, ", ") + ", not in hcimig's record"
 }
 
 // refPointOld: a reference point this old is listed as possibly left behind.

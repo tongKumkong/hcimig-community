@@ -237,6 +237,20 @@ func (m *Manager) listedPower(conn, ref string) string {
 	return ""
 }
 
+// listedPowerAt: listedPower and when that listing was taken.
+func (m *Manager) listedPowerAt(conn, ref string) (string, time.Time) {
+	m.lists.mu.Lock()
+	defer m.lists.mu.Unlock()
+	l := m.lists.m[conn]
+	if l == nil {
+		return "", time.Time{}
+	}
+	if i, ok := l.byRef[ref]; ok {
+		return l.Rows[i].Power, l.At
+	}
+	return "", time.Time{}
+}
+
 // refreshOrigins brings the origin of every source node and job of conn up
 // to date after a listing. A source no longer listed keeps what was last
 // seen, marked Gone. m.mu held.

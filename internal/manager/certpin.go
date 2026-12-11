@@ -274,7 +274,7 @@ func certView(c *Connection, cv map[string]interface{}) {
 // one. It must be the one the card shows (no blind accept).
 func (m *Manager) hCertificate(w http.ResponseWriter, r *http.Request, c *Connection) {
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "POST")
 		return
 	}
 	var in struct {

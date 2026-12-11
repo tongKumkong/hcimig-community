@@ -1,5 +1,5 @@
-/* hcimig console: the demo's answers for mapping rules (docs/api.md E)
-   and SCP as a destination (H). Names and addresses are invented. */
+/* hcimig console: the demo's answers for mapping rules (docs/api-reference.md, Mappings)
+   and SCP as a destination (SCP). Names and addresses are invented. */
 (function (root) {
   'use strict';
   var HC = root.HC, W = HC.demo.World.prototype;

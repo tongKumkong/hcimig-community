@@ -1,4 +1,4 @@
-/* hcimig console: planning from a list (docs/api.md, "Planning from a
+/* hcimig console: planning from a list (docs/api-reference.md, "Plans from a
    list"). The list a customer already has (an RVTools export, a CSV) is
    read by the manager; this page shows what the list alone says, and, once
    a connection exists, matches its rows to the connection's VMs, previews

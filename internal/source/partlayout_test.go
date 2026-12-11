@@ -146,11 +146,11 @@ func TestPartTableMBRWithLogical(t *testing.T) {
 		binary.LittleEndian.PutUint32(e[8:], start)
 		binary.LittleEndian.PutUint32(e[12:], n)
 	}
-	put(mbr[446:], 0x07, 2048, 1024)  // C:
-	put(mbr[462:], 0x0f, 4096, 2048)  // extended
+	put(mbr[446:], 0x07, 2048, 1024) // C:
+	put(mbr[462:], 0x0f, 4096, 2048) // extended
 	ebr1 := img[4096*512:]
 	ebr1[510], ebr1[511] = 0x55, 0xaa
-	put(ebr1[446:], 0x07, 63, 500)  // logical 1 at 4096+63
+	put(ebr1[446:], 0x07, 63, 500)   // logical 1 at 4096+63
 	put(ebr1[462:], 0x05, 1024, 600) // next table at 4096+1024
 	ebr2 := img[(4096+1024)*512:]
 	ebr2[510], ebr2[511] = 0x55, 0xaa

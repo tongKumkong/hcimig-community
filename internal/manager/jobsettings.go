@@ -50,6 +50,34 @@ const settingsByKey = "_by"
 
 // settingsBy adds who asks to a settings order's JSON object (arg as sent
 // is kept when it is not one).
+
+// The bounds of a machine's copy settings, for a new job and a change.
+const (
+	maxLimitMbps   = 100000
+	maxIntervalMin = 43200 // 30 days
+)
+
+var (
+	errLimitMbps   = errors.New("limit_mbps: a whole number of Mbit/s, 0 for no limit")
+	errPath        = errors.New("path: auto, direct or relay")
+	errIntervalMin = fmt.Errorf("interval_min: the minutes between scheduled copies, a whole number from 1 to %d (30 days), or 0 for no scheduled copies", maxIntervalMin)
+)
+
+// checkCopyLimits: a data path ("" is auto), a speed limit and a copy
+// interval a job can work with.
+func checkCopyLimits(path string, limitMbps, intervalMin int) error {
+	if path != "" && path != "auto" && path != "direct" && path != "relay" {
+		return errPath
+	}
+	if limitMbps < 0 || limitMbps > maxLimitMbps {
+		return errLimitMbps
+	}
+	if intervalMin < 0 || intervalMin > maxIntervalMin {
+		return errIntervalMin
+	}
+	return nil
+}
+
 func settingsBy(arg, by string) string {
 	var in map[string]json.RawMessage
 	if json.Unmarshal([]byte(arg), &in) != nil || in == nil {
@@ -109,8 +137,8 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 	}
 	if raw, ok := in["limit_mbps"]; ok {
 		var v int
-		if err := json.Unmarshal(raw, &v); err != nil || v < 0 || v > 100000 {
-			return errors.New("limit_mbps: a whole number of Mbit/s, 0 for no limit")
+		if err := json.Unmarshal(raw, &v); err != nil || v < 0 || v > maxLimitMbps {
+			return errLimitMbps
 		}
 		if v != nj.LimitMbps {
 			nj.LimitMbps = v
@@ -126,7 +154,7 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 		var v string
 		json.Unmarshal(raw, &v)
 		if v != "auto" && v != "direct" && v != "relay" {
-			return errors.New("path: auto, direct or relay")
+			return errPath
 		}
 		if v != nj.Path {
 			nj.Path = v

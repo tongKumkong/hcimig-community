@@ -57,6 +57,20 @@ func earlierWords(e *EarlierPass, at time.Time) string {
 	return how + " at " + at.UTC().Format("15:04:05 MST")
 }
 
+// earlierCopy: "the paused copy", "the stopped copy", "the copy that broke
+// off": the same word as the line of goOn before it (the lab, release 146:
+// "the copy paused at ..." followed by "the part the stopped copy compared").
+func earlierCopy(e *EarlierPass) string {
+	how := "stopped"
+	if e != nil && e.How != "" {
+		how = e.How
+	}
+	if strings.Contains(how, " ") {
+		return "the copy that " + how
+	}
+	return "the " + how + " copy"
+}
+
 type Unfinished struct {
 	seen    *Seen
 	disks   []DiskRef
@@ -96,6 +110,52 @@ func (u *Unfinished) Bytes() int64 {
 		return 0
 	}
 	return u.seen.blocks() * int64(u.seen.bs)
+}
+
+// DiskReach is how far an unfinished pass got on one disk: the end of the
+// last whole block it read and kept (UpTo, bytes from the start) and how
+// much it kept in all (Kept). For a record on the source's side (a Hyper-V
+// reference point kept for going on); the next pass goes by the blocks
+// themselves, not by these figures.
+type DiskReach struct {
+	Name string
+	UpTo int64
+	Kept int64
+}
+
+// Reach says, per disk with at least one kept block, how far the pass got.
+// nil when it kept nothing.
+func (u *Unfinished) Reach() []DiskReach {
+	if u == nil {
+		return nil
+	}
+	s := u.seen
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []DiskReach
+	for i, ref := range u.disks {
+		d := s.disks[i]
+		if d == nil {
+			continue
+		}
+		var n, last int64 = 0, -1
+		for w, bitsW := range d.have {
+			if bitsW == 0 {
+				continue
+			}
+			n += int64(bits.OnesCount64(bitsW))
+			last = int64(w)*64 + int64(63-bits.LeadingZeros64(bitsW))
+		}
+		if n == 0 {
+			continue
+		}
+		up := (last + 1) * int64(s.bs)
+		if up > ref.Size {
+			up = ref.Size
+		}
+		out = append(out, DiskReach{Name: ref.Name, UpTo: up, Kept: n * int64(s.bs)})
+	}
+	return out
 }
 
 // blocks counts the remembered blocks.

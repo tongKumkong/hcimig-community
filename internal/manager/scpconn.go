@@ -1,7 +1,7 @@
 package manager
 
 // The SCP connection kind, the cache of what SCP holds, and the pickers'
-// calls (docs/api.md, H).
+// calls (docs/api-reference.md, "SCP").
 
 import (
 	"context"
@@ -924,7 +924,14 @@ func (m *Manager) hSCP(w http.ResponseWriter, r *http.Request, c *Connection, su
 		m.audit(r, "scp.link", c.Name, trace.F{"pool": az, "hci_connection": in.HCI})
 		writeJSON(w, 200, map[string]interface{}{"pool": az, "hci_connection": in.HCI})
 	default:
-		fail(w, 404, errors.New("GET .../scp, .../scp/tenants, .../scp/place; PUT .../scp/pools/<az>"))
+		switch {
+		case sub == "scp" || sub == "scp/tenants" || sub == "scp/place":
+			wrongMethod(w, "GET")
+		case strings.HasPrefix(sub, "scp/pools/") && !strings.Contains(strings.TrimPrefix(sub, "scp/pools/"), "/"):
+			wrongMethod(w, "PUT")
+		default:
+			noSuchCall(w, r, "an SCP connection has GET .../scp, .../scp/tenants and .../scp/place, and PUT .../scp/pools/{az}")
+		}
 	}
 }
 
@@ -1133,7 +1140,7 @@ func (m *Manager) scpRouteRead(conn, pool string) (*scpRouteChoices, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	out := &scpRouteChoices{Pool: p.ID, PoolName: p.Name, Datastores: []scpRouteStore{}, Networks: []scpRouteItem{}, Groups: []scpRouteItem{}}
+	out := &scpRouteChoices{Pool: p.ID, PoolName: p.Name, Datastores: []scpRouteStore{}, Networks: []scpRouteItem{}, Groups: []scpRouteItem{}, Existing: []string{}}
 	var errs [3]error
 	var ds []scp.Datastore
 	var sw []scp.Switch
@@ -1216,7 +1223,7 @@ func (m *Manager) scpRouteRead(conn, pool string) (*scpRouteChoices, error) {
 // destination of the pool (its datastore and the network the copy uses).
 func (m *Manager) hSCPRoute(w http.ResponseWriter, r *http.Request, c *Connection, pool string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		fail(w, 405, errors.New("GET or POST"))
+		wrongMethod(w, "GET or POST")
 		return
 	}
 	var in struct {
@@ -1328,7 +1335,7 @@ func (m *Manager) hSCPRoute(w http.ResponseWriter, r *http.Request, c *Connectio
 	m.mu.Lock()
 	if old := m.Dests[name]; old != nil && !(old.Driver == "scp" && old.Params["connection"] == c.Name && old.Params["pool"] == ch.Pool) {
 		m.mu.Unlock()
-		fail(w, 400, fmt.Errorf("there is a destination called %s already: give this one another name", name))
+		fail(w, 409, fmt.Errorf("there is a destination called %s already: give this one another name", name)) // as a rename to a name in use
 		return
 	}
 	m.Dests[name] = &Destination{Name: name, Driver: "scp", Params: params}

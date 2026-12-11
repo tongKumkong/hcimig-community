@@ -1,7 +1,6 @@
 package manager
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -211,7 +210,7 @@ func (m *Manager) runOp(op *ActOp, action, arg string, todo []*machineRow, ar *h
 // hActOp is GET /api/machines/act/{id}: an operation's progress.
 func (m *Manager) hActOp(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		fail(w, 405, errors.New("GET"))
+		wrongMethod(w, "GET")
 		return
 	}
 	id := strings.TrimPrefix(r.URL.Path, "/api/machines/act/")

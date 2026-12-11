@@ -167,7 +167,7 @@ func (m *Manager) stateSum() [32]byte {
 // change, "heartbeat" every heartbeatEvery.
 func (m *Manager) hEvents(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		fail(w, 405, errors.New("GET"))
+		wrongMethod(w, "GET")
 		return
 	}
 	fl, ok := w.(http.Flusher)

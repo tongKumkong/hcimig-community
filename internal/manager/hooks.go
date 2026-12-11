@@ -232,8 +232,8 @@ func (c *hookCall) agreed(res outResult) bool {
 	return res.ok() || res.Status == 0 && c.onSilent == "go"
 }
 
-// HookBody is the JSON document a hook gets (docs/api.md, "Cutover
-// hooks"). Fields are only ever added.
+// HookBody is the JSON document a hook gets (docs/api.md,
+// "Hooks"). Fields are only ever added.
 type HookBody struct {
 	Version int       `json:"version"`
 	Point   string    `json:"point"`
@@ -410,7 +410,7 @@ func (m *Manager) hookHeldState(j *Job) {
 		}
 	}
 	j.State = "failed"
-	j.Detail = "the new VM is ready on its own disk but was not started: the cutover hook before the start " + why + ". " + sentenceStart(heldSrcState(j)) + ". When the hook's side is in order, ask it again; or start the new VM on your own word"
+	j.Detail = "the new VM is ready on its own disk but was not started: the cutover hook before the start " + why + ". " + sentenceStart(m.heldSrcState(j)) + ". When the hook's side is in order, ask it again; or start the new VM on your own word"
 	j.addLog(j.Detail)
 	j.failStep("hook.before-start")
 }
@@ -864,8 +864,14 @@ func (m *Manager) hHooks(w http.ResponseWriter, r *http.Request) {
 		m.auditAs(r, "hooks.test", hookLevelKey(in.Scope, in.Name), trace.F{"point": in.Point, "where": c.where, "status": res.Status, "error": res.Err})
 		writeJSON(w, 200, map[string]interface{}{"ok": res.ok(), "status": res.Status, "answer": res.Answer, "error": res.Err, "took_ms": res.Took.Milliseconds(), "where": c.where, "delivery": res.ID})
 		return
+	case rest == "":
+		wrongMethod(w, "GET, POST or DELETE")
+		return
+	case rest == "test":
+		wrongMethod(w, "POST")
+		return
 	default:
-		fail(w, 405, errors.New("GET, POST or DELETE /api/hooks, POST /api/hooks/test"))
+		noSuchCall(w, r, "hooks have GET, POST and DELETE /api/hooks and POST /api/hooks/test")
 		return
 	}
 	m.mu.Lock()

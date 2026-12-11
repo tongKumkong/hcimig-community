@@ -74,8 +74,31 @@ func LookCommand(command string, logf func(string, ...interface{})) func(tl *tra
 		if err != nil {
 			return nil, fmt.Errorf("%s: %v %s", command, err, firstLine(errb.String()))
 		}
-		return ParseLook(out.Bytes())
+		g, err := ParseLook(out.Bytes())
+		if err == nil && g.Platform == "" {
+			g.Encrypted = encryptedOn(devs)
+		}
+		return g, err
 	}
+}
+
+// encryptedOn: the encrypted volumes on the disks (read only, a few
+// sectors each), "/dev/sda: BitLocker, partition 3; ...", "" for none. A
+// look that recognised no system says so: what the machine runs was not
+// readable, not absent.
+func encryptedOn(devs []string) string {
+	var out []string
+	for _, d := range devs {
+		f, err := os.Open(d)
+		if err != nil {
+			continue
+		}
+		if e := inventory.ProbeEncrypted(f, 512); e != "" {
+			out = append(out, d+": "+e)
+		}
+		f.Close()
+	}
+	return strings.Join(out, "; ")
 }
 
 // ParseLook reads what probe-guest printed: one line of JSON. What it
@@ -90,6 +113,7 @@ func ParseLook(b []byte) (*inventory.GuestLook, error) {
 		return nil, fmt.Errorf("the look's answer cannot be read: %v", err)
 	}
 	g.Hostname, g.OS, g.Platform = cleanText(g.Hostname, 63), cleanText(g.OS, 80), cleanText(g.Platform, 16)
+	g.Encrypted = "" // said by this side only (encryptedOn)
 	if f := g.Facts; f != nil {
 		f.ProductType = cleanText(f.ProductType, 16)
 		f.Services, f.Units, f.Procs = cleanNames(f.Services, inventory.InterestingService), cleanNames(f.Units, inventory.InterestingUnit), nil

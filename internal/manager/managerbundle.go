@@ -156,7 +156,7 @@ func (m *Manager) addMachineTrails(tmp string, since time.Time) ([]string, error
 
 func (m *Manager) hManagerBundle(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		fail(w, 405, fmt.Errorf("GET"))
+		wrongMethod(w, "GET")
 		return
 	}
 	tmp, err := os.MkdirTemp(m.store.dir, ".mbundle-")

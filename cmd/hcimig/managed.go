@@ -364,6 +364,7 @@ func managedAgent(a *agentFlags, src *passSource) {
 		for attempt := 1; ; attempt++ {
 			m, err := src.inventory()
 			if err == nil {
+				src.withSeen(m)
 				m.AgentInfo = "hcimig " + Version
 				agentKernel = m.Kernel
 				var disks []string
@@ -427,6 +428,7 @@ func managedAgent(a *agentFlags, src *passSource) {
 			take: func() (*inventory.Machine, error) {
 				m, err := src.inventory()
 				if err == nil {
+					src.withSeen(m)
 					m.AgentInfo = "hcimig " + Version
 				}
 				return m, err
@@ -489,6 +491,7 @@ func managedAgent(a *agentFlags, src *passSource) {
 				}
 				rep := manager.Report{Job: cmd.Job, Done: true, Result: res, Pass: cmd.Pass}
 				rep.Paused = err == nil && pauseIsKept(cmd.Job)
+				src.powerReport(&rep)
 				if n := src.shadow; n != nil {
 					// How a Windows machine's volumes were held for this copy.
 					rep.Shadow = &manager.ShadowNote{Mode: n.Mode, Volumes: n.Volumes, Apart: n.Apart, Writers: n.Writers, Failed: n.Failed, Why: n.Why, Live: n.Live}
@@ -525,6 +528,12 @@ func managedAgent(a *agentFlags, src *passSource) {
 					st.running = false
 				}
 				st.mu.Unlock()
+				if src.encNews.Swap(false) && c.inv != nil {
+					// The copy found encrypted volumes the look at the VM
+					// cannot see: the next poll carries the inventory with
+					// them (sources.go, withSeen).
+					c.inv.now()
+				}
 				// Keep trying for about an hour: over a WAN the manager may be
 				// out of reach for a while, and the result must not be lost.
 				b := &backoff{min: 2 * time.Second, max: time.Minute}
@@ -712,14 +721,23 @@ func abortPass(c *mgrClient, st *agentBusy, cmd manager.Command) {
 		report(manager.Report{Job: cmd.Job, Pass: cmd.Pass, Done: true, Stopped: true, Error: errStopped.Error() + " (no copy was running on the source)"})
 		return
 	}
-	ok, why := ctl.abortWhy(cmd.Paused)
+	ok, why := ctl.abortFor(cmd.Paused, cmd.PersonPause)
 	if !ok {
 		lt.Event(trace.Info, "pass.stop", "stop refused: "+why, nil)
 		report(manager.Report{Job: cmd.Job, Pass: ctl.pass, StopRefused: why})
 		return
 	}
-	logf("the manager asked to stop the running copy; ending it and releasing the source")
-	lt.Event(trace.Info, "pass.stop", "stop asked by the manager: closing the data connection; the source is released as at a normal end", trace.F{"pass": ctl.pass})
+	// A person's pause is said as a pause here too (the lab, release 150:
+	// these two lines still said "stop" beside "pass paused by the operator").
+	verb, asked := "stop", "stop asked by the manager"
+	switch {
+	case cmd.PersonPause:
+		verb, asked = "pause", "pause asked by the operator"
+	case cmd.Paused:
+		verb, asked = "pause", "pause asked by the manager"
+	}
+	logf("the manager asked to %s the running copy; ending it and releasing the source", verb)
+	lt.Event(trace.Info, "pass.stop", asked+": closing the data connection; the source is released as at a normal end", trace.F{"pass": ctl.pass})
 	go func() {
 		how := stopOutcome(ctl, abortGrace, openGrace, func() {
 			lt.Event(trace.Info, "pass.stop", "the source is still being opened (a shadow copy, snapshot or checkpoint is being made, and that cannot be interrupted): the copy ends and releases it as soon as that returns; "+
@@ -926,6 +944,16 @@ func startSourceAgain(st *agentBusy, src *passSource, cmd manager.Command) error
 	// be reported as running and go off after.
 	srcPower.Lock()
 	defer srcPower.Unlock()
+	// A source somebody started outside hcimig meanwhile is not started:
+	// the record must not say it was (the lab, release 148: "started the
+	// source VM again" of a VM that had run for 90 minutes). was_running
+	// tells the manager; a reader that cannot tell starts it as before.
+	if src.isOff != nil {
+		if off, err := src.isOff(); err == nil && !off {
+			sp.Set("was_running", true)
+			return sp.EndMsg(nil, "the source VM was running already (started outside hcimig): nothing was started")
+		}
+	}
 	if src.start == nil {
 		return sp.End(fmt.Errorf("hcimig cannot start a %s source: start the VM on its platform by hand", src.platform))
 	}
@@ -933,6 +961,14 @@ func startSourceAgain(st *agentBusy, src *passSource, cmd manager.Command) error
 		return sp.End(fmt.Errorf("%v: THE SOURCE IS STILL OFF, start it on its platform by hand", err))
 	}
 	return sp.EndMsg(nil, "the source is started again")
+}
+
+// cardsAlreadyOn: the reader's words for a reconnect that found every card
+// hcimig had disconnected connected already (VMware, SCP: "every card hcimig
+// had disconnected is connected already"; Hyper-V: "every adapter hcimig
+// had disconnected is on a virtual switch already").
+func cardsAlreadyOn(did string) bool {
+	return strings.HasPrefix(did, "every ") && strings.Contains(did, " hcimig had disconnected is ") && strings.HasSuffix(did, " already")
 }
 
 // endCopyStillRunning ends a copy of this source that still runs here
@@ -992,6 +1028,9 @@ func reconnectSource(st *agentBusy, src *passSource, cmd manager.Command) error 
 			sp.Infof("%s", did)
 		}
 		return sp.End(fmt.Errorf("%v: THE SOURCE IS STILL OFF THE NETWORK, or partly: connect its network cards on its platform by hand", err))
+	}
+	if cardsAlreadyOn(did) {
+		sp.Set("already_connected", true)
 	}
 	return sp.EndMsg(nil, "the source is on the network again: "+did)
 }
@@ -1125,6 +1164,7 @@ func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Comma
 	fl := *a
 	fl.final, fl.rehash, fl.noComp, fl.limitMbps = cmd.Final, cmd.Rehash, !cmd.Compress, cmd.LimitMbps
 	last := time.Time{}
+	var encSaid atomic.Bool
 	o := fl.sendOptions(func(p transfer.Progress) {
 		if p.Phase == "finalizing" {
 			ctl.markFinalizing() // from here on the pass is not stopped
@@ -1132,7 +1172,17 @@ func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Comma
 		if time.Since(last) > 3*time.Second || p.Phase != "syncing" {
 			last = time.Now()
 			pp := p
-			go c.post("/api/node/report", manager.Report{Job: cmd.Job, Progress: &pp, Pass: cmd.Pass}, nil, false)
+			rep := manager.Report{Job: cmd.Job, Progress: &pp, Pass: cmd.Pass}
+			if !encSaid.Load() {
+				// What the open found encrypted goes with the copy's first
+				// progress: the look at the VM that carries it is taken
+				// only between copies.
+				if e := src.encFound(); e != nil {
+					rep.SourceEncrypted = e
+				}
+				encSaid.Store(true)
+			}
+			go c.post("/api/node/report", rep, nil, false)
 		}
 	})
 	for k, v := range cmd.Options {
@@ -1291,16 +1341,19 @@ func managedReceiver(r *receiverFlags, rc *transfer.Receiver) {
 			// The operator stopped the copy, or the manager paused it (to go
 			// on later): end its session (never while the guest is being
 			// adapted). Blocks already written stay.
-			n, err := srv.DropWhy(cmd.Job, cmd.Paused)
+			n, err := srv.DropFor(cmd.Job, cmd.Paused, cmd.PersonPause)
 			lt := tl().With(cmd.Job, cmd.Pass)
 			who := "the operator stopped the copy"
-			if cmd.Paused {
+			switch {
+			case cmd.Paused:
 				who = "the manager paused the copy (it goes on later)"
+			case cmd.PersonPause:
+				who = "the operator paused the copy (it goes on when it is resumed)"
 			}
 			if err != nil {
 				lt.Event(trace.Info, "pass.stop", "the manager asked to drop the session; not done: "+err.Error(), nil)
 			} else {
-				lt.Event(trace.Info, "pass.stop", fmt.Sprintf("%s: %d connection(s) of this job closed; blocks already written are kept", who, n), trace.F{"closed": n, "paused": cmd.Paused})
+				lt.Event(trace.Info, "pass.stop", fmt.Sprintf("%s: %d connection(s) of this job closed; blocks already written are kept", who, n), trace.F{"closed": n, "paused": cmd.Paused, "person_pause": cmd.PersonPause})
 			}
 		case "adapt":
 			// A test start: this machine is a clone of a migration's new VM.

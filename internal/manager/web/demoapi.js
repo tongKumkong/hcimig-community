@@ -1,5 +1,5 @@
 /* hcimig console: the demo's answers to the manager's list calls
-   (docs/api.md A, B, C1-C3, D1-D3), so every screen can be judged at
+   (docs/api-reference.md, Reference), so every screen can be judged at
    thousands of machines without a manager. Built on the demo world. */
 (function (root) {
   'use strict';

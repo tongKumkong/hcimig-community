@@ -1,6 +1,6 @@
 package manager
 
-// Application groups (docs/api.md, "Application groups"): the machines of
+// Application groups (docs/api-reference.md, "Application groups"): the machines of
 // one business service (a database, its application servers, its web
 // servers) that are cut over together, in an order, or not at all.
 //
@@ -517,7 +517,7 @@ func (m *Manager) renameAppGroup(old, to string) (int, error) {
 	case to == old:
 		return 0, nil
 	case m.AppGroups[to] != nil:
-		return 0, fmt.Errorf("there is already an application group called %q", to)
+		return 0, existsErr{fmt.Errorf("there is already an application group called %q", to)}
 	case g.Cut.active():
 		return 0, fmt.Errorf("application group %s is cutting over: rename it when that is over", old)
 	}
@@ -676,10 +676,19 @@ func (m *Manager) hAppGroups(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]interface{}{"ok": true, "machines": len(js)})
 	case len(parts) == 2 && r.Method == http.MethodPost:
 		m.hAppGroupAction(w, r, parts[0], parts[1])
+	case rest == "":
+		wrongMethod(w, "GET or POST")
+	case len(parts) == 1:
+		wrongMethod(w, "GET, PUT or DELETE")
+	case listHas(appGroupActions, parts[1]):
+		wrongMethod(w, "POST")
 	default:
-		fail(w, 405, errors.New("GET|POST /api/app-groups, GET|PUT|DELETE /api/app-groups/<name>, POST /api/app-groups/<name>/<action>"))
+		noSuchCall(w, r, "an application group's actions are "+andList(appGroupActions))
 	}
 }
+
+// appGroupActions: the actions hAppGroupAction takes.
+var appGroupActions = []string{"rename", "add", "remove", "set-tier", "cutover", "plan", "start-good", "retry", "give-up"}
 
 // hAppGroupAction: rename, add, remove, set-tier (machines); cutover, plan,
 // start-good, retry, give-up (the group's cutover).
@@ -781,7 +790,7 @@ func (m *Manager) hAppGroupAction(w http.ResponseWriter, r *http.Request, name, 
 		err = m.groupGiveUp(g, who)
 	default:
 		m.mu.Unlock()
-		fail(w, 400, errors.New("actions: rename, add, remove, set-tier, cutover, plan, start-good, retry, give-up"))
+		noSuchCall(w, r, "an application group's actions are "+andList(appGroupActions))
 		return
 	}
 	if err == nil {
@@ -804,10 +813,14 @@ func (m *Manager) hAppGroupAction(w http.ResponseWriter, r *http.Request, name, 
 		af["at"] = *in.At
 	}
 	m.auditResult(r, "app-group."+action, name, res, af)
+	if refused == nil {
+		refused = []groupRefusal{} // [] when none, not null
+	}
 	out["done"], out["refused"] = done, refused
 	if err != nil {
-		// A cutover that is refused says which machines are not ready.
-		code := 400
+		// A cutover that is refused says which machines are not ready; a
+		// rename to a name in use is 409 too, as a create with it.
+		code := statusOf(err, 400)
 		if len(refused) > 0 {
 			code = 409
 		}

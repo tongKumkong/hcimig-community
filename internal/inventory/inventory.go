@@ -3,6 +3,7 @@
 package inventory
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -358,7 +359,9 @@ func ProbeDynamic(r io.ReaderAt, sectorSize int) bool {
 // partitions (the first 16) for the marks of volumes that are encrypted on
 // the disk: BitLocker ("-FVE-FS-" where a file system has its name; also
 // when BitLocker is suspended) and LUKS. It returns one entry per volume
-// found, such as "BitLocker, partition 3". It reads a few sectors only.
+// found, such as "BitLocker, partition 3". A BitLocker volume whose key is
+// kept in the clear (protection suspended, or not switched on yet) is
+// "BitLocker suspended" (BitLockerClearKey). It reads a few sectors only.
 func ProbeEncrypted(r io.ReaderAt, sectorSize int) string {
 	if sectorSize <= 0 {
 		sectorSize = 512
@@ -369,6 +372,8 @@ func ProbeEncrypted(r io.ReaderAt, sectorSize int) string {
 			return ""
 		}
 		switch {
+		case string(b[3:11]) == "-FVE-FS-" && BitLockerClearKey(r, off, b):
+			return BitLockerSuspended
 		case string(b[3:11]) == "-FVE-FS-":
 			return "BitLocker"
 		case string(b[:4]) == "LUKS" && b[4] == 0xba && b[5] == 0xbe:
@@ -438,6 +443,62 @@ func ProbeEncrypted(r io.ReaderAt, sectorSize int) string {
 		}
 	}
 	return strings.Join(out, "; ")
+}
+
+// BitLockerSuspended is ProbeEncrypted's word for a BitLocker volume whose
+// key is kept in the clear: Windows opens it at the start without asking
+// for a key, on any machine.
+const BitLockerSuspended = "BitLocker suspended"
+
+// bitLockerW7 is the identifier a BitLocker volume header of Windows 7 /
+// Server 2008 R2 and later carries at byte 160, as it is on the disk.
+var bitLockerW7 = []byte{0x3b, 0xd6, 0x67, 0x49, 0x29, 0x2e, 0xd8, 0x4a, 0x83, 0x99, 0xf6, 0xa3, 0x39, 0xe3, 0xd0, 0x01}
+
+// BitLockerClearKey: does the BitLocker volume that starts at off (its
+// first sector hdr) keep its volume master key in the clear? Windows does
+// that while protection is suspended (Suspend-BitLocker) and before it is
+// switched on; the key protector is then of type 0 ("clear key"). Read from
+// the volume's metadata (FVE metadata block, version 2: Windows 7 / Server
+// 2008 R2 and later): the header names three copies at bytes 176, 184 and
+// 192, each "-FVE-FS-" with its entries after a 48-byte header at byte 64;
+// a volume master key is entry type 2, value type 8, its protection type
+// at byte 26 of its value. The first copy that reads whole decides; one
+// that cannot be read as such says nothing, and the volume is then taken
+// for an encrypted one (the safe side).
+func BitLockerClearKey(r io.ReaderAt, off int64, hdr []byte) bool {
+	if len(hdr) < 200 || string(hdr[3:11]) != "-FVE-FS-" || !bytes.Equal(hdr[160:176], bitLockerW7) {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		mo := int64(binary.LittleEndian.Uint64(hdr[176+8*i:]))
+		if mo <= 0 || mo > 1<<50 {
+			continue
+		}
+		b := make([]byte, 64<<10)
+		n, _ := r.ReadAt(b, off+mo)
+		b = b[:n]
+		if len(b) < 112 || string(b[:8]) != "-FVE-FS-" || binary.LittleEndian.Uint16(b[10:]) != 2 {
+			continue
+		}
+		size := int(binary.LittleEndian.Uint32(b[64:]))
+		if binary.LittleEndian.Uint32(b[68:]) != 1 || binary.LittleEndian.Uint32(b[72:]) != 48 || size < 48 || 64+size > len(b) {
+			continue
+		}
+		end := 64 + size
+		for p := 112; p+8 <= end; {
+			es := int(binary.LittleEndian.Uint16(b[p:]))
+			if es < 8 || p+es > end {
+				break
+			}
+			if binary.LittleEndian.Uint16(b[p+2:]) == 2 && binary.LittleEndian.Uint16(b[p+4:]) == 8 && es >= 36 &&
+				binary.LittleEndian.Uint16(b[p+34:]) == 0 {
+				return true
+			}
+			p += es
+		}
+		return false
+	}
+	return false
 }
 
 // OrderBootFirst marks the boot disk and moves it to the front, keeping the

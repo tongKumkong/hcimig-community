@@ -718,6 +718,9 @@
     rows.push({ id: 'snapshots', state: agentless ? 'agentless' : plat === 'windows' ? 'vss' : 'none' });
     rows.push({ id: 'iso', state: it.manual ? 'manual' : 'detached' });
     if (n.via) rows.push({ id: 'via', state: viaHyperv ? 'host' : 'collector', name: n.via });
+    // The agent inside Windows read BitLocker volumes decrypted: the new
+    // VM's copies are not encrypted (manager: bitlockerLine).
+    if (j.bitlocker_agent && j.bitlocker_agent.length) rows.push({ id: 'bitlocker', state: 'decrypted', name: j.bitlocker_agent.join(', ') });
     return rows;
   }
 
@@ -726,7 +729,7 @@
   function leftToDo(it, viaHyperv) {
     if (!it.job || it.job.state !== 'done') return false;
     if (it.job.not_adapted && it.job.not_adapted !== 'asked') return true;
-    return cleanupRows(it, viaHyperv).some(function (r) { return r.id === 'agent' && (r.state === 'there' || r.state === 'refused' || r.state === 'partial' || r.state === 'unreachable'); });
+    return cleanupRows(it, viaHyperv).some(function (r) { return r.id === 'bitlocker' || r.id === 'agent' && (r.state === 'there' || r.state === 'refused' || r.state === 'partial' || r.state === 'unreachable'); });
   }
 
   // Lines the manager wrote at job creation: "preflight: ...".

@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -26,6 +27,30 @@ import (
 // passSource is whatever is being migrated: this machine's own disks, image
 // files, or a VMware VM read from outside. The rest of the agent does not
 // care which.
+// notePower keeps the source VM's power as an open found it.
+func (ps *passSource) notePower(off bool) {
+	v := int64(1)
+	if off {
+		v = 2
+	}
+	ps.powerAt.Store(time.Now().UnixNano())
+	ps.power.Store(v)
+}
+
+// powerReport fills the report's word on the source VM's power, when an
+// open found it.
+func (ps *passSource) powerReport(r *manager.Report) {
+	switch ps.power.Load() {
+	case 1:
+		r.SourcePower = "on"
+	case 2:
+		r.SourcePower = "off"
+	default:
+		return
+	}
+	r.SourcePowerAt = time.Unix(0, ps.powerAt.Load()).UTC()
+}
+
 type passSource struct {
 	name      string
 	platform  string // platform.Routes id when it is not this machine's own disks
@@ -41,8 +66,19 @@ type passSource struct {
 	// copied is set when this pass's data reached the new VM (every disk
 	// stored, or the pass ended well); a reader that keeps a point to read
 	// the next pass from keeps only such a pass's (Hyper-V, H4).
-	copied   atomic.Bool
-	shutdown func() error
+	copied atomic.Bool
+	// stoppedPart is set when this pass ended part way by the manager's
+	// pause or a person's stop (not a failure, not a source released while
+	// it still read), after it had compared whole blocks: how it ended and
+	// how far it got. A reader that can keep a point for the next copy to
+	// go on from keeps it then (Hyper-V); nil otherwise.
+	stoppedPart atomic.Pointer[stoppedPart]
+	// power: the source VM's power as the last open found it (0: not
+	// known, 1: on, 2: off) and when (unix ns): sent with the copy's report
+	// (manager.Report.SourcePower), so the manager knows a source that is
+	// off without a listing of its platform.
+	power, powerAt atomic.Int64
+	shutdown       func() error
 	// isOff: the source VM is powered off right now. nil: cannot tell.
 	isOff func() (bool, error)
 	// look: what the platform says of the source VM right now (power
@@ -110,6 +146,72 @@ type passSource struct {
 	// VM's description: the disk set is checked against it before a
 	// snapshot or checkpoint is asked for (diskSetFirst).
 	checkFirst bool
+	// encSeen: what the last copy found encrypted on each disk it opened
+	// (inventory.Disk.Encrypted, by the disk's name), for a reader through
+	// the platform (checkFirst): its look at the VM reads the VM's
+	// description and never opens a disk, so only a copy can tell. It is
+	// put into every inventory taken from then on (withSeen) and so reaches
+	// the manager as an agent's own inventory does (invwatch.go); encNews:
+	// the last copy found something the inventory did not say yet.
+	encMu   sync.Mutex
+	encSeen map[string]string
+	encNews atomic.Bool
+}
+
+// sawDisks keeps what the copy that opened m found encrypted on its disks.
+func (ps *passSource) sawDisks(m *inventory.Machine) {
+	if ps == nil || !ps.checkFirst || m == nil {
+		return
+	}
+	ps.encMu.Lock()
+	defer ps.encMu.Unlock()
+	if ps.encSeen == nil {
+		ps.encSeen = map[string]string{}
+	}
+	for _, d := range m.Disks {
+		if was, ok := ps.encSeen[d.Name]; !ok || was != d.Encrypted {
+			ps.encSeen[d.Name] = d.Encrypted
+			if d.Encrypted != "" || ok {
+				ps.encNews.Store(true)
+			}
+		}
+	}
+}
+
+// encFound: what the copies found encrypted, by disk name (only the
+// disks found encrypted); nil when nothing.
+func (ps *passSource) encFound() map[string]string {
+	if ps == nil {
+		return nil
+	}
+	ps.encMu.Lock()
+	defer ps.encMu.Unlock()
+	var out map[string]string
+	for k, v := range ps.encSeen {
+		if v != "" {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// withSeen puts what the copies found encrypted into m, a look at the VM
+// that did not open its disks. m is returned.
+func (ps *passSource) withSeen(m *inventory.Machine) *inventory.Machine {
+	if ps == nil || m == nil {
+		return m
+	}
+	ps.encMu.Lock()
+	defer ps.encMu.Unlock()
+	for i := range m.Disks {
+		if e, ok := ps.encSeen[m.Disks[i].Name]; ok && m.Disks[i].Encrypted == "" {
+			m.Disks[i].Encrypted = e
+		}
+	}
+	return m
 }
 
 func localSource(so source.Options) *passSource {
@@ -327,6 +429,7 @@ func vsphereSource(a *agentFlags) *passSource {
 			// that was running, 2026-12-03).
 			if st, err := c.PowerState(vm.Ref); err == nil {
 				vm.PowerState = st
+				ps.notePower(strings.EqualFold(st, "poweredOff"))
 			}
 			sp := tl.Step("source.snapshot", trace.F{"vm": vm.Name, "vm_ref": vm.Ref, "power": vm.PowerState, "quiesce": quiesce || a.freeze,
 				"cbt": vm.ChangeTracking, "server": c.About().FullName})

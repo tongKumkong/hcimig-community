@@ -83,8 +83,8 @@ type Session struct {
 	closeOnce sync.Once
 	// done is closed when the session is closed: reads in flight end at
 	// once, without retrying against the snapshot being removed.
-	done chan struct{}
-	closeErr  error
+	done     chan struct{}
+	closeErr error
 	// nfcs: disks open over NFC, closed before the snapshot goes.
 	nfcs []*nfcDisk
 	// info: the VM as Open read it; space, spaceBefore: the free space of

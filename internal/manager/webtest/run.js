@@ -3270,7 +3270,7 @@ function stateWith(jobs, extraNodes) {
       const win = await bootDemo('?demo=1&all=1', lang);
       const A = win.HC.app, T = (k, v) => win.HC.t(k, v);
       const main = win.document.getElementById('main');
-      const seen = { agent: new Set(), guest: new Set(), snapshots: new Set(), iso: new Set(), via: new Set(), hcisrc: new Set() };
+      const seen = { agent: new Set(), guest: new Set(), snapshots: new Set(), iso: new Set(), via: new Set(), hcisrc: new Set(), bitlocker: new Set() };
       for (const it of A.M.jobs) {
         await visit(win, '#/machine/' + encodeURIComponent(it.id));
         const sec = main.querySelector('.sec-cleanup');
@@ -3302,6 +3302,17 @@ function stateWith(jobs, extraNodes) {
       row = main.querySelector('[data-cleanup="agent"]');
       assert.ok(row.textContent.indexOf(T('clean.agent.removed', { src: 'intranet' })) >= 0 && row.textContent.indexOf(T('clean.shutdown')) >= 0);
       assert.ok(/\/root\/hcimig/.test(main.querySelector('[data-cleanup="guest"]').textContent), 'guest: the removed paths');
+      // BitLocker volumes the agent inside Windows read decrypted: a row
+      // that needs a person, with the volumes and what to do.
+      assert.ok(!main.querySelector('[data-cleanup="bitlocker"]'), 'no BitLocker row without such volumes');
+      const wj = A.demo.world.jobs[intra.id];
+      wj.bitlocker_agent = ['PhysicalDrive0 (BitLocker, partition 2)'];
+      A.demo.world.changed(); await win.timers.advance(1500);
+      await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(intra.id));
+      row = main.querySelector('[data-cleanup="bitlocker"]');
+      assert.ok(row && row.getAttribute('data-state') === 'decrypted' && row.closest('.cleanup-list') && !row.closest('.fold-quiet') &&
+        row.textContent.indexOf(T('clean.bitlocker.decrypted', { name: 'PhysicalDrive0 (BitLocker, partition 2)' })) >= 0, 'the BitLocker row is with what is left for you');
+      delete wj.bitlocker_agent; A.demo.world.changed(); await win.timers.advance(1500);
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), [], 'missing translations');
     });
   }
@@ -3386,6 +3397,24 @@ function stateWith(jobs, extraNodes) {
   });
 
   for (const lang of ['en', 'th']) {
+    await test('Hyper-V host: its own update on its card: updating, failed with why, and a build that is installed again by hand (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, T = (k, v) => win.HC.t(k, v), W = A.demo.world;
+      const main = win.document.getElementById('main');
+      const card = () => main.querySelectorAll('[data-conn]').filter((x) => x.getAttribute('data-conn') === 'HV-BKK-01')[0];
+      await visit(win, '#/add/hyperv');
+      assert.ok(card() && !card().querySelector('[data-hv-update]'), 'nothing while it is up to date');
+      const set = async (u) => { W.conns['HV-BKK-01'].host.update = u; W.changed(); await win.timers.advance(1500); await visit(win, '#/'); await visit(win, '#/add/hyperv'); };
+      const vars = { name: 'HV-BKK-01', from: '2026.12.10.0800', to: '2026.12.11.0900' };
+      await set({ state: 'updating', from: vars.from, to: vars.to });
+      assert.ok(card().querySelector('[data-hv-update="updating"]') && card().textContent.indexOf(T('hv.up.updating', vars)) >= 0, 'updating');
+      await set({ state: 'failed', from: vars.from, to: vars.to, error: 'the host service says: access denied' });
+      assert.ok(card().querySelector('[data-hv-update="failed"]') && /access denied/.test(card().textContent) && card().textContent.indexOf(T('hv.up.failedTodo')) >= 0, 'failed, with why');
+      await set({ state: 'manual', from: vars.from, to: vars.to });
+      assert.ok(card().querySelector('[data-hv-update="manual"]') && card().textContent.indexOf(T('hv.up.manual', vars)) >= 0, 'install again');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
     await test('Hyper-V host: Remove is refused while a copy runs through it (the machine is named), then removing, then gone (' + lang + ')', async () => {
       const win = await bootDemo('?demo=1&all=1', lang);
       const A = win.HC.app, T = (k, v) => win.HC.t(k, v), W = A.demo.world;
@@ -4237,6 +4266,15 @@ function stateWith(jobs, extraNodes) {
     const ref = main.querySelector('[data-tg-refusal]');
     assert.ok(ref && /tenant tenant-small has \d+ cores left in pool Pool-A: needs \d+/.test(ref.textContent), 'the manager\'s refusal, as it said it: ' + (ref && ref.textContent));
     assert.ok(!Object.values(w.jobs).some((j) => j.source_node === src.id), 'nothing made');
+    // A refusal for the account (403: outside its scope) is said there too,
+    // not in a toast.
+    const realApi = A.demo.api;
+    A.demo.api = (p, o) => (p === '/api/jobs' && o && o.method === 'POST')
+      ? Promise.reject(Object.assign(new Error('your account op may not migrate into SCP tenant tenant-small'), { status: 403 })) : realApi(p, o);
+    save().click(); await win.timers.advance(800);
+    A.demo.api = realApi;
+    const ref403 = main.querySelector('[data-tg-refusal]');
+    assert.ok(ref403 && /may not migrate into SCP tenant tenant-small/.test(ref403.textContent), 'a 403 refusal under the target: ' + (ref403 && ref403.textContent));
     // "No tenant": nothing handed over, accepted.
     part().querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'setup-tg-tenant-x')[0].click(); await win.timers.advance(600);
     part().querySelectorAll('[data-tenant-opt]')[0].click(); await win.timers.advance(800);
@@ -5620,7 +5658,7 @@ function stateWith(jobs, extraNodes) {
       let form = main().querySelector('[data-form="jset"]');
       const sel = r3k(form, 'select', 'js-tpm');
       assert.ok(sel && sel.querySelectorAll('option').length === 3 && form.querySelector('[data-tpm-field="source"]'), lang + ': one control with three values, as the source chosen');
-      assert.ok(/Suspend-BitLocker -RebootCount 0/.test(form.textContent), lang + ': the hint says what it means for BitLocker');
+      assert.ok(form.textContent.indexOf(win.HC.t('tpm.hint')) >= 0 && /BitLocker/.test(form.textContent), lang + ': the hint says what it means for BitLocker');
       sel.value = 'off'; sel.dispatchEvent(mkEvent('change')); await win.timers.advance(50);
       r3k(main(), 'button', 'js-save').click(); await win.timers.advance(1500);
       assert.deepStrictEqual(sent, [{ tpm: 'off' }], lang + ': only the setting is sent');
@@ -6457,6 +6495,11 @@ function stateWith(jobs, extraNodes) {
       assert.ok(ln.indexOf(fs.name + ' (' + T('trail.clockOff', { off: '-10m' }) + ')') >= 0, 'marked line: ' + ln);
       const mev = w.trail(fs.id, { level: 'debug' }).events.filter((e) => e.role === 'manager')[0];
       assert.ok(win.HC.trail.line(mev).indexOf(T('trail.clockOff', { off: '-10m' })) < 0, 'the manager is not marked');
+      // A time a reader wrote into its message in UTC is shown in the
+      // viewer's zone, as the line's own time (release 146).
+      const said = 'the copy paused at 07:53:42 UTC had read 1.1 GiB';
+      const tl = win.HC.trail.line(Object.assign({}, mev, { msg: said }));
+      assert.ok(tl.indexOf(win.HC.core.localTimes(said)) >= 0 && (win.HC.core.localTimes(said) === said || tl.indexOf(said) < 0), 'times in a message: ' + tl);
       await visit(win, '#/machine/' + encodeURIComponent(fs.id) + '?tab=copies');
       await win.timers.advance(300);
       const ff = main().querySelector('[data-fs-free]');

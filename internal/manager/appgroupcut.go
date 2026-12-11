@@ -262,7 +262,7 @@ type groupCutView struct {
 // view: m.mu held.
 func (c *GroupCut) view(m *Manager) *groupCutView {
 	v := &groupCutView{ID: c.ID, Asked: c.Asked, By: c.By, Phase: c.Phase, Active: c.active(), Tier: c.Tier, Tiers: c.Tiers, Hold: c.Hold, Ended: c.Ended, Why: c.Why,
-		Decisions: c.Decisions, Holds: c.Holds, Notes: m.groupCutNotes(c)}
+		Decisions: append([]string{}, c.Decisions...), Holds: c.Holds, Notes: m.groupCutNotes(c)}
 	for id, mem := range c.Members {
 		if mem.Out != "" {
 			v.LeftOut++
@@ -1755,7 +1755,7 @@ func (m *Manager) groupMemberBack(g *AppGroup, j *Job) {
 	}
 	j.State = "failed"
 	j.FailedStep = "group.give-up"
-	src := srcUntouched(j, "Nothing was done to its source: it still runs, on the network, with hcimig on it")
+	src := m.srcUntouchedNow(j, "Nothing was done to its source: it still runs, on the network, with hcimig on it")
 	if w.Switched {
 		j.Detail = fmt.Sprintf("the cutover of application group %s was given up before any new VM was started. This machine's new VM was switched to its own disk and NOT started; it is restarted from the hcimig image so that it can be copied to again. %s. Then cut over again (the next copy compares everything)", g.Name, src)
 	} else {

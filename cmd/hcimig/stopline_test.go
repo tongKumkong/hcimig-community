@@ -19,4 +19,11 @@ func TestStopEndLineSaysPause(t *testing.T) {
 	if l := stopEndLine(s); l != "pass stopped by the operator; the source was released" {
 		t.Fatalf("a stop: %q", l)
 	}
+	// A person's pause (the manager says so in its order): paused by the
+	// operator, on the source as on the manager.
+	h := newPassCtl("j", 3)
+	h.abortFor(false, true)
+	if l := stopEndLine(h); !strings.Contains(l, "paused by the operator") || strings.Contains(l, "stopped") || !h.personPausedStop() || h.pausedStop() {
+		t.Fatalf("a person's pause: %q", l)
+	}
 }

@@ -179,7 +179,7 @@ func TestAddressHeldGiveUpUnchanged(t *testing.T) {
 	}
 	sw := j.GivenUpSwitched
 	m.mu.Unlock()
-	if n != 1 || !strings.Contains(d, "the source, which was shut down before the final copy, is started again") || sw || c.reimaged() != 0 {
+	if n != 1 || !strings.Contains(d, "the source, which was shut down before the final copy, is asked to start again") || sw || c.reimaged() != 0 {
 		t.Fatalf("address hold given up: started %d, switched %v, reimaged %d: %q", n, sw, c.reimaged(), d)
 	}
 }

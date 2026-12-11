@@ -402,6 +402,7 @@ func (c *Client) OpenSource(ctx context.Context, serverID string, o SourceOption
 	if sm.UEFI {
 		m.Firmware = "uefi"
 	}
+	m.TPM = srv.TPM // from the VM's record (recordTPM); "" not known
 	if m.CPUs == 0 {
 		m.CPUs, m.MemoryMB = srv.Cores, srv.MemoryMB
 	}
@@ -895,6 +896,7 @@ func (c *Client) SourceInventory(ctx context.Context, serverID string) (*invento
 	if strings.Contains(strings.ToUpper(biosType(raw)), "UEFI") {
 		m.Firmware = "uefi"
 	}
+	m.TPM = srv.TPM // from the VM's record (recordTPM); "" not known
 	for i, d := range srv.Disks {
 		m.Disks = append(m.Disks, inventory.Disk{Index: i, Name: d.ID, Path: d.ID, Size: d.SizeMB << 20, SectorSize: 512, Boot: i == 0})
 	}

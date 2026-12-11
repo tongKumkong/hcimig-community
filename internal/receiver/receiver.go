@@ -247,6 +247,12 @@ func (s *Server) Drop(job string) (int, error) { return s.DropWhy(job, false) }
 // DropWhy is Drop; paused: the manager paused the copy to go on later, and
 // the session's steps end as paused, not as stopped or failed.
 func (s *Server) DropWhy(job string, paused bool) (int, error) {
+	return s.DropFor(job, paused, false)
+}
+
+// DropFor is DropWhy; person: a person paused the copy (it goes on when it
+// is resumed), said as such by the steps that end.
+func (s *Server) DropFor(job string, paused, person bool) (int, error) {
 	if s.R != nil && s.R.Status().Phase == "finalizing" {
 		return 0, errors.New("the guest is being adapted; that is not interrupted")
 	}
@@ -261,6 +267,8 @@ func (s *Server) DropWhy(job string, paused bool) (int, error) {
 	for _, pc := range cs {
 		if s.R != nil && paused {
 			s.R.MarkPaused(pc)
+		} else if s.R != nil && person {
+			s.R.MarkPersonPaused(pc)
 		} else if s.R != nil {
 			s.R.MarkDropped(pc)
 		}

@@ -2,63 +2,87 @@ package scp
 
 import (
 	"encoding/json"
-	"reflect"
+	"io"
+	"strings"
 	"testing"
+
+	"hcimig/internal/trace"
 )
 
-// A VM asked with a TPM is made with advanced_option.tpm_enabled 1; any
-// other is made with the body it had before (tpm_enabled 0). Nothing else
-// differs.
-func TestConfigTPM(t *testing.T) {
-	body := func(tpm bool) map[string]interface{} {
-		s := ConfigSpec{Name: "mig_w11", PoolID: "pool", DatastoreID: "ds", Cores: 2, MemoryMB: 4096, DiskMB: []int64{1024}, UEFI: true, TPM: tpm,
-			Cards: []ConfigCard{{SwitchID: "edge-1"}}}
-		b, err := s.configBody()
-		if err != nil {
-			t.Fatal(err)
+// E: a VM read from SCP says whether it has a TPM from its record's
+// advance_param.tpm (seen on SCP 6.12: 1 with a TPM, 0 without), or
+// tpm_enabled in the same block as a second name; a number, a bool or a
+// string. A record without either says nothing: not known. Stand-in
+// records; as a source read not yet run on a real SCP.
+func TestSourceTPMFromTheRecord(t *testing.T) {
+	cases := map[string]string{
+		`{"id":"a","advance_param":{"tpm":1}}`:           "2.0",
+		`{"id":"a","advance_param":{"tpm":0}}`:           "none",
+		`{"id":"a","advance_param":{"tpm":true}}`:        "2.0",
+		`{"id":"a","advance_param":{"tpm":false}}`:       "none",
+		`{"id":"a","advance_param":{"tpm":"1"}}`:         "2.0",
+		`{"id":"a","advance_param":{"tpm":"0"}}`:         "none",
+		`{"id":"a","advance_param":{"tpm_enabled":1}}`:   "2.0",
+		`{"id":"a","advance_param":{"tpm_enabled":"0"}}`: "none",
+		`{"id":"a","advance_param":{"boot_order":"dc"}}`: "",
+		`{"id":"a"}`: "",
+		`{"id":"a","advance_param":{"tpm":null}}`:        "",
+		`{"id":"a","advance_param":{"tpm":"2"}}`:         "",
+		`{"id":"a","tpm":1,"tpm_enabled":1}`:             "",
+		`{"id":"a","advanced_option":{"tpm_enabled":1}}`: "",
+	}
+	for rec, want := range cases {
+		var r serverRow
+		if err := json.Unmarshal([]byte(rec), &r); err != nil {
+			t.Fatalf("%s: %v", rec, err)
 		}
-		// Through JSON, as it is sent; the VM's random UUID left out.
-		raw, _ := json.Marshal(b)
-		var out map[string]interface{}
-		json.Unmarshal(raw, &out)
-		delete(out["advanced_option"].(map[string]interface{}), "uuid")
-		return out
-	}
-	on, off := body(true), body(false)
-	if v := on["advanced_option"].(map[string]interface{})["tpm_enabled"]; v != float64(1) {
-		t.Fatalf("with a TPM: tpm_enabled %v", v)
-	}
-	if v := off["advanced_option"].(map[string]interface{})["tpm_enabled"]; v != float64(0) {
-		t.Fatalf("without: tpm_enabled %v", v)
-	}
-	on["advanced_option"].(map[string]interface{})["tpm_enabled"] = float64(0)
-	if !reflect.DeepEqual(on, off) {
-		t.Fatalf("a TPM changed more than tpm_enabled:\n%v\n%v", on, off)
+		if got := r.server().TPM; got != want {
+			t.Errorf("%s: TPM %q, want %q", rec, got, want)
+		}
 	}
 }
 
-// The switch to the VM's own disk sends tpm_enabled back only for a VM
-// whose record shows it on: the edit of any other VM is as before.
-func TestSwitchKeepsTPM(t *testing.T) {
-	for _, c := range []struct {
-		adv  string
-		want interface{}
-	}{
-		{`{"bios":{"bios_type":"UEFI"},"tpm_enabled":1}`, 1},
-		{`{"bios":{"bios_type":"UEFI"},"tpm_enabled":0}`, nil},
-		{`{"bios":{"bios_type":"UEFI"}}`, nil},
-	} {
-		raw := map[string]json.RawMessage{
-			"disks":         json.RawMessage(`[{"id":"ide0","size_mb":1024}]`),
-			"advance_param": json.RawMessage(c.adv),
-		}
-		b, err := switchBody(raw, SwitchOptions{})
+// E2: the switch to its own disk sends no TPM field (SCP keeps the TPM by
+// itself, seen on SCP 6.12); when the record after the edit has lost it,
+// one warning says so.
+func TestSwitchKeepsTheTPMWithoutSendingIt(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		f := newFakeSCP(t)
+		f.tpmLost = lost
+		var warns []string
+		cfg := f.config()
+		cfg.Trace = trace.New(trace.Options{Stderr: io.Discard, Sink: func(e *trace.Event) {
+			if e.Level == trace.Warn {
+				warns = append(warns, e.Msg)
+			}
+		}})
+		c, err := New(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
-		adv := b["advance_param"].(map[string]interface{})
-		if got, has := adv["tpm_enabled"]; got != c.want || has != (c.want != nil) {
-			t.Errorf("%s: tpm_enabled %v (sent: %v)", c.adv, got, has)
+		cx := ctx(t)
+		f.server(acmpID)["advance_param"] = map[string]interface{}{"bios": map[string]interface{}{"bios_type": "UEFI"}, "boot_order": "cd", "tpm": 1}
+		if _, err := c.SwitchToDisk(cx, acmpID, SwitchOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		var sent struct {
+			Adv map[string]interface{} `json:"advance_param"`
+		}
+		json.Unmarshal(f.bodies["PUT /janus/20210725/servers/"+acmpID], &sent)
+		if _, has := sent.Adv["tpm"]; has {
+			t.Fatalf("a TPM field was sent: %v", sent.Adv)
+		}
+		if _, has := sent.Adv["tpm_enabled"]; has {
+			t.Fatalf("a TPM field was sent: %v", sent.Adv)
+		}
+		warned := false
+		for _, m := range warns {
+			if strings.Contains(m, "says it has none after it") {
+				warned = true
+			}
+		}
+		if warned != lost {
+			t.Errorf("lost %v: warned %v", lost, warned)
 		}
 	}
 }

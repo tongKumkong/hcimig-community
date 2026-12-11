@@ -975,6 +975,7 @@ func (m *Manager) hNotifications(w http.ResponseWriter, r *http.Request) {
 		if m.Notify == nil {
 			m.Notify = &NotifySettings{}
 		}
+		var newSettings *NotifySettings
 		if s := in.Settings; s != nil {
 			set := func(p *int, to *int, lo, hi int, what string) error {
 				if p == nil {
@@ -999,14 +1000,16 @@ func (m *Manager) hNotifications(w http.ResponseWriter, r *http.Request) {
 				fail(w, 400, err)
 				return
 			}
-			m.Notify.GatherSeconds, m.Notify.PerHour, m.Notify.OfflineMinutes = ns.GatherSeconds, ns.PerHour, ns.OfflineMinutes
-			m.auditAs(r, "notifications.settings", "", trace.F{"gather_seconds": ns.GatherSeconds, "per_hour": ns.PerHour, "offline_minutes": ns.OfflineMinutes})
+			newSettings = &ns
 		}
+		// The settings are applied only once the destination too is
+		// accepted (notifyDestSave changes nothing when it refuses): a
+		// refused request changes nothing.
 		if in.Destination != nil {
 			d, created, err := m.notifyDestSave(in.Destination, actorOf(r))
 			if err != nil {
 				m.mu.Unlock()
-				fail(w, 400, err)
+				fail(w, statusOf(err, 400), err) // 404 an id it does not have, 409 a name in use
 				return
 			}
 			act := "notifications.change"
@@ -1016,6 +1019,12 @@ func (m *Manager) hNotifications(w http.ResponseWriter, r *http.Request) {
 			// Never the address, the secret or the password.
 			m.auditAs(r, act, d.Name, trace.F{"id": d.ID, "kind": d.Kind, "off": d.Off, "events": d.Events, "where": d.Where, "host": d.Host, "to": d.To,
 				"secret_changed": in.Destination.Secret != nil || in.Destination.Password != nil})
+		}
+		if ns := newSettings; ns != nil {
+			m.Notify.GatherSeconds, m.Notify.PerHour, m.Notify.OfflineMinutes = ns.GatherSeconds, ns.PerHour, ns.OfflineMinutes
+			if in.Destination == nil { // with a destination, its entry is the record
+				m.auditAs(r, "notifications.settings", "", trace.F{"gather_seconds": ns.GatherSeconds, "per_hour": ns.PerHour, "offline_minutes": ns.OfflineMinutes})
+			}
 		}
 		m.save()
 		m.notifyEnsure()
@@ -1083,8 +1092,30 @@ func (m *Manager) hNotifications(w http.ResponseWriter, r *http.Request) {
 		m.auditAs(r, "notifications.test", t.Name, trace.F{"id": t.ID, "ok": res.OK, "error": res.Error})
 		writeJSON(w, 200, res)
 		return
+	case rest == "":
+		wrongMethod(w, "GET or POST")
+		return
+	case len(parts) > 2 || len(parts) == 2 && parts[1] != "test":
+		noSuchCall(w, r, "a notification destination has DELETE /api/notifications/{id} and POST .../test")
+		return
 	default:
-		fail(w, 405, errors.New("GET or POST /api/notifications, DELETE /api/notifications/{id}, POST /api/notifications/{id}/test"))
+		// An id it does not have is 404 whatever the method, as DELETE.
+		m.mu.Lock()
+		known := false
+		if m.Notify != nil {
+			for _, d := range m.Notify.Destinations {
+				known = known || d.ID == parts[0]
+			}
+		}
+		m.mu.Unlock()
+		switch {
+		case !known:
+			fail(w, 404, errors.New("no such notification destination"))
+		case len(parts) == 1:
+			wrongMethod(w, "DELETE")
+		default:
+			wrongMethod(w, "POST")
+		}
 		return
 	}
 	m.mu.Lock()
@@ -1121,7 +1152,7 @@ func (m *Manager) notifyDestSave(in *notifyDestIn, by string) (*NotifyDest, bool
 			}
 		}
 		if d == nil {
-			return nil, false, errors.New("no such notification destination")
+			return nil, false, notFoundErr{errors.New("no such notification destination")}
 		}
 		if in.Kind != "" && in.Kind != d.Kind {
 			return nil, false, errors.New("the kind of a destination cannot be changed: add a new one")
@@ -1135,7 +1166,7 @@ func (m *Manager) notifyDestSave(in *notifyDestIn, by string) (*NotifyDest, bool
 	}
 	for _, x := range m.Notify.Destinations {
 		if x.ID != d.ID && x.Name == d.Name {
-			return nil, false, fmt.Errorf("there is already a notification destination called %q", d.Name)
+			return nil, false, existsErr{fmt.Errorf("there is already a notification destination called %q", d.Name)}
 		}
 	}
 	if in.Off != nil {

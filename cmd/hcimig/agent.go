@@ -441,6 +441,7 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 	}
 	src.final = o.Final
 	src.copied.Store(false)
+	src.stoppedPart.Store(nil)
 	if err := diskSetFirst(lt, src, disks, o); err != nil {
 		if cs != nil {
 			cs.Skip("the copy was not started: the source's disks are not the ones the earlier copies read (seen before anything was asked of the source)")
@@ -468,6 +469,7 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 		}
 		return nil, err
 	}
+	src.sawDisks(m)
 	// The source's storage is looked at for as long as the copy holds a
 	// snapshot on it (space.go).
 	watch := startSpaceWatch(lt, src, o.Final)
@@ -562,6 +564,9 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 		// connection, a read that failed on the way out): this is why.
 		err = low
 	}
+	// Ended part way by a pause or a stop: said to the source before it is
+	// released below (a reader may keep a point to go on from).
+	src.stoppedPart.Store(partEnd(err, ctl, watch.tripped() != nil, job))
 	if err == nil && hold && src.held() == nil && !pz.wasReleased() {
 		parked = true
 		parkPause(lt, job, o.Pass, closeOnce, src.held)
@@ -610,15 +615,23 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 		// A pass not ordered by a manager: its own final pass id.
 		o.FinalID = proto.NewToken()[:12]
 	}
-	reached := o.ResumeFinal  // a resumed pass (the manager's retry) reached it before
-	o.Stopped = ctl.stopped   // a step a person's stop ended is recorded as stopped, not as failed
-	o.Paused = ctl.pausedStop // ... and one the manager paused, as paused
+	reached := o.ResumeFinal              // a resumed pass (the manager's retry) reached it before
+	o.Stopped = ctl.stopped               // a step a person's stop ended is recorded as stopped, not as failed
+	o.Paused = ctl.pausedStop             // ... and one the manager paused, as paused
+	o.PersonPaused = ctl.personPausedStop // ... and a person's pause, as paused by the operator
 	stopped := func() (*transfer.SendResult, error) {
 		if ctl.pausedStop() {
 			if !cs.Ended() {
 				cs.Skip("the pass was paused by the manager; it goes on later")
 			}
 			lt.Event(trace.Info, "connect", "pass paused by the manager: the data connection is closed and nothing is retried now; the copy goes on later", trace.F{"target": target})
+			return nil, errStopped
+		}
+		if ctl.personPausedStop() {
+			if !cs.Ended() {
+				cs.Skip("the pass was paused by the operator; it goes on when it is resumed")
+			}
+			lt.Event(trace.Info, "connect", "pass paused by the operator: the data connection is closed and nothing is retried now; the copy goes on when it is resumed", trace.F{"target": target})
 			return nil, errStopped
 		}
 		if !cs.Ended() {

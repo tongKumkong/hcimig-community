@@ -202,6 +202,9 @@ func (m *Manager) sourceLookSaid(j *Job, l *SourceLook) {
 		return // not the question asked last
 	}
 	l.At = m.now()
+	if l.Err == "" {
+		m.notePower(m.Nodes[j.SourceNode], !l.On, l.At)
+	}
 	ch := j.srcLookCh
 	j.srcLookID, j.srcLookCh = "", nil
 	if ch != nil && j.busy != "" {
@@ -506,7 +509,7 @@ func (m *Manager) srcWasOffWord(j *Job) string {
 	if j.srcLookUnsure != "" {
 		return "the source was off already before the final copy (hcimig did not shut it down and does not start it); that it is still off could not be confirmed (" + j.srcLookUnsure + "), and a person let the cutover go on"
 	}
-	return "the source is off: it was off already before the final copy (hcimig did not shut it down and does not start it), and "+m.goesOnWords(j)+", so nothing was written on it after what the new VM holds"
+	return "the source is off: it was off already before the final copy (hcimig did not shut it down and does not start it), and " + m.goesOnWords(j) + ", so nothing was written on it after what the new VM holds"
 }
 
 // srcOffWord is the record's line for a source that was shut down (or
@@ -533,7 +536,7 @@ func (m *Manager) srcOffWord(j *Job, net bool) string {
 		case j.srcLookUnsure != "":
 			return "the source's network cards were disconnected before the final copy" + said + ", as chosen; whether they are still disconnected could not be confirmed (" + j.srcLookUnsure + "), and a person let the cutover go on"
 		}
-		return "the source is off the network: its network cards were disconnected before the final copy" + said + ", as chosen, and "+m.goesOnWords(j)+", so nothing reached it over the network after what the new VM holds. It keeps running: what it writes by itself from here on stays on it alone"
+		return "the source is off the network: its network cards were disconnected before the final copy" + said + ", as chosen, and " + m.goesOnWords(j) + ", so nothing reached it over the network after what the new VM holds. It keeps running: what it writes by itself from here on stays on it alone"
 	}
 	switch {
 	case j.srcLooked != nil:
@@ -541,5 +544,5 @@ func (m *Manager) srcOffWord(j *Job, net bool) string {
 	case j.srcLookUnsure != "":
 		return "the source was shut down before the final copy" + said + ", as chosen; that it is still off could not be confirmed (" + j.srcLookUnsure + "), and a person let the cutover go on"
 	}
-	return "the source is off: it was shut down before the final copy" + said + ", as chosen, and "+m.goesOnWords(j)+", so nothing was written on it after what the new VM holds"
+	return "the source is off: it was shut down before the final copy" + said + ", as chosen, and " + m.goesOnWords(j) + ", so nothing was written on it after what the new VM holds"
 }

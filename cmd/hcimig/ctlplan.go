@@ -2,7 +2,7 @@ package main
 
 // hcimig ctl list ...: planning from the list a customer already has (an
 // RVTools export, a CSV). The manager reads the file (docs/api.md,
-// "Planning from a list"); this is the same calls from a terminal.
+// "Plans from a list"); this is the same calls from a terminal.
 
 import (
 	"bytes"

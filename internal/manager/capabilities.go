@@ -1,7 +1,6 @@
 package manager
 
 import (
-	"errors"
 	"net/http"
 )
 
@@ -11,7 +10,7 @@ import (
 // by call. Cheap: no lock, no state.
 
 // apiFeatures: one name per family or change of shape (docs/api.md,
-// "Capabilities"). Names are only ever added.
+// "GET /api/capabilities"). Names are only ever added.
 var apiFeatures = []string{
 	"accounts",                  // named sign-ins, roles, scopes
 	"archive",                   // /api/archive
@@ -77,7 +76,7 @@ const apiLevel = 5
 
 func (m *Manager) hCapabilities(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		fail(w, 405, errors.New("GET"))
+		wrongMethod(w, "GET")
 		return
 	}
 	// "version" is "release" again: the console reads that name.

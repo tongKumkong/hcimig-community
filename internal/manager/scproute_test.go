@@ -64,6 +64,16 @@ func TestSCPRouteWithoutHCI(t *testing.T) {
 	if code, out := scpRouteCall(t, m, "POST", scptest.PoolA, `{"network":"nope"}`); code != 400 || !strings.Contains(mustJSON(out), "no classic network") {
 		t.Fatalf("a wrong network: %d %v", code, out)
 	}
+	// A name another destination has is 409, as a rename to it.
+	m.mu.Lock()
+	m.Dests["taken"] = &Destination{Name: "taken", Driver: "hci"}
+	m.mu.Unlock()
+	if code, out := scpRouteCall(t, m, "POST", scptest.PoolA, `{"network":"copy-net","name":"taken"}`); code != 409 || !strings.Contains(mustJSON(out), "there is a destination called taken already") {
+		t.Fatalf("a name in use: %d %v", code, out)
+	}
+	m.mu.Lock()
+	delete(m.Dests, "taken")
+	m.mu.Unlock()
 	if code, out := scpRouteCall(t, m, "POST", scptest.PoolA, `{"network":"copy-net"}`); code != 200 || out["name"] != "scp-pool-a" {
 		t.Fatalf("add: %d %v", code, out)
 	}

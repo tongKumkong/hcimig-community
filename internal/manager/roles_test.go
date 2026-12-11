@@ -390,6 +390,71 @@ func TestRolesFromTheCopiedDisksAndTheSafeChoices(t *testing.T) {
 	}
 }
 
+// A system on an encrypted volume cannot be looked at: the record said
+// "nothing found" of a domain controller under BitLocker (the lab,
+// 2026-12-11). It now says that nothing could be read and that no rule
+// was applied, once, as a warning; the report puts it under what needs
+// you only when the rule for a domain controller would have changed the
+// cutover as it is set up.
+func TestEncryptedSystemRolesAreNotKnownNotAbsent(t *testing.T) {
+	m, _ := testManager(t)
+	m.mu.Lock()
+	m.Dests["d"] = &Destination{Name: "d", Driver: "auto-test"}
+	n := mapNode(m, "src", "dc-01", &Origin{Site: "local", Connection: "vc"})
+	n.Machine.OS = "Windows Server 2022 Standard"
+	m.mu.Unlock()
+	j, err := m.CreateJob(&Job{SourceNode: "src", Destination: "d"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	rcv := &Node{ID: "r", Kind: "receiver", Name: "vm", LastSeen: time.Now(), JobID: j.ID}
+	m.Nodes["r"] = rcv
+	j.Receiver = "r"
+	at := time.Now().UTC().Add(-time.Minute)
+	raw, _ := json.Marshal(&transfer.Status{Phase: "idle", Guest: &inventory.GuestLook{Encrypted: "/dev/sdb: BitLocker, partition 3"}, GuestAt: &at})
+	rcv.Status = raw
+	m.lookStatus(rcv)
+	m.lookStatus(rcv)
+	at2 := at.Add(time.Minute)
+	raw, _ = json.Marshal(&transfer.Status{Phase: "idle", Guest: &inventory.GuestLook{Encrypted: "/dev/sdb: BitLocker, partition 3"}, GuestAt: &at2})
+	rcv.Status = raw
+	m.lookStatus(rcv)
+	blind := j.RolesBlind
+	m.mu.Unlock()
+	if blind != "/dev/sdb: BitLocker, partition 3" {
+		t.Fatalf("the job does not keep that the system could not be read: %q", blind)
+	}
+	var warns, nothing int
+	for _, e := range readEvents(t, m.store.jobPath(j.ID)) {
+		if e.Step != "guest.roles" {
+			continue
+		}
+		if e.Level == "warn" && strings.Contains(e.Msg, "system volume is encrypted (/dev/sdb: BitLocker, partition 3)") && strings.Contains(e.Msg, "could NOT be looked at") &&
+			strings.Contains(e.Msg, "rules for such machines were not applied. You decide") && strings.Contains(e.Msg, "if it is a domain controller") {
+			warns++
+		}
+		if strings.Contains(e.Msg, "no domain controller") || strings.Contains(e.Msg, "nothing can be said") {
+			nothing++
+		}
+	}
+	if warns != 1 || nothing != 0 {
+		t.Fatalf("the record: %d warning(s), %d line(s) saying nothing was found", warns, nothing)
+	}
+	h := reportPageOf(t, m, "job="+j.ID)
+	if !strings.Contains(h, "Decide how this machine may be cut over") || !strings.Contains(h, "not known: the system volume is encrypted") || strings.Contains(h, "nothing found that decides") {
+		t.Fatal("the report does not say it under what needs you, as the source keeps running")
+	}
+	// Shut down before the final copy: no rule would change the cutover.
+	m.mu.Lock()
+	j.SourceAfter, j.ShutdownSrc = "shutdown", true
+	m.mu.Unlock()
+	h = reportPageOf(t, m, "job="+j.ID)
+	if strings.Contains(h, "Decide how this machine may be cut over") || !strings.Contains(h, "not known: the system volume is encrypted") {
+		t.Fatal("said under what needs you although the source is shut down before the final copy")
+	}
+}
+
 // A test start of a domain controller's copy is refused unless the person
 // says the test VM stays off every network production can reach.
 func TestDomainControllerTestStartNeedsAnIsolatedNetwork(t *testing.T) {

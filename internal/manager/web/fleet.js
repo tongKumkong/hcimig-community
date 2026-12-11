@@ -1,5 +1,5 @@
 /* hcimig console: the screens that ask the manager for one page at a time
-   (docs/api.md C1-C3, D1-D2): all machines, Today's summary, adding the VMs
+   (docs/api.md: Machines and state, Connections, Batches, Actions on many machines): all machines, Today's summary, adding the VMs
    of a whole cluster, acting on many. Made by app.js with its kit (K). */
 (function (root) {
   'use strict';

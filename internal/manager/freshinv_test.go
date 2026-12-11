@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/transfer"
 )
 
 // An agent's changed inventory, sent with a poll, replaces the one from its
@@ -89,5 +90,124 @@ func TestPlatformReaderRecordIsRefreshed(t *testing.T) {
 	j := addJob(t, m, n)
 	if len(j.Spec.DiskMB) != 2 {
 		t.Fatalf("the new VM is made for %d disk(s) (%v); the VM has 2", len(j.Spec.DiskMB), j.Spec.DiskMB)
+	}
+}
+
+// A Hyper-V VM's reader looks at the VM without opening its disks; its
+// first copy finds the BitLocker volumes, and its next inventory carries
+// them (cmd/hcimig, withSeen). The lab (2026-12-11): nothing said it before
+// the cutover. Now the machine's check before starting, its page (the same
+// lines) and the report say it, once.
+func TestEncryptionFoundByACopyIsSaidBeforeTheCutover(t *testing.T) {
+	m, _ := testManager(t)
+	disks := []inventory.Disk{{Name: "Hard disk 0:0", Size: 60 << 30, Boot: true, Bootable: true}, {Name: "Hard disk 0:1", Size: 20 << 30}}
+	n, err := m.register(&RegisterReq{Kind: "agent", Name: "dc1", VMRef: "dc1", Machine: &inventory.Machine{Hostname: "dc1", Platform: "hyperv", OS: "Windows Server 2022", Firmware: "uefi",
+		CPUs: 2, MemoryMB: 4096, Disks: disks, NICs: []inventory.NIC{{Name: "Network Adapter", MAC: "00:15:5d:00:00:01"}}}}, "192.0.2.30")
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := addJob(t, m, n)
+	pre := func() string {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		var l []string
+		for _, s := range j.Log {
+			if strings.Contains(s, "preflight: ") && strings.Contains(s, "BitLocker") {
+				l = append(l, s)
+			}
+		}
+		return strings.Join(l, "\n")
+	}
+	if s := pre(); s != "" {
+		t.Fatalf("BitLocker said before anything was read: %s", s)
+	}
+	m.mu.Lock()
+	seen := *n.Machine
+	m.mu.Unlock()
+	seen.Disks = append([]inventory.Disk(nil), disks...)
+	seen.Disks[0].Encrypted = "BitLocker, partition 3"
+	seen.Disks[1].Encrypted = "BitLocker suspended, partition 2"
+	m.noteMachine(n.ID, n.Secret, &seen)
+	s := pre()
+	if strings.Count(s, "\n") != 1 || !strings.Contains(s, "disk Hard disk 0:0 holds a BitLocker volume (BitLocker, partition 3)") || !strings.Contains(s, "recovery key at its first start on HCI: that is expected") ||
+		!strings.Contains(s, "disk Hard disk 0:1 holds a BitLocker volume (BitLocker suspended, partition 2)") || !strings.Contains(s, "Resume-BitLocker") {
+		t.Fatalf("after the first copy the check before starting says:\n%s", s)
+	}
+	// The next looks say the same: nothing more in the record, also when a
+	// reader started again forgot and found it once more.
+	m.noteMachine(n.ID, n.Secret, &seen)
+	bare := seen
+	bare.Disks = disks
+	m.noteMachine(n.ID, n.Secret, &bare)
+	m.noteMachine(n.ID, n.Secret, &seen)
+	if got := pre(); got != s {
+		t.Fatalf("said again:\n%s", got)
+	}
+	// The lab, release 148: suspended, then resumed. Each change is said,
+	// also a word said before; the last line is the state now.
+	susp := seen
+	susp.Disks = append([]inventory.Disk(nil), seen.Disks...)
+	susp.Disks[0].Encrypted = "BitLocker suspended, partition 3"
+	m.noteMachine(n.ID, n.Secret, &susp)
+	m.noteMachine(n.ID, n.Secret, &seen)
+	all := pre()
+	lines := strings.Split(all, "\n")
+	if len(lines) != 4 || !strings.Contains(lines[2], "disk Hard disk 0:0 holds a BitLocker volume (BitLocker suspended, partition 3)") ||
+		!strings.Contains(lines[3], "disk Hard disk 0:0 holds a BitLocker volume (BitLocker, partition 3)") {
+		t.Fatalf("locked, suspended, locked again:\n%s", all)
+	}
+	// A reader started again that finds the same word says nothing.
+	m.noteMachine(n.ID, n.Secret, &bare)
+	m.noteMachine(n.ID, n.Secret, &seen)
+	if got := pre(); got != all {
+		t.Fatalf("said again after a restart:\n%s", got)
+	}
+	h := reportPageOf(t, m, "job="+j.ID)
+	if !strings.Contains(h, "Encrypted on the source") || !strings.Contains(h, "Hard disk 0:0 (BitLocker, partition 3)") {
+		t.Fatal("the report does not say which volumes are encrypted")
+	}
+}
+
+// The lab, release 148: the disks were opened at the start of a copy, but
+// the pre-check heard of BitLocker only when the copy ended (the reader's
+// look is taken between copies). The copy's first progress carries it.
+func TestEncryptionSaidWhenTheCopyStarts(t *testing.T) {
+	m, _ := testManager(t)
+	disks := []inventory.Disk{{Name: "Hard disk 0:0", Size: 60 << 30, Boot: true, Bootable: true}}
+	n, err := m.register(&RegisterReq{Kind: "agent", Name: "dc1", VMRef: "dc1", Machine: &inventory.Machine{Hostname: "dc1", Platform: "hyperv", OS: "Windows Server 2022", Firmware: "uefi",
+		CPUs: 2, MemoryMB: 4096, Disks: disks, NICs: []inventory.NIC{{Name: "Network Adapter", MAC: "00:15:5d:00:00:01"}}}}, "192.0.2.30")
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := addJob(t, m, n)
+	count := func() int {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		c := 0
+		for _, s := range j.Log {
+			if strings.Contains(s, "preflight: disk Hard disk 0:0 holds a BitLocker volume (BitLocker, partition 2)") {
+				c++
+			}
+		}
+		return c
+	}
+	rep := &Report{Job: j.ID, Pass: j.PassNo, Progress: &transfer.Progress{TotalSize: 100, Phase: "syncing"}, SourceEncrypted: map[string]string{"Hard disk 0:0": "BitLocker, partition 2"}}
+	if err := m.report(n.ID, n.Secret, rep); err != nil {
+		t.Fatal(err)
+	}
+	if count() != 1 {
+		t.Fatalf("not said when the copy started: %v", j.Log)
+	}
+	// The look after the copy says the same: nothing more.
+	m.mu.Lock()
+	seen := *n.Machine
+	m.mu.Unlock()
+	if seen.Disks[0].Encrypted != "BitLocker, partition 2" {
+		t.Fatalf("the source's record: %+v", seen.Disks)
+	}
+	m.noteMachine(n.ID, n.Secret, &seen)
+	m.report(n.ID, n.Secret, rep)
+	if count() != 1 {
+		t.Fatalf("said again: %v", j.Log)
 	}
 }

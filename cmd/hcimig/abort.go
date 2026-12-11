@@ -48,6 +48,7 @@ type passCtl struct {
 	conn       net.Conn
 	pc         *proto.Conn // the session on conn, once it is authenticated: told why it ends (transfer.SayStop)
 	paused     bool        // the stop is the manager's pause (Command.Paused): goes on later, not a person's stop
+	person     bool        // the stop is a person's pause (Command.PersonPause): goes on when it is resumed
 	holdPause  bool        // a final copy ordered to keep the pause after it (hold.go)
 	release    func()
 	wake       chan struct{} // closed on abort: interrupts waits
@@ -107,13 +108,27 @@ func (p *passCtl) pausedStop() bool {
 	return p.paused
 }
 
+// personPausedStop: the stop is a person's pause, not a stop.
+func (p *passCtl) personPausedStop() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.person
+}
+
 // stopEndLine: the source's line for a pass that ended on the manager's
 // stop. The lab, release 144: a copy the manager paused (a planned pause, a
 // pace probe, a cutover's turn) ended "pass stopped by the operator" on the
-// source while the manager said it was paused and goes on later.
+// source while the manager said it was paused and goes on later; a person's
+// pause did the same until the manager said which it was (PersonPause).
 func stopEndLine(p *passCtl) string {
 	if p.pausedStop() {
 		return "pass paused by the manager; the source was released, and the copy goes on later"
+	}
+	if p.personPausedStop() {
+		return "pass paused by the operator; the source was released, and the copy goes on when it is resumed"
 	}
 	return "pass stopped by the operator; the source was released"
 }
@@ -157,7 +172,11 @@ func (p *passCtl) abort() (bool, string) { return p.abortWhy(false) }
 // The new VM is told which before the connection closes (transfer.SayStop),
 // so that it records a stop or a pause and not a broken connection (the
 // lab, release 144: "disk.write FAILED after 20m24s" for a planned pause).
-func (p *passCtl) abortWhy(paused bool) (bool, string) {
+func (p *passCtl) abortWhy(paused bool) (bool, string) { return p.abortFor(paused, false) }
+
+// abortFor is abortWhy; person: a person paused the copy (it goes on when
+// it is resumed), said as such to the new VM and in the source's lines.
+func (p *passCtl) abortFor(paused, person bool) (bool, string) {
 	p.mu.Lock()
 	if p.finalizing {
 		p.mu.Unlock()
@@ -166,14 +185,21 @@ func (p *passCtl) abortWhy(paused bool) (bool, string) {
 	if !p.aborted {
 		p.aborted = true
 		p.paused = paused
+		p.person = person && !paused
 		close(p.wake)
 	}
-	c, pc := p.conn, p.pc
+	c, pc, why := p.conn, p.pc, transfer.StoppedStep
+	switch {
+	case p.paused:
+		why = transfer.PausedStep
+	case p.person:
+		why = transfer.PersonPausedStep
+	}
 	p.mu.Unlock()
 	if c != nil {
 		if pc != nil {
 			c.SetWriteDeadline(time.Now().Add(sayStopWait))
-			transfer.SayStop(pc, paused)
+			transfer.SayStopAs(pc, why)
 		}
 		c.Close()
 	}

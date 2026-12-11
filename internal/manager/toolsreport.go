@@ -166,7 +166,7 @@ func (m *Manager) toolsReportOptions(j *Job, o map[string]string) {
 // <code>".
 func (m *Manager) hToolsReport(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "POST")
 		return
 	}
 	ip := hostOf(r.RemoteAddr)

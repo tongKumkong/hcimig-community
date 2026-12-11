@@ -210,6 +210,23 @@ func TestGoBackSourceWords(t *testing.T) {
 	if !m.backSourceEvent(j, e) || !j.Back.ByHand || !strings.Contains(j.Back.Source, "no such VM") {
 		t.Fatalf("failed: %+v", j.Back)
 	}
+	// The lab, release 148: a person had started the source by hand after
+	// the cutover; the reader found it running and started nothing.
+	j.Back.Source = "was told (the record says whether it did)"
+	j.Detail = "went back: " + j.Back.Source
+	e = &trace.Event{Step: "power.source-on", Role: "source", Ph: trace.PhOK, T: time.Now(), F: trace.F{"was_running": true}}
+	if !m.backSourceEvent(j, e) || j.Back.ByHand || !strings.Contains(j.Back.Source, "The source VM was running already when hcimig went back (started outside hcimig): nothing was started") || strings.Contains(j.Back.Source, "started the source VM again") {
+		t.Fatalf("running already: %+v", j.Back)
+	}
+	e.F = trace.F{"already_connected": true}
+	if !m.backSourceEvent(j, e) || !strings.Contains(j.Back.Source, "network cards were connected already when hcimig went back (connected outside hcimig): nothing was changed") {
+		t.Fatalf("connected already: %+v", j.Back)
+	}
+	// The report's fact says it too.
+	fs := trailFacts([]trace.Event{{Pass: 1, Step: "power.source-on", Ph: trace.PhOK, Role: "source", T: time.Now(), F: trace.F{"was_running": true}}}, 1, time.Time{})
+	if len(fs) != 1 || fs[0].Step != "power.source-wasback" {
+		t.Fatalf("report fact: %+v", fs)
+	}
 }
 
 // M9: a source its platform lists as powered off is not said to run.

@@ -1783,7 +1783,7 @@
   W.createJob = function (b) {
     var n = this.nodes[b.source_node];
     if (!n || n.kind !== 'agent' || !n.machine) throw fail('pick an enrolled source');
-    for (var k in this.jobs) if (this.jobs[k].source_node === n.id && this.jobs[k].state !== 'done') throw fail('source "' + n.name + '" already has job "' + this.jobs[k].name + '"');
+    for (var k in this.jobs) if (this.jobs[k].source_node === n.id && this.jobs[k].state !== 'done') throw fail('source "' + n.name + '" already has job "' + this.jobs[k].name + '"', 409);
     var dest = b.destination || 'manual';
     if (!this.dests[dest]) throw fail('destination "' + dest + '" is not configured');
     // Software RAID as plain disks (the default where the reader offers it).
@@ -2228,7 +2228,7 @@
         Object.keys(this.nodes).forEach(function (k) { if (self.nodes[k].job_id === j.id) self.nodes[k].job_id = ''; });
         delete this.jobs[id];
         break;
-      default: throw fail('unknown action "' + action + '"');
+      default: throw fail('there is no call /api/jobs/' + id + '/' + action, 404);
     }
     if (j.state !== 'failed') delete j.failed_step;
     this.changed();

@@ -1,6 +1,6 @@
 package manager
 
-// Housekeeping (docs/api.md, G): finished machines are archived after a
+// Housekeeping (docs/api-reference.md, "Housekeeping"): finished machines are archived after a
 // while (out of state.json and the default lists, still searchable and in
 // reports); the whole manager is backed up and restored as one file.
 
@@ -157,7 +157,11 @@ func (m *Manager) hArchive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodGet {
-		fail(w, 405, errors.New("GET, or POST /api/archive/run"))
+		if strings.HasSuffix(r.URL.Path, "/run") {
+			wrongMethod(w, "POST")
+		} else {
+			wrongMethod(w, "GET")
+		}
 		return
 	}
 	q := r.URL.Query()
@@ -231,7 +235,7 @@ func (m *Manager) restorePath() string { return filepath.Join(m.cfg.DataDir, "re
 // hBackup: GET /api/backup.
 func (m *Manager) hBackup(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		fail(w, 405, errors.New("GET"))
+		wrongMethod(w, "GET")
 		return
 	}
 	m.Flush() // the log lines so far are in their files
@@ -292,7 +296,7 @@ func (m *Manager) hBackup(w http.ResponseWriter, r *http.Request) {
 // under its copies).
 func (m *Manager) hRestore(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "POST")
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<30))

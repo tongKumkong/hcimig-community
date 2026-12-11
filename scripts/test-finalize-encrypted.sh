@@ -37,10 +37,38 @@ vol "$T/empty"
 [ -z "$(encrypted_of "$T/empty")" ] && ok "an empty volume is not taken for encrypted" || fail "empty taken for $(encrypted_of "$T/empty")"
 [ -z "$(encrypted_of "$T/missing")" ] && ok "a device that cannot be read is not taken for encrypted" || fail "missing device"
 
+# A BitLocker volume of Windows 7 and later with its metadata: one copy 64 KiB
+# in, a description entry and two key protectors, the second of type $2
+# ('\\000\\000' is the clear key of a suspended volume, '\\000\\010' a
+# recovery password). The same layout as the manager's test (inventory).
+fve() {
+  vol "$1"; put "$1" 0 '\353\130\220-FVE-FS-'
+  put "$1" 160 '\073\326\147\111\051\056\330\112\203\231\366\243\071\343\320\001'
+  put "$1" 176 '\000\000\001\000\000\000\000\000'
+  put "$1" 65536 '\055FVE-FS-'; put "$1" 65546 '\002\000'
+  put "$1" 65600 '\230\000\000\000\001\000\000\000\060\000\000\000'
+  put "$1" 65648 '\020\000\007\000\002\000'
+  put "$1" 65664 '\054\000\002\000\010\000\001\000'; put "$1" 65698 '\000\001'
+  put "$1" 65708 '\054\000\002\000\010\000\001\000'; put "$1" 65742 "$2"
+}
+fve "$T/locked" '\000\010'
+fve "$T/susp" '\000\000'
+fve "$T/vista" '\000\000'; put "$T/vista" 160 '\000\000\000\000'
+fve "$T/torn" '\000\000'; put "$T/torn" 65536 '\055XXX-XX-'
+[ "$(encrypted_of "$T/locked")" = BitLocker ] && ok "a BitLocker volume with a TPM and a recovery password is locked" || fail "locked volume: '$(encrypted_of "$T/locked")'"
+[ "$(encrypted_of "$T/susp")" = BitLocker-suspended ] && ok "a BitLocker volume with the clear key is suspended" || fail "suspended volume: '$(encrypted_of "$T/susp")'"
+[ "$(encrypted_of "$T/vista")" = BitLocker ] && ok "a header without the Windows 7 identifier is not judged" || fail "vista header: '$(encrypted_of "$T/vista")'"
+[ "$(encrypted_of "$T/torn")" = BitLocker ] && ok "metadata that does not read as such is taken for locked" || fail "torn metadata: '$(encrypted_of "$T/torn")'"
+
 # The system volume itself is encrypted: said with what to do.
-: > "$OUT"; WARNINGS=0; ENC_BITLOCKER=""; ENC_LUKS=""; WINDOWS_DONE=0; LINUX_DONE=0
+: > "$OUT"; WARNINGS=0; ENC_BITLOCKER=""; ENC_LUKS=""; ENC_BL_SUSPENDED=""; WINDOWS_DONE=0; LINUX_DONE=0
 note_encrypted /dev/vda3 BitLocker; report_encrypted
-[ "$WARNINGS" = 1 ] && grep -q '/dev/vda3 is a BitLocker volume: .*Nothing in it was adapted.*recovery key.*manage-bde -off' "$OUT" && ok "an encrypted Windows system volume: nothing adapted, recovery key, what to do" || { fail "system volume message"; cat "$OUT"; }
+[ "$WARNINGS" = 1 ] && grep -q '/dev/vda3 is a BitLocker volume: .*Nothing in it was adapted.*recovery key: that is expected, have the key at hand.*suspend BitLocker on the source before the final copy and resume it on the new VM.*through the agent inside Windows' "$OUT" && ! grep -qi 'manage-bde\|turn BitLocker off\|decrypt' "$OUT" && ok "an encrypted Windows system volume: nothing adapted, the recovery key expected, the options, no decrypting first" || { fail "system volume message"; cat "$OUT"; }
+
+# The system volume is suspended: no key asked, resume on the new VM.
+: > "$OUT"; WARNINGS=0; ENC_BITLOCKER=""; ENC_LUKS=""; ENC_BL_SUSPENDED=""; WINDOWS_DONE=0; LINUX_DONE=0
+note_encrypted /dev/vda3 BitLocker-suspended; report_encrypted
+[ "$WARNINGS" = 1 ] && grep -q '/dev/vda3 is a BitLocker volume: .*Nothing in it was adapted.*BitLocker is suspended on it: Windows starts without asking for the key; run Resume-BitLocker on the new VM afterwards' "$OUT" && ! grep -q 'recovery key' "$OUT" && ok "a suspended Windows system volume: starts without a key, resume afterwards" || { fail "suspended system volume message"; cat "$OUT"; }
 
 # Only a data volume is encrypted next to a Windows that was adapted.
 : > "$OUT"; WARNINGS=0; ENC_BITLOCKER=""; ENC_LUKS=""; WINDOWS_DONE=1

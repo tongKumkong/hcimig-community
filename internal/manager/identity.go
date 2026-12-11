@@ -163,7 +163,7 @@ func (m *Manager) hManager(w http.ResponseWriter, r *http.Request) {
 			m.audit(r, "manager.rename", "", trace.F{"name": n})
 		}
 	default:
-		fail(w, 405, errors.New("GET or POST"))
+		wrongMethod(w, "GET or POST")
 		return
 	}
 	m.mu.Lock()
@@ -182,6 +182,15 @@ func (m *Manager) takeOver(j *Job, from string) error {
 	}
 	if from == m.ID {
 		return errors.New("that is this manager's own id")
+	}
+	// Only the VMware and Nutanix readers remove another manager's
+	// snapshots: for any other source it would have no effect.
+	kind := ""
+	if j.Origin != nil && m.Conns[j.Origin.Connection] != nil {
+		kind = m.Conns[j.Origin.Connection].Kind
+	}
+	if kind != "vsphere" && kind != "nutanix" {
+		return errors.New("taking a machine over removes another manager's snapshots of a VM read through VMware vSphere or Nutanix AHV; this machine is not read that way, so there is nothing to take over")
 	}
 	for _, a := range j.Adopt {
 		if a == from {

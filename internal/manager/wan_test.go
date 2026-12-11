@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -168,6 +169,10 @@ func TestPublicListenerServesOnlyNodePaths(t *testing.T) {
 	// Downloads a remote install needs.
 	if code, h, body := w.do(t, base, "GET", "/dl/auto?os=linux&arch=x86_64&kernel=5.10.0", nil, nil); code != 200 || h.Get("X-Hcimig-File") != "hcimig-linux-amd64" || body != "binary hcimig-linux-amd64" {
 		t.Fatalf("public auto download: %d %q %q", code, h.Get("X-Hcimig-File"), body)
+	}
+	// With the program's checksum, which a self-update checks.
+	if code, h, _ := w.do(t, base, "GET", "/dl/auto?os=linux&arch=x86_64&kernel=5.10.0", nil, nil); code != 200 || h.Get(BuildSumHeader) != fmt.Sprintf("%x", sha256.Sum256([]byte("binary hcimig-linux-amd64"))) {
+		t.Fatalf("the checksum: %q", h.Get(BuildSumHeader))
 	}
 	if code, _, _ := w.do(t, base, "GET", "/dl/hcimig-linux-amd64", nil, nil); code != 200 {
 		t.Fatalf("public binary download: %d", code)

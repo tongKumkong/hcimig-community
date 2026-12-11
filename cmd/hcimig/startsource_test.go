@@ -84,6 +84,37 @@ func TestStartSourceAgain(t *testing.T) {
 	if err := startSourceAgain(&agentBusy{}, &passSource{name: "vm", platform: "hyperv"}, cmd); err == nil || !strings.Contains(err.Error(), "by hand") {
 		t.Fatalf("a platform without the call: %v", err)
 	}
+	// The lab, release 148: the source had been started by hand after the
+	// cutover. It is not started, and the step says so with a field the
+	// manager words its record by.
+	trace.SetDefault(trace.New(trace.Options{Node: "t", Role: "source", Stderr: io.Discard}))
+	starts := 0
+	running := &passSource{name: "vm", platform: "hyperv", isOff: func() (bool, error) { return false, nil }, start: func() error { starts++; return nil }}
+	err := startSourceAgain(&agentBusy{}, running, cmd)
+	var end *trace.Event
+	for _, e := range tl().Recent(50) {
+		if e.Step == "power.source-on" && e.Ph == trace.PhOK {
+			e := e
+			end = &e
+		}
+	}
+	if err != nil || starts != 0 || end == nil || end.Msg != "the source VM was running already (started outside hcimig): nothing was started" || end.F["was_running"] != true {
+		t.Fatalf("running already: err %v, started %d, end %+v", err, starts, end)
+	}
+	// Off: started as before.
+	running.isOff = func() (bool, error) { return true, nil }
+	if err := startSourceAgain(&agentBusy{}, running, cmd); err != nil || starts != 1 {
+		t.Fatalf("off: err %v, started %d", err, starts)
+	}
+	// The readers' words for cards found connected already.
+	for _, s := range []string{"every card hcimig had disconnected is connected already", "every adapter hcimig had disconnected is on a virtual switch already"} {
+		if !cardsAlreadyOn(s) {
+			t.Fatal(s)
+		}
+	}
+	if cardsAlreadyOn("connected again as before: Network adapter 1") {
+		t.Fatal("a reconnect taken for cards found connected")
+	}
 }
 
 // Shutting the source down before the final copy: counted as done by this

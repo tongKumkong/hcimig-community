@@ -1,6 +1,6 @@
 package manager
 
-// The time zone of names the manager makes (docs/api.md, "Time zone of
+// The time zone of names the manager makes (docs/api-reference.md, "Time zone of
 // job names"). The manager VM's clock runs in UTC, which is not the time
 // the people see: a job made at 02:20 local time was called ..._1920.
 // One rule: the manager names jobs, in the zone set in Settings

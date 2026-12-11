@@ -10,7 +10,7 @@ Other documents:
 
 - [README.md](../README.md): what hcimig is, its features, the quick start.
 - [reference.md](reference.md): status per part, how a copy works, the boot image, logs.
-- [docs/api.md](api.md): every API call. This guide points to its sections.
+- [docs/api.md](api.md): every API call.
 - [docs/after-migration.md](after-migration.md): what is different on the new VM.
 - [docs/changes.md](changes.md): every change hcimig makes on sources, platforms and the new VM, the overrides, and how to audit them.
 - [docs/reference.md](reference.md#status--read-this-first): what is proven on real systems and what is
@@ -36,6 +36,9 @@ Contents:
 11. [The audit record](#11-the-audit-record)
 12. [Troubleshooting by symptom](#12-troubleshooting-by-symptom)
 13. [Command line cheat sheet](#13-command-line-cheat-sheet)
+
+Looking for one thing on the night? Section 8 starts with a list of its parts; section 12 is ordered by
+what you see on the screen.
 
 ---
 
@@ -179,41 +182,23 @@ Built and tested against simulated platforms; not yet run against a real datasto
   (the source is off, off the network or paused), every other copy from the same host or through the
   same site (collector, link between sites) is paused at a block boundary: its source releases its
   snapshot or checkpoint, what it wrote stays on its new VM, and it waits in the line. No new copy starts
-  from that host or site. The destination's datastore is not part of this rule (since 2026-12-11, after
-  release 143; before, no copy to the same datastore started either: one HCI usually has one datastore
-  for every machine, and on the lab every due copy waited 45 s to 4.5 min for unrelated cutovers while
-  its own host was idle); the datastore keeps only its own count of copies at once. When the final copy
+  from that host or site. The destination's datastore is not part of this rule (one HCI usually has one
+  datastore for every machine, so holding it would hold every copy for unrelated cutovers); the
+  datastore keeps only its own count of copies at once. When the final copy
   has read its source (the new VM adapts the system), they go on by themselves. Each one's record says
   "gives way to the cutover of <name>" and, at the end, either "this copy goes on" or, when the host's
   or the site's own line still holds it, "this copy takes its place in the line again (waits for …)".
   The copy before a cutover (its source keeps
   running) and other final copies do not give way. What it costs the paused copy: its next pass reads
   again what was written since its last good copy (all of the disk where the source keeps no record of
-  its writes, such as a first copy) and sends only what the new VM does not have yet.
-- **A paused copy that compares every block goes on where that is provably right.** A copy that had no
-  record of what is on the new VM to go by (the first one, one after the new VM was restarted from the
-  boot image, a verify, the compare before a cutover) may be paused (by a try of one more copy at once,
-  or to give way to a cutover), stopped by a person, or broken off. Since release 145 its reader keeps
-  what it compared, in its memory, and the next pass of the job does not read that again where the
-  source provably still holds it:
-  - the source is in the same state (a powered-off VMware VM whose disk is unchanged): all of it is used;
-  - the platform's record of writes (VMware changed-block tracking, Hyper-V, SCP) names what was
-    written since: all of it is used but those areas, which are read again. Not where that record is
-    not proven yet (mode "checked") or is off;
-  - otherwise (a running source without such a record, other disks, a compare that tests the source's
-    record, a reader that was started again) the compare starts from the first block, as before.
-
-  Either way what is already on the new VM is not sent again: a block is skipped only when the new VM
-  gives for it the hash read from the source then. The next pass's first lines (step "Go on from a copy
-  that stopped") say which, and why. A reader of release 144 or older compares every block again and
-  the pause line says so ("its reader is older than this manager"). Until release 143 the line said
-  "goes on from the blocks already copied" in every case.
+  its writes, such as a first copy) and sends only what the new VM does not have yet. A paused copy
+  that was comparing every block goes on from what it compared where that is provably right: section
+  8.6, "When a paused or stopped copy goes on".
 - A source that names no host (an agent inside the machine, Hyper-V, Nutanix) is not held at the host
   gate.
 
-In the console: *Settings → Copies at the same time from one host* shows what was found for each host
-and can fix a number ("Always one at a time", "Always 2 at the same time", ...). With a fixed number,
-nothing is tried.
+In the console: *Settings → Copies at once per host* shows what was found for each host and can fix a
+number ("Always one at a time", "Always 2 at once", ...). With a fixed number, nothing is tried.
 
 **New VM creation** (`internal/manager/create.go`): machines saved with "Save and start" wait in a line
 per HCI. The manager starts with 2 creations at once, adds one when creations keep coming back about as
@@ -400,7 +385,8 @@ Notes:
 
 - Use the lean API calls in scripts. `GET /api/state` (the full form) is 242 MB at 20,000 machines and
   is for admins only. Use `/api/machines`, `/api/summary`, `/api/state?jobs=0` and
-  `/api/state?slim=1&ids=...` instead (docs/api.md, "`/api/state?slim=1`").
+  `/api/state?slim=1&ids=...` instead, and keep `GET /api/events` open to know when to read again
+  (docs/api-reference.md, "Following progress at scale").
 - Finished machines leave the lists `archive_after_days` after their cutover (default 30). They go to
   `archive.json`; the migration report still lists them. This keeps the working state small.
 - Download backups to somewhere else than the manager's data disk.
@@ -483,7 +469,7 @@ When an operator tries something it may not do, it gets `403` with a sentence li
 
 With hundreds of clusters, you do not want to pick a destination for each VM. **Mapping rules** pick
 it. They are stored on the manager (admin only) and used when a job is created without a destination
-and without a target. Details: docs/api.md, section E.
+and without a target. Details: docs/api-reference.md, "Mappings".
 
 **Rules place a machine when it is added.** After a rule is corrected, the machines it placed stay where
 they were sent until someone applies the rules again: in *All machines* filter by **Placed by** (the rule's
@@ -623,7 +609,7 @@ is not offered while a copy runs or for a VM you made by hand.
 
 A **wave** is a group of machines that move together, with a cutover window. Waves are made by an admin
 (console *Waves*, or `POST /api/waves`); operators run the waves in their scope. Details: docs/api.md,
-section F.
+"Waves".
 
 ```json
 {"name": "w-finance", "note": "finance, weekend 1", "interval_min": 30,
@@ -805,7 +791,7 @@ still to cut over is in that wave; otherwise those machines are refused with tha
    |---|---|
    | *Try again* (`app-group retry`) | the failed machines' cutovers are started again; the others keep waiting |
    | *Start the ones that are good* (`app-group start-good --yes`) | the machines that are not ready are left out of this cutover and the rest goes on. Your name and the machines left out are written into the record. A machine left out stays as it is, or ends its own cutover by itself, and is cut over alone later |
-   | *Give up this cutover* (`app-group give-up --yes`) | no new VM is started. Sources that were shut down or disconnected for it come back in start order, tier 1 first; the new VMs that were switched go back to the hcimig image, so the next copy sends only what changed. The group can be cut over again |
+   | *Give up this cutover* (`app-group give-up --yes`) | no new VM is started. Sources that were shut down or disconnected for it come back in start order, tier 1 first, and each machine's record says what its reader found (section 8.4, "When a held cutover is given up"); the new VMs that were switched go back to the hcimig image, so the next copy sends only what changed. The group can be cut over again |
 
    A hold ends by itself when its cause is gone (the machine that was behind became ready).
 6. **Sources off, then the start by tier.** When every machine is ready, the sources that are still on
@@ -820,8 +806,8 @@ From step 6 on there is no way back by hcimig, as after any cutover (section 8.8
 
 **Nothing is added to what was chosen for the sources**, with one exception. Each machine keeps its own
 choice (left running, disconnected, shut down). The cutover dialog of the group says how many sources
-stay on the network: such a source and its new VM are both on the network afterwards. The exception
-(since 2026-12-11): for a Linux machine read by its own agent, with "Also pause writes" and "shut down"
+stay on the network: such a source and its new VM are both on the network afterwards. The exception:
+for a Linux machine read by its own agent, with "Also pause writes" and "shut down"
 or "disconnect", "Keep writes paused until the source is off the network" is ticked by hcimig in a group
 (docs/changes.md, "Preselected for databases and application groups"; a database found on a machine
 preselects it outside a group too). The group's dialog lists those machines, each with its box and why, and unticking one is
@@ -880,7 +866,7 @@ table in [reference.md](reference.md#status--read-this-first).
 
 ## 7. SCP as a destination
 
-Details: docs/api.md, section H. The route offered is the **admin route**: the new VM is made and copied
+Details: docs/api-reference.md, "SCP". The route offered is the **admin route**: the new VM is made and copied
 on the HCI cluster of an SCP resource pool, like any HCI destination. At the cutover, after the VM is
 switched to its own disk and before it is started, SCP is asked to find it, hand it to the tenant (when
 there is one), and put it into its group and onto its networks. A pool whose HCI you are not signed in
@@ -932,12 +918,12 @@ the cutover (cloning the new VM) needs it.
 
 Not made by itself:
 
-- for an SCP connection added before this release (only **List again** of one added since does it), and
-  while this manager has exactly one destination: a job created without a destination
+- for an SCP connection added by a manager that did not do this yet (**List again** on it does not
+  either), and while this manager has exactly one destination: a job created without a destination
   (`hcimig ctl create` without `--destination`) goes to that one, and a second destination would turn it
   into "say which". Set the pool up in its row then;
 - for a pool whose SCP destination a person removed (the pool's row then has the HCI sign-in first and
-  **Make VMs through SCP** beside it, as before; `route_removed` in the pool list);
+  **Make VMs through SCP** beside it; `route_removed` in the pool list);
 - when the name `scp-<pool>` belongs to another destination;
 - for an SCP added by an account that is not an admin.
 
@@ -1024,10 +1010,10 @@ check:
 | Storage policy of the new VMs' disks | only when the destination names one: that the datastore has it | "datastore ... has no storage policy "..." (it has: ...)": change the settings |
 | Make, read and delete a test VM through SCP | only in the deep check: a small VM made as a migration makes one, read back, deleted | SCP's own sentence for what it refused; a block until a check passes again |
 
-**The deep check of an SCP destination** (*Deep check…* on the pool's row, `{"deep": true}`; run on
-SCP 6.12.0 on 2026-12-05: 1 min 28 s with the upload of the boot image, about half a minute after that). Reading cannot show everything: on 2026-12-04
-two sites met their first refusal (the host name of the VM, the path of the boot image) only when the first
-machine was added. The deep check makes that first VM without a machine: `hcimig-check-…`, 1 CPU, 512 MB,
+**The deep check of an SCP destination** (*Deep check…* on the pool's row, `{"deep": true}`; measured on
+SCP 6.12.0 of the test lab: 1 min 28 s with the upload of the boot image, about half a minute after that).
+Reading cannot show everything: sites have met their first refusal (the host name of the VM, the path of
+the boot image) only when the first machine was added. The deep check makes that first VM without a machine: `hcimig-check-…`, 1 CPU, 512 MB,
 a 1 GiB disk, on the destination's datastore, storage policy and network, with the boot image in its CD
 drive (uploaded first when SCP does not have it yet, about a minute). It is never started and its card is
 not connected. It is read back and deleted; SCP keeps a deleted VM in its recycle bin until it empties it.
@@ -1035,8 +1021,8 @@ The dialog lists this before anything is made. If the delete fails, the report n
 you can delete it in SCP. It is not tried when a line above it failed. A read-only **Check again**
 afterwards shows the test VM line as "not needed" again.
 
-**Storage policy and boot image of an SCP destination** (the pool's row, *Change*; built 2026-12-05; on
-SCP 6.12.0 the policy list was read and a test VM was made with a policy that is not the default). Choose a datastore and the form offers its
+**Storage policy and boot image of an SCP destination** (the pool's row, *Change*; on SCP 6.12.0 of the
+test lab the policy list was read and a test VM was made with a policy that is not the default). Choose a datastore and the form offers its
 storage policies (replicas, performance class); with *Automatic* as the datastore, or on an SCP older than
 6.9.0, there is none to choose and SCP's default applies. It applies to VMs made from then on. The boot
 image is uploaded by the manager by itself, once per pool; **Use an ISO image already in SCP** is for a site
@@ -1045,11 +1031,11 @@ the current one: after a manager update, upload the new ISO and choose it again.
 image's file is. One that is not where SCP puts the images uploaded through its API is refused by its path
 (SCP 6.12.0: "The ISO file does not exist. Please check the CD/DVD configuration of the VM and try again.";
 6.11.3: "The image file (...) does not exist"); the VM is then made without it and the image goes into its
-CD drive by id, so that VM has no tools ISO (next paragraph). Until 2026-12-05 the 6.12.0 sentence was not
-taken as that and the VM was not made; the correction is tested on the fake SCP, not yet on a real one.
+CD drive by id, so that VM has no tools ISO (next paragraph). That the 6.12.0 sentence is taken so is
+tested on the fake SCP, not yet on a real one.
 
 **A new VM without HCI's tools image.** When SCP did not take the boot image by its path, the VM is made
-with the image by id and has no tools ISO; the same after "Restart from the current boot image". The
+with the image by id and has no tools ISO; the same after *Start it from the boot image again*. The
 machine's page and the Cut over dialog say so before the cutover: the tools are not installed by themselves
 (a Windows system then starts from an IDE disk); install them from the VM's page in SCP afterwards.
 
@@ -1081,7 +1067,7 @@ that is fixed. The same "what to do" line is shown with a hand-over that failed.
 not know is not left bare either: its line says where to read more (SCP's operation log, at that time).
 When many machines are added at once, the result card says what to do once per kind of refusal it knows,
 with how many machines it is about ("What to do: 12 machines: Link the tenant to the resource pool in
-SCP ..."), next to **Try the refused ones again**.
+SCP ..."), next to **Try the 12 refused again**.
 
 A machine that goes into a pool names its sixth step "Running in SCP"; handed over, its state reads
 "In SCP" in both lists (`in_scp` on its row). The last column of the board is "Running on HCI or in SCP"
@@ -1200,6 +1186,28 @@ source is never touched.
 
 ## 8. The cutover night
 
+In short: the day before, check that the wave is In sync and has no problems, read each machine's
+forecast and what it does to its source (8.3). On the night, planned cutovers start by themselves;
+watch Problems, and answer a cutover that waits for a person (8.4). Pause the other waves if you want
+the links quiet (8.6). Afterwards read the check of each new VM (8.7a) and hand over the report (8.13).
+
+| You want to know | Where |
+|---|---|
+| what a status, a group or a cause means | 8.1, 8.2 |
+| how long a cutover will take, and why a machine's is long | 8.3 |
+| domain controllers, databases, services to stop, BitLocker, the TPM | 8.3 |
+| a cutover that waits: source not confirmed off, its address answers, a source started by hand | 8.4 |
+| what happens to the source when a held cutover is given up | 8.4 |
+| compare every block before the cutover (verify) | 8.5 |
+| pause every copy of a wave, and what a paused copy does when it goes on | 8.6 |
+| act on many machines at once | 8.7 |
+| after the cutover: checked, not checked yet, needs a look | 8.7a |
+| go back to the source | 8.8 |
+| look at the migrated machine without a cutover (test start) | 8.9 |
+| the CSV files for the CMDB and firewall teams | 8.10 |
+| notifications, cutover hooks | 8.11, 8.12 |
+| the migration report | 8.13 |
+
 ### 8.1 What the pages show
 
 *All machines* filters and groups by site, cluster, host, destination, wave and cause. Where an SCP is
@@ -1255,13 +1263,18 @@ the Today page and the filters show (`causeText` in `internal/manager/machines.g
 | `source-offline:<site>` | "The source at <site> is offline" | check the link to that site |
 | `receiver-offline:<destination>` | "The new VM on <destination> does not report in" | open the new VM's console on HCI; the boot image menu shows network status |
 | `connection-locked:<connection>` | "The connection <connection> needs its sign-in" | sign in to that connection again |
-| `vm-claimed:<address>` | "Another machine (<address>) claimed to be its new VM; refused" | check the machine at <address>: it holds the enrollment secret and copied the new VM's MAC (section 3 of docs/security.md); the job goes on with the VM bound first |
+| `vm-late:<destination>` | "The new VM on <destination> was started but has not reported in: open its console on the platform" | section 12, "The new VM never reports in" |
+| `vm-claimed:<address>` | "Another machine (<address>) claimed to be its new VM; refused" | check the machine at <address>: it holds the enrollment secret and copied the new VM's MAC (section 6 of docs/security.md); the job goes on with the VM bound first |
 | `destination-blocked:<destination>` | "The destination <destination> cannot create VMs (see its check)" | open the destination's check (`hcimig ctl check hci-a`) |
 | `destination-full:<destination>` | "The destination <destination> has no room now" | free space or memory on HCI; it continues by itself |
 | `handover:<tenant>` | "Cut over, not yet in tenant <tenant>" | section 7.6 |
 | `handover:admin` | "Cut over, not yet in its SCP group and networks" | section 7.6 |
 | `retrying:<step>` | "Failed at <step>; tried again by itself" | usually wait; it retries 1, 2, 5, 10, 15 minutes |
 | `failed:<step>` | "Failed at <step>" | read the trail (section 12) |
+| `failed:<step>` of a cutover held for a person | "The cutover waits for a person: an address of the source answered on the new VM's network" (or "...: the hook before the start did not agree", "...: the source is not confirmed off") | section 8.4 (8.12 for the hook) |
+| `agent-service` | "Installed, but its service has not reached the manager" | section 12, "The agent's service never reached the manager" |
+| `check-look` | "Migrated, needs a look" | section 8.7a |
+| `went-back` | "A person went back after the cutover: decide what is next" | section 8.8 |
 
 Today's summary (`/api/summary`) lists every cause with its count and up to five machine names.
 `hcimig ctl machines --group problem` lists the machines themselves, with a cause column.
@@ -1284,40 +1297,78 @@ Today's summary (`/api/summary`) lists every cause with its count and up to five
      final one, while the source keeps running)
 4. Check what each machine does to its source (`keep` by default). If you chose `keep`, take the source
    off the network yourself before you start the new VM.
-   **Domain controllers and database servers.** Read "Checked before starting" on each machine's page
-   (API: `guest_roles` of the job; for a VM read through its platform it is filled after the first
-   copy). A machine found to be a domain controller is cut over only with its source shut down or off
-   the network before the final copy (`source-after` `shutdown` or `disconnect` on VMware, Hyper-V and
-   SCP), or on a person's recorded word (`hcimig ctl accept-role <job> domain-controller`); decide
-   which before the window, because a wave's "plan cutover" lists such a machine as refused with the
-   reason. While such a cutover waits for a person (an address that answered), the source stays off; a
-   cutover whose source ran again after its final copy is not let go on from that copy (section on the
-   address look below). For SQL Server, Exchange and the Linux databases the line names the services to stop for
-   the final copy. The whole of it, with the usual alternative of building a new domain controller:
-   [after-migration.md](after-migration.md), section 13.
-   **Each copy of a Windows VM read through Hyper-V counts inside it as a backup** (the checkpoint is
-   taken with the guest's backup service): Active Directory notes a backup time at every copy (event
-   1917), so its warning about a domain controller without a backup stays silent while copies run,
-   although hcimig asks for a backup of the type copy: keep your own backups going. SQL Server notes a copy-only backup and truncated no log on the lab;
-   Exchange is untested. The quiesced final copy on VMware is untested in this respect. Details:
-   [changes.md](changes.md), sections 3.1 and 3.2. A Windows agent tells the writers that no backup
-   was made, and Active Directory notes nothing (section 2.3 there).
-   **A Windows machine with the agent keeps running and writing during and after its final copy:
-   nothing pauses it.** Its final copy reads one shadow copy set of all volumes, taken with the
-   applications' writers, so a database arrives as its own backup would hold it; what is written after
-   that moment is on the old machine only. For a machine whose data must be complete: in its cutover
-   dialog, name the services to stop before the final copy (**Services to stop before the final copy**:
-   the names `sc query` shows, for example `MSSQLSERVER, SQLSERVERAGENT`; `hcimig ctl act settings
-   --arg '{"stop_services":["MSSQLSERVER"]}'` for many). They are stopped on the source right before
-   the final copy, started again by hcimig if the cutover does not happen, and left stopped after it.
-   Save the names before the window: the machine's record then says whether the source has services
-   of these names and which services depend on them and are stopped with them.
-5. For SCP: the quota checks run again at the cutover. Run the dry run (section 5.4) the day before.
-6. Look at **Short cutover** on each machine (`short_cutover` in `GET /api/machines`): yes or no, and
+5. Read "Checked before starting" on each machine's page: domain controllers, databases, services to
+   stop and encrypted disks are decided before the window (below).
+6. For SCP: the quota checks run again at the cutover. Run the dry run (section 5.4) the day before.
+7. Look at **Short cutover** on each machine (`short_cutover` in `GET /api/machines`): yes or no, and
    why. A "no" means that machine's final copy reads its whole disks: plan its downtime by size, or
    fix the reason first (table below).
 
-**What keeps a cutover short, by kind of source.** A cutover is the final copy, adapting the guest
+#### Domain controllers and database servers
+
+Read "Checked before starting" on each machine's page (API: `guest_roles` of the job; for a VM read
+through its platform it is filled after the first copy). A machine found to be a domain controller is
+cut over only with its source shut down or off the network before the final copy (`source-after`
+`shutdown` or `disconnect` on VMware, Hyper-V and SCP), or on a person's recorded word
+(`hcimig ctl accept-role <job> domain-controller`); decide which before the window, because a wave's
+"plan cutover" lists such a machine as refused with the reason. While such a cutover waits for a person
+(an address that answered), the source stays off; a cutover whose source ran again after its final copy
+is not let go on from that copy (8.4). For SQL Server, Exchange and the Linux databases the line names
+the services to stop for the final copy. The whole of it, with the usual alternative of building a new
+domain controller: [after-migration.md](after-migration.md), section 13.
+
+**Each copy of a Windows VM read through Hyper-V counts inside it as a backup** (the checkpoint is
+taken with the guest's backup service): Active Directory notes a backup time at every copy (event
+1917), so its warning about a domain controller without a backup stays silent while copies run,
+although hcimig asks for a backup of the type copy: keep your own backups going. SQL Server notes a
+copy-only backup and truncated no log (seen on the test lab); Exchange is untested. The quiesced final
+copy on VMware is untested in this respect. Details: [changes.md](changes.md), sections 3.1 and 3.2. A
+Windows agent tells the writers that no backup was made, and Active Directory notes nothing (section
+2.3 there).
+
+#### Windows with the agent: services to stop before the final copy
+
+**A Windows machine with the agent keeps running and writing during and after its final copy: nothing
+pauses it.** Its final copy reads one shadow copy set of all volumes, taken with the applications'
+writers, so a database arrives as its own backup would hold it; what is written after that moment is
+on the old machine only. For a machine whose data must be complete: in its cutover dialog, name the
+services to stop before the final copy (**Services to stop before the final copy**: the names
+`sc query` shows, for example `MSSQLSERVER, SQLSERVERAGENT`; `hcimig ctl act settings --arg
+'{"stop_services":["MSSQLSERVER"]}'` for many). They are stopped on the source right before the final
+copy, started again by hcimig if the cutover does not happen, and left stopped after it. Save the
+names before the window: the machine's record then says whether the source has services of these
+names and which services depend on them and are stopped with them.
+
+#### Encrypted disks (BitLocker) and the new VM's TPM
+
+hcimig never asks you to decrypt a source first. What happens depends on the route the machine is
+read on, and "Checked before starting" says it for each disk:
+
+- **Read through its platform (VMware, Hyper-V, Nutanix, SCP, HCI) or by the boot image**: a BitLocker
+  volume is copied as it is, still encrypted. When it is the Windows system volume, nothing can be
+  adapted at the cutover (no VirtIO driver, no HCI tools, the disk stays on IDE), and **Windows asks for
+  the recovery key at its first start on HCI: that is expected**. Have the recovery key at hand for the
+  night. To start without the prompt, suspend BitLocker on the source before the final copy and resume
+  it on the new VM afterwards, with the commands the pre-check gives:
+  `Suspend-BitLocker -MountPoint C: -RebootCount 0` for the system volume, plain
+  `Suspend-BitLocker -MountPoint D:` for a data volume (Windows refuses `-RebootCount` there), then
+  `Resume-BitLocker -MountPoint C:` (and each data volume) on the new VM. A volume whose key a TPM kept
+  needs the new VM's TPM for that. When the line comes: a reader through the platform finds encryption
+  when a copy opens the disks, so the pre-check says it at the first copy, not when the machine is
+  added.
+- **Read by the agent inside Windows**: Windows hands the agent the volumes decrypted. The copy on HCI is
+  not encrypted and Windows is adapted as usual; at the end of the cutover the record, the report and
+  the machine's Clean up say to turn BitLocker on again on the new VM.
+
+**The virtual TPM.** The new VM gets a TPM 2.0 of its own when the source has one; the machine's
+setting "TPM 2.0 on the new VM" (as the source, on, off) can say otherwise, until the new VM is made
+(`tpm` in `ctl act settings`). It is a new, empty TPM: keys the source's TPM holds do not move. The
+whole of it, per route and per system volume or data volume, with what was seen on the test lab:
+[after-migration.md](after-migration.md), section 11.
+
+#### What keeps a cutover short, by kind of source
+
+A cutover is the final copy, adapting the guest
 and switching the new VM to its own disk. Only the final copy can grow with the size of the disks,
 and only when the source cannot say what was written since the last copy. "Not proven" means built
 and tested against fakes, not yet run on a real system of that kind.
@@ -1325,17 +1376,19 @@ and tested against fakes, not yet run on a real system of that kind.
 | Source | What makes its cutover short | What breaks it (the next copy then compares everything, once) | Proven |
 |---|---|---|---|
 | VMware VM, powered off | Nothing was written: 256 check blocks per disk | The VM was started in between | yes (67 s cutover) |
-| VMware VM, running | Changed-block tracking (turned on by the first copy) | Tracking switched off in Settings; a snapshot or tracking reset by others; a disk resized | yes (lab: ESXi 6.5 through vCenter 6.7; two running VMs, each compared whole before its cutover, nothing missed) |
-| Hyper-V VM | Resilient change tracking: a reference point kept after each copy (at most two per job, removed when the job is deleted or moved, listed in the host check) | Configuration version below 8.0 (upgrade it); checkpoints turned off; the reference point removed by others; the host's record of reference points lost; a disk resized | yes (lab: one Windows Server 2022 host; Linux guests, and two running Windows Server 2022 guests under steady writes, each compared whole before its cutover, nothing missed, 2026-12-10). A disk whose id Hyper-V does not accept (seen on a `.vhd` file) is compared whole |
+| VMware VM, running | Changed-block tracking (turned on by the first copy) | Tracking switched off in Settings; a snapshot or tracking reset by others; a disk resized | yes (test lab: ESXi 6.5 through vCenter 6.7; two running VMs, each compared whole before its cutover, nothing missed) |
+| Hyper-V VM | Resilient change tracking: a reference point kept after each copy (at most two per job, and one more while a copy paused or stopped part way waits to go on; removed when the job is deleted or moved; listed in the host check, section 9.4) | Configuration version below 8.0 (upgrade it); checkpoints turned off; the reference point removed by others (the copy asks Hyper-V first and says so); the host's record of reference points lost; a disk resized | yes (test lab: one Windows Server 2022 host; Linux guests, and two running Windows Server 2022 guests under steady writes, each compared whole before its cutover, nothing missed). A disk whose id Hyper-V does not accept (seen on a `.vhd` file) is compared whole |
 | Nutanix AHV VM | The machine's setting "Track changes with a protection domain" (Automatic by default: a protection domain holding only this VM is added on the cluster for a VM in none; "Also use the VM's existing protection domain" adds hcimig's local snapshots to the domain a VM is already in; Off: none): changed regions between the protection-domain snapshot kept from the last good copy and the new one (at most two per job, so a failed or retried copy still asks Prism; removed after the cutover and when the job is deleted or moved). Off, or a VM already in a domain under Automatic: every copy compares the whole disks | Setting Off; the VM in another protection domain (Automatic), or in a Metro Availability, synchronous or inactive one; a kept snapshot deleted or expired (7 days); a disk resized; any error from Prism | no (on a real AOS 7.3 cluster: every Prism call of the route, and two snapshots read over iSCSI with the changed regions checked against the data; a whole migration has not run, nor the existing-domain case) |
 | Agent inside a running Linux (managed) | The kernel's block trace since the last copy | A restart of the agent or the machine; lost trace events; a kernel without the trace | no (real-kernel tests only) |
-| Agent inside a running Windows (managed) | The disk I/O event trace (ETW), checked by a self-test at the agent's start | A failed self-test; lost events; a restart of the agent or the machine; write counters that disagree with the trace | run on the lab on Windows Server 2022 (two migrations under load, nothing missed) and once on Windows 7 SP1; not yet on other Windows versions, so the compare before the cutover stays |
-| Machine started from the hcimig image | The kernel's write counters did not move: 256 check blocks per disk | Anything written to the disks while it ran | yes (lab: CentOS 3.9, 4.8 and 5.4 machines; every compare of the whole disks after an "unchanged" copy found nothing) |
+| Agent inside a running Windows (managed) | The disk I/O event trace (ETW), checked by a self-test at the agent's start | A failed self-test; lost events; a restart of the agent or the machine; write counters that disagree with the trace | run on the test lab on Windows Server 2022 (two migrations under load, nothing missed) and once on Windows 7 SP1; not yet on other Windows versions, so the compare before the cutover stays |
+| Machine started from the hcimig image | The kernel's write counters did not move: 256 check blocks per disk | Anything written to the disks while it ran | yes (test lab: CentOS 3.9, 4.8 and 5.4 machines; every compare of the whole disks after an "unchanged" copy found nothing) |
 
 When a copy could not use the tracking, its log says why (step `source.changed-areas`), and the
 machine's Short cutover turns to "no" until a copy that can use it again.
 
-**A record that is not proven is checked.** A record that says too little means blocks that are
+#### A record that is not proven is checked
+
+A record that says too little means blocks that are
 never copied: a new VM that boots and is silently different. So each kind of source has a mode
 (`change_record` in `POST /api/options`; a machine can override it with the action
 `change-record`):
@@ -1365,92 +1418,131 @@ fixed.
 
 ### 8.4 During the window
 
+In short: planned cutovers start by themselves; a cutover that cannot finish safely stops **before its
+new VM is started** and waits for you, in Problems. The three reasons it waits are below, each with its
+ways on; giving the cutover up puts the source back as it was.
+
 - Planned cutovers start by themselves (section 6). To start by hand:
   `hcimig ctl cutover <job> --yes`, or for a wave `POST /api/waves/w-finance/plan-cutover`.
 - Watch the **Problems** group. Each problem says its cause and the actions that fix it.
 - `hcimig ctl wait <job> --state done` returns only after the SCP hand-over ended.
-- **The source is not confirmed off.** With "Shut the source down" or "Take it off the network", the new
-  VM is started only when the source is known to be off. When the source's platform says the order
-  failed, says nothing within 90 s, or an agent told to disconnect never answered, the cutover stops at
-  its last step: the copy is complete, the new VM boots from its own disk, and it is **not started**. The
-  machine is in Problems ("Failed at: source shut down or taken off the network") and its page says why.
-  Three ways on:
-  - do nothing: the new VM starts by itself when the platform reports the source off (a guest that takes
-    long to shut down);
-  - **Tell the source again** (`POST /api/jobs/<id>/source-off`), for a source read through its platform:
-    the order is given again, its word awaited, the new VM started;
-  - check the source yourself, shut it down or disconnect it by hand, then **Start the new VM**
-    (`POST /api/jobs/<id>/boot`). The record says that a person chose to start.
-  Before 2026-12-04 the new VM was started all the same and only the record said so.
-- **The source's address answers on the new VM's network** (since 2026-12-10; a change to the default
-  flow). At the end of the final copy, before anything is switched, the boot image in the new VM asks on
-  the new VM's own network cards whether the source's IPv4 addresses answer (a few ARP probes that set no
-  address and change nothing). Nobody answers: one line in the record, and the cutover goes on as before.
-  Somebody answers: **the new VM is not switched to its own disk and not started**, nothing is done to the
-  source, and the machine is in Problems ("Not started: the source's address is in use"). Its page names
-  the address and the MAC address that answered, and says whether that is the source itself or another
-  machine.
-  This is what now happens with the default choice "Leave it as it is" when the source and the new VM are
-  on the same network: the cutover ends waiting for you instead of starting a second machine with the
-  same address. With "Shut the source down" or "Take it off the network" the source's own answer is
-  expected and nothing waits because of it; an answer from another machine waits all the same.
-  Ways on:
-  - take the machine that answers off the network (shut the source down, disable its cards), then **Look
-    again and start** (`hcimig ctl start-held <job> look`, `POST /api/jobs/<id>/boot?arg=look`): the new VM
-    asks again and the cutover goes on by itself when nobody answers;
-  - **Start anyway** (`hcimig ctl start-held <job> anyway --yes`): your word, recorded, for an address that
-    is meant to answer;
-  - **Start with network cards disconnected** (Sangfor HCI, not for a VM handed to SCP): the new VM starts
-    with every card disconnected; connect them on the platform later;
-  - **Cut over again**: a new final copy, which looks anew. Use it when the source kept running for long:
-    the new VM holds the source as it was at the end of the final copy, and the page says how long ago.
-  A source that hcimig shut down or disconnected before the final copy (a VMware, Hyper-V or SCP VM)
-  **stays off (or off the network) while the machine waits**, for as long as it waits (since
-  2026-12-11; before, it was started again at once, and a release then went on from the old copy: on the
-  lab a domain controller wrote 520 directory objects in between that the new VM never had). It is
-  started or connected again only when you give the cutover up (*Give up this cutover*, or
-  `hcimig ctl stop <job>`). If hcimig itself put the source back (an older manager), letting
-  the cutover go on makes a new final copy first, with the source off again; for a domain controller it
-  is refused: cut over again.
-  **A source started outside hcimig while the cutover waits** (since 2026-12-11, after release 143; on the lab a domain
-  controller was started by hand on its Hyper-V host and the release went on, said "the source is off"
-  and started the new VM beside it): the manager asks the source's reader what the platform says now
-  (VMware: power state and boot time; Hyper-V: state and uptime; SCP: power state; for a source taken off
-  the network: which cards are connected) about once a minute while the cutover waits, and again before
-  any release goes on (*Look again and start*, the look finding nobody, *start anyway*, a hook's release).
-  A source seen running is written into the machine's record at once, as a warning with the time it
-  started ("THE SOURCE WAS STARTED OUTSIDE HCIMIG (since about 09:52 UTC) …"), and into its application
-  group's hold. Then:
-  - a domain controller is refused, also on your word: cut over again;
-  - another machine is **not** shut down again by hcimig (somebody started it, perhaps on purpose) and the
-    cutover keeps waiting: cut over again (a new final copy, with the source shut down first), or shut
-    the source down yourself and then choose *start anyway*: the new VM starts from the old copy, and the
-    record says that what the source wrote while it ran is not on it. *Start anyway* is refused while the
-    source still runs: hcimig never starts the new VM beside it;
-  - the reader does not answer within 20 s, cannot ask its platform, or is release 143 or older: "could
-    not be confirmed". The manager's own release (the look finding nobody) does not go on; *start anyway*
-    does, recorded as your word. Update the readers (the Hyper-V host service, the VMware collector or
-    reader, the SCP reader) before a cutover with the source off first.
-  The record's line "the source is off" now says only what is known: "its platform said so at 09:55" after
-  a look; on the straight way, where the cutover goes on at once after the final copy, that it goes on at
-  once. What no platform tells: a source that was started and shut down again while the cutover waited
-  is off when asked.
-  What the look cannot see, and then says so in the record without stopping anything: IPv6 addresses; a
-  new VM whose card has no link; a boot image from before 2026-12-10; a source read through its platform
-  whose Linux gets its address from DHCP (only fixed addresses can be read from the copied system; a
-  Windows also gives the DHCP address of a lease that has not run out); a machine that answers only on
-  another network segment (an isolated or different destination network: nobody answers, the VM starts).
-  The record line of a look that found nobody names the network it looked on ("nobody answered there" on
-  the new VM's network, by name), and says when the source was still on its own network and did not
-  answer either: then the source's own network was not visible to the look (a Hyper-V internal switch, for
-  one), and the look says only that no machine on the new VM's network holds the address. The check after
-  the cutover looks at the address the new system reports; for a source read through its platform, which
-  reports none, at the first address set in the copied system's own settings.
-  A network device that answers for every address (proxy ARP) makes every cutover wait: set
-  `address_check=warn` for those machines (`--address-check warn`), or switch "Look for the source's
-  address before starting a new VM" off in Settings.
-  In a wave, or with several machines chosen, each machine waits on its own and counts as needing you on
-  Today ("Your turn"), as a source that is not confirmed off does; the others go on.
+- In a wave, or with several machines chosen, each machine that waits does so on its own and counts as
+  needing you on Today ("Your turn"); the others go on.
+
+#### The source is not confirmed off
+
+With "Shut the source down" or "Take it off the network", the new VM is started only when the source is
+known to be off. When the source's platform says the order failed, says nothing within 90 s, or an agent
+told to disconnect never answered, the cutover stops at its last step: the copy is complete, the new VM
+boots from its own disk, and it is **not started**. The machine is in Problems ("Failed at: source shut
+down or taken off the network") and its page says why. Three ways on:
+
+- do nothing: the new VM starts by itself when the platform reports the source off (a guest that takes
+  long to shut down);
+- **Tell the source again** (`POST /api/jobs/<id>/source-off`), for a source read through its platform:
+  the order is given again, its word awaited, the new VM started;
+- check the source yourself, shut it down or disconnect it by hand, then **Start the new VM**
+  (`POST /api/jobs/<id>/boot`). The record says that a person chose to start.
+
+#### The source's address answers on the new VM's network
+
+At the end of the final copy, before anything is switched, the boot image in the new VM asks on the new
+VM's own network cards whether the source's IPv4 addresses answer (a few ARP probes that set no address
+and change nothing). Nobody answers: one line in the record, and the cutover goes on. Somebody answers:
+**the new VM is not switched to its own disk and not started**, nothing is done to the source, and the
+machine is in Problems ("Not started: the source's address is in use"). Its page names the address and
+the MAC address that answered, and says whether that is the source itself or another machine.
+
+This is what happens with the default choice "Leave it as it is" when the source and the new VM are on
+the same network: the cutover ends waiting for you instead of starting a second machine with the same
+address. With "Shut the source down" or "Take it off the network" the source's own answer is expected
+and nothing waits because of it; an answer from another machine waits all the same. Ways on:
+
+- take the machine that answers off the network (shut the source down, disable its cards), then **Look
+  again and start** (`hcimig ctl start-held <job> look`, `POST /api/jobs/<id>/boot?arg=look`): the new VM
+  asks again and the cutover goes on by itself when nobody answers;
+- **Start anyway** (`hcimig ctl start-held <job> anyway --yes`): your word, recorded, for an address that
+  is meant to answer;
+- **Start with network cards disconnected** (`hcimig ctl start-held <job> cards-off --yes`; Sangfor HCI,
+  not for a VM handed to SCP): the new VM starts with every card disconnected; connect them on the
+  platform later;
+- **Cut over again**: a new final copy, which looks anew. Use it when the source kept running for long:
+  the new VM holds the source as it was at the end of the final copy, and the page says how long ago.
+
+What the look cannot see, and then says so in the record without stopping anything: IPv6 addresses; a
+new VM whose card has no link; a new VM running an older boot image without the look; a source read
+through its platform whose Linux gets its address from DHCP (only fixed addresses can be read from the
+copied system; a Windows also gives the DHCP address of a lease that has not run out); a machine that
+answers only on another network segment (an isolated or different destination network: nobody answers,
+the VM starts). The record line of a look that found nobody names the network it looked on ("nobody
+answered there" on the new VM's network, by name), and says when the source was still on its own
+network and did not answer either: then the source's own network was not visible to the look (a
+Hyper-V internal switch, for one), and the look says only that no machine on the new VM's network holds
+the address. The check after the cutover looks at the address the new system reports; for a source
+read through its platform, which reports none, at the first address set in the copied system's own
+settings.
+
+A network device that answers for every address (proxy ARP) makes every cutover wait: set
+`address_check=warn` for those machines (`--address-check warn`), or switch "Look for the source's
+address before starting a new VM" off in Settings.
+
+#### While a cutover waits, the source stays off
+
+A source that hcimig shut down or disconnected before the final copy (a VMware, Hyper-V or SCP VM)
+**stays off (or off the network) while the machine waits**, for as long as it waits: a source started
+again while the new VM waits would write what the new VM never gets (seen on the test lab: a domain
+controller wrote directory objects in between). It is started or connected again only when you give the
+cutover up (below). If an older manager put the source back itself, letting the cutover go on makes a
+new final copy first, with the source off again; for a domain controller it is refused: cut over again.
+
+**A source started outside hcimig while the cutover waits.** The manager asks the source's reader what
+the platform says now (VMware: power state and boot time; Hyper-V: state and uptime; SCP: power state;
+for a source taken off the network: which cards are connected) about once a minute while the cutover
+waits, and again before any release goes on (*Look again and start*, the look finding nobody, *start
+anyway*, a hook's release). A source seen running is written into the machine's record at once, as a
+warning with the time it started ("THE SOURCE WAS STARTED OUTSIDE HCIMIG (since about 09:52 UTC) …"),
+and into its application group's hold. Then:
+
+- a domain controller is refused, also on your word: cut over again;
+- another machine is **not** shut down again by hcimig (somebody started it, perhaps on purpose) and the
+  cutover keeps waiting: cut over again (a new final copy, with the source shut down first), or shut the
+  source down yourself and then choose *start anyway*: the new VM starts from the old copy, and the
+  record says that what the source wrote while it ran is not on it. *Start anyway* is refused while the
+  source still runs: hcimig never starts the new VM beside it;
+- the reader does not answer within 20 s, cannot ask its platform, or is older than the manager and
+  cannot be asked: "could not be confirmed". The manager's own release (the look finding nobody) does
+  not go on; *start anyway* does, recorded as your word. Update the readers (the Hyper-V host service,
+  the VMware collector or reader, the SCP reader) before a cutover with the source off first.
+
+The record's line "the source is off" says only what is known: "its platform said so at 09:55" after a
+look; on the straight way, where the cutover goes on at once after the final copy, that it goes on at
+once. What no platform tells: a source that was started and shut down again while the cutover waited is
+off when asked.
+
+#### When a held cutover is given up
+
+*Give up this cutover* on the machine's page (`hcimig ctl stop <job>`; for a group, *Give up this
+cutover* on the group's page, `hcimig ctl app-group give-up <group> --yes`; for a hook hold, **Stop**,
+section 8.12) starts no new VM and puts the source back as it was before the cutover:
+
+- a VMware, Hyper-V or SCP VM that hcimig shut down: its reader is asked to start it again; cards its
+  reader disconnected: it is asked to connect them again. The record first says that the reader was
+  asked, then, when the reader answers, what it found, also on the machine's line:
+  - "The source VM was running already when its reader was to start it again (started outside hcimig):
+    nothing was started" (for cards: "The source's network cards were connected already ...");
+  - "The source's reader started the source VM again at 21:14:05 UTC" (or "connected the source's
+    network cards again at ...");
+  - "THE SOURCE COULD NOT BE STARTED AGAIN: its reader could not do it (...). Start it on its own
+    platform by hand" (or "THE SOURCE'S NETWORK CARDS COULD NOT BE CONNECTED AGAIN ...").
+  The first two end "Check that its application answers": do so.
+- a machine shut down from inside (an agent, the boot image), or cards hcimig has no record of: hcimig
+  cannot reach it; the record says what to do by hand (the table of section 8.8).
+- a source that was off already before the final copy stays off.
+
+The new VM, already switched to its own disk, is restarted from the hcimig image, so that the next copy
+reaches it; where the platform cannot do that, the record and every refusal say to restart it from the
+image first (*Start it from the boot image again* on the machine's page). The next copy compares
+everything.
 
 ### 8.5 Verify: the copy that compares everything
 
@@ -1467,48 +1559,96 @@ Not during or after the cutover ("the cutover has started or is over"). The mana
 itself after a copy whose source's report of changed areas was caught wrong; the log says
 "the next copy also re-reads the new VM's disks and compares every block with the source".
 
-**Free space of a Windows source.** The agent asks each NTFS volume's shadow copy which clusters are free
-and does not read them; the new VM gets zeros there. A copy, a verify and the cutover therefore take time in
-proportion to the data, not to the size of the disk. The source's step says, per volume, for example
-"C: NTFS 39.7 GiB, 8.2 GiB in use; 31.5 GiB of free space is not read". ReFS and FAT volumes, a volume whose
-shadow copy failed, and everything outside the volumes (partition table, EFI partition) are read whole; the
-line then says why. From release 142 a FAT32 or exFAT volume with a drive letter is named as read without a
-shadow copy (below, "read while Windows was running"), every volume read so is read in full at every copy,
-the space outside every volume is read at every copy when it is at most 1 GiB per disk, and a copy after a
-change of a disk's partitions (a volume made larger or smaller, a new or deleted partition) reads and
-compares everything on that disk that is not the same volume at the same place ("the partitions of
-PhysicalDriveN changed since the last copy"): a disk may hand back zeros there without a write. A verify compares free space as zeros, so space freed since the last copy (a deleted file)
-is zeroed on the new VM and is not counted against the source's record of written areas.
+#### What a copy of a Windows machine with the agent does not read
+
+**Free space.** The agent asks each NTFS volume's shadow copy which clusters are free and does not read
+them; the new VM gets zeros there. A copy, a verify and the cutover therefore take time in proportion
+to the data, not to the size of the disk. The source's step says, per volume, for example "C: NTFS 39.7
+GiB, 8.2 GiB in use; 31.5 GiB of free space is not read". ReFS and FAT volumes, a volume whose shadow
+copy failed, and everything outside the volumes (partition table, EFI partition) are read whole; the
+line then says why. A FAT32 or exFAT volume with a drive letter is named as read without a shadow copy
+(section 12, "read while Windows was running"), and every volume read so is read in full at the first
+copy and after a change of the partitions, and then where the record of writes names a write. The space
+outside every volume is read at every copy when it is at most 1 GiB per disk, and a copy after a change
+of a disk's partitions (a volume made larger or smaller, a new or deleted partition) reads and compares
+everything on that disk that is not the same volume at the same place ("the partitions of
+PhysicalDriveN changed since the last copy"): a disk may hand back zeros there without a write. A
+verify compares free space as zeros, so space freed since the last copy (a deleted file) is zeroed on
+the new VM and is not counted against the source's record of written areas.
 
 **Page file and hibernation file.** VSS does not keep the content of the page files (`pagefile.sys`,
-`swapfile.sys`, and any other the registry names) or of `hiberfil.sys`: it reads differently through each shadow
-copy without a recorded write, which used to make every cutover compare the whole disk. Their clusters are now
-treated like free space: not read, zeros on the new VM. The files stay; Windows sets up the page file at start,
-and a zeroed hibernation file just means a normal start. One thing is lost: a crash dump that a blue screen left
-in the page file and that Windows has not yet saved as `MEMORY.DMP`. Save such a dump before the cutover. The step
-says, per volume, for example "C: page file and hibernation file: 1.4 GiB in 1 file(s) not read (pagefile.sys
-1.4 GiB)"; a file that cannot be looked up is read as before, and the line says why.
+`swapfile.sys`, and any other the registry names) or of `hiberfil.sys`: it reads differently through
+each shadow copy without a recorded write. Their clusters are treated like free space: not read, zeros
+on the new VM. The files stay; Windows sets up the page file at start, and a zeroed hibernation file
+just means a normal start. One thing is lost: a crash dump that a blue screen left in the page file and
+that Windows has not yet saved as `MEMORY.DMP`. Save such a dump before the cutover. The step says, per
+volume, for example "C: page file and hibernation file: 1.4 GiB in 1 file(s) not read (pagefile.sys
+1.4 GiB)"; a file that cannot be looked up is read, and the line says why.
 
-**Files Windows leaves out of shadow copies.** Windows deletes, inside every shadow copy, the files listed in the
-registry under `HKLM\SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToSnapshot` (Windows Update logs,
-Outlook offline files, the shadow copy stores). They are not on the new VM, as after any restore of a backup;
-their folders are. Since release 143 the copies made with the writers read the indexes of those folders at every
-copy, as their deletion changes them with no write to the disk; the record line says, per volume, how many
-("C: 12 folder index(es) of files Windows leaves out of shadow copies …"). Since release 143 too, a volume read
-without a shadow copy, the EFI partition and the space outside every volume are read in full at the first copy
-and after a change of the partitions, and then where the record of writes names a write.
+**Files Windows leaves out of shadow copies.** Windows deletes, inside every shadow copy, the files
+listed in the registry under `HKLM\SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToSnapshot`
+(Windows Update logs, Outlook offline files, the shadow copy stores). They are not on the new VM, as
+after any restore of a backup; their folders are. The copies made with the writers read the indexes of
+those folders at every copy, as their deletion changes them with no write to the disk; the record line
+says, per volume, how many ("C: 12 folder index(es) of files Windows leaves out of shadow copies …").
 
 ### 8.6 Keep the night quiet
 
-Copies of other waves still run on their schedule. To hold them:
+In short: `act pause` on the other waves holds their copies and everything that would start by
+itself; `act resume` lets them go on, and each goes on from what it had done.
+
+Copies of other waves still run on their schedule. To hold them (the console: the wave's page,
+**Pause the wave**; or *All machines*, filter by wave, tick them, **Pause**):
 
 ```sh
-hcimig ctl act pause --wave w-payroll --yes      # a copy under way stops; nothing starts by itself
+hcimig ctl act pause --wave w-payroll --yes      # a copy under way is paused; nothing starts by itself
 hcimig ctl act resume --wave w-payroll --yes
 ```
 
-A pause stops a copy under way or waiting, and stops everything that would start by itself (schedule,
-creation, retry, planned cutover) until resumed. Pausing does not touch a cutover that has started.
+A pause ends a copy under way (its source releases its snapshot or checkpoint; what it wrote stays on
+the new VM) or waiting, and stops everything that would start by itself (schedule, creation, retry, planned cutover) until resumed. Pausing does not touch a
+cutover that has started. The machine's line says "the copy was paused by the operator; blocks already
+copied are kept: …", and the source's and the new VM's own lines say "paused by the operator" too (an
+older source or new VM says "stopped").
+
+#### When a paused or stopped copy goes on
+
+A copy that only reads what was written since the last good copy goes on that way: its next pass reads
+what was written since the last good copy and sends only what the new VM does not have yet.
+
+A copy that was comparing every block (the first one, one after the new VM was restarted from the boot
+image, a verify, the compare before a cutover) may be paused (by you, by a try of one more copy at once,
+or to give way to a cutover), stopped by a person, or broken off. Its reader keeps what it compared, in
+its memory, and the next pass does not read that again where the source provably still holds it:
+
+- the source is in the same state (a powered-off VMware VM whose disk is unchanged): all of it is used;
+- the platform's record of writes (VMware changed-block tracking, Hyper-V, SCP) names what was written
+  since: all of it is used but those areas, which are read again. Not where that record is not proven
+  yet (mode "checked", 8.3) or is off;
+- otherwise (a running source without such a record, other disks, a compare that tests the source's
+  record, a reader that was started again since) the compare starts from the first block.
+
+Either way what is already on the new VM is not sent again: a block is skipped only when the new VM
+gives for it the hash read from the source then. The next pass's first lines (step "Go on from a copy
+that stopped") name the copy it goes on from ("the paused copy", "the stopped copy", "the copy that
+broke off"), how much it does not read again, and why; a reader that was started again since says
+"this reader keeps nothing of what the copy … had compared". A reader older than the manager compares
+every block again, and the pause line says so ("its reader is older than this manager").
+
+**On Hyper-V** the go-on needs a point Hyper-V can be asked from. A copy paused by the manager or by a
+person, or stopped by a person, after it had compared whole blocks, keeps its checkpoint as one more
+reference point, marked unfinished; a copy that failed keeps none. The next copy asks Hyper-V what was
+written since that point and reads that again. Before it goes by any reference point (this one, or the
+last good copy's), Hyper-V is asked once whether the VM still has it: a point removed outside hcimig,
+or a question that fails, makes the copy compare the disks whole, with one line that says why
+("reference point … is no longer on this host (removed outside hcimig?): this copy compares the disks
+whole"), and a point that is gone is taken off the host's record. When one disk cannot be answered for
+(a disk's size or file changed, the host's record cannot be read) no disk of the VM goes on. The
+unfinished point never counts as a good copy: no copy that reads only what was written goes by it, the
+two reference points of the last good copies stay, a newer pause replaces it and the next good copy
+removes it. Run on a Hyper-V host of the test lab under a steady write load in the guest: the paused
+copy went on in under a minute where a whole compare took close to two, and every full compare
+afterwards found nothing missed.
 
 ### 8.7 Acting on many machines safely
 
@@ -1679,7 +1819,7 @@ What a test VM is not:
 - It takes the room of the machine's disks on the datastore until the test is ended.
 - Guest tools are scheduled as at a cutover, but a test VM never reports them to the manager.
 
-Where: Sangfor HCI that hcimig is signed in to (run on the lab with HCI 6.12.0). Not yet through
+Where: Sangfor HCI that hcimig is signed in to (run on the test lab with HCI 6.12.0). Not yet through
 SCP alone, and not for a VM made by hand: there, clone the new VM on the platform yourself while
 no copy runs; that clone holds the copied system before its adaptation.
 
@@ -1756,8 +1896,7 @@ told when hcimig needs a person:
 
 - **A webhook**: any HTTPS address that takes a JSON document. Most chat tools give you such an
   address for a channel ("incoming webhook"); the message's `text` field is one plain line they show
-  as it is. A ticket system or your monitoring can take the same document (docs/api.md,
-  "Notifications").
+  as it is. A ticket system or your monitoring can take the same document (docs/api.md).
 - **Email**, through your own SMTP relay: its host and port, STARTTLS or TLS, a user and password if
   the relay wants one, a From address and one or more To addresses.
 
@@ -1793,7 +1932,7 @@ permanent refusal (an answer starting with 5, such as "550 user unknown") is not
 
 The address of a chat webhook is a secret (anyone who has it can post to your channel), so the console
 shows only its host and last four characters, and it is stored with the platform sign-ins. If "Keep
-sign-ins" is off, addresses are forgotten when the manager restarts and the row says "enter it again".
+platform sign-ins" is off, addresses are forgotten when the manager restarts and the row says "enter it again".
 
 From the command line: `hcimig ctl notify`, `notify add-webhook --name "ops chat" --url-file FILE`,
 `notify test "ops chat"` (`hcimig ctl help`). Addresses and passwords are read from a file, so that
@@ -1804,7 +1943,7 @@ they are not left in the shell's history.
 A cutover is rarely alone: a change ticket has to be open, a DNS record or a load balancer has to
 point at the new VM, monitoring has to be told. A **cutover hook** lets hcimig ask your automation at
 the right moment instead of a person doing it from a list. A hook is an HTTPS address of yours that
-gets a JSON document about the machine (docs/api.md, "Cutover hooks"). hcimig runs no scripts
+gets a JSON document about the machine (docs/api.md, "Hooks"). hcimig runs no scripts
 (docs/security.md says why): the address is your automation's own entry, for example a job template
 of your automation platform or a small service next to your DNS.
 
@@ -1828,14 +1967,9 @@ When a machine is held before the start, on its page:
 - **Ask the hook again and start**: after you put right what the hook complained about.
 - **Start without the hook…**: you take over what the hook would have done. The record says that a
   person chose this.
-- **Stop**: gives the cutover up. The new VM is not started. The source is put back as it was before
-  the cutover, the way going back does it: a VMware, Hyper-V or SCP VM that hcimig shut down is started
-  again by its reader, network cards its reader disconnected are connected again; where hcimig cannot
-  (a machine shut down from inside, cards hcimig has no record of), the record says what to do by hand.
-  A source that was off already before the final copy stays off. The new VM, already switched to its
-  own disk, is restarted from the hcimig image, so that the next copy reaches it; where the platform
-  cannot do that, the record and every refusal say to restart it from the image first (on the
-  machine's page: *Start it from the boot image again*). The next copy compares everything.
+- **Stop**: gives the cutover up. The new VM is not started, and the source is put back as it was
+  before the cutover; the record says what the source's reader found (section 8.4, "When a held
+  cutover is given up").
 
 While it is held, a source you chose to shut down or disconnect is already off, and the new VM is not
 on yet: the service is down. This is on purpose (the alternative is a new VM that users cannot find,
@@ -1854,8 +1988,6 @@ From the command line: `hcimig ctl hooks`, `hooks set before-start --url-file FI
 `hooks set before-cutover --wave night-1 --url-file FILE`, `hooks none before-start --job web-01`,
 `hooks test before-start`. A machine that is held: `hcimig ctl boot web-01` asks the hook again and
 starts the new VM; `hcimig ctl boot web-01 --arg without-hook` starts it on your own word.
-
----
 
 ### 8.13 The migration report: what it says and how to read it
 
@@ -1924,8 +2056,7 @@ Lines that are easy to misread:
 - **"Not copied, as chosen"** in the disks: a disk of the source left out under "Disks to copy". The
   hand-off record names it too (`disks_left_out`). **"Not copied: added to the source after this machine was
   set up"**: a disk a copy found added since, which nobody chose to leave out (`added_later` in the hand-off
-  record). After the cutover both lists are the disks as they were when the final copy started (since
-  2026-12-11, after release 141; before, a disk removed from the source later vanished from them).
+  record). After the cutover both lists are the disks as they were when the final copy started.
 - **"Needs a person"** for a machine that is not cut over: the list of machines counts it as a problem
   (its source or its new VM does not report, for example); it does not move on by itself.
 - **"powered off on its platform (as last listed); not cut over"**: the source VM was off when its
@@ -1957,7 +2088,7 @@ What the report cannot do:
 1. Take a backup (section 10.1) and copy it off the manager.
 2. Choose a quiet time: no cutover running or planned in the next 30 minutes.
 3. Update the manager. With a data disk, its state, the kept sign-ins and the SCP connection stay
-   (seen at every upgrade on the lab). Keep the previous image as a fallback.
+   (seen at every upgrade on the test lab). Keep the previous image as a fallback.
 4. After it starts: sign in again (all sessions end at a restart). If the manager does not keep
    sign-ins, sign in to every connection again: until then their machines show
    "The connection <name> needs its sign-in".
@@ -1983,7 +2114,7 @@ A hand-over to SCP running at the restart is marked failed; hand it over again.
 
 ### 9.2 Collectors: what waits for what
 
-A collector that reports an older build shows *Update available*. While no copy runs through it, the
+A collector that reports an older build shows the badge *Update* ("Update ready (old → new)"). While no copy runs through it, the
 manager updates it by itself (*Settings → Other sites → Automatic updates* turns that off). The update keeps
 the name, host, datastore, network, address and VMs.
 
@@ -2012,11 +2143,11 @@ the name, host, datastore, network, address and VMs.
 ### 9.3 New VMs made before the update
 
 A new VM keeps running the boot image it started from, and the last step of its cutover (the guest
-adaptation) is part of that image. Its page says which build it runs and offers **Restart from the
-current image**. A VM that no copy was started for is restarted without asking. One with a copy is
-restarted only when asked; its next copy then compares the disks once in full (nothing is copied twice).
+adaptation) is part of that image. Its page says which build it runs and offers **Start it from the
+boot image again**, which restarts it from the current one. A VM that no copy was started for is
+restarted without asking. One with a copy is restarted only when asked; its next copy then compares the disks once in full (nothing is copied twice).
 
-### 9.4 Install commands, the new VMs' key, and the agent service (round 11)
+### 9.4 Install commands, the new VMs' key, the agent service and the Hyper-V host service
 
 Nothing to do at the update. What changes:
 
@@ -2033,7 +2164,7 @@ Nothing to do at the update. What changes:
   Linux `hcimig-agent.service` (or a line in `/etc/rc.local` without systemd), Windows a startup task
   `hcimig-agent` running as SYSTEM. Its identity is in `/var/lib/hcimig/node.json` or
   `%ProgramData%\hcimig\node.json`, readable by root / SYSTEM and Administrators only; the install code
-  is never written. `--foreground` runs it in the terminal only, as before.
+  is never written. `--foreground` runs it in the terminal only.
 - **Removing it**: `hcimig agent --uninstall` on the machine (or the removal after the cutover) removes
   the service, the identity file and the program. The copy on the new VM loses them too. Both take
   hcimig's log spools wherever the agent or its install run kept them: under the cache folder of the
@@ -2045,8 +2176,8 @@ Nothing to do at the update. What changes:
   the service first, so that its last lines do not make its spool again. The last line says the result
   with the numbers: `result: removed (9 removed, nothing of hcimig's left)`, or `result: partial (…, 1
   LEFT: see the LEFT lines for why)`.
-- **The Hyper-V host agent is a service too (2026-12-07).** Run on the lab on one host (Windows
-  Server 2022): install, a restart of the host, a killed service, removal. The command under *Add a machine → Hyper-V VM*, run in PowerShell as
+- **The Hyper-V host agent is a service too.** Run on a host of the test lab (Windows Server 2022):
+  install, a restart of the host, a killed service, removal. The command under *Add a machine → Hyper-V VM*, run in PowerShell as
   Administrator, enrols the host, puts the program at `%ProgramFiles%\hcimig\hcimig.exe`, keeps the
   host's own id and secret in `%ProgramData%\hcimig\hyperv-host.json` (SYSTEM and Administrators only;
   the join code is never written), registers the startup task `hcimig-hyperv-host` (SYSTEM, at the start
@@ -2058,7 +2189,7 @@ Nothing to do at the update. What changes:
   readers' logs are in the system account's cache folder
   (`C:\Windows\System32\config\systemprofile\AppData\Local\hcimig`). The service keeps no enrolment
   code: each reader asks the manager for a one-time code of its own. `--foreground` runs the host agent
-  in the window as before and installs nothing; so does a shell that is not elevated, and it says so.
+  in the window only and installs nothing; so does a shell that is not elevated, and it says so.
 - **Running the Hyper-V command again** on a host whose service is installed (to update it, or to repair
   it) keeps the host's identity. The earlier service is asked to stop: its readers stop first and remove
   the checkpoints of the copies they were making, so copies running at that moment end and are tried
@@ -2072,15 +2203,42 @@ Nothing to do at the update. What changes:
   service runs, the command removes itself. A reader ended by force (Task Manager, or Windows ending it
   with the service) leaves the checkpoint of its running copy on the VM, named `hcimig-<job>-...`: the
   next copy of the same migration removes it; if there is none, delete it in Hyper-V Manager.
-- **The Hyper-V host agent does not update itself.** Running the console's command again on the host
-  updates it (above).
+- **The Hyper-V host service updates itself** when the manager is updated, as agents
+  do, and only when nothing needs the host: no copy or cutover runs through any of its readers, none is
+  about to start or planned within 30 minutes, no copy the manager lost sight of may still run there, and
+  no held cutover waits whose source the host would bring back if it is given up. It downloads the
+  manager's build for its Windows (checked against the checksum the manager sends with it, and run once
+  to see that it is that build) while its readers go on; then it asks the manager again, and a copy that
+  started meanwhile wins (the update is put off and tried again later). On the manager's word it stops
+  its readers the way a service stop does (each removes its checkpoint), puts the new program in place,
+  has its task started again and ends; the readers come back on the new build by themselves. Meanwhile a
+  copy through the host waits and a cutover is planned for when the host service is back. The host's
+  card shows the update; a failed one leaves the old service running, says why once (record and card)
+  and is tried again an hour later, three times at most. "Update collectors automatically" (*Settings >
+  Other sites > Automatic updates*; `collector_auto_update` in `POST /api/options`) switches it off for
+  collectors and host services alike. A host service whose build is too old to update itself, or one run
+  in a window with `--foreground`, says on its card and in its connection's check: "run the install
+  command again on the host: this build is older than the manager and cannot update itself"; do that
+  (it keeps the host's identity, above). Run twice on a Windows Server 2022 host of the test lab, each
+  time about a minute after the manager came up, with nobody at the host; other Windows versions not yet.
+- **Reference points left on a Hyper-V host.** hcimig keeps at most two reference points per job (and
+  one more for a copy paused part way), and names them `hcimig-<job>-<time>`. The host's check
+  (`hcimig ctl check <connection>`; the line "Reference points kept by hcimig") asks Hyper-V for every
+  point of that name that hcimig's record does not hold, and lists them as "left over from an earlier
+  copy or job: 3 reference points on VM …", by VM and job, with the command that removes them. They go with their job at a cutover or a detach, all of them when hcimig is
+  removed from the host, or at once with `hcimig ctl check <connection> --remove-left-over`: the check
+  then says what it removed (none on this host, how many, how many could not be, by VM and job), and the
+  manager writes it once into the connection's record. A reference point that does not have hcimig's
+  name (a backup product's) is never removed, and one being made is left alone until it is on record.
+  `ctl check` prints only a report made after its own request, with the time it was made; when none
+  comes within the wait it prints the last one and says how old it is.
 - **The new VMs' key** is only in the boot image the manager uploads to a destination. It renews by itself
   every 30 days; destinations get the new image at their next new VM. To renew at once (for example after
   someone copied an image off a datastore): *Settings > This manager > The new VMs' key > Renew now…* in
   the console (it shows the key's generation and dates, never the key), or `hcimig ctl enroll renew` (add
   `now` to upload everywhere at once). New VMs already created keep working.
 - **Two machines claim one new VM**: the machine shows the problem and its copies stop until you choose
-  *Keep the one that reported first* or *Recreate the new VM* (deleted and made again; its copy starts
+  *Keep the first one* or *Create the new VM again* (deleted and made again; its copy starts
   over). Choose recreate unless you know the other machine is a mistake.
 - The image for powered-off sources (*Download*) works for 30 days; the download says until when.
 - **Agents update themselves** when the manager is updated: between copies, never during one, only when
@@ -2152,6 +2310,21 @@ hcimig ctl takeover <job> aaaa1111 --yes
 This manager's next copy of **this machine only** then removes that manager's snapshots of it. Admin
 only. Repeating it is harmless.
 
+Take-over works for VMware and Nutanix sources. A VM on HCI or SCP read through its platform says
+instead "VM web01 carries the snapshot hcimig-maaaa1111-… of another hcimig manager (aaaa1111): two
+managers must not copy one VM. Remove the machine there, or delete that snapshot in the platform if
+that manager is gone": delete that snapshot in HCI or SCP by hand, then copy again.
+
+What a manager leaves on a platform carries its id: on VMware, HCI and SCP `hcimig-m<manager id>-<time>`;
+on Nutanix `hcimig-<first 8 characters of the VM id>-m<manager id>-…` (snapshots, temporary images,
+volume groups, protection domains).
+
+**Old boot images on HCI.** Each manager uploads its own boot image to a destination's datastore (its
+name carries a hash of the manager, so two managers never share one). hcimig does not delete older
+ones: `GET /api/manager` lists the images this manager uploaded and marks as `removable` those no
+destination uses and no unfinished machine's new VM starts from. Delete those in HCI by hand when you
+tidy the datastore.
+
 **A second manager after a lost one**: restore the lost manager's backup on the new one. It becomes the
 same manager (same id), so no take-over is needed. Take-over is for machines that a *different* manager
 was copying.
@@ -2162,7 +2335,7 @@ was copying.
 
 Every change made through the API is one line: who (`actor`: the account name, `admin` for break-glass),
 what (`action`), on what (`target`), from where (`remote`), and `result` (`""` when done, otherwise the
-reason it was refused). Sign-ins and their failures are in it too (`account.login`, `console.login`).
+reason it was refused). Sign-ins and their failures are in it too (`account.login`, `console.login`, and the first set-up `console.setup`); a failed sign-in by name has the actor `anonymous` and the name tried as its target.
 The SCP hand-over run by the manager at the cutover is `scp.handover`, with SCP's message when it failed.
 
 In the console: the audit record in *Settings*. API (admin only):
@@ -2192,6 +2365,19 @@ In the console (*Settings > Housekeeping > Audit record*) the same record is fil
 
 ## 12. Troubleshooting by symptom
 
+In short: start with the commands below; then find the sentence you see in the groups that follow.
+Each entry gives what you see (the product's own words), why, and what to do.
+
+| You see a problem with | Where |
+|---|---|
+| creating or starting the new VM | 12.2 |
+| an agent, a reader, a collector or a Hyper-V host | 12.3 |
+| a copy: waiting, slow, lost, refused, repaired | 12.4 |
+| the cutover or the new VM after it | 12.5 |
+| a connection, a sign-in, an account, the console | 12.6 |
+
+### 12.1 Where to look first
+
 First, for any failed machine:
 
 ```sh
@@ -2213,20 +2399,23 @@ column title. `RESULT` is `ok`, `FAILED`, `skipped` or `running/unfinished` (the
 at the last lines of that machine in trail.txt). Read the first `FAILED` line from the top; later
 failures are often its consequences.
 
-**Times and time zones**
+#### Times and time zones
 
 - Each place says its zone: the job's short log and details ("trying again at 23:15 UTC+07:00") use
   the zone in *Settings* (UTC without one); `hcimig ctl job`, `ctl trail` and `ctl app-group show`
   print in the zone of the computer they run on, also the times inside the manager's lines ("paused
   since 04:07 ICT (UTC+07:00)"), and say so in their first line; a report writes every time, also
   those inside the record's lines, in its own zone; the console uses the browser's zone.
-- One rule since the build after release 142: what the manager stores (record lines, check rows,
+- One rule: what the manager stores (record lines, check rows,
   decisions, the trail) keeps its times in UTC or as an offset from it, as a record; every view
   (`ctl job`, `ctl wait`, `ctl trail`, `ctl app-group show`, the reports in English and Thai, the
   console's pages) writes them in its viewer's zone, in every form the manager writes: "00:04 UTC",
   "00:04:05.7 UTC", "2026-12-11 00:04 UTC", "2026-12-11 00:04:05Z", "2026-12-11T00:04:05Z",
   "07:04 UTC+07:00". Words quoted from a guest or a platform ("…") and a machine's own error text are
   left as they were written.
+- A machine added without a name gets `mig_<source>_<YYYYMMDD-HHMM>`. The time is in the zone set in
+  *Settings* (`time_zone`); without one, in the zone of the browser or the computer running
+  `hcimig ctl`; without that, UTC.
 - The manager's clock is the reference. Each machine measures how far its clock is from the manager's
   and reports it: the machine's page shows *Clock: 3 min behind the manager* when it is 2 seconds or
   more off (API: `clock_off_ms` on the node, positive when it is behind).
@@ -2241,111 +2430,7 @@ failures are often its consequences.
   set its time right (NTP) if anything on it depends on the time. Copies, retries, codes and the
   manager's certificate do not depend on any machine's clock, so nothing fails because of it.
 
----
-
-**The new VM could not be created**
-
-- You see: status failed at `provision.create`, detail "the new VM could not be created: HCI task
-  "create VM" (VM 4711): failed after 39s: ... What to do: ...". The machine's page is headed "The new
-  VM could not be created" and the machine is under *Problems* in the lists with the cause "Create the
-  new VM". Nothing was copied and the source was not touched. It is not tried again by itself: a refusal
-  of the platform needs a person. (A datastore without room is different: the machine waits in line and
-  is looked at again by itself.)
-- Why: the platform refused (no room, memory not a multiple of 512 MB, a VM of that name exists, a
-  permission, the license). The hint after "What to do:" names it.
-- What to do: fix that on the platform, then **Try creating the VM again** (or *Start* for many;
-  `hcimig ctl provision <job>`).
-- **A half-made VM.** When the platform gave the VM an id and then reported a failure, it may have kept
-  it; the detail adds "HCI may have kept a half-made VM (id 4711, named "...")". hcimig does not make a
-  second VM next to it: creating again is refused until it is cleared, and the page's button is
-  **Delete the half-made VM…** (`hcimig ctl remove-half-made <job> --yes`, action `remove-half-made`).
-  hcimig looks first: if the platform no longer has a VM with that id, nothing is deleted; if the VM with
-  that id has another name, it is refused and never deleted; otherwise it is deleted with its empty disks
-  (in SCP: to the recycle bin). If the platform cannot be asked, the page offers "It is deleted: clear the
-  note" for when you deleted it yourself (`--gone`): hcimig then deletes nothing. Removing the machine
-  "with its new VM" clears a half-made VM in the same way.
-
-**The new VM never reports in**
-
-- You see: cause "The new VM on hci-a was started but has not reported in: open its console on the
-  platform", group Problems; in the job log "the new VM "..." was started 6m0s ago from the boot image
-  and has not reported in (allowed: 5m0s)".
-- Why: the boot image cannot reach the manager: no network card on the right network, no address
-  (DHCP), a firewall, or the VM did not boot from the image. The time allowed is twice the longest a
-  new VM took on this manager, at least 5 minutes.
-- What to do: open the VM's console on HCI. The boot image's screen says what is missing.
-- A **black screen with only a cursor** on a VM with **UEFI firmware and one core**: the boot image does
-  not start on such a VM on HCI when its display adapter is **Cirrus** (HCI's UEFI firmware then leaves
-  the kernel no memory below 1 MB, and it stops before the screen comes up). Since 2026-12-06 hcimig
-  makes UEFI VMs with the Standard VGA adapter (and, as a second safeguard, with two cores while the
-  boot image runs; the system gets its one core at cutover). For a VM made before that, press **Start
-  it from the boot image again**: it gets Standard VGA and two cores for the copy. A VM you made by
-  hand: choose Standard VGA as its display adapter (or give it two cores for the copy).
-- A migrated **UEFI system that stays in its boot loader** (Debian 12 and other systems with GRUB 2.06:
-  `error: cannot allocate real mode pages`, then the boot menu for ever): the same cause, a UEFI VM
-  with the Cirrus display adapter. Power the VM off, set its display adapter to Standard VGA on HCI
-  (or on SCP: the VM's settings, graphics card), start it. hcimig sets this itself at cutover, on HCI
-  since 2026-12-06 and through SCP since 2026-12-07.
-  A VM you made by hand keeps what you chose: the instructions for it name Standard VGA.
-- If the VM is not running the boot image at all (it could not be started from it: "VM created but could
-  not be booted from the hcimig ISO", or it was restarted into something else), press **Start it from
-  the boot image again** on the machine's page. hcimig attaches its current boot image and restarts the
-  VM; the machine waits for the VM again and takes it by itself when it reports in. The button is there
-  for a VM that never reported in, for one that is silent long after its start, and for one that reported
-  in and went silent (then the next copy compares both disks once in full; nothing is copied twice). It
-  is not there for a VM a person made by hand (`manual` destination): boot that one from the ISO
-  yourself.
-
-**The agent cannot enroll, or "does not match the pinned fingerprint"**
-
-- You see on the source (`hcimig logs`, or `agent.log`): "the manager certificate does not match the
-  pinned fingerprint", or enrollment refused; on the manager, step `api.tls` "admin listener: ... bad
-  certificate: a program at that address refused this manager's certificate".
-- Why: the agent was started with the address and fingerprint of a manager whose certificate has
-  changed since (a new data disk, a restore), or of another manager.
-- What to do: start the agent again with the address and fingerprint the console shows now
-  (*Add machine*). Do not turn the check off.
-
-**Adapting the copied system failed**
-
-- You see: failed at a `finalize.*` step (for example `finalize.initramfs`), with the tool's last lines
-  in the error.
-- Why: the new VM's system could not be prepared for HCI (drivers, boot loader, network names).
-- What to do: read the first `FAILED` line of steps.txt and the `finalize.output` lines before it in
-  trail.txt. The source is untouched; fix the cause in the source system (often a full `/boot`) and
-  copy again.
-
-**The agent's service never reached the manager**
-
-- You see: the source is in Problems with "Installed, but its service has not reached the manager",
-  step `agent.install-failed` in its trail, and on the machine the install command said "its service
-  ... has NOT reached the manager" and ended with status 1.
-- Why: the install command now waits until the service it left registers with the manager (it says
-  "installed" only then). There is no short deadline: it prints one "still waiting" line when it takes
-  longer than usual and gives up after 10 minutes. On the lab two causes were found: SELinux confining
-  the service so it could not connect, and a Windows startup task that never started.
-- What to do: read the evidence in the event (or the node's `install.text`): `systemctl status` and
-  the journal, or the Task Scheduler's own listing of the task (in the system's language), the
-  service's last log lines, and the last SELinux denial when there is one. Fix that on the machine,
-  then run the install command again. "unconfirmed" means the manager could not be asked; the service
-  may be fine: look at the machine in the console. A service that arrives later clears the problem.
-
-**Guest tools in the new VM: what happened inside**
-
-- You see: on the job, "guest tools: installed, seen at ... UTC" (the platform's word), or the steps
-  `tools.install`, `tools.install-failed`, `tools.gave-up` with the try, the vendor installer's exit
-  code, the stage (unpacking, packages, initramfs, service, vendor installer) and the end of its output.
-- "guest tools: not reported yet" for more than 20 minutes after the new VM's start: not a failure by
-  itself, but the system may not have started (it may sit in its boot loader or firmware). Open the
-  VM's console on the platform. Across many machines: Today counts them, and the machines list has
-  the filter "Cut over, system not seen started" (`unseen=yes`).
-- "No report received from the new VM": normal when the new VM sits in a network that cannot reach the
-  manager. The install is not affected. Its own log is in the guest: Linux `/var/log/hcimig-vmtools.log`,
-  Windows `%SystemRoot%\Temp\hcimig-vmtools.log`.
-- After `tools.gave-up` the installer stays in the guest for a run by hand
-  (Linux `/var/lib/hcimig-tools/install.sh`).
-
-**os-results.jsonl: which systems go through, across sites**
+#### os-results.jsonl: which systems go through, across sites
 
 Both bundles hold `os-results.jsonl`: one flat JSON line per machine that had a cutover
 (`"kind":"migration"`) and, in the manager's bundle, per agent install (`"kind":"agent-install"`). No
@@ -2367,138 +2452,62 @@ side to see which operating systems go through end to end and where the others s
 - `install` (kind agent-install): `how` (systemd, rc.local, windows-task), `ok`, `seen_after_seconds`,
   `replaced`, `reason` (the state when not seen), `version`, `env`.
 
-**Parts of the source could not be read**
+### 12.2 Creating and starting the new VM
 
-- You see: "4.0 MiB of the source could not be read in the copy of ...; it went over as zeros. The next
-  copy reads the whole source again; a cutover is refused while this stays".
-- Why: read errors on the source disk or its storage.
-- What to do: check the source's storage. A cutover with the error left needs your explicit choice.
+#### The new VM could not be created
 
-**The source disk stopped answering during the copy**
+- You see: status failed at `provision.create`, detail "the new VM could not be created: HCI task
+  "create VM" (VM 4711): failed after 39s: ... What to do: ...". The machine's page is headed "The new
+  VM could not be created" and the machine is under *Problems* in the lists with the cause "Create the
+  new VM". Nothing was copied and the source was not touched. It is not tried again by itself: a refusal
+  of the platform needs a person. (A datastore without room is different: the machine waits in line and
+  is looked at again by itself.)
+- Why: the platform refused (no room, memory not a multiple of 512 MB, a VM of that name exists, a
+  permission, the license). The hint after "What to do:" names it.
+- What to do: fix that on the platform, then **Try creating the VM again** (or *Start* for many;
+  `hcimig ctl provision <job>`).
+- **A half-made VM.** When the platform gave the VM an id and then reported a failure, it may have kept
+  it; the detail adds "HCI may have kept a half-made VM (id 4711, named "...")". hcimig does not make a
+  second VM next to it: creating again is refused until it is cleared, and the page's button is
+  **Delete the half-made VM…** (`hcimig ctl remove-half-made <job> --yes`, action `remove-half-made`).
+  hcimig looks first: if the platform no longer has a VM with that id, nothing is deleted; if the VM with
+  that id has another name, it is refused and never deleted; otherwise it is deleted with its empty disks
+  (in SCP: to the recycle bin). If the platform cannot be asked, the page offers "It is deleted: clear the
+  note" for when you deleted it yourself (`--gone`): hcimig then deletes nothing. Removing the machine
+  "with its new VM" clears a half-made VM in the same way.
 
-- You see: "the source disk stopped answering during the copy (disk 0, at offset ...: places that were
-  read moments before can no longer be read) ... Nothing was replaced by zeros", and the copy failed.
-- Why: not one bad place but the whole disk: the snapshot, shadow copy or checkpoint the copy read from
-  was removed while it ran, or the device is gone. Zeros stand in only for a place a disk that still
-  answers cannot give back. Before each such place the sender asks a block it read moments ago; when
-  that fails too, the copy ends and the new VM keeps what it held.
-- What to do: nothing on the new VM. The manager tries again by itself and that copy opens the source
-  anew. If it keeps happening, look at what removes snapshots or checkpoints on the source (a backup
-  product, a clean-up job).
-- The agent, a reader or the Hyper-V host service being stopped while a copy runs does not cause it:
-  a stop cuts the copy's connection first, waits up to 10 s for the copy to end, and only then removes
-  the snapshot or checkpoint ("this program was told to stop while the copy ran").
+#### The new VM never reports in
 
-**A Windows machine's copy warns about its shadow copies**
+- You see: cause "The new VM on hci-a was started but has not reported in: open its console on the
+  platform", group Problems; in the job log "the new VM "..." was started 6m0s ago from the boot image
+  and has not reported in (allowed: 5m0s)".
+- Why: the boot image cannot reach the manager: no network card on the right network, no address
+  (DHCP), a firewall, or the VM did not boot from the image. The time allowed is twice the longest a
+  new VM took on this manager, at least 5 minutes.
+- What to do: open the VM's console on HCI. The boot image's screen says what is missing.
+- A **black screen with only a cursor** on a VM with **UEFI firmware and one core**: the boot image does
+  not start on such a VM on HCI when its display adapter is **Cirrus** (HCI's UEFI firmware then leaves
+  the kernel no memory below 1 MB, and it stops before the screen comes up). hcimig
+  makes UEFI VMs with the Standard VGA adapter (and, as a second safeguard, with two cores while the
+  boot image runs; the system gets its one core at cutover). For a VM made by an older manager, press **Start
+  it from the boot image again**: it gets Standard VGA and two cores for the copy. A VM you made by
+  hand: choose Standard VGA as its display adapter (or give it two cores for the copy).
+- A migrated **UEFI system that stays in its boot loader** (Debian 12 and other systems with GRUB 2.06:
+  `error: cannot allocate real mode pages`, then the boot menu for ever): the same cause, a UEFI VM
+  with the Cirrus display adapter. Power the VM off, set its display adapter to Standard VGA on HCI
+  (or on SCP: the VM's settings, graphics card), start it. hcimig sets this itself at cutover, on HCI
+  and through SCP.
+  A VM you made by hand keeps what you chose: the instructions for it name Standard VGA.
+- If the VM is not running the boot image at all (it could not be started from it: "VM created but could
+  not be booted from the hcimig ISO", or it was restarted into something else), press **Start it from
+  the boot image again** on the machine's page. hcimig attaches its current boot image and restarts the
+  VM; the machine waits for the VM again and takes it by itself when it reports in. The button is there
+  for a VM that never reported in, for one that is silent long after its start, and for one that reported
+  in and went silent (then the next copy compares both disks once in full; nothing is copied twice). It
+  is not there for a VM a person made by hand (`manual` destination): boot that one from the ISO
+  yourself.
 
-- You see, on a copy of a Windows machine with the agent (step `source.vss`): "one shadow copy set ...
-  WITHOUT the applications' writers", or "a shadow copy per volume ... SECONDS APART", or a set "with the
-  applications' writers" that names writers which "did NOT do their part". On a final copy the job
-  repeats it as a warning.
-- Why: the agent asks Windows for one set of all volumes with every application's VSS writer. When a
-  writer fails or the set cannot be made, the copy steps down and says which step it took and why
-  (the reason is Windows' own: a writer in a failed state, another backup running at that moment, a
-  volume without room for shadow copies, a 32-bit agent on 64-bit Windows).
-- What to do: on the source, `vssadmin list writers` shows each writer's state and last error; a writer
-  in a failed state usually needs its service restarted. Run a copy again and read the step. For a
-  final copy that must be complete whatever the writers do, name the services to stop before it
-  (section 8.3), or shut the source down at the cutover. A copy without writers is as after a power
-  cut at one moment: a database recovers from it at its first start, as it would after one.
-- "no set is tried until hcimig is updated": the agent ended twice in the middle of asking Windows
-  for a set. Copies go on with a shadow copy per volume. Please send the diagnostics bundle;
-  deleting `%ProgramData%\hcimig\shadowset-try.txt` on the source allows a new try.
-- "the change record … missed N block(s) … a shadow copy with application writers changes blocks
-  hcimig's change record cannot see": a writer (a database built on ESENT) finished its own recovery
-  inside the shadow copy, where no record of the disk's writes can see it. hcimig reads the files it
-  knows to be rewritten so at every copy (NTFS metadata, Active Directory, DFS Replication, Certificate
-  Services, DHCP server: `docs/changes.md` section 2.3); the warning names the files of the blocks that
-  were missed (NTFS's own files such as `$LogFile` first; "outside every volume read from a shadow
-  copy" for a block past the partitions). Every later copy of this machine compares everything, so its
-  data is right; only the cutover takes longer. Please send the diagnostics bundle so that the files can
-  be added.
-- "The writers at the end of the copy: … waiting for the end of the backup": after each copy the
-  writers that took part show "[5] Waiting for completion" in `vssadmin list writers` until the next
-  backup session on the machine. That is the price of not reporting the copy to them as a completed
-  backup (so that Active Directory does not take it for its own backup). A backup monitor that flags such writers flags them after a migration copy.
-- "its program ended during the copy: its data was not closed for it": a writer's program (for example
-  `sqlwriter.exe`) ended while the set was made; the copy treats that application's data as after a
-  power cut, and tries the set once more first. "could not be confirmed": hcimig could not ask the
-  writers again after the snapshot; the copy went on as the set's session reported them.
-- "read while Windows was running, without a shadow copy: D: (why)": no shadow copy could be made or
-  opened for that volume (the Volume Shadow Copy service is stopped or refuses, the volume has no room
-  for one), or a volume of several pieces could not be laid onto its disks, or (from release 142) the
-  volume is neither NTFS nor ReFS (FAT32, exFAT): hcimig makes shadow copies of NTFS and ReFS volumes
-  only. Such a volume is read in full at every copy. A volume without a drive letter (the EFI system
-  partition) is said in one quiet line and holds nothing. The volume was read while
-  Windows wrote to it: what was being written at that time may not fit together on the new VM. The
-  record, the cutover dialog and the report name the volume and the reason (an agent from 2026-12-11
-  on; an older one only writes its own WARNING line).
-  - When the last ordinary copy read a volume that way, a cutover (also a planned one) is refused with
-    that reason. Put the cause right (`vssadmin list shadowstorage`, the service, free space) and make
-    another copy; or migrate the machine powered off from the boot image (hcimig cannot shut a source
-    with the agent down before its final copy, because the agent reads it from inside); or confirm
-    that you want to go on as it is: tick the line in the Cut over dialog, or
-    `hcimig ctl accept-live <job> yes` (`no` takes it back). Your name and the time are recorded with
-    the machine and in the report; a later copy that reads other volumes live asks again.
-  - When only the final copy read a volume that way, the cutover goes on: the warning names the
-    volume, and the check after the cutover says "needs a look" until a person has checked the
-    applications that keep data there.
-
-**A cutover failed with "the service ... could not be stopped"**
-
-- You see: the final copy of a Windows machine failed at `source.services`, naming a service, with
-  "The final copy is not made, and nothing was switched. Started again: ...".
-- Why: a service named under "Services to stop before the final copy" did not stop in time (all of
-  them together have 15 minutes), or the source has no service of that name. Nothing was copied in
-  that try, and what had been stopped runs again.
-- What to do: look at the service on the source (`sc query <name>`, its own log). Correct the name, or
-  take it off the list, in the cutover dialog; then cut over again.
-- "SERVICES MAY STILL BE STOPPED ON THE SOURCE": the cutover did not happen and the source's agent is
-  not reporting, so hcimig cannot start them. It does as soon as the agent reports; the line gives
-  the `net start` commands for doing it by hand.
-- "THE CHOSEN SERVICES WERE NOT STOPPED, as far as hcimig knows": the source ended its final copy
-  without saying that it stopped them: its hcimig is older than this setting and does not know the
-  order. Update hcimig on the source (section 9.4) and cut over again, or check the applications on
-  the new VM before it takes over.
-
-**Lines on a new VM that look like errors but are not**
-
-- "connection test from ..." and "a connection closed without being used" (debug): the manager or a
-  collector tested the port. Nothing to do.
-- "refused a connection from ...": a program that does not know the job's token. Something else on the
-  network tried the port.
-- "the manager is out of reach through the relay ...: open TCP port 7443 from this VM to the manager"
-  (said once after a minute): the new VM cannot reach the relay. Open the port.
-
-**A verify repaired differences**
-
-- You see: "compared every block: 60 GiB, differences repaired: 14.0 MiB (12.0 MiB in what the source's
-  record reported as written since the last copy, expected while the machine runs; 2.0 MiB the record
-  had not reported: ...)".
-- Why: the machine kept running, so blocks written since the last copy differ: that is expected. Blocks
-  the record had not reported were either written after the verify began, or the record missed them;
-  `source.record-missed` then says so and later copies compare everything.
-- What to do: nothing for the expected part. A cutover's final copy covers what is written later.
-
----
-
-**Many machines say "Waiting for its turn"**
-
-- You see: "this copy waits its turn: "web07" is being copied from the same host (esx-07), which takes 1
-  at once (...). It starts by itself" or "waits its turn: datastore ... takes 4 at once; place 3 of 40 in
-  its line".
-- Why: a gate is full (section 2.2). On a busy host the manager keeps one copy at a time on purpose.
-- What to do: usually nothing. Look at *Settings → Copies at the same time from one host*. Spread waves
-  over more hosts. Raise a ceiling only if the customer agrees.
-
-**A try was taken back**
-
-- You see (job log, step `copy.pace`): "with 2 copies at once host esx-07 delivered 60 MB/s in total
-  (55 MB/s with 1) and answered 80% slower ..." and the copy goes back to waiting.
-- Why: one more copy did not pay, or made the host slower.
-- What to do: nothing. The next try is in 30 minutes or later.
-
-**Machines wait to be created**
+#### Machines wait to be created
 
 - You see: "waits for its new VM to be created: place 12 of 300 in the line for hci-a, which takes 4
   creations at once", or "waits for room: hci-a has room for 20 of the 300 new VMs planned there (...):
@@ -2507,7 +2516,87 @@ side to see which operating systems go through end to end and where the others s
 - Why: the creation line, or the datastore or memory on HCI is full counting what is already promised.
 - What to do: free space on HCI, or split the wave. Cause `destination-full:hci-a`.
 
-**A batch has refused VMs**
+#### Lines on a new VM that look like errors but are not
+
+- "connection test from ..." and "a connection closed without being used" (debug): the manager or a
+  collector tested the port. Nothing to do.
+- "refused a connection from ...": a program that does not know the job's token. Something else on the
+  network tried the port.
+- "this new VM has not reached the manager's relay at … for …. A copy still works when the source can
+  reach this VM directly; if it cannot, open TCP port 7443 from this VM to the manager in the firewall"
+  (said once, after a minute): open the port when the source cannot reach the new VM directly.
+
+### 12.3 Agents, readers, the collector and the Hyper-V host
+
+#### The agent cannot enroll, or "does not match the pinned fingerprint"
+
+- You see on the source (`hcimig logs`, or `agent.log`): "the manager certificate does not match the
+  pinned fingerprint", or enrollment refused; on the manager, step `api.tls` "admin listener: ... bad
+  certificate: a program at that address refused this manager's certificate".
+- Why: the agent was started with the address and fingerprint of a manager whose certificate has
+  changed since (a new data disk, a restore), or of another manager.
+- What to do: start the agent again with the address and fingerprint the console shows now
+  (*Add machine*). Do not turn the check off.
+
+#### The agent's service never reached the manager
+
+- You see: the source is in Problems with "Installed, but its service has not reached the manager",
+  step `agent.install-failed` in its trail, and on the machine the install command said "its service
+  ... has NOT reached the manager" and ended with status 1.
+- Why: the install command now waits until the service it left registers with the manager (it says
+  "installed" only then). There is no short deadline: it prints one "still waiting" line when it takes
+  longer than usual and gives up after 10 minutes. Two causes were seen on the test lab: SELinux confining
+  the service so it could not connect, and a Windows startup task that never started.
+- What to do: read the evidence in the event (or the node's `install.text`): `systemctl status` and
+  the journal, or the Task Scheduler's own listing of the task (in the system's language), the
+  service's last log lines, and the last SELinux denial when there is one. Fix that on the machine,
+  then run the install command again. "unconfirmed" means the manager could not be asked; the service
+  may be fine: look at the machine in the console. A service that arrives later clears the problem.
+
+#### A VM read through a Hyper-V host or a collector whose reader is not reporting in
+
+- You see, for a VM whose host or collector reports in: "the reader of <VM> is started on the Hyper-V host
+  "<host>" again" (or "... on the collector "<name>" again") in the machine's record, when it is set up,
+  when a copy is asked for, or when a batch finds it already added (the batch lists it with that line). A
+  copy asked for then waits: "... : the copy starts when it reports in", and starts by itself once the
+  reader reports in (usually within a minute). If it does not within 15 minutes the machine says so;
+  look at hcimig on that host or collector, then copy again.
+- You see, when the host or collector does not report in either: "the reader of this VM runs on the
+  Hyper-V host "<host>", which is not reporting in: start hcimig there", as a warning when the machine is
+  set up (its new VM can be made all the same, and nothing is copied to it until the reader reports in) and as
+  the answer to a copy. Nothing is to be started on the source: start the host agent service (or the
+  collector VM) again.
+
+#### The collector is offline
+
+- You see: cause "The collector or Hyper-V host col-north is offline"; adding a VM says
+  "the collector col-north is being updated; add the VM again when it reports in (a few minutes)" when
+  it is in an update.
+- What to do: open the collector VM's console in vSphere; the menu shows network status. When it
+  restarts, nothing has to be done: the manager sends it its VMs again and cut-short copies continue.
+- A Hyper-V host: on the host, look at the task `hcimig-hyperv-host` in Task Scheduler (it should be
+  running) and at its log in `C:\Windows\System32\config\systemprofile\AppData\Local\hcimig`. A host agent
+  started with `--foreground` runs only while its window is open.
+
+#### A Hyper-V host says "run the install command again on the host"
+
+- You see: on the host's card and in its connection's check, "run the install command again on the
+  host: this build is older than the manager and cannot update itself".
+- Why: the host service's build is too old to update itself, or it runs in a window (`--foreground`).
+- What to do: run the install command of *Add a machine → Hyper-V VM* again on the host, in PowerShell as
+  Administrator. It keeps the host's identity; copies running at that moment end and are tried again
+  (section 9.4).
+
+#### The host check lists reference points "left over from an earlier copy or job"
+
+- You see: the host's check, line "Reference points kept by hcimig", says "left over from an earlier
+  copy or job: 3 reference points on VM … (jobs …), not in hcimig's record".
+- Why: Hyper-V holds reference points with hcimig's name that hcimig's record does not hold: from jobs
+  removed while their host was away, or made by an older build.
+- What to do: `hcimig ctl check <connection> --remove-left-over`. Only points with hcimig's name are
+  removed; those of other products stay. The check then says what it removed (section 9.4).
+
+#### A batch has refused VMs
 
 - You see: item `reason` "its reader did not report in within 10m0s".
 - Why: the reader on the collector (or the manager) could not start or reach the VM.
@@ -2516,7 +2605,25 @@ side to see which operating systems go through end to end and where the others s
 - You see: "no rule matches and there are 2 destinations (hci-a, hci-b): say which one this machine
   goes to". What to do: section 5.5.
 
-**"Connection lost" on a copy**
+### 12.4 Copies
+
+#### Many machines say "Waiting for its turn"
+
+- You see: "this copy waits its turn: "web07" is being copied from the same host (esx-07), which takes 1
+  at once (...). It starts by itself" or "waits its turn: datastore ... takes 4 at once; place 3 of 40 in
+  its line".
+- Why: a gate is full (section 2.2). On a busy host the manager keeps one copy at a time on purpose.
+- What to do: usually nothing. Look at *Settings → Copies at once per host*. Spread waves
+  over more hosts. Raise a ceiling only if the customer agrees.
+
+#### A try was taken back
+
+- You see (job log, step `copy.pace`): "with 2 copies at once host esx-07 delivered 60 MB/s in total
+  (55 MB/s with 1) and answered 80% slower ..." and the copy goes back to waiting.
+- Why: one more copy did not pay, or made the host slower.
+- What to do: nothing. The next try is in 30 minutes or later.
+
+#### "Connection lost" on a copy
 
 - You see: "connection lost — trying again at 23:15 (2 of 5)".
 - Why: a network cause (reset, timeout, relay). The manager retries after 1, 2, 5, 10, 15 minutes, at
@@ -2529,7 +2636,14 @@ side to see which operating systems go through end to end and where the others s
   the record with the time they were written.
 - What to do: wait. If all tries fail, check the link and start the copy again.
 
-**A machine waits for free space on its source datastore**
+#### A copy ended because its reader went away
+
+- You see: "the reader was restarted while the pass ran (it enrolled again from ...)", or "the copy
+  stopped: the new VM ended its session (...) and the reader has sent nothing for ...".
+- Why: the reader restarted, or the new VM dropped the session.
+- What to do: nothing when the cause is the connection; automatic tries start the pass again.
+
+#### A machine waits for free space on its source datastore
 
 - You see: "waits: its source datastore is short of free space — trying again at 02:15 (2 of 6). ...
   datastore "ds-prod-01" has 30.0 GiB free of 1000.0 GiB; hcimig keeps 50.0 GiB free on it (5 % of it,
@@ -2545,54 +2659,58 @@ side to see which operating systems go through end to end and where the others s
 - If the step has `numbers_may_be_old`: the account of the connection may not refresh a datastore's
   numbers; vCenter's own are up to half an hour old.
 
-**A copy ended because its reader went away**
+#### A Hyper-V copy compares the disks whole: "reference point … is no longer on this host"
 
-- You see: "the reader was restarted while the pass ran (it enrolled again from ...)", or "the copy
-  stopped: the new VM ended its session (...) and the reader has sent nothing for ...".
-- Why: the reader restarted, or the new VM dropped the session.
-- What to do: nothing when the cause is the connection; automatic tries start the pass again.
+- You see, in a Hyper-V copy's first lines: "reference point … is no longer on this host (removed
+  outside hcimig?): this copy compares the disks whole", or "whether reference point … is still on this
+  host could not be asked (…): this copy compares the disks whole".
+- Why: before a copy goes by a reference point (the last good copy's, or a paused copy's), Hyper-V is
+  asked whether the VM still has it. Something outside hcimig removed it (a backup product, a person in
+  Hyper-V Manager), or Hyper-V could not answer.
+- What to do: nothing; this copy reads the disks whole and keeps a new reference point, so the next copy
+  is short again. If it keeps happening, look at what removes reference points or checkpoints on the
+  host.
 
-**A connection needs its sign-in after a restart**
+#### Parts of the source could not be read
 
-- You see: cause text "The connection vc-north needs its sign-in"; in checks and calls,
-  "sign in to this connection again: this manager does not have its password any more".
-- Why: the manager does not keep sign-ins (*Settings → What this manager keeps*), or has no data disk.
-- What to do: sign in again in the console. For SCP: "sign in to SCP scp-one again: this manager does
-  not have its secret key any more".
+- You see: "4.0 MiB of the source could not be read in the copy of ...; it went over as zeros. The next
+  copy reads the whole source again; a cutover is refused while this stays".
+- Why: read errors on the source disk or its storage.
+- What to do: check the source's storage. A cutover with the error left needs your explicit choice.
 
-**A platform refuses the sign-in the manager keeps (a rotated password, a locked account)**
+#### The source disk stopped answering during the copy
 
-- You see: on Today "<name> refused the sign-in kept here"; the same box on the connection's card (under
-  *Add a machine*, *Destinations*, or the SCP card) with the platform's own words, and the badge
-  "Sign-in refused"; its machines show "The connection <name> needs its sign-in".
-- Why: the password or key was changed on the platform, or the account is locked, disabled or expired.
-- What the manager does: it stops using that sign-in by itself, so that repeated tries do not lock the
-  account out, and tries it once every 15 minutes. If the platform takes it again (an identity source that
-  was away), the box goes away by itself. Copies already made are kept.
-- What to do: press **Sign in again** on the box and enter the new password, under the same name. Machines
-  go on from where they were. A reader that is already running keeps the sign-in it was given until it
-  starts again; the new one is sent to a collector's readers at once and is used for everything the manager
-  starts from then on.
-- A collector's readers: when the platform refuses their sign-in, the collector holds every reader of that
-  connection for 15 minutes and then lets one try once, and the connection's card shows the same box. The
-  readers say "the platform refused the sign-in of connection <name>: this VM is not read". After
-  **Sign in again** they start with the new sign-in by themselves.
+- You see: "the source disk stopped answering during the copy (disk 0, at offset ...: places that were
+  read moments before can no longer be read) ... Nothing was replaced by zeros", and the copy failed.
+- Why: not one bad place but the whole disk: the snapshot, shadow copy or checkpoint the copy read from
+  was removed while it ran, or the device is gone. Zeros stand in only for a place a disk that still
+  answers cannot give back. Before each such place the sender asks a block it read moments ago; when
+  that fails too, the copy ends and the new VM keeps what it held.
+- What to do: nothing on the new VM. The manager tries again by itself and that copy opens the source
+  anew. If it keeps happening, look at what removes snapshots or checkpoints on the source (a backup
+  product, a clean-up job).
+- The agent, a reader or the Hyper-V host service being stopped while a copy runs does not cause it:
+  a stop cuts the copy's connection first, waits up to 10 s for the copy to end, and only then removes
+  the snapshot or checkpoint ("this program was told to stop while the copy ran").
 
-**A VM read through a Hyper-V host or a collector whose reader is not reporting in**
+#### A platform's certificate changed
 
-- You see, for a VM whose host or collector reports in: "the reader of <VM> is started on the Hyper-V host
-  "<host>" again" (or "... on the collector "<name>" again") in the machine's record, when it is set up,
-  when a copy is asked for, or when a batch finds it already added (the batch lists it with that line). A
-  copy asked for then waits: "... : the copy starts when it reports in", and starts by itself once the
-  reader reports in (usually within a minute). If it does not within 15 minutes the machine says so;
-  look at hcimig on that host or collector, then copy again.
-- You see, when the host or collector does not report in either: "the reader of this VM runs on the
-  Hyper-V host "<host>", which is not reporting in: start hcimig there", as a warning when the machine is
-  set up (its new VM can be made all the same, and nothing is copied to it until the reader reports in) and as
-  the answer to a copy. Nothing is to be started on the source: start the host agent service (or the
-  collector VM) again.
+- You see: on the connection's card "The certificate changed: nothing is sent to this server", with the
+  fingerprint trusted and the one shown now; its check is blocked with the line "The server shows the
+  certificate pinned when it was added" first; signing in again is refused with "the certificate of
+  <name> changed since it was added".
+- Why: the server got a new certificate (renewed, replaced, or a different machine answering at that
+  address), or something sits between the manager and the server.
+- What the manager does: it sends nothing to that server until a person decides. When both the old and
+  the new certificate are valid for the address under the system's certificate authorities, it takes the
+  new one by itself and writes that into the audit record.
+- What to do: compare the new fingerprint with the one on the server (its own certificate page, or the
+  platform's administrator). When it is the same, an admin presses **Accept the new certificate** on the
+  card (written to the audit record). When it is not, do not accept it: find out what answers at that
+  address. To trust a known certificate from the start, give its SHA-256 fingerprint when you add the
+  connection (a vCenter or Nutanix also takes SHA-1).
 
-**A copy is refused: "the source's disks are not the ones the earlier copies read"**
+#### A copy is refused: "the source's disks are not the ones the earlier copies read"
 
 - You see: the copy fails at once with that sentence, what is gone or new, and the two lists of disks
   (earlier and now). Nothing was copied, and the copy's snapshot (Hyper-V: checkpoint) is already
@@ -2620,9 +2738,8 @@ side to see which operating systems go through end to end and where the others s
   remove the migration and add the machine again with that disk chosen.
   A disk left out that is removed from the source is said once ("... which this migration does not copy,
   is no longer on the source"); a disk added later under the same name (VMware gives a new disk the free
-  number) is said as added since, not taken for the one left out before. On a migration set up before
-  release 142, a disk a copy found added later is marked so from that record line (it was shown as
-  left out by choice).
+  number) is said as added since, not taken for the one left out before. On a migration set up by an
+  older manager, a disk a copy found added later is marked so from that record line.
 - A disk the source loses before the first good copy keeps its disk on the new VM (made at set-up), and no
   copy writes it. The first good copy says so once ("the new VM has 1 disk(s) that no copy writes (1.0
   GiB) ...", step `destination.disks`) and the report lists it as "Disk on the new VM only". hcimig deletes
@@ -2630,7 +2747,177 @@ side to see which operating systems go through end to end and where the others s
 - Setting a machine up with a disk name it does not have is refused with the names asked for and those
   the source has ("asked for "Hard disk 9"; the source has "Hard disk 1" (60.0 GiB), ...").
 
-**Adding a connection fails with a name**
+#### A verify repaired differences
+
+- You see: "compared every block: 60 GiB, differences repaired: 14.0 MiB (12.0 MiB in what the source's
+  record reported as written since the last copy, expected while the machine runs; 2.0 MiB the record
+  had not reported: ...)".
+- Why: the machine kept running, so blocks written since the last copy differ: that is expected. Blocks
+  the record had not reported were either written after the verify began, or the record missed them;
+  `source.record-missed` then says so and later copies compare everything.
+- What to do: nothing for the expected part. A cutover's final copy covers what is written later.
+
+#### A Windows machine's copy warns about its shadow copies
+
+- You see, on a copy of a Windows machine with the agent (step `source.vss`): "one shadow copy set ...
+  WITHOUT the applications' writers", or "a shadow copy per volume ... SECONDS APART", or a set "with the
+  applications' writers" that names writers which "did NOT do their part". On a final copy the job
+  repeats it as a warning.
+- Why: the agent asks Windows for one set of all volumes with every application's VSS writer. When a
+  writer fails or the set cannot be made, the copy steps down and says which step it took and why
+  (the reason is Windows' own: a writer in a failed state, another backup running at that moment, a
+  volume without room for shadow copies, a 32-bit agent on 64-bit Windows).
+- What to do: on the source, `vssadmin list writers` shows each writer's state and last error; a writer
+  in a failed state usually needs its service restarted. Run a copy again and read the step. For a
+  final copy that must be complete whatever the writers do, name the services to stop before it
+  (section 8.3), or shut the source down at the cutover. A copy without writers is as after a power
+  cut at one moment: a database recovers from it at its first start, as it would after one.
+- "none is tried until hcimig is updated": the agent's tries to make a shadow copy set on this
+  machine never ended (the program stopped in the middle of asking Windows for one). Copies go on with a shadow copy per volume. Please send the diagnostics bundle;
+  deleting `%ProgramData%\hcimig\shadowset-try.txt` on the source allows a new try.
+- "the change record … missed N block(s) … a shadow copy with application writers changes blocks
+  hcimig's change record cannot see": a writer (a database built on ESENT) finished its own recovery
+  inside the shadow copy, where no record of the disk's writes can see it. hcimig reads the files it
+  knows to be rewritten so at every copy (NTFS metadata, Active Directory, DFS Replication, Certificate
+  Services, DHCP server: `docs/changes.md` section 2.3); the warning names the files of the blocks that
+  were missed (NTFS's own files such as `$LogFile` first; "outside every volume read from a shadow
+  copy" for a block past the partitions). Every later copy of this machine compares everything, so its
+  data is right; only the cutover takes longer. Please send the diagnostics bundle so that the files can
+  be added.
+- "The writers at the end of the copy: … waiting for the end of the backup": after each copy the
+  writers that took part show "[5] Waiting for completion" in `vssadmin list writers` until the next
+  backup session on the machine. That is the price of not reporting the copy to them as a completed
+  backup (so that Active Directory does not take it for its own backup). A backup monitor that flags such writers flags them after a migration copy.
+- "its program ended during the copy: its data was not closed for it": a writer's program (for example
+  `sqlwriter.exe`) ended while the set was made; the copy treats that application's data as after a
+  power cut, and tries the set once more first. "could not be confirmed": hcimig could not ask the
+  writers again after the snapshot; the copy went on as the set's session reported them.
+- "read while Windows was running, without a shadow copy: D: (why)": no shadow copy could be made or
+  opened for that volume (the Volume Shadow Copy service is stopped or refuses, the volume has no room
+  for one), or a volume of several pieces could not be laid onto its disks, or the
+  volume is neither NTFS nor ReFS (FAT32, exFAT): hcimig makes shadow copies of NTFS and ReFS volumes
+  only. Such a volume is read in full at every copy. A volume without a drive letter (the EFI system
+  partition) is said in one quiet line and holds nothing. The volume was read while
+  Windows wrote to it: what was being written at that time may not fit together on the new VM. The
+  record, the cutover dialog and the report name the volume and the reason (an older agent only writes
+  its own WARNING line).
+  - When the last ordinary copy read a volume that way, a cutover (also a planned one) is refused with
+    that reason. Put the cause right (`vssadmin list shadowstorage`, the service, free space) and make
+    another copy; or migrate the machine powered off from the boot image (hcimig cannot shut a source
+    with the agent down before its final copy, because the agent reads it from inside); or confirm
+    that you want to go on as it is: tick the line in the Cut over dialog, or
+    `hcimig ctl accept-live <job> yes` (`no` takes it back). Your name and the time are recorded with
+    the machine and in the report; a later copy that reads other volumes live asks again.
+  - When only the final copy read a volume that way, the cutover goes on: the warning names the
+    volume, and the check after the cutover says "needs a look" until a person has checked the
+    applications that keep data there.
+
+### 12.5 The cutover and the new VM after it
+
+#### The planned cutover did not start
+
+- You see (job log): "the cutover planned for ... was NOT started: ... Nothing was changed. Plan it
+  again, or cut over by hand".
+- Why: a copy was still running, the machine was not ready, the source was offline, or the wave's window
+  was over, for an hour after the planned time.
+- What to do: fix the reason, then plan again or cut over by hand.
+
+#### A cutover failed with "the service ... could not be stopped"
+
+- You see: the final copy of a Windows machine failed at `source.services`, naming a service, with
+  "The final copy is not made, and nothing was switched. Started again: ...".
+- Why: a service named under "Services to stop before the final copy" did not stop in time (all of
+  them together have 15 minutes), or the source has no service of that name. Nothing was copied in
+  that try, and what had been stopped runs again.
+- What to do: look at the service on the source (`sc query <name>`, its own log). Correct the name, or
+  take it off the list, in the cutover dialog; then cut over again.
+- "SERVICES MAY STILL BE STOPPED ON THE SOURCE": the cutover did not happen and the source's agent is
+  not reporting, so hcimig cannot start them. It does as soon as the agent reports; the line gives
+  the `net start` commands for doing it by hand.
+- "THE CHOSEN SERVICES WERE NOT STOPPED, as far as hcimig knows": the source ended its final copy
+  without saying that it stopped them: its hcimig is older than this setting and does not know the
+  order. Update hcimig on the source (section 9.4) and cut over again, or check the applications on
+  the new VM before it takes over.
+
+#### Adapting the copied system failed
+
+- You see: failed at a `finalize.*` step (for example `finalize.initramfs`), with the tool's last lines
+  in the error.
+- Why: the new VM's system could not be prepared for HCI (drivers, boot loader, network names).
+- What to do: read the first `FAILED` line of steps.txt and the `finalize.output` lines before it in
+  trail.txt. The source is untouched; fix the cause in the source system (often a full `/boot`) and
+  copy again.
+
+#### The new VM asks for the BitLocker recovery key
+
+- You see: on the new VM's console, Windows asks for the BitLocker recovery key at its first start; the
+  machine's "Checked before starting" said "disk … holds a BitLocker volume (…): it is copied as it is,
+  still encrypted".
+- Why: the machine was read through its platform or by the boot image, and its system volume is under
+  BitLocker. That is expected: hcimig copies the volume as it is, and the new VM's TPM is a new one.
+- What to do: type the recovery key. Next time, to start without the prompt, suspend BitLocker on the
+  source before the final copy and resume it on the new VM (section 8.3). Do not decrypt the source.
+
+#### The source was not put back: "THE SOURCE COULD NOT BE STARTED AGAIN"
+
+- You see, after a held cutover was given up (or failed or was stopped after the source was shut down
+  or taken off the network): "THE SOURCE COULD NOT BE STARTED AGAIN: its reader could not do it (…).
+  Start it on its own platform by hand", or "THE SOURCE'S NETWORK CARDS COULD NOT BE CONNECTED AGAIN …".
+- Why: the source's reader was asked to put the source back and the platform refused, or the reader
+  could not reach it.
+- What to do: start the source VM (or connect its cards) on its platform, then check that its
+  application answers. "The source VM was running already when its reader was to start it again" means
+  somebody started it outside hcimig: nothing was done (section 8.4).
+
+#### Guest tools in the new VM: what happened inside
+
+- You see: on the job, "guest tools: installed, seen at ... UTC" (the platform's word), or the steps
+  `tools.install`, `tools.install-failed`, `tools.gave-up` with the try, the vendor installer's exit
+  code, the stage (unpacking, packages, initramfs, service, vendor installer) and the end of its output.
+- "guest tools: not reported yet" for more than 20 minutes after the new VM's start: not a failure by
+  itself, but the system may not have started (it may sit in its boot loader or firmware). Open the
+  VM's console on the platform. Across many machines: Today counts them, and the machines list has
+  the filter "Cut over, system not seen started" (`unseen=yes`).
+- "No report received from the new VM": normal when the new VM sits in a network that cannot reach the
+  manager. The install is not affected. Its own log is in the guest: Linux `/var/log/hcimig-vmtools.log`,
+  Windows `%SystemRoot%\Temp\hcimig-vmtools.log`.
+- After `tools.gave-up` the installer stays in the guest for a run by hand
+  (Linux `/var/lib/hcimig-tools/install.sh`).
+
+#### Cut over, not yet in the tenant
+
+- You see: status "Hand-over failed", cause "Cut over, not yet in tenant tenant-one".
+- What to do: section 7.5 and 7.6.
+
+### 12.6 Connections, sign-ins, accounts and the console
+
+#### A connection needs its sign-in after a restart
+
+- You see: cause text "The connection vc-north needs its sign-in"; in checks and calls,
+  "sign in to this connection again: this manager does not have its password any more".
+- Why: the manager does not keep sign-ins (*Settings → What this manager keeps*), or has no data disk.
+- What to do: sign in again in the console. For SCP: "sign in to SCP scp-one again: this manager does
+  not have its secret key any more".
+
+#### A platform refuses the sign-in the manager keeps (a rotated password, a locked account)
+
+- You see: on Today "<name> refused the sign-in kept here"; the same box on the connection's card (under
+  *Add a machine*, *Destinations*, or the SCP card) with the platform's own words, and the badge
+  "Sign-in refused"; its machines show "The connection <name> needs its sign-in".
+- Why: the password or key was changed on the platform, or the account is locked, disabled or expired.
+- What the manager does: it stops using that sign-in by itself, so that repeated tries do not lock the
+  account out, and tries it once every 15 minutes. If the platform takes it again (an identity source that
+  was away), the box goes away by itself. Copies already made are kept.
+- What to do: press **Sign in again** on the box and enter the new password, under the same name. Machines
+  go on from where they were. A reader that is already running keeps the sign-in it was given until it
+  starts again; the new one is sent to a collector's readers at once and is used for everything the manager
+  starts from then on.
+- A collector's readers: when the platform refuses their sign-in, the collector holds every reader of that
+  connection for 15 minutes and then lets one try once, and the connection's card shows the same box. The
+  readers say "the platform refused the sign-in of connection <name>: this VM is not read". After
+  **Sign in again** they start with the new sign-in by themselves.
+
+#### Adding a connection fails with a name
 
 - You see: "this manager cannot look up names (no DNS server is set, or it does not answer): set one in
   the manager's network settings (Settings > Network, PUT /api/manager/network, hcimig ctl network
@@ -2647,47 +2934,23 @@ side to see which operating systems go through end to end and where the others s
   server_name on the connection".
 - What to do: use the name, or for SCP give `server_name`.
 
-**The collector is offline**
-
-- You see: cause "The collector or Hyper-V host col-north is offline"; adding a VM says
-  "the collector col-north is being updated; add the VM again when it reports in (a few minutes)" when
-  it is in an update.
-- What to do: open the collector VM's console in vSphere; the menu shows network status. When it
-  restarts, nothing has to be done: the manager sends it its VMs again and cut-short copies continue.
-- A Hyper-V host: on the host, look at the task `hcimig-hyperv-host` in Task Scheduler (it should be
-  running) and at its log in `C:\Windows\System32\config\systemprofile\AppData\Local\hcimig`. A host agent
-  started with `--foreground` runs only while its window is open.
-
-**The planned cutover did not start**
-
-- You see (job log): "the cutover planned for ... was NOT started: ... Nothing was changed. Plan it
-  again, or cut over by hand".
-- Why: a copy was still running, the machine was not ready, the source was offline, or the wave's window
-  was over, for an hour after the planned time.
-- What to do: fix the reason, then plan again or cut over by hand.
-
-**Cut over, not yet in the tenant**
-
-- You see: status "Hand-over failed", cause "Cut over, not yet in tenant tenant-one".
-- What to do: section 7.5 and 7.6.
-
-**Another manager is copying**
+#### Another manager is copying
 
 - You see: "manager "..." (aaaa1111) is copying this VM: ... Nothing was removed. ..."
 - What to do: section 10.3. Never take over from a manager that still runs.
 
-**An operator cannot see a machine**
+#### An operator cannot see a machine
 
 - You see: `404` for a machine that exists, or the machine is missing from lists.
 - Why: it is outside the account's scope (section 4.2).
 - What to do: an admin adds the connection, destination, tenant or wave to the scope.
 
-**A many-machine action answers 409**
+#### A many-machine action answers 409
 
 - Why: the number of machines the filter matches changed since you counted.
 - What to do: run it again and check the new count.
 
-**The console is slow to sign in at very large size**
+#### The console is slow to sign in at very large size
 
 - Why: a script or an old page reads the full `/api/state`.
 - What to do: use the lean calls (section 3). The console itself fetches about 3.5 MB at 20,000
@@ -2708,32 +2971,53 @@ export HCIMIG_MANAGER='https://192.0.2.10:8443#sha256=<fingerprint>'
 | Problems now | `hcimig ctl machines --group problem` |
 | One cause | `hcimig ctl machines --cause connection-locked:vc-north` |
 | A wave as CSV | `hcimig ctl machines --wave w-finance --csv -o w-finance.csv` |
+| One machine: record, trail, bundle (12.1) | `hcimig ctl job <job>`, `hcimig ctl trail <job>`, `hcimig ctl bundle <job> -o job.tar.gz` |
 | Add a cluster | `hcimig ctl batch vc-north --cluster Cluster-A --wave w-finance --auto-start --key w-finance-a` |
 | Add VMs named in a file | `hcimig ctl batch vc-north --from vms.csv --destination hci-a` (a `ref` or `name` column) |
 | Assess a list (2.4) | `hcimig ctl list import estate.xlsx`, `hcimig ctl list csv <list> -o plan.csv` |
 | Apply a planned list (2.4) | `hcimig ctl list preview <list> vc-north`, `hcimig ctl list apply <list> vc-north --yes` |
 | Start many | `hcimig ctl act start --wave w-finance --group to-start --yes` |
-| Pause, resume | `hcimig ctl act pause --wave w-payroll --yes` |
-| Plan cutovers | `hcimig ctl act plan-cutover --wave w-finance --arg "2026-12-12 22:00" --yes` |
-| Source choice | `hcimig ctl act source-after --wave w-finance --arg disconnect --yes` |
-| Verify | `hcimig ctl verify <job>` |
-| Test start, end test (8.9) | `hcimig ctl test-start <job>`, `hcimig ctl test-end <job>` |
+| Pause, resume every copy of a wave (8.6) | `hcimig ctl act pause --wave w-payroll --yes`, `hcimig ctl act resume --wave w-payroll --yes` |
+| Stop one copy | `hcimig ctl stop <job>` |
+| Put machines into a wave (6) | `hcimig ctl act set-wave --cluster Cluster-A --arg w-finance --yes` (`--arg ""` takes them out) |
+| Change a setting on many (5.6) | `hcimig ctl act settings --wave w-finance --arg '{"stop_services":["MSSQLSERVER"]}' --yes` |
+| Place many again by the rules (5) | `hcimig ctl act apply-rules --rule finance --yes` |
+| Application groups (6.1) | `hcimig ctl app-group create erp-shop`, `app-group add erp-shop <job> --tier 1`, `app-group show erp-shop` |
+| Cut over a group (6.1) | `hcimig ctl app-group cutover erp-shop --yes`, or `app-group plan erp-shop "2026-12-12 22:00"`; held: `app-group retry erp-shop`, `app-group start-good erp-shop --yes`, `app-group give-up erp-shop --yes` |
+| Plan cutovers (6) | one: `hcimig ctl plan <job> "2026-12-12 22:00"` (`off` cancels); many: `hcimig ctl act plan-cutover --wave w-finance --arg "2026-12-12 22:00" --yes` |
+| Planned cutovers that did not start (6) | `hcimig ctl machines --plan missed`; clear the note: `hcimig ctl act plan-cutover --plan missed --arg off --yes` |
+| Source choice | `hcimig ctl act source-after --wave w-finance --arg disconnect --yes`, or `hcimig ctl source-after <job> shutdown` |
+| Your word for a domain controller, or a volume read live (8.3, 12.4) | `hcimig ctl accept-role <job> domain-controller`, `hcimig ctl accept-live <job> yes` (`off` / `no` take it back) |
+| Verify (8.5) | `hcimig ctl verify <job>`, or `hcimig ctl act verify --wave w-finance --group ready --yes` |
+| Test start, end test (8.9) | `hcimig ctl test-start <job>` (`isolated` for a domain controller), `hcimig ctl test-end <job>` |
 | Cut over one | `hcimig ctl cutover <job> --yes && hcimig ctl wait <job> --state done` |
-| Hand over again | `hcimig ctl handover <job>`, or `hcimig ctl act handover --cause handover:tenant-one --yes` |
-| Start outside the tenant | `hcimig ctl act start-anyway --ids <job> --yes` |
-| Change the target | `hcimig ctl target <job> --pool Pool-A --tenant tenant-one --vm-group finance --network vpc:sub-1` |
-| Collector | `hcimig ctl collector status vc-north`, `collector update vc-north` |
-| Check a platform | `hcimig ctl check hci-a` |
-| Backup, restore | `hcimig ctl backup FILE`, `hcimig ctl restore FILE --yes` |
-| Take over | `hcimig ctl takeover <job> <manager-id> --yes` |
-| Report | `hcimig ctl report -o report.html` |
-| Hand-off files of a wave | `hcimig ctl report --csv --wave w-finance -o machines.csv`, `hcimig ctl report --cards --wave w-finance -o cards.csv` |
+| A cutover that waits (8.4) | `hcimig ctl start-held <job> look`, `start-held <job> anyway --yes`, `start-held <job> cards-off --yes`; held by a hook (8.12): `hcimig ctl boot <job>` (`--arg without-hook`) |
+| Give up a held cutover (8.4) | `hcimig ctl stop <job>`; a group: `hcimig ctl app-group give-up <group> --yes` |
+| Go back after a cutover (8.8) | `hcimig ctl go-back <job> --arg <the machine's name>` |
+| Restart a new VM from the current boot image | `hcimig ctl reimage <job>` |
+| Hand over again (7.6) | `hcimig ctl handover <job>`, or `hcimig ctl act handover --cause handover:tenant-one --yes` |
+| Start outside the tenant (7.6) | `hcimig ctl act start-anyway --ids <job> --yes` |
+| Change the target | `hcimig ctl target <job> --pool Pool-A --tenant tenant-one --vm-group finance --network vpc:sub-1`; many: `hcimig ctl act set-target --ids <job>,<job> --destination hci-b --yes` |
+| Remove machines (7.8) | `hcimig ctl delete <job> --yes` (`--with-vm` also deletes the new VM); many: `hcimig ctl act remove --ids ... --with-vm --yes` |
+| Collector (2.1, 9.2) | `hcimig ctl collector deploy vc-north`, `collector status vc-north`, `collector update vc-north --wait` |
+| Check a platform | `hcimig ctl check hci-a` (`--deep` also makes and removes a test VM, or a snapshot of `--vm`) |
+| Remove hcimig's left-over reference points on a Hyper-V host (9.4) | `hcimig ctl check <connection> --remove-left-over` |
+| Remove hcimig from a source or a Hyper-V host | `hcimig ctl node uninstall <node>` |
+| Install commands, the new VMs' key (9.4) | `hcimig ctl enroll 7d`, `hcimig ctl enroll renew now` |
+| Machines at other sites | `hcimig ctl wan status`, `wan enable --address mgr.example.com:443`, `wan join-code --for hyperv` |
+| The manager's own network | `hcimig ctl network --ip 192.0.2.50/24 --gw 192.0.2.1 --dns 192.0.2.53` |
+| Backup, restore (10) | `hcimig ctl backup FILE`, `hcimig ctl restore FILE --yes` |
+| Take over (10.3) | `hcimig ctl takeover <job> <manager-id> --yes` |
+| Report (8.13) | `hcimig ctl report -o report.html`, `report --wave w-finance --lang th -o wave.html`, `report --group erp-shop -o erp.html` |
+| Hand-off files of a wave (8.10) | `hcimig ctl report --csv --wave w-finance -o machines.csv`, `hcimig ctl report --cards --wave w-finance -o cards.csv` |
+| Who is told (8.11) | `hcimig ctl notify`, `notify add-webhook --name "ops chat" --url-file FILE`, `notify test "ops chat"` |
+| Cutover hooks (8.12) | `hcimig ctl hooks`, `hooks set before-start --url-file FILE --secret-file FILE`, `hooks test before-start` |
 
-| Who is told | `hcimig ctl notify`, `notify add-webhook --name "ops chat" --url-file FILE`, `notify test "ops chat"` |
-| Cutover hooks | `hcimig ctl hooks`, `hooks set before-start --url-file FILE --secret-file FILE`, `hooks test before-start` |
+`hcimig ctl help` lists every command and flag.
 
-Exit codes: 0 ok, 1 error, 3 timed out, 4 job failed (or a check is blocked), 5 something was refused
-in `act` or `batch`.
+Exit codes: 0 ok, 1 error, 2 a command line it does not understand (and `list apply` without
+`--yes`, after the preview), 3 timed out, 4 job failed (or a check is blocked), 5 something was refused
+in `act`, `batch` or `list apply`.
 
 There is no CLI command for accounts, mapping rules, waves themselves, options or the audit record:
 use the console or the API (docs/api.md).

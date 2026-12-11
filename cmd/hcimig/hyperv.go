@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -28,6 +29,9 @@ import (
 // announceOnce prints the support level of an untested route once.
 var announceOnce sync.Once
 
+// announceOut is where announceSupport prints (a test reads it).
+var announceOut io.Writer = os.Stderr
+
 // announceSupport prints platform.UntestedNote once for an untested source
 // (and records it). Each pass also records it in the job's trail.
 func announceSupport(id string) {
@@ -35,10 +39,16 @@ func announceSupport(id string) {
 		return
 	}
 	announceOnce.Do(func() {
-		fmt.Fprintf(os.Stderr, "%s   %s\n", time.Now().Format("15:04:05"), platform.UntestedNote)
+		fmt.Fprintf(announceOut, "%s   %s\n", time.Now().Format("15:04:05"), platform.UntestedNote)
 		tl().Log(trace.Event{Level: trace.Info, Step: "platform", Msg: platform.UntestedNote, F: trace.F{"platform": id, "support": platform.Untested}})
 	})
 }
+
+// hypervHostStarts: what the Hyper-V host agent says of its route when it
+// starts or is installed: the untested note only while the route is marked
+// untested (the lab, at a host install on a build where it is tested: the
+// sentence was printed all the same).
+func hypervHostStarts() { announceSupport("hyperv") }
 
 // supportEvent records the support level in the trail of a pass.
 func supportEvent(lt *trace.Logger, id string) {
@@ -167,6 +177,7 @@ func hypervSourceWith(c *hyperv.Client, ref string) *passSource {
 			if err != nil {
 				return nil, nil, nil, sp.End(err)
 			}
+			ps.notePower(!s.Running)
 			if before := s.SpaceBefore(); len(before) > 0 {
 				ps.space, ps.spaceBefore = s.Space, before
 				var free []string
@@ -208,8 +219,14 @@ func hypervSourceWith(c *hyperv.Client, ref string) *passSource {
 			cleanup := func() error {
 				if !ps.copied.Load() {
 					// Refused, stopped or failed: the last good copy's
-					// reference point stays the one to read from.
-					s.NothingCopied()
+					// reference point stays the one to read from. Paused
+					// or stopped part way: the checkpoint is kept besides,
+					// marked unfinished, for the next copy to go on from.
+					if sp := ps.stoppedPart.Load(); sp != nil {
+						s.KeepUnfinished(sp.how, sp.reach)
+					} else {
+						s.NothingCopied()
+					}
 				}
 				if s.CheckpointName == "" {
 					return s.Close() // checks that the VM stayed off
@@ -433,7 +450,7 @@ func hypervHostMain(args []string) {
 		spool = svc.spool // no window to read: its log stays on the host
 	}
 	startTrace("collector", host, &lo, spool)
-	fmt.Fprintf(os.Stderr, "%s   %s\n", time.Now().Format("15:04:05"), platform.UntestedNote)
+	hypervHostStarts()
 	c := newMgrClient(*mgr, cred)
 	if ns != nil {
 		c.id, c.secret, c.nodeFile = ns.ID, ns.Secret, *nodeFile
@@ -483,8 +500,14 @@ func hypervHostMain(args []string) {
 	}()
 	files := hostAgentFiles(*mgr, svc)
 	reg := func() *manager.RegisterReq {
-		return &manager.RegisterReq{Kind: "hyperv-host", Name: host, Version: Version, IPs: localIPs(), AgentFiles: files, Service: svc != nil}
+		r := &manager.RegisterReq{Kind: "hyperv-host", Name: host, Version: Version, IPs: localIPs(), AgentFiles: files, Service: svc != nil}
+		if svc != nil {
+			// The service updates itself when the manager asks (hostupdate.go).
+			r.Knows = append(r.Knows, manager.KnowsSelfUpdate)
+		}
+		return r
 	}
+	upd := newHostUpdater(c, sup)
 	// One removal at a time. A removal that was refused (a reader did not
 	// stop in time) comes back, and Remove can then be asked again: a
 	// sync.Once here made the first refusal the last word until the host
@@ -562,9 +585,28 @@ func hypervHostMain(args []string) {
 		case "list-vms":
 			lister.refresh()
 		case "check":
+			if cmd.Options["remove_left_over"] == "1" {
+				// An operator's clean-up (ctl check --remove-left-over):
+				// only reference points named by hcimig that no record
+				// holds; then the check, which lists what is left.
+				go func() {
+					lister.selfCheck(removeLeftOvers(hc))
+				}()
+				return
+			}
 			go lister.selfCheck()
 		case "uninstall":
 			remove()
+		case "update":
+			if svc == nil {
+				logf("%v", errHostWindow)
+				return
+			}
+			if removing.Load() {
+				logf("an update to %s was asked for while hcimig is being removed from this host: not now", cmd.Options["version"])
+				return
+			}
+			go upd.run(cmd.Options["version"])
 		}
 	})
 }
@@ -617,6 +659,61 @@ func hostUninstall(c *mgrClient, sup *collector.Supervisor, files *inventory.Age
 	os.Exit(0)
 }
 
+// removeLeftOvers removes, on an operator's request, the reference points
+// with hcimig's name that no record of this host holds, and says how many,
+// here and in the check's report (leftOverCheck), which ctl check prints and
+// the manager records for the connection.
+func removeLeftOvers(hc *hyperv.Client) compat.Check {
+	gone, err := hc.DropLeftOversNamed(context.Background(), tl(), "", "")
+	ck := leftOverCheck(gone, err)
+	logf("reference points left over from an earlier copy or job: %s", ck.Detail)
+	return ck
+}
+
+// leftOverCheckID: the check that says what an operator's clean-up of
+// reference points left over removed (the manager records it).
+const leftOverCheckID = "left-over-removed"
+
+// leftOverCheck: the result of an operator's clean-up, as a line of the
+// host check: how many were removed and could not be, each named (VM, job,
+// name) as the removal lines on the host name them.
+func leftOverCheck(gone []hyperv.LeftOverGone, err error) compat.Check {
+	ck := compat.Check{ID: leftOverCheckID, Title: "Reference points left over from an earlier copy or job, removed on request", Status: compat.OK}
+	if err != nil {
+		ck.Status, ck.Detail = compat.Warn, "Hyper-V could not be asked ("+err.Error()+"); none was removed"
+		ck.Fix = "check again with --remove-left-over once Hyper-V answers"
+		return ck
+	}
+	var removed, left []string
+	for _, g := range gone {
+		job := g.Job
+		if job == "" {
+			job = "not named"
+		}
+		s := fmt.Sprintf("%s on VM %s (job %s)", g.Name, g.VMName, job)
+		if g.Removed {
+			removed = append(removed, s)
+		} else {
+			left = append(left, s)
+		}
+	}
+	switch {
+	case len(gone) == 0:
+		ck.Detail = "none on this host"
+	case len(left) > 0:
+		ck.Status = compat.Warn
+		ck.Detail = fmt.Sprintf("%d removed, %d could not be removed", len(removed), len(left))
+		if len(removed) > 0 {
+			ck.Detail += ". Removed: " + strings.Join(removed, "; ")
+		}
+		ck.Detail += ". Not removed: " + strings.Join(left, "; ")
+		ck.Fix = "the reason is in the host's record of the removal; try again later, or they go when hcimig is removed from this host"
+	default:
+		ck.Detail = fmt.Sprintf("%d removed: %s", len(removed), strings.Join(removed, "; "))
+	}
+	return ck
+}
+
 // dropEmptyLedger removes the folder of the record of reference points once
 // every point in it was given back: an empty folder is not something left
 // behind (a removal used to end "partial" over it; the lab, 2026-12-07). A
@@ -661,8 +758,12 @@ func (l *hostLister) refresh() {
 
 // selfCheck checks what the host agent needs on this host (read-only);
 // the report goes to the manager with the next status.
-func (l *hostLister) selfCheck() {
+func (l *hostLister) selfCheck(extra ...compat.Check) {
 	r := l.c.SelfCheck(context.Background(), l.name)
+	if len(extra) > 0 {
+		r.Checks = append(r.Checks, extra...)
+		r.Finish()
+	}
 	l.mu.Lock()
 	l.check = r
 	l.mu.Unlock()

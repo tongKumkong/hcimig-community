@@ -30,7 +30,7 @@ const rowReport = "report"
 // reportVerdict: the machine's result as the migration report gives it,
 // and for needs-a-look, why (the first statement that needs a person).
 func reportVerdict(r *reportMachine) (res, why string) {
-	c := reportCtx{w: reportWords["en"], z: time.UTC}
+	c := reportCtx{w: reportWords["en"], z: time.UTC, rec: true}
 	gs := c.checks(r)
 	res = resultOf(r, gs)
 	if res != resLook {

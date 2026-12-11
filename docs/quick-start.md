@@ -2,7 +2,7 @@
 
 > **hcimig is a community-supported tool. It is not an official Sangfor product and is not covered by Sangfor support.**
 
-hcimig moves Windows and Linux machines to Sangfor HCI. The machine you move (the **source**) keeps
+hcimig moves machines to Sangfor HCI (or SCP). The machine you move (the **source**) keeps
 running while its disks are copied; at a time you choose you press one button (the **cutover**) and the
 new VM on HCI takes over. Nothing is changed on the source unless you choose it.
 
@@ -35,6 +35,7 @@ Thai: [quick-start.th.md](quick-start.th.md)
 2. Press **Add a Sangfor HCI** and sign in: the HCI's address, an administrator's name and password.
 3. Pick the **network and datastore** for the new VMs. *Automatic* uses only the virtual datastore
    (aSAN). An iSCSI, FC, NFS or local datastore is used only when you pick it here.
+4. Press **Save destination**. The manager uploads its boot image to that HCI in the background.
 
 From now on hcimig creates each new VM on that HCI by itself.
 
@@ -42,17 +43,18 @@ No HCI sign-in, only SCP? Add the SCP instead (**Add an SCP**): hcimig then make
 
 ## 3. Add a machine
 
-Open **Add** and choose what the machine is.
+Press **Add a machine** (top right) and choose what the machine is.
 
 | The machine is | Choose | What you do |
 |---|---|---|
 | A VM on VMware | **VMware VM** | Sign in to vCenter or ESXi. Press **Migrate** on the VM. Nothing is installed in it. |
+| A VM on Nutanix AHV | **Nutanix AHV VM** | Sign in to Prism (Prism Element, not Prism Central). Press **Migrate** on the VM. Nothing is installed in it. |
 | A running VM on Sangfor HCI managed by SCP (6.11.3 or newer) | **Sangfor HCI VM**, then **HCI with SCP** | Sign in to SCP. Press **Migrate** on the VM. Nothing is installed in it. |
 | A powered-off VM on Sangfor HCI without SCP (untested) | **Sangfor HCI VM**, then **HCI only** | Sign in to HCI. Press **Migrate** on the VM. A running VM has to be shut down first. |
 | Any Linux machine | **Linux** | Copy the one line shown. Run it on the machine as root. |
 | Any Windows machine | **Windows** | Copy the one line shown. Run it in PowerShell as Administrator. |
 | A VM on Hyper-V | **Hyper-V VM** | Copy the one line shown. Run it on the Hyper-V host in PowerShell as Administrator. It installs a service on the host (nothing in the VMs), and the window can then be closed. Tested on one host version so far (Windows Server 2022); the check on the host says so on another. With `--foreground` added, it runs in the window instead and stops when the window is closed. |
-| A machine that is switched off, or too old for the agent | **Powered-off machine** | Start it from the boot ISO the page offers. |
+| A machine that is switched off, or too old for the agent | **Powered-off machine** | Download `hcimig-source.iso` from the page and start the machine from it. It finds the manager by itself and only reads the disks. |
 
 The machine then appears in the console with a set-up form.
 
@@ -82,12 +84,14 @@ Do this in a maintenance window, when the machine may be offline for a few minut
 
 1. Open the machine and press **Cut over…**. Read what the page says it will do, then confirm.
 2. hcimig makes the last copy, prepares the system for HCI (drivers, boot) and starts the new VM.
-   On the lab this took 1 to 3 minutes; the target is under 5. With some sources hcimig first
+   Measured on the test lab: 1 to 4 minutes. With some sources hcimig first
    compares the whole disk once while the machine keeps running; the page says so and how long.
 3. Sign in to the new VM and check it: network address, services, applications.
 
-Mind the address: if you left the source as it is, the source and the new VM now have the **same IP
-address**. Take one of them off the network before you use the other.
+Mind the address: with **Leave it as it is** the source keeps running with its address. When that
+address answers on the new VM's network, hcimig does not start the new VM: the machine shows **Not
+started: the source's address is in use**. Take the source off the network (or shut it down), then
+press **Look again and start**.
 
 Changed your mind before the cutover? Nothing happened to the source. Remove the migration with
 **Remove…** and the source is as it was.
@@ -109,15 +113,15 @@ sentence: what you did, and what you expected.
 ## 7. What has been run for real
 
 All of this was run on one lab (VMware ESXi 6.5 with vCenter 6.7, Sangfor HCI 6.12, Sangfor SCP
-6.12.0). Start with machines that are not critical.
+6.12.0, Hyper-V on Windows Server 2022, Nutanix AOS 7.3). Start with machines that are not critical.
 
 | Way | Run on real systems |
 |---|---|
 | VMware VM | Yes: Ubuntu 22.04 and Windows Server 2022 |
 | Sangfor HCI VM, HCI with SCP (running) | Yes: Rocky Linux 9 and Windows Server 2019, one disk each |
-| Linux (agent) | Yes: Debian 12, Ubuntu 22.04, Rocky Linux 9 |
-| Windows (agent) | Yes: Windows Server 2019 only |
-| Powered-off machine (boot ISO) | Yes |
+| Linux (agent) | Yes: Debian 12, Ubuntu 24.04, Rocky Linux 9, CentOS 6 |
+| Windows (agent) | Yes: Windows Server 2019 and 2022, Windows 7 SP1 |
+| Powered-off machine (boot ISO) | Yes: Windows Server 2003 R2, CentOS 3 to 5 and newer Linux |
 | Nutanix AHV VM (running) | Yes: Windows Server 2022, one disk, on one cluster (AOS 7.3) |
 | Hyper-V VM (running) | Yes: Windows Server 2022 guests of generation 1 and 2, and Linux guests, on one host (Windows Server 2022) |
 | Sangfor HCI VM through HCI only | **Not yet.** Built from the vendor's documentation. Do not use it for a real migration yet. |
@@ -128,11 +132,16 @@ All of this was run on one lab (VMware ESXi 6.5 with vCenter 6.7, Sangfor HCI 6.
   the source to the new VM on TCP 7443, or through the manager on 7443 when they cannot reach each
   other.
 - **The manager's console** (the VM's screen): **1** asks DHCP again, **2** sets a fixed address,
-  **8** resets the console password (it shows a new setup code).
+  **7** shows the admin token (for scripts and `hcimig ctl`), **8** resets the console password (it
+  shows a new setup code).
 - **Update the manager:** replace the ISO with a newer `hcimig-manager.iso` and restart the VM. Its
   data stays on the disk.
 - **Clean up:** after a cutover the agent removes itself from the new VM and from the source. The
   machine's page lists what was put where and what was removed (**Clean up**).
+- **BitLocker:** a Windows system volume under BitLocker read through the platform (not with the
+  agent) asks for its recovery key at the new VM's first start. That is expected: have the key at
+  hand. Details in `docs/after-migration.md`, section 11.
 - **Every change** hcimig makes to a source, to the platforms and to a new VM is listed in
   `docs/changes.md`, for the teams that own those systems.
+- **What to check on the new VM**, per operating system: `docs/after-migration.md`.
 - The full guides are the project's `README.md`, `docs/operations.md` and `docs/reference.md`.

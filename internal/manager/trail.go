@@ -41,7 +41,7 @@ func clip(s string, n int) string {
 
 func (m *Manager) hNodeLogs(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "POST")
 		return
 	}
 	id, secret := nodeAuth(r)
@@ -259,7 +259,7 @@ func (m *Manager) hTrail(w http.ResponseWriter, r *http.Request, id string) {
 	if s := qv.Get("since"); s != "" {
 		t, err := time.Parse(time.RFC3339Nano, s)
 		if err != nil {
-			fail(w, 400, fmt.Errorf("since: %v", err))
+			fail(w, 400, fmt.Errorf("since: an RFC 3339 time such as 2026-12-11T09:00:00Z (not %q)", s))
 			return
 		}
 		q.Since = t

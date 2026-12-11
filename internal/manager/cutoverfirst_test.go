@@ -70,6 +70,49 @@ func TestCopiesGiveWayToAFinalCopy(t *testing.T) {
 	}
 }
 
+// C3, the lab, release 146: a waiting copy was told "the cutover of X is
+// over", 15 s later "gives way to the cutover of X", 30 s later "is over"
+// again. A cutover walks: the copy before it (the source keeps running),
+// its final copy, the adaptation, and after the final pass's end the
+// switch, the start and its group's wait, still in the state "cutover".
+// It is first only while its final copy reads the source.
+func TestACutoverIsFirstOnlyWhileItsFinalCopyReads(t *testing.T) {
+	w := newPaceWorld(t)
+	m := w.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cut := w.job("cut", "esx01")
+	cut.State = "synced"
+	// The compare before the cutover: the source keeps running, nothing
+	// gives way to it (cutoverfirst.go, at the top).
+	cut.ThenCutover = true
+	w.start(cut)
+	if m.cutoverFirst(cut) {
+		t.Fatal("the copy before the cutover is first")
+	}
+	cut.ThenCutover = false
+	m.passStopped(cut, true, "")
+	cut.State = "synced"
+	if err := m.startPass(cut, true); err != nil {
+		t.Fatal(err)
+	}
+	if !m.cutoverFirst(cut) {
+		t.Fatalf("the final copy reads its source: %s final %v", cut.State, cut.final)
+	}
+	cut.Progress = &transfer.Progress{Phase: "finalizing"}
+	if m.cutoverFirst(cut) {
+		t.Fatal("adapting")
+	}
+	// The final pass has ended; the job is still in its cutover (the
+	// switch, the start, the group's wait).
+	cut.Progress = &transfer.Progress{Phase: "done"}
+	p := &cut.Passes[len(cut.Passes)-1]
+	p.OK, p.Finalized, p.Seconds = true, true, 42
+	if cut.State != "cutover" || m.cutoverFirst(cut) {
+		t.Fatalf("after its final copy ended (state %s): first again", cut.State)
+	}
+}
+
 // The copy before a cutover (its source keeps running) and another final
 // copy do not give way, and a datastore shared with a final copy pauses
 // nothing that runs.

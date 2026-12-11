@@ -255,7 +255,8 @@
         f.err ? el('p', { class: 'field-error server-text', role: 'alert', 'data-net-refusal': '1' }, icon('alert'), f.err) : null,
         el('div', { class: 'row' }, button(t('hk.net.apply'), { variant: 'primary', size: 'sm', key: 'net-apply', onClick: function () {
           var body = { net: f.net };
-          if (f.net === 'static') { ['ip', 'gw', 'dns'].forEach(function (k) { var v = String(f[k] || '').trim(); if (v && v !== (st[k] || '')) body[k] = v; }); }
+          // What is not sent stays; DNS emptied is sent empty and removed.
+          if (f.net === 'static') { ['ip', 'gw', 'dns'].forEach(function (k) { var v = String(f[k] || '').trim(); if ((v || k === 'dns') && v !== (st[k] || '')) body[k] = v; }); }
           if (f.nic && f.nic !== st.nic) body.nic = f.nic;
           var moves = body.ip && body.ip.split('/')[0] !== String(st.ip || '').split('/')[0];
           return U.dialog({ title: t('hk.net.askTitle'), intro: t(moves ? 'hk.net.askMove' : 'hk.net.askStay', { ip: body.ip ? body.ip.split('/')[0] : '' }), icon: 'alert', confirm: t('hk.net.applyNow') }).then(function (ok) {

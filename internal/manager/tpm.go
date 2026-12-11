@@ -29,8 +29,17 @@ func tpmFor(j *Job, mach *inventory.Machine) bool {
 	return mach != nil && mach.HasTPM()
 }
 
-// tpmMeans is what a TPM on the new VM means, said once where it is needed.
-const tpmMeans = "It is a new, empty TPM: keys that the source's TPM holds do not move. Windows with BitLocker asks for the recovery key at the first start unless BitLocker is suspended on the source before the final copy (Suspend-BitLocker -RebootCount 0) and resumed on the new VM"
+// tpmMeans is what a TPM on the new VM means, said once where it is
+// needed, by the route the machine is read on (the lab and the owner's
+// decision, 2026-12-11: the agent inside Windows copies BitLocker volumes
+// decrypted; read through the platform a BitLocker system volume asks for
+// its recovery key at the first start, which is expected).
+func tpmMeans(mach *inventory.Machine) string {
+	if byWindowsAgent(mach) {
+		return "It is a new, empty TPM: keys that the source's TPM holds do not move. The agent inside Windows copies BitLocker volumes decrypted: turn BitLocker on again on the new VM, with this TPM"
+	}
+	return "It is a new, empty TPM: keys that the source's TPM holds do not move. A Windows system volume under BitLocker read through the platform arrives encrypted, and Windows asks for the recovery key at its first start, with this TPM or without: have the recovery key at hand. Suspended on the source before the final copy (Suspend-BitLocker -MountPoint C: -RebootCount 0; a data volume without -RebootCount, which Windows refuses for it), it started without a key on a lab run, and Resume-BitLocker on the new VM sealed it to this TPM"
+}
 
 // tpmLine is the pre-check's line about the new VM's TPM (when the job is
 // set up), "" when neither the source nor the job has to do with a TPM.
@@ -42,10 +51,13 @@ func tpmLine(j *Job, mach *inventory.Machine) string {
 	}
 	switch {
 	case j.Spec != nil && j.Spec.TPM && tpmMode(j) == "on" && !src:
-		return "the new VM gets a TPM 2.0 because this machine's setting asks for it. " + tpmMeans
+		return "the new VM gets a TPM 2.0 because this machine's setting asks for it. " + tpmMeans(mach)
 	case j.Spec != nil && j.Spec.TPM:
-		return "the new VM gets a TPM 2.0 of its own because the source has one" + v12 + ". " + tpmMeans
+		return "the new VM gets a TPM 2.0 of its own because the source has one" + v12 + ". " + tpmMeans(mach)
 	case src:
+		if byWindowsAgent(mach) {
+			return "the new VM gets no TPM although the source has one: this machine's setting says off. BitLocker, turned on again on the new VM, cannot use a TPM protector there, and Windows 11 needs a TPM"
+		}
 		return "the new VM gets no TPM although the source has one: this machine's setting says off. Windows with BitLocker asks for the recovery key at the first start, and Windows 11 needs a TPM"
 	}
 	return ""

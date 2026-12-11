@@ -61,6 +61,15 @@ func updating(col *Collector) *CollectorUpdate {
 // it may start). A cutover (cutover) puts off an update that has not
 // touched the collector yet. m.mu held.
 func (m *Manager) collectorGate(j *Job, src *Node, cutover bool) string {
+	// A Hyper-V host service that is replacing its program (hostupdate.go).
+	if why := m.hostUpdateGate(src); why != "" {
+		if !cutover && j.collWait == nil {
+			now := time.Now()
+			j.collWait = &now
+			m.jt(j).Event(trace.Info, "copy.wait-collector", "this copy waits: "+why, nil)
+		}
+		return why
+	}
 	c, col := m.readerCollector(src)
 	if col != nil && !cutover {
 		if s := collectorPendingGate(c, col, j); s != "" {

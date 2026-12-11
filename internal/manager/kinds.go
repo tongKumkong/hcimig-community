@@ -252,6 +252,9 @@ func (m *Manager) hypervView(c *Connection, cv map[string]interface{}) {
 	if n != nil && n.Removal != nil && n.Removal.State == "removing" {
 		cv["removing"] = true
 	}
+	if u := m.hostUpdateView(n); u != nil {
+		hv["update"] = u
+	}
 	cv["online"] = hv["online"]
 	cv["host"] = hv
 	delete(cv, "collector")

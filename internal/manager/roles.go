@@ -184,16 +184,70 @@ func (m *Manager) lookStatus(n *Node) {
 		return
 	}
 	m.setRoles(j, roles, "copied-disks", st.GuestAt.UTC(), false, mc)
+	if st.Guest.Platform != "" {
+		j.RolesBlind = "" // the system was read this time
+	}
 	if first && len(roles) == 0 {
 		// Looked at, nothing found: one quiet line in the record, which
 		// says so when no system could be read at all.
 		msg := "the copied disks were looked at: no domain controller, SQL Server, Exchange, failover cluster or database server was found on them"
+		if enc := blindBy(st.Guest, mc); enc != "" {
+			// The system is on an encrypted volume: nothing was found
+			// because nothing could be read (the lab, 2026-12-11: a domain
+			// controller under BitLocker was recorded as nothing found).
+			j.RolesBlind = enc
+			m.jt(j).Event(trace.Warn, "guest.roles", rolesBlindLine(enc, m.rolesBlindMatters(j)), trace.F{"from": "copied-disks", "encrypted": enc})
+			m.save()
+			return
+		}
 		if st.Guest.Platform == "" {
-			msg = "the copied disks were looked at: no Linux or Windows system was recognised on them (an encrypted volume, or a system hcimig does not know), so nothing can be said of what the machine is used for"
+			msg = "the copied disks were looked at: no Linux or Windows system was recognised on them (a system hcimig does not know), so nothing can be said of what the machine is used for"
 		}
 		m.jt(j).Event(trace.Info, "guest.roles", msg, trace.F{"from": "copied-disks"})
 	}
 	m.save()
+}
+
+// blindBy: what is encrypted when a look at the copied disks recognised no
+// system ("" = it is not that): the look's own word, else what the
+// source's inventory names (a receiver older than that word).
+func blindBy(g *inventory.GuestLook, mc *inventory.Machine) string {
+	if g == nil || g.Platform != "" {
+		return ""
+	}
+	if g.Encrypted != "" {
+		return g.Encrypted
+	}
+	if mc == nil {
+		return ""
+	}
+	var out []string
+	for _, d := range mc.Disks {
+		if d.Encrypted != "" {
+			out = append(out, d.Name+" ("+d.Encrypted+")")
+		}
+	}
+	return strings.Join(out, "; ")
+}
+
+// rolesBlindMatters: would a rule for such machines have changed the
+// cutover of j as it is set up? The rule that does is the domain
+// controller's: its source is shut down or taken off the network before
+// the final copy. Not when that is so already. m.mu held.
+func (m *Manager) rolesBlindMatters(j *Job) bool {
+	ok, _ := dcSafe(j, m.Nodes[j.SourceNode])
+	return !ok
+}
+
+// rolesBlindLine: the record's line when the copied system could not be
+// looked at because it is encrypted. matters: a rule could have changed
+// the cutover as it is set up (rolesBlindMatters).
+func rolesBlindLine(enc string, matters bool) string {
+	l := "the copied disks were looked at, but the system volume is encrypted (" + enc + "): what this machine runs (a directory server, a database, a cluster member) could NOT be looked at, so the rules for such machines were not applied. You decide"
+	if matters {
+		l += ": if it is a domain controller, choose that its source is shut down or taken off the network at the cutover (hcimig then does it before the final copy)"
+	}
+	return l
 }
 
 // setRoles records the roles and says each new one once, as a line of the

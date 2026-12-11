@@ -88,6 +88,10 @@ type GuestLook struct {
 	OS       string      `json:"os,omitempty"`
 	Platform string      `json:"platform,omitempty"`
 	Facts    *GuestFacts `json:"look,omitempty"`
+	// Encrypted: no system was recognised and the copied disks hold
+	// encrypted volumes ("/dev/sdb: BitLocker, partition 3"; ProbeEncrypted):
+	// the system could not be read, so nothing is known of its roles.
+	Encrypted string `json:"encrypted,omitempty"`
 }
 
 // InterestingService: is a Windows service name one Roles reads? The

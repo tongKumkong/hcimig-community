@@ -88,3 +88,68 @@ func TestProbeEncrypted(t *testing.T) {
 		t.Fatalf("an unreadable disk: %v", got)
 	}
 }
+
+// fveVolume writes a BitLocker volume (Windows 7 and later) at byte off of
+// d: its header, and one metadata copy 64 KiB in whose key protectors are
+// prot (0 = the clear key of a suspended volume, 0x0100 TPM, 0x0800
+// recovery password).
+func fveVolume(d []byte, off int, prot ...uint16) {
+	copy(d[off:], []byte{0xeb, 0x58, 0x90, '-', 'F', 'V', 'E', '-', 'F', 'S', '-'})
+	copy(d[off+160:], bitLockerW7)
+	binary.LittleEndian.PutUint64(d[off+176:], 64<<10)
+	m := d[off+64<<10:]
+	copy(m, "-FVE-FS-")
+	binary.LittleEndian.PutUint16(m[10:], 2)
+	p := 112
+	// An entry before the keys (a description, type 7, value type 2).
+	binary.LittleEndian.PutUint16(m[p:], 16)
+	binary.LittleEndian.PutUint16(m[p+2:], 7)
+	binary.LittleEndian.PutUint16(m[p+4:], 2)
+	p += 16
+	for _, pt := range prot {
+		binary.LittleEndian.PutUint16(m[p:], 44)
+		binary.LittleEndian.PutUint16(m[p+2:], 2)
+		binary.LittleEndian.PutUint16(m[p+4:], 8)
+		binary.LittleEndian.PutUint16(m[p+6:], 1)
+		binary.LittleEndian.PutUint16(m[p+34:], pt)
+		p += 44
+	}
+	binary.LittleEndian.PutUint32(m[64:], uint32(p-64))
+	binary.LittleEndian.PutUint32(m[68:], 1)
+	binary.LittleEndian.PutUint32(m[72:], 48)
+	binary.LittleEndian.PutUint32(m[76:], uint32(p-64))
+}
+
+// A BitLocker volume whose protection is suspended keeps its key in the
+// clear (the lab, 2026-12-11: such a copy started on HCI without asking for
+// a key): it is told apart from one that is locked.
+func TestProbeEncryptedSuspended(t *testing.T) {
+	const ss = 512
+	disk := func(prot ...uint16) []byte {
+		d := make([]byte, 64<<20)
+		d[510], d[511] = 0x55, 0xaa
+		e := d[446+16:]
+		e[4] = 0x07
+		binary.LittleEndian.PutUint32(e[8:], 40000)
+		fveVolume(d, 40000*ss, prot...)
+		return d
+	}
+	if got := ProbeEncrypted(bytes.NewReader(disk(0x0100, 0x0800)), ss); got != "BitLocker, partition 2" {
+		t.Fatalf("TPM and recovery password: %q", got)
+	}
+	if got := ProbeEncrypted(bytes.NewReader(disk(0x0100, 0x0800, 0)), ss); got != "BitLocker suspended, partition 2" {
+		t.Fatalf("suspended (a clear key beside the others): %q", got)
+	}
+	// The metadata cannot be read as such: taken for locked.
+	d := disk(0)
+	copy(d[40000*ss+64<<10:], "-XXX-XX-")
+	if got := ProbeEncrypted(bytes.NewReader(d), ss); got != "BitLocker, partition 2" {
+		t.Fatalf("unreadable metadata: %q", got)
+	}
+	// Windows Vista's header (no identifier at 160): not judged.
+	d = disk(0)
+	copy(d[40000*ss+160:], make([]byte, 16))
+	if got := ProbeEncrypted(bytes.NewReader(d), ss); got != "BitLocker, partition 2" {
+		t.Fatalf("a header without the Windows 7 identifier: %q", got)
+	}
+}

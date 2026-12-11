@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +14,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"hcimig/internal/manager"
 )
 
 // exitUpdated: the agent replaced its program and exits for the service to
@@ -33,41 +37,64 @@ func selfUpdate(c *mgrClient, want string) error {
 	if prog == "" || !sameFile(prog, selfPath()) {
 		return fmt.Errorf("this agent does not run from the service's program (%s): run the install command again to update it", prog)
 	}
+	tmp, err := fetchBuild(c, prog, want, agentKernel)
+	if err != nil {
+		return err
+	}
+	return replaceProgram(prog, tmp)
+}
+
+// fetchBuild downloads the manager's build for this machine (kernel: its
+// kernel release or Windows version, for /dl/auto to pick the build) to
+// prog.new, checks it against the checksum the manager sends with it and
+// that it runs here and names the version want. It returns the file, which
+// the caller puts in place (replaceProgram) or removes.
+func fetchBuild(c *mgrClient, prog, want, kernel string) (string, error) {
 	q := url.Values{"os": {runtime.GOOS}, "arch": {runtime.GOARCH}}
 	if runtime.GOOS == "windows" {
-		q.Set("ver", agentKernel)
+		q.Set("ver", kernel)
 	} else {
-		q.Set("kernel", agentKernel)
+		q.Set("kernel", kernel)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", c.base+"/dl/auto?"+q.Encode(), nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	cl := *c.hc
 	cl.Timeout = 0 // the context decides: a slow WAN link may take minutes
 	resp, err := cl.Do(req)
 	if err != nil {
-		return fmt.Errorf("download: %v", err)
+		return "", fmt.Errorf("download: %v", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("download: %s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return "", fmt.Errorf("download: %s: %s", resp.Status, strings.TrimSpace(string(b)))
 	}
 	tmp := prog + ".new"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
 	if err != nil {
-		return err
+		return "", err
 	}
-	_, err = io.Copy(f, io.LimitReader(resp.Body, 512<<20))
+	h := sha256.New()
+	_, err = io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, 512<<20))
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		os.Remove(tmp)
-		return fmt.Errorf("download: %v", err)
+		return "", fmt.Errorf("download: %v", err)
+	}
+	// A manager that sends the checksum (since 2026-12-11): the download
+	// must match it. An older manager sends none; the run below still
+	// checks the program.
+	if sum := strings.ToLower(strings.TrimSpace(resp.Header.Get(manager.BuildSumHeader))); sum != "" {
+		if got := hex.EncodeToString(h.Sum(nil)); got != sum {
+			os.Remove(tmp)
+			return "", fmt.Errorf("download: the program's checksum is %s, the manager said %s (a damaged or changed download)", got, sum)
+		}
 	}
 	// The new program must run here and be the build asked for.
 	vctx, vcancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -75,9 +102,9 @@ func selfUpdate(c *mgrClient, want string) error {
 	out, err := exec.CommandContext(vctx, tmp, "version").CombinedOutput()
 	if err != nil || !strings.Contains(string(out), want) {
 		os.Remove(tmp)
-		return fmt.Errorf("the downloaded program does not run here or is not %s (%v: %s)", want, err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("the downloaded program does not run here or is not %s (%v: %s)", want, err, strings.TrimSpace(string(out)))
 	}
-	return replaceProgram(prog, tmp)
+	return tmp, nil
 }
 
 // replaceProgram puts tmp in place of prog. A running program cannot be

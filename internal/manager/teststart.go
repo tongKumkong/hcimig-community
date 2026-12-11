@@ -166,7 +166,7 @@ func (m *Manager) testMake(j *Job, t *TestRun, drv dest.Driver, tc dest.TestClon
 		if err := m.testPlatform(j, t, func() error { return tl.LoadTools(vm) }); err != nil {
 			j.logStep(trace.Warn, "test.tools-image", trace.PhFail, fmt.Sprintf("the platform's tools image could not be loaded into the test VM (%v): a Windows system on it starts from an IDE disk, which is not what the cutover gives; the test goes on", err), trace.F{"vmid": vm.ID})
 		} else {
-			j.logStep(trace.Info, "test.tools-image", trace.PhOK, "the platform's tools image is in the test VM's CD drive, as at a cutover: the adaptation takes the VirtIO disk driver for Windows from it", trace.F{"vmid": vm.ID})
+			j.logStep(trace.Info, "test.tools-image", trace.PhOK, "the platform's tools image is in the test VM's CD drive, as at a cutover: "+m.toolsImageUse(j), trace.F{"vmid": vm.ID})
 		}
 	}
 	m.save()

@@ -279,7 +279,7 @@ func (m *Manager) UninstallNode(id string, forget bool) (cmd string, err error) 
 	defer m.mu.Unlock()
 	n := m.Nodes[id]
 	if n == nil {
-		return "", errors.New("no such node")
+		return "", notFoundErr{errors.New("no such node")}
 	}
 	if n.Kind == "hyperv-host" {
 		return "", errors.New("a Hyper-V host is removed under Add a machine > Hyper-V VM (Remove on the host)")

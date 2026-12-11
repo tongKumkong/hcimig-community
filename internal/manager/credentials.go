@@ -44,7 +44,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -411,7 +410,7 @@ func (m *Manager) RenewReceiverKey(uploadNow bool) (int, []RenewResult) {
 // hEnrollRenew: POST /api/enroll/renew[?upload=now] (admin).
 func (m *Manager) hEnrollRenew(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "POST")
 		return
 	}
 	gen, res := m.RenewReceiverKey(r.URL.Query().Get("upload") == "now")

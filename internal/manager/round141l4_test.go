@@ -203,6 +203,12 @@ func TestReaderStartedAgainIsNotAnInstall(t *testing.T) {
 	if !strings.Contains(log, `the reader of "vm1" was started again by host-a and is this migration's source again`) || !strings.Contains(log, "Nothing was installed") || strings.Contains(log, "installed again") {
 		t.Fatalf("the record of a reader started again:\n%s", log)
 	}
+	// The lab, 2026-12-11: "The next copy goes on from it", two lines
+	// before the reader said it keeps nothing to go on from: the copy is
+	// read through it, nothing more is promised.
+	if !strings.Contains(log, "Nothing was installed. The next copy reads the source through it") || strings.Contains(log, "goes on from it") {
+		t.Fatalf("the record of a reader started again:\n%s", log)
+	}
 }
 
 // A source that has several entries of its name and cards (installed again

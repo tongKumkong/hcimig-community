@@ -59,6 +59,12 @@ type reportRowGroup struct {
 type reportCtx struct {
 	w map[string]string
 	z *time.Location
+	// rec: the words go into the record (the check's row of the verdict,
+	// verdict.go), not onto a page that names its zone once: each time
+	// says "UTC", so that every view shows it in its own zone (LocalTimes).
+	// The lab, release 146: one moment on one report page as "17:04:45"
+	// and, quoted from that row, "10:04:45" with no zone.
+	rec bool
 }
 
 func (c reportCtx) f(key string, a ...interface{}) string {
@@ -68,11 +74,17 @@ func (c reportCtx) clock(t time.Time) string {
 	if t.IsZero() {
 		return "—"
 	}
+	if c.rec {
+		return t.UTC().Format("15:04:05") + " UTC"
+	}
 	return t.In(c.z).Format("15:04:05")
 }
 func (c reportCtx) short(t time.Time) string {
 	if t.IsZero() {
 		return "—"
+	}
+	if c.rec {
+		return t.UTC().Format("2006-01-02 15:04") + " UTC"
 	}
 	return t.In(c.z).Format("2006-01-02 15:04")
 }
@@ -790,6 +802,12 @@ func (c reportCtx) page(v reportView, solo bool) *reportPage {
 			p.Needs = append(p.Needs, n)
 		}
 	}
+	if r.RolesBlindNeed {
+		// The system could not be looked at (encrypted), and the rule for a
+		// domain controller would have changed this cutover: the person
+		// decides. Said only then.
+		p.Needs = append(p.Needs, reportNeed{K: rsWarn, T: w["p.need.rolesblind"], Why: c.f("p.need.rolesblind.why", r.RolesBlind)})
+	}
 	switch {
 	case p.Result == resPending:
 		why := w["p.need.pending.why"]
@@ -1077,9 +1095,12 @@ func (c reportCtx) fromTo(p *reportPage) {
 	for _, ro := range r.Roles {
 		kv(&p.Tags, w["roles"], ro)
 	}
-	if len(r.Roles) == 0 && r.RolesLooked {
+	if len(r.Roles) == 0 && r.RolesBlind != "" {
+		kv(&p.Tags, w["roles"], w["p.roles.blind"])
+	} else if len(r.Roles) == 0 && r.RolesLooked {
 		kv(&p.Tags, w["roles"], w["p.roles.none"])
 	}
+	kv(&p.Tags, w["p.tag.enc"], strings.Join(r.Encrypted, " · "))
 	if r.AppGroup != "" {
 		kv(&p.Tags, w["g.group"], r.AppGroup+" · "+w["g.tier"]+" "+tierText(r))
 	}

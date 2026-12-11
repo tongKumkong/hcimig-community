@@ -202,7 +202,7 @@
         return { plans: out, max: 20, max_bytes: 64 * MB };
       }
       if (method === 'POST') return this.planImport(q.name, q.replace);
-      throw fail('GET /api/plans, POST /api/plans?name=<file name> with the file as the body', 405);
+      throw fail('this call takes GET or POST only', 405);
     }
     var pl = this.planGet(decodeURIComponent(m[1]));
     if (!m[2] && method === 'GET') return clone(pl.meta);

@@ -53,8 +53,12 @@
   function line(e) {
     var s = clock(e.rt || e.t) + '  ' + String(e.level || 'info').toUpperCase() + '  ' + (e.role || '?') + '/' + (e.node || '?') + clockMark(clockOff(e)) + '  ' + (e.step || '-');
     if (e.ph) s += ' [' + e.ph + ']';
-    s += '  ' + (e.msg || '');
-    if (e.err) s += ' — ' + e.err;
+    // The times written into a message ("paused at 07:53:42 UTC", from a
+    // reader that does not know the manager's zone) in this browser's zone,
+    // as the line's own time (the lab, release 146).
+    var lt = HC.core && HC.core.localTimes ? HC.core.localTimes : String;
+    s += '  ' + lt(e.msg || '');
+    if (e.err) s += ' — ' + lt(e.err);
     if (e.dur_ms != null) s += '  (' + dur(e.dur_ms) + ')';
     var f = fieldsText(e.f);
     if (f) s += '  ' + f;
@@ -231,7 +235,7 @@
               body.appendChild(el('div', { class: 'tl-error' },
                 el('p', { class: 'tl-error-title' }, t('trail.error')),
                 el('p', { class: 'server-text tl-err' }, r.firstErr.err || r.firstErr.msg || ''),
-                r.firstErr.err && r.firstErr.msg ? el('p', { class: 'muted small' }, r.firstErr.msg) : null,
+                r.firstErr.err && r.firstErr.msg ? el('p', { class: 'muted small server-text' }, r.firstErr.msg) : null,
                 fieldsText(r.firstErr.f) ? el('p', { class: 'tl-fields' }, fieldsText(r.firstErr.f)) : null));
               var ctx = context(s, r, 5);
               if (ctx.length) body.appendChild(el('div', { class: 'tl-before' }, el('p', { class: 'tl-sub' }, t('trail.before')), evList(ctx)));

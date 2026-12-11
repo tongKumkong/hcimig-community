@@ -1,6 +1,6 @@
 package manager
 
-// Named accounts with roles and scopes (docs/api.md, Accounts). The admin
+// Named accounts with roles and scopes (docs/api-reference.md, Accounts). The admin
 // token and the console password stay the break-glass account.
 
 import (
@@ -61,7 +61,13 @@ const maxAcctFails = 10000
 
 type acctFail struct {
 	n     int
-	until time.Time
+	first time.Time // the first wrong password of the count
+	until time.Time // locked until then
+}
+
+// over: the count is of no use any more (not locked, and its minute passed).
+func (f *acctFail) over(now time.Time) bool {
+	return !now.Before(f.until) && now.Sub(f.first) > time.Minute
 }
 
 // MinAccountPasswordLen: an account's password, in characters.
@@ -227,8 +233,15 @@ func (m *Manager) scopedSet(set *machineSet, a *Account) *machineSet {
 }
 
 // mayUse: an account may create this job (its source, where it goes, its
-// wave). m.mu held.
+// wave). A refusal is a scopeErr: the API answers it 403. m.mu held.
 func (m *Manager) mayUse(a *Account, j *Job, src *Node) error {
+	if err := m.mayUseWhy(a, j, src); err != nil {
+		return scopeErr{err}
+	}
+	return nil
+}
+
+func (m *Manager) mayUseWhy(a *Account, j *Job, src *Node) error {
 	if a == nil || a.Role == RoleAdmin {
 		return nil
 	}
@@ -369,7 +382,13 @@ func (m *Manager) allowed(ri *reqInfo, r *http.Request) error {
 	case strings.HasPrefix(p, "/api/jobs/"):
 		return m.jobVisible(a, strings.SplitN(strings.TrimPrefix(p, "/api/jobs/"), "/", 2)[0])
 	case strings.HasPrefix(p, "/api/waves/") && strings.Count(strings.TrimPrefix(p, "/api/waves/"), "/") == 1:
-		w := strings.SplitN(strings.TrimPrefix(p, "/api/waves/"), "/", 2)[0]
+		wp := strings.SplitN(strings.TrimPrefix(p, "/api/waves/"), "/", 2)
+		w := wp[0]
+		if listHas(a.Scope.Waves, w) && wp[1] == "rename" {
+			// A new name is a change of the wave itself, as its settings
+			// are: an admin decides that.
+			return no
+		}
 		if listHas(a.Scope.Waves, w) {
 			return nil
 		}
@@ -417,7 +436,7 @@ func (m *Manager) accountLogin(w http.ResponseWriter, r *http.Request, name, pw 
 	m.mu.Lock()
 	if f := m.acctFails[name]; f != nil && now.Before(f.until) {
 		m.mu.Unlock()
-		m.auditResult(r, "account.login", name, "locked out after wrong passwords", nil)
+		m.auditSignInFailed(r, name, "locked out after wrong passwords", nil)
 		tooMany(w, f.until.Sub(now))
 		return
 	}
@@ -439,7 +458,7 @@ func (m *Manager) accountLogin(w http.ResponseWriter, r *http.Request, name, pw 
 			m.mu.Lock()
 			m.noteAcctFail(name, now)
 			m.mu.Unlock()
-			m.auditResult(r, "account.login", name, "wrong name or password; this address is slowed down", trace.F{"remote": r.RemoteAddr})
+			m.auditSignInFailed(r, name, "wrong name or password; this address is slowed down", trace.F{"remote": r.RemoteAddr})
 			tooMany(w, d)
 			return
 		}
@@ -448,7 +467,7 @@ func (m *Manager) accountLogin(w http.ResponseWriter, r *http.Request, name, pw 
 	if !ok {
 		m.noteAcctFail(name, now)
 		m.mu.Unlock()
-		m.auditResult(r, "account.login", name, "wrong name or password", trace.F{"remote": r.RemoteAddr})
+		m.auditSignInFailed(r, name, "wrong name or password", trace.F{"remote": r.RemoteAddr})
 		fail(w, http.StatusUnauthorized, errors.New("wrong name or password"))
 		return
 	}
@@ -481,18 +500,23 @@ func (m *Manager) noteAcctFail(name string, now time.Time) {
 	}
 	if len(m.acctFails) >= maxAcctFails {
 		for k, f := range m.acctFails {
-			if now.After(f.until.Add(time.Minute)) {
+			if f.over(now) {
 				delete(m.acctFails, k)
 			}
 		}
 	}
+	// The count starts at the first wrong password and lasts a minute. (It
+	// was started over at every wrong password: a count that was never
+	// locked had no time, and "a minute after no time" is always past. So
+	// the count stayed at 1 and no name was ever locked; only the limit
+	// per address held.)
 	f := m.acctFails[name]
-	if f == nil || now.After(f.until.Add(time.Minute)) {
-		f = &acctFail{}
+	if f == nil || f.over(now) {
+		f = &acctFail{first: now}
 	}
 	f.n++
 	if f.n >= 5 {
-		f.until, f.n = now.Add(time.Minute), 0
+		f.until, f.n, f.first = now.Add(time.Minute), 0, now
 	}
 	m.acctFails[name] = f
 }
@@ -516,7 +540,7 @@ func (m *Manager) accountLogout(r *http.Request) {
 // changes its own password. Its other sessions end; this one stays.
 func (m *Manager) hMePassword(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "POST")
 		return
 	}
 	a := acctOf(r)
@@ -577,7 +601,7 @@ func (m *Manager) hMePassword(w http.ResponseWriter, r *http.Request) {
 }
 
 // allAbilities: what the console may offer, by name (docs/api.md,
-// "/api/me"). abilitiesOf follows the route policy (allowed).
+// "GET /api/me"). abilitiesOf follows the route policy (allowed).
 var allAbilities = []string{"view", "jobs.create", "jobs.act", "jobs.target", "batch", "resolve", "waves.act", "sources.add",
 	"jobs.takeover", "mappings.edit", "destinations.edit", "connections.edit", "scp.edit", "settings", "network", "accounts",
 	"audit", "archive", "backup", "restore", "password.own", "plans"}
@@ -654,8 +678,9 @@ func (m *Manager) hAccounts(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]interface{}{"accounts": out})
 	case name == "" && r.Method == http.MethodPost:
 		in.Name = strings.TrimSpace(in.Name)
-		if in.Name == "" || in.Name == "admin" || strings.ContainsAny(in.Name, "/?# ") {
-			fail(w, 400, errors.New("an account needs a name (not \"admin\", no spaces or / ? #)"))
+		if in.Name == "" || in.Name == "admin" || in.Name == actorAnonymous || in.Name == "node" || in.Name == "manager" || strings.ContainsAny(in.Name, "/?# ") {
+			// admin, anonymous, node and manager name others in the audit record.
+			fail(w, 400, errors.New("an account needs a name that is not admin, anonymous, node or manager, with no spaces or / ? #"))
 			return
 		}
 		if in.Role != RoleAdmin && in.Role != RoleOperator && in.Role != RoleReadOnly {
@@ -765,8 +790,14 @@ func (m *Manager) hAccounts(w http.ResponseWriter, r *http.Request) {
 		m.mu.Unlock()
 		m.audit(r, "account.remove", name, nil)
 		writeJSON(w, 200, map[string]bool{"ok": true})
+	case name == "":
+		wrongMethod(w, "GET or POST")
+	case strings.HasSuffix(name, "/signout") && !strings.Contains(strings.TrimSuffix(name, "/signout"), "/"):
+		wrongMethod(w, "POST")
+	case strings.Contains(name, "/"):
+		noSuchCall(w, r, "an account has PUT and DELETE /api/accounts/{name} and POST .../signout")
 	default:
-		fail(w, 405, errors.New("GET|POST /api/accounts, PUT|DELETE /api/accounts/<name>"))
+		wrongMethod(w, "PUT or DELETE")
 	}
 }
 

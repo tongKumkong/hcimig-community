@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func asTok(t *testing.T, method, url, tok, body string) (int, string) {
@@ -108,10 +109,10 @@ func TestAccountsScope(t *testing.T) {
 	}
 
 	// Use: only within the scope.
-	if code, b := asTok(t, "POST", srv.URL+"/api/jobs", noi, `{"source_node":"n4","destination":"hci-b"}`); code != 400 || !strings.Contains(b, "may not migrate to destination hci-b") {
+	if code, b := asTok(t, "POST", srv.URL+"/api/jobs", noi, `{"source_node":"n4","destination":"hci-b"}`); code != 403 || !strings.Contains(b, "may not migrate to destination hci-b") {
 		t.Fatalf("out of scope: %d %s", code, b)
 	}
-	if code, b := asTok(t, "POST", srv.URL+"/api/jobs", noi, `{"source_node":"n5","destination":"hci-a"}`); code != 400 || !strings.Contains(b, "may not add machines of vc-b") {
+	if code, b := asTok(t, "POST", srv.URL+"/api/jobs", noi, `{"source_node":"n5","destination":"hci-a"}`); code != 403 || !strings.Contains(b, "may not add machines of vc-b") {
 		t.Fatalf("source out of scope: %d %s", code, b)
 	}
 	code, b := asTok(t, "POST", srv.URL+"/api/jobs", noi, `{"source_node":"n4","destination":"hci-a"}`)
@@ -129,7 +130,7 @@ func TestAccountsScope(t *testing.T) {
 	if !strings.Contains(b, "no such machine") || !strings.Contains(b, `"id":"`+j1.ID+`"`) {
 		t.Fatalf("act: %s", b)
 	}
-	if code, b := asTok(t, "POST", srv.URL+"/api/jobs/batch", noi, `{"connection":"vc-b","refs":["ref-n2"],"destination":"hci-a"}`); code != 400 || !strings.Contains(b, "may not add machines of vc-b") {
+	if code, b := asTok(t, "POST", srv.URL+"/api/jobs/batch", noi, `{"connection":"vc-b","refs":["ref-n2"],"destination":"hci-a"}`); code != 403 || !strings.Contains(b, "may not add machines of vc-b") {
 		t.Fatalf("batch out of scope: %d %s", code, b)
 	}
 	_, b = asTok(t, "GET", srv.URL+"/api/jobs/batch", lek, "")
@@ -189,4 +190,42 @@ func TestAnotherAccountsSessionsCanBeEnded(t *testing.T) {
 	}
 	// The account is as it was: it signs in again.
 	login(t, srv.URL, "noi", pw)
+}
+
+// Five wrong passwords for one name within a minute lock the name for a
+// minute, from whatever addresses they come. Found when the documents were
+// checked against the code, 2026-12-11: the count started over at every
+// wrong password, so no name was ever locked.
+func TestWrongPasswordsLockTheName(t *testing.T) {
+	m := &Manager{}
+	t0 := time.Now()
+	locked := func(now time.Time) bool {
+		f := m.acctFails["noi"]
+		return f != nil && now.Before(f.until)
+	}
+	for i := 0; i < 4; i++ {
+		m.noteAcctFail("noi", t0.Add(time.Duration(i)*time.Second))
+	}
+	if locked(t0.Add(4 * time.Second)) {
+		t.Fatal("locked after 4 wrong passwords")
+	}
+	m.noteAcctFail("noi", t0.Add(4*time.Second))
+	if !locked(t0.Add(5 * time.Second)) {
+		t.Fatal("5 wrong passwords within a minute did not lock the name")
+	}
+	if !locked(t0.Add(63*time.Second)) || locked(t0.Add(65*time.Second)) {
+		t.Fatalf("the lock does not last a minute: until %v, last wrong password %v", m.acctFails["noi"].until, t0.Add(4*time.Second))
+	}
+	// Wrong passwords spread over more than a minute do not add up.
+	m = &Manager{}
+	for i := 0; i < 8; i++ {
+		m.noteAcctFail("noi", t0.Add(time.Duration(i)*20*time.Second))
+	}
+	if f := m.acctFails["noi"]; f == nil || !f.until.IsZero() {
+		t.Fatalf("one wrong password every 20 s locked the name: %+v", f)
+	}
+	// Another name is not touched.
+	if m.acctFails["som"] != nil {
+		t.Fatal("another name has a count")
+	}
 }

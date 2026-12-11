@@ -435,13 +435,8 @@ func (m *Manager) compareTick() {
 // setRecordModes sets the mode per kind (Settings): off, checked, trusted,
 // or default (removed). m.mu held.
 func (m *Manager) setRecordModes(in map[string]string) error {
-	for k, v := range in {
-		if !listHas(recordKinds, k) {
-			return fmt.Errorf("change_record: unknown kind of source %q (%s)", k, strings.Join(recordKinds, ", "))
-		}
-		if v != "default" && v != "" && !validRecordMode(v) {
-			return fmt.Errorf("change_record %s: say off, checked, trusted or default", k)
-		}
+	if err := checkRecordModes(in); err != nil {
+		return err
 	}
 	for k, v := range in {
 		if v == "default" || v == "" {
@@ -452,6 +447,19 @@ func (m *Manager) setRecordModes(in map[string]string) error {
 			m.Options.ChangeRecord = map[string]string{}
 		}
 		m.Options.ChangeRecord[k] = v
+	}
+	return nil
+}
+
+// checkRecordModes: the change_record setting can be applied as it is.
+func checkRecordModes(in map[string]string) error {
+	for k, v := range in {
+		if !listHas(recordKinds, k) {
+			return fmt.Errorf("change_record: unknown kind of source %q (%s)", k, strings.Join(recordKinds, ", "))
+		}
+		if v != "default" && v != "" && !validRecordMode(v) {
+			return fmt.Errorf("change_record %s: say off, checked, trusted or default", k)
+		}
 	}
 	return nil
 }

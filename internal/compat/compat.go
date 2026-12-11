@@ -77,11 +77,15 @@ type Report struct {
 	Product string `json:"product,omitempty"` // "Sangfor HCI", "VMware ESXi", ...
 	Version string `json:"version,omitempty"`
 	// Tested: this product version was run for real (platform.TestedVersions).
-	Tested  bool      `json:"tested"`
-	When    time.Time `json:"when"`
-	Deep    bool      `json:"deep,omitempty"`
-	Checks  []Check   `json:"checks"`
-	Verdict string    `json:"verdict"`
+	Tested bool      `json:"tested"`
+	When   time.Time `json:"when"`
+	// Got: when the manager took in a report that somebody else made (a
+	// Hyper-V host's own check), by the manager's clock. When is then the
+	// host's clock, and the two are not compared with each other.
+	Got     *time.Time `json:"got,omitempty"`
+	Deep    bool       `json:"deep,omitempty"`
+	Checks  []Check    `json:"checks"`
+	Verdict string     `json:"verdict"`
 	// Leftover names an object the deep check created and could not remove.
 	Leftover string `json:"leftover,omitempty"`
 }

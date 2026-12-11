@@ -1,6 +1,6 @@
 package manager
 
-// Lists of machines (docs/api.md, "Planning from a list"): the list a
+// Lists of machines (docs/api-reference.md, "Plans from a list"): the list a
 // customer already has (an RVTools export, a CSV) is read into rows
 // (internal/planlist), kept on the data disk, and
 //
@@ -1157,7 +1157,7 @@ func (m *Manager) hPlans(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, 200, p)
 		default:
-			fail(w, 405, errors.New("GET /api/plans, POST /api/plans?name=<file name> with the file as the body"))
+			wrongMethod(w, "GET or POST")
 		}
 		return
 	}
@@ -1293,8 +1293,14 @@ func (m *Manager) hPlans(w http.ResponseWriter, r *http.Request) {
 		req.State, req.Page, req.Q = "", 1, ""
 		out.page(req)
 		writeJSON(w, 200, out)
+	case action == "":
+		wrongMethod(w, "GET or DELETE")
+	case action == "csv" || action == "preview":
+		wrongMethod(w, "GET")
+	case action == "apply":
+		wrongMethod(w, "POST")
 	default:
-		fail(w, 400, errors.New("GET|DELETE /api/plans/<id>, GET /api/plans/<id>/csv, GET /api/plans/<id>/preview?connection=<name>, POST /api/plans/<id>/apply"))
+		noSuchCall(w, r, "a list has GET or DELETE /api/plans/{id}, GET .../csv, GET .../preview and POST .../apply")
 	}
 }
 

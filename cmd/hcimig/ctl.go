@@ -255,11 +255,15 @@ Commands:
   bundle [<job>] [-o FILE]       download the diagnostics bundle (.tar.gz) to attach to a support ticket;
                                  start reading at steps.txt inside it. Without <job>: the manager's own
                                  log, node logs and settings (for problems before any machine exists)
-  check <connection|destination> [--deep] [--vm VM]
+  check <connection|destination> [--deep] [--vm VM] [--remove-left-over]
                                  try every call hcimig will need on that platform and print the checklist
                                  (worst first: what failed, what it blocks, what to do). --deep also writes:
                                  on an HCI it creates, edits and deletes a small test VM hcimig-check-*; on
-                                 vSphere it takes and removes a snapshot of --vm. Exit 4 when blocked
+                                 vSphere it takes and removes a snapshot of --vm. Exit 4 when blocked.
+                                 Prints only a report made after this request (with its time); without one
+                                 in time, the last one, said as such. --remove-left-over (a Hyper-V host):
+                                 first remove the reference points named by hcimig that its record does not
+                                 hold (left over from an earlier copy or job); other products' stay
   collector status <conn>        the collector of a vSphere connection (signed in on the console)
   collector deploy <conn> [--place HOST|CLUSTER] [--datastore D] [--network N] [--ip A/24 --gw G --dns S]
                                  put a collector VM at that VMware site and wait until it reports in
@@ -738,6 +742,7 @@ func ctlMain(args []string) {
 	forget := sub.Bool("forget", false, "")
 	deep := sub.Bool("deep", false, "")
 	vmF := sub.String("vm", "", "")
+	leftOver := sub.Bool("remove-left-over", false, "")
 	var mf machineFilter
 	sub.StringVar(&mf.q, "q", "", "")
 	sub.StringVar(&mf.group, "group", "", "")
@@ -895,7 +900,7 @@ func ctlMain(args []string) {
 		c.bundle(str(job(), "id"), *outF)
 		return
 	case "check":
-		c.check(arg(0, "<connection|destination>"), *deep, *vmF, *timeout)
+		c.check(arg(0, "<connection|destination>"), *deep, *vmF, *timeout, *leftOver)
 		return
 	case "wan":
 		c.wan(arg(0, "status|enable|disable|join-code|revoke"), pos, *address, *listen, *allow, *newVMs, *forW, *hours, *uses)
@@ -1218,7 +1223,13 @@ func ctlMain(args []string) {
 			})
 			return
 		}
-		body := map[string]string{"ip": *ip, "gw": *gw, "dns": *dns}
+		// Only what is given is sent: what is left out stays as it is.
+		body := map[string]string{}
+		for k, v := range map[string]string{"ip": *ip, "gw": *gw, "dns": *dns} {
+			if v != "" {
+				body[k] = v
+			}
+		}
 		if *dhcp {
 			body = map[string]string{"net": "dhcp"}
 		}
@@ -2001,7 +2012,7 @@ func nil2(asJSON bool) func() {
 // check runs the compatibility check of a connection or an HCI destination
 // and prints its checklist. A destination's boot image is put on its
 // datastore in the background: wait for it (up to timeout seconds).
-func (c *ctl) check(ref string, deep bool, vm string, timeout int) {
+func (c *ctl) check(ref string, deep bool, vm string, timeout int, leftOver bool) {
 	st := c.state()
 	base := ""
 	name := ""
@@ -2025,17 +2036,29 @@ func (c *ctl) check(ref string, deep bool, vm string, timeout int) {
 	if !c.json && deep {
 		fmt.Println("deep check: this creates a test object on the platform and removes it again ...")
 	}
-	out, err := long.call("POST", base+url.PathEscape(name)+"/check", map[string]interface{}{"deep": deep, "vm": vm})
+	body := map[string]interface{}{"deep": deep, "vm": vm}
+	if leftOver {
+		if base != "/api/connections/" {
+			fatal("check: --remove-left-over is for a Hyper-V host's connection, not a destination")
+		}
+		body["remove_left_over"] = true
+	}
+	out, err := long.call("POST", base+url.PathEscape(name)+"/check", body)
 	if err != nil {
 		fatal("%v", err)
 	}
 	rep, _ := out["report"].(map[string]interface{})
+	// A host agent answers on its own time: until its answer comes, the
+	// manager hands back the last report it had. Only one made after this
+	// request is printed as the answer (asked: the manager's time of the
+	// request; a manager that does not say it is waited for as before).
+	asked, _ := time.Parse(time.RFC3339Nano, str(out, "asked"))
 	deadline := time.Now().Add(time.Duration(timeout) * time.Second)
 	if timeout > 900 {
 		deadline = time.Now().Add(15 * time.Minute)
 	}
-	for running(rep) && time.Now().Before(deadline) {
-		time.Sleep(2 * time.Second)
+	for (running(rep) || staleReport(rep, asked)) && time.Now().Before(deadline) {
+		time.Sleep(checkPoll)
 		g, err := c.call("GET", base+url.PathEscape(name)+"/check", nil)
 		if err != nil {
 			fatal("%v", err)
@@ -2044,10 +2067,54 @@ func (c *ctl) check(ref string, deep bool, vm string, timeout int) {
 			rep = r
 		}
 	}
-	c.emit(rep, func() { printReport(rep) })
+	c.emit(rep, func() {
+		if l := reportTimeLine(rep, asked); l != "" {
+			fmt.Println(l)
+		}
+		printReport(rep)
+	})
 	if str(rep, "verdict") == "blocked" {
 		os.Exit(4)
 	}
+}
+
+// checkPoll: how often a check that is not answered yet is asked again.
+var checkPoll = 2 * time.Second
+
+// staleReport: the report is from before the request asked (the manager's
+// time); false when the manager did not say when it asked. A report that
+// somebody else made (a Hyper-V host's own check) carries "got", the
+// manager's time of taking it in: that is compared, because the report's
+// own time is the host's clock, and a host a second behind the manager
+// made every answer look older than its request (the lab, 2026-12-11: ctl
+// check waited its whole 15 minutes with the answer there).
+func staleReport(rep map[string]interface{}, asked time.Time) bool {
+	if asked.IsZero() {
+		return false
+	}
+	if g, err := time.Parse(time.RFC3339Nano, str(rep, "got")); err == nil {
+		return g.Before(asked)
+	}
+	w, err := time.Parse(time.RFC3339Nano, str(rep, "when"))
+	return err != nil || w.Before(asked)
+}
+
+// reportTimeLine: when the printed report was made, and, for one made
+// before the request, that no new one came in time.
+func reportTimeLine(rep map[string]interface{}, asked time.Time) string {
+	w, err := time.Parse(time.RFC3339Nano, str(rep, "when"))
+	if err != nil {
+		return ""
+	}
+	at := w.Local().Format("2006-01-02 15:04:05")
+	if staleReport(rep, asked) {
+		ref := w // the manager's time of taking it in, where it says one
+		if g, err := time.Parse(time.RFC3339Nano, str(rep, "got")); err == nil {
+			ref = g
+		}
+		return fmt.Sprintf("no new report came within the wait: this is the last one, made %s (%s before this request)", at, asked.Sub(ref).Round(time.Second))
+	}
+	return "report made " + at
 }
 
 func running(rep map[string]interface{}) bool {

@@ -1,7 +1,7 @@
 package manager
 
-// The manager machine's own network (docs/api.md, "The manager's
-// network"): see and change its address, gateway and DNS server on a
+// The manager machine's own network (docs/api.md,
+// "PUT /api/manager/network"): see and change its address, gateway and DNS server on a
 // running manager booted from the hcimig image, the way its console
 // screen does (hcimig-menu keys 1 and 2), guarded: a change is applied,
 // then rolled back unless it is confirmed within a minute (a wrong address
@@ -248,10 +248,15 @@ func (m *Manager) hNetwork(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]interface{}{"ok": true, "kept": kept})
 	case r.Method == http.MethodPut && !confirm:
 		var in NetSettings
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
+		if err := json.Unmarshal(body, &in); err != nil {
 			fail(w, 400, err)
 			return
 		}
+		// "dns" left out keeps the DNS servers; "dns": "" removes them.
+		var sent map[string]json.RawMessage
+		json.Unmarshal(body, &sent)
+		_, dnsSent := sent["dns"]
 		cur, _ := readStatic(env.static)
 		if in.Net == "" {
 			in.Net = cur.Net
@@ -274,6 +279,9 @@ func (m *Manager) hNetwork(w http.ResponseWriter, r *http.Request) {
 			}
 			if in.NIC == "" {
 				in.NIC = cur.NIC
+			}
+			if !dnsSent {
+				in.DNS = cur.DNS
 			}
 		}
 		if in.Net == "static" && in.NIC == "" {
@@ -319,7 +327,11 @@ func (m *Manager) hNetwork(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]interface{}{"applied": in, "rolls_back_at": p.until.UTC(),
 			"confirm": "POST /api/manager/network/confirm within " + env.wait.String() + " (at the new address if it changed), or the old settings come back"})
 	default:
-		fail(w, 405, errors.New("GET|PUT /api/manager/network, POST /api/manager/network/confirm"))
+		if confirm {
+			wrongMethod(w, "POST")
+		} else {
+			wrongMethod(w, "GET or PUT")
+		}
 	}
 }
 

@@ -187,7 +187,7 @@ func (m *Manager) hTLS(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, builtin(map[string]interface{}{"custom": false}))
 	default:
-		fail(w, 405, errors.New("GET, POST or DELETE"))
+		wrongMethod(w, "GET, POST or DELETE")
 	}
 }
 

@@ -23,7 +23,7 @@ func TestLeftAloneLine(t *testing.T) {
 		level string
 		has   string
 	}{
-		{&Job{StartDest: true}, run, trace.Warn, "both are now on the network"},
+		{&Job{StartDest: true}, run, trace.Warn, "both will be on the network"},
 		{&Job{StartDest: false}, run, trace.Info, "The new VM is not started"},
 		{&Job{StartDest: true}, img, trace.Info, "started from the hcimig image"},
 		{&Job{StartDest: true}, file, trace.Info, "a disk image file"},
@@ -32,7 +32,7 @@ func TestLeftAloneLine(t *testing.T) {
 		{&Job{StartDest: true, KeepMAC: true}, img, trace.Warn, "one MAC address on one network"},
 		{&Job{StartDest: false, KeepMAC: true}, img, trace.Info, "started from the hcimig image"},
 	} {
-		lvl, text := leftAloneLine(c.j, c.src)
+		lvl, text := leftAloneLine(c.j, c.src, false)
 		if lvl != c.level || !strings.Contains(text, c.has) || strings.HasSuffix(text, "while it is") || !strings.HasPrefix(text, "nothing is done to the source") {
 			t.Errorf("start %v, source %s: level %q text %q", c.j.StartDest, c.src.Name, lvl, text)
 		}
@@ -123,5 +123,11 @@ func TestAgentOlderWordsForABootImage(t *testing.T) {
 	agent := agentOlderText(&Node{Name: "a", Version: "1", Machine: &inventory.Machine{}}, "2")
 	if strings.Contains(img, "install command") || !strings.Contains(img, "source boot ISO") || !strings.Contains(agent, "install command") {
 		t.Fatalf("image: %q\nagent: %q", img, agent)
+	}
+	// A reader of a Hyper-V host service: the host's program, not a
+	// service on the source.
+	rd := agentOlderText(&Node{Name: "erp-hv", Version: "1", Via: "HV01", Machine: &inventory.Machine{Platform: "hyperv"}}, "2")
+	if strings.Contains(rd, "runs as the service") || !strings.Contains(rd, "when HV01 is updated") {
+		t.Fatalf("reader: %q", rd)
 	}
 }

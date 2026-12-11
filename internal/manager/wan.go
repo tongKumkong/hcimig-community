@@ -742,7 +742,7 @@ func isPublicReq(r *http.Request) bool {
 // one reader it is about to start (the reader enrols itself with it).
 func (m *Manager) hChildCode(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "POST")
 		return
 	}
 	id, secret := nodeAuth(r)
@@ -1040,7 +1040,7 @@ func (m *Manager) hWAN(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	default:
-		fail(w, 405, errors.New("GET or POST"))
+		wrongMethod(w, "GET or POST")
 		return
 	}
 	writeJSON(w, 200, m.WANView())
@@ -1083,7 +1083,11 @@ func (m *Manager) hWANCodes(w http.ResponseWriter, r *http.Request) {
 		m.mu.Unlock()
 		writeJSON(w, 200, out)
 	default:
-		fail(w, 405, errors.New("POST /api/wan/codes or DELETE /api/wan/codes/<id>"))
+		if id == "" {
+			wrongMethod(w, "POST")
+		} else {
+			wrongMethod(w, "DELETE")
+		}
 	}
 }
 

@@ -6,10 +6,10 @@ The boot image (`hcimig-boot.iso`) starts VMs and physical servers. A physical s
 from it as a **source** (its disks are read while its own system is off) or as a **destination** (a
 copy is written to its disks: a server that takes a system over, or the server a system is migrated
 back to). This page says which hardware the image has drivers and firmware for, how that is
-checked, what was run and what was not, and how a migration leaves the copied system as it is on
-such a destination. Thai: [hardware.th.md](hardware.th.md).
+checked, what was run and what was not, how to start a server from it, and how a migration leaves
+the copied system as it is on such a destination. Thai: [hardware.th.md](hardware.th.md).
 
-## 1. What the image carries
+## 1. What the image carries, and how to start a server from it
 
 The image is Ubuntu's 64-bit kernel with all its storage and wired network drivers (sound, graphics,
 wireless, Bluetooth and InfiniBand drivers are left out). The build fails when one of the drivers
@@ -65,6 +65,34 @@ source copies, and not among the disks a destination writes to. **Secure Boot mu
 be off** while the image runs: its boot loader is not signed. A hardware RAID controller presents
 its logical drives as disks; hcimig copies those, not the physical drives behind them.
 
+### Starting a server from the image
+
+| The server is | Start it from |
+|---|---|
+| a **source** | `hcimig-source.iso` from the web console: Add a machine > **Powered-off machine**. It starts as SOURCE, reports to the manager by itself and only reads the disks |
+| a **destination** | the image of its migration: set the migration up with the destination **Manual: I create the VM**, then on the migration's page **Download the boot image for this new VM** (made for that one migration; its code works once) |
+
+Both carry the manager's address and a code. No DHCP on the server's network, a tagged VLAN or a
+bond: for a source put that into the image before you download it; on a destination set it on its
+console (key **2**; section 5). The release's plain
+`hcimig-boot.iso` (in `hcimig-other-files.zip`) carries no manager and starts as DESTINATION: choose
+the role in its boot menu and set the manager on its console (key **3**, address and secret from
+Add a machine).
+
+- **Virtual media** of the server's remote console (iDRAC, iLO, XClarity, a BMC): attach the ISO as
+  a virtual CD and start from it.
+- **USB stick:** write the ISO to the stick byte for byte (`dd if=hcimig-source.iso of=/dev/sdX
+  bs=4M`, or a writing tool's "DD image" mode); it starts from a stick under BIOS and UEFI.
+- **Network boot (PXE, iPXE):** the folder `network-boot/` of `hcimig-other-files.zip` has `vmlinuz`,
+  `initrd.img` and `hardware.img`. Load `vmlinuz` with `initrd.img` and, on a physical server,
+  `hardware.img` as a second initrd: on this path nothing loads it by itself. Give the kernel what
+  the boot menu gives it: `console=tty0 console=ttyS0,115200 systemd.gpt_auto=0 systemd.swap=0
+  initramfs_options=size=200%` (without the last, kernel 7.0 makes the in-memory root too small for
+  the system), the role (`hcimig.mode=source`; without it DESTINATION), and the settings an image
+  would carry as `hcimig.<key>=<value>` (`hcimig.manager=`, `hcimig.enroll=`, `hcimig.ip=` ...),
+  or set the manager on the console (key **3**). The whole system is loaded at once, as by the
+  boot menu's "compatibility start".
+
 ## 2. How this is checked, and what was not run
 
 | Check | What it shows |
@@ -72,6 +100,7 @@ its logical drives as disks; hcimig copies those, not the physical drives behind
 | The build (`bootimg/hardware/check.sh`) | every driver of the table above can be loaded in the image's kernel with all it depends on, and the firmware files are in the image |
 | The emulator matrix (`bootimg/test/matrix.sh`, QEMU) | the image starts and sees its disk and its network card on: LSI MegaRAID SAS 1078 and 2108 (`megaraid_sas`), NVMe, AHCI; Intel 82576 (`igb`), 82574L (`e1000e`), `vmxnet3`; BIOS and UEFI; started from CD (IDE, SATA, VirtIO-SCSI) and from a USB stick as a server's virtual media presents it (xHCI, EHCI); with 1024 MB of memory. **LSI SAS 1068 (`mptsas`): the driver loads and the emulator's controller comes up, but the disk behind it is not found** (kernel 7.0, with a kernel warning in the driver); whether a real SAS 1068 is found is not known |
 | The lab | VMs on Sangfor HCI and VMware ESXi only |
+| Network boot | not run |
 
 **No physical server has been started from this image by the project.** HPE Smart Array, Broadcom
 NetXtreme, QLogic, Mellanox, Emulex and Fibre Channel hardware have no model in the emulator: for
@@ -79,7 +108,7 @@ them the build's check is all there is. A first run on a kind of server is worth
 
 ## 3. When a disk or a card is not found
 
-Open the shell from the image's console menu and look:
+Open the shell from the image's console menu (key **s**) and look:
 
 ```
 lspci -nnk | grep -A3 -E 'RAID|SAS|SATA|Non-Volatile|Ethernet|Fibre'   # each device and its driver
@@ -104,8 +133,8 @@ that is wrong or not wanted. So:
 - **Hardware is left as it is by default:** a destination machine that reports itself as a physical
   machine (no hypervisor flag on its processor and no virtual platform named by its firmware; the
   record names its maker and model).
-- **By choice, for any destination:** "Leave the copied system as it is" on the set-up form (More
-  options; off by default), or `adapt=off` with `hcimig ctl create --set adapt=off` or the API.
+- **By choice, for any destination:** "Leave the copied system as it is" on the set-up form
+  (Advanced options; off by default), or `adapt=off` with `hcimig ctl create --set adapt=off` or the API.
 - **The other way:** `adapt=on` adapts the system also on a physical destination (as for a VM of
   the platform, without the platform's tools).
 
@@ -122,7 +151,7 @@ hardware unchanged, choose "left as it is" (the sets are then copied as they are
 The copied system must have the drivers of the destination's disk controller and network card in
 itself. It has them when it returns to the server or platform it ran on before. A system that came
 from a VM and never ran on that server may not start there: hcimig does not add a physical
-controller's driver to a system (see section 5).
+controller's driver to a system (see section 6).
 
 On a VM that hcimig creates on the platform, a system left as it is gets IDE disks: the new VM is
 given VirtIO disks only when the adaptation found the driver for them, and here nothing was looked
@@ -130,21 +159,22 @@ at. The exception is a source whose own disks are all VirtIO disks (its agent sa
 Linux VM on KVM or HCI): that system runs on the VirtIO driver now, so the new VM's disks are VirtIO
 too. A system whose ramdisk has no IDE driver does not start from IDE; adapt such a migration, or
 change the VM's disk type by hand on the platform. A machine with more than three disks cannot be
-left as it is on IDE at all (IDE shows a system three disks there, see "After migration" section
-3.3): that is refused at set-up. The platform's tools
-image is not put into such a VM's CD drive either.
+left as it is on IDE at all (IDE shows a system three disks there, see
+[after-migration.md](after-migration.md), section 3.3): that is refused at set-up. The platform's
+tools image is not put into such a VM's CD drive either.
 
 The network settings are the source's too. A system that ties them to the old card's hardware
 address (udev rules or `HWADDR` on older Linux, a fixed address on a Windows adapter) comes up
-without network on the new card. Run on the lab (2026-12-06, CentOS 6.6 with three md RAID sets on four
-disks, to an HCI VM, release 86): the system started from the IDE disk to its login prompt, and a
-file-by-file comparison with the source found nothing changed (fstab, mdadm.conf, the ramdisk, the
-boot loader's file, the network files, the package list; only hcimig's own agent was gone). Its new
-card was `eth1`, down, because the copied rule keeps `eth0` for the source's card; the migration's
-report says this under "Left to do". That run also showed the three-disk limit of IDE: the fourth
-disk was not visible and two RAID sets ran degraded, without a word from that release. The rules
-above (VirtIO when the source is on VirtIO, the refusal, the warning) were built from it and are
-unit-tested; they have not run on the lab yet.
+without network on the new card; the migration's report says so under "Left to do".
+
+Run on the test lab (CentOS 6.6 with three md RAID sets on four disks, to an HCI VM, left as it
+is): the new VM's disks were VirtIO because the source's were; the system started by itself with
+all four disks and the three sets complete, and a file-by-file comparison with the source found
+nothing changed (fstab, mdadm.conf, the ramdisk, the boot loader's file, the network files, the
+package list; only hcimig's own agent was gone). Its new card was `eth1`, down, because the copied
+rule keeps `eth0` for the source's card. The same source with IDE chosen was refused at set-up.
+**Not run:** the warning when only the cutover finds more than three disks on IDE, and any physical
+destination.
 
 ## 5. A trunk port or a port-channel: VLAN tag and bond
 
@@ -176,8 +206,8 @@ hcimig iso --base hcimig-boot.iso --out server7.iso mode=source manager=... enro
     bond=eno1,eno2 bond_mode=lacp vlan=20 ip=192.0.2.50/24 gw=192.0.2.1
 ```
 
-The web console writes the same settings into the image it gives for download: Add a machine >
-powered-off machine (boot ISO), "No DHCP, a tagged VLAN or a bond? Build it into the ISO" has the
+The web console writes the same settings into the source image it gives for download: Add a machine >
+**Powered-off machine**, "No DHCP, a tagged VLAN or a bond? Build it into the ISO" has the
 address fields and, below them, VLAN tag, cards of the bond, bond mode and card. The manager refuses
 a download with a value the image would not use (`GET /dl/site.iso?vlan=&bond=&bond_mode=&nic=`).
 

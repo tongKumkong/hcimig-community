@@ -39,11 +39,11 @@
 | รุ่นการ์ดเครือข่าย | ตามต้นทาง | VirtIO ทุกใบ เมื่อพบว่าระบบที่คัดลอกมามีไดรเวอร์เครือข่าย VirtIO (Linux: `virtio_net` ในทุก kernel; Windows: มี `netkvm` ติดตั้งอยู่แล้ว หรือใส่จาก image เครื่องมือของ HCI แล้วติดตั้งตอนเปิดเครื่องครั้งแรก) นอกนั้นเป็น Intel e1000 (Windows XP / Server 2003, Linux รุ่นเก่ามาก) หน้าของเครื่องและรายงานบอกว่าได้รุ่นไหนและเพราะอะไร | ทำให้ | ไม่ต้องทำอะไร กำหนดรุ่นตายตัวให้เครื่องหนึ่งได้ผ่าน API (`nic_model`) |
 | เครือข่ายที่การ์ดต่ออยู่ | เครือข่ายของต้นทาง | การ์ด **ทุกใบ** ของ VM ใหม่ต่อกับเครือข่ายเดียวที่เลือกไว้ในปลายทาง | ทำให้ | ย้ายการ์ดไปเครือข่ายอื่นใน HCI เอง ถ้าต้นทางมีการ์ดอยู่หลายเครือข่าย |
 | MAC address | ของต้นทาง | MAC ใหม่ที่ HCI สร้าง ถ้าเลือก "ให้ VM ใหม่ใช้ MAC address เดียวกับต้นทาง" จะได้ MAC ของต้นทาง บน HCI นั้น VM ใหม่ใช้ MAC ของตัวเองระหว่างการคัดลอก และได้ MAC ของต้นทางตอน Cutover เมื่อถูกตั้งให้บูตจากดิสก์ของตัวเอง ส่วนปลายทางที่คุณจัดการเอง จะได้ตั้งแต่ตอนที่คุณสร้าง VM | ทำให้ | บน HCI: เลือก "ถอดออกจากเครือข่าย" หรือ "ปิดเครื่อง" ให้เครื่องต้นทางตอน Cutover ค่าเริ่มต้นคือ hcimig ไม่ทำอะไรกับเครื่องต้นทาง (ดูแถว "เครื่องต้นทาง" ด้านล่าง): VM ใหม่จะเริ่มทำงานคู่กับเครื่องต้นทางด้วย MAC เดียวกัน คุณจึงต้องถอดเครื่องต้นทางออกจากเครือข่ายเองก่อน หรือ Cutover โดยไม่เปิด VM ใหม่ ปลายทางที่คุณจัดการเอง: ต้องให้ VM ใหม่อยู่ในเครือข่ายที่ไม่มีเครื่องต้นทาง จนกว่าเครื่องต้นทางจะปิด |
-| การตั้งค่า IP | Linux และ Windows: ตามการตั้งค่าในระบบเอง | Linux: ใช้การตั้งค่าเดิมของระบบ ไม่เปลี่ยน ยกเว้น MAC เดิมที่เขียนอยู่ในไฟล์จะถูกแทนด้วย MAC ใหม่ Windows: การ์ดใหม่เป็นฮาร์ดแวร์ใหม่และเริ่มด้วย DHCP **ค่า IPv4 แบบ static จะถูกตั้งกลับให้การ์ดใหม่เมื่อเปิดเครื่องครั้งแรก** เมื่อรู้แน่ว่าค่าเป็นของการ์ดใบไหน (หัวข้อ 4.4 สร้างแล้ว ยังไม่ได้พิสูจน์กับ Windows จริง) ไม่ใช้ระบบใส่ IP ของ HCI เอง (ส่งค่าเหล่านั้นเป็นค่าว่าง) | Windows: ทำให้ เมื่อรู้แน่ว่าเป็นการ์ดใบไหน (ปิดได้) | ระบบที่ใช้ DHCP จะได้ IP จาก DHCP ตาม MAC ใหม่ (การจอง IP ตาม MAC จะไม่ตรงอีก เว้นแต่ใช้ MAC เดิม) ระบบ **Windows** ที่ใช้ IP fixed: ดูหน้าของเครื่อง ถ้าแจ้ง "fixed IP settings: given back" ให้ตรวจ IP หลังเปิดเครื่องครั้งแรก ถ้าแจ้ง "NOT given back" ให้พิมพ์ค่าที่บันทึกแสดงไว้ (หัวข้อ 4.4) |
+| การตั้งค่า IP | Linux และ Windows: ตามการตั้งค่าในระบบเอง | Linux: ใช้การตั้งค่าเดิมของระบบ ไม่เปลี่ยน ยกเว้น MAC เดิมที่เขียนอยู่ในไฟล์จะถูกแทนด้วย MAC ใหม่ Windows: การ์ดใหม่เป็นฮาร์ดแวร์ใหม่และเริ่มด้วย DHCP **ค่า IPv4 แบบ static จะถูกตั้งกลับให้การ์ดใหม่เมื่อเปิดเครื่องครั้งแรก** เมื่อรู้แน่ว่าค่าเป็นของการ์ดใบไหน (หัวข้อ 4.4 รันใน lab แล้ว) ไม่ใช้ระบบใส่ IP ของ HCI เอง (ส่งค่าเหล่านั้นเป็นค่าว่าง) | Windows: ทำให้ เมื่อรู้แน่ว่าเป็นการ์ดใบไหน (ปิดได้) | ระบบที่ใช้ DHCP จะได้ IP จาก DHCP ตาม MAC ใหม่ (การจอง IP ตาม MAC จะไม่ตรงอีก เว้นแต่ใช้ MAC เดิม) ระบบ **Windows** ที่ใช้ IP fixed: ดูหน้าของเครื่อง ถ้าแจ้ง "fixed IP settings: given back" ให้ตรวจ IP หลังเปิดเครื่องครั้งแรก ถ้าแจ้ง "NOT given back" ให้พิมพ์ค่าที่บันทึกแสดงไว้ (หัวข้อ 4.4) |
 | ชื่อ interface (Linux) | `ens160`, `eth0` ฯลฯ | ชื่อเดิม ผูกกับ MAC ใหม่ด้วยกฎ udev | ทำให้ | ตรวจด้วย `ip addr` หลังเปิดเครื่องครั้งแรก (หัวข้อ 3.5) |
 | Hostname | ตามต้นทาง | ไม่เปลี่ยน | ไม่ทำ (คัดลอกแบบ block) | ไม่ต้องทำอะไร |
 | ตัวตนของเครื่อง (SID ของ Windows, `/etc/machine-id` ของ Linux, SSH host key, certificate) | ตามต้นทาง | ไม่เปลี่ยน เพราะคัดลอกทุก block และการปรับระบบไม่แตะส่วนนี้ | ไม่ทำ | ห้ามเปิด VM ใหม่กับเครื่องต้นทางบนเครือข่ายเดียวกันพร้อมกัน |
-| Firmware | BIOS หรือ UEFI | ตามที่ต้นทางรายงาน (ถ้าไม่ทราบใช้ BIOS) ถ้าเป็น UEFI จะเพิ่ม fallback loader `EFI/BOOT/BOOTX64.EFI` ให้เมื่อยังไม่มี ต้องปิด Secure Boot | ทำให้ | การย้าย UEFI ไป HCI ยังไม่ได้พิสูจน์ (หัวข้อ 10) |
+| Firmware | BIOS หรือ UEFI | ตามที่ต้นทางรายงาน (ถ้าไม่ทราบใช้ BIOS) ถ้าเป็น UEFI จะเพิ่ม fallback loader `EFI/BOOT/BOOTX64.EFI` ให้เมื่อยังไม่มี ต้องปิด Secure Boot | ทำให้ | ไม่ต้องทำอะไร (การย้าย Linux และ Windows แบบ UEFI ไป HCI รันใน lab แล้ว) |
 | Boot loader | ตามต้นทาง | ตัวเดิม Linux: ชื่อ `/dev/sdX` และ `/dev/disk/by-id`, `by-path` ถูกแทนด้วย `UUID=` ไม่มีการติดตั้ง boot loader ใหม่ | ทำให้ | ไม่ต้องทำอะไร เว้นแต่บันทึกมีบรรทัด WARN |
 | CPU | ตามจำนวนของต้นทาง | จำนวน core เท่าเดิม 1 socket ชนิด CPU: ค่าที่คลัสเตอร์ตั้งไว้สำหรับ VM ใหม่ ("vCPU type" ของ HCI ซึ่งถามจาก HCI; ในแล็บคือ `Haswell-noTSX`) เว้นแต่พารามิเตอร์ `cpu` ของปลายทางระบุชนิดอื่น | ทำให้ | ปรับใน HCI ถ้าต้องการ |
 | Memory | ตามต้นทาง | เท่าเดิม แต่อย่างน้อย 2048 MB (boot image ต้องใช้ระหว่างคัดลอก) | ทำให้ | เครื่องต้นทางที่มี memory น้อยกว่า 2 GB จะได้ 2 GB ลดลงใน HCI ได้ถ้าต้องการ |
@@ -76,7 +76,7 @@ manager สร้าง VM ผ่าน API ของ HCI (`internal/dest/hci/hc
 
 ค่าอื่นที่ใช้ตอนสร้าง VM ตามชื่อฟิลด์ใน API (ยังไม่ได้ตรวจว่า console ของ HCI เรียกแต่ละค่าว่าอะไร):
 `onboot=0`, `ha_enable=1`, `balloon_memory=1`, `numa=1`, `hotplug=3` (เพิ่ม CPU และหน่วยความจำได้ขณะ VM ทำงาน),
-`timing_sync_vm_clock_enable=0`, `tpm_enabled=0` (เป็น `1` คือ "Enable TPM 2.0" เมื่อต้นทางมี TPM ดู "TPM ของ VM ใหม่" ในหัวข้อ 11), `graphic_type=cirrus` (VM แบบ UEFI: `std` คือ Standard VGA ดู docs/changes.md), `mouse_type=usb`
+`timing_sync_vm_clock_enable=0`, `tpm_enabled=0` (เป็น `1` คือ "Enable TPM 2.0" เมื่อต้นทางมี TPM หรือค่าของเครื่องสั่งให้มี ดู "TPM ของ VM ใหม่" ในหัวข้อ 11), `graphic_type=cirrus` (VM แบบ UEFI: `std` คือ Standard VGA ดู docs/changes.md), `mouse_type=usb`
 และ BIOS UUID ใหม่ (ไม่ใช่ของต้นทาง) ถ้ามาตรฐานขององค์กรต่างจากนี้ ให้แก้ใน HCI
 
 **ถ้าย้ายผ่าน SCP (pool ที่ไม่มีการ sign in เข้า HCI) SCP เป็นผู้สร้าง VM และมีบางค่าต่างออกไป**
@@ -101,23 +101,24 @@ CPU model เป็นค่าที่ SCP และ HCI ของ pool นั
 |---|---|---|---|
 | `finalize.partitions` | อ่าน partition table ใหม่ ย้าย backup GPT header ไปท้ายดิสก์ที่ใหญ่ขึ้น | backup header ของ GPT | ไม่ข้าม (ย้าย header เฉพาะดิสก์ GPT ที่ใหญ่ขึ้น) |
 | `finalize.scan`, `finalize.detect` | หา file system, LVM, software RAID และ root ของ Linux (file system ที่มี `/etc/fstab`) | ไม่มี | ตัวเลือก `fix_linux=0` (ไม่มีใน console) |
-| `finalize.mount` | mount root และ `/boot`, `/boot/efi`, `/usr`, `/var` ตาม fstab ของระบบเอง | ไม่มี | |
+| `finalize.mount` | mount root และ `/boot`, `/boot/efi`, `/efi`, `/usr`, `/var` ตาม fstab ของระบบเอง | ไม่มี | |
+| (ระหว่าง `finalize.mount` กับ `finalize.initramfs` เมื่อการย้ายทำให้ชุด software RAID เป็นดิสก์ธรรมดา หัวข้อ 12) | ระบบเลิกมองหาชุด RAID เหล่านั้น | บรรทัด `ARRAY` ใน `/etc/mdadm.conf` หรือ `/etc/mdadm/mdadm.conf` ถูก comment (`# hcimig: this RAID set is a plain disk on this VM:`) ลิงก์ `mdmonitor.service` ใน `/etc/systemd/system/*.wants/` ถูกลบเมื่อไม่เหลือชุด RAID และชื่อ `/dev/mdN`, `/dev/md/NAME` ถูกแทนด้วย `UUID=` (ในสองขั้นตอนถัดไป) | ชุด RAID ถูกคัดลอกตามเดิม |
 | `finalize.initramfs` | ทำให้ ramdisk ของทุก kernel หาดิสก์ VirtIO หรือ IDE เจอ (หัวข้อ 3.2) | `/etc/dracut.conf.d/99-hcimig.conf` หรือ `/etc/initramfs-tools/modules` กับ `initramfs.conf` หรือ `/etc/mkinitcpio.conf` หรือ `/etc/sysconfig/kernel` (SUSE) และ ramdisk ใน `/boot` ที่ถูกสร้างใหม่ | ไม่พบเครื่องมือสร้าง ramdisk (WARN) |
-| `finalize.fstab` | แทนชื่อแบบ `/dev/sdXN` และ `/dev/disk/by-id`, `by-path` ด้วย `UUID=` | `/etc/fstab`, `/etc/crypttab` | ตัวเลือก `fix_names=0` |
-| `finalize.grub` | แทนชื่อแบบเดียวกันในไฟล์ของ boot loader | `/etc/default/grub`, `/etc/kernel/cmdline`, `/boot/grub/grub.cfg`, `/boot/grub2/grub.cfg`, `menu.lst`, `grub.conf`, `grub.cfg` ใน EFI partition, `/boot/loader/entries/*.conf`, `/etc/sysconfig/grub` (ไม่แก้ `grubenv`) | ตัวเลือก `fix_names=0` |
-| `finalize.nics` | รักษาชื่อ interface (หัวข้อ 3.5) | `/etc/udev/rules.d/70-hcimig-net.rules` (ไฟล์ใหม่) ล้างเนื้อหา `70-persistent-net.rules` และ `30-net_persistent_names.rules` แทน MAC เดิมด้วย MAC ใหม่ใน `ifcfg-*`, netplan, NetworkManager, `/etc/network/interfaces*`, `/etc/systemd/network/*` ระบบเก่า (หัวข้อ 3.8): เขียนรายการการ์ดเครือข่ายใน `/etc/sysconfig/hwconf` ใหม่ให้ตรงกับการ์ดของ VM นี้ (รายการของการ์ดที่ VM นี้ไม่มีจะถูกเอาออก) และแก้บรรทัด `alias ethN` ใน `/etc/modprobe.conf` หรือ `/etc/modules.conf` | ไม่มีการ์ดให้ผูก ส่วนกฎตั้งชื่อจะไม่เขียนเมื่อระบบไม่มี `/etc/udev/rules.d` หรือ udev เก่ากว่า 098 |
-| `finalize.tools` (บรรทัด `tools state`) | วางตัวติดตั้งเครื่องมือของ HCI ไว้สำหรับการเปิดเครื่องครั้งแรก (หัวข้อ 5) | `/var/lib/hcimig-tools/`, `/etc/systemd/system/hcimig-vmtools.service` และลิงก์ใน `multi-user.target.wants` หรือสองบรรทัดใน `rc.local` | ปิดตัวเลือกไว้, มีเครื่องมืออยู่แล้ว, ไม่มี image เครื่องมือ หรือไม่มีวิธีสั่งให้ทำงานตอนเปิดเครื่องครั้งแรก |
-| `finalize.agent-cleanup` | ลบสำเนาของ hcimig agent ที่ติดมากับดิสก์ | เฉพาะ path ที่ agent รายงานไว้ (โปรแกรม `hcimig*` และ log spool) | งานนี้เลือกเก็บ agent ไว้ หรือไม่ได้ใช้ agent |
+| `finalize.fstab` | แทนชื่อแบบ `/dev/sdXN`, ชื่อ `/dev/mdN` ของชุดที่กลายเป็นดิสก์ธรรมดา และ `/dev/disk/by-id`, `by-path` ด้วย `UUID=` | `/etc/fstab`, `/etc/crypttab` | ตัวเลือก `fix_names=0` |
+| `finalize.grub` | แทนชื่อแบบเดียวกันในไฟล์ของ boot loader | `/etc/default/grub`, `/etc/kernel/cmdline`, `/boot/grub/grub.cfg`, `/boot/grub2/grub.cfg`, `menu.lst`, `grub.cfg` และ `grub.conf` ใน EFI partition, `/boot/loader/entries/*.conf`, `/etc/sysconfig/grub` (ไม่แก้ `grubenv`) | ตัวเลือก `fix_names=0` |
+| `finalize.nics` | รักษาชื่อ interface (หัวข้อ 3.5) | `/etc/udev/rules.d/70-hcimig-net.rules` (ไฟล์ใหม่) ล้างเนื้อหา `70-persistent-net.rules` และ `30-net_persistent_names.rules` แทน MAC เดิมด้วย MAC ใหม่ใน `ifcfg-*` (รวม `/etc/sysconfig/network/` ของ SUSE และ `/etc/sysconfig/networking/`), netplan, NetworkManager, `/etc/network/interfaces*`, `/etc/systemd/network/*` ระบบเก่า (หัวข้อ 3.8): เขียนรายการการ์ดเครือข่ายใน `/etc/sysconfig/hwconf` ใหม่ให้ตรงกับการ์ดของ VM นี้ (รายการของการ์ดที่ VM นี้ไม่มีจะถูกเอาออก) และแก้บรรทัด `alias ethN` ใน `/etc/modprobe.conf` หรือ `/etc/modules.conf` เพิ่ม `LINKDELAY=30` ใน `ifcfg-*` ของการ์ดที่ใช้ DHCP เมื่อ service network ของระบบรู้จักค่านี้ (หัวข้อ 3.8 ปิดด้วย `fix_linkdelay=0`) และลบ `70-hcimig-net.rules` ที่ค้างจากการรันครั้งก่อนเมื่อ udev เก่าเกินไป | ไม่มีการ์ดให้ผูก ส่วนกฎตั้งชื่อจะไม่เขียนเมื่อระบบไม่มี `/etc/udev/rules.d` หรือ udev เก่ากว่า 098 |
+| `finalize.tools` (บรรทัด `tools state`) | วางตัวติดตั้งเครื่องมือของ HCI ไว้สำหรับการเปิดเครื่องครั้งแรก (หัวข้อ 5) | `/var/lib/hcimig-tools/` (มี `report.conf` สิทธิ์ 0600 และ `report.sh` เมื่อ VM ใหม่รายงานกลับไปที่ manager), `/etc/systemd/system/hcimig-vmtools.service` และลิงก์ใน `multi-user.target.wants` หรือสองบรรทัดใน `rc.local` (ถ้าระบบไม่มี `rc.local` จะสร้างใหม่ด้วยสิทธิ์ 0755) | ปิดตัวเลือกไว้, มีเครื่องมืออยู่แล้ว, ไม่มี image เครื่องมือ หรือไม่มีวิธีสั่งให้ทำงานตอนเปิดเครื่องครั้งแรก |
+| `finalize.agent-cleanup` | ลบสำเนาของ hcimig agent ที่ติดมากับดิสก์ | path ที่ agent รายงานไว้ (โปรแกรม `hcimig*` และ log spool), รายการเริ่มทำงานของ agent (`hcimig-agent.service` ในโฟลเดอร์ unit ของ systemd, บรรทัด `# hcimig-agent` ใน `rc.local`), โฟลเดอร์ `log-spool-*` แล้วตามด้วยโฟลเดอร์แม่ถ้าว่าง ใน `/tmp/hcimig`, `/var/tmp/hcimig` และ `~/.cache/hcimig` ของ root และของผู้ใช้ทุกคนใน `/etc/passwd` | งานนี้เลือกเก็บ agent ไว้ หรือไม่ได้ใช้ agent |
 | `finalize.unmount` | unmount ระบบ | | |
-| `finalize.uefi` | เพิ่ม fallback loader `EFI/BOOT/BOOTX64.EFI` (สำเนาของ `shimx64.efi` หรือ `grubx64.efi` จาก EFI partition) | EFI system partition | ระบบ BIOS (ไม่มี EFI partition), มี loader นี้อยู่แล้ว หรือตัวเลือก `fix_uefi=0` |
+| `finalize.uefi` | เพิ่ม fallback loader `EFI/BOOT/BOOTX64.EFI` (สำเนาของ `shimx64.efi` พร้อมไฟล์อื่นในโฟลเดอร์ของผู้ผลิตนั้น หรือของ `grubx64.efi` พร้อม `grub.cfg`) | EFI system partition | ระบบ BIOS (ไม่มี EFI partition), มี loader นี้อยู่แล้ว หรือตัวเลือก `fix_uefi=0` |
 | `finalize.cleanup` | เขียนทุกอย่างลงดิสก์ หยุด LVM และ RAID | | |
 
 ไฟล์ที่การปรับระบบสร้างใหม่จะได้ SELinux label เดียวกับไฟล์ข้างเคียง และไฟล์ที่ถูกแก้จะถูกเขียนทับในที่เดิม
-เจ้าของ สิทธิ์ และ label จึงไม่เปลี่ยน ไม่มีการสั่ง relabel SELinux ทั้งระบบ
+เจ้าของ สิทธิ์ และ label จึงไม่เปลี่ยน (ยกเว้นหนึ่งกรณี: บรรทัดของ agent ใน `rc.local` ถูกลบด้วย `sed -i` ซึ่งเขียนไฟล์ขึ้นใหม่) ไม่มีการสั่ง relabel SELinux ทั้งระบบ
 
 ### 3.2 Ramdisk (initramfs)
 
-ramdisk ที่มี `virtio_blk`, `virtio_scsi`, `virtio_pci`, `ata_piix` และ `sd_mod` อยู่แล้ว (หรือ kernel มีสิ่งเหล่านี้ในตัว
+กับ dracut, update-initramfs และ mkinitrd แบบ Red Hat นั้น ramdisk ที่มี `virtio_blk`, `virtio_scsi`, `virtio_pci`, `ata_piix` และ `sd_mod` อยู่แล้ว (หรือ kernel มีสิ่งเหล่านี้ในตัว
 หรือ kernel ไม่มีโมดูลเหล่านี้ให้เลย) จะ **ถูกเก็บไว้ตามเดิม** และบันทึกจะเขียนว่า
 "ramdisks kept: all N need nothing more to find the disk of the new hardware"
 ถ้าไม่ครบจะสร้างใหม่ด้วยเครื่องมือของระบบเอง:
@@ -127,8 +128,8 @@ ramdisk ที่มี `virtio_blk`, `virtio_scsi`, `virtio_pci`, `ata_piix` �
 | dracut (ตระกูล Red Hat, SUSE 12 ขึ้นไป) | `/etc/dracut.conf.d/99-hcimig.conf` ที่มี `hostonly="no"` (ramdisk แบบทั่วไป) ไฟล์นี้ถูกเขียนแม้ ramdisk ทุกตัวจะถูกเก็บไว้ การอัปเดต kernel ครั้งต่อไปจึงสร้าง ramdisk แบบทั่วไปด้วย |
 | update-initramfs (Debian, Ubuntu) | เพิ่มโมดูล VirtIO, IDE และ AHCI ใน `/etc/initramfs-tools/modules` และเปลี่ยน `MODULES=dep` เป็น `MODULES=most` ใน `initramfs.conf` เขียนแม้ ramdisk จะถูกเก็บไว้ |
 | mkinitcpio (Arch) | เพิ่มบรรทัด `MODULES+=(...)` ใน `/etc/mkinitcpio.conf` และสร้าง ramdisk ใหม่ทั้งหมด |
-| mkinitfs (Alpine) | เพิ่ม `virtio scsi ata` ใน `features=` |
-| mkinitrd | แบบ SUSE: เพิ่มโมดูลใน `INITRD_MODULES` ของ `/etc/sysconfig/kernel` แบบ Red Hat 4/5: `mkinitrd --with=...` ทีละ kernel โดยเก็บ ramdisk เดิมไว้ข้างกันเป็น `<ชื่อ>.before-hcimig` และทำเฉพาะ kernel 2.6.18 ขึ้นไป หรือ kernel ที่ไม่มีไดรเวอร์ IDE ในตัว (หัวข้อ 3.8) |
+| mkinitfs (Alpine) | เพิ่ม `virtio scsi ata` ใน `features=` และสร้าง ramdisk ใหม่ทั้งหมด |
+| mkinitrd | แบบ SUSE: เพิ่มโมดูลใน `INITRD_MODULES` ของ `/etc/sysconfig/kernel` และสร้าง ramdisk ใหม่ทั้งหมด แบบ Red Hat 4/5: `mkinitrd --with=...` ทีละ kernel โดยเก็บ ramdisk เดิมไว้ข้างกันเป็น `<ชื่อ>.before-hcimig` และทำเฉพาะ kernel 2.6.18 ขึ้นไป หรือ kernel ที่ไม่มีไดรเวอร์ IDE ในตัว (หัวข้อ 3.8) |
 
 ใน lab การสร้าง ramdisk ใหม่หนึ่งตัวใช้ 33 วินาทีจาก 40 วินาทีของการปรับระบบ Linux ถ้าเก็บ ramdisk เดิมไว้จะไม่เสียเวลาส่วนนี้
 
@@ -144,7 +145,7 @@ ramdisk ที่มี `virtio_blk`, `virtio_scsi`, `virtio_pci`, `ata_piix` �
 
 **ดิสก์มากกว่าสามลูกบน IDE** บน HCI (และบน SCP ซึ่ง VM ก็คือ VM ของ HCI) VM ที่ใช้ดิสก์ IDE จะแสดงให้ระบบเห็นเพียง
 สามลูกแรก: IDE มีสี่ช่อง และไดรฟ์ CD ใช้ไปหนึ่งช่อง ดิสก์ลูกที่สี่อยู่บนแพลตฟอร์มครบถ้วน แต่ระบบมองไม่เห็น file system
-บนดิสก์นั้นจะหายไป และ software RAID ที่มีสมาชิกอยู่บนดิสก์นั้นจะเริ่มทำงานแบบ degraded (พบในแล็บ 2026-12-06)
+บนดิสก์นั้นจะหายไป และ software RAID ที่มีสมาชิกอยู่บนดิสก์นั้นจะเริ่มทำงานแบบ degraded (พบในแล็บ)
 hcimig จึง:
 
 - ปฏิเสธตั้งแต่ตอนตั้งค่า ถ้าการย้ายจะจบแบบนั้นแน่นอน: ดิสก์มากกว่าสามลูกพร้อมกับ "ใช้ดิสก์ IDE ต่อไป" (`virtio=off`
@@ -201,14 +202,14 @@ cloud-init หรือการตั้งค่าของแอปพลิ
 
 | | สถานะ |
 |---|---|
-| Ubuntu 22.04 บน LVM, BIOS, systemd, update-initramfs | **พิสูจน์แล้ว** ใน lab: จาก VMware (ผ่าน collector) และจาก HCI, ramdisk ถูกเก็บไว้, บูตถึง login prompt |
-| Debian 12, BIOS และ UEFI | ทำงานบนเครื่องจริงแล้ว (reference.md, TASKS หัวข้อ "Known limits") |
-| ระบบที่ใช้ dracut (RHEL, CentOS, Rocky, Alma, Oracle Linux, Fedora, SUSE 12 ขึ้นไป), mkinitrd, mkinitcpio, mkinitfs | สร้างแล้ว ทดสอบกับของจำลองเท่านั้น |
-| SELinux แบบ enforcing | สร้างแล้ว (รักษา label) ยังไม่ได้ลอง |
-| ระบบที่ไม่มี systemd (CentOS/RHEL 6, SLES 11, Ubuntu 14.04): เครื่องมือ HCI ผ่าน `rc.local` | CentOS 6.6 รันใน lab แล้ว (2026-12-05, agent ในเครื่อง): คัดลอก, cutover, บูตจากดิสก์ VirtIO, เครื่องมือติดตั้งผ่าน `rc.local` เรื่องที่ยังเปิดอยู่: หัวข้อ 3.8 "CentOS 6" |
-| CentOS 3.9, 4.8 และ 5.4 (เครื่องที่บูตจาก boot ISO) | **รันแล้ว**ใน lab (2026-12-05) สองรอบ: รอบแรกแต่ละรุ่นเจอข้อผิดพลาด รอบที่สอง (release 69) บูตและตอบบนเครือข่ายได้เองโดยไม่ต้องช่วย: หัวข้อ 3.8 เป็น CentOS ไม่ใช่ RHEL เอง |
-| UEFI บน HCI | ยังไม่ได้พิสูจน์ตั้งแต่ต้นจนจบ |
-| การ์ดหลายใบ, ระบบที่ใช้ `ifcfg` / NetworkManager / ifupdown / networkd | ทดสอบใน container เท่านั้น |
+| Ubuntu 22.04 บน LVM, BIOS, systemd, update-initramfs | **รันแล้ว** ใน lab: จาก VMware (ผ่าน collector) และจาก HCI, ramdisk ถูกเก็บไว้, บูตถึง login prompt |
+| Debian 12, BIOS และ UEFI | **รันแล้ว** ใน lab |
+| dracut: Rocky Linux 9.6 (UEFI, LVM, SELinux แบบ enforcing), AlmaLinux 9.9, Fedora 45 และ openSUSE Leap 16.0 บน Btrfs (คัดลอกแบบปิดเครื่อง, BIOS และ UEFI) | **รันแล้ว** ใน lab |
+| ระบบ dracut อื่น (RHEL เอง, Oracle Linux, SUSE 12 ถึง 15), mkinitcpio (Arch), mkinitfs (Alpine), mkinitrd แบบ SUSE | สร้างแล้ว ทดสอบกับของจำลองเท่านั้น |
+| ระบบที่ไม่มี systemd (CentOS/RHEL 6, SLES 11, Ubuntu 14.04): เครื่องมือ HCI ผ่าน `rc.local` | CentOS 6.6 **รันแล้ว** ใน lab (agent ในเครื่อง): คัดลอก, cutover, บูตจากดิสก์ VirtIO, เครื่องมือติดตั้งผ่าน `rc.local` การเปิดครั้งแรกหลังติดตั้งเครื่องมือดูหัวข้อ 3.8 |
+| CentOS 3.9, 4.8 และ 5.4 (เครื่องที่บูตจาก boot ISO) | **รันแล้ว** ใน lab: บูตบน VM ใหม่และตอบบนเครือข่ายได้เองทุกรุ่น (หัวข้อ 3.8) เป็น CentOS ไม่ใช่ RHEL เอง |
+| UEFI บน HCI | **รันแล้ว** ใน lab (Debian 12, Rocky Linux 9.6 VM ยังเป็น UEFI หลัง cutover) |
+| การ์ดหลายใบ, ระบบที่ใช้ `ifcfg` / NetworkManager / ifupdown / networkd | ทดสอบใน container เท่านั้น นอกเหนือจากระบบข้างบน |
 
 ### 3.8 Linux รุ่นเก่า (Red Hat / CentOS 3, 4, 5 และ 6 และระบบรุ่นเดียวกัน)
 
@@ -219,31 +220,30 @@ agent ทำงานบน Linux 2.6.32 ขึ้นไป ระบบที�
 คำสั่งติดตั้งจะบอกเรื่องนี้เองบน kernel แบบนั้น ก่อนดาวน์โหลดอะไร ส่วน RHEL/CentOS 6 ก่อน 6.7 `curl` ของระบบ
 ใช้ TLS 1.2 ไม่ได้ คำสั่งจะดาวน์โหลดด้วย `wget` แทน และการตรวจ SHA-256 ยังเป็นตัวตัดสินว่าจะรันไฟล์หรือไม่เหมือนเดิม
 
-สิ่งที่การปรับระบบทำต่างออกไปบนระบบเหล่านี้ แต่ละข้อมาจากการรันใน lab เมื่อ 2026-12-05 (release 67)
-และจาก source code ของระบบนั้นเอง **การแก้ไขถูกรันใน lab ในวันเดียวกัน (release 69): CentOS 3.9, 4.8 และ 5.4
-บูตบน VM ใหม่และตอบบนเครือข่ายได้เองทุกรุ่น** (kudzu ใช้เวลาราวหนึ่งวินาทีและไม่เปลี่ยนอะไร ไม่มี kernel panic บน 4.8
+สิ่งที่การปรับระบบทำต่างออกไปบนระบบเหล่านี้ แต่ละข้อมาจากการรันใน lab และจาก source code ของระบบนั้นเอง
+**ด้วยการเปลี่ยนเหล่านี้ CentOS 3.9, 4.8 และ 5.4 บูตบน VM ใหม่ใน lab และตอบบนเครือข่ายได้เองทุกรุ่น** (kudzu ใช้เวลาราวหนึ่งวินาทีและไม่เปลี่ยนอะไร ไม่มี kernel panic บน 4.8
 เครื่องมือไม่ถูกตั้งเวลา และบันทึกบอกเหตุผล)
 
 | ลักษณะของระบบ | สิ่งที่เกิดใน lab | สิ่งที่การปรับระบบทำตอนนี้ |
 |---|---|---|
-| kudzu (Red Hat / CentOS 3 ถึง 5) เก็บรายการฮาร์ดแวร์ไว้ใน `/etc/sysconfig/hwconf` | CentOS 5.4: ตอนเปิดเครื่องครั้งแรก kudzu เห็นว่าการ์ดเดิมหายไป จึงเปลี่ยนชื่อ `ifcfg-eth0` เป็น `ifcfg-eth0.bak` และลบบรรทัด `alias eth0`: ไม่มีเครือข่าย | เขียนรายการของการ์ดใน `hwconf` ใหม่ให้ตรงกับการ์ดของ VM นี้ ในช่องที่ kudzu ใช้เทียบ: MAC, ไดรเวอร์, คำอธิบาย (จากตารางของ kudzu เองถ้าระบบมี), หมายเลข PCI vendor, device และ subsystem kudzu จึงเจอฮาร์ดแวร์ตรงกับที่บันทึกไว้และไม่แก้อะไร รายการของการ์ดที่ VM นี้ไม่มีจะถูกเอาออก `HWADDR=` เป็น MAC ใหม่ บรรทัด `alias ethN <driver>` ถูกตั้งเป็นไดรเวอร์ที่ kernel ของระบบนี้มีสำหรับการ์ดใหม่ (ถ้าหาไม่เจอจะคงไว้ และเขียนบรรทัดในบันทึก) วิธีแก้รุ่นแรกเอารายการออกแทน: บน CentOS 3.9 kudzu จึงแสดง "Hardware configuration timed out" 30 วินาที**ทุกครั้ง**ที่เปิดเครื่อง จึงเปลี่ยนมาเขียนรายการใหม่ (การเขียนใหม่นี้ทดสอบกับไฟล์จำลองที่สร้างตามซอร์สของ kudzu ยังไม่ได้รันจริงบน CentOS 3, 4 และ 5 ดูหัวข้อ 10) |
+| kudzu (Red Hat / CentOS 3 ถึง 5) เก็บรายการฮาร์ดแวร์ไว้ใน `/etc/sysconfig/hwconf` | ถ้าไม่มีการเปลี่ยนนี้ CentOS 5.4: ตอนเปิดเครื่องครั้งแรก kudzu เห็นว่าการ์ดเดิมหายไป จึงเปลี่ยนชื่อ `ifcfg-eth0` เป็น `ifcfg-eth0.bak` และลบบรรทัด `alias eth0`: ไม่มีเครือข่าย | เขียนรายการของการ์ดใน `hwconf` ใหม่ให้ตรงกับการ์ดของ VM นี้ ในช่องที่ kudzu ใช้เทียบ: MAC, ไดรเวอร์, คำอธิบาย (จากตารางของ kudzu เองถ้าระบบมี), หมายเลข PCI vendor, device และ subsystem kudzu จึงเจอฮาร์ดแวร์ตรงกับที่บันทึกไว้และไม่แก้อะไร รายการของการ์ดที่ VM นี้ไม่มีจะถูกเอาออก `HWADDR=` เป็น MAC ใหม่ บรรทัด `alias ethN <driver>` ถูกตั้งเป็นไดรเวอร์ที่ kernel ของระบบนี้มีสำหรับการ์ดใหม่ (ถ้าหาไม่เจอจะคงไว้ และเขียนบรรทัดในบันทึก) (ถ้าเอารายการออกแทน kudzu จะแสดง "Hardware configuration timed out" 30 วินาที**ทุกครั้ง**ที่เปิดเครื่อง: พบบน CentOS 3.9) |
 | udev เก่ากว่า 098 (CentOS 5, SLES 10): รู้จัก `SYSFS{}` ไม่รู้จัก `ATTR{}` | CentOS 5.4: กฎตั้งชื่อเสียเงื่อนไขไป และเปลี่ยนชื่อ `lo` เป็น `eth0` | ไม่เขียนกฎตั้งชื่อ ใน `70-persistent-net.rules` หรือ `30-net_persistent_names.rules` ที่มีอยู่ จะแทน MAC เดิมด้วย MAC ใหม่ แทนการล้างเนื้อหาไฟล์ บันทึกเขียนว่า "not written: udev older than 098" |
 | ไม่มี udev เลย (kernel 2.4: CentOS 3) | CentOS 3.9: ขั้นเครือข่ายไม่ได้ทำอะไรเลย `ifcfg-eth0` ยังมี `HWADDR` ของต้นทาง และ `ifup` ไม่ยอมใช้การ์ด ("has different MAC address than expected") | แทน MAC ในไฟล์ `ifcfg` โดยไม่เขียนกฎตั้งชื่อ รวมถึงไฟล์ใต้ `/etc/sysconfig/networking/` |
 | `mkinitrd` ของ Red Hat / CentOS 4 เมื่อ root อยู่บน LVM | CentOS 4.8: ramdisk ที่สร้างใหม่ตอนปรับระบบขาดขั้น LVM และ VM ใหม่จบที่ kernel panic | kernel ก่อน 2.6.18 ที่มีไดรเวอร์ IDE ในตัวจะเก็บ ramdisk เดิมไว้ (ดิสก์ของ VM ใหม่เป็น IDE ซึ่ง kernel แบบนี้หาเจอเอง) เมื่อมีการสร้าง ramdisk ใหม่ ตัวเดิมจะถูกเก็บเป็น `<ชื่อ>.before-hcimig` และถ้า ramdisk ใหม่ขาดขั้นที่ตัวเดิมมี (`vgscan`, `vgchange`, `raidautorun`, `mdadm`, `cryptsetup`, `mkrootdev`) จะทิ้งตัวใหม่และนำตัวเดิมกลับมา |
 | โปรแกรมบูตที่ไม่รู้จัก `UUID=` (CentOS 3 และ 4) | ยังไม่ได้รัน | หัวข้อ 3.4 |
 | ไม่มีไดรเวอร์ VirtIO serial ใน kernel ใดเลย (CentOS 3, 4, 5.4) | CentOS 5.4: เครื่องมือถูกตั้งเวลาไว้ ติดตั้งไม่ได้ และ manager รอผลอยู่ | ไม่วางเครื่องมือ บันทึกเขียนว่า "not scheduled: no VirtIO serial driver in this system's kernels" |
 
-CentOS 3.9 และ 4.8 ทำงานบนดิสก์ IDE ของ VM ใหม่ (`hda`) ส่วน CentOS 5.4 บูตจากดิสก์ VirtIO ได้ (release 69)
+CentOS 3.9 และ 4.8 ทำงานบนดิสก์ IDE ของ VM ใหม่ (`hda`) ส่วน CentOS 5.4 บูตจากดิสก์ VirtIO ได้
 
 **RHEL/CentOS 5 และ 6: link ของการ์ดในการเปิดครั้งแรกหลังติดตั้งเครื่องมือ** ระบบที่มี `virtio_net` ได้การ์ด VirtIO
 ตั้งแต่ Cut over (หัวข้อ 3.5) จึงไม่มีการเปลี่ยนการ์ดนี้อีก ส่วนที่เหลือของย่อหน้านี้เป็นเรื่องของระบบที่การ์ดเป็น e1000 หลังติดตั้งเครื่องมือของแพลตฟอร์ม
 HCI จะเปลี่ยนการ์ดเครือข่ายของ VM จาก e1000 เป็น VirtIO ในการเปิดครั้งถัดไป ในการเปิดครั้งนั้นครั้งเดียว link ของการ์ด
-มาช้า 8.1 ถึง 8.5 วินาทีหลังจาก service network ของระบบถามหา (lab, CentOS 6.6, ห้าครั้ง, 2026-12-05) service รอ 5 วินาที
+มาช้า 8.1 ถึง 8.5 วินาทีหลังจาก service network ของระบบถามหา (lab, CentOS 6.6, ห้าครั้ง) service รอ 5 วินาที
 แล้วเลิกถาวร ("Determining IP information for eth0... failed; no link present") VM จึงไม่มี address จนกว่าจะสั่ง
-`ifup eth0` หรือ restart การเปิดครั้งหลัง ๆ link มาทันที ตั้งแต่ release 71 การปรับระบบจะเพิ่ม `LINKDELAY=30` ในไฟล์ของการ์ด
+`ifup eth0` หรือ restart การเปิดครั้งหลัง ๆ link มาทันที การปรับระบบจึงเพิ่ม `LINKDELAY=30` ในไฟล์ของการ์ด
 ที่ขอ address ด้วย DHCP (`/etc/sysconfig/network-scripts/ifcfg-*` เป็นค่าของ service เอง และหยุดรอทันทีที่ link มา)
 ใน lab เมื่อใส่บรรทัดนี้ด้วยมือ VM ได้ address เอง การที่การปรับระบบเขียนบรรทัดนี้เองพิสูจน์แล้วบน CentOS 5.4
-(release 71: สองบรรทัดท้าย `ifcfg-eth0`, บรรทัดใน record, การเปิดครั้งแรกไม่ช้าลง) และบน CentOS 6.6 (release 71: สองบรรทัดเดียวกัน
+(สองบรรทัดท้าย `ifcfg-eth0`, บรรทัดใน record, การเปิดครั้งแรกไม่ช้าลง) และบน CentOS 6.6 (สองบรรทัดเดียวกัน
 mode, owner และ SELinux label ของไฟล์ไม่เปลี่ยน link มาช้า 6.6 วินาทีตอนเปิดด้วยการ์ดที่เปลี่ยน และได้ address เอง)
 การ์ดที่ตั้ง address แบบ fixed, bonding master และ bridge ไม่ถูกแก้ เพราะที่นั่นค่านี้คือการ sleep ทุกครั้งที่เปิดเครื่อง
 address แบบ fixed ไม่ต้องใช้ค่านี้ (รันบน CentOS 6.6: link มาช้า 7.2 วินาที address และ route ถูกตั้งไว้ก่อนแล้วและใช้ได้ทันทีที่ link มา
@@ -253,28 +253,34 @@ address แบบ fixed ไม่ต้องใช้ค่านี้ (รั
 
 ## 4. Windows: การปรับระบบเปลี่ยนอะไรบ้าง
 
-การปรับระบบหา volume ระบบของ Windows (volume ที่มี `Windows\System32\config`) แล้ว mount ด้วยไดรเวอร์ `ntfs3`
+การปรับระบบหา volume ระบบของ Windows (volume ที่มี `Windows\System32\config` หรือ `WINNT\System32\config`) แล้ว mount ด้วยไดรเวอร์ `ntfs3`
 ของ kernel ถ้าไดรเวอร์นี้ไม่ยอม หรือ mount ได้แบบอ่านอย่างเดียว ("the volume was not closed cleanly") จะใช้ `ntfs-3g`
 พร้อมตัวเลือก `remove_hiberfile` ซึ่ง **ลบไฟล์ hibernation** ของ Windows ที่ hibernate ไว้หรือไม่ได้ปิดเครื่องอย่างถูกต้อง
 บันทึกจะบอกไดรเวอร์ที่ใช้ (`finalize.mount` บรรทัด `mount driver`) จากนั้นจึงแก้ registry แบบ offline และคัดลอกไฟล์
-ปรับเฉพาะ volume ระบบเท่านั้น
+ปรับเฉพาะ volume ระบบเท่านั้น (ยกเว้นอย่างเดียว: การลบ store ของ shadow copy ที่ไม่ได้อ่าน ตอนเปิดเครื่องครั้งแรกในหัวข้อ 5.2 ทำกับทุก volume)
 
 ### 4.1 ขั้นตอนและสิ่งที่เปลี่ยน
 
 | รหัสขั้นตอน | ทำอะไร | ที่ไหน |
 |---|---|---|
 | `finalize.mount` | mount volume ระบบแบบอ่านเขียนได้ | |
-| `finalize.registry` | ตั้งให้ไดรเวอร์ดิสก์ที่มากับ Windows และมีอยู่ในระบบนี้ (`atapi`, `intelide`, `pciide`, `msahci`, `storahci` และ `viostor`, `vioscsi` ถ้ามี) เริ่มทำงานตอนบูต (`Start` = 0) และลบ key `StartOverride` ของไดรเวอร์เหล่านั้น บน Windows XP/2003 เพิ่ม IDE controller ใน critical device database ด้วย | `HKLM\SYSTEM\<control set ปัจจุบัน>\Services\...` |
-| `finalize.registry` (บรรทัด `registry virtio`) | ใส่ไดรเวอร์ดิสก์ VirtIO ให้ Windows (หัวข้อ 4.2) | `System32\drivers\viostor.sys`, `%SystemRoot%\Drivers\hcimig-virtio\`, service `viostor`, driver database (Windows 8 ขึ้นไป) หรือ critical device database (รุ่นเก่ากว่า) และ `DevicePath` ใน `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion` |
+| `finalize.registry` | ตั้งให้ไดรเวอร์ดิสก์ที่มากับ Windows และมีอยู่ในระบบนี้ (`atapi`, `intelide`, `pciide`, `msahci`, `storahci` และ `viostor`, `vioscsi` ถ้ามี) เริ่มทำงานตอนบูต (`Start` = 0) และลบ key `StartOverride` ของไดรเวอร์เหล่านั้น ถ้า hive มี critical device database (Windows XP/2003 และรุ่นเก่าอื่น) จะเพิ่ม IDE controller (`atapi`, `intelide`, `pciide`) เข้าไปด้วย | `HKLM\SYSTEM\<control set ปัจจุบัน>\Services\...` |
+| `finalize.registry` (บรรทัด `registry virtio`) | ใส่ไดรเวอร์ดิสก์ VirtIO ให้ Windows (หัวข้อ 4.2) | `System32\drivers\viostor.sys` (เขียนทับถ้ามีไฟล์แต่ไม่มี service), `%SystemRoot%\Drivers\hcimig-virtio\`, service `viostor`, driver database (Windows 8 ขึ้นไป) หรือ critical device database (รุ่นเก่ากว่า) และ `DevicePath` ใน `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion` |
 | `finalize.tools` (บรรทัด `tools state`) | วางตัวติดตั้งเครื่องมือของ HCI (หัวข้อ 5) | `%SystemRoot%\Temp\hcimig-vmtools\` |
 | `finalize.network` | อ่านค่า IPv4 แบบ static และถ้ารู้แน่ว่าเป็นการ์ดใบไหน จะวางสคริปต์ที่ตั้งค่ากลับให้เมื่อเปิดเครื่องครั้งแรก (หัวข้อ 4.4) | `%SystemRoot%\Temp\hcimig-firstboot\hcimig-net.cmd` |
-| (ส่วนหนึ่งของ `finalize.registry`) | service ที่ทำงานครั้งเดียวตอนเปิดเครื่องครั้งแรก มีเพียงตัวเดียว วางเมื่อเครื่องมือหรือค่าเครือข่ายต้องใช้: ทำเครือข่ายก่อน แล้วจึงติดตั้งเครื่องมือ | `%SystemRoot%\Temp\hcimig-firstboot\hcimig-run.cmd` และ service `hcimig-vmtools` |
-| `finalize.agent-cleanup` | ลบสำเนาของ hcimig agent | เฉพาะ path ที่ agent รายงาน และเฉพาะบน volume ระบบ |
+| (ส่วนหนึ่งของ `finalize.registry`) | service ที่ทำงานครั้งเดียวตอนเปิดเครื่องครั้งแรก มีเพียงตัวเดียว (หัวข้อ 5.2) วางเมื่องานใดงานหนึ่งต้องใช้: ติดตั้งไดรเวอร์เครือข่าย `netkvm`, ค่าเครือข่ายแบบ static, ปิดการถามของอุปกรณ์ที่ไม่มีไดรเวอร์, ลบ store ของ shadow copy ที่ไม่ได้อ่าน, คืนนโยบายดิสก์ใหม่ และติดตั้งเครื่องมือ | `%SystemRoot%\Temp\hcimig-firstboot\` (`hcimig-run.cmd` และตามที่ต้องใช้ `hcimig-net.cmd`, `hcimig-hw.cmd`, `hcimig-vss.cmd`, `hcimig-disks.cmd`, `hcimig-report.ps1` กับ `report.conf` เมื่อ VM ใหม่รายงานกลับไปที่ manager) และ service `hcimig-vmtools` (โปรเซสของตัวเอง เริ่มอัตโนมัติ บัญชี LocalSystem) log ที่เหลือใน `%SystemRoot%\Temp`: `hcimig-net.log`, `hcimig-hw.log`, `hcimig-vss.log`, `hcimig-disks.log`, `hcimig-vmtools.log` |
+| (ส่วนหนึ่งของ `finalize.registry`) | ตั้งนโยบายดิสก์ใหม่เป็น "online" สำหรับการเปิดครั้งแรก ให้ดิสก์ข้อมูลขึ้นมาเอง (คืนค่าเดิมตอนเปิดครั้งแรก หัวข้อ 5.2 ปิดด้วย `fix_disks_online`) | `HKLM\SYSTEM\<control set>\Services\partmgr\Parameters\SanPolicy` = 1 |
+| (ส่วนหนึ่งของ `finalize.registry`, Windows ก่อน Vista) | ปิดอุปกรณ์ USB pointer ของแพลตฟอร์ม (หัวข้อ 4.3 ปิดด้วย `usb_pointer_off=0`) | `HKLM\SYSTEM\<control set>\Enum\USB\Vid_0627&Pid_0001\...\ConfigFlags` (เพิ่ม bit 1 หรือ `0x41` ถ้าเป็นรายการใหม่) |
+| `finalize.agent-cleanup` | ลบสำเนาของ hcimig agent | เฉพาะบน volume ระบบ: path ที่ agent รายงาน, scheduled task `hcimig-agent` ของ agent (`System32\Tasks\hcimig-agent` และ key `TaskCache` ใน hive SOFTWARE), โฟลเดอร์ `log-spool-*` แล้วตามด้วยโฟลเดอร์แม่ถ้าว่าง ใน `AppData\Local\hcimig` และ `AppData\Local\Temp\hcimig` ของทุก profile และของบัญชี system และใน `Windows\Temp\hcimig` |
 | `finalize.unmount` | unmount และรอจนโปรเซสของ `ntfs-3g` เขียนทุกอย่างเสร็จ | |
 | `finalize.uefi` | UEFI: คัดลอก `EFI\Microsoft\Boot\bootmgfw.efi` เป็น `EFI\BOOT\BOOTX64.EFI` ถ้ายังไม่มี | EFI system partition |
+| `finalize.registry` (Windows ก่อน Vista, ปิดด้วย `trust_platform_drivers`) | เพิ่ม certificate สามใบของไดรเวอร์ใน image เครื่องมือ (หัวข้อ 4.2) | `HKLM\SOFTWARE\Microsoft\SystemCertificates\{ROOT,CA,TrustedPublisher}\Certificates\<sha1>` |
 
 ก่อนแก้ registry จะคัดลอก hive SYSTEM ไว้ที่ `Windows\System32\config\SYSTEM.hcimig-bak` ถ้าการแก้ล้มเหลว
 จะคืนไฟล์เดิมกลับ ถ้าแก้สำเร็จ ไฟล์สำรองนี้ **ไม่ถูกลบ** และยังอยู่ในระบบที่ย้ายมา ลบได้เมื่อ VM ทำงานได้ดีแล้ว
+hive SOFTWARE (`DevicePath`, certificate, task ของ agent) ถูกคัดลอกเป็น `SOFTWARE.hcimig-bak` เฉพาะระหว่างการแก้แต่ละครั้ง
+แล้วลบสำเนานั้นทิ้ง: ไม่มีไฟล์สำรองของ SOFTWARE เหลืออยู่ ไฟล์ที่คัดลอกไปก่อนการแก้ registry ที่ล้มเหลว (`viostor.sys`,
+โฟลเดอร์ `Drivers\hcimig-virtio`, `Temp\hcimig-vmtools`, `Temp\hcimig-firstboot`) ยังอยู่ แต่เมื่อไม่มีรายการใน registry ก็ไม่มีอะไรเรียกใช้
 
 ชื่อเครื่อง, การเป็นสมาชิก domain, SID, ผู้ใช้, service, การตั้งค่าเวลา และ page file ไม่ถูกเปลี่ยน ค่าเครือข่ายใน registry
 ถูกอ่านอย่างเดียว แล้ว `netsh` ของ Windows เองจะตั้งค่ากลับให้การ์ดใหม่เมื่อเปิดเครื่องครั้งแรก (หัวข้อ 4.4)
@@ -342,15 +348,35 @@ console ของ HCI ไม่ให้เลือก VirtIO กับ guest t
 
 | | สถานะ |
 |---|---|
-| Windows Server ที่อ่านจาก VMware (vCenter 6.7) โดยไม่ใช้ agent, BIOS | **พิสูจน์แล้ว** ใน lab: บูตบน HCI ได้ทั้งจาก IDE และจาก VirtIO โดยใช้ไดรเวอร์จาก `Win10/amd64` และเครื่องมือของ HCI ติดตั้งขึ้นมาเอง |
-| Windows Server 2003 R2 SP2, 32-bit (disk image รุ่นทดลองของ Microsoft ส่งเป็นไฟล์ image) | **รันแล้ว** ใน lab (2026-12-05): บูตจากดิสก์ VirtIO ด้วยไดรเวอร์จาก `viostor\Wnet\x86` ทำ set-up ตอนเปิดครั้งแรกของตัวเอง ถึง desktop และได้ address จาก DHCP บนการ์ด e1000 เครื่องมือของแพลตฟอร์มต้องให้คนติดตั้งเอง (หัวข้อ 5.2) การรันครั้งที่สอง (release 69) บูตจาก VirtIO ได้อีก และอีกครั้งหนึ่งให้ดิสก์เป็น IDE สิ่งที่ตรวจต่อจากนั้นผ่าน Telnet server ของเครื่องเอง: (1) ข้อความ "At least one service or driver failed during system startup" มาจากไดรเวอร์ของ *Virtual Machine Additions* ที่ติดมากับ image นี้ (ทำมาสำหรับ Microsoft Virtual PC): ปิดไดรเวอร์นั้นแล้วข้อความหาย เปิดแล้วกลับมา ส่วนรายการ `pciide` ของ hcimig แสดงเป็น "never started" ซึ่งไม่ใช่ความล้มเหลว (2) **restart หรือ shutdown ที่ไม่จบ** (หน้าจอสีเทาว่างจนต้องปิด VM จากแพลตฟอร์ม): พบสาเหตุเมื่อ 2026-12-06 Sangfor HCI ต่ออุปกรณ์ชี้ตำแหน่งแบบ USB (USB tablet, `USB\VID_0627&PID_0001`) เข้ากับ VM ตลอดเวลาที่ web console ของ VM นั้นเปิดอยู่ และขณะที่ Windows Server 2003 ขับอุปกรณ์นี้ การ restart หรือ shutdown จะไม่จบ นับบน VM ที่ย้ายมาสองเครื่องผ่าน Telnet server ของเครื่องเอง: เปิด web console อยู่ ค้าง 8 จาก 8 ครั้ง (ไม่มีใคร sign in, administrator sign in อยู่, HAL เดิมของ image และ APIC HAL, ปิด USB selective suspend แล้ว); ปิด console จบ 5 จาก 5 ครั้งทันทีหลังจากนั้นบน VM เดียวกัน และชุดละ 25 ครั้งสองชุดบน VM อีกเครื่องในคืนเดียวกันก็จบทั้งหมด; เมื่อปิดอุปกรณ์นั้นใน Windows ด้วยมือ restart ที่ตามมาจบทุกครั้ง restart ที่ค้างไปแล้วจะไม่เดินต่อแม้ปิด console ทีหลัง (บน HCI การ restart ของ guest จะจบ process ของ VM และเริ่ม process ใหม่ web console จึงหลุดการเชื่อมต่อ และอุปกรณ์จะถูกต่อใหม่ก็ต่อเมื่อเปิด console อีกครั้ง ดังนั้นที่นับในที่นี้คือ restart ที่เห็นอุปกรณ์ต่ออยู่ก่อนหน้านั้นทันที โดยอ่านจาก node ของ HCI) Virtual PC additions, Shutdown Event Tracker และ Found New Hardware wizard ที่สงสัยก่อนหน้านี้ไม่ใช่สาเหตุ: ตัวเลขก่อนหน้าออกมาแบบนั้นเพราะ console เปิดอยู่ทุกครั้งที่มีคน sign in ที่ console **ตั้งแต่ release 73 การปรับระบบจะปิดอุปกรณ์นั้น** ใน Windows ที่เก่ากว่า Vista / Server 2008 (`ConfigFlags` บิต 1 ค่าเดียวกับที่ "Disable" ใน Device Manager ตั้ง; สวิตช์ `usb_pointer_off=0`; ย้อนกลับ: Device Manager, "Enable") ตัวชี้ของ web console จะทำงานแบบเมาส์ PS/2 แทน ถ้าใช้ release ก่อนหน้า ปิดสวิตช์ไว้ หรือบอร์ดที่แพลตฟอร์มตั้งชื่ออุปกรณ์ต่างออกไป (กรณีนั้นการเปิดครั้งแรกจะปิดอุปกรณ์ให้ มีผลตั้งแต่การเปิดครั้งถัดไป): **ให้ปิด web console ของ VM ก่อน restart หรือ shutdown ทุกครั้ง** **พิสูจน์ด้วยการย้ายจริงบน release 73 (2026-12-06):** record ระบุขั้นตอนนี้ ตอนเปิดครั้งแรก Windows จับคู่อุปกรณ์ที่ต่ออยู่กับรายการที่การปรับระบบสร้างไว้ (ปิดอยู่ ไม่มีไดรเวอร์ถูกโหลด) และโดยที่อุปกรณ์ต่ออยู่ทุกครั้ง (อ่านจาก node ของ HCI ก่อนหน้านั้นทันที) restart ตอนจบ set-up เปิดครั้งแรกของ Windows เองจบได้ (จุดที่การรันก่อนหน้านี้ค้างทุกครั้ง) restart อีกสี่ครั้งจบใน 56 ถึง 83 วินาที สองครั้งในนั้นมี administrator sign in อยู่ที่ console และการ shutdown จากภายในทำให้ VM ปิดใน 48 วินาที ยังไม่ได้รัน: Windows XP, Server 2008 ขึ้นไป (Server 2022 restart ได้ปกติขณะเปิด console) และบอร์ดอีกแบบของ SCP (3) หลังปิด VM จากแพลตฟอร์ม Windows Server 2003 จะถามตอน sign in ที่ console ครั้งถัดไปว่าปิดเครื่องเพราะอะไร (Shutdown Event Tracker ของ Windows เอง) (4) เมื่อ administrator sign in เคยมี Found New Hardware wizard ขึ้นสำหรับอุปกรณ์สามตัวของ VM ใหม่ที่ Windows 2003 ไม่มีไดรเวอร์ (อุปกรณ์สื่อสารของ HCI, USB 3.0 controller, อุปกรณ์ configuration) ตั้งแต่ release 72 การเปิดครั้งแรกจะทำเครื่องหมาย "ไม่ต้องถามอีก" ให้ทั้งสามตัว พิสูจน์ด้วยการย้ายจริงสองครั้งเมื่อ 2026-12-06 (ทำเครื่องหมายครบสามตัวตอนเปิดครั้งแรก service ครั้งเดียวลบตัวเอง ไม่มี wizard ถามอะไร ถ้า sign in ภายในหนึ่งนาทีหลังเปิดครั้งแรก จะเห็นรายการ "Found New Hardware" บน taskbar ไม่ถึงหนึ่งนาที ขณะ Windows ติดตั้งอุปกรณ์ที่มีไดรเวอร์ แล้วหายไปเอง) **แก้ใน release 76 (2026-12-06):** สองในสามอุปกรณ์นั้นมีไดรเวอร์อยู่ใน image เครื่องมือของแพลตฟอร์ม และอุปกรณ์ที่มีไดรเวอร์ต้องได้ไดรเวอร์ ไม่ใช่ถูกปิดเสียง ไดรเวอร์ของ USB 3.0 controller ไม่เคยถูกคัดลอกเข้าไป ส่วนของอุปกรณ์สื่อสารถูกคัดลอกแล้วแต่ Windows ไม่ยอมติดตั้งเองเพราะตรวจลายเซ็นไม่ได้ (`setupapi.log`: "blocked (server install) … a certificate chain could not be built to a trusted root authority") ตอนนี้คัดลอกทั้งสองตัวและเพิ่ม certificate สามใบที่ image เครื่องมือมีมา (หัวข้อ 4.2) รันด้วยการย้ายจริงบน release 76: ตอนเปิดครั้งแรก Windows ติดตั้ง "Renesas Electronics USB 3.0 Host Controller" พร้อม root hub และ "FastIO Serial Driver" เอง service ทั้งสองทำงาน และมีเพียงอุปกรณ์ configuration ซึ่ง image มีไดรเวอร์ตั้งแต่ Windows 7 ขึ้นไปเท่านั้น ที่ถูกตั้ง "ไม่ต้องถามอีก" ไม่มี wizard ตอน administrator sign in (5) image รุ่นทดลองนี้รัน set-up เปิดครั้งแรกของ Microsoft เองบน VM ใหม่: จะหยุดที่ "This is an evaluation copy" และที่กล่อง Date and Time ซึ่งต้องมีคนปิดที่ console เป็นเรื่องของ image นี้ ไม่ใช่กรณีของระบบ production |
-| Windows รุ่นอื่น (2008 R2, 2012, Windows สำหรับ desktop), 2003 แบบ 64-bit, Windows XP | สร้างแล้ว ทดสอบกับ registry hive จำลองเท่านั้น |
-| Windows ที่อ่านผ่าน Windows agent (VSS) | agent compile ได้ แต่ยังไม่เคยทำงานบน Windows จริง |
-| Windows แบบ UEFI บน HCI | ยังไม่ได้พิสูจน์ |
+| Windows Server 2016 / 2022 ที่อ่านจาก VMware (vCenter 6.7) โดยไม่ใช้ agent, BIOS | **รันแล้ว** ใน lab: บูตบน HCI ได้ทั้งจาก IDE และจาก VirtIO โดยใช้ไดรเวอร์จาก `Win10/amd64` และเครื่องมือของ HCI ติดตั้งขึ้นมาเอง |
+| Windows Server 2019 (UEFI), Windows Server 2022 และ Windows 7 SP1 ผ่าน agent | **รันแล้ว** ใน lab บูตบน HCI จากดิสก์ VirtIO |
+| Windows Server 2022 generation 1 และ 2 (UEFI) ที่อ่านจาก Hyper-V และ Windows Server 2022 จาก Nutanix | **รันแล้ว** ใน lab (Nutanix: ที่ไซต์หนึ่ง) |
+| Windows Server 2003 R2 SP2, 32-bit (ไฟล์ disk image) | **รันแล้ว** ใน lab: ดูด้านล่าง |
+| Windows Server 2008 R2, 2012, 2012 R2, Windows สำหรับ desktop นอกจาก 7, 2003 แบบ 64-bit, Windows XP | สร้างแล้ว ทดสอบกับ registry hive จำลองเท่านั้น |
 
-การย้าย Windows ครั้งหนึ่งใน lab ขอให้ตรวจดิสก์หลังย้าย ("Restart to repair drive errors") ยังไม่ทราบสาเหตุ (TASKS ข้อ 2c)
+**Windows Server 2003 บน HCI** (รันใน lab ด้วย image รุ่นทดลองของ Microsoft ส่งเป็นไฟล์ image):
 
-### 4.4 ค่า IP แบบ static (สร้างแล้ว ยังไม่ได้พิสูจน์กับ Windows จริง)
+- บูตจากดิสก์ VirtIO ด้วยไดรเวอร์จาก `viostor\Wnet\x86` ทำ set-up ตอนเปิดครั้งแรกของตัวเอง และได้ address จาก DHCP
+  บนการ์ด e1000 เครื่องมือของแพลตฟอร์มต้องให้คนติดตั้ง (หัวข้อ 5.2)
+- **restart หรือ shutdown ที่ไม่จบ** (จอเทาว่างจนกว่าจะปิด VM จากแพลตฟอร์ม): Sangfor HCI ต่ออุปกรณ์ USB pointer
+  (USB tablet, `USB\VID_0627&PID_0001`) เข้ากับ VM ตลอดเวลาที่เปิด web console ของ VM อยู่ และ Windows Server 2003 restart
+  หรือ shutdown ไม่จบขณะใช้อุปกรณ์นี้ การปรับระบบจึง **ปิดอุปกรณ์นี้** ใน Windows ที่เก่ากว่า Vista / Server 2008
+  (`ConfigFlags` bit 1 ค่าเดียวกับที่ "Disable" ใน Device Manager ตั้ง ปิดด้วย `usb_pointer_off=0` ย้อนกลับ: Device Manager
+  เลือก "Enable") pointer ของ web console จึงทำงานแบบเมาส์ PS/2 รันใน lab แล้ว: ขณะที่อุปกรณ์ต่ออยู่ restart ตอนจบ set-up
+  ครั้งแรกของ Windows, restart ครั้งต่อ ๆ มา และ shutdown จบได้ทั้งหมด ถ้าปิดสวิตช์นี้ หรือบน board ที่แพลตฟอร์มตั้งชื่ออุปกรณ์ต่างไป
+  (การเปิดครั้งแรกจะปิดอุปกรณ์ให้ตั้งแต่การเปิดครั้งถัดไป): **ให้ปิด web console ของ VM ก่อน restart หรือ shutdown ทุกครั้ง**
+  ยังไม่ได้รัน: Windows XP, Server 2008 ขึ้นไป (Server 2022 restart ได้ปกติแม้เปิด console อยู่) และ board อีกแบบของ SCP
+- อุปกรณ์ของ VM ใหม่ได้ไดรเวอร์ของมัน: USB 3.0 controller และอุปกรณ์สื่อสารของ HCI ถูกติดตั้งจาก image เครื่องมือตอนเปิด
+  ครั้งแรก (หัวข้อ 4.2: ใส่แพ็กเกจของมันและ certificate สามใบของ image เครื่องมือ) มีเพียง configuration device ที่ image
+  ไม่มีไดรเวอร์สำหรับ Windows รุ่นนี้ที่ถูกตั้ง "ไม่ต้องถามอีก" จึงไม่มี Found New Hardware wizard ตอน sign in
+- ข้อความ "At least one service or driver failed during system startup" บน image ของ lab มาจากไดรเวอร์ของ *Virtual Machine
+  Additions* ที่ image นี้มีอยู่ (ทำไว้สำหรับ Microsoft Virtual PC) ไม่ใช่จาก hcimig รายการ `pciide` ของ hcimig แสดงเป็น
+  "never started" ซึ่งไม่ใช่ความล้มเหลว
+- หลังปิด VM จากแพลตฟอร์ม Windows Server 2003 จะถามตอน sign in ครั้งถัดไปว่าทำไมถูกปิด (Shutdown Event Tracker ของมันเอง)
+
+การย้าย Windows ครั้งหนึ่งใน lab ขอให้ตรวจดิสก์หลังย้าย ("Restart to repair drive errors") ยังไม่ทราบสาเหตุ
+
+### 4.4 ค่า IP แบบ static
 
 Windows มองการ์ดเครือข่ายของ VM ใหม่ (VirtIO หรือ e1000; หัวข้อ 4.2) เป็นฮาร์ดแวร์ใหม่ จึงสร้าง adapter ใหม่ที่ใช้ DHCP (มักชื่อ "Ethernet 2" หรือคล้ายกัน)
 ส่วน adapter เดิมที่มีค่า fixed ยังอยู่ใน registry เป็นอุปกรณ์ที่ซ่อนอยู่ ถ้าไม่มีขั้นตอนนี้ วิศวกรต้องพิมพ์ address, mask,
@@ -383,7 +409,7 @@ gateway และ DNS ใหม่ทุกเครื่อง
 
 แตะเฉพาะ adapter ที่ระบุไว้ โดยดูจาก MAC address และไม่เปลี่ยน interface ที่เคยใช้ DHCP ไม่ใช้ `wmic` หรือ PowerShell
 
-**ตั้งค่ากลับให้ด้วย ตั้งแต่ Windows Vista / Server 2008 ขึ้นไป** (boot image ตั้งแต่ 2026-12-11; บันทึกมีบรรทัด INFO
+**ตั้งค่ากลับให้ด้วย ตั้งแต่ Windows Vista / Server 2008 ขึ้นไป** (บันทึกมีบรรทัด INFO
 หนึ่งบรรทัดต่อการ์ด "network: also given back on "Ethernet0" at the first start, each checked there afterwards: ..."):
 หลังการ์ดได้ address แล้ว script เดียวกัน (subroutine `:moreN`) ตั้งค่าต่อไปนี้
 
@@ -428,9 +454,10 @@ SETTINGS BY HAND" ในกรณีหลัง
 **ภายใน VM** log ของสคริปต์อยู่ที่ `%SystemRoot%\Temp\hcimig-net.log` บรรทัดท้ายเป็น
 `network: RESULT set: N of N card(s) have their fixed settings` หรือ `RESULT not all set: ...`
 
-**คำถามที่ต้องตอบใน lab** (TASKS ข้อ 26): `netsh` ยอมตั้ง address ที่ adapter เก่าที่ซ่อนอยู่ยังถืออยู่โดยไม่บ่นหรือไม่
-(หน้าต่างตั้งค่าของ Windows เตือนเรื่องนี้ แต่ไม่ทราบว่า `netsh` เตือนด้วยหรือไม่), `getmac` แสดง adapter ใหม่ (VirtIO เมื่อติดตั้ง `netkvm` แล้ว หรือ e1000) ตอนเปิดเครื่องครั้งแรก
-หรือไม่ และทั้งหมดนี้บน Windows Server 2008 R2 ถึง 2025
+**รันใน lab แล้ว:** Windows Server 2022 ที่มีการ์ดสองใบ (บนการ์ด e1000 และบนการ์ด VirtIO) ได้ค่า static ทั้งสองชุดคืนเอง
+ตอนเปิดเครื่องครั้งแรก และ Windows 7 SP1 ที่มีการ์ดใบเดียว ส่วน IPv6 DNS server, WINS server และ DNS suffix ของ connection
+ถูกตั้งและยังอยู่หลังผ่านไป 40 นาที **ยังไม่ได้รัน:** Windows Server 2008 R2, 2012 และ 2012 R2, Windows ที่อ่านโดยไม่ใช้ agent
+ที่มีการ์ดใบเดียว และการอ่าน address IPv6 แบบ fixed
 
 ## 5. เครื่องมือของ HCI (vmTools): เปิดและปิดการติดตั้งอัตโนมัติ
 
@@ -442,10 +469,10 @@ SETTINGS BY HAND" ในกรณีหลัง
 | | เปิด (ค่าเริ่มต้น) | ปิด |
 |---|---|---|
 | ตอนเริ่ม Cut over | manager โหลด image เครื่องมือของ HCI เข้า VM ใหม่ (`tools.load`) | ไม่โหลด image เครื่องมือ |
-| สิ่งที่วางในระบบ | `/var/lib/hcimig-tools/` (`install.sh`, `VMOptimizationToolsLinux.tar.gz`, ไฟล์ busybox, ไฟล์ `.deb` ถ้าระบบมี dpkg และ `run-once.sh`) และ unit `/etc/systemd/system/hcimig-vmtools.service` (enable ไว้) หรือถ้าไม่มี systemd จะเป็นสองบรรทัดที่มีเครื่องหมายใน `/etc/rc.d/rc.local`, `/etc/rc.local` หรือ `/etc/init.d/after.local` | ไม่มี บันทึกเขียนว่า "guest tools: not asked for (switched off in Settings)" |
+| สิ่งที่วางในระบบ | `/var/lib/hcimig-tools/` (`install.sh`, `VMOptimizationToolsLinux.tar.gz`, ไฟล์ busybox, `sangfor-uos-ca-certificates.deb` ถ้า image มี, `VMOptimizationTools.deb` ถ้าระบบมี dpkg และ `run-once.sh`) และ unit `/etc/systemd/system/hcimig-vmtools.service` (enable ไว้) หรือถ้าไม่มี systemd จะเป็นสองบรรทัดที่มีเครื่องหมายใน `/etc/rc.d/rc.local`, `/etc/rc.local` หรือ `/etc/init.d/after.local` | ไม่มี บันทึกเขียนว่า "guest tools: not asked for (switched off in Settings)" |
 | ไม่วางเมื่อ | มีเครื่องมืออยู่แล้ว (มี service `SangforVMSTool`), ไม่มี image เครื่องมือที่มีตัวติดตั้ง Linux, ไม่มี systemd และ `rc.local` ไม่ได้ตั้งให้รันได้, ไม่มี systemd และไม่พบ `rc.local` ที่รู้จัก หรือไม่มี kernel ใดของระบบมีไดรเวอร์ VirtIO serial ที่เครื่องมือใช้สื่อสาร (`virtio_console`: ไม่มีใน RHEL/CentOS 3, 4 และ 5 รุ่นแรก) | |
 | ตอนเปิดเครื่องครั้งแรก | หลัง `multi-user.target` สคริปต์ `run-once.sh` รัน `install.sh -scmtinstall` โดยไม่มี terminal ไปพร้อมกับการบูต (การบูตไม่รอ) และไม่มีการจำกัดเวลา เพราะเวลาที่ใช้ขึ้นกับแต่ละระบบ เมื่อตัวติดตั้งจบสำเร็จ unit (หรือบรรทัดใน `rc.local`) และไฟล์ที่วางไว้จะถูกลบ ถ้าไม่สำเร็จ (ล้มเหลว หรือเครื่องถูกปิดกลางคัน) จะลองใหม่ตอนเปิดเครื่องครั้งถัดไป รวมไม่เกินสามครั้ง หลังจากนั้นไฟล์จะคงอยู่ให้รันเอง | ไม่มี |
-| ลบตัวเอง | เสมอ: unit หรือบรรทัดถูกลบก่อนตัวติดตั้งเริ่ม จึงไม่ทำงานซ้ำ `/var/lib/hcimig-tools` ถูกลบเมื่อตัวติดตั้งจบด้วย status 0 ถ้าล้มเหลวจะยังอยู่ เพื่อให้รัน `./install.sh` ในโฟลเดอร์นั้นเองได้ | |
+| ลบตัวเอง | unit (หรือบรรทัดใน `rc.local`) และ `/var/lib/hcimig-tools` ถูกลบเมื่อตัวติดตั้งจบด้วย status 0 หรือหลังการเปิดครั้งที่สามที่ลองแล้ว ถ้าล้มเหลวสำเนาจะยังอยู่ เพื่อให้รัน `./install.sh` ในโฟลเดอร์นั้นเองได้ | |
 | log ของตัวเอง | `/var/log/hcimig-vmtools.log` | |
 | สิ่งที่ manager รายงาน | ในหน้าของเครื่อง "guest tools: installing at the first start" แล้วเป็น "running" หรือ "NOT running, install them from the platform's console" (หลัง 20 นาที) หรือ "not known (the platform could not be asked)" ขั้นตอน `tools.running` | ไม่รายงาน HCI จะแสดงว่า vmTools ยังไม่ได้ติดตั้ง |
 | ผลใน lab (Ubuntu 22.04) | "guest tools: running" 3 นาที 33 วินาทีหลัง VM ใหม่เปิด โดยไม่มีใครเข้าสู่ระบบ | |
@@ -457,8 +484,8 @@ SETTINGS BY HAND" ในกรณีหลัง
 | ตอนเริ่ม Cut over | manager โหลด image เครื่องมือของ HCI (`tools.load`) | **เหมือนกัน**: ยังโหลด image เพื่อเอาไดรเวอร์ดิสก์ VirtIO |
 | ไดรเวอร์ดิสก์ VirtIO และแพ็กเกจไดรเวอร์ | ใส่จาก image (หัวข้อ 4.2) | **เหมือนกัน** |
 | สิ่งที่วางในระบบ | `%SystemRoot%\Temp\hcimig-vmtools\` (ทุกอย่างใน image เครื่องมือ ยกเว้นแพ็กเกจ Linux), สคริปต์ `%SystemRoot%\Temp\hcimig-firstboot\hcimig-run.cmd` และ service `hcimig-vmtools` ("hcimig: first start after the migration (network settings, platform guest tools), once": เริ่มอัตโนมัติ ใช้บัญชี LocalSystem ไม่ต้องมีใครเข้าสู่ระบบ) | ไม่มีสำเนาเครื่องมือ บันทึกเขียนว่า "guest tools: not asked for (switched off in Settings)" แต่ถ้าต้องคืนค่า IP แบบ static (หัวข้อ 4.4) สคริปต์และ service ยังถูกวาง โดยมีเฉพาะส่วนเครือข่าย |
-| ไม่วางเมื่อ | ไม่มี image เครื่องมือที่มี `VMOptimizationTools.exe` หรือ Windows เก่ากว่า Vista / Server 2008 (XP, Server 2003): ตัวติดตั้งขอ restart กลางทาง และไม่มีทางเฝ้าดูได้ (ไม่มี PowerShell ไว้รายงาน) บันทึกจึงเขียนว่า "not scheduled: Windows older than Vista / Server 2008; install the platform's tools by hand" บน Server 2003 ใน lab การติดตั้งแบบไม่มีคนเฝ้าล้มเหลวห้าครั้ง และเมื่อรันเอง ตัวติดตั้งทำให้คีย์บอร์ดและเมาส์ของ console ค้างจนต้อง restart Windows จากแพลตฟอร์ม: ให้ติดตั้งเครื่องมือในช่วง maintenance บน Windows ไม่มีการตรวจว่า "ติดตั้งไว้แล้ว" เพราะ service `sftoolservice` ของ Sangfor ก็ถูกทิ้งไว้โดยการติดตั้งที่ใช้งานไม่ได้ด้วย (TASKS ส่วน Proven) จึงแค่บันทึกไว้ | |
-| ตอนเปิดเครื่องครั้งแรก | ตั้งค่าเครือข่ายแบบ static ก่อน ถ้ามี (หัวข้อ 4.4) จากนั้น ถ้า agent ไม่ได้อ่านไฟล์ store ของ shadow copy ของต้นทาง ไฟล์เหล่านั้นจะถูกลบเมื่อ Windows ไม่แสดง shadow copy ใดเลย (เนื้อหาเป็นศูนย์; log `%SystemRoot%\Temp\hcimig-vss.log`; ตัวเลือก `drop_dead_shadow_storage`; ดู docs/changes.th.md) จากนั้น บน VM ที่มีดิสก์มากกว่าหนึ่งลูกและ Windows มีนโยบายดิสก์ใหม่ (SAN policy) ที่ไม่ใช่ "online" นโยบายนั้น ซึ่งถูกตั้งเป็น "online" สำหรับการเปิดเครื่องครั้งแรกนี้เพื่อให้ data disk ขึ้นมาเอง จะถูกตั้งกลับเป็นค่าของต้นทาง (log `%SystemRoot%\Temp\hcimig-disks.log` พร้อมรายการดิสก์; ตัวเลือก `fix_disks_online`; ดู docs/changes.th.md) จากนั้นสคริปต์รอ 60 วินาทีให้ Windows เปิดเสร็จ ติดตั้งไดรเวอร์ของอุปกรณ์สื่อสารของ HCI (`pnputil` กับ `%SystemRoot%\Drivers\hcimig-virtio\vioserial\vioser.inf` รูปแบบคำสั่งเลือกตามเวอร์ชันของ Windows และถ้า Windows ไม่รับไดรเวอร์ในขั้นนี้ อย่างที่พบบน Windows 7 ตัวติดตั้งจะนำไดรเวอร์ของตัวเองมาเอง) แล้วรัน `VMOptimizationTools.exe /quiet` ถ้าตัวติดตั้งทิ้งไฟล์ `%SystemRoot%\Temp\VMOptimizationToolsInstallResult` (สัญญาณว่าล้มเหลว) จะรอ 60 วินาทีแล้วลองใหม่ ไม่เกิน 5 ครั้ง ถ้า Windows รีสตาร์ตก่อนตัวติดตั้งเริ่ม การเปิดครั้งถัดไปจะทำใหม่ (ไม่เกิน 5 ครั้ง) รวมถึงกรณีที่การรอถูกตัดเพราะ Windows กำลังปิดเพื่อรีสตาร์ตตัวเองสำหรับอุปกรณ์ดิสก์ใหม่ (การรอจบด้วย error วิธีรอสำรองก็ล้มเหลวด้วย และ log เขียนว่า "the wait before the installer was cut short": ก่อน 2026-12-10 สคริปต์ถือว่าการรอแบบนั้นครบแล้ว และการเปิดครั้งถัดไปจบผิด ๆ ด้วย "Windows restarted while the installer ran" พบหนึ่งครั้งใน lab) ถ้า Windows รีสตาร์ตระหว่างที่ตัวติดตั้งทำงาน จะไม่เริ่มตัวติดตั้งอีก | ไม่มี |
+| ไม่วางเมื่อ | ไม่มี image เครื่องมือที่มี `VMOptimizationTools.exe` หรือ Windows เก่ากว่า Vista / Server 2008 (XP, Server 2003): ตัวติดตั้งขอ restart กลางทาง และไม่มีทางเฝ้าดูได้ (ไม่มี PowerShell ไว้รายงาน) บันทึกจึงเขียนว่า "not scheduled: Windows older than Vista / Server 2008; install the platform's tools by hand" บน Server 2003 ใน lab การติดตั้งแบบไม่มีคนเฝ้าล้มเหลวห้าครั้ง และเมื่อรันเอง ตัวติดตั้งทำให้คีย์บอร์ดและเมาส์ของ console ค้างจนต้อง restart Windows จากแพลตฟอร์ม: ให้ติดตั้งเครื่องมือในช่วง maintenance บน Windows ไม่มีการตรวจว่า "ติดตั้งไว้แล้ว" เพราะ service `sftoolservice` ของ Sangfor ก็ถูกทิ้งไว้โดยการติดตั้งที่ใช้งานไม่ได้ด้วย (พบใน lab) จึงแค่บันทึกไว้ | |
+| ตอนเปิดเครื่องครั้งแรก | ตั้งค่าเครือข่ายแบบ static ก่อน ถ้ามี (หัวข้อ 4.4) จากนั้น ถ้า agent ไม่ได้อ่านไฟล์ store ของ shadow copy ของต้นทาง ไฟล์เหล่านั้นจะถูกลบเมื่อ Windows ไม่แสดง shadow copy ใดเลย (เนื้อหาเป็นศูนย์; log `%SystemRoot%\Temp\hcimig-vss.log`; ตัวเลือก `drop_dead_shadow_storage`; ดู docs/changes.th.md) จากนั้น บน VM ที่มีดิสก์มากกว่าหนึ่งลูกและ Windows มีนโยบายดิสก์ใหม่ (SAN policy) ที่ไม่ใช่ "online" นโยบายนั้น ซึ่งถูกตั้งเป็น "online" สำหรับการเปิดเครื่องครั้งแรกนี้เพื่อให้ data disk ขึ้นมาเอง จะถูกตั้งกลับเป็นค่าของต้นทาง (log `%SystemRoot%\Temp\hcimig-disks.log` พร้อมรายการดิสก์; ตัวเลือก `fix_disks_online`; ดู docs/changes.th.md) จากนั้นสคริปต์รอ 60 วินาทีให้ Windows เปิดเสร็จ ติดตั้งไดรเวอร์ของอุปกรณ์สื่อสารของ HCI (`pnputil` กับ `%SystemRoot%\Drivers\hcimig-virtio\vioserial\vioser.inf` รูปแบบคำสั่งเลือกตามเวอร์ชันของ Windows และถ้า Windows ไม่รับไดรเวอร์ในขั้นนี้ อย่างที่พบบน Windows 7 ตัวติดตั้งจะนำไดรเวอร์ของตัวเองมาเอง) แล้วรัน `VMOptimizationTools.exe /quiet` ถ้าตัวติดตั้งทิ้งไฟล์ `%SystemRoot%\Temp\VMOptimizationToolsInstallResult` (สัญญาณว่าล้มเหลว) จะรอ 60 วินาทีแล้วลองใหม่ ไม่เกิน 5 ครั้ง ถ้า Windows รีสตาร์ตก่อนตัวติดตั้งเริ่ม การเปิดครั้งถัดไปจะทำใหม่ (ไม่เกิน 5 ครั้ง) รวมถึงกรณีที่การรอถูกตัดเพราะ Windows กำลังปิดเพื่อรีสตาร์ตตัวเองสำหรับอุปกรณ์ดิสก์ใหม่ (การรอจบด้วย error วิธีรอสำรองก็ล้มเหลวด้วย และ log เขียนว่า "the wait before the installer was cut short") ถ้า Windows รีสตาร์ตระหว่างที่ตัวติดตั้งทำงาน จะไม่เริ่มตัวติดตั้งอีก | ไม่มี |
 | Windows อาจรีสตาร์ตเองหนึ่งครั้ง | hcimig ไม่ได้สั่ง: ไม่กี่วินาทีหลังเปิดเครื่องครั้งแรกบน HCI Windows Server 2016 ขึ้นไปจะตั้งค่าอุปกรณ์ของฮาร์ดแวร์ใหม่เอง และเมื่อ controller ของดิสก์ที่ใช้บูตรับไดรเวอร์ไม่ได้ขณะดิสก์ถูกใช้อยู่ Windows จะรีสตาร์ต (System log: event 1074 จาก `winlogon.exe` เหตุผล "Operating System: Upgrade (Planned)"; `%SystemRoot%\INF\setupapi.dev.log`: หัวข้อ "Sysprep Respecialize", "Devices need reboot") พบในแล็บบน Windows Server 2022 ที่ 16 วินาทีหลังเปิดเครื่อง ขั้นตอนตอนเปิดเครื่องครั้งแรกรองรับเรื่องนี้: ค่าเครือข่ายที่ Windows ปฏิเสธเพราะกำลังปิดเครื่องจะถูกตั้งอีกครั้งเมื่อเปิดเครื่องครั้งถัดไป (ทำเครื่องหมาย `hcimig-net-setN.ok` เฉพาะเมื่อทุกคำสั่งผ่าน) และตัวติดตั้งเครื่องมือรอจน Windows เปิดเสร็จ | **เหมือนกัน** |
 | ลบตัวเอง | service ถูกปิดและลบทุกครั้งที่จบ ไม่ว่าผลจะเป็นอย่างไร และสุดท้ายลบโฟลเดอร์สคริปต์ `%SystemRoot%\Temp\hcimig-firstboot` System log ของ Windows จะมี Error 7009 จาก Service Control Manager ของ `hcimig-vmtools` หนึ่งรายการต่อการเปิดเครื่องแต่ละครั้งที่ service ได้ทำงาน ("A timeout was reached ... while waiting for the ... service to connect"): service นี้เป็นสคริปต์ ทำงานของตัวเองแล้วไม่ตอบ Windows แบบโปรแกรม service ปกติจะมีสองรายการ เพราะ Windows restart ตัวเองหนึ่งครั้งสำหรับอุปกรณ์ดิสก์ใหม่ทันทีหลังเปิดครั้งแรก (System event 1074 "Operating System: Upgrade (Planned)") log ของการเปิดครั้งแรกจึงมีบรรทัดแรก ๆ ซ้ำสองครั้ง เป็นเรื่องปกติ (พบใน lab บน Windows Server 2022) หลัง `RESULT installed` สำเนา `%SystemRoot%\Temp\hcimig-vmtools` (ขนาดใกล้เคียง image เครื่องมือ) ก็ถูกลบด้วย เว้นแต่มีรายการ `Run`/`RunOnce` ของ Windows ชี้เข้าไป ถ้าติดตั้งล้มเหลว โฟลเดอร์นี้ **ยังอยู่** เพื่อให้รันเองได้ | |
 | log ของตัวเอง | `%SystemRoot%\Temp\hcimig-vmtools.log` บรรทัดสุดท้ายเป็น `RESULT installed`, `RESULT failed after N attempts`, `RESULT unknown: Windows restarted while the installer ran` หรือ `RESULT not installed: Windows ended five times ...` | |
@@ -533,7 +560,7 @@ hcimig จะไม่ทำอะไรกับเครื่องต้น�
 ทั้งในฟอร์มตั้งค่าและในหน้าต่างยืนยัน Cutover (และ `hcimig ctl create --source-after keep|disconnect|shutdown`, `hcimig ctl source-after`):
 
 - **ปล่อยไว้ตามเดิม** (ค่าเริ่มต้น) ไม่ทำอะไรกับเครื่องต้นทาง เครื่องยังทำงานและอยู่บนเครือข่าย ต้องนำออกจากเครือข่ายหรือปิดเครื่องเอง
-  ก่อนใช้งาน VM ใหม่ ถ้าเลือกเปิด VM ใหม่ด้วย หน้าต่างยืนยัน Cutover จะบอกไว้ และตั้งแต่ 2026-12-10 VM ใหม่จะตรวจหาที่อยู่ IPv4
+  ก่อนใช้งาน VM ใหม่ ถ้าเลือกเปิด VM ใหม่ด้วย หน้าต่างยืนยัน Cutover จะบอกไว้ และ VM ใหม่จะตรวจหาที่อยู่ IPv4
   ของต้นทางบนเครือข่ายของตัวเองก่อน: ถ้ามีเครื่องตอบ (ต้นทางยังอยู่ หรือมีเครื่องอื่นใช้ที่อยู่นั้น) VM ใหม่จะ**ยังไม่ถูกเปิด**
   และ cutover จะรอคุณ โดยไม่ทำอะไรกับต้นทาง ให้นำต้นทางออกจากเครือข่ายแล้วเลือก "ตรวจอีกครั้งแล้วเปิด" ถ้าไม่มีเครื่องใดตอบ
   (VM ใหม่อยู่คนละเครือข่าย หรือต้นทางปิดไปแล้ว) VM ใหม่จะเปิดเหมือนเดิม ไม่ตรวจที่อยู่ IPv6 และสิ่งที่การตรวจมองไม่เห็น
@@ -568,10 +595,10 @@ hcimig จะไม่ทำอะไรกับเครื่องต้น�
   log ของเครื่องเอง ถ้าเครื่องติดต่อ manager ไม่ได้ 2 นาที หรือไม่ได้รับคำสั่ง 15 นาที เครื่องจะเลิกพักเองและบันทึกจะเตือน
   ถ้า manager สั่งรอบสุดท้ายซ้ำหลังจากนั้น จะคัดลอกใหม่ภายใต้การพักรอบใหม่ ไม่ใช้ผลของครั้งก่อน เมื่อเลือก "ปิดเครื่อง"
   การ์ดจะถูกคงไว้ที่ down ถึงตอนเครื่องดับเท่านั้น: ถ้าเปิดเครื่องต้นทางอีกครั้ง เครื่องจะกลับเข้าเครือข่าย รันบน lab แล้วเมื่อ
-  2026-12-10 (Rocky Linux 9.6 ที่ใช้ NetworkManager: cutover สามครั้ง แต่ละครั้งตรวจด้วย client ภายนอก ซึ่งคำขอที่ได้รับการ
+  (Rocky Linux 9.6 ที่ใช้ NetworkManager: cutover สามครั้ง แต่ละครั้งตรวจด้วย client ภายนอก ซึ่งคำขอที่ได้รับการ
   ยืนยันทุกรายการอยู่บน VM ใหม่) ดู [changes.th.md](changes.th.md) หัวข้อ 1.5
   ไม่มีตัวเลือกนี้สำหรับ VM บน Nutanix (ให้ถอดการ์ดใน Prism) และเครื่องที่บูตจาก boot image (เครื่องไม่ได้รันระบบของตัวเอง)
-  รันใน lab แล้วสำหรับ VM บน SCP (2026-12-10: link ของการ์ดใน guest Linux ที่เปิดอยู่ down ภายใน 9 ถึง 11 วินาทีหลังได้รับคำสั่ง
+  รันใน lab แล้วสำหรับ VM บน SCP (link ของการ์ดใน guest Linux ที่เปิดอยู่ down ภายใน 9 ถึง 11 วินาทีหลังได้รับคำสั่ง
   และกลับมาหลัง cutover ที่ตั้งใจหยุดกลางทาง) และ VM บน Hyper-V (วันเดียวกัน guest Windows Server 2022: ออกจาก switch ประมาณหนึ่งวินาที
   หลังได้รับคำสั่ง ก่อน checkpoint ของรอบสุดท้าย ดูหมายเหตุเรื่อง Hyper-V ด้านบน) สำหรับ VM บน VMware และเครื่องที่มี agent
   ทดสอบกับระบบจำลองเท่านั้น
@@ -579,9 +606,9 @@ hcimig จะไม่ทำอะไรกับเครื่องต้น�
 หลังได้รับคำสั่ง 10 วินาที (Linux ที่ไม่มี systemd หรือ systemd เก่าเกินไปสำหรับ timer 10 วินาที จะปิดหลัง 1 นาที), VM บน VMware ถูกสั่ง shut down ผ่าน VMware Tools และถ้าไม่ปิดภายใน
 10 นาทีจะถูก power off, VM บน Hyper-V ถูกสั่ง shut down ผ่าน Hyper-V (`Stop-VM`: guest ปิดตัวเองผ่าน integration services), VM ที่อ่านผ่าน SCP ถูกสั่ง shut down ผ่าน SCP
 **VM บน VMware, Hyper-V และ SCP ถูกปิดก่อนการคัดลอกรอบสุดท้าย** ไม่ใช่หลังจากนั้น: รอบสุดท้ายจึงอ่านดิสก์ของ VM ที่ปิดอยู่
-และไม่มีสิ่งที่เขียนไว้ตกหล่น (ลำดับของ release ก่อนหน้า VM ยังทำงานต่ออีกราวหนึ่งนาทีหลังรอบสุดท้ายอ่านไปแล้ว)
+และไม่มีสิ่งที่เขียนไว้ตกหล่น (ในลำดับอีกแบบ VM ยังทำงานต่ออีกราวหนึ่งนาทีหลังรอบสุดท้ายอ่านไปแล้ว)
 ถ้า cutover ไม่เกิดขึ้น hcimig จะเปิด VM กลับมาและบันทึกของงานจะบอกไว้ ค่าของงาน `shutdown_order=after` (API) ใช้ลำดับเดิม
-สำหรับ Hyper-V ลำดับนี้รันใน lab แล้ว (2026-12-10, guest Windows Server 2022: ในลำดับเดิม สิ่งที่ตัวเขียนทดสอบเขียนไว้สามรอบ
+สำหรับ Hyper-V ลำดับนี้รันใน lab แล้ว (guest Windows Server 2022: ในลำดับอีกแบบ สิ่งที่ตัวเขียนทดสอบเขียนไว้สามรอบ
 รวม 63 วินาที อยู่บน VM เดิมเท่านั้น) สำหรับ SCP รันใน lab แล้วในวันเดียวกัน (guest Rocky Linux 9: ปิดประมาณ 20 วินาทีหลังได้รับคำสั่ง
 change tracking ของ SCP ยังตอบได้สำหรับ VM ที่ปิดอยู่ และ cutover ที่ตั้งใจหยุดกลางทางเปิด VM กลับมา) สำหรับ VMware ทดสอบกับระบบจำลองเท่านั้น ส่วน VM บน Nutanix ถูกสั่ง shut down ผ่าน Prism
 และถ้ายังไม่ปิดภายใน 10 นาทีจะถูก power off (สร้างแล้ว แต่ยังไม่เคยทดสอบกับ Prism จริง)
@@ -603,7 +630,7 @@ agent ที่ติดตั้งก่อนมีตัวเลือก�
 | เปิด VM ใหม่หลัง Cutover | เลือก | ถ้าไม่เลือก: VM ถูกสลับไปบูตจากดิสก์แล้วปิดค้างไว้ และ manager จะไม่ติดตามเครื่องมือของ HCI |
 | เครื่องต้นทางตอน Cutover | ปล่อยไว้ตามเดิม | ปล่อยไว้ตามเดิม: ไม่ทำอะไรกับเครื่องต้นทาง และต้องนำออกจากเครือข่ายหรือปิดเครื่องเองก่อนใช้งาน VM ใหม่ นำออกจากเครือข่าย: ปิดการ์ดเครือข่าย เครื่องยังทำงานต่อ ปิดเครื่อง ดูหัวข้อ 7 |
 | ถอน agent ออกจากเครื่องต้นทางหลัง Cutover | เลือก | ถ้าไม่เลือก: agent อยู่บนต้นทางต่อ และสำเนาของ agent อยู่ใน VM ใหม่ต่อ |
-| ให้ VM ใหม่ใช้ MAC address เดียวกับต้นทาง (ตัวเลือกขั้นสูง) | ไม่เลือก | บน HCI นั้น VM ใหม่ได้ MAC ของต้นทางตอน Cutover หลังถูกตั้งให้บูตจากดิสก์ของตัวเอง (ก่อนหน้านั้นใช้ MAC ที่ HCI สร้าง) ยังไม่เคยทดสอบกับ HCI จริง ใช้กับต้นทางที่เป็น VM บน HCI ไม่ได้ |
+| ให้ VM ใหม่ใช้ MAC address เดียวกับต้นทาง (ตัวเลือกขั้นสูง) | ไม่เลือก | บน HCI นั้น VM ใหม่ได้ MAC ของต้นทางตอน Cutover หลังถูกตั้งให้บูตจากดิสก์ของตัวเอง (ก่อนหน้านั้นใช้ MAC ที่ HCI สร้าง) รันใน lab แล้ว (VM Linux) ใช้กับต้นทางที่เป็น VM บน HCI ไม่ได้ |
 | เปิด VM ใหม่จากดิสก์ VirtIO (ตัวเลือกขั้นสูง) | เลือก | ถ้าไม่เลือก: VM ใหม่ของเครื่องนี้ใช้ดิสก์ IDE ต่อหลัง Cutover (ช้ากว่า) ระบบ Windows ยังได้รับไดรเวอร์ VirtIO เหมือนเดิม |
 | Settings: ติดตั้งเครื่องมือของ HCI (vmTools) ในระบบที่ย้ายมา | เปิด | หัวข้อ 5 |
 | Settings: คืนค่า IP แบบ static ให้ Windows ที่ย้ายมา | เปิด | หัวข้อ 4.4 ถ้าปิด: บันทึกเขียน `RESULT network=off` และต้องพิมพ์ค่าเอง |
@@ -637,7 +664,7 @@ hcimig ตรวจส่วนหนึ่งของรายการนี�
    restore point และ "previous versions" ของต้นทางไม่ตามไปด้วย (พื้นที่เก็บของมันไม่ถูกคัดลอก และ Windows
    จะทิ้ง shadow copy ของ volume ที่ถูกคัดลอกตอนเปิดครั้งแรก) ต้นทางยังเก็บของตัวเองไว้ และ Windows จะสร้างใหม่เอง
    event ที่เห็นตอนเปิดครั้งแรกซึ่งไม่ต้องทำอะไรในส่วนของ hcimig: Service Control Manager 7009 ของ `hcimig-vmtools`
-   (หัวข้อ 5.2) พบหนึ่งครั้งบน Windows Server 2022 ที่มาจาก Hyper-V (lab, 2026-12-11) และยังอธิบายไม่ได้: VSS 22 และ
+   (หัวข้อ 5.2) พบหนึ่งครั้งบน Windows Server 2022 ที่มาจาก Hyper-V (lab) และยังอธิบายไม่ได้: VSS 22 และ
    12292 "Error creating the Shadow Copy Provider COM class with CLSID {3e02620c-e180-44f3-b154-2473646e4c…}"
    (มี shadow copy provider อยู่ในรายการแต่โปรแกรมของมันไม่ได้ลงทะเบียน) hcimig ไม่เพิ่ม ลบ หรือแก้ shadow copy
    provider และยังไม่รู้ว่า provider นี้เป็นของซอฟต์แวร์ใด วิธีดู: `vssadmin list providers`,
@@ -656,56 +683,53 @@ hcimig ตรวจส่วนหนึ่งของรายการนี�
 
 ## 10. พิสูจน์บนระบบจริงแล้ว หรือสร้างแล้วแต่ยังไม่ได้พิสูจน์
 
-นำมาจากบันทึกการทดสอบของโครงการ (lab: VMware vCenter 6.7 / ESXi 6.5 และ HCI 6.12 วันที่ 2026-12-02)
+บันทึกเต็มคือตารางสถานะใน [reference.md](reference.md#status--read-this-first) ส่วนนี้เฉพาะเรื่องของ VM ใหม่ "รันใน lab"
+หมายถึง lab ทดสอบของโครงการ (VMware ESXi 6.5 / vCenter 6.7, Hyper-V host หนึ่งเครื่องบน Windows Server 2022, Sangfor HCI 6.12, SCP 6.12)
 
-**พิสูจน์บนระบบจริงแล้ว**
+**รันบนระบบจริงแล้ว**
 
-- Ubuntu 22.04 (LVM, BIOS) จาก VMware ไป HCI แบบอัตโนมัติทั้งหมด: คัดลอก ปรับระบบ สลับไปดิสก์ VirtIO และบูตถึง login
-  prompt Cut over ของ VM ที่ปิดอยู่ใช้ 67 วินาที และต่อมา 36 วินาทีเมื่อเก็บ ramdisk เดิมไว้เพราะมีไดรเวอร์อยู่แล้ว
-  "guest tools: running" 3 นาที 33 วินาทีหลังเปิดเครื่องครั้งแรก โดยไม่มีใครเข้าสู่ระบบ
-- Ubuntu 22.04 จาก HCI ไป HCI โดยใช้ boot image ทั้งสองฝั่ง: ปรับระบบบนดิสก์ VirtIO โดยไม่มี warning และบูตถึง login prompt
-- ชื่อการ์ดเครือข่ายถูกรักษาไว้เมื่ออ่านต้นทางจาก boot image (netplan ระบุ `ens160` แต่ image เห็นเป็น `ens18`)
-  VM ใหม่ได้ IP จาก DHCP
-- Windows Server จาก VMware ไป HCI: เปิดไดรเวอร์ดิสก์ที่มากับ Windows แล้วบูตบน IDE (lock screen ประมาณ 7 นาที)
-  จากนั้นบูตจาก VirtIO ตั้งแต่ครั้งแรกด้วย `viostor` จาก `Win10/amd64` (lock screen ประมาณ 2 นาที) Cut over ของ VM
-  ที่ปิดอยู่ใช้ 1 นาที 4 วินาที HCI รายงานเครื่องมือ 2 นาที 32 วินาทีหลังเปิดเครื่องครั้งแรก ไม่มีใครเข้าสู่ระบบ ไม่มีการรีสตาร์ต
-- HCI ยอมรับ VirtIO กับ guest type ที่เป็น Windows ผ่าน API โดยไม่ต้องมี vmTools ใน guest
+- Linux: Ubuntu 22.04, Debian 12 (BIOS และ UEFI), Rocky Linux 9.6 (UEFI, LVM, SELinux แบบ enforcing), AlmaLinux 9.9,
+  Fedora 45 และ openSUSE Leap 16.0 บน Btrfs, CentOS 6.6 (ไม่มี systemd, md RAID), CentOS 3.9, 4.8 และ 5.4: คัดลอก ปรับระบบ
+  และบูตบน HCI ได้ ramdisk ถูกเก็บไว้เมื่อมีไดรเวอร์อยู่แล้ว ชื่อเครือข่ายคงเดิม เครื่องมือของ HCI ติดตั้งเอง (systemd และ `rc.local`)
+- Windows: Server 2016/2022 จาก VMware, Server 2019 (UEFI), Server 2022 และ Windows 7 SP1 ผ่าน agent, Server 2022 จาก Hyper-V
+  (generation 1 และ 2) และจาก Nutanix, Server 2003 R2 ที่ส่งเป็นไฟล์ image: บูตจากดิสก์ VirtIO (ใส่ไดรเวอร์จาก image
+  เครื่องมือของ HCI) เครื่องมือของ HCI ติดตั้งเอง ค่า IP แบบ static, IPv6 DNS, WINS และ DNS suffix ได้คืนตอนเปิดครั้งแรก
+- VM แบบ UEFI บน HCI (ยังเป็น UEFI หลัง cutover), ใช้ MAC address ของต้นทาง (VM Linux), ดิสก์มากกว่าสามลูกบนดิสก์ VirtIO,
+  virtual TPM 2.0 บน VM ใหม่เมื่อค่าของเครื่องสั่ง
+- Domain controller และ SQL Server (Windows Server 2022, SQL Server Express) แบบ agent และแบบอ่านผ่าน Hyper-V, BitLocker
+  (หัวข้อ 11), md RAID และ dynamic disk ของ Windows ที่ทำเป็นดิสก์ธรรมดา (หัวข้อ 12)
+- HCI ยอมรับ VirtIO สำหรับ guest type แบบ Windows ผ่าน API โดยไม่มี vmTools ใน guest
 
-**สร้างและทดสอบในเครื่องแล้ว ยังไม่ได้พิสูจน์**
+**สร้างแล้ว ทดสอบในเครื่อง ยังไม่ได้พิสูจน์**
 
-- Linux ตระกูลอื่นนอกจาก Debian และ Ubuntu (dracut, mkinitrd, mkinitcpio, mkinitfs) และ SELinux แบบ enforcing
-- เครื่องมือของ HCI บน Linux ที่ไม่มี systemd (`rc.local`) และบน Windows รุ่นเก่า (2008 R2, 2012)
-- การรายงาน "NOT running" หลัง 20 นาที (ยังไม่เคยเห็น)
-- guest แบบ UEFI ตั้งแต่ต้นจนจบบน HCI
-- การใช้ MAC address เดียวกับต้นทาง
-- การ์ดหลายใบ, guest ที่ใช้ `ifcfg`, NetworkManager, ifupdown, networkd และชื่อแบบ `by-id`/`by-path`
-- การ์ดเครือข่าย VirtIO หลัง Cut over (หัวข้อ 3.5 และ 4.2): การที่แพลตฟอร์มเปลี่ยนรุ่นการ์ดตอนสลับดิสก์ (HCI และ SCP),
-  Linux ที่มี `virtio_net`, Windows ที่ติดตั้ง `netkvm` ตอนเปิดเครื่องครั้งแรก และการถอยไปใช้ e1000 บน Windows Server 2003
-  และ Linux รุ่นเก่า
-- เส้นทาง HCI เป็นต้นทาง (VM ที่ปิดอยู่ แบบมีแค่ HCI) (Windows agent, Hyper-V และ Nutanix รันกับระบบจริงแล้ว: ดู docs/reference.md หัวข้อ *Status*)
-- ไดรฟ์ CD เครื่องมือของ HCI ยังติดอยู่กับ VM ใหม่หลัง Cut over หรือไม่
-- การคืนค่า IP แบบ static ของ Windows เมื่อเปิดเครื่องครั้งแรก (หัวข้อ 4.4): **สร้างแล้ว ทดสอบกับ registry hive จำลองเท่านั้น
-  สคริปต์ฝั่ง Windows ยังไม่เคยรันบน Windows**
-- service ที่ทำงานครั้งเดียวตัวเดียวสำหรับเครือข่ายและเครื่องมือบน Windows และการลบสำเนาเครื่องมือหลังติดตั้งสำเร็จ: สร้างแล้ว
-  ยังไม่เคยรันบน Windows
-- การหา domain controller, SQL Server, Exchange, node ของ cluster และฐานข้อมูลบน Linux (หัวข้อ 13): สร้างแล้ว
-  ทดสอบกับ registry hive และ file system ที่สร้างขึ้นเอง และ loop device ยังไม่เคยรัน: domain controller จริงทั้งแบบมี agent
-  และแบบอ่านผ่านแพลตฟอร์ม, SQL Server ที่มี default instance และ named instance, การดูดิสก์ของ VM ใหม่จริง
-  (LVM, RAID, NTFS) ระหว่างการคัดลอกสองครั้ง และ Windows Server 2016 ขึ้นไปบน HCI มีอุปกรณ์ VM-GenerationID หรือไม่
+- ตระกูล Linux ที่ไม่ได้ระบุข้างบน (RHEL เอง, Oracle Linux, SUSE 12 ถึง 15, Arch, Alpine), การ์ดหลายใบกับ `ifcfg`,
+  NetworkManager, ifupdown หรือ networkd, ชื่อแบบ `by-id`/`by-path`
+- Windows Server 2008 R2, 2012 และ 2012 R2, Windows XP และเครื่องมือบนระบบเหล่านี้
+- `netkvm` ที่ใส่จาก image เครื่องมือและติดตั้งตอนเปิดครั้งแรก เมื่อดูแยกเรื่องเดียว (หัวข้อ 4.2)
+- การแจ้ง "NOT running" หลัง 20 นาที (ยังไม่เคยเห็น)
+- เส้นทาง HCI เป็นต้นทาง (VM ที่ปิดอยู่, HCI อย่างเดียว)
+- CD เครื่องมือของ HCI ยังต่ออยู่กับ VM ใหม่หลัง cutover หรือไม่
+- VM ใหม่ที่ได้ TPM เพราะต้นทางมี TPM (การอ่าน TPM ของต้นทางรันบน Hyper-V เท่านั้น)
+- Exchange, node ของ cluster และฐานข้อมูลบน Linux (หัวข้อ 13): พบจาก registry hive และ file system จำลองเท่านั้น
 
 ## 11. ดิสก์ที่เข้ารหัส (BitLocker, LUKS)
 
-หัวข้อนี้ยังไม่เคยลองกับระบบจริงที่เข้ารหัส เป็นสิ่งที่โค้ดทำ
+แถวของ BitLocker บน system volume ของ Windows เห็นผลแล้วจากการลองบน lab (Windows Server, HCI 6.12 อย่างละหนึ่งครั้ง)
+ทั้งผ่าน agent ใน Windows ผ่านแพลตฟอร์มแบบเปิดการป้องกัน และผ่านแพลตฟอร์มแบบ suspend การป้องกันไว้ แถวอื่นเป็นสิ่งที่โค้ดทำ
 
-Volume ที่เข้ารหัสบนดิสก์จะถูกคัดลอกไปตามที่เป็นอยู่ คือยังเข้ารหัสอยู่ การปรับระบบตอน Cutover อ่านข้างในไม่ได้
+Volume ที่เข้ารหัสบนดิสก์จะถูกคัดลอกไปตามที่เป็นอยู่ คือยังเข้ารหัสอยู่ ยกเว้นเมื่อคัดลอกผ่าน agent ใน Windows (แถวที่สอง)
+การปรับระบบตอน Cutover อ่านข้างใน volume ที่เข้ารหัสไม่ได้
 ระบบรู้จัก volume แบบ BitLocker และ LUKS จาก byte แรก ๆ และบันทึกของงานจะระบุชื่อแต่ละ volume
-(ขั้นตอน `detect` ข้อมูล `encrypted` และคำเตือน)
+(ขั้นตอน `detect` ข้อมูล `encrypted` และคำเตือน) volume BitLocker ที่ suspend การป้องกันไว้ (Windows 7 / Server 2008 R2 ขึ้นไป)
+แยกออกได้ เพราะ metadata ของมันเก็บกุญแจไว้แบบไม่ป้องกัน (key protector ชนิด "clear key") และบันทึกจะเรียกว่า "BitLocker suspended"
+volume นั้นยังอยู่ในรูปแบบ BitLocker จึงไม่ถูกปรับเช่นกัน
 
 | กรณี | เกิดอะไรตอน Cutover | หลังเปิดครั้งแรกบน HCI | สิ่งที่ต้องทำ |
 |---|---|---|---|
-| **System volume ของ Windows (C:) เปิด BitLocker** อ่านผ่านแพลตฟอร์ม (VMware, Hyper-V, Nutanix, HCI) | ไม่มีการปรับระบบเลย ไม่มีไดรเวอร์ดิสก์ VirtIO ไม่เปิดไดรเวอร์ storage ใน registry ไม่มีเครื่องมือของ HCI และไม่ลบสำเนาของ agent ดิสก์ยังเป็น IDE แต่ Cutover ยังทำจนจบและ VM ถูกเปิด | Windows จะถาม recovery key 48 หลัก ถ้ากุญแจเก็บไว้ใน TPM (VM ใหม่ไม่มี TPM ตัวนั้น TPM ที่ hcimig ให้ VM ใหม่เป็นตัวใหม่ที่ว่างเปล่า) Windows รุ่นเก่า (2008 R2, 7) อาจหยุดที่ "INACCESSIBLE_BOOT_DEVICE" ด้วย เพราะไม่มีอะไรเปิดไดรเวอร์ IDE ให้ | ก่อนรอบสุดท้าย สั่ง `manage-bde -off C:` บนเครื่องต้นทาง แล้วรอจน `manage-bde -status` แสดงว่าถอดรหัสครบ การ suspend ไม่พอ เพราะ volume ยังอยู่ในรูปแบบ BitLocker จากนั้นคัดลอกอีกรอบแล้ว Cutover เปิด BitLocker ใหม่บน HCI ภายหลัง และเตรียม recovery key ไว้ทุกกรณี |
-| **Windows ที่ใช้ agent** และ system volume เปิด BitLocker | ยังไม่ทราบ agent อ่าน volume NTFS ผ่าน shadow copy ซึ่ง Windows ส่งให้แบบถอดรหัสแล้ว ส่วน partition table อ่านจากดิสก์ สำเนาบน HCI อาจไม่เข้ารหัส หรืออาจใช้ไม่ได้ | ยังไม่ทราบ | อย่าพึ่งวิธีนี้ ปิด BitLocker ก่อนตามข้างบน |
-| **BitLocker เฉพาะ data volume** โดย C: ไม่เข้ารหัส | Windows ถูกปรับตามปกติ บันทึกของงานระบุชื่อ data volume | ปลดล็อก volume ด้วยวิธีเดิมเหมือนต้นทาง (รหัสผ่านหรือ recovery key) | เตรียมรหัสผ่านหรือ recovery key ไว้ |
+| **System volume ของ Windows (C:) เปิด BitLocker** การป้องกันเปิดอยู่ อ่านผ่านแพลตฟอร์ม (VMware, Hyper-V, Nutanix, HCI) หรือด้วย boot image | ไม่มีการปรับระบบเลย ไม่มีไดรเวอร์ดิสก์ VirtIO ไม่เปิดไดรเวอร์ storage ใน registry ไม่มีเครื่องมือของ HCI และไม่ลบสำเนาของ agent ดิสก์ยังเป็น IDE (เห็นจากการลองบน lab: ดิสก์ IDE การ์ด e1000) แต่ Cutover ยังทำจนจบและ VM ถูกเปิด | Windows จะถาม recovery key 48 หลัก ถ้ากุญแจเก็บไว้ใน TPM (VM ใหม่ไม่มี TPM ตัวนั้น) เห็นจากการลองบน lab: ขึ้นหน้าจอ recovery แม้ VM ใหม่จะมี TPM 2.0 ของ HCI (TPM ใหม่ที่ว่างเปล่า) Windows รุ่นเก่า (2008 R2, 7) อาจหยุดที่ "INACCESSIBLE_BOOT_DEVICE" ด้วย เพราะไม่มีอะไรเปิดไดรเวอร์ IDE ให้ | เป็นเรื่องที่คาดไว้แล้ว เตรียม recovery key ไว้สำหรับการเปิดเครื่องครั้งแรกบน HCI แล้วพิมพ์ใส่ตอนนั้น hcimig ไม่ได้ขอให้ปิด BitLocker ก่อน ทางเลือก (ไม่ใช่เงื่อนไข): ถ้าไม่ต้องการให้ถาม ให้ suspend BitLocker บนต้นทางก่อนรอบสุดท้าย (แถวถัดไป) ถ้าต้องการระบบที่ถูกปรับแล้ว ให้ย้ายผ่าน agent ใน Windows (แถวถัดจากนั้น) |
+| **System volume ของ Windows (C:) เปิด BitLocker แต่ suspend การป้องกันไว้** บนต้นทางก่อนรอบสุดท้าย (`Suspend-BitLocker -MountPoint C: -RebootCount 0` ส่วน data volume แต่ละตัวใช้ `Suspend-BitLocker -MountPoint D:` เฉยๆ เพราะ Windows ไม่รับ `-RebootCount` กับ data volume) อ่านผ่านแพลตฟอร์มหรือด้วย boot image | เหมือนแถวบน: ไม่มีการปรับระบบ ดิสก์ยังเป็น IDE ผลตรวจก่อนเริ่ม (สำหรับการอ่านผ่านแพลตฟอร์ม ตั้งแต่การคัดลอกครั้งแรก) และบันทึกจะบอกว่า "BitLocker suspended" | เห็นจากการลองบน lab (VM ใหม่ไม่ได้ปรับ เปิด TPM 2.0): Windows เปิดได้โดยไม่ถามกุญแจ | สั่ง `Resume-BitLocker` สำหรับ C: และ data volume บน VM ใหม่ เห็นจากการลองบน lab: คำสั่งผ่าน (Windows ผูกกุญแจใหม่กับ TPM 2.0 ของ VM ใหม่) และรีสตาร์ตแล้วขึ้นมาเองโดยเปิดการป้องกันอยู่ ถ้า VM ใหม่ไม่มี TPM จะสร้าง TPM protector ไม่ได้ |
+| **Windows ที่ใช้ agent** และ volume เปิด BitLocker (system หรือ data) | agent อ่าน volume NTFS ผ่าน shadow copy ซึ่ง Windows ส่งให้แบบถอดรหัสแล้ว สำเนาบน HCI จึงไม่เข้ารหัส และ Windows ถูกปรับตามปกติ เมื่อจบ Cutover บันทึกของงานจะบอกว่า volume ใดไม่ได้เข้ารหัส และรายงานการย้าย ("สิ่งที่ต้องทำ") กับส่วน Clean up ของเครื่องก็บอกด้วย | Windows เปิดได้โดยไม่ถาม recovery key ส่วน volume เป็นแบบธรรมดา ไม่เข้ารหัส | เปิด BitLocker อีกครั้งใน VM ใหม่ ถ้าจะใช้ TPM protector ต้องให้ VM ใหม่มี TPM ด้วยค่าตั้งของเครื่อง "TPM 2.0 บน VM ใหม่" (ด้านล่าง) เห็นจากการลองบน lab: เมื่อเปิด TPM 2.0 ของ VM ใหม่ `Enable-BitLocker -TpmProtector` ผ่าน และรีสตาร์ตแล้วขึ้นมาเองโดยเปิดการป้องกันอยู่ |
+| **BitLocker เฉพาะ data volume** โดย C: ไม่เข้ารหัส อ่านผ่านแพลตฟอร์มหรือด้วย boot image | Windows ถูกปรับตามปกติ บันทึกของงานระบุชื่อ data volume | ปลดล็อก volume ด้วยวิธีเดิมเหมือนต้นทาง (รหัสผ่านหรือ recovery key) | เตรียมรหัสผ่านหรือ recovery key ไว้ |
 | **Linux ที่ root อยู่ใน LUKS** | ข้างในไม่ถูกปรับเลย ไม่ตรวจ ramdisk ไม่แก้ชื่อการ์ดเครือข่าย ไม่มีเครื่องมือของ HCI ดิสก์ยังเป็น IDE | ระบบถาม passphrase เหมือนเดิม ถ้า ramdisk ไม่มีไดรเวอร์ของดิสก์ใหม่ ระบบจะหา root ไม่เจอ | ก่อนย้าย ทำ ramdisk ให้เป็นแบบทั่วไปบนต้นทาง (dracut: `hostonly="no"` ส่วน Debian/Ubuntu: `MODULES=most`) แล้วสร้างใหม่ หลังเปิดครั้งแรกแก้ชื่อการ์ดเครือข่ายและติดตั้งเครื่องมือของ HCI เอง |
 | **LUKS เฉพาะ data volume** | ระบบถูกปรับตามปกติ บันทึกของงานระบุชื่อ volume | เปิดด้วยวิธีเดิมเหมือนต้นทาง | ไม่ต้องทำอะไร |
 
@@ -714,18 +738,28 @@ VM ใหม่จะได้ TPM เมื่อต้นทางมี TPM (
 ค่าตั้งของเครื่อง "TPM 2.0 บน VM ใหม่" (ตามต้นทาง เปิด ปิด) เลือกเป็นอย่างอื่นได้ ที่ตัวเลือกขั้นสูงตอนตั้งค่าเครื่อง
 หรือในค่าตั้งของเครื่องจนกว่าจะสร้าง VM ใหม่ (job param `tpm`) ต้นทางที่บอกได้ว่ามี TPM หรือไม่: Hyper-V (generation 2)
 VMware, Nutanix (AOS ที่รายงานค่านี้), VM บน HCI, agent ใน Windows (8 / Server 2012 ขึ้นไป) หรือ Linux และ boot image
-บนเครื่อง physical ส่วน VM ที่อ่านจาก SCP ยังไม่รู้ VM ใหม่จึงไม่มี TPM เว้นแต่ตั้งค่าเป็นเปิด
+บนเครื่อง physical ส่วน VM ที่อ่านจาก SCP ดูจาก `advance_param.tpm` ในข้อมูลของ VM (1 หรือ 0 และรับ `tpm_enabled` ในส่วนเดียวกันเป็นชื่อที่สอง)
+ว่าเปิดหรือปิด ถ้าข้อมูลไม่มีช่องนี้จะถือว่าไม่รู้ และ VM ใหม่จะไม่มี TPM เว้นแต่ตั้งค่าเป็นเปิด การอ่านแบบนี้ในฐานะต้นทางยังไม่เคยลองกับ SCP จริง
+พบบน SCP 6.12: VM ที่สร้างผ่าน SCP พร้อม TPM อ่านกลับมาได้ `advance_param.tpm` เป็น 1 และการสลับไปบูตจากดิสก์ของตัวเองยังคง TPM ไว้
+(hcimig ไม่ส่งช่อง TPM ในการแก้ไขนั้น ถ้าข้อมูลที่อ่านกลับมาบอกว่า TPM หายไป บันทึกจะแจ้ง)
+รันใน lab แล้วกับค่าของเครื่องที่ตั้งเป็นเปิด: บน HCI VM ใหม่ถูกสร้างพร้อม TPM 2.0 (config ของ HCI แสดงว่าเปิด) และผ่าน SCP 6.12
+ข้อมูลของ VM ใน SCP แสดงว่าเปิด การอ่านว่าต้นทางมี TPM หรือไม่รันแล้วบน Hyper-V เท่านั้น ส่วน VM ใหม่ที่ได้ TPM เพราะต้นทางมี TPM
+ยังไม่ได้รันตั้งแต่ต้นจนจบ
 
-เป็น TPM ใหม่ที่ว่างเปล่า กุญแจที่อยู่ใน TPM ของต้นทางไม่ย้ายตามมา Windows ที่เปิด BitLocker จะถาม recovery key
-ตอนเปิดเครื่องครั้งแรก เว้นแต่จะ suspend BitLocker บนต้นทางก่อนรอบสุดท้าย (`Suspend-BitLocker -MountPoint C: -RebootCount 0`)
-แล้วไป resume บน VM ใหม่ (`Resume-BitLocker -MountPoint C:`)
-ยังไม่ได้ทดสอบบนระบบจริง: `Resume-BitLocker` บน VM ใหม่ผูกกุญแจกับ TPM ใหม่ได้โดยไม่ถาม recovery key หรือไม่
-ให้เตรียม recovery key ไว้ใกล้มือตอนเปิด VM ใหม่ครั้งแรก
+เป็น TPM ใหม่ที่ว่างเปล่า กุญแจที่อยู่ใน TPM ของต้นทางไม่ย้ายตามมา ถ้าคัดลอกผ่าน agent ใน Windows volume จะมาถึงแบบถอดรหัสแล้ว
+ให้เปิด BitLocker อีกครั้งใน VM ใหม่โดยใช้ TPM นี้ ถ้าอ่านผ่านแพลตฟอร์ม system volume ที่เปิด BitLocker จะมาถึงแบบยังเข้ารหัส
+และ Windows จะถาม recovery key ตอนเปิดเครื่องครั้งแรก ไม่ว่าจะมี TPM นี้หรือไม่ (เห็นจากการลองบน lab) ให้เตรียมไว้ การ suspend BitLocker บนต้นทางก่อนรอบสุดท้าย
+(`Suspend-BitLocker -MountPoint C: -RebootCount 0` ส่วน data volume ใช้ `Suspend-BitLocker -MountPoint D:` เฉยๆ ซึ่งจะ suspend อยู่จนกว่าจะ resume) แล้วไป resume บน VM ใหม่ (`Resume-BitLocker -MountPoint C:`)
+เห็นผลแล้วจากการลองบน lab (หนึ่งครั้ง Windows Server, HCI 6.12): VM ใหม่เปิดได้โดยไม่ถามกุญแจ และ `Resume-BitLocker` ผูกกุญแจใหม่กับ TPM นี้
 การ suspend ไม่ได้ทำให้ hcimig ปรับ system volume ที่อ่านผ่านแพลตฟอร์มได้ (แถวแรกข้างบน) เพราะ volume ยังอยู่ในรูปแบบ BitLocker
 Windows 11 และ Credential Guard ต้องมี TPM ส่วนสิ่งอื่นที่ต้นทางเก็บไว้ใน TPM (PIN ของ Windows Hello, virtual smart card)
 ต้องตั้งใหม่บน VM ใหม่
 
-คำเตือนนี้แจ้งสองครั้ง คือในผลตรวจก่อนเริ่มบนหน้าของเครื่อง ทันทีที่เพิ่มเครื่อง (ต้นทางทุกชนิดอ่าน byte แรกของแต่ละ partition) และอีกครั้งในบันทึกของงานตอน Cutover
+คำเตือนนี้แจ้งสองครั้ง คือในผลตรวจก่อนเริ่มบนหน้าของเครื่อง และอีกครั้งในบันทึกของงานตอน Cutover ผลตรวจก่อนเริ่มบอกเมื่อใดขึ้นกับเส้นทาง:
+เครื่องที่มี agent (Windows หรือ Linux) หรือเครื่องบน boot image บอกทันทีที่เพิ่มเครื่อง (อ่าน byte แรกของแต่ละ partition ตอนนั้น)
+VM ที่อ่านผ่านแพลตฟอร์ม (VMware, Hyper-V, Nutanix, SCP) บอกเมื่อการคัดลอกครั้งแรกเริ่ม เพราะตัวอ่านเปิดดิสก์ตอนนั้นเท่านั้น:
+รายงานความคืบหน้าครั้งแรกของการคัดลอกนำผลไปที่ manager และผลตรวจก่อนเริ่มได้บรรทัดนั้นในตอนนั้น
+ถ้าภายหลังเปลี่ยน (suspend แล้ว resume) จะบอกอีกครั้งเมื่อการคัดลอกหรือการดูพบ ส่วนคำเดิมที่พบซ้ำจะไม่บอกซ้ำ รายงานการย้ายก็บอก volume ที่เข้ารหัสด้วย ("เข้ารหัสบนต้นทาง")
 
 เมื่อปรับระบบไม่ได้เลย เครื่องจะไม่แสดงเป็น "ย้ายเสร็จแล้ว" เฉย ๆ: หน้าของเครื่องจะบอกว่า "คัดลอกไป HCI แล้ว แต่ยังไม่ได้ปรับระบบ" พร้อมสิ่งที่ต้องทำ รายการเครื่องจะแสดง "อยู่บน HCI ยังไม่ได้ปรับระบบ" และรายงานการย้ายจะใส่ไว้เป็นข้อแรกของ "สิ่งที่ยังต้องทำ" กรณีที่ไม่พบระบบ Linux หรือ Windows บนดิสก์ที่คัดลอกมาก็แสดงแบบเดียวกัน
 
@@ -739,7 +773,7 @@ dynamic disk ของ Windows หรือ pool ของ Storage Spaces จะ
 และตัวจัดการ volume ของระบบเองจะประกอบขึ้นมาเหมือนบนต้นทาง **ดิสก์ทุกลูกที่เป็นสมาชิกของชุดนั้นต้องอยู่ใน
 การย้าย** Hardware RAID ไม่ใช่กรณีนี้: ระบบเห็นดิสก์ลูกเดียว และคัดลอกดิสก์ลูกนั้น
 
-**ค่าเริ่มต้นสำหรับชุด md RAID ของ Linux ที่ agent อ่านต่างออกไป (รันใน lab เมื่อ 2026-12-06 กับ CentOS 6.6 และ Rocky 9.6: ชุดข้อมูลบน RAID 1 และ RAID 5 มี LVM และมี partition table):**
+**ค่าเริ่มต้นสำหรับชุด md RAID ของ Linux ที่ agent อ่านต่างออกไป (รันใน lab กับ CentOS 6.6 และ Rocky 9.6: ชุดข้อมูลบน RAID 1 และ RAID 5 มี LVM และมี partition table):**
 ชุดนั้นไปถึงเป็นดิสก์ธรรมดาหนึ่งลูกที่มีข้อมูลเดิม และไม่คัดลอกสมาชิกของชุด เพราะ storage ของ HCI เก็บสำเนาอยู่แล้ว
 ฟอร์มตั้งค่าแสดงตัวเลือกนี้ ("เปลี่ยน software RAID เป็นดิสก์ธรรมดา") เฉพาะเครื่องที่มีชุดแบบนี้ โดยติ๊กไว้
 พร้อมบอกว่าแต่ละชุดกลายเป็นอะไร เอาเครื่องหมายออกเพื่อคัดลอกชุดตามที่อธิบายในส่วนที่เหลือของหัวข้อนี้
@@ -753,8 +787,8 @@ dynamic disk ของ Windows หรือ pool ของ Storage Spaces จะ
 |---|---|---|
 | **Agentless** (VMware, Hyper-V, HCI/SCP, Nutanix): snapshot ของดิสก์ทั้งหมดของ VM | ทุกดิสก์อยู่ ณ เวลาเดียวกัน: สอดคล้องกันไม่ว่าข้างในเป็นอะไร | เหมือนกัน |
 | **Source boot image** (ปิดเครื่อง) | ไม่มีอะไรเขียน: สอดคล้องกัน | เหมือนกัน |
-| **Agent ใน Linux ที่กำลังทำงาน** | pre-check บอกชื่อ md RAID ทุกชุด พร้อมระดับ สมาชิก และดิสก์ที่สมาชิกอยู่ และบอกเมื่อชุดใด degraded หรือไม่ได้เริ่มทำงานบนต้นทางในตอนนี้ การคัดลอกที่ไม่รวมดิสก์ลูกใดลูกหนึ่งของชุดจะเตือนทุกครั้ง (สร้างเมื่อ 2026-12-06 ทดสอบกับโครงสร้าง `/sys` จำลอง) file system ถูก freeze ระหว่างการคัดลอกตอน cutover รวมถึงที่อยู่บน md และ LVM บน kernel 3.10 ขึ้นไป การเขียนถูกบันทึกต่อดิสก์จริง จึงเห็นการเขียนของ md และ LVM เองด้วย **บน kernel ที่เก่ากว่า (Red Hat / CentOS 6 และก่อนหน้า) ไม่มีบันทึกการเขียน**: ทุกการคัดลอกจะเทียบทั้งดิสก์ และการคัดลอกตอน cutover ทำเช่นนั้นขณะ file system ถูก freeze การเขียนจึงหยุดนานเท่าเวลาที่ใช้เทียบ (แล็บ CentOS 6.6 มี md สามชุดบน 32 GiB: 76 วินาที) ให้วางช่วง cutover ตามเวลาที่การคัดลอกหนึ่งรอบใช้ หรือใช้ boot image ตอนปิดเครื่อง พิสูจน์บนแล็บเมื่อ 2026-12-06 (CentOS 6.6: RAID 1 มี bitmap, RAID 5 ใต้ LVM, RAID 1 metadata 0.90 ขณะมีการเขียน): บน VM ใหม่ทุกชุดครบโดยไม่ resync การ check พบว่าทั้งสองฝั่งและ parity ตรงกัน และไม่มีไฟล์เสียหาย | ไม่เกี่ยว |
-| **Agent ใน Windows ที่กำลังทำงาน** | ไม่เกี่ยว | NTFS volume ทุกตัวอ่านจาก shadow copy ของมัน และตั้งแต่วันที่ 2026-12-10 shadow copy ของทุก volume ในการคัดลอกหนึ่งครั้งเป็นชุดเดียวที่สร้างในขณะเดียวกัน (สร้างแล้ว ยังไม่ได้รันบน Windows จริง ถ้า Windows สร้างชุดไม่ได้ แต่ละ volume จะมี shadow copy ของขณะของตัวเอง ห่างกันเป็นวินาที และบันทึกจะเตือน) สำหรับ volume ที่ประกอบจากหลายชิ้น (extended, spanned, mirrored, striped) agent จะถาม Windows ว่าไบต์ของแต่ละชิ้นอยู่ตรงไหนใน volume ตรวจหลายร้อยตำแหน่งต่อชิ้นกับกฎที่พบ แล้วเทียบข้อมูลบนดิสก์กับ shadow copy ตามตำแหน่งนั้น ผ่านแล้วจึงอ่านทุกชิ้นจาก shadow copy (ทั้งสองฝั่งของ mirror ได้ข้อมูลเดียวกัน) พื้นที่ว่าง page file และ shadow copy storage ของ volume แบบนี้จัดการเหมือน volume อื่น: ไม่อ่าน และเป็นศูนย์บน VM ใหม่ **volume แบบ RAID-5 และ volume ใดที่การตรวจข้อใดข้อหนึ่งไม่ผ่าน จะถูกอ่านขณะ Windows ทำงาน**: pre-check และทุกการคัดลอกบอกเรื่องนี้ พร้อมชื่อ volume ดิสก์ และเหตุผล การเขียนยังถูกบันทึกเหมือนส่วนอื่น การคัดลอกจึงยังลู่เข้า แต่สำเนาตอน cutover ของ volume นั้นไม่ได้มาจากเวลาเดียวกัน: ให้หยุดสิ่งที่เขียนลง volume นั้นก่อน cutover หรือใช้ boot image หรือต้นทางแบบ agentless **รันใน lab แล้ว (2026-12-06, release 72, Windows Server 2022, มีตัวเขียนสามตัวทำงานบนทุก volume):** volume แบบ mirrored, spanned, striped และ extended มาถึงจากเวลาเดียวกัน: `chkdsk` ไม่พบปัญหาในทุก volume ไฟล์คงที่มี SHA-256 ตรงกัน ไฟล์ตัวนับของแต่ละ volume จบที่เลขเดียวกันและไม่มีบรรทัดขาด สองฝั่งของ mirror ตรงกันทุกไบต์ และ Windows ประกอบทุก volume เองตอนเปิดครั้งแรก ส่วน volume แบบ RAID-5 ซึ่งถูกอ่านขณะ Windows ทำงานตามที่ pre-check บอกไว้ มาถึงแบบเสียหาย (index ผิด และไฟล์หนึ่งปนกันจากการเขียนสามรอบ): คำเตือนนั้นเป็นจริงตามตัวอักษร สิ่งที่ release 72 ทำได้ไม่ดี: อ่านพื้นที่ว่างของ volume เหล่านี้จาก shadow copy ซึ่งหนึ่งในสามถึงสี่ในห้าของบล็อกต่างกันระหว่าง shadow copy หนึ่งกับอันถัดไปทั้งที่ไม่มีการเขียน การตรวจบันทึกการเขียนจึงเข้าใจว่าบันทึกพลาด และตั้งแต่การคัดลอกครั้งที่สามเป็นต้นไป ทุกการคัดลอกและ cutover เทียบทุกดิสก์ทั้งหมด (14 นาทีสำหรับ 106 GiB แทนการคัดลอกรอบสุดท้ายสั้น ๆ) ไม่มีข้อมูลใดถูกคัดลอกผิด ตั้งแต่ release 73 จะไม่อ่านพื้นที่ว่างของ volume แบบนี้เช่นกัน (ทดสอบกับ layout จำลอง กำลังรันซ้ำใน lab) **system volume แบบ mirror** (C: mirror ไปยัง dynamic disk ลูกที่สอง) รันในวันเดียวกัน: คัดลอก ปรับระบบผ่าน mirror และ Windows เปิดเองบน VM ใหม่ โดย `chkdsk C:` ไม่พบปัญหา Windows resync mirror ตอนเปิดครั้งแรกนั้น บน release 72 บันทึกการเขียนไม่เริ่มทำงานเลยบนเครื่องแบบนี้ (ไฟล์ทดสอบตัวเองอยู่บน volume ที่ mirror ซึ่งถูกปฏิเสธ) ทุกการคัดลอกจึงเทียบทุกดิสก์ ตั้งแต่ release ถัดจาก 73 การทดสอบตัวเองจะถาม Windows ว่าไฟล์อยู่ตรงไหนบนดิสก์ (สร้างแล้ว ยังไม่ได้รันใน lab) |
+| **Agent ใน Linux ที่กำลังทำงาน** | pre-check บอกชื่อ md RAID ทุกชุด พร้อมระดับ สมาชิก และดิสก์ที่สมาชิกอยู่ และบอกเมื่อชุดใด degraded หรือไม่ได้เริ่มทำงานบนต้นทางในตอนนี้ การคัดลอกที่ไม่รวมดิสก์ลูกใดลูกหนึ่งของชุดจะเตือนทุกครั้ง (รันใน lab กับ CentOS 6.6 แล้ว) file system ถูก freeze ระหว่างการคัดลอกตอน cutover รวมถึงที่อยู่บน md และ LVM บน kernel 3.10 ขึ้นไป การเขียนถูกบันทึกต่อดิสก์จริง จึงเห็นการเขียนของ md และ LVM เองด้วย **บน kernel ที่เก่ากว่า (Red Hat / CentOS 6 และก่อนหน้า) ไม่มีบันทึกการเขียน**: ทุกการคัดลอกจะเทียบทั้งดิสก์ และการคัดลอกตอน cutover ทำเช่นนั้นขณะ file system ถูก freeze การเขียนจึงหยุดนานเท่าเวลาที่ใช้เทียบ (แล็บ CentOS 6.6 มี md สามชุดบน 32 GiB: 76 วินาที) ให้วางช่วง cutover ตามเวลาที่การคัดลอกหนึ่งรอบใช้ หรือใช้ boot image ตอนปิดเครื่อง พิสูจน์บนแล็บแล้ว (CentOS 6.6: RAID 1 มี bitmap, RAID 5 ใต้ LVM, RAID 1 metadata 0.90 ขณะมีการเขียน): บน VM ใหม่ทุกชุดครบโดยไม่ resync การ check พบว่าทั้งสองฝั่งและ parity ตรงกัน และไม่มีไฟล์เสียหาย | ไม่เกี่ยว |
+| **Agent ใน Windows ที่กำลังทำงาน** | ไม่เกี่ยว | NTFS volume ทุกตัวอ่านจาก shadow copy ของมัน และ shadow copy ของทุก volume ในการคัดลอกหนึ่งครั้งเป็นชุดเดียวที่สร้างในขณะเดียวกัน พร้อม writer ของแอปพลิเคชัน (รันใน lab แล้ว ถ้า Windows สร้างชุดไม่ได้ แต่ละ volume จะมี shadow copy ของขณะของตัวเอง ห่างกันเป็นวินาที และบันทึกจะเตือน) สำหรับ volume ที่ประกอบจากหลายชิ้น (extended, spanned, mirrored, striped) agent จะถาม Windows ว่าไบต์ของแต่ละชิ้นอยู่ตรงไหนใน volume ตรวจหลายร้อยตำแหน่งต่อชิ้นกับกฎที่พบ แล้วเทียบข้อมูลบนดิสก์กับ shadow copy ตามตำแหน่งนั้น ผ่านแล้วจึงอ่านทุกชิ้นจาก shadow copy (ทั้งสองฝั่งของ mirror ได้ข้อมูลเดียวกัน) พื้นที่ว่าง page file และ shadow copy storage ของ volume แบบนี้จัดการเหมือน volume อื่น: ไม่อ่าน และเป็นศูนย์บน VM ใหม่ **volume แบบ RAID-5 และ volume ใดที่การตรวจข้อใดข้อหนึ่งไม่ผ่าน จะถูกอ่านขณะ Windows ทำงาน**: pre-check และทุกการคัดลอกบอกเรื่องนี้ พร้อมชื่อ volume ดิสก์ และเหตุผล การเขียนยังถูกบันทึกเหมือนส่วนอื่น การคัดลอกจึงยังลู่เข้า แต่สำเนาตอน cutover ของ volume นั้นไม่ได้มาจากเวลาเดียวกัน: ให้หยุดสิ่งที่เขียนลง volume นั้นก่อน cutover หรือใช้ boot image หรือต้นทางแบบ agentless **รันใน lab แล้ว (Windows Server 2022 มีตัวเขียนสามตัวทำงานบนทุก volume):** volume แบบ mirrored, spanned, striped และ extended มาถึงจากเวลาเดียวกัน: `chkdsk` ไม่พบปัญหาในทุก volume ไฟล์คงที่มี SHA-256 ตรงกัน ไฟล์ตัวนับของแต่ละ volume จบที่เลขเดียวกันและไม่มีบรรทัดขาด สองฝั่งของ mirror ตรงกันทุกไบต์ และ Windows ประกอบทุก volume เองตอนเปิดครั้งแรก ส่วน volume แบบ RAID-5 ซึ่งถูกอ่านขณะ Windows ทำงานตามที่ pre-check บอกไว้ มาถึงแบบเสียหาย (index ผิด และไฟล์หนึ่งปนกันจากการเขียนสามรอบ): คำเตือนนั้นเป็นจริงตามตัวอักษร พื้นที่ว่างของ volume เหล่านี้ไม่ได้อ่านจาก shadow copy (ที่นั่นมันเปลี่ยนไประหว่าง shadow copy หนึ่งกับอันถัดไปทั้งที่ไม่มีการเขียน ทดสอบกับ layout จำลอง) **system volume แบบ mirror** (C: mirror ไปยัง dynamic disk ลูกที่สอง): คัดลอก ปรับระบบผ่าน mirror และ Windows เปิดเองบน VM ใหม่ โดย `chkdsk C:` ไม่พบปัญหา Windows resync mirror ตอนเปิดครั้งแรกนั้น การทดสอบตัวเองของบันทึกการเขียนจะถาม Windows ว่าไฟล์ของมันอยู่ตรงไหนบนดิสก์ จึงใช้ได้เมื่อไฟล์นั้นอยู่บน volume แบบ mirror (สร้างแล้ว ยังไม่ได้รันใน lab) |
 
 **การปรับระบบตอน cutover** สำหรับ Linux จะประกอบ md และ LVM ก่อนหาระบบ (`mdadm --assemble --scan`,
 `vgchange -ay`) แก้ระบบผ่าน device ของ md หรือ LVM ทั้งสองฝั่งของ mirror จึงได้การแก้เดียวกัน แล้วหยุดชุดเหล่านั้น
@@ -765,7 +799,7 @@ dynamic disk ของ Windows หรือ pool ของ Storage Spaces จะ
 ของ Windows ที่เป็น *software mirror* (C: mirror บน dynamic disk สองลูก) จะถูกแก้ผ่าน mirror ทั้งสองฝั่งจึงได้ไดรเวอร์และ
 การแก้ registry เหมือนกัน ส่วนแต่ละฝั่งซึ่ง kernel แสดงเป็น partition จะถูกข้าม ถ้าประกอบ mirror ไม่ได้ record จะบอกพร้อมคำเตือน
 และจะแก้ทีละฝั่งเหมือนเดิม: ให้ตรวจ volume ใน Disk Management หลังเปิดครั้งแรก volume ข้อมูลไม่ถูกแตะโดยการปรับระบบ
-ไม่ว่าจะจัดวางแบบใด (รันใน lab เมื่อ 2026-12-06 กับ dynamic disk จริง: เมื่อมีเฉพาะ volume ข้อมูล การปรับระบบประกอบ
+ไม่ว่าจะจัดวางแบบใด (รันใน lab กับ dynamic disk จริง: เมื่อมีเฉพาะ volume ข้อมูล การปรับระบบประกอบ
 volume ทั้งห้าของดิสก์สามลูก บันทึกไว้ และไม่แก้อะไรบน volume เหล่านั้น เมื่อมี *system volume แบบ mirror* ด้วย
 การปรับระบบพบ Windows ผ่าน mirror แก้ไขที่นั่น และ VM ใหม่เปิด Windows เองโดย `chkdsk C:` ไม่พบปัญหา
 Windows จะ resync mirror ตอนเปิด VM ใหม่ครั้งแรก (C: ขนาด 40 GiB ใน lab ใช้เวลาเกือบหนึ่งชั่วโมง)
@@ -777,8 +811,9 @@ Windows จะ resync mirror ตอนเปิด VM ใหม่ครั้�
 
 ## 13. Domain controller และเครื่องฐานข้อมูล
 
-เนื้อหาในหัวข้อนี้ยังไม่เคยรันกับ domain controller, SQL Server หรือ Exchange จริง (หัวข้อ 10)
-เป็นสิ่งที่โค้ดทำ และทดสอบกับ registry hive และ file system ที่สร้างขึ้นเอง
+รันใน lab แล้ว: domain controller บน Windows Server 2022 พร้อม SQL Server Express (named instance) ทั้งแบบ agent และแบบอ่านผ่าน
+Hyper-V และ cutover โดยปิดต้นทางก่อน ส่วน Exchange, node ของ cluster และฐานข้อมูลบน Linux เป็นสิ่งที่โค้ดทำ ทดสอบกับ registry hive
+และ file system ที่สร้างขึ้นเองเท่านั้น (หัวข้อ 10)
 
 hcimig คัดลอกดิสก์ ไม่รู้จักแอปพลิเคชัน แต่มีเครื่องบางประเภทที่วิธีทำการคัดลอกครั้งสุดท้ายเป็นตัวตัดสินว่า
 แอปพลิเคชันจะสมบูรณ์หรือไม่ hcimig จึงมองหาเครื่องประเภทนั้น บอกสิ่งที่พบก่อน Cutover
@@ -847,7 +882,8 @@ audit record และรายงาน และถอนได้ (`arg=off`)
 
 **VM-GenerationID** Windows Server 2012 ขึ้นไปป้องกันตัวเองเมื่อแพลตฟอร์มให้ generation ID กับ VM และ ID นั้นเปลี่ยน
 (snapshot ที่ถูก restore หรือ clone): domain controller จะใช้ตัวตนใหม่สำหรับการเปลี่ยนแปลงของตัวเอง
-โครงการนี้ยังไม่ได้ตรวจว่า VM บน Sangfor HCI ได้รับอุปกรณ์นี้หรือไม่ กฎของ hcimig ไม่ได้พึ่งสิ่งนี้
+Sangfor HCI ไม่ให้อุปกรณ์นี้กับ VM ใหม่ (พบใน lab: ไม่มี `msDS-GenerationId` และไม่รู้จักอุปกรณ์ generation counter)
+domain controller ที่ถูกคัดลอกจึงไม่รู้ว่าตัวเองเป็นสำเนา กฎของ hcimig ไม่ได้พึ่งสิ่งนี้
 
 **ทางเลือกที่ใช้กันทั่วไป** และเป็นวิธีที่ Microsoft อธิบายไว้สำหรับการย้าย domain controller: ไม่ต้องย้ายเครื่อง
 สร้าง Windows VM ใหม่บนปลายทาง ทำให้เป็น domain controller ของ domain เดิม ปล่อยให้ replicate ย้าย operations master

@@ -222,7 +222,7 @@ function lastDialogButton(win) { const d = win.document.body.querySelectorAll('d
 function alertsOf(win) { return win.document.body.querySelectorAll('[role="alert"]').map((a) => a.textContent.replace(/\s+/g, ' ').trim().slice(0, 160)); }
 
 // Budgets: what one page may fetch in all, at any size, so that the whole
-// state cannot creep back (docs/api.md "What the console should change").
+// state cannot creep back (docs/api-reference.md, "Following progress at scale").
 // No single call above CALL_MAX except a deliberate export.
 const BUDGETS = [
   // Paging reads two pages of 100 rows. In the default order the first

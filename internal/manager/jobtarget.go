@@ -1,6 +1,6 @@
 package manager
 
-// Changing where a job goes after it was created (docs/api.md, "A job's
+// Changing where a job goes after it was created (docs/api-reference.md, "A job's
 // target"): until its cutover starts, with the checks of creation.
 
 import (
@@ -238,7 +238,7 @@ var errNoSuchJob = errors.New("no such job")
 // hJobTarget: PUT /api/jobs/{id}/target with a target.
 func (m *Manager) hJobTarget(w http.ResponseWriter, r *http.Request, id string) {
 	if r.Method != http.MethodPut {
-		fail(w, 405, errors.New("PUT"))
+		wrongMethod(w, "PUT")
 		return
 	}
 	var t Target
@@ -252,11 +252,7 @@ func (m *Manager) hJobTarget(w http.ResponseWriter, r *http.Request, id string) 
 	j, err := m.setTargetRemake(id, &t, acctOf(r), remake)
 	if err != nil {
 		m.auditResult(r, "job.target", id, err.Error(), trace.F{"target": &t, "remake": remake})
-		code := 400
-		if err == errNoSuchJob {
-			code = 404
-		}
-		fail(w, code, err)
+		fail(w, statusOf(err, 400), err) // 404 no such job, 403 outside the account's scope
 		return
 	}
 	m.mu.Lock()

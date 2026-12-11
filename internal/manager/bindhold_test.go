@@ -118,13 +118,37 @@ func TestPreflightNamesEncryptedVolumes(t *testing.T) {
 	}
 	vm := &inventory.Machine{Platform: "vmware", OS: "Microsoft Windows Server 2019", Firmware: "bios",
 		Disks: []inventory.Disk{{Name: "Hard disk 1", Size: 60 << 30, Boot: true, Bootable: true, Encrypted: "BitLocker, partition 2"}}}
-	if w := Preflight(vm); !has(w, "BitLocker volume (BitLocker, partition 2)") || !has(w, "manage-bde -off") || !has(w, "recovery key") {
+	if w := Preflight(vm); !has(w, "BitLocker volume (BitLocker, partition 2)") || !has(w, "asks for the recovery key at its first start on HCI: that is expected") || !has(w, "Have the recovery key at hand") || has(w, "manage-bde") || has(w, "off first") {
 		t.Fatalf("a VMware VM with BitLocker: %q", w)
+	}
+	// The lab, release 148: Windows refuses -RebootCount for a data volume.
+	if w := Preflight(vm); !has(w, "Suspend-BitLocker -MountPoint C: -RebootCount 0 for the system volume, plain Suspend-BitLocker -MountPoint D: for a data volume") || has(w, "for the data volumes too") {
+		t.Fatalf("the suspend command: %q", w)
+	}
+	if w := Preflight(vm); !has(w, "To start without the prompt, suspend BitLocker on the source before the final copy") || !has(w, "migrate it through the agent inside Windows") || has(w, "suspended on it") {
+		t.Fatalf("a locked BitLocker volume: the options are not said: %q", w)
+	}
+	// Suspended on the source: Windows starts without the key (seen on a
+	// lab run, 2026-12-11).
+	susp := &inventory.Machine{Platform: "hyperv", OS: "Microsoft Windows Server 2022", Firmware: "uefi",
+		Disks: []inventory.Disk{{Name: "Hard disk 0:0", Size: 60 << 30, Boot: true, Bootable: true, Encrypted: "BitLocker suspended, partition 3"}}}
+	if w := Preflight(susp); !has(w, "BitLocker is suspended on it: Windows starts without asking for the key; run Resume-BitLocker on the new VM afterwards (a volume whose key is kept by a TPM needs the new VM's TPM 2.0)") || has(w, "recovery key") || has(w, "it needs the new VM's TPM") {
+		t.Fatalf("a suspended BitLocker volume: %q", w)
+	}
+	if s := notAdaptedText("bitlocker"); !strings.Contains(s, "unless BitLocker was suspended on the source before the final copy") || strings.Contains(s, "manage-bde") {
+		t.Fatalf("the record's line of a BitLocker system that was not adapted: %q", s)
 	}
 	agent := &inventory.Machine{Platform: "windows", OS: "Windows Server 2019", Firmware: "bios",
 		Disks: []inventory.Disk{{Name: "PhysicalDrive0", Size: 60 << 30, Boot: true, Bootable: true, Encrypted: "BitLocker, partition 2"}}}
-	if w := Preflight(agent); !has(w, "has not been established") {
+	if w := Preflight(agent); !has(w, "Windows hands the agent the volume decrypted: the copy on HCI is not encrypted") || !has(w, "TPM 2.0 on the new VM") || has(w, "manage-bde") || has(w, "off first") {
 		t.Fatalf("a Windows agent with BitLocker: %q", w)
+	}
+	// The boot image reads the disks as they are: copied encrypted, as
+	// through a platform.
+	img := &inventory.Machine{Platform: "windows", BootImage: true, OS: "Windows Server 2019", Firmware: "bios",
+		Disks: []inventory.Disk{{Name: "sda", Size: 60 << 30, Boot: true, Bootable: true, Encrypted: "BitLocker, partition 2"}}}
+	if w := Preflight(img); !has(w, "copied as it is, still encrypted") || has(w, "decrypted") {
+		t.Fatalf("a Windows machine on the boot image with BitLocker: %q", w)
 	}
 	lin := &inventory.Machine{Platform: "linux", OS: "Ubuntu 22.04", Firmware: "bios",
 		Disks: []inventory.Disk{{Name: "sda", Size: 60 << 30, Boot: true, Bootable: true, Encrypted: "LUKS, partition 3"}}}

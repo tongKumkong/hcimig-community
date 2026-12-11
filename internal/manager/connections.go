@@ -64,7 +64,10 @@ type Connection struct {
 	// manager, without anybody adding them a second time.
 	Local    []CollectorVM `json:"local_vms,omitempty"`
 	checking bool
-	password string
+	// hostCheckWhen: the time (the host's clock) of the last check report
+	// taken from this connection's Hyper-V host (nodeChecks).
+	hostCheckWhen time.Time
+	password      string
 	// fresh: a sign-in a person is entering now (not yet kept): always
 	// tried, whatever was noted for the one held before (signin.go).
 	fresh bool
@@ -120,7 +123,7 @@ func (m *Manager) connView() []map[string]interface{} {
 // check lines and the VMs it reads, with their errors). m.mu held.
 func (m *Manager) connViewOf(c *Connection) map[string]interface{} {
 	{
-		var vms []map[string]interface{}
+		vms := []map[string]interface{}{} // [] when none, not null
 		conns.mu.Lock()
 		for _, ch := range conns.children {
 			if ch.conn == c.Name {
@@ -175,7 +178,7 @@ func (m *Manager) hConnections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodPost {
-		fail(w, 405, errors.New("POST"))
+		wrongMethod(w, "GET or POST")
 		return
 	}
 	var in struct {
@@ -508,8 +511,16 @@ func (m *Manager) hConnection(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
+	case len(parts) == 1:
+		wrongMethod(w, "GET or DELETE")
+	case parts[1] == "options" && c.Kind != "hci", parts[1] == "places" && !collectorKind(c.Kind):
+		fail(w, 400, fmt.Errorf("a %s connection has no %s", c.Kind, parts[1]))
+	case parts[1] == "options" || parts[1] == "vms" || parts[1] == "tree" || parts[1] == "places":
+		wrongMethod(w, "GET")
+	case parts[1] == "attach" || parts[1] == "detach":
+		wrongMethod(w, "POST")
 	default:
-		fail(w, 400, errors.New("unknown connection request"))
+		noSuchCall(w, r, "a connection has vms, tree, places, options, check, collector, certificate, scp, attach and detach")
 	}
 }
 
