@@ -18,7 +18,8 @@ import (
 // marked failed, and the job made right after called it whole). The agent
 // now looks again from time to time while no copy runs, and sends the
 // inventory with its next poll when anything in it differs from what the
-// manager has.
+// manager has. A reader of a VM through its platform does the same
+// (platformReader).
 //
 // How often: every invEvery, and never more than one part in twenty of the
 // time spent looking, so a machine on which the look is slow (many disks,
@@ -30,6 +31,39 @@ type invWatch struct {
 	mu   sync.Mutex
 	next time.Time
 	sent []byte // the inventory the manager has, as JSON
+	// asked: the manager asked for a look now (it makes a job for this
+	// machine): the next poll carries the inventory, changed or not.
+	asked bool
+	// refused: the last copy was refused for its disks (the source's disks
+	// are not the ones the earlier copies read). Every look is sent,
+	// changed or not, until the next copy starts: the manager tells the
+	// job "copy again: the disks fit now" from a look, and a disk added
+	// and removed again between two looks is otherwise no change at all
+	// (the lab, 2026-12-11).
+	refused bool
+}
+
+// diskSetRefused: a copy was just refused for its disks. The set seen now
+// goes to the manager with the next poll, and every later look too, until
+// the next copy starts (copyStarts).
+func (w *invWatch) diskSetRefused() {
+	w.mu.Lock()
+	w.asked, w.refused, w.next = true, true, time.Time{}
+	w.mu.Unlock()
+}
+
+// copyStarts: a copy was ordered; looks are sent only when changed again.
+func (w *invWatch) copyStarts() {
+	w.mu.Lock()
+	w.refused = false
+	w.mu.Unlock()
+}
+
+// now: the manager asked for a look at once.
+func (w *invWatch) now() {
+	w.mu.Lock()
+	w.asked, w.next = true, time.Time{}
+	w.mu.Unlock()
 }
 
 var invEvery = 5 * time.Minute
@@ -46,7 +80,8 @@ func (w *invWatch) registered(m *inventory.Machine, now time.Time) {
 // not what the manager has (and its JSON, for delivered); nil otherwise.
 func (w *invWatch) due(now time.Time) (*inventory.Machine, []byte) {
 	w.mu.Lock()
-	wait := w.sent == nil || now.Before(w.next)
+	wait := w.sent == nil || now.Before(w.next) && !w.asked
+	asked := w.asked || w.refused
 	w.mu.Unlock()
 	if wait || (w.idle != nil && !w.idle()) {
 		return nil, nil
@@ -61,11 +96,12 @@ func (w *invWatch) due(now time.Time) (*inventory.Machine, []byte) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.next = now.Add(pause)
+	w.asked = false
 	if err != nil || m == nil {
 		return nil, nil // the next look says it; the manager keeps what it has
 	}
 	b, err := json.Marshal(m)
-	if err != nil || bytes.Equal(b, w.sent) {
+	if err != nil || bytes.Equal(b, w.sent) && !asked {
 		return nil, nil
 	}
 	return m, b
@@ -83,4 +119,14 @@ func (w *invWatch) delivered(b []byte) {
 // not started by a collector).
 func ownDisks(a *agentFlags) bool {
 	return a.via == "" && a.vsphere == "" && a.nutanix == "" && a.scp == "" && !a.hyperv && len(a.images) == 0
+}
+
+// platformReader: this reader reads a VM through its platform (vSphere,
+// Hyper-V, Nutanix, SCP), by hand or started by a collector. Its look is a
+// read of the VM's configuration over the platform's API. It used to be
+// taken once, when the reader started: a disk added to the VM later was not
+// known when the job was made, the new VM got too few disks, and adding the
+// machine again read the same old record (the lab, 2026-12-10).
+func platformReader(a *agentFlags) bool {
+	return a.vsphere != "" || a.nutanix != "" || a.scp != "" || a.hyperv
 }

@@ -81,7 +81,10 @@ func TestAgentShutsItsComputerDownQuickly(t *testing.T) {
 // or not at all.
 func TestDisconnectNeverHitsTheReadersOwnComputer(t *testing.T) {
 	called := false
-	vm := &passSource{name: "vm", platform: "hyperv", disconnect: func() (string, error) { called = true; return "disconnected: a was on \"s\"", nil }}
+	vm := &passSource{name: "vm", platform: "hyperv", disconnect: func() (string, []manager.NetCard, error) {
+		called = true
+		return "disconnected: a was on \"s\"", nil, nil
+	}}
 	if offIn, err := disconnectSource(vm, manager.Command{Job: "j", Pass: 1}); err != nil || !called || offIn != 0 {
 		t.Fatalf("the platform's call was not used: err=%v called=%v in=%v", err, called, offIn)
 	}

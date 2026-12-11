@@ -37,7 +37,7 @@ not even in a download), the admin token, a job's token (`GET /api/jobs/{id}` an
 
 ## 2. What leaves the manager
 
-The manager calls out to nothing on the internet. It talks to:
+The manager calls out to nothing on the internet by itself. It talks to:
 
 - **Source platforms** (vCenter / ESXi, Nutanix Prism, Hyper-V through a
   node on the host): sign-in, inventory, snapshots of the VM being copied
@@ -54,6 +54,9 @@ The manager calls out to nothing on the internet. It talks to:
   for a copy the job's token so sender and receiver can meet at the
   relay. A node proves itself with its own secret.
 - **The console and the CLI**: the API over TLS on the admin listener.
+- **Addresses an admin set** (section 9): a chat webhook or an SMTP relay for
+  notifications, and the customer's own automation for cutover hooks.
+  Nothing is called until an admin sets one.
 
 A **backup** (`GET /api/backup`) is the state (job tokens, node secrets,
 account hashes) and the archive; the admin token is left out unless
@@ -331,3 +334,66 @@ Every CSV the manager or the CLI writes prefixes a cell that starts with
 `=`, `+`, `-`, `@`, a tab or a carriage return with `'`, so that a
 spreadsheet does not run it as a formula. PowerShell literals hcimig
 builds double every kind of single quote (`'` and U+2018 to U+201B).
+
+## 9. Notifications and cutover hooks: calls to addresses an admin set
+
+Two features make the manager call an address that is not a platform or a node: notifications (a chat
+webhook, an SMTP relay) and cutover hooks (the customer's own automation). Neither calls anything
+until an admin sets it. What they are and how to use them: docs/operations.md §8.11 and §8.12; the
+calls and documents: docs/api.md, "Notifications and cutover hooks".
+
+**Why a hook is an HTTPS call and never a script.** A script set in the console would run on the
+manager, as the manager: with every platform password in memory, the new VMs' key and the whole
+state within reach, and with whatever the manager's network can reach. Whoever can set a hook could
+then run any command there, and a mistake in a script could stop the manager in the middle of a
+cutover. A call keeps the two apart: the automation runs where it already runs, with its own rights
+and its own record, and hcimig hands it only a document about one machine.
+
+**Who may set them.** Admins only (the admin token, the console's password session, an account with
+the role admin). An operator cannot read or change them, not for a wave or a machine in its scope
+either: a hook sends machine names and addresses to an address somebody typed, and can stop a
+cutover. Every change and every test is in the audit record, without the address or the secret.
+
+**What is sent.**
+
+- A notification: the manager's id and name, machine names and job ids, the wave, the cause in words,
+  one line of the machine's state, the name of the collector, connection or destination the cause is
+  about, and a link to the console (the manager's own address). No machine address, no MAC address,
+  no credential.
+- A hook: the same, and the source's addresses and MAC addresses, its platform kind and operating
+  system, what the cutover does to the source, the new VM's id, name and MAC addresses and the
+  destination's name. This is what a DNS or load-balancer change needs; send it only to your own
+  automation.
+
+**How the call is protected.**
+
+- HTTPS only; an address with a user or password in it is refused. The certificate is checked
+  against the system's authorities, or against a pinned SHA-256 fingerprint when one is set (for an
+  internal server with a private certificate). There is no setting that skips the check.
+- A redirect is not followed, so a hook cannot be sent on to another host.
+- With a shared secret, the body is signed: `X-Hcimig-Signature: sha256=<HMAC-SHA256(secret, body)>`.
+  The receiver should check it and should not act on an unsigned call. The signature covers the body
+  only; a receiver that must refuse replays can use the `time` field and `X-Hcimig-Delivery`.
+- Every call has a time limit (a notification 15 s, a hook 30 s unless set, 120 s at most), and only
+  the first 300 characters of the first line of an answer are kept, passed through the same masking
+  as the logs.
+- Email: STARTTLS (the default) is refused when the relay does not offer it, and a user and password
+  are never sent over a connection that is not encrypted. `none` is for a relay inside the network
+  that takes mail without a sign-in.
+
+**Where the secrets are.** A webhook address (chat tools put the token in it), a shared secret and an
+SMTP password are kept with the platform sign-ins: `signins.json`, AES-256-GCM, section 1. They are in
+a backup only when sign-ins are (section 2). With "Keep sign-ins" off they live in memory and are
+entered again after a restart; a gate hook whose address is gone stops the cutover rather than letting
+it pass. They are never in an API answer, in the state file, in the audit record or in a log: answers
+and records carry the host and the last four characters of the path.
+
+**What a hook can and cannot do to a migration.** A gate hook can stop a cutover from starting, and
+can keep a new VM from being started; it cannot make hcimig do anything else, and its answer is only
+recorded, never interpreted beyond its HTTP status. A hook that is down therefore stops cutovers
+(unless set to "on no answer: go on"): treat the hook's server as part of the cutover. An admin can
+always start a held new VM without the hook; the record says who did.
+
+**Limits against a flood.** Notifications are gathered (30 s), limited per destination (30 an hour)
+and sent from a line of at most 5000 events, outside the manager's lock: a destination that hangs
+delays only its own messages. At most 20 destinations.

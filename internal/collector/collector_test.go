@@ -17,6 +17,7 @@ type fakeProc struct {
 	stopped chan struct{}
 	once    sync.Once
 	last    string
+	tail    []string
 	hold    bool // told to stop, it ends only when the test lets it (a reader that cleans up first)
 }
 
@@ -30,6 +31,7 @@ func (p *fakeProc) Stop() {
 	})
 }
 func (p *fakeProc) LastLine() string { return p.last }
+func (p *fakeProc) Tail() []string   { return p.tail }
 
 type fakeStarter struct {
 	mu    sync.Mutex
@@ -38,6 +40,10 @@ type fakeStarter struct {
 	times []time.Time
 	fail  bool
 	hold  bool
+	// last, when set, is the last line of every reader started from now on,
+	// and such a reader ends by itself at once (a sign-in that fails).
+	last string
+	tail []string // the last lines of such a reader
 }
 
 func (f *fakeStarter) start(c ChildSpec) (Proc, error) {
@@ -49,6 +55,10 @@ func (f *fakeStarter) start(c ChildSpec) (Proc, error) {
 		return nil, errors.New("exec format error")
 	}
 	p := &fakeProc{exit: make(chan error, 1), stopped: make(chan struct{}), last: "vSphere https://vc: login failed", hold: f.hold}
+	if f.last != "" {
+		p.last, p.tail = f.last, f.tail
+		p.exit <- errors.New("exit status 1")
+	}
 	f.procs = append(f.procs, p)
 	return p, nil
 }
@@ -82,7 +92,8 @@ func newSup(t *testing.T, fs *fakeStarter) (*Supervisor, *syncBuf, *trace.Logger
 	mirror := &syncBuf{b: &bytes.Buffer{}}
 	tl := trace.New(trace.Options{Node: "hcimig-collector-ab12", Role: "collector", Stderr: mirror})
 	s := &Supervisor{Exe: "/usr/bin/hcimig", Manager: "https://mgr:8443#sha256=ab", Enroll: "enroll-secret-xyz", Self: "hcimig-collector-ab12",
-		Start: fs.start, Trace: tl, BackoffMin: 10 * time.Millisecond, BackoffMax: 40 * time.Millisecond, StableAfter: time.Hour}
+		Start: fs.start, Trace: tl, BackoffMin: 10 * time.Millisecond, BackoffMax: 40 * time.Millisecond, StableAfter: time.Hour,
+		RefusedHold: 300 * time.Millisecond, RefusedProbe: 5 * time.Millisecond, HoldPoll: 2 * time.Millisecond}
 	return s, mirror, tl
 }
 

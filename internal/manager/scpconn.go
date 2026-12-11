@@ -64,6 +64,8 @@ type scpCache struct {
 	mu    sync.Mutex
 	conns map[string]*scpConnCache
 	busy  map[string]chan struct{} // a read under way, by key
+	// auto: one pass of scpauto.go at a time per connection.
+	auto map[string]*sync.Mutex
 }
 
 func (s *scpCache) entry(conn string) *scpConnCache {
@@ -437,6 +439,9 @@ type scpPoolView struct {
 	// SCPDests: the SCP destinations of this pool (Destination driver
 	// "scp", parameters connection and pool).
 	SCPDests []string `json:"scp_destinations,omitempty"`
+	// RouteRemoved: a person removed an SCP destination of this pool: the
+	// manager makes none by itself here again (scpauto.go).
+	RouteRemoved bool `json:"route_removed,omitempty"`
 }
 
 // Destinations a VM for the pool can be made by, the route's.
@@ -503,6 +508,7 @@ func (m *Manager) scpPoolState(c *Connection, inv *scpInv, p scp.Pool) scpPoolVi
 		}
 	}
 	sort.Strings(v.SCPDests)
+	v.RouteRemoved = c.routeRemoved(p.ID)
 	var hc *Connection
 	if name := c.PoolLinks[p.ID]; name != "" {
 		if x := m.Conns[name]; x != nil && x.Kind == "hci" {
@@ -644,7 +650,7 @@ func (scpKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interface
 		for _, d := range v.Disks {
 			bytes += d.SizeMB << 20
 		}
-		o := &Origin{Cluster: v.PoolName, Host: v.HostName, Folder: v.GroupName}
+		o := &Origin{Cluster: v.PoolName, Host: v.HostName, Folder: v.GroupName, Notes: clipRunes(v.Description, notesMax)}
 		if v.StorageName != "" {
 			o.Datastores = []string{v.StorageName}
 		}
@@ -811,6 +817,15 @@ func (m *Manager) hSCP(w http.ResponseWriter, r *http.Request, c *Connection, su
 		if inv == nil {
 			fail(w, 502, err)
 			return
+		}
+		// The pools made ready through SCP by themselves (scpauto.go): at
+		// the first read after the connection was added, and on "List
+		// again"; the list below then shows them ready.
+		m.mu.Lock()
+		ar := c.AutoRoute
+		m.mu.Unlock()
+		if err == nil && (ar == "new" || (ar != "" && age == 0)) {
+			m.scpAutoRoutes(c.Name, age != 0)
 		}
 		m.mu.Lock()
 		pools := []scpPoolView{}

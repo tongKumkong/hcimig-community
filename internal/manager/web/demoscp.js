@@ -27,7 +27,13 @@
     if (locked) pools.push({ id: 'az-' + (pools.length + 1), name: 'Pool-C', type: 'hci', hci: locked, address: addr(pools.length) });
     if (spare) pools.push({ id: 'az-' + (pools.length + 1), name: 'Pool-D', type: 'hci', hci: spare, address: addr(pools.length) });
     pools.push({ id: 'az-' + (pools.length + 1), name: 'Pool-E', type: 'hci', hci: '', address: '192.0.2.25' });
+    // No HCI sign-in and one network to copy on: the manager made its SCP
+    // destination by itself (scpauto.go). Pool-D has no network to copy
+    // on, the others two (routeNets).
+    var poolF = { id: 'az-' + (pools.length + 1), name: 'Pool-F', type: 'hci', hci: '', address: '192.0.2.26' };
+    pools.push(poolF);
     pools.push({ id: 'az-' + (pools.length + 1), name: 'vCenter pool', type: 'vmware', hci: '', address: '' });
+    if (!this.dests['scp-pool-f']) this.dests['scp-pool-f'] = { name: 'scp-pool-f', driver: 'scp', params: { connection: 'scp-demo', pool: poolF.id, pool_name: 'Pool-F', network: 'dvs-copy', network_name: 'migration-copy', auto: '1' } };
     var readyIds = pools.filter(function (p) { return p.type === 'hci' && p.hci && ready.indexOf(p.hci) >= 0; }).map(function (p) { return p.id; });
     var tenants = [];
     for (var i = 0; i < 89; i++) {
@@ -65,6 +71,7 @@
     // it ready when the HCI route is not.
     var sd = Object.keys(this.dests).filter(function (k) { var d = self.dests[k]; return d.driver === 'scp' && (d.params || {}).connection === cn && (d.params || {}).pool === p.id; }).sort();
     if (sd.length) v.scp_destinations = sd;
+    if ((S.removed || {})[p.id]) v.route_removed = true;
     var viaSCP = function () {
       if (!sd.length) { v.text += ', or add an SCP destination for this pool: VMs are then made through SCP'; return v; }
       v.state = 'ready'; v.target = true; v.route = 'scp';
@@ -133,6 +140,16 @@
     if (m.folder && !(lc(o.folder) === lc(m.folder) || lc(o.folder).indexOf(lc(m.folder) + '/') === 0)) return false;
     if (m.network && !(o.networks || []).some(function (n) { return lc(n) === lc(m.network); })) return false;
     if (m.name && !glob(m.name, name)) return false;
+    // A tag (category=name, or a name alone) and a custom attribute
+    // (name=value, or a name alone), as the manager matches them.
+    var pair = function (want, have, keyOnly) {
+      var i = have.indexOf('='), hk = i >= 0 ? have.slice(0, i) : (keyOnly ? have : ''), hv = i >= 0 ? have.slice(i + 1) : (keyOnly ? '' : have);
+      var w = want.indexOf('=');
+      if (w < 0) return glob(want.trim(), keyOnly ? hk : hv);
+      return glob(want.slice(0, w).trim(), hk) && glob(want.slice(w + 1).trim(), hv);
+    };
+    if (m.tag && !(o.tags || []).some(function (x) { return pair(m.tag, x, false); })) return false;
+    if (m.attribute && !Object.keys(o.attributes || {}).some(function (k) { return pair(m.attribute, k + '=' + o.attributes[k], true); })) return false;
     return true;
   }
   W.realDests = function () { var self = this; return Object.keys(this.dests).filter(function (k) { return self.dests[k].driver !== 'manual'; }).sort(); };
@@ -274,11 +291,25 @@
     return JSON.parse(JSON.stringify(op));
   };
 
+  // routeNets: the admin project's networks to copy on in a pool.
+  function routeNets(rp) {
+    if (rp.name === 'Pool-D') return [];
+    if (rp.name === 'Pool-F') return [{ id: 'dvs-copy', name: 'migration-copy' }];
+    return [{ id: 'dvs-copy', name: 'migration-copy' }, { id: 'dvs-mgmt', name: 'management' }];
+  }
+
   // ------------------------------------------------------------ routing
   var baseHandle = W.handle;
   W.handle = function (path, o) {
     var url = path.split('?'), p = url[0], q = {}, method = o.method || 'GET', body = o.body || {}, m;
     if (typeof body === 'string') { try { body = JSON.parse(body); } catch (e) { body = {}; } }
+    // An SCP destination removed by a person: its pool is not set up by itself again (route_removed).
+    if (this.auth.signedIn && method === 'DELETE' && (m = /^\/api\/destinations\/([^/]+)$/.exec(p))) {
+      var rd = this.dests[decodeURIComponent(m[1])], rdp = (rd && rd.params) || {};
+      var out = baseHandle.call(this, path, o);
+      if (rd && rd.driver === 'scp' && this.scp && this.scp[rdp.connection] && !this.dests[rd.name]) (this.scp[rdp.connection].removed = this.scp[rdp.connection].removed || {})[rdp.pool] = true;
+      return out;
+    }
     // handover in act is an operation (round 5): 202 at once, then its progress.
     if (this.auth.signedIn && p === '/api/machines/act' && method === 'POST' && body.action === 'handover') return this.handoverOp(baseHandle.call(this, path, o));
     if (this.auth.signedIn && (m = /^\/api\/machines\/act\/([^/]+)$/.exec(p)) && method === 'GET') {
@@ -316,6 +347,9 @@
       if (!this.scp || !this.scp[nm]) {
         var keep = this.scp; this.scp = null; this.scpSeed();
         var made = this.scp['scp-demo']; delete this.conns['scp-demo'];
+        // As the manager at the add: the pool with one network to copy on is set up by itself (here when the demo had no SCP yet).
+        var fd = this.dests['scp-pool-f'];
+        if (fd && fd.params.connection === 'scp-demo' && !(keep && keep['scp-demo'])) fd.params.connection = nm;
         this.scp = keep || {}; this.scp[nm] = made;
       }
       this.conns[nm] = Object.assign(had || {}, { name: nm, kind: 'scp', url: u, user: body.access_key || body.user, auth: body.access_key ? 'keys' : 'password', about: 'Sangfor SCP 6.12.0', unlocked: true, sources: [], thumbprint: body.thumbprint || 'sha256:4a:1f:…' });
@@ -346,7 +380,7 @@
         if (rp.type !== 'hci') throw fail('resource pool ' + rp.name + ' is a ' + rp.type + ' pool: VMs are made only in HCI pools');
         var ch = { pool: rp.id, pool_name: rp.name, datastores: [{ id: 'ds-' + rp.id, name: 'VirtualDatastore1', free_mb: 7340032, type: 'vs', virtual: true,
           policies: [{ id: 'pol-2r', name: '2_replica', replica: 'rep2', default: true }, { id: 'pol-2rhp', name: '2_replica_high_performance', replica: 'rep2' }] }, { id: 'lun-' + rp.id, name: 'SAN-LUN01', free_mb: 9437184, type: 'iscsi', virtual: false }],
-          networks: [{ id: 'dvs-copy', name: 'migration-copy' }, { id: 'dvs-mgmt', name: 'management' }], groups: [{ id: 'grp-mig', name: 'hcimig' }], destinations: [],
+          networks: routeNets(rp), groups: [{ id: 'grp-mig', name: 'hcimig' }], destinations: [],
           images: (S.isoImages || [{ id: 'img-byhand', name: 'hcimig-boot-by-hand' }]).slice(), image_now: 'hcimig-site-1a2b3c4d5e' };
         if (method === 'GET') return ch;
         var net = ch.networks.filter(function (x) { return x.id === body.network || lc(x.name) === lc(body.network || ''); })[0];

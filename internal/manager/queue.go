@@ -189,7 +189,11 @@ func (m *Manager) gatesOf(j *Job, src *Node) []string {
 // ended meanwhile): readers look at the state.
 type runIdx map[string][]*Job
 
-func running(j *Job) bool { return j.State == "syncing" || j.State == "cutover" }
+// A machine whose copy is over and whose new VM waits for its application
+// group (Job.GroupWait) reads nothing any more: it holds no turn.
+func running(j *Job) bool {
+	return (j.State == "syncing" || j.State == "cutover") && j.GroupWait == nil
+}
 
 func (m *Manager) buildRunIdx() runIdx {
 	idx := runIdx{}
@@ -293,7 +297,7 @@ func (m *Manager) queueIfBusy(j *Job, src *Node) bool {
 	limit := m.gateLimit(key)
 	if j.QueuedAt == nil {
 		now := time.Now()
-		j.QueuedAt = &now
+		j.QueuedAt, j.WaitFrom = &now, nil
 		auto := gateKind(key) == gateStore || gateKind(key) == gateSite || gateKind(key) == gateHost && m.paceAuto()
 		how := map[bool]string{true: "as far as the manager has found (it tries one more from time to time)", false: "(the number set in Settings)"}[auto]
 		var msg string
@@ -347,6 +351,9 @@ func (m *Manager) queueTick() {
 			continue
 		}
 		since := *j.QueuedAt
+		if j.WaitFrom != nil {
+			since = *j.WaitFrom // a paused copy: only its waiting counts
+		}
 		if err := m.startPass(j, false); err != nil {
 			// The source or the new VM is not there any more: the turn is
 			// given up; a schedule tries again at its next time.
@@ -359,7 +366,8 @@ func (m *Manager) queueTick() {
 			continue
 		}
 		if j.QueuedAt == nil {
-			j.logStep(trace.Info, "copy.wait-turn", trace.PhOK, fmt.Sprintf("its turn came after %s: the copy starts", time.Since(since).Round(time.Second)), nil)
+			j.WaitFrom = nil
+			j.logStep(trace.Info, "copy.wait-turn", trace.PhOK, fmt.Sprintf("its turn came after %s: the copy starts", m.now().Sub(since).Round(time.Second)), nil)
 			continue
 		}
 		if _, ok := lines[j.queueKey]; !ok {

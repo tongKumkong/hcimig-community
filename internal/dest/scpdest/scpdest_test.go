@@ -760,3 +760,20 @@ func TestSCPRouteNICModelAtTheSwitch(t *testing.T) {
 		t.Fatalf("refused: %q %q", vm2.NICModel, vm2.NICNote)
 	}
 }
+
+// A source with a TPM: the VM made through SCP has one (tpm_enabled 1);
+// any other is made as before (0).
+func TestSCPRouteTPM(t *testing.T) {
+	d, f := newDriver(t, nil)
+	for _, tpm := range []bool{true, false} {
+		spec := &dest.VMSpec{Name: map[bool]string{true: "hcimig-tpm-on", false: "hcimig-tpm-off"}[tpm], CPUs: 2, MemoryMB: 4096, Firmware: "uefi",
+			DiskMB: []int64{40960}, DiskBus: "virtio", OS: "Microsoft Windows 11 Pro", NICs: []dest.NICSpec{{Model: "virtio", Connect: true}}, TPM: tpm}
+		vm, err := d.Create(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := f.Record(vm.ID)["_tpm"]; got != map[bool]float64{true: 1, false: 0}[tpm] {
+			t.Errorf("TPM %v: tpm_enabled sent %v", tpm, got)
+		}
+	}
+}

@@ -29,6 +29,9 @@ export HCIMIG_GUEST_HOSTNAME=$(jq -r '.hostname // empty' "$guest" 2>/dev/null)
 export HCIMIG_GUEST_OS=$(jq -r '.os // empty' "$guest" 2>/dev/null)
 export HCIMIG_BOOT_IMAGE=1
 export HCIMIG_GUEST_PLATFORM=$(jq -r '.platform // empty' "$guest" 2>/dev/null)
+# What that system is used for (a domain controller, a database server):
+# the facts as probe-guest read them; the agent judges them.
+export HCIMIG_GUEST_LOOK=$(jq -c '.look // empty' "$guest" 2>/dev/null)
 if [ -z "$name" ] && [ -n "$HCIMIG_GUEST_HOSTNAME" ]; then
   args+=(--name "$HCIMIG_GUEST_HOSTNAME")
   echo "source: this machine's system is \"$HCIMIG_GUEST_HOSTNAME\" (${HCIMIG_GUEST_OS:-unknown system})"

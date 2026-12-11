@@ -135,7 +135,7 @@ func New(o Options) *Logger {
 	}
 	c := &core{o: o, stderr: o.Stderr, urgent: make(chan struct{}, 1), wake: make(chan struct{}, 1), dropCount: map[string]int{}}
 	if c.stderr == nil {
-		c.stderr = os.Stderr
+		c.stderr = &stuckGuard{w: os.Stderr}
 	}
 	c.wcond = sync.NewCond(&c.wmu)
 	c.stream = newStream()
@@ -628,7 +628,7 @@ func (l *Logger) CloseSpool() string {
 	l.c.flushText(time.Now().Add(2 * time.Second))
 	l.c.emu.Lock()
 	if l.c.text != nil {
-		l.c.text.Close() // removed with the spool: no more lines in it
+		l.c.text.Shut() // removed with the spool: no more lines in it, not even one on its way
 		l.c.text = nil
 	}
 	l.c.emu.Unlock()

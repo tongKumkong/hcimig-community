@@ -67,8 +67,11 @@ func (vsphereKind) check(m *Manager, c *Connection, deep bool, o checkOpts) *com
 	if c.password == "" {
 		return noPassword("vsphere", c.Name)
 	}
+	m.mu.Lock()
+	floor := m.spaceFloor() // the free space kept on a source datastore (spacefloor.go)
+	m.mu.Unlock()
 	r := vmware.Probe(vmware.Config{URL: c.URL, User: c.User, Password: c.password, Thumbprint: c.Thumbprint, Logf: m.logf, Trace: m.tr},
-		vmware.ProbeOptions{Target: c.Name, Deep: deep, VM: o.VM})
+		vmware.ProbeOptions{Target: c.Name, Deep: deep, VM: o.VM, Space: floor})
 	// A collector at the site reads the VMs: it must reach the server too.
 	m.mu.Lock()
 	col, n := m.collectorOf(c)
@@ -901,6 +904,10 @@ func (m *Manager) removeDestination(name string) (*Destination, error) {
 		return nil, fmt.Errorf("destination %s is still in use: %s. Then remove it", name, why)
 	}
 	delete(m.Dests, name)
+	if d.Driver == "scp" {
+		// Removed by a person: not made again by itself (scpauto.go).
+		m.noteRouteRemoved(d.Params["connection"], d.Params["pool"])
+	}
 	m.save()
 	return d, nil
 }

@@ -51,9 +51,9 @@ English: [README.md](README.md) · เริ่มใช้งาน: [docs/quic
 | **เครื่องใดก็ได้ที่ปิดอยู่** (Windows และ Linux รุ่นเก่า, appliance, เครื่อง physical) | boot จาก ISO ในโหมด SOURCE หรือส่งไฟล์ disk image | ไม่มี | Windows Server 2003 R2, CentOS 3.9 / 4.8 / 5.4, Ubuntu, Fedora, openSUSE |
 | **VM บน VMware vSphere** (vCenter หรือ ESXi) | agentless: snapshot, อ่านผ่าน HTTPS, changed-block tracking | ไม่มี | ESXi 6.5 และ vCenter 6.7 |
 | **VMware site ที่ link ช้าหรืออยู่ไกล** | collector VM ขนาดเล็กที่ site นั้นเป็นผู้อ่าน | ไม่มี | ผ่าน vCenter 6.7 |
-| **VM บน Microsoft Hyper-V** | agentless: service บน Hyper-V host, checkpoint, ตัวอ่าน VHDX/VHD ในตัว | ไม่มี | host Windows Server 2022 หนึ่งเครื่อง: guest Windows Server 2022 และ Linux ที่เปิดอยู่ ทั้ง generation 1 และ 2 พร้อมการติดตามการเปลี่ยนแปลง |
+| **VM บน Microsoft Hyper-V** | agentless: service บน Hyper-V host, checkpoint, ตัวอ่าน VHDX/VHD ในตัว | ไม่มี | host Windows Server 2022 หนึ่งเครื่อง: guest Windows Server 2022 และ Linux ที่เปิดอยู่ ทั้ง generation 1 และ 2 พร้อมการติดตามการเปลี่ยนแปลง และการปิดเครื่องต้นทางหรือนำออกจากเครือข่ายก่อนการคัดลอกรอบสุดท้าย |
 | **VM บน Nutanix AHV** | agentless ผ่าน Prism Element | ไม่มี | cluster จริง 1 แห่ง (AOS 7.3): VM Windows Server 2022 ที่เปิดอยู่ พร้อมการติดตามการเปลี่ยนแปลง |
-| **VM บน Sangfor HCI / SCP ที่กำลังทำงาน** (SCP และ HCI 6.11.3 ขึ้นไป) | agentless ผ่าน backup interface ของ platform | ไม่มี | SCP 6.12 |
+| **VM บน Sangfor HCI / SCP ที่กำลังทำงาน** (SCP และ HCI 6.11.3 ขึ้นไป) | agentless ผ่าน backup interface ของ platform | ไม่มี | SCP 6.12: VM ของ SCP ที่เปิดอยู่เป็นต้นทาง และการปิดเครื่องต้นทางหรือนำออกจากเครือข่ายก่อนการคัดลอกรอบสุดท้าย |
 | **VM บน Sangfor HCI ที่ปิดอยู่** (HCI อย่างเดียว) | manager start VM จาก boot image แล้วคืนค่าเดิมให้ | ไม่มี | *Untested* บน HCI จริง |
 
 ## ย้ายไปที่ไหนได้บ้าง
@@ -81,6 +81,9 @@ English: [README.md](README.md) · เริ่มใช้งาน: [docs/quic
 **Cutover**
 
 - กดครั้งเดียว หรือ **ตั้งวันและเวลาล่วงหน้า** มี wave และ cutover window สำหรับเครื่องจำนวนมาก
+- **กลุ่มแอปพลิเคชัน (application group)**: เครื่องของบริการเดียวกัน cutover ด้วยคำสั่งเดียว ปิดต้นทางย้อนลำดับการเริ่ม
+  ไม่มี VM ใหม่ถูกเริ่มจนกว่าการคัดลอกครั้งสุดท้ายของทุกเครื่องจะสำเร็จ แล้วเริ่ม VM ใหม่ทีละลำดับ ถ้ามีเครื่องล้มเหลว
+  กลุ่มจะหยุดรอและถาม (สร้างและทดสอบกับแพลตฟอร์มจำลองแล้ว ยังไม่ได้ทดสอบกับบริการจริง)
 - การคัดลอกครั้งสุดท้ายทำขณะต้นทางนิ่ง: freeze filesystem ของ Linux พร้อมตัว thaw อัตโนมัติ, VSS ของ Windows,
   quiesced snapshot ของ VMware, production checkpoint ของ Hyper-V
 - **เลือกได้ว่าจะทำอะไรกับต้นทาง**: ปล่อยให้ทำงานต่อ (ค่าเริ่มต้น), ปิด network card, หรือ shutdown
@@ -97,12 +100,17 @@ English: [README.md](README.md) · เริ่มใช้งาน: [docs/quic
 - **ติดตั้ง Sangfor guest tools (vmTools) เอง** ตอน start ครั้งแรก ทั้ง Linux และ Windows
 - Software RAID (Linux md, Windows dynamic disk) กลายเป็น disk ธรรมดาโดยค่าเริ่มต้น เลือกคงแบบเดิมได้
 - volume ที่เข้ารหัส (BitLocker, LUKS) ถูกคัดลอกตามสภาพและมีรายงานแจ้ง
+- **TPM 2.0 เสมือนบน VM ใหม่** เมื่อเครื่องต้นทางมี TPM (หรือสั่งเปิดเอง): เป็น TPM ใหม่ที่ว่างเปล่า
+  จึงควร suspend BitLocker บนต้นทางก่อนการคัดลอกรอบสุดท้าย
 - ตัวเลือก: คง MAC address ของต้นทาง, ให้ VM ใหม่อยู่บน IDE disk, ไม่ปรับระบบเลย
 
 **ขนาดงานและการปฏิบัติงาน**
 
 - web console และ **manager** ตัวเดียวสำหรับเครื่องหลักพัน มีตาราง sizing ในคู่มือปฏิบัติงาน
 - **เพิ่มเป็น batch** จากรายการ VM ของ platform, ตัวกรอง หรือไฟล์ CSV
+- **วางแผนจากรายการที่มีอยู่แล้ว** (ไฟล์ export ของ RVTools หรือ CSV): ประเมินได้ก่อนเชื่อมต่อ platform
+  จากนั้นจับคู่รายการเดิมกับ VM ดู preview แล้วนำไปใช้เป็น wave สร้างจากไฟล์ตัวอย่างสาธารณะ
+  ยังไม่เคยรันกับไฟล์ export จริงหรือ vCenter จริง
 - **Mapping rule** กำหนดปลายทางของแต่ละเครื่อง (destination, datastore, tenant, network) พร้อม dry run
 - **Wave** และ cutover window, สั่งงานกับหลายเครื่องพร้อมกันและแจ้งว่ารายการใดถูกปฏิเสธเพราะอะไร
 - **Limit ที่ปรับเอง**: จำนวนการคัดลอกพร้อมกันต่อ host ต้นทาง ต่อ datastore ต่อ site และทั้งหมด วัดขณะทำงานจริง

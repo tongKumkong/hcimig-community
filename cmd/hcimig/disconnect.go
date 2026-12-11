@@ -138,7 +138,7 @@ func disconnectSource(src *passSource, cmd manager.Command) (offIn time.Duration
 	switch {
 	case src.disconnect != nil:
 		var did string
-		if did, err = src.disconnect(); err != nil {
+		if did, _, err = src.disconnect(); err != nil {
 			logf("taking the source off the network failed: %v", err)
 		} else {
 			logf("source network cards: %s", did)

@@ -10,7 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"hcimig/internal/spaceguard"
 	"hcimig/internal/trace"
+	"hcimig/internal/transfer"
 )
 
 // defaultRetryBackoff: pauses before try 1..5.
@@ -28,6 +30,9 @@ var hardFailures = []string{
 	// The source platform fails at one place of a disk again and again
 	// (cmd/hcimig/agent.go): its own words may say "unexpected EOF".
 	"times in a row at the same place", "released by the freeze time limit",
+	// A service chosen to be stopped before the final copy could not be
+	// (cmd/hcimig/services.go): its name may hold "proxy" or "relay".
+	"the final copy is not made",
 }
 
 // Phrases of network trouble.
@@ -48,6 +53,20 @@ func networkFailure(errText string) bool {
 	if l == "" {
 		return false
 	}
+	if transfer.IsPausedLost(errText) {
+		// The connection was lost while the source's writes were paused,
+		// and the reader let them go on rather than wait (agent
+		// pausewin.go): a new final copy, with a new pause, is the cure.
+		return true
+	}
+	if transfer.IsFinalText(errText) {
+		// A refusal no try changes until a person does something (the
+		// source's disks changed, a disk does not fit): the job waits with
+		// it, and the next scheduled copy or "copy now" tries again
+		// (transfer/final.go). An older reader's "giving up after 21
+		// attempts" around it is not a lost connection either.
+		return false
+	}
 	for _, h := range hardFailures {
 		if strings.Contains(l, h) {
 			return false
@@ -66,6 +85,15 @@ func (m *Manager) retryMax() int { return len(m.retryBackoff) }
 // scheduleRetry runs after a failed pass. m.mu held.
 func (m *Manager) scheduleRetry(j *Job, final bool, errText string) {
 	lt := m.jt(j)
+	if spaceShort(errText) {
+		// Not the network and not a failure to look at now: the copy waits
+		// for free space on its source datastore (spacefloor.go).
+		m.scheduleSpaceRetry(j, final, errText)
+		return
+	}
+	if j.RetryWhy != "" {
+		j.RetryNo, j.RetryWhy = 0, "" // tries of another kind do not count here
+	}
 	if !networkFailure(errText) {
 		if j.RetryNo > 0 {
 			lt.Event(trace.Info, "pass.retry", "automatic retries stop: this failure is not a network problem", trace.F{"error": errText, "tries": j.RetryNo})
@@ -102,30 +130,51 @@ func (m *Manager) runRetry(j *Job) {
 	}
 	n := j.RetryNo
 	lt := m.jt(j)
+	of := m.retryMax()
+	if j.RetryWhy == retryWhySpace {
+		of = len(spaceBackoff)
+	}
 	j.skipTurn = true
 	err := m.startPass(j, j.RetryFinal)
 	j.skipTurn = false
 	if err != nil {
 		// The source or the destination VM is not reachable yet: that try
 		// is spent, the next one waits longer.
-		lt.Event(trace.Warn, "pass.retry", fmt.Sprintf("automatic try %d of %d could not start: %v", n, m.retryMax(), err), trace.F{"try": n, "reason": err.Error()})
+		lt.Event(trace.Warn, "pass.retry", fmt.Sprintf("automatic try %d of %d could not start: %v", n, of, err), trace.F{"try": n, "reason": err.Error()})
 		j.RetryAt = nil
+		if j.RetryWhy == retryWhySpace {
+			// The reader or the new VM is not reporting now: the wait for
+			// free space goes on with its own, longer steps.
+			m.scheduleSpaceRetry(j, j.RetryFinal, "the source datastore "+spaceguard.ShortText+", and the try that was due could not start: "+err.Error())
+			m.save()
+			return
+		}
 		m.scheduleRetry(j, j.RetryFinal, "the source or destination VM is not reporting (connection lost): "+err.Error())
 		m.save()
 		return
 	}
+	if j.State == "failed" {
+		// Nothing started: the copy waits for its collector or for an
+		// agent that is updating itself (startPass says so in the job's
+		// detail), and the try stays due. The lab, release 145's start:
+		// "automatic try 1 of 5 started (pass 1)" every 15 s for a copy
+		// that waited, and the last pass's record got the try's number.
+		return
+	}
 	j.Passes[len(j.Passes)-1].Retry = n
-	lt.Log(trace.Event{Level: trace.Info, Step: "pass.retry", Ph: trace.PhOK, Msg: fmt.Sprintf("automatic try %d of %d started (pass %d)", n, m.retryMax(), j.PassNo),
-		F: trace.F{"try": n, "of": m.retryMax(), "final": j.RetryFinal, "pass": j.PassNo}})
+	lt.Log(trace.Event{Level: trace.Info, Step: "pass.retry", Ph: trace.PhOK, Msg: fmt.Sprintf("automatic try %d of %d started (pass %d)", n, of, j.PassNo),
+		F: trace.F{"try": n, "of": of, "final": j.RetryFinal, "pass": j.PassNo}})
 	m.save()
 }
 
 // retryDone clears retry state after a pass succeeded. m.mu held.
 func (m *Manager) retryDone(j *Job) {
-	if j.RetryNo > 0 {
+	if j.RetryNo > 0 && j.RetryWhy == retryWhySpace {
+		m.jt(j).Event(trace.Info, "pass.retry", fmt.Sprintf("the source datastore has room again: automatic try %d succeeded", j.RetryNo), trace.F{"try": j.RetryNo, "why": retryWhySpace})
+	} else if j.RetryNo > 0 {
 		m.jt(j).Event(trace.Info, "pass.retry", fmt.Sprintf("the connection is back: automatic try %d succeeded", j.RetryNo), trace.F{"try": j.RetryNo})
 	}
-	j.RetryNo, j.RetryMax, j.RetryAt, j.RetryFinal = 0, 0, nil, false
+	j.RetryNo, j.RetryMax, j.RetryAt, j.RetryFinal, j.RetryWhy = 0, 0, nil, false, ""
 }
 
 // cancelRetry: any operator action on the job stops pending retries. m.mu held.
@@ -134,10 +183,10 @@ func (m *Manager) cancelRetry(j *Job, action string) {
 		return
 	}
 	pending := j.RetryAt != nil
-	j.RetryNo, j.RetryMax, j.RetryAt, j.RetryFinal = 0, 0, nil, false
+	j.RetryNo, j.RetryMax, j.RetryAt, j.RetryFinal, j.RetryWhy = 0, 0, nil, false, ""
 	if pending {
 		j.ThenCutover = false // the operator chose something else
-		if strings.HasPrefix(j.Detail, "connection lost") {
+		if strings.HasPrefix(j.Detail, "connection lost") || spaceWaiting(j.Detail) {
 			j.Detail = "automatic retries stopped by the operator"
 		}
 		m.jt(j).Log(trace.Event{Level: trace.Info, Step: "pass.retry", Ph: trace.PhSkip, Msg: "automatic retries cancelled: the operator chose " + action, F: trace.F{"action": action}})

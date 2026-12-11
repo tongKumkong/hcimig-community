@@ -439,6 +439,25 @@ func oneLine(s string) string {
 	return s
 }
 
+// fieldTime: a field value that is a time as Go writes one
+// ("2026-12-11 03:21:02.09 +0000 UTC") or in RFC 3339. A trail line shows
+// it in the zone of the line (the lab, release 143: last_seen, from, to,
+// paused_since in "+0000 UTC" on lines whose time was local).
+func fieldTime(s string) (time.Time, bool) {
+	if len(s) < 20 || len(s) > 64 || s[4] != '-' || s[7] != '-' {
+		return time.Time{}, false
+	}
+	if i := strings.Index(s, " m="); i > 0 {
+		s = s[:i] // Go's monotonic reading
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05.999999999 -0700 MST", time.RFC3339Nano} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
 // TrailLine formats one event for trail.txt in the zone of Settings.
 func TrailLine(e *trace.Event) string { return TrailLineIn(e, showZone()) }
 
@@ -460,7 +479,10 @@ func TrailLineIn(e *trace.Event, l *time.Location) string {
 		step += ":" + e.Ph
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s  p%-2d %-26.26s  %-28s %-5s  %s", e.When().In(l).Format("2006-01-02 15:04:05.000 -07:00"), e.Pass, who, dash(step), e.Level, e.Msg)
+	// The message in the zone of the line's own time (the lab, release
+	// 142: "trying again at 00:01 UTC" under a header that said local
+	// time); the error, a guest's or a platform's words, stays as it is.
+	fmt.Fprintf(&b, "%s  p%-2d %-26.26s  %-28s %-5s  %s", e.When().In(l).Format("2006-01-02 15:04:05.000 -07:00"), e.Pass, who, dash(step), e.Level, LocalTimes(e.Msg, l, e.When()))
 	if e.DurMS > 0 {
 		fmt.Fprintf(&b, "  (%s)", dur(e.DurMS))
 	}
@@ -476,6 +498,11 @@ func TrailLineIn(e *trace.Event, l *time.Location) string {
 		var parts []string
 		for _, k := range keys {
 			v, _ := json.Marshal(e.F[k])
+			if s, ok := e.F[k].(string); ok {
+				if t, ok := fieldTime(s); ok {
+					v, _ = json.Marshal(t.In(l).Format("2006-01-02 15:04:05.999 -07:00"))
+				}
+			}
 			parts = append(parts, k+"="+string(v))
 		}
 		b.WriteString("  {" + strings.Join(parts, " ") + "}")

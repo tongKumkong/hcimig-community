@@ -14,9 +14,11 @@ import (
 
 func localOS() (string, string, int64)     { return runtime.GOOS, "", 0 }
 func localFirmware() string                { return "" }
+func localTPM() string                     { return "" }
 func localNICs() []inventory.NIC           { return goNICs(nil) }
 func localNotes([]inventory.Disk) []string { return nil }
 func localSets() []inventory.DiskSet       { return nil }
+func localRoles() []inventory.Role         { return nil }
 
 func localPlain([]inventory.Disk) *inventory.PlainPlan { return nil }
 

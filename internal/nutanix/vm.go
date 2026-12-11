@@ -619,7 +619,7 @@ func (v *vmInfo) machine() *inventory.Machine {
 			path = d.Label
 		}
 		m.Disks = append(m.Disks, inventory.Disk{
-			Index: i, Name: d.Label, Path: path, Size: d.Size, SectorSize: 512,
+			Index: i, Name: d.Label, Path: path, Ident: d.VMDiskUUID, Size: d.Size, SectorSize: 512,
 			Bus: d.Bus, Model: "AHV " + strings.ToUpper(d.Bus), Boot: i == boot,
 		})
 	}
@@ -650,7 +650,36 @@ func (c *Client) InventoryContext(ctx context.Context, vm string) (*inventory.Ma
 	}
 	m := v.machine()
 	m.Disks = inventory.OrderBootFirst(m.Disks)
+	m.TPM = c.vtpm(ctx, vm)
 	return m, nil
+}
+
+// vtpm says whether the VM has a virtual TPM: "2.0" or "none", "" when the
+// cluster does not say. The v2.0 VM description has no word for it; the
+// v3 one has spec.resources.vtpm_config on the AOS versions that offer a
+// vTPM (6.5 and later). Best effort: a cluster without the call, or a
+// VM description without vtpm_config, is "not known".
+func (c *Client) vtpm(ctx context.Context, id string) string {
+	var v struct {
+		Spec struct {
+			Resources struct {
+				VTPM *struct {
+					Enabled bool `json:"vtpm_enabled"`
+				} `json:"vtpm_config"`
+			} `json:"resources"`
+		} `json:"spec"`
+	}
+	if _, err := c.call(ctx, "GET", v3Base, "/vms/"+url0(id), nil, nil, &v); err != nil {
+		c.logf("nutanix: reading whether VM %s has a virtual TPM (not known): %v", id, err)
+		return ""
+	}
+	switch {
+	case v.Spec.Resources.VTPM == nil:
+		return ""
+	case v.Spec.Resources.VTPM.Enabled:
+		return "2.0"
+	}
+	return "none"
 }
 
 // entityNames maps the uuids of hosts, networks and storage containers to

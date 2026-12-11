@@ -1488,6 +1488,10 @@ func New(p map[string]string) (dest.Driver, error) {
 
 func (d *driver) Manual() bool { return false }
 
+// DisconnectsCards: BootDisk disconnects every card when asked to
+// (BootOptions.Disconnect) and reads it back before it starts the VM.
+func (d *driver) DisconnectsCards() bool { return true }
+
 func (d *driver) client() (*Client, error) {
 	if d.c != nil {
 		return d.c, nil
@@ -1663,6 +1667,12 @@ func (d *driver) createVM(c *Client, p *plan, spec *dest.VMSpec) (*dest.VM, erro
 	} {
 		f.Set(k, v)
 	}
+	if spec.TPM {
+		// "Enable TPM 2.0": the source has a TPM (or the job asks for
+		// one). The lab HCI took it on a UEFI and on a BIOS VM. Every edit
+		// sends it back as read (editKeys), so it stays.
+		f.Set("tpm_enabled", "1")
+	}
 	if spec.DiskBus != "ide" {
 		// HCI keeps the slot names (ide0, ...) and presents the disks as
 		// VirtIO. An emulated IDE disk manages 15-20 MB/s on HCI.
@@ -1716,6 +1726,10 @@ func (d *driver) createVM(c *Client, p *plan, spec *dest.VMSpec) (*dest.VM, erro
 	c.tr.Event(trace.Debug, "api.hci", "creating VM "+spec.Name, pf)
 	var upid string
 	if err := c.call("POST", "/vapi/extjs/cluster/qemu/create", f, &upid); err != nil {
+		if spec.TPM {
+			// An HCI without a virtual TPM may refuse the field: say so.
+			return nil, fmt.Errorf("%w (the VM was asked with a TPM 2.0, because the source has one or the machine's setting asks for it: an HCI version without a virtual TPM refuses that. Set \"TPM 2.0 on the new VM\" to off for this machine and try again)", err)
+		}
 		return nil, err
 	}
 	// "UPID:<host>:<n>:<n>:<n>:<action>:<vmid>:<user>:"
@@ -1736,8 +1750,12 @@ func (d *driver) createVM(c *Client, p *plan, spec *dest.VMSpec) (*dest.VM, erro
 	if uefi == "1" {
 		disp = "Standard VGA (a UEFI VM does not start its system with Cirrus on HCI)"
 	}
-	c.tr.Event(trace.Info, "provision.create", fmt.Sprintf("VM %s made: firmware %s, display adapter %s", vm.ID, map[bool]string{true: "UEFI", false: "BIOS"}[uefi == "1"], disp),
-		trace.F{"vmid": vm.ID, "uefi_bios": uefi, "graphic_type": displayFor(uefi == "1")})
+	made := trace.F{"vmid": vm.ID, "uefi_bios": uefi, "graphic_type": displayFor(uefi == "1")}
+	tpm := ""
+	if spec.TPM {
+		tpm, made["tpm_enabled"] = ", TPM 2.0", "1"
+	}
+	c.tr.Event(trace.Info, "provision.create", fmt.Sprintf("VM %s made: firmware %s, display adapter %s%s", vm.ID, map[bool]string{true: "UEFI", false: "BIOS"}[uefi == "1"], disp, tpm), made)
 	// The boot image is attached as the CD drive when the VM is created.
 	if strings.HasPrefix(p.iso, "none") {
 		return vm, nil
@@ -1993,14 +2011,16 @@ func (d *driver) BootDisk(vm *dest.VM, o dest.BootOptions) error {
 		return err
 	}
 	if o.Disconnect {
-		// Read back: a test copy with a connected card is never started.
+		// Read back: a VM that is to start with its cards disconnected (a
+		// test copy; a new VM whose source's address answered on its
+		// network) is never started with a connected card.
 		cfg, err := c.config(vm.ID)
 		if err != nil {
-			return fmt.Errorf("could not confirm that the test VM's network cards are disconnected (%v): it was not started", err)
+			return fmt.Errorf("could not confirm that the VM's network cards are disconnected (%v): it was not started", err)
 		}
 		for k, v := range cfg {
 			if s, ok := v.(string); ok && isSlot(k, "net") && !strings.Contains(s, "connect=off") {
-				return fmt.Errorf("HCI did not disconnect the test VM's network card %s: it was not started. Disconnect it on HCI (the VM's settings), then start the VM there", k)
+				return fmt.Errorf("HCI did not disconnect the VM's network card %s: it was not started. Disconnect it on HCI (the VM's settings), then start the VM there", k)
 			}
 		}
 	}
@@ -2214,6 +2234,21 @@ func wantedMACs(want, said []string) []string {
 // that is not on its disks or with the manager), its CD drive is given the
 // image and it is started again. The calls are the ones that create and
 // start a new VM and that put the image into an HCI source VM.
+// Stop powers the VM off (dest.Stopper): a person went back after a
+// cutover. HCI's own power-off, as before a restart from the boot image;
+// the VM, its settings and its disks stay as they are.
+func (d *driver) Stop(vm *dest.VM) error {
+	c, err := d.client()
+	if err != nil {
+		return err
+	}
+	sp := d.tl.Step("power.dest-off", trace.F{"vmid": vm.ID})
+	if err := c.PowerOff(vm.ID, 3*time.Minute); err != nil {
+		return sp.End(fmt.Errorf("powering off: %v", err))
+	}
+	return sp.End(nil)
+}
+
 func (d *driver) Reimage(vm *dest.VM) error {
 	c, err := d.client()
 	if err != nil {
@@ -2235,8 +2270,29 @@ func (d *driver) Reimage(vm *dest.VM) error {
 	// already switched to a Windows guest type shows "Support VirtIO" as
 	// off (see BootDisk), and an edit that sends that back puts its disks
 	// on IDE, where the image copies slowly and sees three disks.
-	if err := c.setCDAndBoot(vm.ID, "ide2", iso, "dc", map[string]string{"ostype": copyOSType, "use_vblk": "yes"}); err != nil {
+	more := map[string]string{"ostype": copyOSType, "use_vblk": "yes"}
+	// The boot image reports to the manager over the network: a VM that
+	// was started with its cards disconnected (the source's address
+	// answered on its network, or a test start) gets them connected again
+	// here, in the same edit. Left off, the image never reported in (lab,
+	// 2026-12-10: 3 min 40 s of nothing until a person connected the card).
+	var connected []string
+	if cfg, cerr := c.config(vm.ID); cerr == nil {
+		for k, v := range cfg {
+			if s, ok := v.(string); ok && isSlot(k, "net") && strings.Contains(s, "connect=off") {
+				more[k] = cardConnect(s, true)
+				connected = append(connected, k)
+			}
+		}
+	}
+	sort.Strings(connected)
+	if err := c.setCDAndBoot(vm.ID, "ide2", iso, "dc", more); err != nil {
 		return sp.End(fmt.Errorf("putting the current boot image into the CD drive: %v (the VM is powered off: start it on HCI, or try again)", err))
+	}
+	if len(connected) > 0 {
+		sp.Set("cards_connected", strings.Join(connected, ","))
+		d.tl.Event(trace.Warn, "provision.reimage", fmt.Sprintf("VM %s: its network card(s) %s were disconnected (it was started with its cards disconnected): connected again, because the boot image reports to the manager over the network. The new VM is on its network again, running the boot image, not its own system",
+			vm.ID, strings.Join(connected, ", ")), trace.F{"vmid": vm.ID, "cards_connected": connected})
 	}
 	// A UEFI VM with one core does not start the image (dest.MinCopyCoresUEFI):
 	// a VM made before that was known, or one already switched to its

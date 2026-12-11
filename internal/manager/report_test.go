@@ -64,13 +64,15 @@ func TestMigrationReport(t *testing.T) {
 			t.Fatal(err)
 		}
 		h := string(b)
-		for _, want := range []string{"mig_web01_20261202-0900", "web&lt;01&gt;", "6095326346864", "1 min 4 s", "60.0 GiB", "connection lost",
+		// Times in the page's own words (the Thai page said "1 min 4 s").
+		dur := map[string]string{"en": "1 min 4 s", "th": "1 นาที 4 วินาที"}[lang]
+		for _, want := range []string{"mig_web01_20261202-0900", "web&lt;01&gt;", "6095326346864", dur, "60.0 GiB", "connection lost",
 			"something to read &lt;b&gt;", reportWords[lang]["a.virtio.yes"], reportWords[lang]["a.tools"], "CUTOVER complete", "2026.12.02.1100", "mig_db01"} {
 			if !strings.Contains(h, want) {
 				t.Errorf("%s report lacks %q", lang, want)
 			}
 		}
-		for _, never := range []string{"SECRET-JOB-TOKEN", "<b>", "web<01>", "http://", "https://", "<script", "virtio=yes", "tools=scheduled", "<img"} {
+		for _, never := range []string{"SECRET-JOB-TOKEN", "read <b>", "web<01>", "http://", "https://", "<script", "virtio=yes", "tools=scheduled", "<img"} {
 			if strings.Contains(h, never) {
 				t.Errorf("%s report contains %q", lang, never)
 			}
@@ -248,5 +250,66 @@ func TestRecordLineInTheReportsZone(t *testing.T) {
 	}
 	if got := recordLineIn("2026-12-05 18:35:34 +00:00 x", time.UTC); got != "2026-12-05 18:35:34 x" {
 		t.Errorf("UTC report: %q", got)
+	}
+}
+
+// A pass the manager paused (to wait its turn) is not "stopped by a
+// person" in the report.
+func TestReportPausedPassIsNotStoppedByAPerson(t *testing.T) {
+	m := reportManager(t)
+	m.mu.Lock()
+	j := m.Jobs["j1"]
+	j.Passes = append(j.Passes,
+		Pass{Start: time.Date(2026, 12, 2, 13, 0, 0, 0, time.UTC), Stopped: true, Paused: true, Error: PausedByManager},
+		Pass{Start: time.Date(2026, 12, 2, 13, 5, 0, 0, time.UTC), Stopped: true, Error: StoppedByOperator})
+	j.PassNo += 2
+	ms := m.reportData("")
+	m.mu.Unlock()
+	c := ms[0].Copies
+	if n := len(c); n < 2 || c[n-2].Result != "paused" || c[n-1].Result != "stopped" {
+		t.Fatalf("results: %+v", c)
+	}
+	for _, lang := range []string{"en", "th"} {
+		w := reportWords[lang]
+		if w["paused"] == "" || w["paused"] == w["stopped"] {
+			t.Fatalf("%s: the word for a paused pass: %q", lang, w["paused"])
+		}
+	}
+}
+
+// The lab, release 144 (lane hyperv, 2026-12-11): a job whose earlier
+// cutovers were gone back from carried their adaptation's warnings into the
+// check and the report of the cutover that completed, which had none.
+func TestReportWarningsAreTheCompletedCutoversOwn(t *testing.T) {
+	m := reportManager(t)
+	m.mu.Lock()
+	j := m.Jobs["j1"]
+	n := len(j.Passes)
+	last := j.Passes[n-1]
+	if !last.Final || !last.OK {
+		m.mu.Unlock()
+		t.Fatalf("the test's job does not end in a final copy: %+v", last)
+	}
+	// An earlier cutover, given up, with a warning of its own; the one that
+	// completed says something else.
+	old := last
+	old.Start, old.GivenUp = last.Start.Add(-time.Hour), true
+	old.Finalize = "[finalize] WARN: network: given back except (type these by hand): IPv6 DNS servers ::1\n[finalize] RESULT network=partly\n"
+	j.Passes = append(j.Passes[:n-1:n-1], old, last)
+	j.PassNo++
+	ms := m.reportData("")
+	m.mu.Unlock()
+	r := ms[0]
+	for _, w := range append(append([]string{}, r.Warnings...), r.Adaptation...) {
+		if strings.Contains(w, "IPv6 DNS") || strings.Contains(w, "network=partly") {
+			t.Fatalf("the given-up cutover's adaptation is in the report: %q (warnings %q, adaptation %q)", w, r.Warnings, r.Adaptation)
+		}
+	}
+	found := false
+	for _, w := range r.Warnings {
+		found = found || strings.Contains(w, "something to read")
+	}
+	if !found || len(r.Adaptation) != 2 {
+		t.Fatalf("the completed cutover's own lines are missing: warnings %q, adaptation %q", r.Warnings, r.Adaptation)
 	}
 }

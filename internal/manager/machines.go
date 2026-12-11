@@ -78,6 +78,9 @@ type machineRow struct {
 	LastPass *time.Time `json:"last_pass,omitempty"`
 	// OriginGone: the source VM is no longer listed by its connection.
 	OriginGone bool `json:"origin_gone,omitempty"`
+	// The source platform's own reference of the VM (ref, below) is sent
+	// only when the call asks for it (?ref=1, machineRowRef): the console's
+	// lists do not need it, and every row would carry it.
 	// ShortCutover: whether the source can say what was written between
 	// copies, so that the cutover stays short whatever the size; and why.
 	ShortCutover *ShortCutover `json:"short_cutover,omitempty"`
@@ -95,7 +98,12 @@ type machineRow struct {
 	// system start for longer than toolsWait (tools.go). Not a failure by
 	// itself; somebody should look at its console. Filter and facet
 	// "unseen" (yes / no).
-	Unseen       bool   `json:"unseen,omitempty"`
+	Unseen bool `json:"unseen,omitempty"`
+	// Check: the state of the check after the cutover of a machine that is
+	// cut over (checked | pending | look; aftercheck.go). "look" makes the
+	// row the person's turn, with the cause check-look. Filter: unchecked
+	// (yes: cut over and not checked yet).
+	Check        string `json:"check,omitempty"`
 	QueueFor     string `json:"queue_for,omitempty"`
 	QueuePos     int    `json:"queue_pos,omitempty"`
 	QueueLen     int    `json:"queue_len,omitempty"`
@@ -109,7 +117,7 @@ type machineRow struct {
 }
 
 // The dimensions that filter and have facets.
-var machineDims = []string{"group", "site", "platform", "connection", "cluster", "host", "destination", "pool", "tenant", "wave", "rule", "plan", "cause", "queued", "paused", "test", "unseen"}
+var machineDims = []string{"group", "site", "platform", "connection", "cluster", "host", "destination", "pool", "tenant", "wave", "rule", "plan", "cause", "queued", "paused", "test", "unseen", "unchecked"}
 
 func yesNo(b bool) string {
 	if b {
@@ -154,6 +162,8 @@ func (r *machineRow) dim(d string) string {
 		return yesNo(r.Test != "")
 	case "unseen":
 		return yesNo(r.Unseen)
+	case "unchecked":
+		return yesNo(r.Check == checkPending)
 	}
 	return ""
 }
@@ -332,6 +342,14 @@ func (r *machineRow) index() {
 	r.nameKey = strings.ToLower(r.Name)
 }
 
+// machineRowRef is a list row with the source platform's own reference of
+// the VM (GET /api/machines?ref=1). The rest of the hand-off record is in
+// the migration report and GET /api/jobs/<id> (handoff.go).
+type machineRowRef struct {
+	*machineRow
+	SourceRef string `json:"source_ref,omitempty"`
+}
+
 func (m *Manager) sourceRow(n *Node, cx *rowCtx) *machineRow {
 	r := &machineRow{ID: n.ID, Kind: "source", Name: n.Name, Source: n.Name, SourceID: n.ID, Status: "setup", Group: "to-start", Turn: "you",
 		Site: nodeSite(n), Online: n.online(), IPs: nodeIPs(n), ref: n.VMRef, owner: n.Account}
@@ -430,6 +448,9 @@ func (m *Manager) jobRow(j *Job, cx *rowCtx) *machineRow {
 		r.Test = j.Test.State
 	}
 	r.Unseen = j.Tools == "waiting" && j.ToolsSince != nil && time.Since(*j.ToolsSince) >= toolsWait
+	if j.State == "done" && j.Check != nil {
+		r.Check = j.Check.State
+	}
 	if j.IntervalMin > 0 && !j.NextSync.IsZero() {
 		t := j.NextSync
 		r.NextSync = &t
@@ -489,7 +510,13 @@ func (m *Manager) jobRow(j *Job, cx *rowCtx) *machineRow {
 	if j.Paused && status != "done" && status != "cutting-over" && status != "copying" && status != "copying-first" {
 		status = "paused"
 	}
-	if status != "done" {
+	// Held at the last step of a cutover (the source not confirmed off, or
+	// the cutover hook did not agree): the source being silent is then no
+	// news, the hold is what needs a person.
+	// A person went back after the cutover (goback.go): the new VM is off
+	// on purpose, so its silence is no news either.
+	held := j.State == "failed" && (j.SourceHold != nil || j.HookHold != nil || j.Back != nil && j.FailedStep == stepGoBack)
+	if status != "done" && !held {
 		if src != nil && !src.online() {
 			status = "src-offline"
 		} else if rcv != nil && !rcv.online() && !busy {
@@ -536,6 +563,14 @@ func (m *Manager) jobRow(j *Job, cx *rowCtx) *machineRow {
 		r.Group = "ready"
 	default:
 		r.Group = "to-start"
+	}
+	if status == "done" && r.Check == checkLook {
+		// Cut over, and the check after it found something: a person
+		// looks. The machine stays "done" (nothing is undone by itself).
+		r.Turn, r.Cause = "you", "check-look"
+		if r.Note == "" {
+			r.Note = truncRunes(j.Check.Why, 200)
+		}
 	}
 	if status != "done" {
 		r.Cause = jobCause(j, src, d, status, cx)
@@ -616,6 +651,9 @@ func jobCause(j *Job, src *Node, d *Destination, status string, cx *rowCtx) stri
 	if vmLate(j, cx.now, cx.lateAfter) {
 		return "vm-late:" + j.Destination
 	}
+	if j.Back != nil && status == "failed" && j.FailedStep == stepGoBack {
+		return "went-back"
+	}
 	step := j.FailedStep
 	if step == "" {
 		step = "unknown"
@@ -627,6 +665,12 @@ func jobCause(j *Job, src *Node, d *Destination, status string, cx *rowCtx) stri
 		return "failed:" + step
 	}
 	return ""
+}
+
+// heldWhy: the steps at which a cutover waits for a person, before its
+// new VM is started (Job.SourceHold, Job.HookHold), by what it waits for.
+func heldWhy(step string) string {
+	return map[string]string{"address.look": "address", "hook.before-start": "hook", "power.source-off": "source"}[step]
 }
 
 // causeText says a cause key in words.
@@ -648,6 +692,11 @@ func causeParts(key string) causeWords {
 		"handover": "tenant", "retrying": "step", "failed": "step", "vm-late": "destination", "vm-claimed": "from",
 	}[k]
 	switch {
+	case k == "failed" && heldWhy(v) != "":
+		// A cutover that waits for a person is not worded as a failure
+		// (lab, 2026-12-10: "Failed at address.look"). The key stays
+		// failed:<step>: notifications and filters go by it.
+		return causeWords{Key: "cause.held." + heldWhy(v)}
 	case arg == "":
 		return causeWords{Key: "cause." + k}
 	case k == "source-offline" && v == "local":
@@ -691,11 +740,23 @@ func causeText(key string) string {
 	case "retrying":
 		return fmt.Sprintf("Failed at %s; tried again by itself", v)
 	case "failed":
+		switch heldWhy(v) {
+		case "address":
+			return "The cutover waits for a person: an address of the source answered on the new VM's network"
+		case "hook":
+			return "The cutover waits for a person: the hook before the start did not agree"
+		case "source":
+			return "The cutover waits for a person: the source is not confirmed off"
+		}
 		return fmt.Sprintf("Failed at %s", v)
 	case "vm-claimed":
 		return fmt.Sprintf("Another machine (%s) claimed to be its new VM; refused", v)
 	case "agent-service":
 		return "Installed, but its service has not reached the manager"
+	case "check-look":
+		return "Migrated, needs a look"
+	case "went-back":
+		return "A person went back after the cutover: decide what is next"
 	}
 	return key
 }
@@ -717,7 +778,7 @@ func machineQueryOf(r *http.Request) machineQuery {
 			if mq.filter[d] == nil {
 				mq.filter[d] = map[string]bool{}
 			}
-			if d == "queued" || d == "paused" || d == "test" || d == "unseen" {
+			if d == "queued" || d == "paused" || d == "test" || d == "unseen" || d == "unchecked" {
 				switch strings.ToLower(x) {
 				case "1", "true", "yes":
 					x = "yes"
@@ -913,8 +974,18 @@ func (m *Manager) hMachines(w http.ResponseWriter, r *http.Request) {
 			causes[r.Cause], words[r.Cause] = causeText(r.Cause), causeParts(r.Cause)
 		}
 	}
+	var out interface{} = page0
+	if r.URL.Query().Get("ref") == "1" {
+		// With what the source platform calls each VM (vm-42, a VM id):
+		// for the CSV of the CLI, for a CMDB or a script to find it by.
+		with := make([]machineRowRef, len(page0))
+		for i, row := range page0 {
+			with[i] = machineRowRef{machineRow: row, SourceRef: row.ref}
+		}
+		out = with
+	}
 	writeJSON(w, 200, map[string]interface{}{"total": len(rows), "all": len(set.rows), "page": page, "page_size": size,
-		"machines": page0, "facets": facets, "cause_text": causes, "cause_words": words, "built_at": set.at.UTC(), "took_ms": float64(time.Since(t0).Microseconds()) / 1000})
+		"machines": out, "facets": facets, "cause_text": causes, "cause_words": words, "built_at": set.at.UTC(), "took_ms": float64(time.Since(t0).Microseconds()) / 1000})
 }
 
 func sortKeys() []string {
@@ -956,12 +1027,17 @@ func (m *Manager) hSummary(w http.ResponseWriter, r *http.Request) {
 	plans := map[string]int{"planned": 0, "waiting": 0, "missed": 0}
 	tests := 0  // machines with a test VM on the platform
 	unseen := 0 // cut over, system not seen started by the platform
+	// The check after the cutover, over the machines that are cut over.
+	checks := map[string]int{checkOK: 0, checkPending: 0, checkLook: 0}
 	for _, row := range set.rows {
 		if row.Test != "" {
 			tests++
 		}
 		if row.Unseen {
 			unseen++
+		}
+		if row.Check != "" {
+			checks[row.Check]++
 		}
 		groups[row.Group]++
 		turns[row.Turn]++
@@ -999,6 +1075,7 @@ func (m *Manager) hSummary(w http.ResponseWriter, r *http.Request) {
 	}
 	capacity := m.capacityWarnings()
 	waves := m.waveWindows(acctOf(r))
+	held := m.groupsHeld(acctOf(r))
 	misses := m.recordMisses(acctOf(r))
 	if a := acctOf(r); a != nil && a.Role != RoleAdmin {
 		// Only what the account may see.
@@ -1024,7 +1101,7 @@ func (m *Manager) hSummary(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]interface{}{"total": len(set.rows), "groups": groups, "turns": turns, "problems": problems,
 		"connections_signin": map[string]interface{}{"count": len(signin), "names": signin},
-		"capacity":           capacity, "plans": plans, "test_vms": tests, "unseen_vms": unseen, "waves": waves, "record_missed": misses, "notices": m.notices(), "version": m.cfg.Version, "built_at": set.at.UTC(), "took_ms": float64(time.Since(t0).Microseconds()) / 1000})
+		"capacity":           capacity, "plans": plans, "test_vms": tests, "unseen_vms": unseen, "checks": checks, "waves": waves, "app_groups_held": held, "record_missed": misses, "notices": m.notices(), "version": m.cfg.Version, "built_at": set.at.UTC(), "took_ms": float64(time.Since(t0).Microseconds()) / 1000})
 }
 
 // capacityWarning: a destination whose last capacity check says the

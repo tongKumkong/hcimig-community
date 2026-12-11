@@ -15,13 +15,47 @@
 #
 # Prints {} when nothing is recognised. Never fails the caller.
 #
+# It also says what the system is used for where that decides how it may be
+# migrated ("look"): the Windows services of a domain controller, SQL
+# Server, Exchange or a failover cluster that are not disabled, what
+# Windows calls itself (ProductType), the database units a Linux starts,
+# and whether /etc/oratab names a database. The manager judges them
+# (internal/inventory/roles.go; keep the two lists of names the same):
+#
+#   {"hostname":"dc01","os":"Windows Server 2019 Standard","platform":"windows",
+#    "look":{"product_type":"LanmanNT","services":["NTDS"]}}
+#
+# The same look is taken in a NEW VM, between two copies, on the disks the
+# copy has written (the receiver asks for it when the manager wants to
+# know): HCIMIG_PROBE_DISKS="/dev/sda /dev/sdb" names those disks. They are
+# switched to read-only for the look, their partition tables are read
+# again, and afterwards everything is released and they are writable again
+# for the next copy. "probe-guest --release" does that last part alone: the
+# receiver runs it after every look, also one that was cut short.
+#
 # Test hooks: HCIMIG_PROBE_DEVS="dev:fstype ..." replaces the disk scan (and
-# skips the read-only switch and LVM/RAID handling); HCIMIG_PROBE_MNT sets
-# the mount point.
+# skips the read-only switch and LVM/RAID handling); HCIMIG_PROBE_ROOT=DIR
+# takes a directory as the system's mounted root (nothing is mounted);
+# HCIMIG_PROBE_MNT sets the mount point.
 set -u
 export LC_ALL=C LVM_SUPPRESS_FD_WARNINGS=1
 P=${HCIMIG_PROBE_MNT:-/mnt/hcimig-guest}
 mkdir -p "$P"
+
+# release: nothing of the disks stays in use, and the disks named in
+# HCIMIG_PROBE_DISKS can be written again.
+release() {
+  local d
+  umount "$P" 2>/dev/null
+  vgchange -an >/dev/null 2>&1
+  mdadm --stop --scan >/dev/null 2>&1
+  udevadm settle -t 5 2>/dev/null
+  for d in ${HCIMIG_PROBE_DISKS:-}; do
+    blockdev --flushbufs "$d" 2>/dev/null
+    blockdev --setrw "$d" 2>/dev/null
+  done
+}
+if [ "${1:-}" = --release ]; then release; exit 0; fi
 
 clean() { printf '%s' "$1" | tr -d '\r' | tr -cd 'A-Za-z0-9._-' | cut -c1-63; }
 text()  { printf '%s' "$1" | tr -d '\r\000' | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//' | cut -c1-80; }
@@ -50,6 +84,62 @@ inroot() {
 }
 
 HOST=""; OS=""; PLAT=""
+PT=""; SVCS=(); UNITS=(); ORATAB=""
+
+# unit_wanted NAME: a database unit or init script (inventory.InterestingUnit).
+unit_wanted() {
+  case "$1" in
+    postgresql|postgresql-*|postgresql@*|postgres|mysql|mysqld|mariadb|mysql@*|mariadb@*|mongod|mongodb|oracle*|dbora) return 0 ;;
+  esac
+  return 1
+}
+
+# linux_look: the database units this system starts, and /etc/oratab.
+linux_look() {
+  local f n
+  for f in "$P"/etc/systemd/system/*.wants/*.service "$P"/etc/systemd/system/*.requires/*.service; do
+    [ -L "$f" ] || [ -e "$f" ] || continue
+    n=${f##*/}
+    unit_wanted "${n%.service}" && [ ${#UNITS[@]} -lt 32 ] && UNITS+=("$(printf '%s' "$n" | tr -cd 'A-Za-z0-9@._-' | cut -c1-64)")
+  done
+  for f in "$P"/etc/rc[2-5].d/S[0-9][0-9]* "$P"/etc/rc.d/rc[2-5].d/S[0-9][0-9]*; do
+    [ -L "$f" ] || [ -e "$f" ] || continue
+    n=${f##*/}; n=${n#S[0-9][0-9]}
+    unit_wanted "$n" && [ ${#UNITS[@]} -lt 32 ] && UNITS+=("$(printf '%s' "$n" | tr -cd 'A-Za-z0-9@._-' | cut -c1-64)")
+  done
+  f=$(inroot /etc/oratab)
+  [ -f "$f" ] && grep -q '^[[:space:]]*[^#[:space:]][^:]*:' "$f" 2>/dev/null && ORATAB=1
+  return 0
+}
+
+# windows_look SYSTEM-hive ControlSetNNN: what Windows calls itself, and
+# which of the services that matter are there and not disabled
+# (inventory.InterestingService).
+windows_look() {
+  local sys=$1 cs=$2 n u st
+  PT=$(hivexget "$sys" "\\$cs\\Control\\ProductOptions" ProductType 2>/dev/null | tr -d '\r\n' | tr -cd 'A-Za-z' | cut -c1-16)
+  while IFS= read -r n; do
+    n=$(printf '%s' "$n" | tr -d '\r'); [ -n "$n" ] || continue
+    u=$(printf '%s' "$n" | tr '[:lower:]' '[:upper:]')
+    case "$u" in
+      NTDS|MSSQLSERVER|SQLSERVERAGENT|CLUSSVC|MSEXCHANGEIS|MSEXCHANGETRANSPORT|MSEXCHANGEFRONTENDTRANSPORT|'MSSQL$'*|'SQLAGENT$'*) ;;
+      *) continue ;;
+    esac
+    case "$n" in *[!A-Za-z0-9_\$#.-]*) continue ;; esac
+    [ ${#n} -le 64 ] || continue
+    # Only a key with a Start value of its own is a service
+    # (inventory.ServiceCounts): a plain Windows Server has a key NTDS with
+    # no values, only the subkey "RID Values" (the lab, 2026-12-11), and it
+    # was taken for a domain controller. Start 4: disabled. Printed as a
+    # number, or as "dword:00000004".
+    st=$(hivexget "$sys" "\\$cs\\Services\\$n" Start 2>/dev/null | tr -d '\r\n ')
+    st=${st#dword:}; st=${st#0x}
+    case "$st" in ""|*[!0-9a-fA-F]*) continue ;; esac
+    [ "$((16#$st))" = 4 ] && continue
+    [ ${#SVCS[@]} -lt 64 ] && SVCS+=("$n")
+  done < <(printf 'cd \\%s\\Services\nls\n' "$cs" | hivexsh "$sys" 2>/dev/null)
+  return 0
+}
 
 linux_root() {
   local f v
@@ -72,11 +162,12 @@ linux_root() {
   [ -z "$HOST" ] && [ -f "$f" ] && HOST=$(clean "$(sed -n 's/^HOSTNAME=//p' "$f" | tr -d "\"'" | head -1)")
   case "$HOST" in localhost|localhost.localdomain) HOST="" ;; esac
   PLAT=linux
+  linux_look
   return 0
 }
 
 windows_root() {
-  local cfg sys sw cs v build
+  local cfg sys sw cs v build it yr b ed
   cfg=$(ci "$P" Windows System32 config) || cfg=$(ci "$P" WINNT System32 config) || return 1
   sys=$(ci "$cfg" SYSTEM) || return 1
   sw=$(ci "$cfg" SOFTWARE) || sw=""
@@ -84,14 +175,30 @@ windows_root() {
   cs=$(printf 'ControlSet%03d' "${cs:-1}")
   HOST=$(clean "$(hivexget "$sys" "\\$cs\\Control\\ComputerName\\ComputerName" ComputerName 2>/dev/null)")
   if [ -n "$sw" ]; then
-    v=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' ProductName 2>/dev/null)
-    build=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber 2>/dev/null | tr -cd '0-9')
-    # Windows 11 still calls itself "Windows 10" in this value.
-    case "$v" in "Windows 10"*) [ "${build:-0}" -ge 22000 ] && v="Windows 11${v#Windows 10}" ;; esac
+    v=$(text "$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' ProductName 2>/dev/null)")
+    build=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber 2>/dev/null | tr -cd '0-9' | cut -c1-6)
+    it=$(text "$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' InstallationType 2>/dev/null)")
+    # The year from the build, not from ProductName: Windows 11 still says
+    # "Windows 10", some builds of Server 2025 say "Server 2022". The same
+    # rule as inventory.WindowsName (internal/inventory/winname.go): keep
+    # the two the same.
+    case "$it" in
+      *Server*)
+        yr=""; b=${build:-0}
+        if [ "$b" -ge 26100 ]; then yr=2025; elif [ "$b" -ge 20348 ]; then yr=2022
+        elif [ "$b" -eq 17763 ]; then yr=2019; elif [ "$b" -eq 14393 ]; then yr=2016; fi
+        if [ -n "$yr" ]; then
+          ed=""
+          case "$v" in *"Windows Server"*) ed=$(printf '%s' "$v" | sed -E 's/^(Microsoft )?Windows Server( [0-9]{4}( R2)?)?//') ;; esac
+          v="Windows Server $yr$ed"
+        fi ;;
+      *) case "$v" in "Windows 10"*) [ "${build:-0}" -ge 22000 ] && v="Windows 11${v#Windows 10}" ;; esac ;;
+    esac
     OS=$(text "$v")
   fi
   [ -n "$OS" ] || OS=Windows
   PLAT=windows
+  windows_look "$sys" "$cs"
   return 0
 }
 
@@ -115,8 +222,37 @@ try() { # try DEV FSTYPE
   return $found
 }
 
-if [ -n "${HCIMIG_PROBE_DEVS:-}" ]; then
+if [ -n "${HCIMIG_PROBE_ROOT:-}" ]; then
+  P=$HCIMIG_PROBE_ROOT
+  linux_root || windows_root
+elif [ -n "${HCIMIG_PROBE_DEVS:-}" ]; then
   for pair in $HCIMIG_PROBE_DEVS; do try "${pair%%:*}" "${pair##*:}" && break; done
+elif [ -n "${HCIMIG_PROBE_DISKS:-}" ]; then
+  # The disks of a new VM between two copies: read-only before anything
+  # looks at them (a RAID set or a volume group that the kernel puts
+  # together must not write its own marks on them), then their partition
+  # tables as the copy wrote them.
+  trap 'release' EXIT
+  trap 'exit 143' TERM INT HUP
+  for d in $HCIMIG_PROBE_DISKS; do blockdev --setro "$d" 2>/dev/null; done
+  for d in $HCIMIG_PROBE_DISKS; do
+    blockdev --flushbufs "$d" 2>/dev/null
+    partprobe "$d" 2>/dev/null || blockdev --rereadpt "$d" 2>/dev/null || partx -u "$d" 2>/dev/null
+  done
+  udevadm settle -t 10 2>/dev/null
+  mdadm --assemble --scan --readonly >/dev/null 2>&1
+  vgchange -ay >/dev/null 2>&1
+  udevadm settle -t 5 2>/dev/null
+  # Volumes first, as below; only what is on the named disks. What is on
+  # each is read off the device itself (blkid -p): the copy has just
+  # written these disks, and a note taken of them earlier may be stale.
+  while read -r dev; do
+    fs=$(blkid -p -o value -s TYPE "$dev" 2>/dev/null)
+    [ -n "$fs" ] || continue
+    try "$dev" "$fs" && break
+  done < <(lsblk -lnpo NAME,TYPE $HCIMIG_PROBE_DISKS 2>/dev/null | awk '$2=="lvm" || $2 ~ /^raid/ || $2=="md"{print $1}'; lsblk -lnpo NAME,TYPE $HCIMIG_PROBE_DISKS 2>/dev/null | awk '$2=="part" || $2=="disk" || $2=="loop"{print $1}')
+  trap - EXIT
+  release
 else
   for d in $(lsblk -dnpo NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}'); do blockdev --setro "$d" 2>/dev/null; done
   mdadm --assemble --scan --readonly >/dev/null 2>&1
@@ -133,6 +269,11 @@ else
   udevadm settle -t 5 2>/dev/null
 fi
 
-jq -cn --arg h "$HOST" --arg o "$OS" --arg p "$PLAT" \
-  '{hostname:$h, os:$o, platform:$p} | with_entries(select(.value != ""))'
+# arr NAME...: the names as a JSON list ([] for none).
+arr() { if [ $# -gt 0 ]; then printf '%s\n' "$@" | jq -R . | jq -cs .; else echo '[]'; fi; }
+LOOK=$(jq -cn --arg pt "$PT" --argjson s "$(arr ${SVCS[@]+"${SVCS[@]}"})" --argjson u "$(arr ${UNITS[@]+"${UNITS[@]}"})" --arg o "$ORATAB" \
+  '{product_type:$pt, services:$s, units:$u, oratab:($o == "1")} | with_entries(select(.value != "" and .value != [] and .value != false))' 2>/dev/null)
+[ -n "$LOOK" ] || LOOK='{}'
+jq -cn --arg h "$HOST" --arg o "$OS" --arg p "$PLAT" --argjson l "$LOOK" \
+  '{hostname:$h, os:$o, platform:$p, look:$l} | with_entries(select(.value != "" and .value != {}))'
 exit 0

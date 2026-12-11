@@ -86,6 +86,62 @@ type MappingMatch struct {
 	Folder     string `json:"folder,omitempty"`
 	Network    string `json:"network,omitempty"`
 	Name       string `json:"name,omitempty"` // pattern with * and ?
+	// Tag, Attribute: what people wrote about the VM on the source
+	// platform (handoff.go). Tag: "category=name" or just "name" (a tag of
+	// that name in any category). Attribute: "name=value", or just "name"
+	// (the VM has that custom attribute, whatever its value). * and ? in
+	// either part; upper and lower case are the same. A machine whose
+	// platform gave no tags or attributes matches no such rule.
+	Tag       string `json:"tag,omitempty"`
+	Attribute string `json:"attribute,omitempty"`
+}
+
+// wildMatch: s against a pattern with * (any run of characters) and ?
+// (any one), upper and lower case the same. Unlike path.Match, * also
+// passes a slash: tag and attribute values may hold one.
+func wildMatch(pat, s string) bool {
+	p, t := []rune(strings.ToLower(pat)), []rune(strings.ToLower(s))
+	pi, ti, star, mark := 0, 0, -1, 0
+	for ti < len(t) {
+		switch {
+		case pi < len(p) && (p[pi] == '?' || p[pi] == t[ti]):
+			pi++
+			ti++
+		case pi < len(p) && p[pi] == '*':
+			star, mark = pi, ti
+			pi++
+		case star >= 0:
+			pi = star + 1
+			mark++
+			ti = mark
+		default:
+			return false
+		}
+	}
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
+}
+
+// pairMatch: one "key=value" of a machine against a rule's "key=value" or
+// "value"/"key" alone (keyOnly: the part given alone is the key, as for an
+// attribute; otherwise the value, as for a tag's name).
+func pairMatch(want, have string, keyOnly bool) bool {
+	hk, hv := have, ""
+	if i := strings.IndexByte(have, '='); i >= 0 {
+		hk, hv = have[:i], have[i+1:]
+	} else if !keyOnly {
+		hk, hv = "", have
+	}
+	i := strings.IndexByte(want, '=')
+	if i < 0 {
+		if keyOnly {
+			return wildMatch(strings.TrimSpace(want), hk)
+		}
+		return wildMatch(strings.TrimSpace(want), hv)
+	}
+	return wildMatch(strings.TrimSpace(want[:i]), hk) && wildMatch(strings.TrimSpace(want[i+1:]), hv)
 }
 
 // MappingRule is one rule: the first that matches wins.
@@ -94,6 +150,25 @@ type MappingRule struct {
 	Note   string       `json:"note,omitempty"`
 	Match  MappingMatch `json:"match"`
 	Target Target       `json:"target"`
+	// AppGroup, AppTier: a machine this rule matches first goes into this
+	// application group, at this place of its start order, when it is
+	// added without a group of its own (appgroup.go). "" = none.
+	AppGroup string `json:"app_group,omitempty"`
+	AppTier  int    `json:"app_tier,omitempty"`
+}
+
+// groupOf: the application group the rules give a machine: that of the
+// first rule that matches it ("" when that rule names none).
+func (mp *Mappings) groupOf(o *Origin, name string) (group string, tier int, rule string) {
+	if mp == nil {
+		return "", 0, ""
+	}
+	for _, r := range mp.Rules {
+		if r.matches(o, name) {
+			return r.AppGroup, r.AppTier, r.Name
+		}
+	}
+	return "", 0, ""
 }
 
 // Mappings: the rules in order and the defaults per site ("*": every site).
@@ -136,6 +211,24 @@ func (r *MappingRule) matches(o *Origin, name string) bool {
 	if mt.Name != "" {
 		ok, err := path.Match(strings.ToLower(mt.Name), strings.ToLower(name))
 		if err != nil || !ok {
+			return false
+		}
+	}
+	if mt.Tag != "" {
+		found := false
+		for _, tg := range o.Tags {
+			found = found || pairMatch(mt.Tag, tg, false)
+		}
+		if !found {
+			return false
+		}
+	}
+	if mt.Attribute != "" {
+		found := false
+		for k, v := range o.Attrs {
+			found = found || pairMatch(mt.Attribute, k+"="+v, true)
+		}
+		if !found {
 			return false
 		}
 	}
@@ -233,6 +326,17 @@ func (m *Manager) validateMappings(mp *Mappings) error {
 			if _, err := path.Match(r.Match.Name, ""); err != nil {
 				return fmt.Errorf("rule %s: the name pattern %q is not valid", r.Name, r.Match.Name)
 			}
+		}
+		r.Match.Tag, r.Match.Attribute = strings.TrimSpace(r.Match.Tag), strings.TrimSpace(r.Match.Attribute)
+		for what, v := range map[string]string{"tag": r.Match.Tag, "attribute": r.Match.Attribute} {
+			if i := strings.IndexByte(v, '='); i >= 0 && (strings.TrimSpace(v[:i]) == "" || strings.TrimSpace(v[i+1:]) == "") {
+				return fmt.Errorf("rule %s: the %s %q has an empty side: write it as name=value (* for any)", r.Name, what, v)
+			}
+		}
+		if r.AppGroup = strings.TrimSpace(r.AppGroup); r.AppGroup == "" {
+			r.AppTier = 0
+		} else if !appGroupName.MatchString(r.AppGroup) || r.AppTier < 0 || r.AppTier > appGroupMaxTier {
+			return fmt.Errorf("rule %s: an application group needs a name of letters, digits, . _ - (at most 64, no spaces) and a tier from 1 to %d", r.Name, appGroupMaxTier)
 		}
 		if r.Target.empty() {
 			return fmt.Errorf("rule %s says nowhere to go: give a destination, datastore, pool or networks", r.Name)
@@ -739,7 +843,7 @@ func (m *Manager) hResolve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		add := func(v *vmRow) {
-			it := &resolveItem{Ref: v.Ref, Name: v.Name, Origin: v.Origin.clone(), Need: resolveNeed{CPUs: v.CPUs, MemoryMB: v.MemoryMB, DiskMB: v.DiskBytes >> 20}}
+			it := &resolveItem{Ref: v.Ref, Name: v.Name, Origin: v.Origin.lean(), Need: resolveNeed{CPUs: v.CPUs, MemoryMB: v.MemoryMB, DiskMB: v.DiskBytes >> 20}}
 			if it.Origin == nil {
 				it.Origin = &Origin{Connection: c.Name}
 			}
@@ -804,7 +908,7 @@ func (m *Manager) hResolve(w http.ResponseWriter, r *http.Request) {
 		m.nodeOrigin(n)
 		// What the default gives: software RAID as plain disks.
 		spec := dest.SpecFor(jobMachine(&Job{Plain: n.Machine.Plain.HasChanges()}, n.Machine), n.Name, false)
-		it := &resolveItem{Node: id, Name: n.Name, Origin: n.Origin.clone(), nics: spec.NICs, diskMB: spec.DiskMB,
+		it := &resolveItem{Node: id, Name: n.Name, Origin: n.Origin.lean(), nics: spec.NICs, diskMB: spec.DiskMB,
 			Need: resolveNeed{CPUs: spec.CPUs, MemoryMB: spec.MemoryMB}}
 		for _, d := range spec.DiskMB {
 			it.Need.DiskMB += d

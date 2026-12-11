@@ -8,6 +8,7 @@
 package source
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -32,6 +33,13 @@ type Options struct {
 	FreezeMaxMinutes int
 	// NoSnapshot (Windows) reads the live disks without a VSS shadow copy.
 	NoSnapshot bool
+	// NoShadowSet (Windows): do not ask for one shadow copy set of all
+	// volumes with the applications' writers (shadowset.go); every volume
+	// gets a shadow copy of its own, one after the other, as before.
+	NoShadowSet bool
+	// Build: this program's version, for the record of shadow copy sets
+	// that were begun and never ended (shadowTryBegin).
+	Build string
 	// TrackWrites (Linux) records which areas of the disks are written
 	// between passes, so that a later pass reads only those. Only for a
 	// process that stays up between passes (the managed agent): what a
@@ -73,6 +81,10 @@ type Session struct {
 	// Volumes: what each volume read from a snapshot says of its free space
 	// (Windows; see fsfree.go). Empty elsewhere.
 	Volumes []VolumeNote
+	// Shadow: how the volumes were held for this pass (Windows: one shadow
+	// copy set with the applications' writers, one without, or a shadow
+	// copy per volume; shadowset.go). nil elsewhere.
+	Shadow *ShadowNote
 	// Held, when set, says whether what the session holds the source with
 	// (frozen file systems) is still in place: an error when it was let go
 	// before the session was closed. A final pass asks before it lets the
@@ -181,6 +193,12 @@ func Inventory(o Options) (*inventory.Machine, error) {
 		m.Sets = localSets()
 		m.DevAliases = localAliases(m.Disks)
 		m.Plain = localPlain(m.Disks)
+		if !m.BootImage {
+			// A powered-off machine started from the boot image runs the
+			// image's system: its own roles were read from its disks
+			// (guestIdentity).
+			m.Roles = localRoles()
+		}
 	}
 	// The boot disk always goes first: it lands on the first disk slot of
 	// the new VM, which is what HCI boots from.
@@ -192,6 +210,11 @@ func Inventory(o Options) (*inventory.Machine, error) {
 		m.Firmware = fw
 	} else {
 		m.Firmware = inventory.GuessFirmware(m.Disks)
+	}
+	if len(o.Images) == 0 {
+		// The machine this runs on: the source itself, or the powered-off
+		// source the boot image was started on.
+		m.TPM = localTPM()
 	}
 	if o.Plain {
 		moved, err := m.Plain.FollowIDs(o.PlainIDs)
@@ -248,6 +271,9 @@ func baseMachine() *inventory.Machine {
 	if runtime.GOOS == "linux" {
 		m.Hardware = inventory.ReadHardware("")
 	}
+	// Linux and Windows (since 2026-12-11): an agent installed again on the
+	// same machine is the same source (manager, sameMachineAgain).
+	m.MachineID = localMachineID()
 	guestIdentity(m, os.Getenv)
 	return m
 }
@@ -279,6 +305,15 @@ func guestIdentity(m *inventory.Machine, getenv func(string) string) {
 	}
 	if getenv("HCIMIG_BOOT_IMAGE") == "1" {
 		m.BootImage = true
+		// The system that runs is the image's: its id is not the machine's.
+		m.MachineID = ""
+	}
+	// What the system on the disks is used for (probe-guest's "look").
+	if v := getenv("HCIMIG_GUEST_LOOK"); v != "" && len(v) < 16<<10 {
+		var f inventory.GuestFacts
+		if json.Unmarshal([]byte(v), &f) == nil {
+			m.Roles = f.Roles()
+		}
 	}
 }
 

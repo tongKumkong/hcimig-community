@@ -506,3 +506,22 @@ func TestHostRemovalTakesTheSpoolsItsReadersMarked(t *testing.T) {
 		t.Fatal("an agent's removal took the spool of a host's reader")
 	}
 }
+
+// "agent --uninstall" without --log-spool (the lab, 2026-12-11): the
+// spool the service kept in hcimig's own folder is removed with it, not
+// left and reported "partial".
+func TestUninstallByHandTakesTheServiceSpool(t *testing.T) {
+	f := newFakeMachine(t)
+	af := f.files()
+	af.Spool = "" // the command does not know the service's identity
+	u := &uninstaller{files: af, removeProgram: osRemove, lt: quietTrace(), step: "cleanup.agent"}
+	u.extraSpools = ownSpools(af.Dirs)
+	res := u.run()
+	if res.State != "removed" || exists(f.spool) || exists(f.hdir) {
+		t.Fatalf("result %+v, spool left %v", res, exists(f.spool))
+	}
+	// A folder not named hcimig is not searched.
+	if got := ownSpools([]string{f.cache}); len(got) != 0 {
+		t.Fatalf("searched outside hcimig's folder: %v", got)
+	}
+}

@@ -23,6 +23,91 @@ import (
 // first copy was cut short is not: what it has of that copy would be
 // compared again from the start.
 
+// RecordLost is Job.RecordLost: when the new VM lost its record of what is
+// on its disks, and whether hcimig restarted it from the boot image
+// (reimage) or something else did (its platform, a person).
+type RecordLost struct {
+	At      time.Time `json:"at"`
+	Reimage bool      `json:"reimage,omitempty"`
+	// Copy: the manager started a copy by itself to make the record again
+	// (receiverRun). A person's pause stops it or takes it out of its line;
+	// resume starts it again (the lab, release 144: after pause and resume
+	// that copy was gone, and the record still said it was started).
+	Copy bool `json:"copy,omitempty"`
+}
+
+// owedCopyAgain starts again, after a person's resume, the copy the manager
+// had started by itself to make the new VM's record again (RecordLost.Copy)
+// when the pause stopped it or took it out of its line. m.mu held.
+func (m *Manager) owedCopyAgain(j *Job) {
+	r := j.RecordLost
+	if r == nil || !r.Copy || j.busy != "" || j.QueuedAt != nil || j.State != "synced" && j.State != "ready" {
+		return
+	}
+	if err := m.startPass(j, false); err != nil {
+		j.logStep(trace.Warn, "destination.restarted", trace.PhFail, "the copy that makes the new VM's record of its disks again (it was paused) could not be started again: "+err.Error()+". Run a copy before the cutover, or the cutover compares everything first, with the source on", nil)
+		return
+	}
+	what := "started again"
+	if j.QueuedAt != nil {
+		what = "back in the line: it waits its turn and then starts by itself"
+	}
+	j.logStep(trace.Info, "destination.restarted", trace.PhOK, "resumed: the copy that makes the new VM's record of its disks again (the pause stopped it) is "+what, nil)
+}
+
+// hadGoodCopy: a copy onto the new VM ended well (not a final one).
+func hadGoodCopy(j *Job) bool {
+	for _, p := range j.Passes {
+		if p.OK && !p.Final {
+			return true
+		}
+	}
+	return false
+}
+
+// recordLost notes that the new VM's record is gone, keeping an earlier
+// note (reimage notes it before the VM reports in again). m.mu held.
+func (m *Manager) recordLost(j *Job) {
+	if j.RecordLost == nil {
+		j.RecordLost = &RecordLost{At: time.Now().UTC()}
+	}
+}
+
+// recordLostWords: why the new VM has no record, in words ("" when it has
+// one).
+func recordLostWords(j *Job) string {
+	r := j.RecordLost
+	if r == nil {
+		return ""
+	}
+	how := "the new VM was restarted"
+	if r.Reimage {
+		how = "the new VM was restarted from the boot image"
+	}
+	return how + " at " + r.At.Format("15:04 MST") + " and has no record of what is on its disks since then"
+}
+
+// noRecordWhy: why a pass ordered as c goes without the record of the last
+// good copy ("" when it has one, or for a first copy). m.mu held.
+func (m *Manager) noRecordWhy(j *Job, c *Command) string {
+	if c.Last != nil || !hadGoodCopy(j) {
+		return ""
+	}
+	switch {
+	case j.RecordLost != nil:
+		return recordLostWords(j)
+	case j.NoMemo:
+		return "this source's report of what changed was once proven wrong, so no copy of this machine goes by it"
+	case m.recordTrust(j).Mode == RecordOff:
+		return "the source's record of what changed is switched off for this machine"
+	case c.Rehash:
+		return "the new VM's disks were read again (a verify)"
+	case j.FinalLeftNoRecord && attemptSince(j):
+		return attemptNoRecordWords
+	}
+	return "the last good copy left no record this copy could go by"
+}
+
 // receiverOlder reports the build the job's new VM runs when it is older
 // than the manager's ("" when it is not, or not known). m.mu held.
 func (m *Manager) receiverOlder(j *Job) string {
@@ -72,6 +157,13 @@ func (m *Manager) reimage(j *Job, why string) error {
 		j.VM.NoTools = true // said on the machine's page before the cutover
 	}
 	j.logStep(trace.Info, "provision.reimage", trace.PhOK, "the new VM was restarted from the current boot image; it reports in by itself", nil)
+	j.GivenUpSwitched = false
+	if hadGoodCopy(j) {
+		// Its record of what is on its disks went with the restart: a
+		// cutover now compares everything first, with the source on.
+		j.Memo, j.RecordLost = nil, &RecordLost{At: time.Now().UTC(), Reimage: true}
+	}
+	m.backReimaged(j)
 	if j.State == "failed" && j.Receiver == "" {
 		// It never reported in (it could not be started from the image, or
 		// it was started and stayed silent): it is waited for again, and

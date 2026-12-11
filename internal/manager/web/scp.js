@@ -80,10 +80,14 @@
         dp.image ? el('div', { 'data-pool-image': dp.image }, el('dt', null, t('scp.route.image')), el('dd', { class: 'server-text' }, dp.image_name || dp.image)) : null,
         el('div', null, el('dt', null, t('dest.machines')), el('dd', null, tn('dest.inUse', n, { n: n }))));
     }
+    // autoDest: the pool's SCP destination when the manager made it by
+    // itself (one network to copy on; scpauto.go) and nobody changed it since.
+    function autoDest(c, p) { var d = p.state === 'ready' ? routeDest(c, p) : null; return d && (d.params || {}).auto === '1' ? d : null; }
     function routeNow(c, p) {
       var d = routeDest(c, p);
       if (!d) return null;
-      return [destFacts(d),
+      // Made by itself: its one line above says the network; the rest is automatic.
+      return [autoDest(c, p) ? null : destFacts(d),
         // Looked at through SCP when saved and on Check again, as an HCI
         // destination is: what would stop the first new VM shows here.
         d.check || d.checking ? el('div', { class: 'pool-check', 'data-pool-check': d.name }, K.checkFor('scp-destination', d.name, d.check, d.checking, d, c.about)) : null];
@@ -92,8 +96,11 @@
     // filled with what its SCP destination has (edit: saved under the same
     // name; new VMs follow it, the ones made already stay where they are).
     function openRoute(c, p, edit) {
-      var key = c.name + '|' + p.id, dp = edit ? edit.params || {} : {};
-      var x = A.scpRoute[key] = { open: true, loading: true, edit: edit ? edit.name : '', f: { network: dp.network || '', storage: dp.storage || '', group: dp.group || '', policy: dp.storage_policy || '', image: dp.image || '', useImage: !!dp.image, name: edit ? edit.name : '' } };
+      var key = c.name + '|' + p.id, dp = edit ? edit.params || {} : {}, had = A.scpRoute[key];
+      // Opened from the pool's row ("More settings"): the lists read for
+      // the row, and the network chosen there, carry over.
+      if (!edit && had && had.data && !had.edit) { had.open = true; had.err = null; K.render(); return had; }
+      var x = A.scpRoute[key] ={ open: true, loading: true, edit: edit ? edit.name : '', f: { network: dp.network || '', storage: dp.storage || '', group: dp.group || '', policy: dp.storage_policy || '', image: dp.image || '', useImage: !!dp.image, name: edit ? edit.name : '' } };
       K.api('/api/connections/' + enc(c.name) + '/scp/pools/' + enc(p.id) + '/route').then(function (r) {
         x.data = r; x.loading = false;
         // Automatic ('') = the virtual datastore with most room; another
@@ -153,6 +160,60 @@
         if (x && x.open) { x.open = false; K.render(); return; }
         openRoute(c, p, edit);
       } });
+    }
+    // A pool with no HCI route ready: making VMs through SCP is its main
+    // way (owner, 2026-12-11), the HCI sign-in the other one. Its one
+    // choice, the network to copy on, is in the row; the rest of the form
+    // stays behind "More settings". Not for a pool whose SCP destination
+    // a person removed: there the HCI sign-in stays first.
+    function inlineRoute(c, p) {
+      if (['needs-sign-in', 'locked', 'needs-destination'].indexOf(p.state) < 0 || p.route_removed) return null;
+      return routeChoices(c, p);
+    }
+    // routeChoices: SCP's lists for the pool, read once while the card is
+    // shown (again on "List again"), kept in A.scpRoute as the form's.
+    function routeChoices(c, p) {
+      var key = c.name + '|' + p.id, x = A.scpRoute[key];
+      if (x && !x.edit && (x.data || x.loading || x.err)) return x;
+      x = A.scpRoute[key] = { open: false, loading: true, edit: '', f: { network: '', storage: '', group: '', policy: '', image: '', useImage: false, name: '' } };
+      K.api('/api/connections/' + enc(c.name) + '/scp/pools/' + enc(p.id) + '/route').then(function (r) {
+        x.data = r; x.loading = false;
+        if (!x.f.network && (r.networks || []).length === 1) x.f.network = r.networks[0].id;
+        K.render();
+      }, function (e) { x.err = e.message; x.loading = false; K.render(); });
+      return x;
+    }
+    // otherWay: the HCI route of a pool whose VMs are (or can be) made
+    // through SCP, as a quiet button.
+    function otherWay(p) {
+      var h = p.hci || {}, o = { variant: 'quiet', size: 'sm', key: 'pool-do-' + p.id };
+      if (!h.connection) return h.address ? U.linkButton(t('scp.do.signinInstead', { address: h.address }), '#/destinations/new?address=' + enc(h.address), o) : null;
+      if (!h.unlocked) return U.linkButton(t('scp.do.againInstead', { address: h.address || h.connection }), '#/destinations?q=' + enc(h.connection), o);
+      if (!(h.destinations || []).length) return U.linkButton(t('scp.do.destInstead'), '#/destinations/edit/' + enc(h.connection), o);
+      return null;
+    }
+    // inlinePart: the row's text and network choice; null when the lists
+    // could not be read (the row is then as before: the HCI sign-in first,
+    // "Make VMs through SCP" beside it).
+    function inlinePart(c, p, x) {
+      if (x.loading) return { body: U.skeleton(1, t('load.route', { pool: p.name })), actions: [otherWay(p)] };
+      if (!x.data) return null;
+      var nets = x.data.networks || [];
+      if (!nets.length) return { shape: 'no-net', body: U.callout('warn', t('scp.route.noNet'), el('p', null, t('scp.route.noNetText'))), actions: [poolAction(p)] };
+      var f = x.f, opts = (nets.length > 1 ? [['', t('scp.route.pickNet')]] : []).concat(nets.map(function (n) { return [n.id, n.name]; }));
+      var use = function () {
+        x.saving = true; x.err = null;
+        return K.api('/api/connections/' + enc(c.name) + '/scp/pools/' + enc(p.id) + '/route', { method: 'POST', body: { network: f.network } }).then(function () {
+          x.saving = false; info(c.name, true); K.load();
+        }, function (e) { x.saving = false; x.err = e.message; K.render(); });
+      };
+      return { shape: 'choose', badge: U.badge('warn', t('scp.state.chooseNet')),
+        body: [el('p', { class: 'small', 'data-pool-text': '1' }, t('scp.route.inline')),
+          U.field(t('scp.route.net'), U.select(f, 'network', opts, { key: 'route-net-' + p.id, onChange: function () { K.render(); } })),
+          x.err ? U.problem(t('scp.route.saveErr'), x.err) : null],
+        actions: [button(t('scp.route.use'), { variant: 'primary', size: 'sm', key: 'route-use-' + p.id, disabled: !f.network || x.saving, onClick: use }),
+          button(t('scp.route.more'), { variant: 'quiet', size: 'sm', key: 'pool-route-' + p.id, onClick: function () { openRoute(c, p, null); } }),
+          otherWay(p)] };
     }
     // editRoute: "Change settings" of an SCP destination (Destinations
     // page): its pool's form, opened and shown.
@@ -252,7 +313,11 @@
       var x = info(c.name), d = x.data;
       card.appendChild(el('div', { class: 'scp-head' }, el('div', null, el('h3', { class: 'card-title' }, c.name), el('p', { class: 'muted small', 'data-scp-address': c.name }, [addr(c), c.about, d ? tn('scp.tenants', d.tenants, { n: d.tenants }) : '', d ? t('inv.age', { ago: C.duration(d.age_s) }) : ''].filter(Boolean).join(' · '))),
         el('div', { class: 'row', 'data-scp-controls': c.name },
-          button(t('inv.refresh'), { variant: 'quiet', size: 'sm', icon: 'refresh', key: 'scp-refresh-' + c.name, onClick: function () { info(c.name, true); } }),
+          button(t('inv.refresh'), { variant: 'quiet', size: 'sm', icon: 'refresh', key: 'scp-refresh-' + c.name, onClick: function () {
+            // The pools' lists are read again too (a network added in SCP since).
+            Object.keys(A.scpRoute).forEach(function (k) { var r = A.scpRoute[k]; if (k.indexOf(c.name + '|') === 0 && r && !r.open && !r.loading) delete A.scpRoute[k]; });
+            info(c.name, true);
+          } }),
           K.resignButton(c), K.removeConnButton(c))));
       var cb = K.certBlock(c); if (cb) card.appendChild(cb);
       var rb = K.refusedBlock(c); if (rb) card.appendChild(rb);
@@ -277,17 +342,24 @@
         } })), el('span', { class: 'muted small' }, t('dest.count', { shown: match.length, n: pools.length }))));
       var rowOf = function (p) {
         var bad = stuck(p), rk = c.name + '|' + p.id, formOpen = !!(A.scpRoute[rk] && A.scpRoute[rk].open);
-        var main = poolAction(p);
-        return el('li', { class: 'pool-row tone-' + (bad ? 'bad' : NEXT[p.state] || 'neutral'), 'data-pool': p.id, 'data-pool-state': p.state, 'data-pool-stuck': bad ? '1' : null },
-          el('div', { class: 'grow' }, el('div', { class: 'pool-name' }, el('strong', null, p.name), ' ', bad ? U.badge('bad', t('dest.state.bad')) : U.badge(NEXT[p.state] || 'neutral', t('scp.state.' + p.state))),
-            // SCP's and the manager's sentence for what this pool needs next.
-            el('p', { class: 'small server-text', 'data-pool-text': '1' }, p.text),
+        var main = poolAction(p), ad = autoDest(c, p);
+        // No HCI route ready: through SCP first (inlinePart); made by itself: one line (ad).
+        var ix = formOpen ? null : inlineRoute(c, p), ip = ix ? inlinePart(c, p, ix) : null;
+        var text = ad ? el('p', { class: 'small muted', 'data-pool-text': '1', 'data-pool-auto': ad.name }, t('scp.route.auto', { net: (ad.params || {}).network_name || (ad.params || {}).network }))
+          : ip ? ip.body
+          // SCP's and the manager's sentence for what this pool needs next.
+          : el('p', { class: 'small server-text', 'data-pool-text': '1' }, p.text);
+        var actions = ip ? ip.actions : [main, routeButton(c, p, !!main), linkButton(c, p), ad ? otherWay(p) : null, p.state === 'ready' && routeDest(c, p) ? K.removeDestButton(routeDest(c, p)) : null];
+        return el('li', { class: 'pool-row tone-' + (bad ? 'bad' : ip && ip.shape === 'choose' ? 'warn' : NEXT[p.state] || 'neutral'), 'data-pool': p.id, 'data-pool-state': p.state, 'data-pool-stuck': bad ? '1' : null,
+          'data-pool-shape': ad ? 'auto' : ip ? ip.shape || 'loading' : null },
+          el('div', { class: 'grow' }, el('div', { class: 'pool-name' }, el('strong', null, p.name), ' ', bad ? U.badge('bad', t('dest.state.bad')) : (ip && ip.badge) || U.badge(NEXT[p.state] || 'neutral', t('scp.state.' + p.state))),
+            text,
             p.state === 'ready' && p.tenants != null ? el('p', { class: 'small muted' }, tn('scp.poolTenants', p.tenants, { n: p.tenants })) : null,
             linkPart(c, p),
             routeNow(c, p),
             routeForm(c, p)),
           // While its form is open the form's own buttons are the ones to press.
-          formOpen ? null : el('div', { class: 'pool-actions' }, main, routeButton(c, p, !!main), linkButton(c, p), p.state === 'ready' && routeDest(c, p) ? K.removeDestButton(routeDest(c, p)) : null));
+          formOpen ? null : el('div', { class: 'pool-actions' }, actions));
       };
       var calm = function (p) { return p.state === 'ready' && !stuck(p); };
       var foldReady = !q && pools.length > 8;
@@ -718,7 +790,13 @@
         }
         put(bar, [el('span', { class: 'small muted grow', 'data-rules-version': String(D.version) }, t('rules.unsaved')),
           button(t('rules.save'), { variant: 'primary', key: 'rules-save', onClick: function () {
-            var body = { version: D.version, rules: D.rules.map(function (r) { return { name: r.name, note: r.note || '', match: r.match, target: r._tg ? targetOf(r._tg) : r.target }; }), defaults: {} };
+            var body = { version: D.version, rules: D.rules.map(function (r) {
+              var o = { name: r.name, note: r.note || '', match: r.match, target: r._tg ? targetOf(r._tg) : r.target };
+              // The application group a rule gives its machines goes back with it.
+              var ag = String(r.app_group || '').trim();
+              if (ag) { o.app_group = ag; o.app_tier = Math.max(1, parseInt(r.app_tier, 10) || 1); }
+              return o;
+            }), defaults: {} };
             Object.keys(D.defaults).forEach(function (k) { var x = D.defaults[k]; body.defaults[k] = x._tg ? targetOf(x._tg) : x; });
             return K.api('/api/mappings', { method: 'PUT', body: body }).then(function (m) { A.rules = { m: m, draft: JSON.parse(JSON.stringify(m)), dirty: false, open: {}, justSaved: true }; U.toast(t('rules.savedToast', { v: m.version }), 'ok'); K.render(); },
               function (e) { R.saveErr = e; R.conflict = e.status === 409; K.render(); });
@@ -762,7 +840,9 @@
       }
       return page;
     }
-    var MATCH = ['site', 'connection', 'cluster', 'host', 'folder', 'network', 'name'];
+    // tag, attribute: what people wrote about the VM on its source platform (category=name, name=value).
+    var MATCH = ['site', 'connection', 'cluster', 'host', 'folder', 'network', 'name', 'tag', 'attribute'];
+    var MATCH_EX = { name: 'fin-*', tag: 'env=prod', attribute: 'owner=finance' };
     function ruleCard(r, i, D, dirty) {
       var R = A.rules;
       if (!r._tg) r._tg = fromTarget(r.target);
@@ -774,7 +854,8 @@
       var open = !!r._open;
       var card = el('li', { class: 'rule-card' + (open ? ' is-open' : ''), 'data-rule': r.name || '(new)' },
         el('div', { class: 'rule-head' }, el('span', { class: 'rule-n' }, String(i + 1)),
-          el('div', { class: 'grow' }, el('strong', null, r.name || t('rules.unnamed')), el('div', { class: 'small muted' }, said.length ? said.join(' · ') : t('rules.matchAll'), where ? ' → ' + where : ''), netSaid ? el('div', { class: 'small muted', 'data-rule-nets': '1' }, netSaid) : null),
+          el('div', { class: 'grow' }, el('strong', null, r.name || t('rules.unnamed')), el('div', { class: 'small muted' }, said.length ? said.join(' · ') : t('rules.matchAll'), where ? ' → ' + where : ''),
+            r.app_group ? el('div', { class: 'small muted', 'data-rule-group': r.app_group }, t('rules.groupSaid', { group: r.app_group, tier: r.app_tier || 1 })) : null, netSaid ? el('div', { class: 'small muted', 'data-rule-nets': '1' }, netSaid) : null),
           button(null, { variant: 'quiet', size: 'icon', icon: 'up', ariaLabel: t('rules.up'), key: 'rule-up-' + i, disabled: i === 0, onClick: function () { move(-1); } }),
           button(null, { variant: 'quiet', size: 'icon', icon: 'down', ariaLabel: t('rules.down'), key: 'rule-down-' + i, disabled: i === D.rules.length - 1, onClick: function () { move(1); } }),
           button(t(open ? 'common.close' : 'rules.edit'), { variant: 'secondary', size: 'sm', key: 'rule-edit-' + i, onClick: function () { r._open = !open; K.render(); } })));
@@ -782,8 +863,17 @@
       var body = el('div', { class: 'rule-body', 'data-form': 'rule-' + i });
       body.appendChild(U.field(t('rules.name'), U.input(r, 'name', { key: 'rule-name-' + i, onInput: dirty })));
       body.appendChild(el('fieldset', { class: 'fs fs-inner' }, el('legend', { class: 'field-label' }, t('rules.when')), el('p', { class: 'field-hint' }, t('rules.whenHint')),
-        el('div', { class: 'rule-match' }, MATCH.map(function (k) { return U.field(t('rules.m.' + k), U.input(r.match, k, { key: 'rule-m-' + k + '-' + i, placeholder: k === 'name' ? 'fin-*' : '', onInput: dirty }), { optional: true }); }))));
+        el('div', { class: 'rule-match' }, MATCH.map(function (k) { return U.field(t('rules.m.' + k), U.input(r.match, k, { key: 'rule-m-' + k + '-' + i, placeholder: MATCH_EX[k] || '', onInput: dirty }), { optional: true }); }))));
       body.appendChild(el('fieldset', { class: 'fs fs-inner' }, el('legend', { class: 'field-label' }, t('rules.goes')), targetPart(r._tg, { key: 'rule-' + i, onChange: dirty })));
+      // Seldom needed: folded, open when the rule names a group.
+      if (K.feat('app-groups') || r.app_group) {
+        A.folds = A.folds || {};
+        if (A.folds['rule-ag-' + i] == null) A.folds['rule-ag-' + i] = !!r.app_group;
+        if (r.app_tier != null) r.app_tier = String(r.app_tier);
+        body.appendChild(K.fold('rule-ag-' + i, t('rules.group'), [el('p', { class: 'field-hint' }, t('rules.groupHint')), el('div', { class: 'rule-match' },
+          U.field(t('rules.groupName'), U.input(r, 'app_group', { key: 'rule-ag-' + i, placeholder: 'erp-shop', onInput: dirty }), { optional: true }),
+          U.field(t('rules.groupTier'), U.input(r, 'app_tier', { key: 'rule-agt-' + i, inputmode: 'numeric', placeholder: '1', onInput: dirty }), { optional: true }))], 'fold-quiet'));
+      }
       body.appendChild(el('div', { class: 'row' }, button(t('rules.remove'), { variant: 'quiet-danger', size: 'sm', icon: 'trash', key: 'rule-rm-' + i, onClick: function () { D.rules.splice(i, 1); R.dirty = true; K.render(); } })));
       card.appendChild(body);
       return card;

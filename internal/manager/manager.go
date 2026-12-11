@@ -28,6 +28,7 @@ import (
 	"hcimig/internal/platform"
 	"hcimig/internal/proto"
 	"hcimig/internal/scp"
+	"hcimig/internal/spaceguard"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
@@ -66,6 +67,17 @@ type Command struct {
 	// that the source reads only what changed since, also when its own
 	// process was restarted in between.
 	Last *transfer.PassMemo `json:"last,omitempty"`
+	// Earlier: the job's last pass ended unfinished (paused by the manager,
+	// stopped by a person, broken off) after it had compared something: when
+	// and how, so that the reader's first lines say how this pass goes on
+	// from it, and say it when the reader no longer has it (started again
+	// since). nil: none.
+	Earlier *transfer.EarlierPass `json:"earlier,omitempty"`
+	// Expect (sync): the source disks the earlier good copies of this job
+	// read; a source that has another set now is not copied
+	// (transfer.CheckDiskSet). ExpectNames: the names must match too.
+	Expect      []transfer.DiskRef `json:"expect,omitempty"`
+	ExpectNames bool               `json:"expect_names,omitempty"`
 	// NoAlloc (sync): do not use the source platform's record of unused and
 	// changed disk areas for this machine: it was caught being wrong.
 	NoAlloc bool `json:"no_alloc,omitempty"`
@@ -84,6 +96,23 @@ type Command struct {
 	// ShutdownFirst (sync, final): shut the source VM down through its
 	// platform before this final copy reads it (shutfirst.go).
 	ShutdownFirst bool `json:"shutdown_first,omitempty"`
+	// DisconnectFirst (sync, final): take the source VM off the network
+	// through its platform before this final copy reads it (shutfirst.go).
+	DisconnectFirst bool `json:"disconnect_first,omitempty"`
+	// HoldPause (sync, final, an agent on its own Linux system): keep the
+	// writes paused after the copy until the order that takes this machine
+	// off the network or shuts it down, or until "release-source"
+	// (pausehold.go).
+	HoldPause bool `json:"hold_pause,omitempty"`
+	// Paused (uninstall, shutdown-source, disconnect-source): the manager
+	// takes the source's writes to be still paused (HoldPause). A source
+	// that has let them go on meanwhile says so. (abort, drop): the manager
+	// pauses this copy to go on later (pace, a cutover's turn), no person
+	// stopped it: the steps it ends say paused, not failed or stopped.
+	Paused bool `json:"paused,omitempty"`
+	// Cards (reconnect-source): the network cards the reader disconnected
+	// before a final copy, as it reported them (Report.SourceNetOff).
+	Cards []NetCard `json:"cards,omitempty"`
 	// AcceptUnreadable: the operator chose to cut over although source
 	// ranges could not be read (transfer.UnreadableError).
 	AcceptUnreadable bool `json:"accept_unreadable,omitempty"`
@@ -99,6 +128,11 @@ type Command struct {
 	// job's setting nutanix_pd (auto when it has none). A reader that does
 	// not know the field reads as with off.
 	ProtectionDomain string `json:"nutanix_pd,omitempty"`
+	// Space (sync, a VM read from a snapshot or checkpoint): the free
+	// space the reader keeps on the storage that snapshot grows on, and
+	// what this VM is expected to write while it is copied
+	// (spacefloor.go). A reader that does not know the field keeps none.
+	Space *spaceguard.Config `json:"space,omitempty"`
 	// Disconnect (uninstall): take the source off the network after
 	// removing hcimig (its network cards are disabled, nothing is unplugged
 	// or reassigned).
@@ -112,6 +146,20 @@ type Command struct {
 	// Hyper-V host runs its self-check.
 	CheckURL        string `json:"check_url,omitempty"`
 	CheckThumbprint string `json:"check_thumbprint,omitempty"`
+	// StopServices (sync, final, a Windows agent on its own system): the
+	// services a person chose to have stopped on the source before this
+	// final copy reads anything (winsource.go). A reader that does not
+	// know the field stops nothing; the job's record then has no word of
+	// the source that it did.
+	StopServices []string `json:"stop_services,omitempty"`
+	// Services (start-services: the services the final copy was told to
+	// stop, for the record; the source starts what its own record says it
+	// stopped. check-services: the names a person chose, to be looked up).
+	Services []string `json:"services,omitempty"`
+	// NoShadowSet (sync, a Windows agent): a shadow copy per volume, one
+	// after the other, instead of one set of all volumes (the job's
+	// setting shadow_set=off).
+	NoShadowSet bool `json:"no_shadow_set,omitempty"`
 }
 
 // Node is an enrolled agent (source) or receiver (destination VM).
@@ -175,7 +223,15 @@ type Node struct {
 	Conn   string  `json:"connection,omitempty"`
 	VMRef  string  `json:"vm_ref,omitempty"`
 	Origin *Origin `json:"origin,omitempty"`
-	queue  []Command
+	// SeenOS: the system's name as the copied disks of this source say it
+	// (a reader through its platform; guestos.go): it replaces the
+	// platform's guest type in Machine.OS.
+	SeenOS string `json:"seen_os,omitempty"`
+	// Knows: RegisterReq.Knows of its last enrolment. InvAt: when its
+	// inventory last arrived (an enrolment, or a poll that carried it).
+	Knows []string  `json:"knows,omitempty"`
+	InvAt time.Time `json:"inventory_at,omitempty"`
+	queue []Command
 	// statusSeq counts the statuses the node reported (poll): a status
 	// newer than a command it was given says what it did about it;
 	// takenSeq: statusSeq when it last took commands.
@@ -188,12 +244,27 @@ type Node struct {
 
 // Pass records one finished sync.
 type Pass struct {
-	Start    time.Time `json:"start"`
-	Seconds  float64   `json:"seconds"`
-	Final    bool      `json:"final"`
-	Rehash   bool      `json:"rehash,omitempty"` // re-read the new VM's disks (a verify)
-	OK       bool      `json:"ok"`
-	Compared int64     `json:"compared"`
+	Start   time.Time `json:"start"`
+	Seconds float64   `json:"seconds"`
+	Final   bool      `json:"final"`
+	// GivenUp: a final pass that ended well, and whose cutover a person
+	// then gave up with its application group (appgroupcut.go): the new VM
+	// was not started and is not started from this copy.
+	GivenUp bool `json:"given_up,omitempty"`
+	Rehash  bool `json:"rehash,omitempty"` // re-read the new VM's disks (a verify)
+	// NoRecord: why this pass had no record of the last good copy to go
+	// by and compared everything ("" when it had one).
+	NoRecord string `json:"no_record,omitempty"`
+	// Shadow (a Windows agent's copy): writers | set | volumes, how the
+	// volumes were held (ShadowNote.Mode).
+	Shadow   string `json:"shadow,omitempty"`
+	OK       bool   `json:"ok"`
+	Compared int64  `json:"compared"`
+	// CompareAll: this pass read and compared every block (no record of
+	// what is on the new VM to go by, a verify, or the compare before a
+	// cutover). One that is paused or stopped keeps nothing of what it
+	// compared: the next pass compares everything again (stop.go).
+	CompareAll bool `json:"compare_all,omitempty"`
 	// Unchanged: the source had not changed since the last pass and was
 	// not read again, only checked (transfer.PassMemo).
 	Unchanged bool `json:"unchanged,omitempty"`
@@ -202,6 +273,10 @@ type Pass struct {
 	// because nothing had changed). Both in whole blocks.
 	Written int64 `json:"written,omitempty"`
 	NotRead int64 `json:"not_read,omitempty"`
+	// Named: what the source's record named as written, in bytes (the sum
+	// of its areas; Written is the whole blocks holding it). 0: not known
+	// (a reader older than release 145).
+	Named int64 `json:"named,omitempty"`
 	// Checked: bytes outside what was reported as written that such a pass
 	// read all the same, to test the report (the check sample). Written,
 	// Checked and NotRead together are the disks that were read that way.
@@ -226,13 +301,21 @@ type Pass struct {
 	FSFiles int64 `json:"fs_files,omitempty"`
 	// Cutover (final pass): seconds from the start of the cutover to the
 	// new VM being switched to its own disk.
-	Cutover   float64 `json:"cutover_seconds,omitempty"`
-	Changed   int64   `json:"changed"`
-	Wire      int64   `json:"wire"`
-	ReadErrs  int64   `json:"read_errors"`
-	Error     string  `json:"error,omitempty"`
-	Finalize  string  `json:"finalize_log,omitempty"`
-	Finalized bool    `json:"finalized"`
+	Cutover float64 `json:"cutover_seconds,omitempty"`
+	// Held (final pass): seconds the cutover waited for a person before the
+	// new VM was started (an address that answered, a hook that did not
+	// agree, a source not confirmed off). Not in Cutover; said apart.
+	Held float64 `json:"held_seconds,omitempty"`
+	// Ended (final pass): when its cutover ended, the new VM started (or
+	// left off as chosen): after the wait for its application group, which
+	// Cutover does not count.
+	Ended     *time.Time `json:"ended,omitempty"`
+	Changed   int64      `json:"changed"`
+	Wire      int64      `json:"wire"`
+	ReadErrs  int64      `json:"read_errors"`
+	Error     string     `json:"error,omitempty"`
+	Finalize  string     `json:"finalize_log,omitempty"`
+	Finalized bool       `json:"finalized"`
 	// Virtio: the guest adaptation proved the guest can start from a
 	// VirtIO disk (Linux with the driver in every ramdisk).
 	Virtio bool `json:"virtio,omitempty"`
@@ -324,13 +407,46 @@ type PlanMiss struct {
 type SourceHold struct {
 	At time.Time `json:"at"`
 	// Why: "failed" (the source's platform said the order failed), "silent"
-	// (no word in time).
+	// (no word in time), "address" (an address of the source answered on
+	// the new VM's own network before its start: addrcheck.go).
 	Why string `json:"why"`
-	// After: what was ordered: shutdown | disconnect.
+	// After: what was ordered: shutdown | disconnect (with "address" also
+	// keep: what the job does to its source).
 	After string `json:"after"`
 	// Again: the source can be told again (it is read through its platform;
 	// an agent has removed itself by now).
 	Again bool `json:"again,omitempty"`
+	// The rest is for "address" only. A cutover held for it has NOT
+	// switched the new VM to its own disk: the boot image still runs in
+	// it, so that it can look again.
+	// Addrs: who answered. Look: every address that was looked for, as the
+	// boot image is told again (addrlook.FormatItems). Looking, LookAt: a
+	// look that was ordered again and has not answered yet. CardsOff: this
+	// destination can start the new VM with its network cards
+	// disconnected. Final: when the final copy ended (the new VM holds the
+	// source as it was then).
+	Addrs    []AddrAnswer `json:"addrs,omitempty"`
+	Look     string       `json:"look,omitempty"`
+	Looking  string       `json:"looking,omitempty"`
+	LookAt   *time.Time   `json:"look_at,omitempty"`
+	CardsOff bool         `json:"cards_off,omitempty"`
+	Final    *time.Time   `json:"final,omitempty"`
+	// SrcSeen: a look of this hold saw a card of the source itself answer,
+	// so the source's own network is one the look sees (addrcheck.go
+	// lookUnseen).
+	SrcSeen bool `json:"source_seen,omitempty"`
+}
+
+// AddrAnswer is one address of the source that answered on the new VM's
+// network when the boot image asked for it (SourceHold.Addrs).
+type AddrAnswer struct {
+	IP  string `json:"ip"`
+	MAC string `json:"mac"`
+	// Card: the new VM's card it answered on, by the boot image's name.
+	Card string `json:"card,omitempty"`
+	// Source: the MAC address is one of the source's own cards (the
+	// source itself is still on that network); else another machine.
+	Source bool `json:"source,omitempty"`
 }
 
 // errSourceHeld: startDestination did not start the new VM (Job.SourceHold).
@@ -346,12 +462,17 @@ type Job struct {
 	// cutoverNow: a cutover is being started (collectorgate.go).
 	collWait   *time.Time
 	cutoverNow bool
+	// readerWait: since when a copy waits for its reader, which its host or
+	// collector was asked to start again (readerback.go).
+	readerWait *time.Time
 	// zone: the time zone of whoever asked for it (its name, timezone.go).
 	zone *time.Location
 	// progAt, progGap: the last progress report of the running pass and
 	// the longest pause between two (passwatch.go).
-	progAt      time.Time
-	progGap     time.Duration
+	progAt  time.Time
+	progGap time.Duration
+	// progPass: the pass the report in Progress was for.
+	progPass    int
 	Name        string            `json:"name"`
 	SourceNode  string            `json:"source_node"`
 	Disks       []string          `json:"disks,omitempty"` // empty = all fixed disks
@@ -378,6 +499,57 @@ type Job struct {
 	// SrcOffFirst: the reader of this cutover's final copy shut the source
 	// down before reading it (shutfirst.go).
 	SrcOffFirst bool `json:"source_off_first,omitempty"`
+	// SrcNetOffFirst: the reader of this cutover's final copy took the
+	// source off the network before reading it; SrcNetCards are the cards
+	// it disconnected and how they were, kept to connect exactly those
+	// again when the cutover does not happen (shutfirst.go).
+	SrcNetOffFirst bool      `json:"source_net_off_first,omitempty"`
+	SrcNetCards    []NetCard `json:"source_net_cards,omitempty"`
+	// SrcPaused: the final copy ended and the source's writes are still
+	// paused, until it is taken off the network (pausehold.go).
+	SrcPaused  bool `json:"source_paused,omitempty"`
+	pauseAsked bool // the final copy running now was ordered with HoldPause
+	// PauseHoldBy, PauseHoldAt: who set the job's pause_hold, and when (a
+	// person's choice; hcimig's preselection has none: pausehold.go).
+	PauseHoldBy string     `json:"pause_hold_by,omitempty"`
+	PauseHoldAt *time.Time `json:"pause_hold_at,omitempty"`
+	// WritesPaused: since when the source's writes are paused for the
+	// final copy, while they are (the source's word: its step
+	// source.freeze); nil when they go on.
+	WritesPaused *time.Time `json:"writes_paused_since,omitempty"`
+	// FinalMoment: when the last final copy's view of the source was taken
+	// (its writes paused, its shadow copy or snapshot made), on the
+	// source's word. FinalLetGo: when its writes went on again after that
+	// copy. RanOn: how long the source ran on after its final copy before
+	// it went off (moments.go).
+	FinalMoment *time.Time `json:"final_moment,omitempty"`
+	FinalLetGo  *time.Time `json:"final_let_go,omitempty"`
+	RanOn       *RanOn     `json:"source_ran_on,omitempty"`
+	// SrcServices: the services the source was told to stop before this
+	// cutover's final copy, until they are dealt with (started again when
+	// the cutover did not happen, left stopped when it did); SrcSvcStopped:
+	// what the source said it stopped, dependents included (winsource.go).
+	SrcServices   []string `json:"source_services,omitempty"`
+	SrcSvcStopped []string `json:"source_services_stopped,omitempty"`
+	srcSvcWarned  bool     // said once that they cannot be started again now
+	srcSvcSilent  bool     // said once that the source never said what it stopped
+	// SrcSvcHeard: the source said what it stopped. A final copy that ends
+	// without that word (an agent older than the setting) is a warning.
+	SrcSvcHeard bool `json:"source_services_heard,omitempty"`
+	// SvcLeftStopped: after the cutover, the services that stay stopped on
+	// the source (for the machine's page and the report).
+	SvcLeftStopped []string `json:"services_left_stopped,omitempty"`
+	// SvcFinalHeard: after the cutover, the source had said what it stopped
+	// before the final copy (SrcSvcHeard is cleared when the job is done;
+	// the report still says what was stopped: the lab, 2026-12-11).
+	SvcFinalHeard bool `json:"services_final_heard,omitempty"`
+	// Shadow: how a Windows agent held the volumes for the last copy
+	// (winsource.go). nil for every other source.
+	Shadow *ShadowNote `json:"shadow,omitempty"`
+	// ShadowLive: the last regular copy of a Windows agent read volumes
+	// while Windows ran, without a shadow copy (shadowlive.go): a cutover
+	// is refused on it unless a person accepted it (accept-live).
+	ShadowLive *ShadowLive `json:"shadow_live,omitempty"`
 	// SourceAfter is what a person chose for the source at cutover: "keep"
 	// (nothing is done to it), "disconnect" (its network cards are disabled:
 	// it keeps running, off the network, and nothing is unplugged), or
@@ -403,7 +575,13 @@ type Job struct {
 	// itself (queue.go). QueuedBehind names the machine it waits for.
 	QueuedAt     *time.Time `json:"queued_at,omitempty"`
 	QueuedBehind string     `json:"queued_behind,omitempty"`
-	skipTurn     bool       // an automatic retry goes on with a copy that had its turn
+	// WaitFrom: when this wait began, where that is not QueuedAt: a copy
+	// the manager paused keeps its old place in the line (QueuedAt: when
+	// it started running), but it has waited only since the pause (the
+	// lab, release 144: "its turn came after 37m28s" counted 20 minutes of
+	// its own running). nil: QueuedAt.
+	WaitFrom *time.Time `json:"wait_from,omitempty"`
+	skipTurn bool       // an automatic retry goes on with a copy that had its turn
 	// QueueFor: what the machine waits its turn for (a host, a datastore, a
 	// site, all copies of this manager, or the creation of new VMs on a
 	// destination); QueuePos of QueueLen: its place in that line, 1 first.
@@ -416,6 +594,90 @@ type Job struct {
 	SourceRef string  `json:"source_ref,omitempty"`
 	// Wave: the wave this machine is in ("" none).
 	Wave string `json:"wave,omitempty"`
+	// Check: the check after the cutover (aftercheck.go): whether the new
+	// system came up with its addresses, per statement. Nil until the
+	// cutover started the new VM.
+	Check *AfterCheck `json:"check,omitempty"`
+	// AnswerBefore: the look at the source's address when the cutover
+	// started, which the check after it compares with. Back: a person went
+	// back after this machine's cutover (goback.go).
+	AnswerBefore *AnswerLook `json:"answer_before,omitempty"`
+	Back         *WentBack   `json:"back,omitempty"`
+	// What the cutover did and found, kept after its end (round 140, lab
+	// 2026-12-10). OffBeforeFinal: the source was shut down ("off") or taken
+	// off the network ("net-off") before the final copy; SrcOffFirst and
+	// SrcNetOffFirst are cleared when the cutover ends, this stays until the
+	// next cutover starts (the hand-off record and the report read it).
+	// SrcAddrsCut: the source's addresses, card by card, when the cutover
+	// started: the check after it and the report compare with these, not
+	// with what the source has now (it may have been given another address
+	// while the cutover waited). SrcMachineID: the source's machine identity
+	// then (inventory.Machine.MachineID).
+	OffBeforeFinal string `json:"source_before_final,omitempty"`
+	// SrcOffFinal: the final copy of this cutover was taken with the source
+	// shut down ("off") or off the network ("net-off") by its reader
+	// (shutfirst.go srcRanAgain).
+	SrcOffFinal string `json:"source_off_for_final,omitempty"`
+	// SrcWasOff: SrcOffFinal is "off" because the source was off already
+	// when the final copy was to shut it down: hcimig did not shut it down
+	// and never starts it, but it is looked at as one hcimig shut down
+	// (srclook.go). Until the next cutover starts.
+	SrcWasOff bool `json:"source_was_off,omitempty"`
+	// CutAfter: what was chosen for the source when this cutover's order to
+	// the source was given (sourceOff), kept as it was then: the setting may
+	// be changed afterwards for the next cutover. CutSrc: what that order
+	// did to the source: "off" (shut down, before the final copy or at that
+	// order), "net-off" (taken off the network), "was-off" (off already, not
+	// by hcimig), "" (nothing, or not given yet). A held cutover that is
+	// given up puts the source back from these (heldSourceBack). Until the
+	// next cutover starts.
+	CutAfter string `json:"source_after_at_cutover,omitempty"`
+	CutSrc   string `json:"source_by_cutover,omitempty"`
+	// GivenUpSwitched: a cutover was given up after its new VM had been
+	// switched to its own disk, and the new VM has not been restarted from
+	// the hcimig image since: no copy can reach it until it is.
+	GivenUpSwitched bool `json:"given_up_switched,omitempty"`
+	// SrcOffSaid: when the reader said it shut the source down (or took it
+	// off the network) before this cutover's final copy. SrcStarted: the
+	// source was seen running (or on the network) again since, started
+	// outside hcimig (srclook.go). srcLookID, srcLookCh: the question asked
+	// last and where its answer goes; srcWatchAt: when the watch of a
+	// waiting cutover asked last; srcLooked: the platform's last answer
+	// that the source is still off, taken for this cutover; srcLookUnsure:
+	// it could not be confirmed (why) and a person let the cutover go on.
+	SrcOffSaid    *time.Time  `json:"source_off_said,omitempty"`
+	SrcStarted    *SrcStarted `json:"source_started_outside,omitempty"`
+	srcLookID     string
+	srcLookCh     chan *SourceLook
+	srcWatchAt    time.Time
+	srcLooked     *SourceLook
+	srcLookUnsure string
+	SrcAddrsCut   [][]string `json:"source_addrs_at_cutover,omitempty"`
+	SrcMachineID  string     `json:"source_machine_id,omitempty"`
+	// AgentLater: hcimig is removed from a source that is kept only when
+	// the cutover is over (cutoverDone): a cutover that waits for a person
+	// keeps it there, to look again, copy again or be gone back from.
+	AgentLater bool `json:"agent_removal_later,omitempty"`
+	// AddrSrcSeen: the look before the start found the source's own card
+	// answering, and the cutover takes the source off itself: whether its
+	// addresses were free when the new VM started rests on the source's
+	// word that it went off (nothing looked again).
+	AddrSrcSeen bool `json:"addr_source_seen,omitempty"`
+	// StartedAnyway: a person started the new VM although the source's
+	// address answered on its network ("start" or "cards-off"): the check
+	// after the cutover keeps it as a row that needs a look.
+	StartedAnyway string `json:"started_anyway,omitempty"`
+	// Plan: what a list of machines a person imported says about this
+	// machine beyond its wave and target (plan.go).
+	Plan *JobPlan `json:"plan,omitempty"`
+	// AppGroup: the application group this machine is in ("" none), and
+	// AppTier its place in the group's start order, 1 first (appgroup.go).
+	// GroupWait: the machine's part of its group's cutover is ready (final
+	// copy, adaptation, switch to its own disk) and its new VM waits, not
+	// started, for the rest of the group (appgroupcut.go).
+	AppGroup  string     `json:"app_group,omitempty"`
+	AppTier   int        `json:"app_tier,omitempty"`
+	GroupWait *GroupWait `json:"group_wait,omitempty"`
 	// WaveGave: the settings this machine has from its wave and not from a
 	// person's choice for the machine itself ("interval", "source_after"):
 	// they follow the wave when it is changed, and end when the machine
@@ -466,6 +728,20 @@ type Job struct {
 	// srcOffIn: an agent said its computer shuts down this long after
 	// srcOffAt (0: it did not say).
 	srcOffIn time.Duration
+	// The check after the cutover: when the next look at the address is
+	// due, a look under way, the platform being asked whether the VM runs.
+	checkNext                 time.Time
+	checkLooking, checkAsking bool
+	// srcOffHeld: the source went off with its pause of writes kept: what
+	// its agent names is the moment its cards go down, also for a shutdown.
+	srcOffHeld bool
+	// cardsOff: a person chose, for a cutover that waited because an
+	// address of the source answered, to start the new VM with its network
+	// cards disconnected (addrcheck.go): read at the switch to its disk.
+	cardsOff bool
+	// addrClear: the look the manager ordered again found nobody: the
+	// cutover that waited may go on without a person's word.
+	addrClear bool
 	// srcOffWaiting: the cutover waits for the reader's word at this moment.
 	srcOffWaiting bool
 	// NotAdapted: the cutover finished, but the adaptation found no system
@@ -516,12 +792,24 @@ type Job struct {
 	RetryMax   int        `json:"retry_max,omitempty"`
 	RetryAt    *time.Time `json:"retry_at,omitempty"`
 	RetryFinal bool       `json:"retry_final,omitempty"`
+	// RetryWhy: "" a network failure; "space": the source datastore was
+	// short of free space (spacefloor.go: other waits, other words).
+	RetryWhy string `json:"retry_why,omitempty"`
 	// FinalID: the final pass running or last run (Command.FinalID).
 	FinalID string `json:"final_id,omitempty"`
 	// Unreadable: source ranges a copy could not read (they would be zeros
 	// on the new VM). A cutover is refused on them unless an operator chose
 	// to go on (accept-unreadable).
 	Unreadable *UnreadableNote `json:"unreadable,omitempty"`
+	// GuestRoles: what the machine is used for where that decides how it
+	// may be migrated (a domain controller, a database server: roles.go).
+	// nil: not looked at yet. RolesSaid: the roles whose line is already in
+	// the check before starting. RoleAck: a person's word to cut over a
+	// domain controller as it is (accept-role).
+	GuestRoles *GuestRoles `json:"guest_roles,omitempty"`
+	RolesSaid  []string    `json:"roles_said,omitempty"`
+	RoleAck    *RoleAck    `json:"role_ack,omitempty"`
+	lookSeen   string      // the time of the new VM's look that was last taken (roles.go)
 	// SourceHold: the cutover told the source to shut down or to go off the
 	// network, and that failed or was not confirmed: the new VM, switched
 	// to its own disk, was NOT started, so that the two are never on the
@@ -529,6 +817,13 @@ type Job struct {
 	// the source is off; a person can tell the source again or start the
 	// new VM on their own word.
 	SourceHold *SourceHold `json:"source_hold,omitempty"`
+	// HookHold: the cutover's before-start hook did not agree, so the new
+	// VM was not started (hooks.go). hookAsking: the before-cutover hook of
+	// a planned cutover is being asked; hookOKFor: the planned time it
+	// agreed to.
+	HookHold   *HookHold `json:"hook_hold,omitempty"`
+	hookAsking bool
+	hookOKFor  time.Time
 	// Stopping: the operator asked to stop the running pass (stop.go).
 	Stopping *StopState `json:"stopping,omitempty"`
 	// Tools: after a cutover that scheduled the platform's guest tools,
@@ -550,11 +845,50 @@ type Job struct {
 	// Heard: a running pass that stands still says what was last heard
 	// (passwatch.go); nil while it moves.
 	Heard *PassHeard `json:"heard,omitempty"`
+	// LinkTrouble: the running copy cannot reach the new VM and its reader
+	// tries again (its own warnings, linktrouble.go); nil while it can.
+	LinkTrouble *LinkTrouble `json:"link_trouble,omitempty"`
+	// MovedAt: when the copy last moved data (bytes read, compared or sent
+	// went up within one pass); a new pass starting is not that. The
+	// group's hold clock for a copy that cannot reach its new VM counts
+	// from it (linktrouble.go).
+	MovedAt *time.Time `json:"moved_at,omitempty"`
 	// Memo is what the last good pass left (transfer.PassMemo): the next
 	// pass reads only what changed since. Kept with the job, so a restart
 	// of the source's process or of the manager does not cost a full
-	// comparison (and with it a long cutover). Nil after a failed pass.
+	// comparison (and with it a long cutover). A failed pass keeps it (the
+	// new VM's seal decides whether it still holds).
 	Memo *transfer.PassMemo `json:"memo,omitempty"`
+	// RecordLost: the new VM was restarted after a good copy (from the boot
+	// image, or otherwise) and its record of what is on its disks went with
+	// it; until the next good copy a cutover compares everything first,
+	// with the source still on (compareFirst).
+	RecordLost *RecordLost `json:"record_lost,omitempty"`
+	// FinalLeftNoRecord: a final copy ended well while the new VM had a
+	// record of the last good copy (Memo); a final copy leaves none, so
+	// until the next good copy the next one compares everything, and a
+	// cutover runs that compare first (attemptLeftNoRecord).
+	FinalLeftNoRecord bool `json:"final_left_no_record,omitempty"`
+	// DisksLeft: the source's disks this migration does not copy, because
+	// "Disks to copy" names others: those left out when it was set up, and
+	// those a copy found added since (disksleft.go).
+	DisksLeft []transfer.DiskRef `json:"disks_left,omitempty"`
+	// DisksLater: the names of those a copy found added since (not left
+	// out by a choice); DisksCut: the disks when the last final copy
+	// started (disksleft.go).
+	DisksLater []string    `json:"disks_later,omitempty"`
+	DisksCut   *DisksAtCut `json:"disks_at_cutover,omitempty"`
+	// DisksGone: names in DisksLeft the source no longer has (a copy found
+	// so): a disk that comes back under that name was added since.
+	DisksGone []string `json:"disks_gone,omitempty"`
+	// UnusedDisks: sizes of the new VM's disks that no copy writes (made
+	// at set-up for a source disk the copies no longer read), as the last
+	// good copy found them (disksleft.go noteUnusedDisks).
+	UnusedDisks []int64 `json:"unused_disks,omitempty"`
+	// SrcDisks: the source disks the first good copy onto this new VM read,
+	// by name and size (diskset.go). Every later copy must read the same
+	// set. Gone with the new VM.
+	SrcDisks []transfer.DiskRef `json:"src_disks,omitempty"`
 	// NoMemo: this source's report of what changed was caught being wrong
 	// once; no pass of this job relies on such a report again.
 	NoMemo bool `json:"no_memo,omitempty"`
@@ -601,6 +935,15 @@ type Job struct {
 	CutoverPlan *time.Time `json:"cutover_plan,omitempty"`
 	// Made: what the new VM was made with (set when it is created).
 	Made *MadeWith `json:"made,omitempty"`
+	// For the hand-off record (handoff.go). CutoverBy: who ordered the
+	// cutover; CutoverPlanBy: who set the time of a planned one. VMAddrs:
+	// the addresses of the new VM's cards, as its own system or its
+	// platform reported them. Carried: what of the source's tags was
+	// written to the new VM, in words.
+	CutoverBy     string   `json:"cutover_by,omitempty"`
+	CutoverPlanBy string   `json:"cutover_plan_by,omitempty"`
+	VMAddrs       []VMAddr `json:"vm_addrs,omitempty"`
+	Carried       []string `json:"carried,omitempty"`
 	// PlanWait: why the planned cutover could not start yet (said once in
 	// the record, shown with the plan while it waits).
 	PlanWait string `json:"plan_wait,omitempty"`
@@ -639,6 +982,9 @@ type Job struct {
 	// copy at once that did not stay); paceQueued: its place in the line.
 	pacePaused string
 	paceQueued time.Time
+	// yieldTo: the machine whose cutover this copy gives way to, and the
+	// gate they share (cutoverfirst.go).
+	yieldTo, yieldKey string
 }
 
 // Destination is a configured platform to migrate to.
@@ -709,10 +1055,22 @@ type Manager struct {
 	ReceiverKeys []*ReceiverKey           `json:"receiver_keys,omitempty"`
 	installCodes map[string]installCode   // the install codes shown, by account and life (memory)
 	toolsBack    map[string]*toolsBackoff // destinations that did not answer about guest tools
-	AgentKey     string                   `json:"agent_key,omitempty"`
-	LegacyUntil  time.Time                `json:"legacy_until,omitempty"`
-	WAN          WANSettings              `json:"wan"`
-	Codes        map[string]*JoinCode     `json:"join_codes"`
+	// The check after a cutover (aftercheckrun.go): how long the last new
+	// VMs of each destination took to come up, and the machines whose
+	// check the tick still visits.
+	upTook map[string][]time.Duration
+	// invWait: who waits for a node's inventory (freshinv.go, freshLook).
+	invWait map[string][]chan struct{}
+	// verdictDirty: machines whose verdict is to be worked out again;
+	// verdictBusy: that work runs; verdictAll: every machine was queued
+	// once after the start (verdict.go).
+	verdictDirty            map[string]bool
+	verdictBusy, verdictAll bool
+	checkOpen               map[string]bool
+	AgentKey                string               `json:"agent_key,omitempty"`
+	LegacyUntil             time.Time            `json:"legacy_until,omitempty"`
+	WAN                     WANSettings          `json:"wan"`
+	Codes                   map[string]*JoinCode `json:"join_codes"`
 	// Options: the operator's switches in Settings (collectorupdate.go).
 	Options Options `json:"options"`
 	// HCISources: VMs of an HCI the manager started from its boot image to
@@ -722,6 +1080,19 @@ type Manager struct {
 	Mappings *Mappings `json:"mappings,omitempty"`
 	// Waves: machines that copy and cut over together (waves.go).
 	Waves map[string]*Wave `json:"waves,omitempty"`
+	// Notify: who is told when hcimig needs a person (notify.go); ntf: the
+	// notifier's own state. Hooks: calls to the customer's automation
+	// around a cutover (hooks.go); hookWG: after-cutover calls under way.
+	// secrets: the addresses and shared secrets of both, kept with the
+	// sign-ins (vault.go, outcall.go), never in the state. Guarded by mu.
+	Notify  *NotifySettings `json:"notify,omitempty"`
+	Hooks   *HookSettings   `json:"hooks,omitempty"`
+	ntf     notifier
+	hookWG  sync.WaitGroup
+	secrets map[string]string
+	// AppGroups: machines of one service that cut over together, in an
+	// order (appgroup.go).
+	AppGroups map[string]*AppGroup `json:"app_groups,omitempty"`
 	// Accounts: named sign-ins (accounts.go); their sessions and wrong
 	// passwords, in memory. Guarded by mu.
 	Accounts  map[string]*Account `json:"accounts,omitempty"`
@@ -731,6 +1102,7 @@ type Manager struct {
 	// The archive of finished machines (housekeeping.go). Guarded by mu.
 	archive    []*ArchivedJob
 	archivedAt time.Time
+	trails     reportTrailCache // what reports read from the stored steps (reportmore.go)
 	archiveNow bool
 	// Password is the console password (a salted hash, see auth.go).
 	Password *PasswordHash `json:"console_password,omitempty"`
@@ -802,8 +1174,10 @@ type Manager struct {
 	// mc: the rows of /api/machines and /api/summary (machines.go).
 	mc machineCache
 	// bt: batch adds (batch.go), in memory only.
-	bt  batches
-	ops actOps // operations of POST /api/machines/act (actops.go)
+	bt batches
+	// plans: imported lists of machines (plan.go), on the data disk.
+	plans planStore
+	ops   actOps // operations of POST /api/machines/act (actops.go)
 	// The job log files (joblog.go): logMu is held while they are written
 	// or read; logGone: logs of jobs that are gone, removed at the next save.
 	logMu   sync.Mutex
@@ -986,6 +1360,7 @@ func New(cfg Config) (*Manager, error) {
 	m.initAuth()
 	m.loadConsoleCert()
 	kept := m.vaultLoad()
+	m.notifyEnsure() // someone is to be told: the notifier runs (notify.go)
 	// Connections of an older release are pinned before anything uses
 	// them (certpin.go).
 	pinned := m.pinMissing()
@@ -1023,8 +1398,16 @@ func New(cfg Config) (*Manager, error) {
 		if w := j.RecordWrong; w != nil && !w.Repaired && len(j.Passes) > 0 && j.Passes[len(j.Passes)-1].OK {
 			w.Repaired = true
 		}
+		if h := j.SourceHold; h != nil && h.Looking != "" {
+			// A look that was ordered again before the restart: its answer
+			// is no longer waited for (addrcheck.go); the wait itself stays.
+			h.Looking, h.LookAt = "", nil
+		}
 		if j.State == "cutover" && scpRestarted(j) {
 			continue
+		}
+		if j.State == "cutover" && m.groupRestarted(j) {
+			continue // waits for its application group, as before the restart
 		}
 		if j.State == "syncing" || j.State == "cutover" {
 			final := j.State == "cutover"
@@ -1038,12 +1421,24 @@ func New(cfg Config) (*Manager, error) {
 				// cutover is not repeated blindly: the new VM may already be
 				// adapted or switched off; a person looks at it first.
 				at := time.Now().Add(restartResumeAfter)
-				j.RetryNo, j.RetryMax, j.RetryAt, j.RetryFinal = 1, m.retryMax(), &at, false
+				j.RetryNo, j.RetryMax, j.RetryAt, j.RetryFinal, j.RetryWhy = 1, m.retryMax(), &at, false, ""
 				j.Detail = fmt.Sprintf("the manager restarted during this pass — it continues by itself at %s (already copied blocks are kept)", clockAt(at))
+				if j.PassNo > 0 {
+					// The source does not need the manager to copy: it may
+					// still be at this very pass. Its next report on it
+					// takes the pass up again, and a try it refuses ("still
+					// busy with the previous pass") is withdrawn (resumeLost).
+					// The lab, release 145's start: two first copies ran on
+					// through the restart, the try was refused, the tries
+					// stopped, and the jobs showed "failed" while they
+					// copied; the end of such a copy was not taken.
+					j.LostPass = j.PassNo
+				}
 			}
 			j.logf("%s", j.Detail)
 		}
 	}
+	m.freezeFixAll() // records that say "paused" for a source hcimig cannot pause (winsource.go)
 	// A platform reached only with the older RSA cipher suites is said
 	// once per address (internal/tlscompat).
 	tlscompat.OnLegacy(func(addr string) {
@@ -1251,6 +1646,9 @@ type RegisterReq struct {
 	// host is Via).
 	SourceURL string `json:"source_url,omitempty"`
 	VMRef     string `json:"vm_ref,omitempty"`
+	// Knows: what this program does that an older one does not, where the
+	// manager asks for it (KnowsInventoryNow).
+	Knows []string `json:"knows,omitempty"`
 	// AgentFiles: what this program created on its machine (nil: nothing).
 	AgentFiles *inventory.AgentFiles `json:"agent_files,omitempty"`
 	// Service: an agent that runs as the service (it starts again by
@@ -1271,7 +1669,9 @@ type ConsoleNet struct {
 }
 
 // findNode is the existing node a registration is for, among those match
-// allows (nil: any). m.mu held.
+// allows (nil: any). Several can fit (a source installed again and again
+// leaves an entry each time it came as a new node): betterNode says which.
+// m.mu held.
 func (m *Manager) findNode(r *RegisterReq, match func(*Node) bool) *Node {
 	ok := func(e *Node) bool { return match == nil || match(e) }
 	var n *Node
@@ -1279,7 +1679,7 @@ func (m *Manager) findNode(r *RegisterReq, match func(*Node) bool) *Node {
 		// The same source enrolling again (agent restarted) keeps its identity.
 		for _, e := range m.Nodes {
 			if ok(e) && e.Kind == "agent" && e.Name == r.Name && e.Machine != nil && sameMACs(e.Machine, r.Machine) {
-				n = e
+				n = m.betterNode(n, e)
 			}
 		}
 	}
@@ -1290,7 +1690,7 @@ func (m *Manager) findNode(r *RegisterReq, match func(*Node) bool) *Node {
 		// "hcimig". Without this it would be listed twice.
 		for _, e := range m.Nodes {
 			if ok(e) && e.Kind == "agent" && e.Machine != nil && (e.Machine.BootImage || e.Name == "hcimig") && sameMACs(e.Machine, r.Machine) {
-				n = e
+				n = m.betterNode(n, e)
 			}
 		}
 	}
@@ -1299,7 +1699,7 @@ func (m *Manager) findNode(r *RegisterReq, match func(*Node) bool) *Node {
 		// known by its name: the connection it serves is bound to that name.
 		for _, e := range m.Nodes {
 			if ok(e) && e.Kind == r.Kind && e.Name == r.Name {
-				n = e
+				n = m.betterNode(n, e)
 			}
 		}
 	}
@@ -1307,11 +1707,50 @@ func (m *Manager) findNode(r *RegisterReq, match func(*Node) bool) *Node {
 		// A destination VM that rebooted keeps its identity and its job.
 		for _, e := range m.Nodes {
 			if ok(e) && e.Kind == "receiver" && len(r.MACs) > 0 && strings.Join(e.MACs, ",") == strings.Join(r.MACs, ",") {
-				n = e
+				n = m.betterNode(n, e)
 			}
 		}
 	}
 	return n
+}
+
+// betterNode: of two known nodes that a registration fits, the one it is
+// taken for: first the source a migration that is not finished waits for,
+// then one that has a job at all, then the one heard from last. Before, the
+// last one the node map happened to give won: the lab, release 143, had four
+// entries for one source, and its agent installed again became the source
+// of another, finished migration; the job that waited for it said "the
+// source agent is not reporting in". a may be nil. m.mu held.
+func (m *Manager) betterNode(a, b *Node) *Node {
+	if a == nil {
+		return b
+	}
+	rank := func(e *Node) int {
+		switch {
+		case m.jobOfSource(e.ID) != nil:
+			return 2
+		case m.Jobs[e.JobID] != nil:
+			return 1
+		}
+		return 0
+	}
+	ra, rb := rank(a), rank(b)
+	switch {
+	case ra != rb:
+		if rb > ra {
+			return b
+		}
+		return a
+	case !a.LastSeen.Equal(b.LastSeen):
+		if b.LastSeen.After(a.LastSeen) {
+			return b
+		}
+		return a
+	}
+	if b.ID < a.ID {
+		return b
+	}
+	return a
 }
 
 // registerWith enrolls or re-enrolls a node. cred is the enrollment secret
@@ -1365,6 +1804,12 @@ func (m *Manager) registerScoped(r *RegisterReq, remote, cred string, public boo
 			return nil, err
 		}
 		n = m.findNode(r, scope.match)
+		again := n != nil // installed again with the command that enrolled it
+		if n == nil {
+			// An agent installed again on a source hcimig knows, with a new
+			// install command (nodeidentity.go).
+			n = m.sameMachineAgain(r, scope)
+		}
 		if err := m.admit(scope, n); err != nil {
 			return nil, err
 		}
@@ -1374,6 +1819,9 @@ func (m *Manager) registerScoped(r *RegisterReq, remote, cred string, public boo
 				return nil, err
 			}
 			n.Secret = proto.NewToken()
+			if again {
+				m.sourceAgain(n, r)
+			}
 		}
 	}
 	if err := m.hciSourceTaken(r, n, remote); err != nil {
@@ -1388,6 +1836,7 @@ func (m *Manager) registerScoped(r *RegisterReq, remote, cred string, public boo
 			n.Account = scope.account // an install code's account (credentials.go)
 		}
 		m.Nodes[n.ID] = n
+		defer m.adoptWentBack(n) // after its machine is recorded (nodeidentity.go)
 	}
 	// A node's kind and name are fixed at its first enrolment (nodeidentity.go).
 	if err := m.sameIdentity(n, r, remote); err != nil {
@@ -1414,8 +1863,9 @@ func (m *Manager) registerScoped(r *RegisterReq, remote, cred string, public boo
 		n.Hardware = r.Hardware
 	}
 	if r.Machine != nil {
-		n.Machine = r.Machine
+		n.Machine, n.InvAt = seenOS(n, r.Machine), time.Now()
 	}
+	n.Knows = r.Knows
 	n.AgentFiles = r.AgentFiles
 	n.Service = r.Service
 	if r.Service {
@@ -1504,7 +1954,7 @@ func (m *Manager) resumeLost(j *Job, r *Report) bool {
 	switch {
 	case j.State == "failed" && r.Pass == j.LostPass && j.PassNo == j.LostPass && !(r.Done && r.Error != ""):
 		// The source reports on the pass that was given up.
-	case (j.State == "syncing" || j.State == "cutover") && r.Done && r.Error == SourceBusy && r.Pass == j.PassNo && j.PassNo == j.LostPass+1 && len(j.Passes) >= 2:
+	case (j.State == "syncing" || j.State == "cutover") && r.Done && strings.HasPrefix(r.Error, SourceBusy) && r.Pass == j.PassNo && j.PassNo == j.LostPass+1 && len(j.Passes) >= 2:
 		// A new pass was started and refused: withdraw it.
 		thenCutover = j.Passes[len(j.Passes)-1].Final && !j.Passes[len(j.Passes)-2].Final
 		j.Passes = j.Passes[:len(j.Passes)-1]
@@ -1519,7 +1969,14 @@ func (m *Manager) resumeLost(j *Job, r *Report) bool {
 		j.State = "cutover"
 	}
 	j.Detail, j.FailedStep, j.LostPass = "", "", 0
-	j.RetryNo, j.RetryMax, j.RetryAt, j.RetryFinal = 0, 0, nil, false
+	// The tries already spent still count (the lab, release 142: a pass
+	// lost and taken up again and again said "automatic try 1 of 5" each
+	// round): the count starts anew when the copy moves data again
+	// (dataSeen) or ends well.
+	if j.RetryWhy != "" {
+		j.RetryNo, j.RetryMax = 0, 0
+	}
+	j.RetryAt, j.RetryFinal, j.RetryWhy = nil, false, ""
 	if thenCutover {
 		j.ThenCutover = true
 	}
@@ -1561,6 +2018,9 @@ func (m *Manager) receiverRun(n *Node) {
 			copied = true
 		}
 	}
+	if copied && j.State != "done" {
+		m.recordLost(j)
+	}
 	if !copied || j.State == "done" || j.State == "syncing" || j.State == "cutover" {
 		// Nothing to lose yet, nothing left to do, or a pass is running:
 		// that pass fails by itself and what it left is compared again.
@@ -1574,10 +2034,23 @@ func (m *Manager) receiverRun(n *Node) {
 		if err := m.startPass(j, false); err != nil {
 			msg += "That copy could not be started now (" + err.Error() + "): run a copy before the cutover, or the cutover takes as long as a full comparison"
 		} else {
-			msg += "That copy was started now, so a later cutover is short again"
+			if j.RecordLost != nil {
+				j.RecordLost.Copy = true // a person's pause and resume keep it (owedCopyAgain)
+			}
+			if j.QueuedAt != nil {
+				msg += "That copy waits its turn now and then starts by itself, so a later cutover is short again"
+			} else {
+				msg += "That copy was started now, so a later cutover is short again"
+			}
 		}
+	} else if j.Back != nil && j.State == "failed" && j.FailedStep == stepGoBack {
+		// After going back nothing is started by itself (goback.go): a
+		// person went back for a reason, and decides when this machine is
+		// copied to again (the lab, release 143, asked why this differs
+		// from a reimage of a machine that waits between copies).
+		msg += "No copy is started by itself, because a person went back after the cutover: hcimig does not copy or cut this machine over again until somebody asks. That compare runs with the next copy; a cutover asked for before it runs it first, with the source on, and takes that much longer"
 	} else {
-		msg += "Run a copy before the cutover, or the cutover takes as long as a full comparison"
+		msg += "Run a copy before the cutover: a cutover asked for before it runs that compare first, with the source on, and takes that much longer"
 	}
 	j.logStep(trace.Warn, "destination.restarted", trace.PhOK, msg, trace.F{"receiver": n.ID})
 	m.save()
@@ -1752,15 +2225,21 @@ func (m *Manager) poll(id, secret string, status json.RawMessage, wait time.Dura
 		return nil, errors.New("unknown node: enroll again")
 	}
 	n.LastSeen = time.Now()
+	m.backSourceSeen(n) // a source that went back is on again (goback.go)
 	if len(status) > 0 {
 		n.Status = status
 		n.statusSeq++
 		if n.Kind == "receiver" {
 			m.receiverRun(n)
 			m.testStatus(n)
+			m.addrLookStatus(n)
+			m.lookStatus(n)
 		}
 	}
 	if n.Kind == "collector" || n.Kind == "hyperv-host" {
+		if len(status) > 0 {
+			m.collectorSignIn(n)
+		}
 		m.reconcileCollector(n)
 		m.autoUpdateCollector(n)
 		m.nodeChecks(n)
@@ -1822,9 +2301,48 @@ type Report struct {
 	// not stop the pass, and why (the guest adaptation had begun).
 	Stopped     bool   `json:"stopped,omitempty"`
 	StopRefused string `json:"stop_refused,omitempty"`
+	// Paused (the end of a final copy): the source's writes are still
+	// paused, as Command.HoldPause asked (pausehold.go).
+	Paused bool `json:"paused,omitempty"`
 	// SourceOff: the reader shut the source VM down before this final copy
 	// (Command.ShutdownFirst) and it is off.
 	SourceOff bool `json:"source_off,omitempty"`
+	// SourceWasOff: the source VM was off already when this final copy
+	// was to shut it down; the reader did nothing to it.
+	SourceWasOff bool `json:"source_was_off,omitempty"`
+	// SourceNetOff: the reader took the source VM off the network before
+	// this final copy (Command.DisconnectFirst); the cards it disconnected.
+	SourceNetOff *NetOff `json:"source_net_off,omitempty"`
+	// Shadow (the end of a copy, a Windows agent): how the volumes were
+	// held for it (winsource.go).
+	Shadow *ShadowNote `json:"shadow,omitempty"`
+	// Services (before a final copy reads anything, a Windows agent): the
+	// services it stopped as Command.StopServices asked.
+	Services *ServicesReport `json:"services,omitempty"`
+	// SourceLook: a reader's answer to CmdSourceLook (srclook.go).
+	SourceLook *SourceLook `json:"source_look,omitempty"`
+}
+
+// ServicesReport is a source's word on the services it stopped before a
+// final copy: every one it stopped, those that depend on the chosen ones
+// included, in the order it stopped them.
+type ServicesReport struct {
+	Stopped []string `json:"stopped,omitempty"`
+}
+
+// NetCard is one network card of a source VM that its reader disconnected
+// through the platform, with what the reader needs to connect it again as
+// it was. The manager keeps it and hands it back; it reads none of it.
+type NetCard struct {
+	ID   string `json:"id"`             // the platform's own id of the card
+	Name string `json:"name,omitempty"` // its label there
+	Net  string `json:"net,omitempty"`  // where it was connected (Hyper-V: the virtual switch)
+	Was  string `json:"was,omitempty"`  // its connect settings before (VMware)
+}
+
+// NetOff is a reader's word that it took a source off the network.
+type NetOff struct {
+	Cards []NetCard `json:"cards,omitempty"`
 }
 
 func (m *Manager) report(id, secret string, r *Report) error {
@@ -1848,13 +2366,71 @@ func (m *Manager) report(id, secret string, r *Report) error {
 	if r.Log != "" {
 		j.logf("source: %s", r.Log)
 	}
+	if r.Done && r.Paused && r.Error == "" && (r.Pass == 0 || r.Pass == j.PassNo) {
+		m.sourcePaused(j)
+	}
+	if r.Services != nil && (r.Pass == 0 || r.Pass == j.PassNo) && (j.State == "cutover" || len(j.SrcServices) > 0) {
+		m.servicesSaid(j, r.Services)
+		m.save()
+	}
+	if r.Done && r.Error == "" && (r.Pass == 0 || r.Pass == j.PassNo) && j.State == "cutover" && j.busy == "" {
+		m.servicesNotHeard(j)
+	}
+	if r.Done && r.Shadow != nil && (r.Pass == 0 || r.Pass == j.PassNo) && (j.State == "syncing" || j.State == "cutover") && j.busy == "" {
+		m.shadowSaid(j, r.Shadow)
+	}
+	if r.SourceLook != nil {
+		m.sourceLookSaid(j, r.SourceLook)
+	}
 	if r.SourceOff && !j.SrcOffFirst && (r.Pass == 0 || r.Pass == j.PassNo) {
 		j.SrcOffFirst = true
+		if j.final {
+			j.SrcOffFinal = "off"
+		}
+		now := m.now().UTC()
+		j.SrcOffSaid = &now
 		j.srcShutUntil, j.progAt = time.Time{}, time.Now() // the copy's own silence counts from here
 		if j.State == "cutover" {
 			j.Detail = "final pass running (the source is off)"
 		}
 		m.save()
+		m.groupPoke(j)
+	}
+	if r.SourceWasOff && !j.SrcOffFirst && j.final && j.SrcOffFinal == "" && (r.Pass == 0 || r.Pass == j.PassNo) {
+		// The lab, release 144: such a source was not watched while the
+		// cutover was held and not looked at before the new VM started;
+		// started by hand meanwhile, the new VM was started beside it.
+		j.SrcOffFinal, j.SrcWasOff = "off", true
+		now := m.now().UTC()
+		j.SrcOffSaid = &now
+		m.save()
+	}
+	if r.SourceNetOff != nil && (r.Pass == 0 || r.Pass == j.PassNo) {
+		// A second try of the final copy finds the cards disconnected
+		// already and names none: what the first one named is kept.
+		j.SrcNetOffFirst = true
+		if j.final && j.SrcOffFinal == "" {
+			j.SrcOffFinal = "net-off"
+		}
+		if j.SrcOffSaid == nil {
+			now := m.now().UTC()
+			j.SrcOffSaid = &now
+		}
+		for _, c := range r.SourceNetOff.Cards {
+			known := false
+			for _, k := range j.SrcNetCards {
+				known = known || k.ID == c.ID
+			}
+			if !known {
+				j.SrcNetCards = append(j.SrcNetCards, c)
+			}
+		}
+		j.progAt = time.Now()
+		if j.State == "cutover" {
+			j.Detail = "final pass running (the source is off the network)"
+		}
+		m.save()
+		m.groupPoke(j)
 	}
 	if r.Progress != nil {
 		j.paceFeed(r.Progress)
@@ -1862,14 +2438,18 @@ func (m *Manager) report(id, secret string, r *Report) error {
 			m.cpuWatch(j, n, r.Progress)
 		}
 		moved := progressAdvanced(j.Progress, r.Progress)
-		j.Progress = r.Progress
+		data := j.progPass == r.Pass && dataMoved(j.Progress, r.Progress)
+		j.Progress, j.progPass = r.Progress, r.Pass
 		if moved && (r.Pass == 0 || r.Pass == j.PassNo) {
-			j.progressSeen(time.Now())
+			j.progressSeen(m.now())
+		}
+		if data && (r.Pass == 0 || r.Pass == j.PassNo) {
+			m.dataSeen(j, m.now())
 		}
 	}
 	if m.resumeLost(j, r) {
 		m.save()
-		if r.Error == SourceBusy {
+		if strings.HasPrefix(r.Error, SourceBusy) {
 			return nil // that answer is dealt with: the earlier pass runs on
 		}
 	}
@@ -1886,13 +2466,14 @@ func (m *Manager) report(id, secret string, r *Report) error {
 	if r.Done {
 		// A report that arrives twice (its answer was lost on the way) or
 		// for an older pass must not finish the job a second time.
-		if (j.State != "syncing" && j.State != "cutover") || (r.Pass != 0 && r.Pass != j.PassNo) || j.busy != "" {
+		if (j.State != "syncing" && j.State != "cutover") || (r.Pass != 0 && r.Pass != j.PassNo) || j.busy != "" || j.GroupWait != nil {
 			m.jt(j).Event(trace.Debug, "report", fmt.Sprintf("late or repeated end-of-pass report ignored (pass %d, job is %s at pass %d)", r.Pass, j.State, j.PassNo),
 				trace.F{"report_pass": r.Pass, "state": j.State})
 			return nil
 		}
 		m.passDone(j, r.Result, r.Error)
 		m.save()
+		m.groupPoke(j)
 	}
 	return nil
 }
@@ -1984,13 +2565,23 @@ func (m *Manager) newDriver(d *Destination, params map[string]string) (dest.Driv
 // defaultDestination is the destination of a job created without one: the
 // one real (not "manual") destination when there is exactly one; "manual"
 // only when no real destination exists (or when asked for by name). With
-// several, the caller must choose. m.mu held.
+// several, the caller must choose. A destination the manager set up by
+// itself (an SCP pool with one network to copy on, scpauto.go: "auto")
+// counts only while no person has set one up: it must not turn "the one
+// destination" of a working set-up into "say which". m.mu held.
 func (m *Manager) defaultDestination() (string, error) {
-	var real []string
+	var real, byItself []string
 	for name, d := range m.Dests {
-		if d.Driver != "manual" {
+		switch {
+		case d.Driver == "manual":
+		case d.Params["auto"] == "1":
+			byItself = append(byItself, name)
+		default:
 			real = append(real, name)
 		}
+	}
+	if len(real) == 0 {
+		real, byItself = byItself, nil
 	}
 	switch len(real) {
 	case 0:
@@ -2032,6 +2623,19 @@ func (m *Manager) createJob(j *Job) (*Job, error) {
 		if e.SourceNode == j.SourceNode && e.State != "done" {
 			return nil, fmt.Errorf("source %q already has job %q", n.Name, e.Name)
 		}
+	}
+	// "Pause writes for the final copy" is kept only where hcimig can do it
+	// (winsource.go): the command line and a batch send it for every
+	// source, and a record that says "paused" for one that was not is false.
+	freezeAsked := j.Freeze && freezeIdle(n)
+	if freezeAsked {
+		j.Freeze = false
+	}
+	if names := stopServices(j); len(names) > 0 {
+		if !stopServicesSource(n) {
+			return nil, errors.New("stop_services: only for a Windows machine with the hcimig agent on its own system (a VM read through its platform is shut down or disconnected before the final copy instead: source_after)")
+		}
+		j.Params["stop_services"] = strings.Join(names, ",")
 	}
 	if err := m.hciSourceJobCheck(j, n); err != nil {
 		return nil, err
@@ -2099,9 +2703,10 @@ func (m *Manager) createJob(j *Job) (*Job, error) {
 				}
 			}
 		}
-		if len(keep) == 0 {
-			return nil, errors.New("none of the selected disks exist on the source")
+		if err := chosenDisksExist(j.Disks, mach.Disks); err != nil {
+			return nil, err
 		}
+		j.DisksLeft = disksNotChosen(mach.Disks, keep)
 		mach.Disks = inventory.OrderBootFirst(keep)
 	}
 	// The firmware of the new VM follows the source. Only a disk image
@@ -2115,6 +2720,7 @@ func (m *Manager) createJob(j *Job) (*Job, error) {
 		mach.Firmware = v
 	}
 	j.Spec = dest.SpecFor(&mach, j.Name, j.KeepMAC)
+	j.Spec.TPM = tpmFor(j, &mach)
 	if v := j.Params["disk_bus"]; v != "" {
 		j.Spec.DiskBus = v
 	}
@@ -2156,13 +2762,51 @@ func (m *Manager) createJob(j *Job) (*Job, error) {
 			return nil, err
 		}
 	}
+	// Its application group (appgroup.go): checked before anything is
+	// kept, joined once the job has its id.
+	appGroup, appTier := strings.TrimSpace(j.AppGroup), j.AppTier
+	j.AppGroup, j.AppTier, j.GroupWait = "", 0, nil
+	byRule := ""
+	fromList := j.Plan != nil && strings.TrimSpace(j.Plan.Group) != "" // an imported list names one: joined below (planGroup)
+	if appGroup == "" && fromList {
+		// The list comes before a mapping rule, after a group named for
+		// this machine itself.
+	} else if appGroup == "" {
+		// None named: the first mapping rule that matches the machine may
+		// name one. A group that cannot take it now (it is cutting over)
+		// does not refuse the machine: it is added without a group.
+		if g, t, rule := m.Mappings.groupOf(n.Origin, n.Name); g != "" && m.appGroupCheck(g, t) == nil {
+			appGroup, appTier, byRule = g, t, rule
+		}
+	} else if err := m.appGroupCheck(appGroup, appTier); err != nil {
+		return nil, err
+	}
 	j.ID, j.Token, j.State, j.Created = proto.NewToken()[:10], proto.NewToken(), "new", time.Now()
 	n.JobID = j.ID
 	j.Origin, j.SourceRef = n.Origin.clone(), n.VMRef
 	m.track(j)
+	if appGroup != "" {
+		if err := m.assignAppGroup(j, appGroup, appTier, true); err != nil {
+			j.logStep(trace.Warn, "job.option", trace.PhFail, "not put into application group "+appGroup+": "+err.Error(), nil)
+		} else if byRule != "" {
+			j.logStep(trace.Info, "job.option", trace.PhOK, "its application group was given by mapping rule "+byRule, trace.F{"app_group": appGroup, "rule": byRule})
+		}
+	} else if fromList {
+		m.planGroup(j)
+	}
 	j.logStep(trace.Info, "job.create", trace.PhOK, fmt.Sprintf("job created for source %q: %d disk(s), firmware %s", n.Name, len(j.Spec.DiskMB), j.Spec.Firmware),
 		trace.F{"source": n.Name, "source_id": n.ID, "destination": j.Destination, "target": j.Target, "path": j.Path, "interval_min": j.IntervalMin, "keep_mac": j.KeepMAC,
 			"freeze": j.Freeze, "disks": j.Disks, "spec": j.Spec, "os": mach.OS, "firmware": mach.Firmware})
+	if freezeAsked {
+		m.freezeSay(j, n, "set-up")
+	}
+	if names := stopServices(j); len(names) > 0 {
+		j.logStep(trace.Info, "job.option", trace.PhOK, "services to stop on the source before the final copy, as chosen at set-up: "+strings.Join(names, ", "), trace.F{"stop_services": names})
+		m.stopServicesCheck(j)
+	}
+	if p := j.Plan; p != nil && p.List != "" {
+		j.logStep(trace.Info, "plan.apply", trace.PhOK, "added from an imported list of machines: "+planWords(p, j.Wave), trace.F{"list": p.List, "key": p.Key, "plan": p, "wave": j.Wave})
+	}
 	if j.Plain {
 		var what []string
 		for _, c := range j.PlainChanges {
@@ -2219,6 +2863,10 @@ func (m *Manager) createJob(j *Job) (*Job, error) {
 		j.logStep(trace.Warn, "job.create", "", "as chosen, the new VM gets the source's MAC addresses and is started at the cutover while the source stays on the network: two machines with one MAC address on one network disturb each other, and a DHCP server gives both the same address. Choose to shut the source down or to take it off the network at the cutover, or do it by hand at that moment", nil)
 	}
 	pf := Preflight(&mach)
+	// The new VM's TPM: what the source has and the job chose (tpm.go).
+	if l := tpmLine(j, &mach); l != "" {
+		pf = append(pf, l)
+	}
 	for _, w := range pf {
 		j.addLog("preflight: " + w)
 	}
@@ -2229,8 +2877,17 @@ func (m *Manager) createJob(j *Job) (*Job, error) {
 		m.jt(j).Event(trace.Warn, "preflight", "preflight: "+w, trace.F{"left_out": true})
 	}
 	m.jt(j).Done("preflight", fmt.Sprintf("preflight: %d note(s)", len(pf)), trace.F{"notes": pf})
+	// The roles the source reported of itself are kept on the job (their
+	// lines are in the notes above); a source read through its platform
+	// has none yet (roles.go).
+	m.rolesFromSource(j, n, true)
 	if platform.IsUntested(mach.Platform) {
 		m.jt(j).Event(trace.Info, "platform", platform.UntestedNote, trace.F{"platform": mach.Platform, "support": platform.Untested})
+	}
+	if lvl, msg := m.readerOffNote(n); msg != "" {
+		// Said before its new VM is made (the lab, 2026-12-11: set up with
+		// no word, a new VM made, and never copied to).
+		j.logStep(lvl, "source.reader", "", msg, trace.F{"reader": n.ID, "via": n.Via})
 	}
 	m.Jobs[j.ID] = j
 	m.save()
@@ -2361,6 +3018,9 @@ func Preflight(mach *inventory.Machine) []string {
 	if strings.Contains(strings.ToLower(mach.OS), "windows") && !onSangfor(mach) {
 		w = append(w, "Windows: after the first start on HCI, uninstall the old platform's tools if it has any (for example VMware Tools). The Sangfor tools (vmTools) install themselves at the first start; the machine's page says whether HCI sees them")
 	}
+	// What the machine is used for, where that decides how it may be
+	// migrated (roles.go): before the source's own notes.
+	w = append(w, roleLines(mach.Roles, mach)...)
 	w = append(w, mach.Notes...)
 	if mach.BootImage || mach.Platform == "image" {
 		// Not "no problems found" for disks whose system nobody has
@@ -2397,11 +3057,17 @@ func (m *Manager) Action(id, action string, arg string) error {
 	if j.busy != "" {
 		return fmt.Errorf("the job is busy (%s); try again in a moment", j.busy)
 	}
+	// A machine whose application group is cutting over takes its orders
+	// from the group (appgroupcut.go): one that is stopped, copied or
+	// started on its own would break the order the group keeps.
+	if err := m.groupRefuses(j, action, arg); err != nil {
+		return err
+	}
 	retryWasPending := j.RetryAt != nil
 	// An order about the copy itself ends a pending automatic retry;
 	// choosing a time for the cutover, the disk type or what is done to the
 	// source does not.
-	if action != "cutover-at" && action != "virtio" && action != "settings" && action != "change-record" && action != "source-after" && action != "handover" && action != "start-anyway" && action != "set-wave" && action != "accept-unreadable" && action != "rename" && action != "test-start" && action != "test-end" {
+	if action != "cutover-at" && action != "virtio" && action != "settings" && action != "change-record" && action != "source-after" && action != "handover" && action != "start-anyway" && action != "set-wave" && action != "set-app-group" && action != "accept-unreadable" && action != "accept-role" && action != "accept-live" && action != "rename" && action != "test-start" && action != "test-end" {
 		m.cancelRetry(j, action)
 	}
 	switch action {
@@ -2409,10 +3075,31 @@ func (m *Manager) Action(id, action string, arg string) error {
 		if j.Paused {
 			j.Paused = false
 			j.logStep(trace.Info, "job.option", trace.PhOK, "resumed", nil)
+			if j.Detail == "paused: nothing starts by itself until it is resumed" {
+				j.Detail = ""
+			}
 		}
 	}
 	switch action {
 	case "stop":
+		if cutoverHeld(j) && !retryWasPending {
+			// A cutover that waits for a person is given up: nothing is
+			// started, the source is put back as it was before the cutover
+			// (heldSourceBack), and a new VM that was switched to its own
+			// disk is restarted from the hcimig image (givenUpReimage).
+			switched := m.switchedBeforeHold(j)
+			heldGivenUp(j)
+			j.Detail = "the cutover that waited for a person was given up: the new VM was not started. " + m.heldSourceBack(j, "Nothing was done to the source")
+			if switched {
+				j.Detail += ". " + givenUpVM
+			}
+			j.logStep(trace.Info, "cutover.held", trace.PhSkip, j.Detail, nil)
+			if switched {
+				m.givenUpReimage(j, "its cutover was given up after the new VM was switched to its own disk", "cutover.held", nil)
+			}
+			m.save()
+			return nil
+		}
 		if err := m.stopPass(j, retryWasPending); err != nil {
 			return err
 		}
@@ -2424,6 +3111,16 @@ func (m *Manager) Action(id, action string, arg string) error {
 		return m.startAnyway(j)
 	case "set-wave":
 		if err := m.joinWave(j, arg); err != nil {
+			return err
+		}
+	case "set-app-group":
+		// "<group>" or "<group>:<tier>"; "" takes the machine out of its
+		// application group (appgroup.go).
+		name, tier, err := splitGroupArg(arg)
+		if err != nil {
+			return err
+		}
+		if err := m.assignAppGroup(j, name, tier, false); err != nil {
 			return err
 		}
 	case "pause":
@@ -2440,11 +3137,23 @@ func (m *Manager) Action(id, action string, arg string) error {
 		if j.QueuedAt != nil {
 			j.QueuedAt, j.QueuedBehind, j.QueueFor, j.QueuePos, j.QueueLen, j.queueKey = nil, "", "", 0, 0, ""
 		}
+		j.yieldTo, j.yieldKey = "", ""
+		if strings.HasPrefix(j.Detail, "waits its turn") || strings.HasPrefix(j.Detail, "gives way to the cutover") || strings.HasPrefix(j.Detail, "paused by the manager") {
+			// Its place in a line is given up with the pause (the lab,
+			// 2026-12-11: a paused machine still said "waits its turn ...
+			// place 1 of 1").
+			j.Detail = "paused: nothing starts by itself until it is resumed"
+		}
 		if !j.Paused {
 			j.Paused = true
-			j.logStep(trace.Info, "job.option", trace.PhOK, "paused: nothing starts by itself until it is resumed", nil)
+			msg := "paused: nothing starts by itself until it is resumed"
+			if r := j.RecordLost; r != nil && r.Copy {
+				msg += "; the copy that makes the new VM's record of its disks again is started again when it is resumed"
+			}
+			j.logStep(trace.Info, "job.option", trace.PhOK, msg, nil)
 		}
 	case "resume":
+		m.owedCopyAgain(j)
 	case "start":
 		// Start copying: a machine whose VM hcimig creates gets it created
 		// first, in its line (as Save and start does); otherwise a copy.
@@ -2485,7 +3194,25 @@ func (m *Manager) Action(id, action string, arg string) error {
 	case "reimage":
 		return m.reimage(j, "asked for in the console")
 	case "test-start":
-		return m.testStart(j)
+		// A domain controller's copy is started only on a person's word
+		// that the test network is isolated (roles.go).
+		if arg != "" && arg != "isolated" {
+			return errors.New(`arg: empty, or "isolated" (the test VM's network cannot reach production: asked for a domain controller)`)
+		}
+		if why := m.dcTestHold(j, arg == "isolated"); why != "" {
+			return errors.New(why)
+		}
+		if err := m.testStart(j); err != nil {
+			return err
+		}
+		if arg == "isolated" && inventory.HasRole(rolesOf(j), inventory.RoleDC) {
+			j.logStep(trace.Warn, "test.clone", "", "this machine is a domain controller: the test copy is made on a person's word that the test VM's network is isolated from production", trace.F{"role": inventory.RoleDC, "isolated": true})
+		}
+		return nil
+	case "accept-role":
+		return m.acceptRole(j, arg)
+	case "accept-live":
+		return m.acceptLive(j, arg)
 	case "test-end":
 		return m.testEnd(j)
 	case "claim-keep", "claim-recreate":
@@ -2525,6 +3252,15 @@ func (m *Manager) Action(id, action string, arg string) error {
 		if err := cutoverCanStart(j); err != nil {
 			return err
 		}
+		// The customer's gate before anything is changed (hooks.go); the
+		// lock is let go while it is asked.
+		if err := m.hookGate(j, hookBefore); err != nil {
+			m.save()
+			return errors.New(err.Error() + ". The cutover was not started; nothing was changed")
+		}
+		if err := cutoverCanStart(j); err != nil {
+			return err
+		}
 		if j.CutoverPlan != nil {
 			j.CutoverPlan, j.PlanWait = nil, ""
 			j.logStep(trace.Info, "cutover.plan", trace.PhSkip, "cut over now by a person: the planned time is dropped", nil)
@@ -2557,6 +3293,11 @@ func (m *Manager) Action(id, action string, arg string) error {
 		}
 		if at.After(time.Now().Add(60 * 24 * time.Hour)) {
 			return errors.New("that time is more than 60 days away")
+		}
+		// A cutover that would be refused when its time comes is refused
+		// now, while a person is there to choose (roles.go).
+		if why := m.cutoverHold(j); why != "" {
+			return errors.New(why)
 		}
 		j.CutoverPlan, j.PlanWait, j.PlanMissed = &at, "", nil
 		j.logStep(trace.Info, "cutover.plan", trace.PhOK, fmt.Sprintf("cutover planned for %s: it starts by itself then, if the machine is copied and its source is online. If it cannot start within %s of that time, it is not started",
@@ -2675,18 +3416,98 @@ func (m *Manager) Action(id, action string, arg string) error {
 			return err
 		}
 	case "boot":
+		// Only for the go-back that this state is: a machine that a person
+		// went back from on an earlier day keeps that record (the lab,
+		// release 145: its given-up cutover of today was refused with the
+		// go-back's sentence).
+		if n := len(j.Passes); n > 0 && j.Passes[n-1].GivenUp && j.SourceHold == nil && j.Back != nil && j.FailedStep == stepGoBack {
+			return errors.New("a person went back after this machine's cutover, and its source went on working since: hcimig does not start the new VM from that copy again. Restart the new VM from the hcimig image and cut over again (the next copy compares everything and sends only what differs)")
+		}
+		if n := len(j.Passes); n > 0 && j.Passes[n-1].GivenUp && j.SourceHold == nil {
+			// Its group's cutover was given up after this machine's final
+			// copy: the source ran on since, so this copy is not started.
+			again := "Cut over again (the machine alone, or its group)"
+			if j.GivenUpSwitched {
+				again = restartFirst
+			}
+			return errors.New("the cutover of this machine was given up after its final copy (by a person, or with its application group), and its source went on working after that copy: the new VM is not started from it. " + again)
+		}
+		if h := j.SourceHold; h != nil && h.Why == "address" {
+			// The cutover waits before the switch, because an address of
+			// the source answered on the new VM's network (addrcheck.go).
+			return m.addrHoldAction(j, arg)
+		}
+		if arg == "look" || arg == "cards-off" || arg == "address-clear" {
+			return errors.New("this machine's cutover does not wait because of an address that answered")
+		}
+		if err := bootCanStart(j); err != nil {
+			return err
+		}
+		if cutoverHeld(j) {
+			released := m.now()
+			if ok, err := m.releaseAfterRun(j, arg != "source-confirmed"); !ok {
+				m.save()
+				return err
+			}
+			if j.HookHold != nil && j.SourceHold == nil && j.srcLooked != nil && !j.srcLooked.At.Before(released) {
+				// Held by its hook after the source was taken as off: the
+				// release says what the look found, as the release of an
+				// address hold does (the lab, release 145: no line, and the
+				// report went by the line written before the hold).
+				m.srcLookedAtRelease(j)
+			}
+			if j.SourceHold != nil && (j.SrcOffFirst || j.SrcNetOffFirst || j.SrcWasOff) && j.State == "failed" {
+				// Held before the source was taken as off (srclook.go,
+				// srcLookBeforeStart): it is now, with what is known.
+				m.sourceOff(j, m.Nodes[j.SourceNode])
+			}
+		}
+		if lp := len(j.Passes) - 1; j.SourceHold == nil && lp >= 0 && !j.Passes[lp].Finalized {
+			// The override: the data is complete, the adaptation is not.
+			j.logStep(trace.Warn, "boot.switch-to-disk", "", "a person started the new VM although its system was not adapted for it (the final copy copied everything; the adaptation failed): theirs to have checked. It may not find its disks or its network", nil)
+		}
 		if h := j.SourceHold; h != nil {
 			// Held because the source was not confirmed off (SourceHold).
 			_, state, _, _ := j.offWords()
 			if arg == "source-confirmed" {
 				j.logf("the new VM is started: the source is %s", state)
-			} else {
+			} else if h.Why != "ran" { // releaseAfterRun said what the person's word was about
+
 				j.logStep(trace.Warn, "power.source-off", trace.PhOK, "a person started the new VM although hcimig could not confirm that the source is "+state+": theirs to have checked", nil)
 			}
 		}
+		// The customer's gate before the new VM is started (hooks.go):
+		// asked here too, unless a person starts a VM that the hook held
+		// on their own word.
+		if m.hcimigStarts(j) {
+			if arg == "without-hook" && j.HookHold != nil {
+				j.logStep(trace.Warn, "hook."+hookStart, trace.PhSkip, "a person started the new VM although the cutover hook before the start had not agreed: theirs to have checked", nil)
+			} else if err := m.hookGate(j, hookStart); err != nil {
+				// The word on the source was given (above): what holds
+				// the new VM from here on is the hook alone.
+				j.SourceHold = nil
+				m.hookHold(j, err)
+				m.hookHeldState(j)
+				m.save()
+				return errors.New(err.Error() + ". The new VM was not started")
+			}
+		}
+		heldSince := time.Time{}
+		if h := j.SourceHold; h != nil {
+			heldSince = h.At
+		} else if h := j.HookHold; h != nil {
+			heldSince = h.At
+		}
+		// Read before the start: the cutover's end clears the hook's hold
+		// (cutoverDone), and the time line then blamed the source (the lab,
+		// release 144: "the source was not confirmed off" for a hook).
+		byHook := j.HookHold != nil
 		err := m.bootDestination(j)
-		if err == nil && j.SourceHold != nil {
-			j.SourceHold = nil
+		if err == nil && !heldSince.IsZero() {
+			m.heldStartTime(j, time.Since(heldSince), byHook)
+		}
+		if err == nil && (j.SourceHold != nil || j.HookHold != nil) {
+			j.SourceHold, j.HookHold = nil, nil
 			m.save()
 		}
 		return err
@@ -2696,6 +3517,9 @@ func (m *Manager) Action(id, action string, arg string) error {
 		h := j.SourceHold
 		if h == nil {
 			return errors.New("this machine does not wait for its source to go off")
+		}
+		if h.Why == "address" {
+			return errors.New("this machine's cutover waits because an address of the source answered on the new VM's network, before anything was ordered of the source: take the machine that answers off the network yourself, then choose Look again and start (or cut over again)")
 		}
 		src := m.Nodes[j.SourceNode]
 		if !h.Again || src == nil || !src.online() {
@@ -2707,8 +3531,17 @@ func (m *Manager) Action(id, action string, arg string) error {
 		}
 		j.SourceHold = nil
 		j.State, j.Detail = "cutover", "telling the source again, then starting the new VM"
-		if err := m.startDestination(j, st, m.sourceOff(j, src)); err != nil {
+		err := m.startDestination(j, st, m.sourceOff(j, src))
+		if err == nil {
+			m.heldStartTime(j, time.Since(h.At), false)
+		}
+		if err != nil {
 			j.State = "failed"
+			if errors.Is(err, errHookHeld) {
+				m.hookHeldState(j)
+				m.save()
+				return errors.New(j.Detail)
+			}
 			if !errors.Is(err, errSourceHeld) {
 				j.Detail = "the new VM could not be started: " + err.Error()
 				j.failStep("power.dest-on")
@@ -2736,9 +3569,13 @@ func (m *Manager) Action(id, action string, arg string) error {
 			return fmt.Errorf("the new VM could not be started: %v", err)
 		}
 		j.logf("the new VM %q was started from the console", j.VM.Name)
+		m.checkStarted(j, "the platform took the order to start the new VM, given from the console")
 		if j.SCP != nil && j.SCP.ServerID != "" && !j.SCP.Pending {
 			m.verifyRunning(j) // SCP says it runs, recorded in job.scp
 		}
+	case "go-back":
+		// A person undoes a finished cutover (goback.go).
+		return m.goBack(j, arg)
 	case "delete":
 		if j.State == "syncing" || j.State == "cutover" {
 			return errors.New("a pass is running; wait for it to finish")
@@ -2775,6 +3612,16 @@ func (m *Manager) Action(id, action string, arg string) error {
 				m.logf("machine %s was removed from hcimig while its source was off for a cutover that did not happen, and its reader is not reporting: THE SOURCE IS STILL OFF, start it on its own platform", j.Name)
 			}
 		}
+		if j.SrcNetOffFirst && j.State != "done" {
+			// Taken off the network for a cutover that did not happen.
+			if src := m.Nodes[j.SourceNode]; src != nil && src.online() {
+				m.enqueue(src, Command{Cmd: "reconnect-source", Job: j.ID, Pass: j.PassNo, Cards: j.SrcNetCards})
+				m.logf("machine %s was removed from hcimig while its source was off the network for a cutover that did not happen: its network cards are connected again", j.Name)
+			} else {
+				m.logf("machine %s was removed from hcimig while its source was off the network for a cutover that did not happen, and its reader is not reporting: THE SOURCE IS STILL OFF THE NETWORK, connect its network cards on its own platform", j.Name)
+			}
+		}
+		m.servicesBackAtRemoval(j)
 		for _, n := range m.Nodes {
 			if n.JobID == j.ID {
 				n.JobID = ""
@@ -2843,7 +3690,7 @@ func (m *Manager) removeNewVM(j *Job, remake bool) (kept string, err error) {
 		delete(m.Nodes, rcv.ID)
 	}
 	// What the last copy left belongs to the deleted disks.
-	j.VM, j.Receiver, j.Made, j.Memo = nil, "", nil, nil
+	j.VM, j.Receiver, j.Made, j.Memo, j.SrcDisks = nil, "", nil, nil, nil
 	return kept, nil
 }
 
@@ -2937,6 +3784,14 @@ func (m *Manager) provision(j *Job) error {
 	}
 	j.VM, j.HalfMadeVM = vm, ""
 	j.Made = m.madeWith(j)
+	// The new VM's TPM, when the source or the job has to do with one.
+	var srcMach *inventory.Machine
+	if n := m.Nodes[j.SourceNode]; n != nil {
+		srcMach = n.Machine
+	}
+	if l := tpmMade(j, srcMach); l != "" {
+		j.logStep(trace.Info, "provision.create", trace.PhOK, l, trace.F{"tpm": j.Spec.TPM, "source_tpm": tpmOf(srcMach), "setting": tpmMode(j)})
+	}
 	// On disk before the next step: after a restart the job must know its
 	// VM exists, or it would create a second one.
 	m.durable(j)
@@ -2990,11 +3845,20 @@ func (m *Manager) startPass(j *Job, final bool) error {
 		return errors.New("no destination VM is bound to this job yet")
 	}
 	if !rcv.online() {
+		if j.GivenUpSwitched {
+			// Its cutover was given up after the new VM was switched to its
+			// own disk, and hcimig could not restart it from the image.
+			return errors.New("the new VM is not reporting in: it is still switched to its own disk from the cutover that was given up. " + restartFirst)
+		}
 		return errors.New("the destination VM is not reporting in; is it still booted from the hcimig ISO?")
 	}
 	if src == nil || !src.online() {
-		return errors.New("the source agent is not reporting in; start it again on the source")
+		// A VM read through a Hyper-V host or a collector: nothing is to be
+		// started on the source; its reader is started again where it runs,
+		// or that place is named (readerback.go).
+		return m.readerOff(j, src, final)
 	}
+	j.readerWait = nil
 	// The collector the source reads through may be being updated
 	// (collectorgate.go). A cutover goes first, or waits for it to be back.
 	if why := m.collectorGate(j, src, final || j.cutoverNow); why != "" {
@@ -3016,7 +3880,15 @@ func (m *Manager) startPass(j *Job, final bool) error {
 		}
 		return nil
 	}
+	// What the source says of itself today (an agent, the boot image).
+	m.rolesFromSource(j, src, false)
 	if final {
+		// A domain controller whose source would run on past the final
+		// copy: refused here too, whatever was chosen since the cutover
+		// was asked for (roles.go). Nothing has been touched yet.
+		if why := m.cutoverHold(j); why != "" {
+			return errors.New(why)
+		}
 		// The platform's tools image goes into the new VM for the final
 		// pass's adaptation: only here, once nothing refuses the pass any
 		// more, so that a refused cutover has not touched the VM.
@@ -3027,8 +3899,15 @@ func (m *Manager) startPass(j *Job, final bool) error {
 	}
 	// Copies from one platform host take turns. A cutover never waits: not
 	// its final copy, and not the copy before it that a person asked for.
-	if !final && !j.ThenCutover && !j.skipTurn && m.queueIfBusy(j, src) {
-		return nil
+	if !final && !j.ThenCutover {
+		if m.yieldTurn(j, src) {
+			return nil
+		}
+		waits := !j.skipTurn && m.queueIfBusy(j, src)
+		m.yieldOver(j, waits) // the cutover it gave way to is over: said with what it does now
+		if waits {
+			return nil
+		}
 	}
 	j.QueuedAt, j.QueuedBehind, j.QueueFor, j.QueuePos, j.QueueLen, j.queueKey = nil, "", "", 0, 0, ""
 	j.paceDisk, j.paceLastB, j.paceLastMS = -1, 0, 0 // the pass counts its reads from nothing
@@ -3036,14 +3915,31 @@ func (m *Manager) startPass(j *Job, final bool) error {
 	j.PassNo++
 	j.FailedStep = ""
 	m.serve(j, rcv) // idempotent: makes sure the receiver expects this job
+	// A record made before the setting was kept true for every kind of
+	// source is put right here at the latest (winsource.go).
+	m.freezeFix(j, src, "")
 	c := Command{Cmd: "sync", Job: j.ID, Token: j.Token, Final: final, Compress: !j.NoCompress, LimitMbps: m.limitFor(j),
 		Disks: j.Disks, PlainDisks: j.Plain, PlainIDs: j.PlainIDs, Options: map[string]string{}, Pass: j.PassNo, Last: j.Memo, NoAlloc: j.NoAlloc,
+		Expect: j.SrcDisks, ExpectNames: diskNamesHold(src),
+		NoShadowSet: j.Params["shadow_set"] == "off",
 	}
 	if src.Machine != nil && src.Machine.Platform == "nutanix" {
 		c.ProtectionDomain = nutanixPDMode(j)
 	}
+	c.Space = m.spaceFor(j, src)
+	c.Earlier = earlierPass(j)
 	m.ownCommand(&c, j)
+	if m.lookWanted(j, src, final) {
+		// Nothing of hcimig runs in this source: the new VM looks at the
+		// copied disks once this copy is answered (read only) and says
+		// what the system is used for (roles.go).
+		c.Options[transfer.LookOption] = "1"
+		if lookOutdated(j) {
+			j.logStep(trace.Info, "guest.roles", "", "the copied disks are looked at again after this copy: what this machine is used for was judged by the rules of an older release", trace.F{"rules": j.GuestRoles.Rules, "now": roleRules})
+		}
+	}
 	c.ShutdownFirst = final && shutdownFirst(j, src)
+	c.DisconnectFirst = final && disconnectFirst(j, src)
 	if j.NoMemo {
 		c.Last, c.NoRecord = nil, true
 	}
@@ -3085,16 +3981,35 @@ func (m *Manager) startPass(j *Job, final bool) error {
 		c.FinalID = j.FinalID
 		c.AcceptUnreadable = j.Unreadable != nil && j.Unreadable.Accepted
 	}
+	j.pauseAsked = false
 	if final {
 		c.Freeze = j.Freeze
+		c.HoldPause = holdPause(j, src)
+		j.pauseAsked = c.HoldPause
+		if line, _ := pauseHoldLine(j, src); line != "" {
+			lvl := trace.Info
+			if !c.HoldPause && dbRoleOf(j, src) != "" {
+				lvl = trace.Warn
+			}
+			j.logStep(lvl, "cutover.pause-hold", "", line, trace.F{"pause_hold": c.HoldPause, "chosen": j.Params["pause_hold"], "by": j.PauseHoldBy})
+		}
 		m.adaptOptions(j, src, rcv, c.Options, false)
 	}
+	if h := j.SourceHold; h != nil && h.Why == "address" {
+		// A copy starts again for a cutover that waited because the
+		// source's address answered: the wait is over, the next final copy
+		// looks anew.
+		j.SourceHold = nil
+	}
+	j.cardsOff = false
 	j.final, j.Progress, j.RetryAt = final, nil, nil
+	finalMomentsReset(j, final)
 	j.progAt, j.progGap = time.Time{}, 0
 	pf := trace.F{"final": final, "path": j.Path, "targets": c.Targets, "relay": c.Relay, "compress": c.Compress, "limit_mbps": c.LimitMbps,
 		"disks": c.Disks, "source": src.Name, "receiver": rcv.Name, "receiver_ips": rcv.IPs}
 	j.srcShutUntil = time.Time{}
 	if final {
+		m.freezeDisks(j, src)
 		j.State, j.Detail = "cutover", "final pass running"
 		pf["freeze"] = j.Freeze
 		if c.ShutdownFirst {
@@ -3104,9 +4019,17 @@ func (m *Manager) startPass(j *Job, final bool) error {
 			j.Detail = "shutting the source down, then the final pass"
 			pf["shutdown_first"] = true
 			j.logStep(trace.Info, "pass.start", trace.PhOK, "CUTOVER started: the source is shut down first (as chosen), then the final pass reads its disks", pf)
+		} else if c.DisconnectFirst {
+			j.Detail = "taking the source off the network, then the final pass"
+			pf["disconnect_first"] = true
+			pf["freeze"] = j.Freeze
+			j.logStep(trace.Info, "pass.start", trace.PhOK, fmt.Sprintf("CUTOVER started: the source is taken off the network first (as chosen), then the final pass (quiesce source: %v)", j.Freeze), pf)
 		} else {
 			j.logStep(trace.Info, "pass.start", trace.PhOK, fmt.Sprintf("CUTOVER started: final pass (quiesce source: %v)", j.Freeze), pf)
 		}
+		// Services a person chose to have stopped on a Windows source
+		// before its final copy (winsource.go).
+		m.stopServicesOrder(j, src, &c)
 	} else {
 		j.State, j.Detail = "syncing", ""
 		m.jt(j).Done("pass.start", fmt.Sprintf("pass %d started", j.PassNo), pf)
@@ -3116,7 +4039,8 @@ func (m *Manager) startPass(j *Job, final bool) error {
 	// counts as the compare before a cutover (lastCompare also checks that
 	// nothing was skipped). audit: it also counts what the record missed.
 	_ = audit
-	j.Passes = append(j.Passes, Pass{Start: time.Now(), Final: final, Rehash: c.Rehash, Audit: c.Audit})
+	j.Passes = append(j.Passes, Pass{Start: time.Now(), Final: final, Rehash: c.Rehash, Audit: c.Audit, NoRecord: m.noRecordWhy(j, &c),
+		CompareAll: c.Last == nil || c.NoRecord || c.Rehash || c.Audit})
 	if len(j.Passes) > 50 {
 		j.Passes = j.Passes[len(j.Passes)-50:]
 	}
@@ -3149,9 +4073,30 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 	}
 	p := &j.Passes[len(j.Passes)-1]
 	p.Seconds = time.Since(p.Start).Seconds()
-	j.Memo = nil
-	if res != nil && errText == "" && !j.NoMemo {
-		j.Memo = res.Memo
+	if res != nil && errText == "" {
+		// The first good copy fixes the set of source disks; a later one
+		// that read another set is not a good copy (diskset.go).
+		if why := m.diskSetAfterPass(j, res); why != "" {
+			errText = why
+			j.logStep(trace.Error, "source.disk-set", trace.PhFail, why, trace.F{"earlier": len(j.SrcDisks), "now": len(diskSetOf(res))})
+		}
+	}
+	// A failed copy keeps the memo of the last good one: the new VM's seal
+	// decides whether it still holds (the new VM drops it at the first
+	// block it writes), so a copy refused before it sent anything does not
+	// make the next one compare every disk in full (the lab, 2026-12-10:
+	// 60 GiB compared in 14 minutes after a refused disk set, for 481 MiB
+	// that had changed).
+	if errText == "" {
+		if p.Final {
+			j.FinalLeftNoRecord = j.FinalLeftNoRecord || j.Memo != nil
+		} else {
+			j.FinalLeftNoRecord = false
+		}
+		j.Memo = nil
+		if res != nil && !j.NoMemo {
+			j.Memo = res.Memo
+		}
 	}
 	if !j.NoAlloc && ((res != nil && res.AllocWrong) || transfer.IsAllocWrong(errors.New(errText))) {
 		// Caught by the sample the sender reads of "unused" areas. A copy
@@ -3189,8 +4134,14 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 			m.recordMissed(j, p, res, p.Audit)
 		}
 	}
-	if p.Audit && errText == "" && res != nil {
+	if (p.Audit || p.CompareAll || j.RecordLost != nil) && errText == "" && res != nil {
+		// A copy after the new VM lost its record compared everything (it
+		// had no record to go by): that is the compare a cutover waits for.
+		// Also after a cutover that did not happen (attemptLeftNoRecord).
 		j.AuditNext = false
+	}
+	if errText == "" && res != nil {
+		j.RecordLost = nil // the new VM has a record again
 	}
 	if res != nil && res.ReportWrong {
 		j.RehashAsked = false // the tool itself needs the next compare
@@ -3225,8 +4176,9 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 			if d.Blocks > 0 {
 				bs := (d.Size + d.Blocks - 1) / d.Blocks
 				p.Written += d.Written * bs
+				p.Named += d.Named
 				p.NotRead += d.NotRead * bs
-				if d.NotRead > 0 {
+				if readByRecord(d) {
 					p.Checked += d.Sampled * bs
 				} else {
 					whole, wholeDisks = whole+d.Size, wholeDisks+1
@@ -3294,6 +4246,10 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 	if res != nil || errText != "" {
 		m.noteUnreadable(j, p, errText)
 	}
+	m.noteDisksLeft(j, res)
+	if errText == "" {
+		m.noteUnusedDisks(j, res)
+	}
 	if errText != "" {
 		p.Error = errText
 		j.State, j.Detail = "failed", errText
@@ -3321,6 +4277,7 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 	}
 	m.retryDone(j)
 	p.OK = true
+	j.LinkTrouble = nil
 	if j.RecordWrong != nil {
 		// The copy that found the blocks sent them; a later one compares
 		// everything. Either way the new VM now holds them.
@@ -3351,8 +4308,8 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 			// paused. A person decides.
 			j.ThenCutover = false
 			d := compareTime(j)
-			j.logStep(trace.Error, "cutover.compare-first", trace.PhFail, fmt.Sprintf("the cutover was NOT started: the copy before it found blocks the source's record had missed (repaired). The final copy would now compare everything, about %s with the source paused. Choose Cut over again to go ahead that way",
-				roundMin(d)), trace.F{"missed": p.RecordMissed})
+			j.logStep(trace.Error, "cutover.compare-first", trace.PhFail, fmt.Sprintf("the cutover was NOT started: the copy before it found blocks the source's record had missed (repaired). The final copy would now compare everything, about %s %s. Choose Cut over again to go ahead that way",
+				roundMin(d), finalCopyHold(j, m.Nodes[j.SourceNode])), trace.F{"missed": p.RecordMissed})
 		}
 		if j.ThenCutover {
 			// The catch-up of a cutover is over: now the final pass.
@@ -3391,6 +4348,23 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 		j.logStep(trace.Warn, "finalize.not-adapted", trace.PhSkip, msg, trace.F{"why": j.NotAdapted})
 		j.addLog("NOT ADAPTED: " + msg)
 	}
+	// The boot image looked whether the source's addresses answer on the
+	// new VM's own network (addrcheck.go): a cutover that would start the
+	// new VM onto an address somebody holds stops here, before anything is
+	// switched, and waits for a person.
+	if m.addrCheck(j, p, src) {
+		return
+	}
+	m.cutoverRest(j, p, src, 0)
+}
+
+// cutoverRest is a cutover from the end of the final copy and the
+// adaptation on: the switch of the new VM to its own disk, the hand-over
+// to SCP, the order to the source and the start. It follows the final copy
+// at once, or a person's word after the cutover waited because an address
+// of the source answered on the new VM's network (waited: how long;
+// addrcheck.go). m.mu held; released during the platform calls.
+func (m *Manager) cutoverRest(j *Job, p *Pass, src *Node, waited time.Duration) {
 	// The order matters when something goes wrong: the new VM is switched
 	// to its own disk first, the source is told to shut down only when
 	// that worked, and the new VM is started last. (A destination a person
@@ -3403,8 +4377,11 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 	// so waits, waves, reports and lists never count a VM finished that is
 	// not yet in its tenant.
 	scpRoute := j.Target != nil && j.Target.Pool != "" && st != nil
+	// Its application group cuts over together (appgroupcut.go): the new
+	// VM is switched and then waits; its cutover is not finished here.
+	holding := m.groupHolding(j)
 	if st != nil {
-		if err := m.switchDestination(j, false, !j.StartDest && !scpRoute); err != nil {
+		if err := m.switchDestination(j, false, !j.StartDest && !scpRoute && holding == nil); err != nil {
 			j.State, j.Detail = "failed", "guest is ready but the VM could not be switched to disk boot: "+err.Error()+". "+srcUntouched(j, "Nothing was done to the source: it still runs, on the network, with hcimig on it")
 			j.addLog(j.Detail)
 			j.failStep("boot.switch-to-disk")
@@ -3431,8 +4408,56 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 			j.logStep(trace.Warn, "scp.place", trace.PhFail, "the new VM could not be put into its SCP group ("+scpText(scpErr)+"); it stays on its network and is started; choose Hand over again later", nil)
 		}
 	}
-	told := m.sourceOff(j, src)
+	if holding != nil && m.groupHolding(j) == holding {
+		// The new VM, switched to its own disk, is not started and nothing
+		// is done to the source until every machine of the group is this
+		// far.
+		m.groupWait(holding, j, scpErr, scpTook)
+		return
+	}
+	if holding != nil && st != nil && !j.StartDest && !scpRoute {
+		// The group let go of it during the switch (a person chose to go
+		// on without it): its own cutover ends here, as it would have.
+		if drv, err := m.driverFor(j); err == nil {
+			m.cutoverDone(j, drv, false)
+		}
+	}
+	m.cutoverFinish(j, p, st, scpRoute, scpErr, scpTook, t0, 0, nil, waited)
+}
+
+// cutoverFinish is the end of a cutover whose final copy and adaptation
+// are good and whose new VM is switched to its own disk (where hcimig
+// operates the destination): the source is told what was chosen for it,
+// and the new VM is started. waited: how long the new VM waited for its
+// application group before this (0: it did not). toldBefore: the source
+// was told before (a group tells its sources in order, appgroupcut.go)
+// and this was the answer; nil: it is told here. addrWaited: how long
+// the cutover waited for a person because an address of the source
+// answered on the new VM's network (addrcheck.go). m.mu held; released
+// during the wait and the platform calls.
+func (m *Manager) cutoverFinish(j *Job, p *Pass, st dest.Starter, scpRoute bool, scpErr error, scpTook time.Duration, t0 time.Time, waited time.Duration, toldBefore *bool, addrWaited time.Duration) {
+	src := m.Nodes[j.SourceNode]
+	// A source that went off before the final copy is looked at again when
+	// that copy is not just over: an application group's start, a long
+	// hand-over (srclook.go). It may have been started meanwhile.
+	if m.hcimigStarts(j) && m.srcLookBeforeStart(j, p, toldBefore != nil) {
+		return
+	}
+	var told bool
+	if toldBefore != nil {
+		told = *toldBefore
+	} else {
+		told = m.sourceOff(j, src)
+	}
 	if st == nil {
+		if m.hcimigStarts(j) {
+			// The customer's gate before the new VM is started (hooks.go).
+			if err := m.hookGate(j, hookStart); err != nil {
+				m.hookHold(j, err)
+				m.hookHeldState(j)
+				return
+			}
+		}
 		if err := m.bootDestination(j); err != nil {
 			j.State, j.Detail = "failed", "guest is ready but the VM could not be switched to disk boot: "+err.Error()
 			j.addLog(j.Detail)
@@ -3447,6 +4472,9 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 			j.addLog(j.Detail)
 			j.failStep("power.source-off")
 			return
+		} else if errors.Is(err, errHookHeld) {
+			m.hookHeldState(j)
+			return
 		} else if err != nil {
 			j.State, j.Detail = "failed", "the new VM is switched to its own disk but could not be started: "+err.Error()+". Start it on the platform, or choose the action again"
 			if told {
@@ -3459,8 +4487,9 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 		if j.Target != nil && j.Target.Pool != "" && scpErr == nil {
 			m.verifyRunning(j)
 		}
-	} else if scpRoute {
-		// Not started: the cutover ends here, after the hand-over.
+	} else if scpRoute || waited > 0 {
+		// Not started: the cutover ends here, after the hand-over (or
+		// after the wait for its application group).
 		if drv, err := m.driverFor(j); err == nil {
 			m.cutoverDone(j, drv, false)
 		} else {
@@ -3473,8 +4502,10 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 	}
 	// How long the cutover took, and where: the number to watch. It must
 	// not depend on the size of the disks.
-	sw, total := time.Since(t0), time.Since(p.Start)
+	sw, total := time.Since(t0), time.Since(p.Start)-waited-addrWaited
 	p.Cutover = total.Seconds()
+	ended := time.Now().UTC()
+	p.Ended = &ended
 	swWords := "switching the new VM to its own disk and starting it"
 	if !j.StartDest {
 		swWords = "switching the new VM to its own disk (not started, as chosen)"
@@ -3484,14 +4515,24 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 	if scpTook > 0 {
 		msg += fmt.Sprintf(" (of which SCP %s)", scpTook.Round(time.Second))
 	}
-	if a := j.CutoverAsked; a != nil && a.Before(p.Start.Add(-5*time.Second)) {
+	if waited > 0 {
+		msg += fmt.Sprintf("; before that the new VM waited %s for the other machines of its application group, which is not counted", waited.Round(time.Second))
+	}
+	if addrWaited > 0 {
+		msg += fmt.Sprintf(" (not counted: %s in which the cutover waited for a person, because an address of the source answered on the new VM's network)", addrWaited.Round(time.Second))
+	}
+	if a := j.CutoverAsked; a != nil && addrWaited == 0 && a.Before(p.Start.Add(-5*time.Second)) {
 		msg += fmt.Sprintf(" (%s after Cut over was chosen: a copy ran first, %s)", time.Since(*a).Round(time.Second), m.srcMeanwhile(j))
 	}
 	if total > CutoverTarget {
 		lvl = trace.Warn
 		msg += fmt.Sprintf(". That is longer than the %s a cutover should take", CutoverTarget)
 		if !p.Unchanged && p.NotRead == 0 {
-			msg += ": the source could not say what had changed since the last copy, so all of it was read and compared"
+			if p.NoRecord != "" {
+				msg += ": all of it was read and compared, because " + p.NoRecord
+			} else {
+				msg += ": the source could not say what had changed since the last copy, so all of it was read and compared"
+			}
 		}
 	}
 	j.logStep(lvl, "cutover.time", trace.PhOK, msg, trace.F{"total_s": int64(total.Seconds()), "pass_s": int64(p.Seconds), "switch_s": int64(sw.Seconds()),
@@ -3545,8 +4586,8 @@ func (j *Job) setAfter(v string) error {
 }
 
 // cannotDisconnect says why hcimig cannot take this source off the network
-// at the cutover ("" when it can): the readers of a Nutanix VM and of an
-// SCP VM have no call for it. Asked wherever the choice is made (a job, a
+// at the cutover ("" when it can): the reader of a Nutanix VM has no call
+// for it. Asked wherever the choice is made (a job, a
 // person's change, a bulk action, a batch, a wave's default), because a
 // choice that fails at the cutover leaves both machines on the network.
 func cannotDisconnect(n *Node) string {
@@ -3556,8 +4597,6 @@ func cannotDisconnect(n *Node) string {
 	switch n.Machine.Platform {
 	case "nutanix":
 		return "a Nutanix VM cannot be taken off the network by hcimig yet: choose to shut it down, or to leave it and disconnect its cards in Prism"
-	case "scp":
-		return "a VM read through SCP cannot be taken off the network by hcimig yet: choose to shut it down, or to leave it and disconnect its cards in SCP"
 	}
 	return ""
 }
@@ -3627,7 +4666,30 @@ func (m *Manager) srcMeanwhile(j *Job) string {
 	if src := m.Nodes[j.SourceNode]; src != nil && src.Machine != nil && src.Machine.BootImage {
 		return "the machine stays as it is (off, started from the hcimig image)"
 	}
+	if m.srcKnownOff(j) {
+		// The lab, release 145: "the machine keeps running" of a VM that
+		// was off.
+		return "the source is off (its platform says so), so nothing changes on it meanwhile"
+	}
 	return "the machine keeps running"
+}
+
+// srcKnownOff: the source is off, as far as hcimig knows it now: the last
+// look at it said so, or it was off already for this cutover's final copy
+// and nothing has seen it run since, or its platform's last listing says
+// so. m.mu held.
+func (m *Manager) srcKnownOff(j *Job) bool {
+	if j.SrcStarted != nil {
+		return false
+	}
+	if l := j.srcLooked; l != nil && l.Err == "" {
+		return !l.On
+	}
+	if j.SrcWasOff {
+		return true
+	}
+	src := m.Nodes[j.SourceNode]
+	return src != nil && src.VMRef != "" && srcOff(m.listedPower(src.Conn, src.VMRef))
 }
 
 // sourceOff tells the source to shut down or to go off the network (after
@@ -3636,7 +4698,9 @@ func (m *Manager) srcMeanwhile(j *Job) string {
 // "keep": nothing is done to the source. m.mu held.
 func (m *Manager) sourceOff(j *Job, src *Node) (told bool) {
 	j.srcOffAt, j.srcOffOK, j.srcOffLate, j.srcOffIn = time.Time{}, false, false, 0
+	j.srcOffHeld = false
 	after := j.after()
+	j.CutAfter, j.CutSrc = after, ""
 	if after == "disconnect" && src != nil && src.Machine != nil && src.Machine.BootImage {
 		// The machine runs the hcimig image, not its own system: its own
 		// address is not on the network, and there is nothing to disable.
@@ -3652,39 +4716,97 @@ func (m *Manager) sourceOff(j *Job, src *Node) (told bool) {
 	}
 	off := after == "shutdown" || after == "disconnect"
 	order, _, _, _ := j.offWords()
+	held := m.takePaused(j, src, off)
+	j.srcOffHeld = held
 	if after == "shutdown" && j.SrcOffFirst && src != nil {
 		// Its reader shut it down before the final copy (shutfirst.go):
 		// nothing to tell, nothing to wait for.
 		j.srcOffAt, j.srcOffOK = time.Now(), true
 		j.SrcOffFirst = false // from here on it stays off, as after any cutover with "shut down"
-		j.logStep(trace.Info, "power.source-off", trace.PhOK, "the source is off: it was shut down before the final copy, as chosen, so nothing was written on it after what the new VM holds", trace.F{"source": src.Name, "how": after, "before_final": true})
+		j.CutSrc = "off"
+		if j.SrcStarted != nil {
+			j.logStep(trace.Warn, "power.source-off", trace.PhOK, m.srcOffAgainWord(j), trace.F{"source": src.Name, "how": after, "ran_since": j.SrcStarted.Since})
+			return false
+		}
+		j.OffBeforeFinal = "off"
+		// Only what is known (srclook.go): the lab, release 143, wrote
+		// "the source is off" of a source somebody had started by hand.
+		j.logStep(trace.Info, "power.source-off", trace.PhOK, m.srcOffWord(j, false), trace.F{"source": src.Name, "how": after, "before_final": true, "looked": j.srcLooked != nil})
 		return false
 	}
-	if src != nil && !j.KeepAgent && src.AgentFiles != nil {
-		// Remove the agent first; it does the rest afterwards.
-		then := ""
-		if off {
-			then = after
+	if after == "shutdown" && j.SrcWasOff && src != nil {
+		// Off already before the final copy, not by hcimig: nothing to
+		// tell (the lab, release 144, told it to shut down "(cutover
+		// complete)").
+		j.srcOffAt, j.srcOffOK = time.Now(), true
+		j.CutSrc = "was-off"
+		if j.SrcStarted != nil {
+			j.logStep(trace.Warn, "power.source-off", trace.PhOK, m.srcOffAgainWord(j), trace.F{"source": src.Name, "how": after, "ran_since": j.SrcStarted.Since})
+			return false
 		}
-		m.startUninstall(src, j, then, false)
-		if off {
-			j.logStep(trace.Info, "power.source-off", trace.PhStart, "source told to "+order+" once hcimig is removed from it", trace.F{"source": src.Name, "how": after})
-			told = true
+		j.logStep(trace.Info, "power.source-off", trace.PhOK, m.srcWasOffWord(j), trace.F{"source": src.Name, "how": after, "before_final": true, "was_off": true, "looked": j.srcLooked != nil})
+		return false
+	}
+	if after == "disconnect" && j.SrcNetOffFirst && src != nil {
+		// Its reader took it off the network before the final copy.
+		j.srcOffAt, j.srcOffOK = time.Now(), true
+		j.SrcNetOffFirst = false // from here on it stays off the network, as after any cutover with "disconnect"
+		j.CutSrc = "net-off"
+		if j.SrcStarted != nil {
+			j.logStep(trace.Warn, "power.source-off", trace.PhOK, m.srcOffAgainWord(j), trace.F{"source": src.Name, "how": after, "ran_since": j.SrcStarted.Since})
+			return false
+		}
+		j.OffBeforeFinal = "net-off"
+		j.logStep(trace.Info, "power.source-off", trace.PhOK, m.srcOffWord(j, true), trace.F{"source": src.Name, "how": after, "before_final": true, "looked": j.srcLooked != nil})
+		return false
+	}
+	if src != nil && !j.KeepAgent && src.AgentFiles != nil && !off {
+		// Nothing is done to the source: hcimig stays on it until the
+		// cutover is over (cutoverDone). A cutover that waits for a person
+		// (an address that answered, a hook, a failed start) keeps it, so
+		// that the source can still be looked at, copied again and gone back
+		// from (lab, 2026-12-10: it was removed before the hook was asked).
+		j.AgentLater = true
+		lvl, text := leftAloneLine(j, src)
+		j.logStep(lvl, "power.source-off", trace.PhSkip, text, trace.F{"source": src.Name, "how": "keep"})
+		j.logStep(trace.Info, "cleanup.agent", "", "hcimig stays on the source until the new VM is started; it removes itself from the source then", trace.F{"source": src.Name})
+	} else if src != nil && !j.KeepAgent && src.AgentFiles != nil {
+		// Shut down or disconnected: hcimig removes itself first and does
+		// the rest afterwards (once the source is off the network it could
+		// not be removed any more).
+		m.startUninstall(src, j, after, false)
+		if held && len(src.queue) > 0 && src.queue[len(src.queue)-1].Cmd == "uninstall" {
+			src.queue[len(src.queue)-1].Paused = true
+		}
+		if held {
+			j.logStep(trace.Info, "power.source-off", trace.PhStart, "source told to "+order+pausedHow+"; hcimig removes itself from it after that", trace.F{"source": src.Name, "how": after, "paused": true})
 		} else {
-			lvl, text := leftAloneLine(j, src)
-			j.logStep(lvl, "power.source-off", trace.PhSkip, text, trace.F{"source": src.Name, "how": "keep"})
+			j.logStep(trace.Info, "power.source-off", trace.PhStart, "source told to "+order+" once hcimig is removed from it", trace.F{"source": src.Name, "how": after})
 		}
+		told = true
 	} else if off && src != nil {
 		cmd := "shutdown-source"
 		if after == "disconnect" {
 			cmd = "disconnect-source"
 		}
-		m.enqueue(src, Command{Cmd: cmd, Job: j.ID, Pass: j.PassNo})
-		j.logStep(trace.Info, "power.source-off", trace.PhStart, "source told to "+order, trace.F{"source": src.Name, "how": after})
+		m.enqueue(src, Command{Cmd: cmd, Job: j.ID, Pass: j.PassNo, Paused: held})
+		if held {
+			order += pausedHow
+		}
+		j.logStep(trace.Info, "power.source-off", trace.PhStart, "source told to "+order, trace.F{"source": src.Name, "how": after, "paused": held})
 		told = true
 	} else if src != nil {
 		lvl, text := leftAloneLine(j, src)
 		j.logStep(lvl, "power.source-off", trace.PhSkip, text, trace.F{"source": src.Name, "how": "keep"})
+	}
+	if told {
+		j.CutSrc = "off"
+		if after == "disconnect" {
+			j.CutSrc = "net-off"
+		}
+	}
+	if !off {
+		m.recordRanOn(j, time.Time{}, false)
 	}
 	return told
 }
@@ -3720,11 +4842,14 @@ func (m *Manager) sourceSaid(j *Job, ok bool, offIn time.Duration) {
 	if ok && offIn > 0 && offIn <= 5*time.Minute {
 		j.srcOffIn = offIn
 	}
+	if ok {
+		m.recordRanOn(j, j.srcOffAt.Add(j.srcOffIn).UTC(), j.srcOffHeld)
+	}
 	_, state, failed, byHand := j.offWords()
 	switch {
 	case j.srcOffWaiting:
 		// The cutover waits for this word and records it itself.
-	case j.SourceHold != nil && j.srcOffOK:
+	case j.SourceHold != nil && j.SourceHold.Why != "address" && j.srcOffOK:
 		// The new VM was held back for this word: it is started now.
 		// An agent says in how long (ten seconds): the new VM is started
 		// when that time has passed.
@@ -3739,6 +4864,7 @@ func (m *Manager) sourceSaid(j *Job, ok bool, offIn time.Duration) {
 	case late:
 		j.logStep(trace.Info, "power.source-off", trace.PhOK, "the source is "+state+" now: "+m.offWho(j)+" said so after the new VM was started", nil)
 	}
+	m.groupPoke(j) // its group may be waiting for this word to tell the next tier
 }
 
 // offWho names who says that a job's source is off: the agent on it, or the
@@ -3837,6 +4963,19 @@ func (m *Manager) startDestination(j *Job, st dest.Starter, told bool) error {
 	said, saidOK := false, false
 	t0 := time.Now()
 	j.srcOffWaiting = mode != ""
+	// The customer's gate before the new VM is started (hooks.go): asked
+	// when the source has been dealt with, right before the start.
+	gate, gated := m.hookCall(j, hookStart, nil), false
+	var gateRes outResult
+	start := func() error {
+		if gate != nil && !gated {
+			gateRes, gated = gate.do(), true
+			if !gate.agreed(gateRes) {
+				return errHookHeld
+			}
+		}
+		return st.Start(j.VM)
+	}
 	err := m.platform(j, "starting the new VM", func() error {
 		switch mode {
 		case "agent":
@@ -3888,14 +5027,14 @@ func (m *Manager) startDestination(j *Job, st dest.Starter, told bool) error {
 				return errSourceHeld
 			}
 		}
-		return st.Start(j.VM)
+		return start()
 	})
 	j.srcOffWaiting = false
 	if errors.Is(err, errSourceHeld) {
 		// The word may have come since the wait ended.
 		said, saidOK = !j.srcOffAt.IsZero(), j.srcOffOK
 		if said && saidOK {
-			err = m.platform(j, "starting the new VM", func() error { return st.Start(j.VM) })
+			err = m.platform(j, "starting the new VM", start)
 		} else {
 			_, state, failed, byHand := j.offWords()
 			h := &SourceHold{At: time.Now().UTC(), Why: "silent", After: j.after(), Again: mode == "reader"}
@@ -3911,21 +5050,42 @@ func (m *Manager) startDestination(j *Job, st dest.Starter, told bool) error {
 			return errSourceHeld
 		}
 	}
+	if gated {
+		if herr := m.hookTaken(j, gate, gateRes); herr != nil {
+			m.hookHold(j, herr)
+			return errHookHeld
+		}
+	}
 	if err != nil {
 		return err
 	}
 	if mode == "agent" && said && saidOK {
 		_, state, _, _ := j.offWords()
+		then := ""
+		if j.srcOffHeld && j.after() == "shutdown" {
+			// With the pause kept, the agent names the moment its cards
+			// go down; the shutdown follows.
+			state, then = "off the network", " (it shuts down after that)"
+		}
 		in := "at once"
 		if j.srcOffIn > 0 {
 			in = "in " + j.srcOffIn.Round(time.Second).String()
 		}
-		j.logStep(trace.Info, "power.source-off", trace.PhOK, fmt.Sprintf("the hcimig on the source said, %s after it was told, that the source is %s %s; the new VM was started when that time had passed", j.srcOffAt.Sub(t0).Round(time.Second), state, in), nil)
+		if j.srcOffAt.Before(t0) {
+			// Told earlier, in its application group's order (appgroupcut.go).
+			j.logStep(trace.Info, "power.source-off", trace.PhOK, fmt.Sprintf("the hcimig on the source had said, %s before this start, that the source is %s %s%s; the new VM was started when that time had passed", t0.Sub(j.srcOffAt).Round(time.Second), state, in, then), nil)
+		} else {
+			j.logStep(trace.Info, "power.source-off", trace.PhOK, fmt.Sprintf("the hcimig on the source said, %s after it was told, that the source is %s %s%s; the new VM was started when that time had passed", j.srcOffAt.Sub(t0).Round(time.Second), state, in, then), nil)
+		}
 	}
 	if mode == "reader" {
 		// Only a source confirmed off gets here (else: SourceHold above).
 		_, state, _, _ := j.offWords()
-		j.logStep(trace.Info, "power.source-off", trace.PhOK, fmt.Sprintf("the source is %s (its platform said so after %s); the new VM was started then", state, j.srcOffAt.Sub(t0).Round(time.Second)), nil)
+		if j.srcOffAt.Before(t0) {
+			j.logStep(trace.Info, "power.source-off", trace.PhOK, fmt.Sprintf("the source is %s (its platform said so %s before this start, when its application group told it); the new VM was started", state, t0.Sub(j.srcOffAt).Round(time.Second)), nil)
+		} else {
+			j.logStep(trace.Info, "power.source-off", trace.PhOK, fmt.Sprintf("the source is %s (its platform said so after %s); the new VM was started then", state, j.srcOffAt.Sub(t0).Round(time.Second)), nil)
+		}
 	}
 	drv, err := m.driverFor(j)
 	if err != nil {
@@ -3980,8 +5140,15 @@ func (m *Manager) cutoverDone(j *Job, drv dest.Driver, started bool) {
 		j.Detail += fmt.Sprintf("; %d of its %d disks are NOT visible to its system on IDE", j.IDEHidden, len(j.Spec.DiskMB))
 	}
 	j.logf("CUTOVER complete: VM %q now boots from disk 1 as %s %s (started: %v)", j.VM.Name, a, bus, started)
+	j.HookHold = nil
+	if started {
+		m.addrOnWordLine(j)
+	}
+	m.agentGoesNow(j)
+	m.hookAfterCutover(j, started)
 	m.networkNote(j) // before the tools note: that one is rewritten as answers come
 	m.toolsExpect(j, drv)
+	m.checkBegin(j, drv, started) // the check after the cutover (aftercheckrun.go)
 	// A Hyper-V host agent keeps up to two reference points on the source
 	// VM for the next copy; there is none. It is told to give this job's
 	// back (the lab, 2026-12-06: two stayed on the VM after a cutover). A
@@ -4004,6 +5171,153 @@ func (m *Manager) cutoverDone(j *Job, drv dest.Driver, started bool) {
 	}
 }
 
+// cutoverBegins records, when a cutover starts, what the record of that
+// cutover is compared with later: the source's addresses card by card and
+// its machine identity; what an earlier cutover left is cleared. m.mu held.
+func (m *Manager) cutoverBegins(j *Job) {
+	j.OffBeforeFinal, j.AgentLater, j.AddrSrcSeen, j.StartedAnyway, j.SrcOffFinal = "", false, false, "", ""
+	j.SrcWasOff, j.CutAfter, j.CutSrc = false, "", ""
+	j.SrcOffSaid, j.SrcStarted, j.srcLooked, j.srcLookUnsure = nil, nil, nil, ""
+	src := m.Nodes[j.SourceNode]
+	if src == nil || src.Machine == nil {
+		return
+	}
+	j.SrcAddrsCut = nil
+	have := false
+	for _, n := range src.Machine.NICs {
+		var as []string
+		for _, a := range n.Addrs {
+			as = append(as, a)
+			have = true
+		}
+		j.SrcAddrsCut = append(j.SrcAddrsCut, as)
+	}
+	if !have {
+		j.SrcAddrsCut = nil
+	}
+	if id := src.Machine.MachineID; id != "" {
+		j.SrcMachineID = id
+	}
+}
+
+// cutIPs: the source's addresses when the cutover started (without the
+// prefix), else what it has now. m.mu held.
+func (m *Manager) cutIPs(j *Job) []string {
+	if len(j.SrcAddrsCut) == 0 {
+		return nodeIPs(m.Nodes[j.SourceNode])
+	}
+	var out []string
+	for _, as := range j.SrcAddrsCut {
+		for _, a := range as {
+			if i := strings.IndexByte(a, '/'); i > 0 {
+				a = a[:i]
+			}
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// heldStartTime records the time of a cutover whose new VM was held (a
+// hook, a source not confirmed off) and started later: the record had
+// "cutover took —" and cutover_seconds 0 (lab, 2026-12-10). held: how long
+// it waited for a person; it is kept apart (Pass.Held) and not counted in
+// the cutover's time. byHook: the hold was the hook's (Job.HookHold, read
+// before the start clears it). Whether the machine was out of service meanwhile is
+// the report's "time without the machine" (the source off to the start),
+// which does count it. m.mu held.
+func (m *Manager) heldStartTime(j *Job, held time.Duration, byHook bool) {
+	if j.State != "done" || len(j.Passes) == 0 {
+		return
+	}
+	p := &j.Passes[len(j.Passes)-1]
+	if !p.Final || !p.OK || p.Start.IsZero() {
+		return
+	}
+	p.Held += held.Seconds()
+	total := time.Since(p.Start) - time.Duration(p.Held*float64(time.Second))
+	if total < 0 {
+		total = 0
+	}
+	p.Cutover = total.Seconds()
+	_, state, _, _ := j.offWords()
+	why := "the source was not confirmed " + state
+	if byHook {
+		why = "the cutover hook before the start did not agree"
+	}
+	j.logStep(trace.Info, "cutover.time", trace.PhOK, fmt.Sprintf("cutover took %s, not counted: %s in which the new VM waited for a person (%s)",
+		total.Round(time.Second), held.Round(time.Second), why), trace.F{"total_s": int64(total.Seconds()), "held_s": int64(held.Seconds())})
+}
+
+// agentGoesNow removes hcimig from a source that is kept, now that the
+// cutover is over (Job.AgentLater, set by sourceOff). m.mu held.
+func (m *Manager) agentGoesNow(j *Job) {
+	if !j.AgentLater {
+		return
+	}
+	j.AgentLater = false
+	if src := m.Nodes[j.SourceNode]; src != nil && !j.KeepAgent && src.AgentFiles != nil {
+		m.startUninstall(src, j, "", false)
+	}
+}
+
+// bootCanStart refuses the order to switch the new VM to its own disk and
+// start it unless the cutover got that far: the new VM was held back because
+// the source was not confirmed off, or the cutover stopped after a final
+// copy that copied everything. The API took the order in any state (a new
+// VM switched and started from a half-copied disk, with the job then
+// "done"). A final copy that copied everything but whose adaptation failed
+// can still be started this way through the API: that is the documented
+// override "Start a VM whose adaptation failed" (docs/changes.md 6.1); the
+// console offers the order only after a good adaptation.
+// heldGivenUp: a cutover that waited for a person is given up. Its holds
+// end, and its final copy is marked as given up: the source works on, so
+// the new VM is never started from that copy ("boot" refuses, the console
+// offers "cut over again"). The lab, release 144: given up alone or with
+// its group while it waited at the address check, the machine kept a final
+// copy without the mark, and "Start the new VM" was still offered and
+// taken. m.mu held.
+func heldGivenUp(j *Job) {
+	j.SourceHold, j.HookHold = nil, nil
+	if n := len(j.Passes); n > 0 && j.Passes[n-1].Final && j.Passes[n-1].OK {
+		j.Passes[n-1].GivenUp = true
+	}
+}
+
+func bootCanStart(j *Job) error {
+	if j.State == "done" {
+		return errors.New("the cutover is over: the new VM already starts from its own disk")
+	}
+	if j.State != "failed" {
+		return errors.New("the new VM can only be started by hand when a cutover stopped at that step; this machine is " + stateWords(j.State) + ". Use cutover")
+	}
+	if j.SourceHold != nil {
+		return nil
+	}
+	if len(j.Passes) == 0 {
+		return errors.New("nothing was copied yet: the new VM has no system to start from. Run a copy, then cutover")
+	}
+	if lp := j.Passes[len(j.Passes)-1]; !lp.Final || !lp.OK {
+		return errors.New("the last copy was not a finished final copy: the new VM's disks may be behind the source or half written. Run cutover again")
+	}
+	return nil
+}
+
+// stateWords: a job's state in a sentence.
+func stateWords(st string) string {
+	switch st {
+	case "":
+		return "not started"
+	case "synced":
+		return "copied and waiting for its cutover"
+	case "syncing":
+		return "copying"
+	case "cutover":
+		return "in its cutover"
+	}
+	return st
+}
+
 // cutoverCanStart refuses a cutover that cannot start now, before anything
 // is changed for it: a refused request leaves the job, its planned time and
 // the new VM as they were. Seen on the lab (2026-12-07): a cutover asked
@@ -4018,13 +5332,22 @@ func cutoverCanStart(j *Job) error {
 	if j.ThenCutover {
 		return errors.New("the cutover is already on its way: the copy before it is running, and the final copy follows by itself")
 	}
-	return fmt.Errorf("job is %s: a pass can start when it is ready, synced or failed", j.State)
+	if j.State == "syncing" {
+		// The lab, release 144: "job is syncing: a pass can start when…"
+		// did not say what the person can do.
+		return errors.New("a copy of this machine is running: a cutover can be ordered when it has ended (or stop the copy first); nothing was changed")
+	}
+	return fmt.Errorf("this machine is %s: a cutover can start when it is ready, copied or failed", stateWords(j.State))
 }
 
 // startCutover starts the cutover of a job: a catch-up copy first when the
 // last copy is old (the source keeps running during it), then the final
 // pass. m.mu held.
 func (m *Manager) startCutover(j *Job) error {
+	m.rolesFromSource(j, m.Nodes[j.SourceNode], false)
+	if why := m.cutoverHold(j); why != "" {
+		return errors.New(why)
+	}
 	if err := m.scpCheckBeforeCutover(j); err != nil {
 		return fmt.Errorf("SCP would not take the new VM: %v", err)
 	}
@@ -4047,6 +5370,8 @@ func (m *Manager) startCutover(j *Job) error {
 func (m *Manager) startCutoverPass(j *Job, now time.Time) error {
 	j.ThenCutover, j.CutoverAsked = false, &now
 	j.PlanMissed = nil
+	m.cutoverBegins(j)
+	m.answerBeforeStart(j) // the look the check after the cutover compares with (aftercheckrun.go)
 	if need, dur := m.compareFirst(j); need {
 		// The record is not proven: compare everything first, while the
 		// source keeps serving (trust.go).
@@ -4116,8 +5441,30 @@ func (m *Manager) cutoverPlanTick() {
 				why = "the source is offline"
 			}
 		}
+		if why == "" && !j.hookOKFor.Equal(*at) && m.hookApplies(j, hookBefore) {
+			// The customer's gate first (hooks.go), outside this round:
+			// when it agrees the cutover starts, when not it is dropped
+			// with the reason.
+			if !j.hookAsking {
+				j.hookAsking = true
+				go m.plannedAfterHook(j.ID, *at)
+			}
+			continue
+		}
+		if why == "" {
+			// A machine of its wave needs a look after its cutover: the
+			// planned cutovers that are left wait (goback.go).
+			why = m.waveHeld(j)
+		}
+		if why == "" {
+			// A machine found to be a domain controller after its cutover
+			// was planned: the plan waits for a person's choice, with the
+			// reason, and is not tried every tick (roles.go).
+			why = m.cutoverHold(j)
+		}
 		if why == "" {
 			j.logStep(trace.Info, "cutover.plan", trace.PhStart, fmt.Sprintf("the cutover planned for %s starts now", at.Format("2006-01-02 15:04 MST")), trace.F{"at": *at})
+			j.plannedBy() // for the hand-off record
 			if err := m.startCutover(j); err != nil {
 				why = err.Error()
 			} else {
@@ -4170,6 +5517,9 @@ func (m *Manager) switchDestination(j *Job, start, finish bool) error {
 		m.networkNote(j)
 		lt.Skipped("boot.switch-to-disk", "manual destination: "+j.Detail, nil)
 		j.logf("CUTOVER complete. %s", j.Detail)
+		m.agentGoesNow(j)
+		m.hookAfterCutover(j, false)
+		m.checkBegin(j, drv, false) // the check after the cutover: here only what the new system itself reports
 		if rcv := m.Nodes[j.Receiver]; rcv != nil {
 			m.enqueue(rcv, Command{Cmd: "poweroff"})
 		}
@@ -4187,10 +5537,23 @@ func (m *Manager) switchDestination(j *Job, start, finish bool) error {
 		j.logStep(trace.Warn, "boot.ide-disks", "", msg, trace.F{"disks": len(j.Spec.DiskMB), "seen_on_ide": lim, "hidden": j.IDEHidden})
 		j.addLog("WARNING: " + msg)
 	}
+	if j.VM == nil {
+		// Asked for a machine whose new VM was never made (or was removed).
+		err := errors.New("this machine has no new VM yet: create it and copy first")
+		lt.Failed("boot.switch-to-disk", "there is no new VM to switch", err, nil)
+		return err
+	}
 	sp := lt.Step("boot.switch-to-disk", trace.F{"vmid": j.VM.ID, "start": start, "virtio": virtio})
 	bo := dest.BootOptions{Start: start, Virtio: virtio, OS: j.Spec.OS}
 	if lim := m.ideDisks(j); virtio && lim > 0 && len(j.Spec.DiskMB) > lim {
 		bo.MustVirtio = true
+	}
+	if j.cardsOff {
+		// A person's choice after the source's address answered on this
+		// VM's network (addrcheck.go): no card of it is on a network when
+		// it starts.
+		bo.Disconnect = true
+		sp.Set("cards", "disconnected")
 	}
 	// The network cards: VirtIO when the adaptation found the driver,
 	// e1000 otherwise; the job's nic_model wins. Separate from the disk:
@@ -4207,6 +5570,8 @@ func (m *Manager) switchDestination(j *Job, start, finish bool) error {
 	// "Windows Server 2016", seen 2026-12-04); the label only when the
 	// adaptation found none.
 	if len(j.Passes) > 0 {
+		// The machine is named by it from now on (report, CSV, lists).
+		m.osFromAdapt(j, m.Nodes[j.SourceNode], adaptOf(&j.Passes[len(j.Passes)-1]))
 		if a := adaptOf(&j.Passes[len(j.Passes)-1]); a.OSName != "" && (a.System == "windows" || a.System == "linux") && a.OSName != j.Spec.OS {
 			j.logf("the new VM's guest type is set from the system found in it, %q (the source platform called it %q)", a.OSName, j.Spec.OS)
 			bo.OS = a.OSName
@@ -4312,6 +5677,11 @@ func (m *Manager) adaptOptions(j *Job, src, rcv *Node, o map[string]string, test
 		return
 	}
 	m.toolsReportOptions(j, o)
+	if m.addrMode(j) != "off" {
+		// The boot image looks, after the adaptation, whether the source's
+		// addresses answer on the new VM's network (addrcheck.go).
+		o["addr_probe"] = "1"
+	}
 	if m.Options.NoRestoreIP || j.Params["restore_ip"] == "off" {
 		o["restore_ip"] = "0"
 		if !m.Options.NoRestoreIP {
@@ -4348,20 +5718,28 @@ func (m *Manager) schedulerTick() {
 	m.reapParked()
 	m.checkRemovals()
 	m.toolsTick()
+	m.checkTick()
+	m.verdictTick()
 	m.noToolsTick()
 	m.scpWarmTick()
 	m.archiveTick(time.Now())
 	m.hciSourceTick()
 	m.recheckTick()
 	m.cutoverPlanTick()
+	m.appGroupTick()
 	m.compareTick()
 	m.autoStartTick()
+	m.cutoverFirstTick()
 	m.paceTick()
 	m.queueTick()
 	m.collectorPendingTick()
 	m.collectorWaitTick()
+	m.readerWaitTick()
 	m.passWatchTick()
 	m.srcBackOnTick()
+	m.srcWatchTick()
+	m.srcPauseTick()
+	m.srcServicesTick()
 	m.reimageTick()
 	m.testTick()
 	m.credentialTick() // the new VMs' key renews by itself (credentials.go)
@@ -4370,6 +5748,9 @@ func (m *Manager) schedulerTick() {
 		// powered off, network gone) must not stay "running" forever.
 		if j.busy != "" {
 			continue // a platform call for this job is running (Manager.platform)
+		}
+		if j.GroupWait != nil {
+			continue // its copy is over: its new VM waits for its application group
 		}
 		if j.State == "syncing" || j.State == "cutover" {
 			if j.Stopping != nil {
@@ -4459,6 +5840,9 @@ func (m *Manager) view(o stateOpts) json.RawMessage {
 		PassCount *int  `json:"pass_count,omitempty"`
 		LastPass  *Pass `json:"last_pass,omitempty"`
 		*passSummary
+		// PauseHold: whether the source's writes are kept paused until it
+		// is off the network, and who decided (pausehold.go).
+		PauseHold *PauseHoldView `json:"pause_hold"`
 	}
 	nodes := []nodeView{}
 	// ids=: only those jobs' own nodes (their source and new VM).
@@ -4498,7 +5882,7 @@ func (m *Manager) view(o stateOpts) json.RawMessage {
 		if o.noJobs || o.ids != nil && !o.ids[j.ID] {
 			continue
 		}
-		jv := jobView{Job: j, Adapting: m.adapting(j), Forecast: m.forecastFor(j)}
+		jv := jobView{Job: j, Adapting: m.adapting(j), Forecast: m.forecastFor(j), PauseHold: pauseHoldViewOf(j, m.Nodes[j.SourceNode])}
 		if slim {
 			c := *j
 			n := len(j.Passes)
@@ -4511,6 +5895,21 @@ func (m *Manager) view(o stateOpts) json.RawMessage {
 			ps := summarizePasses(j)
 			jv.passSummary = &ps
 			c.Log, c.Passes, c.Memo = nil, nil, nil
+			c.RolesSaid = nil // the manager's own note of the lines it wrote
+			if c.Origin != nil && c.Origin.Notes != "" {
+				// The VM's notes (up to 2,000 characters) are on the
+				// job's own answer, not in a list of many.
+				c.Origin = c.Origin.lean()
+			}
+			c.Plan = nil // what an imported list said: on the machine's own page (GET /api/jobs/<id>), not in every row
+			if c.Check != nil && len(c.Check.Rows) > 0 {
+				// The rows of the check after the cutover: on the
+				// machine's own answer, not in a list of many.
+				k := *c.Check
+				k.Rows = nil
+				c.Check = &k
+			}
+			c.AnswerBefore = nil
 			jv.Job = &c
 		}
 		if j.State == "failed" {
@@ -4665,6 +6064,29 @@ func sortedConns(cs map[string]*Connection) []*Connection {
 	return out
 }
 
+// readByRecord: the disk was read by the source's record of writes (only
+// what it reported as written, and check blocks). A small disk whose check
+// blocks are all of its blocks has nothing left "not read" and was not
+// read without a record: the lab (2026-12-11) saw a 64 MiB disk said "0 B
+// written ... reading only that" by the reader and "had no record and was
+// compared in full" in the pass's line. A disk whose record was proven
+// wrong (Audited) was compared in full.
+func readByRecord(d transfer.DiskStats) bool {
+	return d.NotRead > 0 || (!d.Audited && (d.Written > 0 || d.Sampled > 0))
+}
+
+// writtenWords: what the source's record named as written since the last
+// pass (named, its areas) and the whole blocks holding it (blocks), which
+// were read: two figures of one thing, said as such (the lab, release 144:
+// the reader said "45.4 MiB written" and the pass "340.0 MiB were
+// written"). named 0: a reader that does not say it.
+func writtenWords(named, blocks int64) string {
+	if named > 0 && named != blocks {
+		return fmt.Sprintf("the source's record named %s written since the last pass, in %s of whole blocks", transfer.Human(named), transfer.Human(blocks))
+	}
+	return fmt.Sprintf("%s were written on the source since the last pass", transfer.Human(blocks))
+}
+
 // passLine is the one-line result of a pass that ended well.
 func passLine(p *Pass) string {
 	if p.Unchanged {
@@ -4679,8 +6101,8 @@ func passLine(p *Pass) string {
 			// Some disks had no record this time and were compared whole.
 			read = fmt.Sprintf("%d disk(s) of %s had no record of it and were compared in full; on the others %s", p.WholeDisks, transfer.Human(p.Whole), read)
 		}
-		return fmt.Sprintf("pass done in %.0fs: %s were written on the source since the last pass; %s, %s changed (%s on the wire). The other %s were not read again",
-			p.Seconds, transfer.Human(p.Written), read, transfer.Human(p.Changed), transfer.Human(p.Wire), transfer.Human(p.NotRead))
+		return fmt.Sprintf("pass done in %.0fs: %s; %s, %s changed (%s on the wire). The other %s were not read again",
+			p.Seconds, writtenWords(p.Named, p.Written), read, transfer.Human(p.Changed), transfer.Human(p.Wire), transfer.Human(p.NotRead))
 	}
 	return fmt.Sprintf("pass done in %.0fs: %s compared, %s changed (%s on the wire)", p.Seconds, transfer.Human(p.Compared), transfer.Human(p.Changed), transfer.Human(p.Wire))
 }

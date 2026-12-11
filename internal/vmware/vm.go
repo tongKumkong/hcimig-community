@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +29,16 @@ type VMSummary struct {
 	Folder                    string   // folder path below the datacenter, "a/b"
 	Networks                  []string // the network of each card, in card order
 	Datastores                []string
+	// What the platform calls it and what people wrote about it
+	// (metadata.go): the BIOS UUID (config.uuid, what the guest sees as its
+	// hardware id), the instance UUID (config.instanceUuid, unique in a
+	// vCenter), the notes, the custom attributes and the tags. Empty when
+	// not set or not readable. The UUIDs are lower case; a list of machines
+	// names a VM by them (the manager's plan lists).
+	UUID, InstanceUUID string
+	Notes              string
+	Attrs              map[string]string
+	Tags               []Tag
 }
 
 func vmRef(id string) moRef { return moRef{Type: "VirtualMachine", Value: id} }
@@ -49,10 +60,11 @@ func (c *Client) ListVMs() ([]VMSummary, error) {
 	}()
 	trav := `<selectSet xsi:type="TraversalSpec">` + tag("name", "traverseView") + tag("type", "ContainerView") +
 		tag("path", "view") + tag("skip", "false") + `</selectSet>`
-	spec := propSpec("VirtualMachine", "name", "runtime.powerState", "config.guestFullName", "config.hardware.numCPU",
+	spec := propSpec("VirtualMachine", "name", "runtime.powerState", "config.guestFullName", "config.guestId", "config.hardware.numCPU",
 		"config.hardware.memoryMB", "config.hardware.device", "config.template", "config.changeTrackingEnabled", "snapshot",
-		"runtime.host", "parent", "datastore") +
+		"runtime.host", "parent", "datastore", "config.uuid", "config.instanceUuid", "config.annotation", "customValue") +
 		objSpec(view, true, trav)
+	fields := c.fieldNames(ctx)
 	ents, eerr := c.entities(ctx)
 	if eerr != nil {
 		c.logf("vmware: listing folders, hosts and networks for the VMs' places: %v (left empty)", eerr)
@@ -65,12 +77,16 @@ func (c *Client) ListVMs() ([]VMSummary, error) {
 			Ref:            oc.Ref.Value,
 			Name:           p["name"].str(),
 			PowerState:     p["runtime.powerState"].str(),
-			GuestFullName:  p["config.guestFullName"].str(),
+			GuestFullName:  GuestWords(p["config.guestFullName"].str(), p["config.guestId"].str()),
 			CPUs:           int(p["config.hardware.numCPU"].int64()),
 			MemoryMB:       p["config.hardware.memoryMB"].int64(),
 			Template:       p["config.template"].bool(),
 			ChangeTracking: p["config.changeTrackingEnabled"].bool(),
 			HasSnapshots:   p["snapshot"] != nil && len(p["snapshot"].children("rootSnapshotList")) > 0,
+			UUID:           strings.ToLower(p["config.uuid"].str()),
+			InstanceUUID:   strings.ToLower(p["config.instanceUuid"].str()),
+			Notes:          clipText(p["config.annotation"].str(), NotesMax),
+			Attrs:          customValues(p["customValue"], fields),
 		}
 		var nics []nicDev
 		if dv := p["config.hardware.device"]; dv != nil {
@@ -92,8 +108,35 @@ func (c *Client) ListVMs() ([]VMSummary, error) {
 	if err != nil {
 		return nil, fmt.Errorf("vmware: listing VMs: %w", err)
 	}
+	c.readTags(ctx, out)
 	sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
 	return out, nil
+}
+
+// readTags adds the tags of the listed VMs (tags.go). Only vCenter has
+// tags. A failure leaves them empty and says why, once: in TagsNote and in
+// the log.
+func (c *Client) readTags(ctx context.Context, vms []VMSummary) {
+	if !c.sc.About.IsVCenter() {
+		c.setTagsNote("")
+		return
+	}
+	var refs []string
+	for i := range vms {
+		if !vms[i].Template {
+			refs = append(refs, vms[i].Ref)
+		}
+	}
+	tags, note, err := c.vmTags(ctx, refs)
+	if err != nil {
+		c.setTagsNote("not read: " + err.Error())
+		c.logf("vmware: the VMs' tags were not read: %v (the list is complete without them)", err)
+		return
+	}
+	for i := range vms {
+		vms[i].Tags = tags[vms[i].Ref]
+	}
+	c.setTagsNote(note)
 }
 
 // controller is a disk controller device.
@@ -128,6 +171,9 @@ type devices struct {
 	disks []vdisk
 	nics  []nicDev
 	ctrls map[int32]controller
+	// tpm: the VM has a virtual TPM (a VirtualTPM device; vSphere's is
+	// always version 2.0).
+	tpm bool
 }
 
 type nicDev struct {
@@ -187,6 +233,8 @@ func parseDevices(list []*node) devices {
 				Network: b.str("deviceName"), PGKey: b.str("port", "portgroupKey"), OpaqueID: b.str("opaqueNetworkId"),
 				NetworkMo: b.child("network").ref()}
 			ds.nics = append(ds.nics, n)
+		case t == "VirtualTPM":
+			ds.tpm = true
 		default:
 			if k := ctrlKind(t); k != "" && d.child("busNumber") != nil {
 				ds.ctrls[key] = controller{Key: key, Bus: int(d.int64("busNumber")), Type: t, Kind: k, Shared: d.str("sharedBus")}
@@ -224,22 +272,28 @@ func walkSnapshots(list []*node, out *[]snapInfo) {
 
 // vmInfo is everything Inventory and Open need about a VM.
 type vmInfo struct {
-	Ref         moRef
-	Name        string
-	Host        string // the ESXi host it runs on
-	Power       string
-	Guest       string
-	CPUs        int
-	MemoryMB    int64
-	Firmware    string
-	Template    bool
-	CBT         bool
+	Ref      moRef
+	Name     string
+	Host     string // the ESXi host it runs on
+	Power    string
+	Guest    string
+	CPUs     int
+	MemoryMB int64
+	Firmware string
+	Template bool
+	CBT      bool
+	// HW: the virtual hardware version ("vmx-04" = 4), 0 when not said.
+	HW          int
 	Tools       string // guest.toolsRunningStatus
 	BootDiskKey int32  // from bootOptions.bootOrder, 0 if none
 	Devices     devices
 	Snapshots   []snapInfo
 	Datastores  map[string]datastore // by moref value
 	Networks    map[string]string    // DV port group key or network moref -> name
+	// AllStores: every datastore the VM has a file on; SnapDir: its
+	// snapshot directory, "[datastore] dir" (space.go).
+	AllStores []moRef
+	SnapDir   string
 }
 
 type datastore struct {
@@ -249,8 +303,9 @@ type datastore struct {
 	DCPath string // inventory path of the datacenter, for /folder URLs
 }
 
-var vmPaths = []string{"name", "runtime.host", "runtime.powerState", "config.guestFullName", "config.hardware", "config.firmware",
-	"config.template", "config.changeTrackingEnabled", "config.bootOptions", "snapshot", "guest.toolsRunningStatus", "network"}
+var vmPaths = []string{"name", "runtime.host", "runtime.powerState", "config.guestFullName", "config.guestId", "config.hardware", "config.firmware",
+	"config.template", "config.changeTrackingEnabled", "config.bootOptions", "snapshot", "guest.toolsRunningStatus", "network",
+	"datastore", "config.files.snapshotDirectory", "config.version"}
 
 func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
 	ref := vmRef(id)
@@ -266,10 +321,19 @@ func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
 		return nil, fmt.Errorf("vmware: VM %s (%s) has no readable configuration (inaccessible or orphaned?)", id, p["name"].str())
 	}
 	v := &vmInfo{
-		Ref: ref, Name: p["name"].str(), Power: p["runtime.powerState"].str(), Guest: p["config.guestFullName"].str(),
+		Ref: ref, Name: p["name"].str(), Power: p["runtime.powerState"].str(), Guest: GuestWords(p["config.guestFullName"].str(), p["config.guestId"].str()),
 		CPUs: int(hw.int64("numCPU")), MemoryMB: hw.int64("memoryMB"), Template: p["config.template"].bool(),
 		CBT: p["config.changeTrackingEnabled"].bool(), Tools: p["guest.toolsRunningStatus"].str(),
 		Datastores: map[string]datastore{}, Networks: map[string]string{},
+		SnapDir: p["config.files.snapshotDirectory"].str(),
+		HW:      hwVersion(p["config.version"].str()),
+	}
+	if ds := p["datastore"]; ds != nil {
+		for _, k := range ds.Kids {
+			if r := k.ref(); r.Value != "" {
+				v.AllStores = append(v.AllStores, r)
+			}
+		}
 	}
 	// The ESXi host the VM runs on, by name; its id when the name cannot
 	// be read (that still tells two hosts apart).
@@ -419,6 +483,12 @@ func (v *vmInfo) machine() (*inventory.Machine, []vdisk) {
 		Tracking: &inventory.Tracking{Short: true, How: "VMware changed-block tracking",
 			Why: "VMware records what is written between copies (turned on by the first copy when it is off): the final copy reads only that; a VM that is off is checked in 256 places per disk"},
 	}
+	// The device list is the VM's whole hardware: no VirtualTPM in it is
+	// no TPM.
+	m.TPM = "none"
+	if v.Devices.tpm {
+		m.TPM = "2.0"
+	}
 	disks := v.Devices.disks
 	boot := 0
 	for i, d := range disks {
@@ -466,5 +536,39 @@ func (c *Client) Inventory(vm string) (*inventory.Machine, error) {
 	}
 	m, _ := v.machine()
 	m.Disks = inventory.OrderBootFirst(m.Disks)
+	// A datastore of a running VM that is already under the floor hcimig
+	// keeps free: said when the machine is added, not at its first copy.
+	m.Notes = append(m.Notes, c.spaceNotes(ctx, v)...)
 	return m, nil
+}
+
+// GuestWords is the guest type vSphere set for a VM, in the platform's own
+// words, where those do not claim more than the type says. The type of
+// Windows Server 2016 (windows9Server64Guest) is also the type of every
+// later Windows Server on a vSphere that has no type of their own, and
+// vSphere 6.5 calls it "Microsoft Windows Server 2016 (64-bit)": a Windows
+// Server 2022 VM was listed as Windows Server 2016 (the lab, 2026-12-11).
+// Later vSphere releases say "2016 or later" themselves; so does hcimig for
+// that type, and for Windows 10's (windows9_64Guest), which is also
+// Windows 11's there. What the copied disks say replaces it once they were
+// looked at (the manager).
+func GuestWords(full, id string) string {
+	for _, k := range []struct{ id, was string }{{"windows9Server64Guest", "Windows Server 2016"}, {"windows9_64Guest", "Windows 10"}} {
+		if id == k.id && strings.Contains(full, k.was) && !strings.Contains(full, "or later") {
+			return strings.Replace(full, k.was, k.was+" or later", 1)
+		}
+	}
+	return full
+}
+
+// hwVersion reads a virtual hardware version: "vmx-04" is 4, anything else 0.
+func hwVersion(s string) int {
+	if !strings.HasPrefix(s, "vmx-") {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(s, "vmx-"))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
 }

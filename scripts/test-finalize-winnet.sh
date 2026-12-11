@@ -103,15 +103,29 @@ has '##hcimig step=network status=ok msg=fixed IP settings scheduled for the fir
 is "$WARNINGS" 0 "no warning when everything is given back"
 [ -s "$NETC_F" ] && [ "$(grep -c $'\r$' "$NETC_F")" = "$(wc -l < "$NETC_F")" ] && ok "the network script is there, with Windows line ends" || fail "network script missing or with Unix line ends"
 printf '%s\n' "$NET" | grep -qx 'set MAC=FE-FC-FE-00-00-01' && printf '%s\n' "$NET" | grep -qx 'set OLD=Ethernet0' && printf '%s\n' "$NET" | grep -qx 'set IP1=192.0.2.10' && printf '%s\n' "$NET" | grep -qx 'call :card set1' && ok "the card is looked for by its new MAC address, in getmac's form" || fail "card lines: $NET"
-S1='netsh interface ipv4 set address name="%NIC%" source=static address=192.0.2.10 mask=255.255.255.0 gateway=192.0.2.1 >> "%NLOG%" 2>&1'
-D1='netsh interface ipv4 set dnsservers name="%NIC%" source=static address=192.0.2.53 validate=no >> "%NLOG%" 2>&1 || netsh interface ipv4 set dnsservers name="%NIC%" source=static address=192.0.2.53 >> "%NLOG%" 2>&1'
-D2='netsh interface ipv4 add dnsservers name="%NIC%" address=192.0.2.54 index=2 validate=no >> "%NLOG%" 2>&1 || netsh interface ipv4 add dnsservers name="%NIC%" address=192.0.2.54 index=2 >> "%NLOG%" 2>&1'
+S1='netsh interface ipv4 set address name="%NIC%" source=static address=192.0.2.10 mask=255.255.255.0 gateway=192.0.2.1 >> "%NLOG%" 2>&1 || set /a SBAD+=1'
+D1='netsh interface ipv4 set dnsservers name="%NIC%" source=static address=192.0.2.53 validate=no >> "%NLOG%" 2>&1 || netsh interface ipv4 set dnsservers name="%NIC%" source=static address=192.0.2.53 >> "%NLOG%" 2>&1 || set /a SBAD+=1'
+D2='netsh interface ipv4 add dnsservers name="%NIC%" address=192.0.2.54 index=2 validate=no >> "%NLOG%" 2>&1 || netsh interface ipv4 add dnsservers name="%NIC%" address=192.0.2.54 index=2 >> "%NLOG%" 2>&1 || set /a SBAD+=1'
 [ -n "$(nline ':set1')" ] && [ "$(nline ':set1')" -lt "$(nline "$S1")" ] && [ "$(nline "$S1")" -lt "$(nline "$D1")" ] && [ "$(nline "$D1")" -lt "$(nline "$D2")" ] && ok "netsh: address, mask and gateway, then the DNS servers in their order (without validate= on old Windows)" || fail "netsh lines: $NET"
 [ "$(printf '%s\n' "$NET" | sed -n '/^:set1$/,/^exit \/b 0$/p' | grep -c '^netsh ')" = 3 ] && ok "nothing else is changed on the card" || fail "set1: $(printf '%s\n' "$NET" | sed -n '/^:set1$/,/^exit \/b 0$/p')"
 ! printf '%s\n' "$NET" | grep -q -i 'wmic\|powershell' && ok "no wmic, no PowerShell" || fail "uses wmic or PowerShell"
 printf '%s\n' "$NET" | grep -qxF "for /f \"tokens=1 delims=,\" %%a in ('getmac /v /fo csv /nh 2^>nul ^| find /i \"%MAC%\"') do set NIC=%%~a" && ok "the adapter's name comes from getmac by MAC address" || fail "getmac line: $(printf '%s\n' "$NET" | grep getmac)"
 printf '%s\n' "$NET" | grep -qx 'if %TRY% GEQ 60 exit /b 1' && printf '%s\n' "$NET" | grep -qx 'ping -n 11 127.0.0.1 >nul' && ok "it waits for the card up to 60 times 10 seconds" || fail "no bounded wait for the card"
-[ "$(nline 'call :has %IP1%')" -lt "$(nline 'if not errorlevel 1 goto card_have')" ] && [ "$(nline 'if not errorlevel 1 goto card_have')" -lt "$(nline 'call :%1')" ] && ok "a card that already has the address is left alone" || fail "no check before changing"
+HAVE='if not errorlevel 1 if exist "%FB%\hcimig-net-%1.ok" goto card_have'
+[ "$(nline 'call :has %IP1%')" -lt "$(nline "$HAVE")" ] && [ "$(nline "$HAVE")" -lt "$(nline 'call :%1')" ] && ok "a card that has the address and was finished at an earlier start is left alone" || fail "no check before changing"
+# The lab, release 144 (a domain controller, 2026-12-11): Windows restarted itself seconds into
+# its first start; netsh had put the first address on the card and then answered "A system
+# shutdown is in progress" for the second address and the DNS server. At the next start the
+# script saw the first address and changed nothing: the VM ran without its second address and
+# without its DNS server. Refused calls are counted, and only a card whose calls all went
+# through is marked as finished.
+! printf '%s\n' "$NET" | grep -qxF 'if not errorlevel 1 goto card_have' && ok "the first address alone does not make a card finished" || fail "a card with only its first address is still left alone"
+printf '%s\n' "$NET" | sed -n '/^:card_ok$/,/^exit \/b 0$/p' | grep -qxF 'echo done > "%FB%\hcimig-net-%1.ok"' && ok "the card is marked only when everything was set" || fail "no mark at card_ok"
+[ "$(printf '%s\n' "$NET" | grep -c '^set SBAD=0$')" = 2 ] && [ "$(printf '%s\n' "$NET" | grep -cxF 'if %WBAD% EQU 0 if %SBAD% EQU 0 goto card_ok')" = 2 ] && ok "a set counts as done only when the address is listed and no netsh call was refused" || fail "refused calls are not looked at: $(printf '%s\n' "$NET" | grep -n SBAD)"
+SET1=$(printf '%s\n' "$NET" | sed -n '/^:set1$/,/^exit \/b 0$/p')
+[ "$(printf '%s\n' "$SET1" | grep '^netsh ' | grep -c 'address\|dnsservers')" = "$(printf '%s\n' "$SET1" | grep -c '^netsh .*|| set /a SBAD+=1$')" ] && ok "every netsh call for an address or a DNS server is counted when it is refused" || fail "uncounted netsh call: $SET1"
+printf '%s\n' "$NET" | grep -qxF 'if %WBAD% EQU 0 ping -n 61 127.0.0.1 >nul' && printf '%s\n' "$NET" | grep -q 'were refused twice' && ok "after refused calls it waits a minute before the second set, and says FAILED when they are refused again" || fail "no wait after refused calls"
+printf '%s\n' "$NET" | grep -qxF 'if not defined FB set FB=%SystemRoot%\Temp\hcimig-firstboot' && ok "the folder of the marks is known also when the script is run by itself" || fail "FB is not set"
 printf '%s\n' "$NET" | grep -qxF 'netsh interface ipv4 show addresses name="%NIC%" 2>nul | findstr /r /c:"[ :]%1 *$" >nul' && ok "the address is checked on that card only, whole (192.0.2.1 is not 192.0.2.10)" || fail "check line: $(printf '%s\n' "$NET" | grep findstr)"
 [ "$(printf '%s\n' "$NET" | grep -c '^call :%1$')" = 2 ] && printf '%s\n' "$NET" | grep -q 'FAILED: %IP1% is not on "%NIC%" two minutes after the second netsh' && ok "checked after netsh, tried once more, and a failure is said" || fail "no check after netsh"
 # Windows lists a set address some seconds later (the lab, 2026-12-06: both cards "FAILED" with
@@ -202,36 +216,131 @@ is "$NET_RESULT" "scheduled (Ethernet0: 192.0.2.10/24 192.0.2.11/24 198.51.100.7
 has 'the same settings as "Ethernet0" (an adapter of earlier hardware): counted once' "$T/log" "the same settings on the old adapter count once"
 SET1=$(printf '%s\n' "$NET" | sed -n '/^:set1$/,/^exit \/b 0$/p')
 EXP=':set1
-netsh interface ipv4 set address name="%NIC%" source=static address=192.0.2.10 mask=255.255.255.0 gateway=192.0.2.1 >> "%NLOG%" 2>&1
-netsh interface ipv4 add address name="%NIC%" address=192.0.2.11 mask=255.255.255.0 >> "%NLOG%" 2>&1
-netsh interface ipv4 add address name="%NIC%" address=198.51.100.7 mask=255.255.255.128 >> "%NLOG%" 2>&1
+netsh interface ipv4 set address name="%NIC%" source=static address=192.0.2.10 mask=255.255.255.0 gateway=192.0.2.1 >> "%NLOG%" 2>&1 || set /a SBAD+=1
+netsh interface ipv4 add address name="%NIC%" address=192.0.2.11 mask=255.255.255.0 >> "%NLOG%" 2>&1 || call :has 192.0.2.11 || set /a SBAD+=1
+netsh interface ipv4 add address name="%NIC%" address=198.51.100.7 mask=255.255.255.128 >> "%NLOG%" 2>&1 || call :has 198.51.100.7 || set /a SBAD+=1
 netsh interface ipv4 add route prefix=0.0.0.0/0 interface="%NIC%" nexthop=192.0.2.2 >> "%NLOG%" 2>&1
-netsh interface ipv4 set dnsservers name="%NIC%" source=static address=192.0.2.53 validate=no >> "%NLOG%" 2>&1 || netsh interface ipv4 set dnsservers name="%NIC%" source=static address=192.0.2.53 >> "%NLOG%" 2>&1
-netsh interface ipv4 add dnsservers name="%NIC%" address=192.0.2.54 index=2 validate=no >> "%NLOG%" 2>&1 || netsh interface ipv4 add dnsservers name="%NIC%" address=192.0.2.54 index=2 >> "%NLOG%" 2>&1
-netsh interface ipv4 add dnsservers name="%NIC%" address=192.0.2.55 index=3 validate=no >> "%NLOG%" 2>&1 || netsh interface ipv4 add dnsservers name="%NIC%" address=192.0.2.55 index=3 >> "%NLOG%" 2>&1
+netsh interface ipv4 set dnsservers name="%NIC%" source=static address=192.0.2.53 validate=no >> "%NLOG%" 2>&1 || netsh interface ipv4 set dnsservers name="%NIC%" source=static address=192.0.2.53 >> "%NLOG%" 2>&1 || set /a SBAD+=1
+netsh interface ipv4 add dnsservers name="%NIC%" address=192.0.2.54 index=2 validate=no >> "%NLOG%" 2>&1 || netsh interface ipv4 add dnsservers name="%NIC%" address=192.0.2.54 index=2 >> "%NLOG%" 2>&1 || set /a SBAD+=1
+netsh interface ipv4 add dnsservers name="%NIC%" address=192.0.2.55 index=3 validate=no >> "%NLOG%" 2>&1 || netsh interface ipv4 add dnsservers name="%NIC%" address=192.0.2.55 index=3 >> "%NLOG%" 2>&1 || set /a SBAD+=1
 exit /b 0'
 [ "$SET1" = "$EXP" ] && ok "netsh: first address with the first gateway, the other addresses, the second gateway as a default route, the DNS servers in order" || fail "set1 was:
 $SET1"
 is "$(printf '%s\n' "$NET" | grep -c '^call :card ')" 1 "one card is set, once"
 
-# 6. What is not given back is named: WINS, DNS suffix, VLAN id; a team
+# 6. WINS servers, the connection's DNS suffix, NetBIOS off and DNS
+#    registration off are given back at the first start (no WARN); a VLAN id
+#    set in the card's driver stays a warning that says what to do; a team
 #    adapter is not a card. Metrics set by hand go with the settings (seen
 #    on the lab: a Windows 7 set up with netsh has gateway metric 1).
 seed
 iface "$G1" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "" "Ethernet0"
-v "$TCPIP\\$G1" "$(dw InterfaceMetric 15)" "$(sz Domain corp.example)" "$(ms DefaultGatewayMetric 5)"
-v "ControlSet001\\Services\\NetBT\\Parameters\\Interfaces\\Tcpip_$G1" "$(ms NameServerList 192.0.2.40)"
+v "$TCPIP\\$G1" "$(dw InterfaceMetric 15)" "$(sz Domain corp.example)" "$(ms DefaultGatewayMetric 5)" "$(dw RegistrationEnabled 0)"
+v "ControlSet001\\Services\\NetBT\\Parameters\\Interfaces\\Tcpip_$G1" "$(ms NameServerList 192.0.2.40 192.0.2.41)" "$(dw NetbiosOptions 2)"
 v "ControlSet001\\Control\\Class\\$NETC\\0007" "$(sz NetCfgInstanceId "$G1")" "$(sz VlanID 30)"
 v "ControlSet001\\Control\\Class\\$NETC\\0008" "$(sz NetCfgInstanceId "$G3")"
 iface "$G2" 0 "10.9.9.9" "255.255.255.0" "" "" "Team1" 'COMPOSITEBUS\MS_IMPLAT_MP\5&1'
 win notes "$NOJOB"
 OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
 is "$NET_SCHEDULED" 1 "the card's settings are still given back"
-has 'given back on "Ethernet0" except (type these by hand): WINS servers 192.0.2.40; DNS suffix corp.example; VLAN id 30 set in the card' "$T/log" "WINS, suffix and VLAN id are named as not restored"
+has 'network: also given back on "Ethernet0" at the first start, each checked there afterwards: WINS servers 192.0.2.40 192.0.2.41; DNS suffix of the connection corp.example; NetBIOS over TCP/IP off; its addresses not registered in DNS' "$T/log" "WINS, suffix, NetBIOS and DNS registration: an INFO line says they are given back"
+has "WARN: network: given back on \"Ethernet0\" except: VLAN id 30 was set in the old card's driver and the new card does not carry it: put the new VM's card on a network with VLAN 30 on the platform" "$T/log" "the VLAN id stays a warning, and it says what to do"
+lacks 'type these by hand' "$T/log" "nothing that is given back is called 'type by hand'"
+grep WARN "$T/log" > "$T/warns"
+lacks 'WINS servers' "$T/warns" "WINS servers are not in a warning"
+lacks 'DNS suffix' "$T/warns" "the suffix is not in a warning"
+has 'netsh interface ipv4 set winsservers name="%NIC%" source=static address=192.0.2.40 >> "%NLOG%" 2>&1' "$NETC_F" "the first WINS server is set with netsh"
+has 'netsh interface ipv4 add winsservers name="%NIC%" address=192.0.2.41 index=2 >> "%NLOG%" 2>&1' "$NETC_F" "the second one is added in its place"
+has 'if defined NGUID reg add "HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\%NGUID%" /v Domain /t REG_SZ /d corp.example /f >> "%NLOG%" 2>&1' "$NETC_F" "the suffix is written into the new adapter's own key, only when its id is known"
+has 'if defined NGUID reg add "HKLM\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcpip_%NGUID%" /v NetbiosOptions /t REG_DWORD /d 2 /f' "$NETC_F" "NetBIOS over TCP/IP off on the new adapter"
+has '/v RegistrationEnabled /t REG_DWORD /d 0 /f' "$NETC_F" "DNS registration off on the new adapter"
+printf '%s\n' "$NET" | grep -qxF "for /f \"tokens=2 delims={}\" %%g in ('getmac /v /fo csv /nh 2^>nul ^| find /i \"%MAC%\"') do set NGUID={%%g}" && ok "the new adapter's id comes from getmac's transport name, by MAC address" || fail "guid line: $(printf '%s\n' "$NET" | grep NGUID)"
+printf '%s\n' "$NET" | grep -qxF 'reg query "HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\%NGUID%" >nul 2>&1 || set NGUID=' && ok "an id whose key is not there is not used" || fail "no key check for NGUID"
+[ -n "$(nline 'call :card set1')" ] && [ "$(nline 'call :card set1')" -lt "$(nline 'if defined NIC call :more1')" ] && ok "the other settings come after the card was found and has its address" || fail "more1 call: $NET"
+MORE1=$(printf '%s\n' "$NET" | sed -n '/^:more1$/,/^exit \/b 0$/p')
+for w in 'WINS server 192.0.2.40' 'WINS server 192.0.2.41' 'DNS suffix of the connection corp.example' 'NetBIOS over TCP/IP off' 'its addresses not registered in DNS'; do
+  printf '%s\n' "$MORE1" | grep -qF "hcimig: network: done: \"%NIC%\" has $w >>" && printf '%s\n' "$MORE1" | grep -qF "hcimig: network: FAILED: \"%NIC%\" has not got $w, see" && ok "checked afterwards and logged: $w" || fail "no check for $w"
+done
+printf '%s\n' "$MORE1" | grep -qxF 'netsh interface ipv4 show winsservers name="%NIC%" 2>nul | findstr /r /c:"[ :]192.0.2.40 *$" >nul 2>&1 && set XOK=1' && printf '%s\n' "$MORE1" | grep -qxF 'reg query "HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\%NGUID%" /v Domain 2>nul | find /i " corp.example" >nul 2>&1 && set XOK=1' && ok "the checks read what Windows has (netsh show, reg query)" || fail "check lines: $MORE1"
+printf '%s\n' "$MORE1" | grep -qxF 'if %XWAIT% LSS 10 goto more1_look' && printf '%s\n' "$MORE1" | grep -qxF 'if %XTRY% LSS 2 goto more1_set' && ok "it waits up to 30 s for them, and sets them once more" || fail "no wait in more1"
+printf '%s\n' "$NET" | grep -q 'RESULT not all set: %NOK% of 1 card(s) have their fixed addresses, %NXBAD% other setting(s) FAILED' && printf '%s\n' "$NET" | grep -qxF 'if %NBAD% EQU 0 if %NXBAD% EQU 0 echo %DATE% %TIME% hcimig: network: RESULT set: %NOK% of 1 card(s) have their fixed settings >> "%NLOG%"' && ok "a setting that failed makes the RESULT 'not all set'" || fail "RESULT lines: $(printf '%s\n' "$NET" | grep RESULT)"
 has 'address=192.0.2.10 mask=255.255.255.0 gateway=192.0.2.1 gwmetric=5 >>' "$NETC_F" "the gateway's metric goes with the gateway"
 has 'netsh interface ipv4 set interface interface="%NIC%" metric=15 >>' "$NETC_F" "the interface metric set by hand is given back"
 has 'NOT given back (not a network card but a virtual adapter (COMPOSITEBUS: a team' "$T/log" "a team adapter is named and not applied"
 lacks '10.9.9.9' "$NETC_F" "the team's address is not put on the card"
+
+# 6b. A domain controller: its own address as IPv6 DNS server (dcpromo sets
+#     ::1). Given back with netsh at the first start: no warning at all.
+seed
+iface "$G1" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "127.0.0.1,192.0.2.11" "Ethernet0"
+v "ControlSet001\\Services\\Tcpip6\\Parameters\\Interfaces\\$G1" "$(sz NameServer '::1')"
+win dc "$NOJOB"
+OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+is "$WARNINGS" 0 "a domain controller with the IPv6 DNS server ::1: no warning"
+has 'network: also given back on "Ethernet0" at the first start, each checked there afterwards: IPv6 DNS servers ::1' "$T/log" "the IPv6 DNS server is named as given back"
+has 'netsh interface ipv6 set dnsservers name="%NIC%" source=static address=::1 validate=no >> "%NLOG%" 2>&1 || netsh interface ipv6 set dnsservers name="%NIC%" source=static address=::1 >> "%NLOG%" 2>&1' "$NETC_F" "the cmd sets it with netsh ipv6 (and without validate= for Windows that does not know it)"
+has 'netsh interface ipv6 show dnsservers name="%NIC%" 2>nul | findstr /r /i /c:"[ :]::1 *$" >nul 2>&1' "$NETC_F" "and checks it afterwards"
+printf '%s\n' "$NET" | grep -qx 'call :guid' && fail "an interface id is looked for without need" || ok "no interface id is needed for it"
+is "$NET_RESULT" "scheduled (Ethernet0: 192.0.2.10/24 gw 192.0.2.1 dns 127.0.0.1,192.0.2.11)" "the RESULT text is as before"
+
+# 6c. IPv6 DNS servers written long, several, and one that is not an address.
+seed
+iface "$G1" 0 "192.0.2.10" "255.255.255.0" "" "" "Ethernet0"
+v "ControlSet001\\Services\\Tcpip6\\Parameters\\Interfaces\\$G1" "$(sz NameServer '2001:0DB8:0000:0000:0000:0000:0000:0053 2001:db8:0:1:0:0:0:53,fe80::1%12')"
+win dc6 "$NOJOB"
+OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+has 'IPv6 DNS servers 2001:db8::53 2001:db8:0:1::53' "$T/log" "IPv6 addresses are written short"
+has 'netsh interface ipv6 add dnsservers name="%NIC%" address=2001:db8:0:1::53 index=2 validate=no' "$NETC_F" "the second is added in its place"
+has 'findstr /r /i /c:"[ :]2001:db8:0:1::53 *$" >nul' "$NETC_F" "checked in its short form"
+has 'is not an IPv6 address; left out' "$T/log" "a value with a zone is left out, said"
+lacks 'fe80::1%12' "$NETC_F" "and it is not in the script"
+is "$(wn_ip6_str "$(wn_ip6_hex 2001:db8:0:1:0:0:1:53)")" "2001:db8:0:1::1:53" "short form: the longest zero run"
+is "$(wn_ip6_str "$(wn_ip6_hex 2001:db8:1:1:1:1:1:1)" single)" "2001:db8:1:1:1:1:1:1" "short form: no zero run, nothing shortened"
+is "$(wn_ip6_str "$(wn_ip6_hex 2001:db8::1:1:1:1:1)")" "2001:db8:0:1:1:1:1:1" "short form: a lone zero group stays (RFC 5952)"
+is "$(wn_ip6_str "$(wn_ip6_hex 2001:db8::1:1:1:1:1)" single)" "2001:db8::1:1:1:1:1" "the other form Windows may print"
+wn_ip6_hex '1:2:3' >/dev/null && fail "a short address is taken" || ok "an address with too few groups is not taken"
+wn_ip6_hex '1::2::3' >/dev/null && fail "two :: taken" || ok "an address with two :: is not taken"
+
+# 6d. A fixed IPv6 address in the system's persistent store: found, named
+#     as not given back (WARN), never set. LUID of NetLuidIndex 5, IfType 6:
+#     0000000500000600 (little-endian).
+NSI6='ControlSet001\Control\Nsi\{eb004a01-9b1a-11d4-9123-0050047759bc}\10'
+seed
+iface "$G1" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "" "Ethernet0"
+v "ControlSet001\\Control\\Class\\$NETC\\0007" "$(sz NetCfgInstanceId "$G1")" "$(dw NetLuidIndex 5)" "$(dw '*IfType' 6)"
+v "$NSI6" '"000000000500000600200100db8000000000000000000000010"=hex:40,00'
+win ip6odd "$NOJOB"
+OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+is "$WARNINGS" 0 "a value name of another form is not taken for an address"
+seed
+iface "$G1" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "" "Ethernet0"
+v "ControlSet001\\Control\\Class\\$NETC\\0007" "$(sz NetCfgInstanceId "$G1")" "$(dw NetLuidIndex 5)" "$(dw '*IfType' 6)"
+v "$NSI6" '"000000050000060020010db8000000000000000000000010"=hex:40,00' '"0000000500000600fe800000000000000000000000000001"=hex:40,00' '"0000000900000600fd00000000000000000000000000beef"=hex:40,00'
+win ip6fixed "$NOJOB"
+OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+has 'WARN: network: given back on "Ethernet0" except: fixed IPv6 address(es) 2001:db8::10: not given back' "$T/log" "a fixed IPv6 address of the card is named in its warning"
+has 'WARN: network: this Windows has fixed IPv6 address(es) in its settings that are not given back: fd00::beef' "$T/log" "one of no known interface is named on its own"
+lacks 'fe80::1' "$T/log" "a link-local address is not named"
+lacks 'ipv6 add address' "$NETC_F" "no IPv6 address is set"
+
+# 6e. Windows older than Vista: its netsh has no "interface ipv4/ipv6"
+#     contexts for these, so the other settings are named for a person.
+seed
+iface "$G1" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "" "Ethernet0"
+v "$TCPIP\\$G1" "$(sz Domain corp.example)"
+v "ControlSet001\\Services\\NetBT\\Parameters\\Interfaces\\Tcpip_$G1" "$(ms NameServerList 192.0.2.40)"
+win xp "$NOJOB"
+wn_old() { echo 1; }
+OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+eval "$(sed -n '/^wn_old() {/,/^}/p' "$FIN")"
+has 'WARN: network: given back on "Ethernet0" except: type these by hand, Windows older than Vista / Server 2008: WINS servers 192.0.2.40; DNS suffix of the connection corp.example' "$T/log" "before Vista: WINS and suffix are named to type"
+lacks 'call :more1' "$NETC_F" "and nothing else is scheduled there"
+mkdir -p "$T/xpsw/config"; python3 "$T/mkhive.py" "$T/xpsw/config/SOFTWARE"
+printf 'Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft]\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT]\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion]\r\n"CurrentVersion"="5.2"\r\n"CurrentBuildNumber"="3790"\r\n\r\n' > "$T/sw.reg"
+hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$T/xpsw/config/SOFTWARE" "$T/sw.reg" 2>/dev/null
+is "$(wn_old "$T/xpsw/config/SYSTEM")" 1 "Server 2003 (5.2, build 3790) is found older than Vista"
+is "$(wn_old "$H")" 0 "without a SOFTWARE hive: not taken for old"
+
 seed; iface "$G2" 0 "10.9.9.9" "255.255.255.0" "" "" "Team1" 'COMPOSITEBUS\MS_IMPLAT_MP\5&1'
 win teamonly "$NOJOB"; OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
 case "$NET_RESULT" in "not-restored (the fixed settings are on virtual adapters only"*) ok "settings on a team only: not restored, with the reason" ;; *) fail "RESULT: $NET_RESULT" ;; esac
@@ -300,5 +409,42 @@ is "$NET_RESULT" "not-restored (this VM has no network card)" "no card on the ne
 #     the merged hive holds the service when both parts are there.
 grep -q 'log "RESULT network=\$NET_RESULT"' "$FIN" && grep -q 'RESULT network=not-restored (the registry could not be changed)' "$FIN" && ok "fix_windows writes the RESULT line, and a failed registry change is not called scheduled" || fail "RESULT line not written by fix_windows"
 [ "$(grep -c 'win_network "\$P" "\$hive" "\$cs"' "$FIN")" = 1 ] && [ "$(grep -n 'win_network "\$P"' "$FIN" | cut -d: -f1)" -lt "$(grep -n '^  firstboot_windows "\$P"' "$FIN" | cut -d: -f1)" ] && ok "fix_windows reads the network settings before it places the one service" || fail "fix_windows order"
+
+# The check after the cutover: a first-start script WITHOUT a tools install
+# says once to the manager that the system is up, when the manager gave the
+# job a report code; with a tools install the install's own "start" says it.
+UPLINE='if exist "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" %REP% up 0 na na na <nul >> "%LOG%" 2>&1'
+seed; iface "$G1" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "192.0.2.53" "Ethernet0"
+win upreport "$NOJOB"
+OPT=([guest_tools]=0 [tools_report_token]=0123456789abcdef0123456789abcdef [tools_report_job]=job1 [tools_report_url]="https://192.0.2.5:8443")
+HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+is "$TOOLS_SCHEDULED" "" "up report: no tools install is scheduled (guest_tools=0)"
+is "$NET_SCHEDULED" 1 "up report: the network settings are scheduled, so there is a first-start script"
+[ -n "$(RN "$UPLINE")" ] && [ "$(RN "$CALLN")" -lt "$(RN "$UPLINE")" ] && [ "$(RN "$UPLINE")" -lt "$(RN ':remove')" ] && ok "up report: sent once, after the network part and before the script removes itself" || fail "up report: line missing or out of place: $RUNS"
+printf '%s\n' "$RUNS" | grep -qxF 'set REP=rem' && printf '%s\n' "$RUNS" | grep -qF 'if exist "%FB%\report.conf" if exist "%FB%\hcimig-report.ps1" set REP=' && ok "up report: without the settings or the reporter the line does nothing" || fail "up report: REP is not guarded"
+printf '%s\n' "$RUNS" | grep -qF 'icacls "%FB%\report.conf" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F' && ok "up report: the report code is readable by SYSTEM and Administrators only, or removed" || fail "up report: no icacls line"
+[ -s "$FB/report.conf" ] && grep -qx 'job=job1' "$FB/report.conf" && grep -qx 'token=0123456789abcdef0123456789abcdef' "$FB/report.conf" && [ -s "$FB/hcimig-report.ps1" ] && ok "up report: the settings and the reporter are placed" || fail "up report: report.conf or hcimig-report.ps1 missing"
+has 'first start: the new system reports to the manager (https://192.0.2.5:8443) when the new VM can reach it' "$T/log" "up report: the record says so"
+lacks 'step=tools status=fact key=report' "$T/log" "up report: it is not recorded as a report of the tools install"
+! printf '%s\n' "$RUNS" | grep -q 'VMOptimizationTools' && ok "up report: nothing of the tools install is in the script" || fail "up report: tools lines in a script without a tools install"
+# No report code from the manager: nothing is sent, nothing is placed.
+seed; iface "$G1" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "192.0.2.53" "Ethernet0"
+win upnone "$NOJOB"
+OPT=([guest_tools]=0); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+[ -z "$(RN "$UPLINE")" ] && [ ! -e "$FB/report.conf" ] && [ ! -e "$FB/hcimig-report.ps1" ] && ok "no report code: no line, no settings, no reporter" || fail "no report code: something was placed"
+# A report code that does not look as expected: placed nowhere, said.
+seed; iface "$G1" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "192.0.2.53" "Ethernet0"
+win upbad "$NOJOB"
+OPT=([guest_tools]=0 [tools_report_token]='x;y' [tools_report_job]=job1 [tools_report_url]="https://192.0.2.5:8443"); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+[ ! -e "$FB/report.conf" ] && grep -qF 'first start: the new system: the report settings from the manager do not look as expected; nothing is reported' "$T/log" && ok "a report code that looks wrong is not written into the system" || fail "a bad report code was placed, or nothing was said"
+# With a tools install: its own reports say that the system is up; no second word.
+seed; iface "$G1" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "192.0.2.53" "Ethernet0"
+win uptools "$NOJOB"
+OPT=([tools_report_token]=0123456789abcdef0123456789abcdef [tools_report_job]=job1 [tools_report_url]="https://192.0.2.5:8443"); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+if [ "$TOOLS_SCHEDULED" = windows ]; then
+  [ -z "$(RN "$UPLINE")" ] && printf '%s\n' "$RUNS" | grep -qF '%REP% start 0 na na %N%' && [ -s "$FB/report.conf" ] && ok "with a tools install: its \"start\" report is the word, no \"up\" besides" || fail "with a tools install: an \"up\" line too, or no start report"
+else
+  ok "with a tools install: not scheduled in this test's Windows (nothing to compare)"
+fi
 
 [ "$FAILS" = 0 ] && echo "PASS" || { echo "$FAILS check(s) failed"; exit 1; }

@@ -722,6 +722,74 @@ ac_one() { # root linux|windows system-drive kind path
   esac
   return 0
 }
+# ac_sweep root linux|windows system-drive: the hcimig folders in which an
+# agent or its install run may have kept log spools, as the source's own
+# removal sweeps them (cmd/hcimig/uninstall.go, hcimigFoldersHere), for every
+# user of the copied system. The agent reports only the spool it writes
+# itself; the lab (release 142) found /root/.cache/hcimig/log-spool-* of the
+# install run on the new VM after two cutovers. Places:
+#   Linux    /tmp/hcimig, /var/tmp/hcimig, /root/.cache/hcimig, and
+#            <home>/.cache/hcimig of each home in the guest's /etc/passwd
+#   Windows  \Windows\System32\config\systemprofile\AppData\Local\hcimig (the
+#            service), \Windows\Temp\hcimig, and for each folder in \Users:
+#            AppData\Local\hcimig and AppData\Local\Temp\hcimig
+# In each folder named hcimig that is there: its log-spool-* folders (not a
+# link; one marked as a Hyper-V host reader's is left, as on the source),
+# then the folder itself when it is empty. Anything else in it stays and is
+# said. Nothing is said of a place that is not there.
+ac_sweep() {
+  local root=$1 os=$2 sd=$3 ci=0 c gp full s shown users u h base
+  local -a cands=()
+  local -A seen=()
+  if [ "$os" = windows ]; then
+    ci=1
+    cands+=(/Windows/System32/config/systemprofile/AppData/Local/hcimig /Windows/Temp/hcimig)
+    if users=$(ac_resolve "$root" /Users 1 2>/dev/null) && [ -d "$root$users" ] && [ ! -L "$root$users" ]; then
+      while IFS= read -r u; do
+        [ -n "$u" ] && [ ! -L "$u" ] || continue
+        cands+=("$users/${u##*/}/AppData/Local/hcimig" "$users/${u##*/}/AppData/Local/Temp/hcimig")
+      done <<< "$(find "$root$users" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)"
+    fi
+  else
+    cands+=(/tmp/hcimig /var/tmp/hcimig /root/.cache/hcimig)
+    if [ -f "$root/etc/passwd" ] && [ ! -L "$root/etc/passwd" ]; then
+      while IFS=: read -r _ _ _ _ _ h _; do
+        case "$h" in /|"") continue ;; /*) ;; *) continue ;; esac
+        case "$h" in *..*) continue ;; esac
+        cands+=("${h%/}/.cache/hcimig")
+      done < "$root/etc/passwd"
+    fi
+  fi
+  for c in "${cands[@]}"; do
+    gp=$(ac_resolve "$root" "$c" "$ci" 2>/dev/null) || continue
+    [ -z "${seen[$gp]:-}" ] || continue
+    seen[$gp]=1
+    if [ "$os" != windows ]; then
+      case "${gp#/}" in dev|dev/*|proc|proc/*|sys|sys/*|run|run/*) continue ;; esac
+    fi
+    full=$root$gp
+    [ -d "$full" ] && [ ! -L "$full" ] || continue
+    base=$(printf '%s' "${gp##*/}" | tr A-Z a-z)
+    [ "$base" = hcimig ] || continue
+    if [ "$os" = windows ]; then shown="$sd$(printf '%s' "$gp" | tr / '\\')"; else shown=$gp; fi
+    while IFS= read -r s; do
+      [ -n "$s" ] && [ -d "$s" ] && [ ! -L "$s" ] || continue
+      if [ "$os" = windows ]; then u="$shown\\${s##*/}"; else u="$shown/${s##*/}"; fi
+      if [ -e "$s/reader-of-host" ]; then
+        ac_report skipped "$u" "the log spool of a reader a Hyper-V host's service started (that service's own removal takes it)"
+        continue
+      fi
+      rm -rf --one-file-system -- "$s" 2>/dev/null
+      if [ -e "$s" ]; then ac_report refused "$u" "could not be deleted completely"; else ac_report removed "$u"; fi
+    done <<< "$(find "$full" -mindepth 1 -maxdepth 1 -type d -iname 'log-spool-*' 2>/dev/null)"
+    if [ -z "$(ls -A "$full" 2>/dev/null)" ]; then
+      if rmdir -- "$full" 2>/dev/null; then ac_report removed "$shown"; else ac_report refused "$shown" "could not be deleted"; fi
+    else
+      ac_report skipped "$shown" "it holds other files than hcimig's log spools; left"
+    fi
+  done
+  return 0
+}
 # agent_cleanup guest-root linux|windows: once, on the system the agent ran on.
 agent_cleanup() {
   local root=$1 os=$2 sd kind p
@@ -733,6 +801,7 @@ agent_cleanup() {
     [ -n "$kind" ] && [ -n "$p" ] || continue
     ac_one "$root" "$os" "$sd" "$kind" "$p"
   done <<< "$(opt agent_paths "")"
+  ac_sweep "$root" "$os" "$sd"
   sync
   log "RESULT agent-cleanup removed=$AC_REMOVED not-found=$AC_MISSING refused=$AC_REFUSED skipped=$AC_SKIPPED"
   mark agent-cleanup ok "copy of the hcimig agent: $AC_REMOVED removed, $AC_MISSING not found, $AC_REFUSED refused, $AC_SKIPPED skipped"
@@ -1620,6 +1689,7 @@ fix_linux_root() { # device [mount options]
   fact mount distro "$osname"
   # One fixed line for the manager's per-system results (os-results.jsonl).
   log "RESULT os=linux|$(os_line "$R")"
+  ga_linux "$R"   # read only: the addresses in its settings (guestaddrs)
   # Old-hardware names in fstab must be understood before fstab is followed.
   CUR=mount; guess_aliases "$(FSTAB_FILES)"
   # Mount what the chroot needs, following the guest's own fstab.
@@ -2035,23 +2105,25 @@ CERTS
 TOOLS_SCHEDULED=""
 TOOLS_REPORT=""
 
-# tools_report_place DIR linux|windows: writes the report settings (and,
-# for Linux, report.sh) into DIR. Nothing when the manager gave no code
-# or a value does not look as expected.
+# tools_report_place DIR linux|windows [WHAT]: writes the report settings
+# (and, for Linux, report.sh) into DIR. Nothing when the manager gave no
+# code or a value does not look as expected. WHAT: who reports, for the
+# log, when it is not the tools install (firstboot_windows: a first-start
+# script without a tools install says once that the system is up).
 tools_report_place() {
-  local dir=$1 os=$2 tok job url pin fp lim
+  local dir=$1 os=$2 what=${3:-guest tools: the install} tok job url pin fp lim
   local re_tok='^[0-9a-f]{32,64}$' re_job='^[A-Za-z0-9_-]{1,64}$' re_url='^[][A-Za-z0-9.:/ _-]{8,600}$' re_pin='^[A-Za-z0-9+/=;]{0,400}$' re_fp='^[0-9a-fA-F ]{0,400}$' re_lim='^[0-9]{1,3}$'
   TOOLS_REPORT=""
   tok=$(opt tools_report_token ''); job=$(opt tools_report_job ''); url=$(opt tools_report_url '')
   pin=$(opt tools_report_pin ''); fp=$(opt tools_report_fp ''); lim=$(opt tools_report_limit 15)
   if [ -z "$tok" ] || [ -z "$url" ]; then
-    log "guest tools: the install does not report to the manager (no report code for this job)"; return 0
+    log "$what does not report to the manager (no report code for this job)"; return 0
   fi
   if ! [[ $tok =~ $re_tok && $job =~ $re_job && $url =~ $re_url && $pin =~ $re_pin && $fp =~ $re_fp && $lim =~ $re_lim ]]; then
-    warn "guest tools: the report settings from the manager do not look as expected; the install runs without reporting"; return 0
+    warn "$what: the report settings from the manager do not look as expected; nothing is reported"; return 0
   fi
   ( umask 077
-    printf 'job=%s\ntoken=%s\nurl=%s\npin=%s\nfp=%s\nlimit=%s\n' "$job" "$tok" "$url" "$pin" "$fp" "$lim" > "$dir/report.conf" ) || { warn "guest tools: could not write the report settings"; return 0; }
+    printf 'job=%s\ntoken=%s\nurl=%s\npin=%s\nfp=%s\nlimit=%s\n' "$job" "$tok" "$url" "$pin" "$fp" "$lim" > "$dir/report.conf" ) || { warn "$what: could not write the report settings"; return 0; }
   chmod 0600 "$dir/report.conf"
   if [ "$os" = linux ]; then
     tools_report_sh > "$dir/report.sh" && chmod 0700 "$dir/report.sh"
@@ -2059,8 +2131,8 @@ tools_report_place() {
     tools_report_ps1 > "$dir/hcimig-report.ps1"
   fi
   TOOLS_REPORT=1
-  log "guest tools: the install reports to the manager ($url) when the new VM can reach it"
-  fact tools report "arranged: $url"
+  log "$what reports to the manager ($url) when the new VM can reach it"
+  [ -n "${3:-}" ] || fact tools report "arranged: $url"
 }
 
 # report.sh, the Linux reporter. Plain sh (it may run on old systems);
@@ -2118,6 +2190,17 @@ esac
 IRT=none
 for t in dracut update-initramfs mkinitcpio mkinitrd; do command -v "$t" >/dev/null 2>&1 && { IRT=$t; break; }; done
 [ "$IRT" = update-initramfs ] && IRT=initramfs-tools
+# The addresses this system has now, per card: "mac=address/prefix;...".
+# For the hand-off record of the migration (the new VM's addresses, for the
+# people who keep the CMDB and the firewall rules). Read, nothing changed;
+# empty without the ip command. Not the loopback, not IPv6 link-local.
+ADDRS=""
+if command -v ip >/dev/null 2>&1; then
+  ADDRS=$(ip -o addr show 2>/dev/null | awk '($3=="inet"||$3=="inet6") && $4 !~ /^fe80:/ && $4 !~ /^127\./ && $4 != "::1/128" {sub(/@.*/, "", $2); sub(/:$/, "", $2); print $2, $4}' | while read -r i a; do
+    m=$(cat "/sys/class/net/$i/address" 2>/dev/null)
+    case "$m" in ''|00:00:00:00:00:00) ;; *) printf '%s=%s;' "$m" "$a" ;; esac
+  done | cut -c1-600)
+fi
 INST=""; [ -f "$D/VMOptimizationToolsLinux.tar.gz" ] && command -v md5sum >/dev/null 2>&1 && INST="VMOptimizationToolsLinux.tar.gz md5 $(md5sum "$D/VMOptimizationToolsLinux.tar.gz" | cut -c1-12)"
 # The installer's output of this try, its end, and the stage it ended in
 # (named only where its own words say).
@@ -2168,8 +2251,8 @@ for TOOL in $TOOLS; do
   {
     printf '{"job":%s,"event":%s,"try":%s,"exit":%s,"seconds":%s,"wrapper":%s,"stage":%s,"tls":%s,"tool":%s,"installer":%s,' \
       "$(jv "$JOB")" "$(jv "$EV")" "$(num "$TRY")" "$(num "$STATUS")" "$(num "$SECS")" "$(jv "$WRAP")" "$(jv "$STAGE")" "$(jv "$TLS")" "$(jv "$TOOL")" "$(jv "$INST")"
-    printf '"env":{"system":"linux","os_id":%s,"os_version":%s,"os_name":%s,"kernel":%s,"arch":%s,"init":%s,"packages":%s,"selinux":%s,"apparmor":%s,"firmware":%s,"root_bus":%s,"initramfs":%s},' \
-      "$(jv "$OS_ID")" "$(jv "$OS_VER")" "$(jv "$OS_NAME")" "$(jv "$KERNEL")" "$(jv "$ARCH")" "$(jv "$INIT")" "$(jv "$PKG")" "$(jv "$SEL")" "$(jv "$AA")" "$(jv "$FW")" "$(jv "$BUS")" "$(jv "$IRT")"
+    printf '"env":{"system":"linux","os_id":%s,"os_version":%s,"os_name":%s,"kernel":%s,"arch":%s,"init":%s,"packages":%s,"selinux":%s,"apparmor":%s,"firmware":%s,"root_bus":%s,"initramfs":%s,"addrs":%s},' \
+      "$(jv "$OS_ID")" "$(jv "$OS_VER")" "$(jv "$OS_NAME")" "$(jv "$KERNEL")" "$(jv "$ARCH")" "$(jv "$INIT")" "$(jv "$PKG")" "$(jv "$SEL")" "$(jv "$AA")" "$(jv "$FW")" "$(jv "$BUS")" "$(jv "$IRT")" "$(printf '%s' "$ADDRS" | head -n 1 | js)"
     printf '"text":%s}' "$(js < "$TF")"
   } > "$BF"
   # The code goes in a file, not on the command line (where other users of
@@ -2260,6 +2343,22 @@ if ($env:firmware_type) { $e['firmware'] = [string]$env:firmware_type } else { t
 try { $d = Get-WmiObject Win32_DiskDrive | Where-Object { $_.Index -eq 0 } | Select-Object -First 1; if ($d) { $e['root_bus'] = [string]$d.InterfaceType + ' ' + [string]$d.Model } } catch {}
 # What the network part found, when it ran before this (its RESULT line).
 try { $nl = @(Get-Content (Join-Path $root 'Temp\hcimig-net.log') | Where-Object { $_ -match 'hcimig: network: RESULT ' } | Select-Object -Last 1); if ($nl.Count -gt 0) { $e['network'] = ([string]$nl[0] -replace '^.*hcimig: network: RESULT ', '') } } catch {}
+# The addresses this system has now, per card: "mac=address/mask;...". For
+# the hand-off record of the migration. Read, nothing changed. Not IPv6
+# link-local.
+try {
+  $al = @()
+  foreach ($n in @(Get-WmiObject Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=TRUE')) {
+    $ips = @($n.IPAddress); $sns = @($n.IPSubnet)
+    for ($i = 0; $i -lt $ips.Count; $i++) {
+      $ip = [string]$ips[$i]
+      if (-not $ip -or $ip -match '^fe80:') { continue }
+      $sn = ''; if ($i -lt $sns.Count) { $sn = [string]$sns[$i] }
+      $al += ([string]$n.MACAddress).ToLower() + '=' + $ip + '/' + $sn
+    }
+  }
+  if ($al.Count -gt 0) { $e['addrs'] = Cut ([string]::Join(';', $al)) 600 }
+} catch {}
 $inst = ''
 try { $vi = (Get-Item (Join-Path $root 'Temp\hcimig-vmtools\VMOptimizationTools.exe')).VersionInfo; $inst = 'VMOptimizationTools.exe ' + [string]$vi.FileVersion } catch {}
 # The end of the installer's account; on a failure also its result file.
@@ -2277,6 +2376,7 @@ foreach ($f in ([string]$conf['fp']).Split(' ')) { if ($f) { $script:fps += $f.T
 [Net.ServicePointManager]::ServerCertificateValidationCallback = { param($s, $c, $h, $x) $script:fps -contains [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($c.GetRawCertData())).Replace('-', '') }
 $ep = @()
 foreach ($k in @('system','os_name','os_version','caption','edition','build','arch','ps_version','firmware','root_bus','network')) { if ($e[$k]) { $ep += (J $k) + ':' + (J (Cut $e[$k] 300)) } }
+if ($e['addrs']) { $ep += (J 'addrs') + ':' + (J $e['addrs']) }
 $wrap = ''
 if ($Boot -ne 'na' -and $Boot -ne '-') { $wrap = 'start of Windows ' + $Boot }
 $stg = ''; if ($Stage -ne 'na' -and $Stage -ne '-') { $stg = $Stage }
@@ -3003,9 +3103,17 @@ disks_cmd_lines() {
 #   %SystemRoot%\Temp\hcimig-vmtools\                   the tools installer
 # Every ending removes the service and the script's own folder (its last
 # line; cmd then finds no next line and ends).
+#
+# Without a tools install the script still says ONE thing to the manager,
+# when the manager gave this job a report code: "up", with what the cards
+# got and the addresses of the system (the reporter of the tools install,
+# hcimig-report.ps1, sent once at the end). That is what the check after
+# the cutover rests on where no guest tools answer. A manager that cannot
+# be reached is normal: the script ends the same way, a little later. A
+# Windows without PowerShell (before Vista) sends nothing.
 FIRSTBOOT_PLACED=""
 firstboot_windows() {
-  local root=$1 cs=$2 reg=$3 win fb K='HKEY_LOCAL_MACHINE\SYSTEM'
+  local root=$1 cs=$2 reg=$3 win fb up="" K='HKEY_LOCAL_MACHINE\SYSTEM'
   FIRSTBOOT_PLACED=""
   [ -n "$TOOLS_SCHEDULED$NET_SCHEDULED${NETKVM_SCHEDULED:-}${HW_SCHEDULED:-}${VSS_SCHEDULED:-}${DISKS_SCHEDULED:-}" ] || return 0
   win=$(ci "$root" Windows) || win=$(ci "$root" WINNT) || return 0
@@ -3029,7 +3137,9 @@ firstboot_windows() {
       printf '%s\r\n' 'set LOG=%SystemRoot%\Temp\hcimig-disks.log'
     fi
     printf '%s\r\n' 'set FB=%SystemRoot%\Temp\hcimig-firstboot'
-    if [ "$TOOLS_SCHEDULED" = windows ]; then
+    # up: no tools install, and the manager gave a report code.
+    if [ "$TOOLS_SCHEDULED" != windows ] && [ -n "$(opt tools_report_token '')" ] && [ -n "$(opt tools_report_url '')" ]; then up=1; fi
+    if [ "$TOOLS_SCHEDULED" = windows ] || [ -n "$up" ]; then
       # The report code: readable by SYSTEM and Administrators only (by
       # their SIDs, the same in every language of Windows). Where that
       # cannot be set, the code is removed and nothing is reported.
@@ -3075,6 +3185,12 @@ firstboot_windows() {
         'if exist "%FB%\hcimig-hw.cmd" call "%FB%\hcimig-hw.cmd"' \
         'if exist "%FB%\hcimig-hw.cmd" del /f /q "%FB%\hcimig-hw.cmd"'
     fi
+    if [ -n "$up" ]; then
+      # One word to the manager that this system is up (see above). What
+      # the reporter itself prints (nothing, when all is well) goes to the log.
+      printf '%s\r\n' \
+        'if exist "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" %REP% up 0 na na na <nul >> "%LOG%" 2>&1'
+    fi
     printf '%s\r\n' \
       ':remove' \
       'cd /d "%SystemRoot%\Temp"' \
@@ -3087,6 +3203,7 @@ firstboot_windows() {
   [ -n "${VSS_SCHEDULED:-}" ] && vss_cmd_lines > "$fb/hcimig-vss.cmd"
   [ -n "${DISKS_SCHEDULED:-}" ] && disks_cmd_lines > "$fb/hcimig-disks.cmd"
   [ "$TOOLS_SCHEDULED" = windows ] && tools_report_place "$fb" windows
+  [ -n "$up" ] && tools_report_place "$fb" windows "first start: the new system"
   # A service whose program is cmd.exe: the service manager starts it at
   # boot as the system account. cmd does not answer like a service and is
   # ended after half a minute, so it only starts a second cmd that runs
@@ -3120,9 +3237,12 @@ firstboot_windows() {
 #      interfaces, an old adapter and its successor, count as one);
 #   3. otherwise nothing is applied and the record names every fixed
 #      configuration, for the engineer to type.
-# Not restored, only named: IPv6 settings, WINS servers, a DNS suffix of
-# the connection, metrics, VLAN ids set in the card's driver, adapters that
-# are not a card (teams, virtual switches): see wn_read.
+# Besides IPv4 the same script gives back, each checked afterwards (from
+# Vista / Server 2008 on; see wn_read and wn_more_cmd): IPv6 DNS servers,
+# WINS servers, the connection's DNS suffix, NetBIOS over TCP/IP on or off,
+# and DNS registration set by hand. Not given back, only named: a fixed
+# IPv6 address (found, not read whole: wn_ip6_static), a VLAN id set in the
+# card's driver, adapters that are not a card (teams, virtual switches).
 #
 # Option restore_ip=0 switches this off. NET_SCHEDULED is set when the
 # script is placed; NET_RESULT is the text of the record's RESULT line.
@@ -3130,6 +3250,9 @@ WIN_NETCLASS='{4D36E972-E325-11CE-BFC1-08002BE10318}'
 NET_SCHEDULED=""; NET_RESULT=""
 WN_N=0
 WN_NAME=(); WN_ADDR=(); WN_GW=(); WN_GWM=(); WN_IFM=(); WN_DNS=(); WN_NOTE=(); WN_VIRT=(); WN_SIG=()
+WN_GUID=(); WN_GIVE=(); WN_WINS=(); WN_SUFFIX=(); WN_DNS6=(); WN_NBT=(); WN_DREG=()
+declare -A WN_IP6=()
+WN_OLD=0; WN_IP6_LOOSE=""
 
 # wn_vals HIVE KEY VALUE: the IPv4 addresses in a value (multi-string or a
 # comma / space separated string), one a line, in their order; anything
@@ -3159,17 +3282,119 @@ wn_prefix() {
 # characters can never get in).
 wn_safe() { printf '%s' "$1" | tr -cd 'A-Za-z0-9 ._#+-' | cut -c1-60; }
 
+# wn_ip6_hex ADDR: an IPv6 address as 32 hex digits; fails for anything
+# else (a zone "%1", an IPv4 tail, text).
+wn_ip6_hex() {
+  local a=$1 l r g out="" n i
+  [[ $a =~ ^[0-9A-Fa-f:]+$ ]] && [[ $a == *:* ]] || return 1
+  if [[ $a == *::* ]]; then
+    [[ ${a#*::} == *::* ]] && return 1
+    l=${a%%::*}; r=${a#*::}
+  else
+    l=$a; r=""
+  fi
+  local -a L=() Rr=()
+  [ -n "$l" ] && IFS=: read -r -a L <<<"$l"
+  [ -n "$r" ] && IFS=: read -r -a Rr <<<"$r"
+  n=$(( ${#L[@]} + ${#Rr[@]} ))
+  if [[ $a == *::* ]]; then [ "$n" -le 7 ] || return 1; else [ "$n" = 8 ] || return 1; fi
+  for g in "${L[@]}"; do [[ $g =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1; out="$out$(printf '%04x' $((16#$g)))"; done
+  for ((i=n; i<8; i++)); do out="${out}0000"; done
+  for g in "${Rr[@]}"; do [[ $g =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1; out="$out$(printf '%04x' $((16#$g)))"; done
+  echo "$out"
+}
+# wn_ip6_str HEX32 [single]: the address written short (RFC 5952: lower
+# case, the longest run of two or more zero groups as "::"); with "single"
+# a lone zero group is shortened too (some Windows print it so).
+wn_ip6_str() {
+  local h=$1 min=2 i g bs=-1 bl=0 cs=-1 cl=0 out=""
+  [ "${2:-}" = single ] && min=1
+  local -a G=()
+  for ((i=0; i<8; i++)); do G[$i]=$(printf '%x' $((16#${h:$((i*4)):4}))); done
+  for ((i=0; i<8; i++)); do
+    if [ "${G[$i]}" = 0 ]; then [ "$cs" -lt 0 ] && cs=$i; cl=$((cl+1)); [ "$cl" -gt "$bl" ] && { bs=$cs; bl=$cl; }
+    else cs=-1; cl=0; fi
+  done
+  [ "$bl" -lt "$min" ] && bs=-1
+  for ((i=0; i<8; i++)); do
+    if [ "$i" = "$bs" ]; then out="$out::"; i=$((i+bl-1)); continue; fi
+    case "$out" in ""|*:) out="$out${G[$i]}" ;; *) out="$out:${G[$i]}" ;; esac
+  done
+  echo "$out"
+}
+# wn_ip6 ADDR: the address in its short form, or fails.
+wn_ip6() { local h; h=$(wn_ip6_hex "$1") || return 1; wn_ip6_str "$h"; }
+
+# wn_ip6_static HIVE CS: fixed IPv6 addresses kept in the system's settings,
+# into WN_IP6[{GUID}] (by interface) and WN_IP6_LOOSE (of no interface
+# found). From Vista on Windows keeps addresses set by hand (netsh, the
+# dialog) in its persistent store, Control\Nsi\{eb004a01-...} (the IPv6
+# module), table 10 (unicast addresses): one value per address, named
+# <interface LUID, 16 hex digits><address, 32 hex digits>, the data a
+# binary record whose layout (prefix length, lifetimes) is not documented.
+# So the addresses are FOUND, not given back. The LUID is matched to an
+# interface by the card's NetLuidIndex and *IfType (class key): LUID =
+# IfType<<48 | NetLuidIndex<<24, written little-endian. Written from
+# memory of that store, not checked against a real system: a value that
+# does not look so is left alone. Only global (2000::/3) and unique local
+# (fc00::/7) addresses count; link-local ones Windows makes by itself.
+wn_ip6_static() {
+  local hive=$1 cs=$2 nsi cls sub idx typ luid g n h a
+  local -a VN=()
+  local -A BYLUID=()
+  WN_IP6=(); WN_IP6_LOOSE=""
+  nsi="\\$cs\\Control\\Nsi\\{eb004a01-9b1a-11d4-9123-0050047759bc}\\10"
+  cls="\\$cs\\Control\\Class\\$WIN_NETCLASS"
+  mapfile -t VN < <(printf 'cd %s\nlsval\n' "$nsi" | hivexsh "$hive" 2>/dev/null | tr -d '\r' | grep -oE '^"[0-9A-Fa-f]{48}"=' | tr -d '"=' | tr A-F a-f)
+  [ "${#VN[@]}" = 0 ] && return 0
+  for sub in $(printf 'cd %s\nls\n' "$cls" | hivexsh "$hive" 2>/dev/null | tr -d '\r' | grep -E '^[0-9]{4}$'); do
+    g=$(wn_raw "$hive" "$cls\\$sub" NetCfgInstanceId | head -1 | tr a-z A-Z)
+    idx=$(wn_raw "$hive" "$cls\\$sub" NetLuidIndex | head -1 | tr -cd '0-9')
+    typ=$(wn_raw "$hive" "$cls\\$sub" '*IfType' | head -1 | tr -cd '0-9')
+    [ -n "$g" ] && [ -n "$idx" ] && [ -n "$typ" ] || continue
+    luid=$(printf '000000%02x%02x%02x%02x%02x' $((idx & 255)) $(((idx >> 8) & 255)) $(((idx >> 16) & 255)) $((typ & 255)) $(((typ >> 8) & 255)))
+    BYLUID[$luid]=$g
+  done
+  for n in "${VN[@]}"; do
+    h=${n:16:32}
+    case "$h" in 2*|3*|fc*|fd*) ;; *) continue ;; esac
+    a=$(wn_ip6_str "$h")
+    g=${BYLUID[${n:0:16}]:-}
+    if [ -n "$g" ]; then WN_IP6[$g]="${WN_IP6[$g]:+${WN_IP6[$g]} }$a"
+    else WN_IP6_LOOSE="${WN_IP6_LOOSE:+$WN_IP6_LOOSE }$a"; fi
+    log "network: a fixed IPv6 address in the system's settings: $a (interface ${g:-not found, LUID ${n:0:16}})"
+  done
+}
+
+# wn_old HIVE: 1 for a Windows older than Vista / Server 2008 (read from
+# the SOFTWARE hive beside HIVE, as win_virtio_net does), else 0.
+wn_old() {
+  local sw ver="" bld=""
+  sw=$(ci "$(dirname "$1")" SOFTWARE) && {
+    ver=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' CurrentVersion 2>/dev/null | tr -d '\r' | head -1)
+    bld=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber 2>/dev/null | tr -dc '0-9')
+  }
+  case "$ver" in 5.*) bld=${bld:-2600} ;; esac
+  if [ -n "$bld" ] && [ "$bld" -lt 6000 ]; then echo 1; else echo 0; fi
+}
+
 # wn_read HIVE CS: every interface with fixed IPv4 settings, into WN_*:
 #   WN_NAME  its connection name ("Ethernet0"), or its id
 #   WN_ADDR  "ip/mask ip/mask ..." in the registry's order
 #   WN_GW    gateways; WN_DNS  DNS servers (in order)
 #   WN_GWM   the gateways' metrics, one per gateway (0: automatic)
 #   WN_IFM   the interface metric when one is set by hand, else empty
-#   WN_NOTE  what is set there but is not restored ("; " separated)
+#   WN_NOTE  what is set there but is not given back ("; " separated):
+#            a fixed IPv6 address, a VLAN id of the card's driver, a virtual
+#            adapter, and on Windows before Vista the settings of WN_GIVE
+#   WN_GIVE  the settings besides IPv4 that the first start gives back
+#            (in words): WN_WINS WINS servers, WN_SUFFIX the connection's
+#            DNS suffix, WN_DNS6 IPv6 DNS servers, WN_NBT NetBIOS over
+#            TCP/IP (1 on, 2 off), WN_DREG DNS registration (off|suffix)
 #   WN_VIRT  1: the adapter is not a card (team, virtual switch, VPN)
 #   WN_SIG   the settings in one string, to see two that are the same
 wn_read() {
-  local hive=$1 cs=$2 key g ips masks i ip m p addr gw gwm ifm dns name pnp note v cls sub
+  local hive=$1 cs=$2 key g ips masks i ip m p addr gw gwm ifm dns name pnp note give v d cls sub
   local -a IA=() MA=() GA=() GM=()
   local -A CLASSOF=()
   WN_N=0
@@ -3204,11 +3429,35 @@ wn_read() {
     dns=$(wn_vals "$hive" "$key\\$g" NameServer | tr '\n' ' '); dns=${dns% }
     name=$(wn_safe "$(wn_raw "$hive" "\\$cs\\Control\\Network\\$WIN_NETCLASS\\$g\\Connection" Name | head -1)")
     pnp=$(wn_raw "$hive" "\\$cs\\Control\\Network\\$WIN_NETCLASS\\$g\\Connection" PnPInstanceId | head -1 | tr a-z A-Z)
-    note=""
-    v=$(wn_vals "$hive" "\\$cs\\Services\\NetBT\\Parameters\\Interfaces\\Tcpip_$g" NameServerList | tr '\n' ' '); [ -n "$v" ] && note="$note; WINS servers ${v% }"
-    v=$(wn_raw "$hive" "$key\\$g" Domain | head -1 | tr -cd 'A-Za-z0-9.-'); [ -n "$v" ] && note="$note; DNS suffix $v"
+    note=""; give=""
+    WN_WINS[$WN_N]=""; WN_SUFFIX[$WN_N]=""; WN_DNS6[$WN_N]=""; WN_NBT[$WN_N]=""; WN_DREG[$WN_N]=""
+    # Given back at the first start (wn_more_cmd) from Vista / Server 2008
+    # on; on an older Windows named for a person, as before (its netsh has
+    # no "interface ipv4" / "ipv6 ... dnsservers").
+    v=$(wn_vals "$hive" "\\$cs\\Services\\NetBT\\Parameters\\Interfaces\\Tcpip_$g" NameServerList | tr '\n' ' '); v=${v% }
+    [ -n "$v" ] && { WN_WINS[$WN_N]=$v; give="$give; WINS servers $v"; }
+    v=$(wn_raw "$hive" "$key\\$g" Domain | head -1 | tr -cd 'A-Za-z0-9.-' | cut -c1-200)
+    [ -n "$v" ] && { WN_SUFFIX[$WN_N]=$v; give="$give; DNS suffix of the connection $v"; }
     ifm=$(wn_raw "$hive" "$key\\$g" InterfaceMetric | head -1 | tr -cd '0-9' | cut -c1-4); ifm=$((10#${ifm:-0})); [ "$ifm" = 0 ] && ifm=""
-    v=$(wn_raw "$hive" "\\$cs\\Services\\Tcpip6\\Parameters\\Interfaces\\$g" NameServer | tr ', ' '\n\n' | grep ':' | tr '\n' ' '); [ -n "$v" ] && note="$note; IPv6 DNS servers ${v% }"
+    v=""; for d in $(wn_raw "$hive" "\\$cs\\Services\\Tcpip6\\Parameters\\Interfaces\\$g" NameServer | tr ', ' '\n\n' | grep ':'); do
+      d=$(wn_ip6 "$d") || { log "network: \"$d\" in the IPv6 DNS servers of interface $g is not an IPv6 address; left out"; continue; }
+      v="$v $d"
+    done; v=${v# }
+    [ -n "$v" ] && { WN_DNS6[$WN_N]=$v; give="$give; IPv6 DNS servers $v"; }
+    # NetBIOS over TCP/IP: 1 on, 2 off (0, the default: as DHCP says, on for fixed settings).
+    v=$(wn_raw "$hive" "\\$cs\\Services\\NetBT\\Parameters\\Interfaces\\Tcpip_$g" NetbiosOptions | head -1 | tr -cd '0-9')
+    case "$v" in 1) WN_NBT[$WN_N]=1; give="$give; NetBIOS over TCP/IP on" ;; 2) WN_NBT[$WN_N]=2; give="$give; NetBIOS over TCP/IP off" ;; esac
+    # "Register this connection's addresses in DNS" off, or "use this
+    # connection's suffix in DNS registration" on (both not the default).
+    [ "$(wn_raw "$hive" "$key\\$g" RegistrationEnabled | head -1)" = 0 ] && { WN_DREG[$WN_N]=off; give="$give; its addresses not registered in DNS"; }
+    [ -z "${WN_DREG[$WN_N]}" ] && [ "$(wn_raw "$hive" "$key\\$g" RegisterAdapterName | head -1)" = 1 ] && { WN_DREG[$WN_N]=suffix; give="$give; registered in DNS also under the connection's suffix"; }
+    v=${WN_IP6[$(printf '%s' "$g" | tr a-z A-Z)]:-}
+    [ -n "$v" ] && note="$note; fixed IPv6 address(es) $v: not given back (the prefix length and an IPv6 gateway are not read): type them on the new card (netsh interface ipv6 add address)"
+    if [ "${WN_OLD:-0}" = 1 ] && [ -n "$give" ]; then
+      note="$note; type these by hand, Windows older than Vista / Server 2008:${give#;}"
+      give=""; WN_WINS[$WN_N]=""; WN_SUFFIX[$WN_N]=""; WN_DNS6[$WN_N]=""; WN_NBT[$WN_N]=""; WN_DREG[$WN_N]=""
+    fi
+    WN_GIVE[$WN_N]=${give#; }
     # A VLAN id is a setting of the card's driver (its class key).
     if [ "${#CLASSOF[@]}" = 0 ]; then
       CLASSOF[none]=1
@@ -3219,14 +3468,14 @@ wn_read() {
     fi
     sub=${CLASSOF[$(printf '%s' "$g" | tr a-z A-Z)]:-}
     if [ -n "$sub" ]; then
-      v=$(wn_raw "$hive" "$cls\\$sub" VlanID | head -1 | tr -cd '0-9'); [ -n "$v" ] && [ "$v" != 0 ] && note="$note; VLAN id $v set in the card's driver"
+      v=$(wn_raw "$hive" "$cls\\$sub" VlanID | head -1 | tr -cd '0-9'); [ -n "$v" ] && [ "$v" != 0 ] && note="$note; VLAN id $v was set in the old card's driver and the new card does not carry it: put the new VM's card on a network with VLAN $v on the platform (HCI: the virtual network or port the card is connected to), or set VLAN id $v in the new card's driver if its port passes tagged traffic"
     fi
     WN_VIRT[$WN_N]=0
     case "$pnp" in
       ""|PCI\\*|VMBUS\\*) ;;
       *) WN_VIRT[$WN_N]=1; note="$note; not a network card but a virtual adapter (${pnp%%\\*}: a team, a virtual switch or a VPN)" ;;
     esac
-    WN_NAME[$WN_N]=${name:-$g}; WN_ADDR[$WN_N]=$addr; WN_GW[$WN_N]=$gw; WN_DNS[$WN_N]=$dns
+    WN_GUID[$WN_N]=$g; WN_NAME[$WN_N]=${name:-$g}; WN_ADDR[$WN_N]=$addr; WN_GW[$WN_N]=$gw; WN_DNS[$WN_N]=$dns
     WN_GWM[$WN_N]=$gwm; WN_IFM[$WN_N]=$ifm
     WN_NOTE[$WN_N]=${note#; }; WN_SIG[$WN_N]="$addr|$gw|$dns"
     WN_N=$((WN_N+1))
@@ -3258,6 +3507,7 @@ wn_card_cmd() {
   mac=$(printf '%s' "$mac" | tr a-z A-Z | tr : -)
   set -- ${WN_ADDR[$k]}
   printf '%s\r\n' "set MAC=$mac" "set OLD=${WN_NAME[$k]}" "set IP1=${1%/*}" "call :card set$n"
+  [ -n "${WN_GIVE[$k]:-}" ] && { printf '%s\r\n' "if defined NIC call :more$n"; wn_more_cmd "$k" "$n" >> "$WN_SUBS"; }
   {
     printf ':set%s\n' "$n"
     for g in ${WN_GW[$k]}; do gw1=$g; break; done
@@ -3265,10 +3515,10 @@ wn_card_cmd() {
     m=${GWM[0]:-0}; [ "$m" = 0 ] && m=""
     for a in ${WN_ADDR[$k]}; do
       if [ "$first" = 1 ]; then
-        printf 'netsh interface ipv4 set address name="%%NIC%%" source=static address=%s mask=%s%s%s >> "%%NLOG%%" 2>&1\n' "${a%/*}" "${a#*/}" "${gw1:+ gateway=$gw1}" "${gw1:+${m:+ gwmetric=$m}}"
+        printf 'netsh interface ipv4 set address name="%%NIC%%" source=static address=%s mask=%s%s%s >> "%%NLOG%%" 2>&1 || set /a SBAD+=1\n' "${a%/*}" "${a#*/}" "${gw1:+ gateway=$gw1}" "${gw1:+${m:+ gwmetric=$m}}"
         first=0
       else
-        printf 'netsh interface ipv4 add address name="%%NIC%%" address=%s mask=%s >> "%%NLOG%%" 2>&1\n' "${a%/*}" "${a#*/}"
+        printf 'netsh interface ipv4 add address name="%%NIC%%" address=%s mask=%s >> "%%NLOG%%" 2>&1 || call :has %s || set /a SBAD+=1\n' "${a%/*}" "${a#*/}" "${a%/*}"
       fi
     done
     for g in ${WN_GW[$k]}; do
@@ -3280,14 +3530,93 @@ wn_card_cmd() {
     [ -n "${WN_IFM[$k]:-}" ] && printf 'netsh interface ipv4 set interface interface="%%NIC%%" metric=%s >> "%%NLOG%%" 2>&1\n' "${WN_IFM[$k]}"
     for d in ${WN_DNS[$k]}; do
       if [ "$i" = 1 ]; then
-        printf 'netsh interface ipv4 set dnsservers name="%%NIC%%" source=static address=%s validate=no >> "%%NLOG%%" 2>&1 || netsh interface ipv4 set dnsservers name="%%NIC%%" source=static address=%s >> "%%NLOG%%" 2>&1\n' "$d" "$d"
+        printf 'netsh interface ipv4 set dnsservers name="%%NIC%%" source=static address=%s validate=no >> "%%NLOG%%" 2>&1 || netsh interface ipv4 set dnsservers name="%%NIC%%" source=static address=%s >> "%%NLOG%%" 2>&1 || set /a SBAD+=1\n' "$d" "$d"
       else
-        printf 'netsh interface ipv4 add dnsservers name="%%NIC%%" address=%s index=%s validate=no >> "%%NLOG%%" 2>&1 || netsh interface ipv4 add dnsservers name="%%NIC%%" address=%s index=%s >> "%%NLOG%%" 2>&1\n' "$d" "$i" "$d" "$i"
+        printf 'netsh interface ipv4 add dnsservers name="%%NIC%%" address=%s index=%s validate=no >> "%%NLOG%%" 2>&1 || netsh interface ipv4 add dnsservers name="%%NIC%%" address=%s index=%s >> "%%NLOG%%" 2>&1 || set /a SBAD+=1\n' "$d" "$i" "$d" "$i"
       fi
       i=$((i+1))
     done
     printf 'exit /b 0\n'
   } >> "$WN_SUBS"
+}
+
+# wn_more_cmd K N: the subroutine :moreN of hcimig-net.cmd, run once the
+# card was found (NIC, MAC): the settings of WN_GIVE besides IPv4. netsh for
+# the IPv6 DNS servers and the WINS servers; the rest has no netsh word and
+# is written into the new adapter's own keys with reg.exe (its interface id
+# read from getmac's "Transport Name", \Device\Tcpip_{id}, by :guid). Then
+# it waits until every one is in place (looking every 3 s for 30 s), sets
+# them once more if not, and logs each one: done, or FAILED (NXBAD).
+wn_more_cmd() {
+  local k=$1 n=$2 d i=1 t a1 a2 IFK='HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\%NGUID%' NBK='HKLM\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcpip_%NGUID%'
+  local -a SETL=() CHK=() WHAT=()
+  for d in ${WN_DNS6[$k]:-}; do
+    if [ "$i" = 1 ]; then
+      SETL+=("netsh interface ipv6 set dnsservers name=\"%NIC%\" source=static address=$d validate=no >> \"%NLOG%\" 2>&1 || netsh interface ipv6 set dnsservers name=\"%NIC%\" source=static address=$d >> \"%NLOG%\" 2>&1")
+    else
+      SETL+=("netsh interface ipv6 add dnsservers name=\"%NIC%\" address=$d index=$i validate=no >> \"%NLOG%\" 2>&1 || netsh interface ipv6 add dnsservers name=\"%NIC%\" address=$d index=$i >> \"%NLOG%\" 2>&1")
+    fi
+    # Windows may print an address with one zero group shortened or not.
+    a1=$d; a2=$(wn_ip6_str "$(wn_ip6_hex "$d")" single)
+    t="/c:\"[ :]$a1 *\$\""; [ "$a2" != "$a1" ] && t="$t /c:\"[ :]$a2 *\$\""
+    CHK+=("netsh interface ipv6 show dnsservers name=\"%NIC%\" 2>nul | findstr /r /i $t >nul 2>&1")
+    WHAT+=("IPv6 DNS server $d")
+    i=$((i+1))
+  done
+  i=1
+  for d in ${WN_WINS[$k]:-}; do
+    if [ "$i" = 1 ]; then
+      SETL+=("netsh interface ipv4 set winsservers name=\"%NIC%\" source=static address=$d >> \"%NLOG%\" 2>&1")
+    else
+      SETL+=("netsh interface ipv4 add winsservers name=\"%NIC%\" address=$d index=$i >> \"%NLOG%\" 2>&1")
+    fi
+    CHK+=("netsh interface ipv4 show winsservers name=\"%NIC%\" 2>nul | findstr /r /c:\"[ :]$d *\$\" >nul 2>&1")
+    WHAT+=("WINS server $d")
+    i=$((i+1))
+  done
+  if [ -n "${WN_SUFFIX[$k]:-}" ]; then
+    SETL+=("if defined NGUID reg add \"$IFK\" /v Domain /t REG_SZ /d ${WN_SUFFIX[$k]} /f >> \"%NLOG%\" 2>&1")
+    CHK+=("reg query \"$IFK\" /v Domain 2>nul | find /i \" ${WN_SUFFIX[$k]}\" >nul 2>&1")
+    WHAT+=("DNS suffix of the connection ${WN_SUFFIX[$k]}")
+  fi
+  if [ -n "${WN_NBT[$k]:-}" ]; then
+    SETL+=("if defined NGUID reg add \"$NBK\" /v NetbiosOptions /t REG_DWORD /d ${WN_NBT[$k]} /f >> \"%NLOG%\" 2>&1")
+    CHK+=("reg query \"$NBK\" /v NetbiosOptions 2>nul | find \"0x${WN_NBT[$k]}\" >nul 2>&1")
+    WHAT+=("NetBIOS over TCP/IP $([ "${WN_NBT[$k]}" = 2 ] && echo off || echo on)")
+  fi
+  case "${WN_DREG[$k]:-}" in
+    off)
+      SETL+=("if defined NGUID reg add \"$IFK\" /v RegistrationEnabled /t REG_DWORD /d 0 /f >> \"%NLOG%\" 2>&1")
+      CHK+=("reg query \"$IFK\" /v RegistrationEnabled 2>nul | find \"0x0\" >nul 2>&1")
+      WHAT+=("its addresses not registered in DNS") ;;
+    suffix)
+      SETL+=("if defined NGUID reg add \"$IFK\" /v RegisterAdapterName /t REG_DWORD /d 1 /f >> \"%NLOG%\" 2>&1")
+      CHK+=("reg query \"$IFK\" /v RegisterAdapterName 2>nul | find \"0x1\" >nul 2>&1")
+      WHAT+=("registered in DNS also under the connection's suffix") ;;
+  esac
+  printf ':more%s\n' "$n"
+  printf '%s\n' "echo %DATE% %TIME% hcimig: network: \"%NIC%\" also gets: ${WN_GIVE[$k]} >> \"%NLOG%\"" 'set XTRY=0'
+  if [ -n "${WN_SUFFIX[$k]:-}${WN_NBT[$k]:-}${WN_DREG[$k]:-}" ]; then
+    printf '%s\n' 'call :guid' "if not defined NGUID echo %DATE% %TIME% hcimig: network: the interface id of \"%NIC%\" (%MAC%) is not in getmac's answer: the settings kept in its own keys cannot be written >> \"%NLOG%\""
+  fi
+  printf ':more%s_set\n' "$n"
+  printf '%s\n' "${SETL[@]}"
+  printf '%s\n' 'set XWAIT=0'
+  printf ':more%s_look\n' "$n"
+  printf '%s\n' 'set XBAD=0'
+  for t in "${CHK[@]}"; do printf '%s\n' "$t || set /a XBAD+=1"; done
+  printf '%s\n' "if %XBAD% EQU 0 goto more${n}_log" 'set /a XWAIT+=1' "if %XWAIT% LSS 10 ping -n 4 127.0.0.1 >nul" "if %XWAIT% LSS 10 goto more${n}_look" \
+    'set /a XTRY+=1' \
+    "if %XTRY% LSS 2 echo %DATE% %TIME% hcimig: network: %XBAD% of these are not in place on \"%NIC%\" 30 s after they were set; set once more >> \"%NLOG%\"" \
+    "if %XTRY% LSS 2 goto more${n}_set"
+  printf ':more%s_log\n' "$n"
+  for i in "${!CHK[@]}"; do
+    printf '%s\n' 'set XOK=0' "${CHK[$i]} && set XOK=1" \
+      "if %XOK%==1 echo %DATE% %TIME% hcimig: network: done: \"%NIC%\" has ${WHAT[$i]} >> \"%NLOG%\"" \
+      "if %XOK%==0 echo %DATE% %TIME% hcimig: network: FAILED: \"%NIC%\" has not got ${WHAT[$i]}, see the answers above >> \"%NLOG%\"" \
+      'if %XOK%==0 set /a NXBAD+=1'
+  done
+  printf 'exit /b 0\n'
 }
 
 # win_network ROOT HIVE CS: reads, decides, and places hcimig-net.cmd.
@@ -3310,7 +3639,17 @@ win_network() {
   win=$(ci "$root" Windows) || win=$(ci "$root" WINNT) || { NET_RESULT="not-restored (no Windows folder)"; mark network skip "no Windows folder"; return 0; }
   fb="$win/Temp/hcimig-firstboot"
   rm -f "$fb/hcimig-net.cmd" 2>/dev/null
+  WN_OLD=$(wn_old "$hive")
+  wn_ip6_static "$hive" "$cs"
   wn_read "$hive" "$cs"
+  # Fixed IPv6 addresses of no interface with fixed IPv4 settings: named.
+  local g6 v6=$WN_IP6_LOOSE
+  for g6 in "${!WN_IP6[@]}"; do
+    hivexget "$hive" "\\$cs\\Services\\Tcpip\\Parameters\\Interfaces\\$g6" EnableDHCP 2>/dev/null | tr -d '\r' | grep -qx 0 && \
+      [ -n "$(wn_vals "$hive" "\\$cs\\Services\\Tcpip\\Parameters\\Interfaces\\$g6" IPAddress | grep -vx 0.0.0.0)" ] && continue
+    v6="${v6:+$v6 }${WN_IP6[$g6]}"
+  done
+  [ -n "$v6" ] && warn "network: this Windows has fixed IPv6 address(es) in its settings that are not given back: $v6 (the prefix length and an IPv6 gateway are not read): type them on the new VM's card if it still needs them (netsh interface ipv6 add address)"
   if [ "$WN_N" = 0 ]; then
     log "network: no interface of this Windows has fixed IPv4 settings (DHCP): nothing to give back"
     fact network state "dhcp only"
@@ -3320,6 +3659,7 @@ win_network() {
   for k in $(seq 0 $((WN_N-1))); do
     log "network: fixed settings found: $(wn_desc "$k")"
     fact network interface "$(wn_desc "$k")"
+    [ -n "${WN_GIVE[$k]}" ] && fact network also "${WN_NAME[$k]}: ${WN_GIVE[$k]}"
     [ -n "${WN_NOTE[$k]}" ] && fact network not_restored "${WN_NAME[$k]}: ${WN_NOTE[$k]}"
   done
   # The same settings on several interfaces (an old adapter and the one
@@ -3376,6 +3716,11 @@ win_network() {
       else
         USED[$1]=1; TARGET+=("$k:${NEW[$1]}")
         log "network: \"${WN_NAME[$k]}\" was the source's card $(( $1 + 1 )) (its agent saw $ip there): its settings go to the new card $(( $1 + 1 )) (${NEW[$1]})"
+        # IPv6 addresses the agent saw on that card: a fixed one is named
+        # by wn_ip6_static; the others came from the network (router
+        # advertisement, DHCPv6), which gives them to the new card too.
+        v6=$(jq -r --argjson i "$1" '[((.machine.nics // [])[$i].addrs // [])[] | split("/")[0] | select(test(":")) | select(test("^(fe80|::1$)"; "i") | not)] | join(" ")' "$JOB" 2>/dev/null)
+        [ -n "$v6" ] && [ -z "${WN_IP6[$(printf '%s' "${WN_GUID[$k]:-}" | tr a-z A-Z)]:-}" ] && log "network: the source's card $(( $1 + 1 )) also had the IPv6 address(es) $v6; no fixed IPv6 address of that card was found in the system's settings, so they are taken to come from the network (router advertisement, DHCPv6), which gives them to the new card the same way"
       fi
     done
     [ -z "$why" ] && [ "${#TARGET[@]}" = 0 ] && why="none of the fixed addresses was on a card of the source when its agent last reported"
@@ -3390,7 +3735,7 @@ win_network() {
   if [ -n "$why" ] || [ "${#TARGET[@]}" = 0 ]; then
     why=${why:-nothing could be matched to a card}
     for k in "${DISTINCT[@]}"; do
-      warn "network: NOT given back, type it on the console after the first start: $(wn_desc "$k")"
+      warn "network: NOT given back, type it on the console after the first start: $(wn_desc "$k")${WN_GIVE[$k]:+; also: ${WN_GIVE[$k]}}${WN_NOTE[$k]:+; and: ${WN_NOTE[$k]}}"
     done
     for k in $(seq 0 $((WN_N-1))); do
       [ "${WN_VIRT[$k]}" = 1 ] && warn "network: NOT given back (${WN_NOTE[$k]}): $(wn_desc "$k")"
@@ -3411,41 +3756,58 @@ win_network() {
       'set NLOG=%SystemRoot%\Temp\hcimig-net.log' \
       'set NOK=0' \
       'set NBAD=0' \
+      'set NXBAD=0' \
+      'set NGUID=' \
+      'if not defined FB set FB=%SystemRoot%\Temp\hcimig-firstboot' \
       "echo %DATE% %TIME% hcimig: network: ${#TARGET[@]} card(s) to give fixed settings >> \"%NLOG%\""
     for i in "${!TARGET[@]}"; do
       wn_card_cmd "${TARGET[$i]%%:*}" "${TARGET[$i]#*:}" "$((i+1))"
     done
     printf '%s\r\n' \
       "if %NBAD% GTR 0 echo %DATE% %TIME% hcimig: network: RESULT not all set: %NOK% of ${#TARGET[@]} card(s) have their settings, see above >> \"%NLOG%\"" \
-      "if %NBAD% EQU 0 echo %DATE% %TIME% hcimig: network: RESULT set: %NOK% of ${#TARGET[@]} card(s) have their fixed settings >> \"%NLOG%\"" \
+      "if %NBAD% EQU 0 if %NXBAD% GTR 0 echo %DATE% %TIME% hcimig: network: RESULT not all set: %NOK% of ${#TARGET[@]} card(s) have their fixed addresses, %NXBAD% other setting(s) FAILED, see above >> \"%NLOG%\"" \
+      "if %NBAD% EQU 0 if %NXBAD% EQU 0 echo %DATE% %TIME% hcimig: network: RESULT set: %NOK% of ${#TARGET[@]} card(s) have their fixed settings >> \"%NLOG%\"" \
       'exit /b 0' \
       '' \
-      'rem call :card setN  - finds the card with MAC %MAC% (up to 10 minutes), leaves it alone when it' \
-      'rem already has %IP1%, otherwise runs :setN and waits until Windows lists the address (it does' \
-      'rem so some seconds after a set, longer on a card whose driver has just come: looking at once' \
-      'rem called settings FAILED that were in place moments later); set once more only after a minute.' \
+      'rem call :card setN  - finds the card with MAC %MAC% (up to 10 minutes), leaves it alone when an' \
+      'rem earlier start of Windows finished :setN on it (the file hcimig-net-setN.ok) and it still has %IP1%,' \
+      'rem otherwise runs :setN and waits until Windows lists the address (it does so some seconds' \
+      'rem after a set, longer on a card whose driver has just come: looking at once called settings' \
+      'rem FAILED that were in place moments later); set once more only after a minute.' \
+      'rem SBAD counts the netsh calls of :setN that were refused. A Windows that restarts itself' \
+      'rem during its first start on new hardware refuses them ("A system shutdown is in progress")' \
+      'rem after the first address is on the card: the rest (more addresses, the DNS servers) is then' \
+      'rem missing, so the card is not marked, and the next start sets everything again.' \
       ':card' \
       'call :find' \
       'if not defined NIC goto card_none' \
       'call :has %IP1%' \
-      'if not errorlevel 1 goto card_have' \
+      'if not errorlevel 1 if exist "%FB%\hcimig-net-%1.ok" goto card_have' \
       'echo %DATE% %TIME% hcimig: network: adapter "%NIC%" (%MAC%) gets the fixed settings of "%OLD%" >> "%NLOG%"' \
+      'set SBAD=0' \
       'call :%1' \
       'call :waithas %IP1% 20' \
-      'if not errorlevel 1 goto card_ok' \
-      'echo %DATE% %TIME% hcimig: network: %IP1% is not on "%NIC%" a minute after netsh; set once more >> "%NLOG%"' \
+      'set WBAD=%ERRORLEVEL%' \
+      'if %WBAD% EQU 0 if %SBAD% EQU 0 goto card_ok' \
+      'if %WBAD% NEQ 0 echo %DATE% %TIME% hcimig: network: %IP1% is not on "%NIC%" a minute after netsh; set once more >> "%NLOG%"' \
+      'if %WBAD% EQU 0 echo %DATE% %TIME% hcimig: network: "%NIC%" has %IP1% but %SBAD% netsh call(s) for its other settings were refused, see the answers above (a restart of Windows that has begun does that; the next start then sets them); set once more in a minute >> "%NLOG%"' \
+      'if %WBAD% EQU 0 ping -n 61 127.0.0.1 >nul' \
+      'set SBAD=0' \
       'call :%1' \
       'call :waithas %IP1% 40' \
-      'if not errorlevel 1 goto card_ok' \
-      'echo %DATE% %TIME% hcimig: network: FAILED: %IP1% is not on "%NIC%" two minutes after the second netsh, see its answers above >> "%NLOG%"' \
+      'set WBAD=%ERRORLEVEL%' \
+      'if %WBAD% EQU 0 if %SBAD% EQU 0 goto card_ok' \
+      'if %WBAD% NEQ 0 echo %DATE% %TIME% hcimig: network: FAILED: %IP1% is not on "%NIC%" two minutes after the second netsh, see its answers above >> "%NLOG%"' \
+      'if %WBAD% EQU 0 echo %DATE% %TIME% hcimig: network: FAILED: "%NIC%" has %IP1% but %SBAD% netsh call(s) for its other settings (more addresses, DNS servers) were refused twice, see the answers above >> "%NLOG%"' \
       'set /a NBAD+=1' \
       'exit /b 0' \
       ':card_ok' \
+      'echo done > "%FB%\hcimig-net-%1.ok"' \
       'echo %DATE% %TIME% hcimig: network: done: "%NIC%" has %IP1% (listed after about %WSEC% s) >> "%NLOG%"' \
       'set /a NOK+=1' \
       'exit /b 0' \
       ':card_have' \
-      'echo %DATE% %TIME% hcimig: network: "%NIC%" (%MAC%) already has %IP1%: nothing changed >> "%NLOG%"' \
+      'echo %DATE% %TIME% hcimig: network: "%NIC%" (%MAC%) already has %IP1%, set at an earlier start of this Windows: nothing changed >> "%NLOG%"' \
       'set /a NOK+=1' \
       'exit /b 0' \
       ':card_none' \
@@ -3463,6 +3825,15 @@ win_network() {
       'if %TRY% GEQ 60 exit /b 1' \
       'ping -n 11 127.0.0.1 >nul' \
       'goto find_again' \
+      '' \
+      'rem call :guid  - NGUID: the interface id of the card with MAC %MAC% ({...}, from getmac'"'"'s' \
+      'rem \Device\Tcpip_{...}), only when its key is there; else empty.' \
+      ':guid' \
+      'set NGUID=' \
+      'for /f "tokens=2 delims={}" %%g in ('"'"'getmac /v /fo csv /nh 2^>nul ^| find /i "%MAC%"'"'"') do set NGUID={%%g}' \
+      'if not defined NGUID exit /b 1' \
+      'reg query "HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\%NGUID%" >nul 2>&1 || set NGUID=' \
+      'exit /b 0' \
       '' \
       ':has' \
       'netsh interface ipv4 show addresses name="%NIC%" 2>nul | findstr /r /c:"[ :]%1 *$" >nul' \
@@ -3487,7 +3858,8 @@ win_network() {
   for i in "${!TARGET[@]}"; do
     k=${TARGET[$i]%%:*}
     short="$short; $(wn_short "$k")"
-    [ -n "${WN_NOTE[$k]}" ] && warn "network: given back on \"${WN_NAME[$k]}\" except (type these by hand): ${WN_NOTE[$k]}"
+    [ -n "${WN_GIVE[$k]}" ] && log "network: also given back on \"${WN_NAME[$k]}\" at the first start, each checked there afterwards: ${WN_GIVE[$k]}"
+    [ -n "${WN_NOTE[$k]}" ] && warn "network: given back on \"${WN_NAME[$k]}\" except: ${WN_NOTE[$k]}"
   done
   for k in $(seq 0 $((WN_N-1))); do
     [ "${WN_VIRT[$k]}" = 1 ] && warn "network: NOT given back (${WN_NOTE[$k]}): $(wn_desc "$k")"
@@ -3533,6 +3905,7 @@ fix_windows() { # device
   hive=$(ci "$cfg" SYSTEM) || { umount "$P"; warn "Windows on $dev: SYSTEM hive not found"; mark mount fail "SYSTEM hive not found on $dev"; return; }
   log "Windows system volume on $dev"
   local swv; swv=$(ci "$cfg" SOFTWARE 2>/dev/null) && log "RESULT os=windows|$(win_os_line "$swv")"
+  ga_windows "$hive"   # read only: the addresses in its settings (guestaddrs)
   mark mount ok "Windows system volume $dev mounted read-write"
   if [ "$ADAPT" != 1 ]; then
     # Left as it is: opened only to take hcimig's own agent out of the copy.
@@ -3709,6 +4082,95 @@ report_encrypted() {
 }
 # END encrypted
 
+# BEGIN guestaddrs ---------------------------------------------------------------
+# The IPv4 addresses the copied system holds by its own network settings.
+# They are collected while its file systems are open anyway and printed in
+# one line at the end ("RESULT addrs=192.0.2.10 192.0.2.11"). The boot
+# image then asks on the new VM's own network cards whether one of them
+# answers there, before the VM is started with this system (the receiver,
+# internal/addrlook): a source read through its platform reports no
+# addresses, so its own settings are the only place to learn them.
+# Nothing is changed here, in the system or on the network: files and the
+# registry are only read.
+#   Linux:   the fixed addresses in ifcfg files (Red Hat, SUSE),
+#            /etc/network/interfaces, netplan, NetworkManager connections
+#            and systemd-networkd. An address from DHCP is not in any of
+#            them and is not found.
+#   Windows: every interface's fixed addresses, and for an interface with
+#            DHCP the address of a lease that has not run out (a DHCP
+#            server gives the same card the same address again).
+# Settings of a card the machine no longer has (an adapter of earlier
+# hardware) are found too: the registry and the files keep them.
+# IPv6 addresses are not collected. A system left as it is (adapt=0) is
+# not opened for this: the line is then missing, and only the addresses
+# its source reported itself are looked for.
+GUEST_ADDRS=""
+# ga_add WORD...: every word that is an IPv4 address ("192.0.2.10" or
+# "192.0.2.10/24") a machine could hold is added, once.
+ga_add() {
+  local w ip
+  for w in "$@"; do
+    ip=${w%%/*}
+    printf '%s' "$ip" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || continue
+    case "$ip" in 0.*|127.*|169.254.*|255.*|22[4-9].*|23[0-9].*|24[0-9].*|25[0-5].*) continue ;; esac
+    case " $GUEST_ADDRS " in *" $ip "*) ;; *) GUEST_ADDRS="${GUEST_ADDRS:+$GUEST_ADDRS }$ip" ;; esac
+  done
+}
+# ga_linux ROOT: the fixed addresses in a Linux system's network settings.
+ga_linux() {
+  local r=$1 f
+  for f in "$r"/etc/sysconfig/network-scripts/ifcfg-* "$r"/etc/sysconfig/network/ifcfg-*; do
+    [ -f "$f" ] || continue
+    case "$f" in *ifcfg-lo|*.bak|*.orig|*.rpmsave|*.rpmnew|*~) continue ;; esac
+    # IPADDR=192.0.2.10, IPADDR0=..., IPADDR_1='192.0.2.10/24' (SUSE)
+    ga_add $(sed -n -E "s/^[[:space:]]*IPADDR[_0-9A-Za-z]*=[\"']?([0-9.]+(\/[0-9]+)?).*/\1/p" "$f" 2>/dev/null)
+  done
+  for f in "$r"/etc/network/interfaces "$r"/etc/network/interfaces.d/*; do
+    [ -f "$f" ] || continue
+    ga_add $(sed -n -E 's/^[[:space:]]*address[[:space:]]+([0-9.]+(\/[0-9]+)?).*/\1/p' "$f" 2>/dev/null)
+  done
+  for f in "$r"/etc/netplan/*.yaml; do
+    [ -f "$f" ] || continue
+    # A card's addresses are written with their prefix ("192.0.2.10/24"),
+    # in one line after "addresses:" or as list items; name servers have
+    # no prefix, routes ("- to: 10.0.0.0/8") do not start with an address.
+    ga_add $(grep -E "^[[:space:]]*(addresses:|-[[:space:]]*[\"']?[0-9])" "$f" 2>/dev/null | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}')
+  done
+  for f in "$r"/etc/NetworkManager/system-connections/*; do
+    [ -f "$f" ] || continue
+    # address1=192.0.2.10/24,192.0.2.1 (the old form: addresses1=192.0.2.10;24;192.0.2.1;)
+    ga_add $(sed -n -E 's/^address(es)?[0-9]*=([0-9.]+).*/\2/p' "$f" 2>/dev/null)
+  done
+  for f in "$r"/etc/systemd/network/*.network; do
+    [ -f "$f" ] || continue
+    ga_add $(sed -n -E 's/^[[:space:]]*Address=([0-9.]+).*/\1/p' "$f" 2>/dev/null)
+  done
+  return 0
+}
+# ga_windows HIVE: the addresses in a Windows system's SYSTEM hive.
+ga_windows() {
+  local hive=$1 cs key g lt now
+  cs=$(hivexget "$hive" '\Select' Current 2>/dev/null | grep -o '[0-9]*' | head -1); cs=$(printf 'ControlSet%03d' "${cs:-1}")
+  key="\\$cs\\Services\\Tcpip\\Parameters\\Interfaces"
+  now=$(date +%s)
+  for g in $(printf 'cd %s\nls\n' "$key" | hivexsh "$hive" 2>/dev/null | tr -d '\r' | grep -E '^\{[0-9A-Fa-f-]+\}$'); do
+    if [ "$(hivexget "$hive" "$key\\$g" EnableDHCP 2>/dev/null | tr -d '\r' | head -1)" = 0 ]; then
+      ga_add $(hivexget "$hive" "$key\\$g" IPAddress 2>/dev/null | tr -d '\r' | tr ', ' '\n\n')
+    else
+      lt=$(hivexget "$hive" "$key\\$g" LeaseTerminatesTime 2>/dev/null | tr -cd '0-9' | cut -c1-12)
+      [ -n "$lt" ] && [ "$lt" -gt "$now" ] && ga_add $(hivexget "$hive" "$key\\$g" DhcpIPAddress 2>/dev/null | tr -d '\r' | tr ', ' '\n\n')
+    fi
+  done
+  return 0
+}
+# ga_result: the one line the receiver reads, when something was found.
+ga_result() {
+  [ -n "$GUEST_ADDRS" ] || return 0
+  fact detect guest_addrs "$GUEST_ADDRS"
+  log "RESULT addrs=$GUEST_ADDRS"
+}
+# END guestaddrs -----------------------------------------------------------------
+
 # --------------------------------------------------------------------------
 # Walk every filesystem on the destination disks.
 LINUX_DONE=0; WINDOWS_DONE=0; FOUND_OS=0
@@ -3797,6 +4259,7 @@ if [ "$FOUND_OS" != 1 ]; then
   fi
 fi
 [ "$FIRMWARE" = uefi ] && log "reminder: this guest boots with UEFI; the VM firmware must be UEFI"
+ga_result
 fact cleanup warnings "$WARNINGS"
 log "RESULT warnings=$WARNINGS"
 if [ "$WARNINGS" -gt 0 ]; then

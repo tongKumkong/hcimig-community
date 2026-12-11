@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/manager"
 	"hcimig/internal/scp"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
@@ -53,7 +54,7 @@ func scpConfigFromFlags(a *agentFlags) scp.Config {
 func scpClientFromFlags(a *agentFlags) *scp.Client {
 	c, err := scp.New(scpConfigFromFlags(a))
 	if err != nil {
-		fatal("SCP %s: %v", a.scp, err)
+		fatal("%sSCP %s: %v", refusedMark(err), a.scp, err)
 	}
 	return c
 }
@@ -91,12 +92,12 @@ func scpSource(a *agentFlags) *passSource {
 	vm, err := c.Server(ctx, a.vm)
 	if err != nil {
 		if !scp.IsNotFound(err) {
-			fatal("SCP %s: %v", a.scp, err)
+			fatal("%sSCP %s: %v", refusedMark(err), a.scp, err)
 		}
 		// not an id: an exact name, which must be unique
 		vms, lerr := c.Servers(ctx, "", "")
 		if lerr != nil {
-			fatal("SCP %s: %v", a.scp, lerr)
+			fatal("%sSCP %s: %v", refusedMark(lerr), a.scp, lerr)
 		}
 		n := 0
 		for _, v := range vms {
@@ -117,8 +118,9 @@ func scpSource(a *agentFlags) *passSource {
 		logf("%s", n)
 	}
 	return &passSource{
-		name:     vm.Name,
-		platform: "scp",
+		checkFirst: true,
+		name:       vm.Name,
+		platform:   "scp",
 		inventory: func() (*inventory.Machine, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
@@ -127,12 +129,19 @@ func scpSource(a *agentFlags) *passSource {
 		open: func(lt *trace.Logger, quiesce bool, disks []string) (*inventory.Machine, []transfer.SourceDisk, func() error, error) {
 			supportEvent(lt, "scp")
 			sp := lt.Step("source.snapshot", trace.F{"vm": vm.Name, "vm_ref": vm.ID, "server": a.scp, "enable_cbt": a.vsEnableCBT})
-			if quiesce {
-				sp.Infof("the platform's snapshot of a running VM holds what is on its disks at that moment (crash-consistent): the guest is not quiesced through this route. For an application-consistent final copy, shut the VM down before the cutover.")
-			}
 			owner, _, _ := getReaderOwner()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 			defer cancel()
+			if quiesce {
+				// A VM that is off (shut down before the final copy, or by its
+				// owner) has nothing to quiesce: the advice below would be
+				// wrong for it (seen on the lab, 2026-12-10).
+				if now, err := c.Server(ctx, vm.ID); err == nil && !now.Running() {
+					sp.Infof("the VM is off: its disks are read as its shutdown left them")
+				} else {
+					sp.Infof("the platform's snapshot of a running VM holds what is on its disks at that moment (crash-consistent): the guest is not quiesced through this route. For an application-consistent final copy, shut the VM down before the cutover.")
+				}
+			}
 			s, err := c.OpenSource(ctx, vm.ID, scp.SourceOptions{EnableTracking: a.vsEnableCBT, NoTracking: a.vsNoCBT,
 				IgnoreAllocated: atomic.LoadInt32(&allocDistrust) == 1, Plain: a.scpPlain, Owner: owner, Logf: sp.Logf})
 			if err != nil {
@@ -153,9 +162,9 @@ func scpSource(a *agentFlags) *passSource {
 				rs.Set("ms", copyTimings(s.Timings))
 				return rs.End(err)
 			}
-			m, sd := s.Machine, s.Disks
-			if len(disks) > 0 {
-				m, sd = pickDisks(m, sd, disks)
+			m, sd, perr := pickForJob(s.Machine, s.Disks, disks, cleanup)
+			if perr != nil {
+				return nil, nil, nil, perr
 			}
 			return m, sd, cleanup, nil
 		},
@@ -167,7 +176,98 @@ func scpSource(a *agentFlags) *passSource {
 			defer cancel()
 			return c.Stop(ctx, vm.ID, false)
 		},
+		isOff: func() (bool, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			s, err := c.Server(ctx, vm.ID)
+			if err != nil {
+				return false, err
+			}
+			return !s.Running(), nil
+		},
+		// SCP gives no start time: the power state and the cards' Connect.
+		look: func() (*manager.SourceLook, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			s, err := c.Server(ctx, vm.ID)
+			if err != nil {
+				return nil, err
+			}
+			l := &manager.SourceLook{On: s.Running(), State: s.Status, Cards: true}
+			for _, cd := range s.Cards {
+				if cd.Connected && s.Running() {
+					l.CardsOn = append(l.CardsOn, fmt.Sprintf("%s (%s, %s)", cd.VIFID, cd.MAC, cd.Where()))
+				}
+			}
+			return l, nil
+		},
+		start: func() error {
+			logf("starting source VM %q again through SCP", vm.Name)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer cancel()
+			return c.Start(ctx, vm.ID)
+		},
+		// "Connect" is switched off on every network card; each card stays
+		// on its network with its MAC address and its address there.
+		disconnect: func() (string, []manager.NetCard, error) {
+			logf("disconnecting the network cards of source VM %q through SCP (each stays on its network)", vm.Name)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer cancel()
+			was, said, err := c.SetCardsConnected(ctx, vm.ID, false, nil)
+			if err != nil {
+				return "", nil, err
+			}
+			if len(was) == 0 {
+				return "no network card was connected", nil, nil
+			}
+			var parts []string
+			var cards []manager.NetCard
+			for _, w := range was {
+				parts = append(parts, fmt.Sprintf("%s (%s, %s)", w.VIFID, w.MAC, w.Where()))
+				cards = append(cards, manager.NetCard{ID: w.VIFID, Name: w.MAC, Net: w.Where()})
+			}
+			return "disconnected, each still on its network: " + strings.Join(parts, "; ") + ". To go back: edit the VM in SCP and tick Connect on each card again" + scpSaid(said), cards, nil
+		},
+		reconnect: func(cards []manager.NetCard) (string, error) {
+			logf("connecting the network cards of source VM %q again through SCP", vm.Name)
+			var only []string
+			for _, k := range cards {
+				only = append(only, k.ID)
+			}
+			if len(only) == 0 {
+				return "no card to connect", nil
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer cancel()
+			done, said, err := c.SetCardsConnected(ctx, vm.ID, true, only)
+			if err != nil {
+				return "", err
+			}
+			if len(done) == 0 {
+				return "every card hcimig had disconnected is connected already", nil
+			}
+			var parts []string
+			for _, d := range done {
+				parts = append(parts, d.VIFID)
+			}
+			return "connected again: " + strings.Join(parts, ", ") + scpSaid(said), nil
+		},
 	}
+}
+
+// scpSaid adds SCP's own description of an edit to a record line: SCP lists
+// there every change it made to the VM, and with an edit of a VM that was
+// made on the HCI side that is more than the cards (the disks' async IO
+// mode, seen on SCP 6.12). Whoever answers for the source reads it there.
+func scpSaid(said string) string {
+	said = strings.Join(strings.Fields(said), " ")
+	if said == "" {
+		return ""
+	}
+	if len(said) > 600 {
+		said = said[:600] + "..."
+	}
+	return ". SCP's own list of what this edit changed on the VM: " + said
 }
 
 func copyTimings(t map[string]int64) map[string]int64 {

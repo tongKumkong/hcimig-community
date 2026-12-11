@@ -149,6 +149,7 @@ func TestCloneForTest(t *testing.T) {
 	// VM gets the copy's guest type and VirtIO by name, not the "no" HCI
 	// shows, which would put its disks on IDE for the copy.
 	f.isos, d.p["iso"] = []string{"custom.iso"}, "custom.iso"
+	said.Reset()
 	err = d.Reimage(cv)
 	f.isos = nil
 	delete(d.p, "iso")
@@ -158,6 +159,20 @@ func TestCloneForTest(t *testing.T) {
 	cfgv, _ = c.config(cv.ID)
 	if gt, _ := scalar(cfgv["ostype"]); gt != copyOSType || f.realBus[cv.ID] != "yes" || !f.running[cv.ID] {
 		t.Fatalf("back on the boot image: guest type %s, really %q, running %v", gt, f.realBus[cv.ID], f.running[cv.ID])
+	}
+	// It was started with its cards disconnected: the boot image needs the
+	// network to report in (lab, 2026-12-10), so they are connected again.
+	nets := 0
+	for k, v := range cfgv {
+		if s, ok := v.(string); ok && isSlot(k, "net") {
+			nets++
+			if strings.Contains(s, "connect=off") {
+				t.Fatalf("back on the boot image with card %s still disconnected: %s", k, s)
+			}
+		}
+	}
+	if nets == 0 || !strings.Contains(said.String(), "connected again") {
+		t.Fatalf("cards %d, the record: %s", nets, said.String())
 	}
 
 	// A VM whose disk was on IDE before: HCI refuses VirtIO for the

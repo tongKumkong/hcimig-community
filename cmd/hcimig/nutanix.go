@@ -4,8 +4,9 @@ package main
 // NUTANIX PLUG-IN POINT (command line).
 //
 // Glue between the agent and internal/nutanix. The manager side is in
-// internal/manager/kinds.go (nutanixKind). UNTESTED: built from Nutanix's
-// published API specification, never run against a real cluster.
+// internal/manager/kinds.go (nutanixKind). Built from Nutanix's
+// published API specification; run against a real cluster on the versions
+// in platform.TestedVersions.
 // ===========================================================================
 
 import (
@@ -47,7 +48,7 @@ func nutanixClient(a *agentFlags) *nutanix.Client {
 	c, err := nutanix.Connect(nutanix.Config{URL: a.nutanix, User: user, Password: pass, Thumbprint: a.nxThumb,
 		Insecure: a.nxThumb == "", Logf: logf, Trace: tl()})
 	if err != nil {
-		fatal("%v", err)
+		fatal("%s%v", refusedMark(err), err)
 	}
 	return c
 }
@@ -98,9 +99,10 @@ func nutanixSource(a *agentFlags) *passSource {
 	logf("Nutanix: VM %q (%s) is %s", vm.Name, vm.UUID, vm.PowerState)
 	var ps *passSource
 	ps = &passSource{
-		name:      vm.Name,
-		platform:  "nutanix",
-		inventory: func() (*inventory.Machine, error) { return c.Inventory(vm.UUID) },
+		checkFirst: true,
+		name:       vm.Name,
+		platform:   "nutanix",
+		inventory:  func() (*inventory.Machine, error) { return c.Inventory(vm.UUID) },
 		open: func(lt *trace.Logger, quiesce bool, disks []string) (*inventory.Machine, []transfer.SourceDisk, func() error, error) {
 			supportEvent(lt, "nutanix")
 			if quiesce {
@@ -126,9 +128,9 @@ func nutanixSource(a *agentFlags) *passSource {
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			m, sd := s.Machine, s.Disks
-			if len(disks) > 0 {
-				m, sd = pickDisks(m, sd, disks)
+			m, sd, perr := pickForJob(s.Machine, s.Disks, disks, s.Close)
+			if perr != nil {
+				return nil, nil, nil, perr
 			}
 			return m, sd, s.Close, nil
 		},

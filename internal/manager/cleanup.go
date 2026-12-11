@@ -26,7 +26,9 @@ import (
 type UninstallResult struct {
 	// State: removed (everything it created is gone, or will be once the
 	// process has exited), partial (something was left; see Left), refused
-	// (nothing was removed, Detail says why).
+	// (nothing was removed, Detail says why), after-off (it removes itself
+	// once the machine is off the network, where it cannot report any more:
+	// a source whose writes were kept paused until then, pausehold.go).
 	State    string   `json:"state"`
 	Removed  []string `json:"removed,omitempty"`
 	NotFound []string `json:"not_found,omitempty"`
@@ -165,7 +167,7 @@ func (m *Manager) uninstalled(n *Node, res *UninstallResult) {
 	}
 	r.Result = res
 	switch res.State {
-	case "removed", "partial", "refused":
+	case "removed", "partial", "refused", "after-off":
 		r.State = res.State
 	default:
 		r.State = "partial"
@@ -189,6 +191,11 @@ func (m *Manager) uninstalled(n *Node, res *UninstallResult) {
 		} else if res.Program == "at-restart" {
 			msg += " (its program file is deleted at the next restart of that machine)"
 		}
+		lt.Log(trace.Event{Level: trace.Info, Step: cleanupStep(n), Ph: trace.PhOK, Msg: msg, F: f})
+	case "after-off":
+		msg = fmt.Sprintf("hcimig removes itself from %s once that machine is off the network, where it cannot report any more: what it removed is in that machine's own log, not here. "+
+			"If the machine is ever connected again and hcimig still reports from it, remove it from here; by hand: %s", n.Name, r.Command)
+		f["command"] = r.Command
 		lt.Log(trace.Event{Level: trace.Info, Step: cleanupStep(n), Ph: trace.PhOK, Msg: msg, F: f})
 	case "partial":
 		msg = fmt.Sprintf("hcimig removed from %s, but not everything: %s", n.Name, strings.Join(res.Left, "; "))

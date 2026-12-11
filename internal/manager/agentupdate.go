@@ -58,6 +58,14 @@ func (m *Manager) agentPassBusy(n *Node) bool {
 		if j.SourceNode == n.ID && (j.State == "syncing" || j.State == "cutover") {
 			return true
 		}
+		if j.SourceNode == n.ID && j.State == "failed" && j.LostPass != 0 && j.RetryAt != nil {
+			// A copy the manager lost sight of (its own restart, a link
+			// that was down) may still run on the agent: its report takes
+			// it up again in a moment, or the try that is planned starts
+			// one. The lab, release 145's start: an agent in the middle of
+			// a first copy was asked to update itself.
+			return true
+		}
 	}
 	return n.Removal != nil
 }
@@ -112,7 +120,7 @@ func (m *Manager) agentUpdateGate(src *Node) string {
 		return ""
 	}
 	return fmt.Sprintf("waits: the agent on %s is updating itself to %s (since %s); the copy starts when it is back, at the latest at %s on the old agent",
-		src.Name, u.To, u.At.Format("15:04"), u.At.Add(agentUpdateWait).Format("15:04"))
+		src.Name, u.To, clockAt(u.At), clockAt(u.At.Add(agentUpdateWait)))
 }
 
 // agentOlderText: what a job says when its copy starts on an older agent.

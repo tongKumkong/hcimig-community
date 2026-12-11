@@ -128,10 +128,14 @@ PKGS="@core kernel-$KOLD kernel-$KNEW lvm2 xfsprogs NetworkManager chrony openss
 if [ "$FW" = uefi ]; then PKGS="$PKGS grub2-efi-x64 shim-x64 efibootmgr dosfstools mokutil"; else PKGS="$PKGS grub2-pc grub2-pc-modules"; fi
 say "installing (the older kernel $KOLD first, then $KNEW)"
 # Firmware blobs for physical hardware are left out (about 600 MB); a
-# VMware guest has no use for them.
-$DNF --releasever=$EL --installroot=$T --setopt=install_weak_deps=False --exclude='*-firmware' --exclude=linux-firmware \
+# VMware guest has no use for them. Rocky 8's kernel-core requires
+# linux-firmware outright (since 4.18.0-553.x), so there only the wireless
+# card sets stay out.
+FWX="--exclude=*-firmware --exclude=linux-firmware"
+[ "$EL" = 8 ] && FWX="--exclude=iwl*-firmware --exclude=libertas*-firmware"
+$DNF --releasever=$EL --installroot=$T --setopt=install_weak_deps=False $FWX \
   install kernel-core-$KOLD kernel-modules-$KOLD kernel-$KOLD grub2-tools >/dev/null
-$DNF --releasever=$EL --installroot=$T --setopt=install_weak_deps=False --exclude='*-firmware' --exclude=linux-firmware \
+$DNF --releasever=$EL --installroot=$T --setopt=install_weak_deps=False $FWX \
   install $PKGS >/dev/null
 # The older kernel came in alone, before the boot loader tools: its
 # kernel-install step (vmlinuz into /boot, boot entry) may have failed. Run

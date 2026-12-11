@@ -44,6 +44,7 @@ func (c *ctl) machines(f machineFilter) ([]map[string]interface{}, int) {
 	}
 	v.Set("page_size", "1000")
 	v.Set("facets", "0")
+	v.Set("ref", "1") // with the source platform's reference of each VM (source_ref)
 	var out []map[string]interface{}
 	total := 0
 	for page := 1; ; page++ {
@@ -95,7 +96,10 @@ func (c *ctl) nodes(kind string) []map[string]interface{} {
 }
 
 var machineCols = []string{"id", "kind", "name", "source", "status", "group", "cause", "site", "platform", "connection", "datacenter", "cluster",
-	"host", "folder", "destination", "wave", "os", "ips", "percent", "created"}
+	"host", "folder", "destination", "wave", "os", "ips", "percent", "created",
+	// Added at the end, so that a sheet or script built on the columns
+	// before keeps working: the source platform's own reference of the VM.
+	"source_ref"}
 
 func cell(r map[string]interface{}, k string) string {
 	switch v := r[k].(type) {
@@ -285,7 +289,7 @@ func (c *ctl) actMany(action, argv string, ids []string, f machineFilter, yes bo
 			fmt.Println(p)
 			last = p
 		}
-		time.Sleep(2 * time.Second)
+		time.Sleep(ctlPollEvery)
 		if res, err = c.call("GET", "/api/machines/act/"+str(res, "id"), nil); err != nil {
 			fatal("%v", err)
 		}
@@ -312,10 +316,10 @@ func (c *ctl) batch(conn string, body map[string]interface{}, wait bool) {
 	last := ""
 	for wait && str(res, "state") == "running" {
 		if p := str(res, "progress"); p != last && !c.json {
-			fmt.Println(p)
+			fmt.Println("  so far:", p)
 			last = p
 		}
-		time.Sleep(2 * time.Second)
+		time.Sleep(ctlPollEvery)
 		if res, err = c.call("GET", "/api/jobs/batch/"+id, nil); err != nil {
 			fatal("%v", err)
 		}
@@ -325,6 +329,10 @@ func (c *ctl) batch(conn string, body map[string]interface{}, wait bool) {
 		for _, it := range list(res, "items") {
 			if str(it, "state") == "refused" {
 				fmt.Printf("  refused %-24s %s\n", str(it, "name")+" "+str(it, "ref"), str(it, "reason"))
+			} else if r := str(it, "reason"); str(it, "state") == "skipped" && r != "already added" && r != "" {
+				// Already there, with more to say (its reader is started
+				// again, or where it runs is not reporting in).
+				fmt.Printf("  already %-24s %s\n", str(it, "name")+" "+str(it, "ref"), r)
 			}
 		}
 	})

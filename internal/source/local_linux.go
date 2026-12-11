@@ -93,6 +93,9 @@ func installedMemMB(dir string) int64 {
 	return n * bs >> 20
 }
 
+// localTPM: whether this machine has a TPM, as the kernel shows it.
+func localTPM() string { return tpmFromSys("/sys/class/tpm") }
+
 func localFirmware() string {
 	if _, err := os.Stat("/sys/firmware/efi"); err == nil {
 		return "uefi"

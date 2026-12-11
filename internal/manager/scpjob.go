@@ -720,6 +720,11 @@ func (m *Manager) handOver(j *Job) error {
 		return nil
 	})
 	h.Seconds += time.Since(t0).Seconds()
+	if err == nil {
+		// The addresses SCP has for the cards, and the source's tags when
+		// the setting says so (handoff.go). Never fails the hand-over.
+		m.afterHandOver(j, c.Name, cfg, srv)
+	}
 	return m.handOverEnd(j, err)
 }
 
@@ -851,6 +856,8 @@ func (m *Manager) verifyRunning(j *Job) {
 			host = "" // "<自动选择>": automatic, not a node
 		}
 		j.logStep(trace.Info, "scp.verify", trace.PhOK, fmt.Sprintf("SCP says the new VM runs (on %s)", orText(host, "a node of the pool")), nil)
+		m.checkStarted(j, "SCP took the order to start the new VM")
+		m.checkRow(j, rowStarted, rowChecked, "SCP says the new VM runs (asked "+vt.Format(checkTime)+")")
 	} else {
 		why := "it says " + orText(st.Status, "nothing")
 		if err != nil {
@@ -858,6 +865,7 @@ func (m *Manager) verifyRunning(j *Job) {
 		}
 		h.Verify = why
 		j.logStep(trace.Warn, "scp.verify", trace.PhFail, fmt.Sprintf("SCP does not say that the new VM runs (%s): look at it in SCP", why), nil)
+		m.checkRow(j, rowStarted, rowLook, fmt.Sprintf("SCP does not say that the new VM runs (%s; asked %s): look at it in SCP", why, vt.Format(checkTime)))
 	}
 	m.save()
 }

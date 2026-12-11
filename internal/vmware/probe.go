@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"sort"
 	"strings"
 	"time"
 
 	"hcimig/internal/compat"
+	"hcimig/internal/spaceguard"
 )
 
 // ProbeOptions says what to check on one vCenter or ESXi host.
@@ -20,6 +22,10 @@ type ProbeOptions struct {
 	// way a copy of a running VM does.
 	Deep bool
 	VM   string
+	// Space: the free space hcimig keeps on a source datastore
+	// (internal/spaceguard; the zero value is the default floor): the
+	// datastores under it are named.
+	Space spaceguard.Config
 }
 
 // The privileges of the signed-in account that hcimig's calls need, by
@@ -263,21 +269,38 @@ func Probe(cfg Config, o ProbeOptions) *compat.Report {
 		rn.Run(ds, func(ck *compat.Check) error {
 			ctx, cancel := ctxTimeout(2 * time.Minute)
 			defer cancel()
-			l, err := c.view(ctx, "Datastore", "summary.name", "summary.freeSpace", "summary.accessible")
+			l, err := c.view(ctx, "Datastore", "summary.name", "summary.freeSpace", "summary.capacity", "summary.accessible")
 			if err != nil {
 				return err
 			}
 			acc, off := 0, 0
 			var free int64
+			var low []string
 			for _, d := range l {
 				if a := d.Props["summary.accessible"]; a != nil && !a.bool() {
 					off++
 					continue
 				}
 				acc++
-				free += d.Props["summary.freeSpace"].int64()
+				f, capacity := d.Props["summary.freeSpace"].int64(), d.Props["summary.capacity"].int64()
+				free += f
+				if capacity > 0 && f < o.Space.Floor(capacity) {
+					low = append(low, fmt.Sprintf("%s (%s free of %s)", d.Props["summary.name"].str(), spaceguard.Human(f), spaceguard.Human(capacity)))
+				}
 			}
 			ck.Detail = fmt.Sprintf("%d datastore(s) accessible, %.0f GB free", acc, float64(free)/(1<<30))
+			if len(low) > 0 {
+				// Said, not warned about: most servers have a datastore that
+				// is full by design (ISO files, a host's local disk). It
+				// matters only for the VMs that live on one.
+				sort.Strings(low)
+				more := ""
+				if len(low) > 5 {
+					more, low = fmt.Sprintf(" and %d more", len(low)-5), low[:5]
+				}
+				ck.Detail += fmt.Sprintf("; under the free space hcimig keeps on a source datastore (%s): %s%s. A running VM on one of these is not copied until it has room (a copy takes a snapshot that grows there); VMs that are off are not concerned",
+					o.Space.Rule(), strings.Join(low, ", "), more)
+			}
 			if off > 0 {
 				ck.Status = compat.Warn
 				ck.Detail += fmt.Sprintf("; %d not accessible", off)

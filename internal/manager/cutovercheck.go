@@ -30,6 +30,16 @@ type cutoverCheck struct {
 	// Unreadable: source ranges a copy could not read. Unless accepted, the
 	// final pass refuses the cutover when it meets them again.
 	Unreadable *UnreadableNote `json:"unreadable,omitempty"`
+	// Roles: what the machine is used for where that decides how it may be
+	// cut over (a domain controller, a database server), each with what it
+	// means for a cutover chosen now; [] when none was found. RoleHold: a
+	// domain controller's cutover is refused as the machine is set up
+	// (why, and the ways to go on), or was confirmed by a person.
+	Roles    []cutoverRole `json:"roles"`
+	RoleHold *roleHold     `json:"role_hold,omitempty"`
+	// LiveHold: the last copy of a Windows machine read volumes without a
+	// shadow copy (shadowlive.go): refused as it is, or confirmed.
+	LiveHold *liveHoldView `json:"live_hold,omitempty"`
 }
 
 type cutoverRecord struct {
@@ -40,36 +50,45 @@ type cutoverRecord struct {
 	Note   string `json:"note,omitempty"`
 }
 
-// cutoverCheckOf works it out. m.mu held.
-func (m *Manager) cutoverCheckOf(j *Job) *cutoverCheck {
-	c := &cutoverCheck{Job: j.ID, Steps: []string{}}
+// cutoverNotNow: why a cutover of j cannot start now ("" = it can), and
+// what SCP was asked for it. The part of the check that the cutover of an
+// application group asks for every machine (appgroupcut.go). m.mu held.
+func (m *Manager) cutoverNotNow(j *Job) (notNow string, scpAsked bool, scp string) {
 	src, rcv := m.Nodes[j.SourceNode], m.Nodes[j.Receiver]
 	switch {
 	case j.State == "done" || j.State == "cutover":
-		c.NotNow = "the cutover has started or is over"
+		notNow = "the cutover has started or is over"
 	case j.State == "syncing":
-		c.NotNow = "a copy is running"
+		notNow = "a copy is running"
 	case j.State != "synced" && j.State != "ready":
-		c.NotNow = "the machine is not copied and ready (" + j.State + ")"
+		notNow = "the machine is not copied and ready (" + j.State + ")"
 	case src == nil || !src.online():
-		c.NotNow = "the source is not reporting in"
+		notNow = "the source is not reporting in"
 	case rcv == nil || !rcv.online():
-		c.NotNow = "the new VM is not reporting in"
+		notNow = "the new VM is not reporting in"
 	case j.busy != "":
-		c.NotNow = "busy: " + j.busy
+		notNow = "busy: " + j.busy
 	}
 	// A machine going into an SCP pool: what the start of the cutover asks
 	// SCP is asked here, so that a quota or a network refusal is known
 	// before a person confirms, not after.
 	if j.Target != nil && j.Target.Pool != "" && (j.SCP == nil || j.SCP.State != "done") {
-		c.SCPAsked = true
+		scpAsked = true
 		if err := m.scpCheckBeforeCutover(j); err != nil {
-			c.SCP = scpText(err)
-			if c.NotNow == "" {
-				c.NotNow = "SCP would not take the new VM: " + c.SCP
+			scp = scpText(err)
+			if notNow == "" {
+				notNow = "SCP would not take the new VM: " + scp
 			}
 		}
 	}
+	return notNow, scpAsked, scp
+}
+
+// cutoverCheckOf works it out. m.mu held.
+func (m *Manager) cutoverCheckOf(j *Job) *cutoverCheck {
+	c := &cutoverCheck{Job: j.ID, Steps: []string{}}
+	src := m.Nodes[j.SourceNode]
+	c.NotNow, c.SCPAsked, c.SCP = m.cutoverNotNow(j)
 	c.Can = c.NotNow == ""
 	t := m.recordTrust(j)
 	c.Record = cutoverRecord{Mode: t.Mode, From: t.From, Proven: t.Proven, Kind: t.Kind, Note: t.Note}
@@ -77,6 +96,8 @@ func (m *Manager) cutoverCheckOf(j *Job) *cutoverCheck {
 	c.Short = m.shortCutover(src, j)
 	c.RecordWrong = j.RecordWrong
 	c.Unreadable = j.Unreadable
+	c.Roles, c.RoleHold = m.cutoverRoles(j)
+	c.LiveHold = m.liveHoldOf(j)
 	if need, _ := m.compareFirst(j); need {
 		c.Steps = append(c.Steps, "compare")
 	} else if _, ok := m.catchUpFirst(j); ok {

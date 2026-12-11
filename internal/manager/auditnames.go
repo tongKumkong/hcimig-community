@@ -119,6 +119,10 @@ func auditName(method, path string) (action, target string, ok bool) {
 		if len(p) == 3 {
 			return "wave." + seg(2), seg(1), true
 		}
+	case "app-groups":
+		if len(p) == 3 {
+			return "app-group." + seg(2), seg(1), true
+		}
 	}
 	return "", "", false
 }

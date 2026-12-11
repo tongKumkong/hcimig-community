@@ -15,11 +15,14 @@
 // Neither API offers changed-block tracking, so every pass reads the whole
 // disk; hcimig compares block hashes and sends only blocks that differ.
 //
-// STATUS: UNTESTED against a real Nutanix cluster. Everything here follows
-// the published OpenAPI specifications of Prism v2.0 and v3 and is tested
-// against a fake server shaped from them. Not verified on a real cluster:
-// that an image cloned from a snapshot disk through v2.0 on Prism Element
-// can be downloaded through v3 on the same address; whether the download
+// STATUS: run against one real cluster (AOS 7.3 on Prism Element; the
+// versions really run are platform.TestedVersions, every other version
+// gets "not tested with this version" in the source check). Written from
+// the published OpenAPI specifications of Prism v2.0 and v3 and tested
+// against a fake server shaped from them. The points the specifications
+// leave open: that an image cloned from a snapshot disk through v2.0 on
+// Prism Element can be downloaded through v3 on the same address; whether
+// the download
 // honours Range (both cases are handled); that the image size equals the
 // VM disk size (checked, a mismatch fails); which vmdisk_uuid and
 // snapshot_group_uuid an image clone of a snapshot disk needs; the units of

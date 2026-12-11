@@ -3,6 +3,7 @@ package trace
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -231,6 +232,18 @@ func RedactFields(f map[string]interface{}) map[string]interface{} {
 }
 
 func redactValue(v interface{}) interface{} {
+	// A nil pointer in a field (a *time.Time that was never set) is nil:
+	// calling its String or Error ends the program. The lab, release 144:
+	// the reader that was asked whether a powered-off source runs put its
+	// empty "running since" into a trace line and ended there, every time.
+	if rv := reflect.ValueOf(v); rv.IsValid() {
+		switch rv.Kind() {
+		case reflect.Ptr, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func, reflect.Chan:
+			if rv.IsNil() {
+				return nil
+			}
+		}
+	}
 	switch x := v.(type) {
 	case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
 		return x

@@ -34,10 +34,11 @@ package hyperv
 // deleted, or taken over by another host) and when hcimig is removed from
 // the host; the host check lists those it still keeps.
 //
-// NOT YET SEEN ON A REAL HOST. The WMI classes, methods, argument names and
-// the shape of their answers below come from Microsoft's documentation of
-// the Hyper-V WMI provider (root\virtualization\v2); the tests run against a
-// fake that answers in that shape. See platform.Untested.
+// The WMI classes, methods, argument names and the shape of their answers
+// below come from Microsoft's documentation of the Hyper-V WMI provider
+// (root\virtualization\v2); the tests run against a fake that answers in
+// that shape. Run for real on Windows Server 2022 only
+// (platform.TestedVersions).
 
 import (
 	"context"
@@ -264,6 +265,15 @@ function Wait-HvJob($r, $what){
 // seen on Windows Server 2022); the checkpoint is then taken without the
 // guest (crash-consistent, which the same call was seen to give), and the
 // answer says so with Hyper-V's reason.
+//
+// With the guest's help, the guest's backup service is asked for a backup
+// of the type "copy" (GuestBackupType 2 of the checkpoint settings), the
+// type the Windows agent uses: an application's writer then truncates no
+// log and moves no differential base. Hyper-V before Windows Server 2016
+// has no such setting; there it is not asked and the answer says so
+// (guest_backup empty). A host that refuses the checkpoint with the
+// setting is asked once more without it (copy_refused keeps its reason),
+// before the try without the guest. Not yet run on a real host.
 func scriptRCTCheckpoint(id, name string) string {
 	return prelude + drivesPS + wmiPrelude + psVM(id) + `$w = @()
 $svc = Get-WmiObject -Namespace $ns -Class Msvm_VirtualSystemSnapshotService
@@ -272,12 +282,22 @@ $cs = Get-WmiObject -Namespace $ns -Class Msvm_ComputerSystem -Filter "Name='` +
 $sd = ([wmiclass]('\\.\' + $ns + ':Msvm_VirtualSystemSnapshotSettingData')).CreateInstance()
 $sd.ConsistencyLevel = 1
 $sd.IgnoreNonSnapshottableDisks = $true
+$backup = ''; $copyRefused = ''
+if($sd.PSObject.Properties['GuestBackupType']){ $sd.GuestBackupType = 2; $backup = 'copy' }
 $consistency = 'application'; $refused = ''
+$ok = $true
 $r = $svc.CreateSnapshot($cs, $sd.GetText(1), 32768)
-try { Wait-HvJob $r 'CreateSnapshot' } catch {
-  $refused = [string]$_.Exception.Message
+try { Wait-HvJob $r 'CreateSnapshot' } catch { $ok = $false; $refused = [string]$_.Exception.Message }
+if(-not $ok -and $backup -eq 'copy'){
+  $copyRefused = $refused; $refused = ''
+  $sd.GuestBackupType = 0; $backup = ''
+  $ok = $true
+  $r = $svc.CreateSnapshot($cs, $sd.GetText(1), 32768)
+  try { Wait-HvJob $r 'CreateSnapshot' } catch { $ok = $false; $refused = [string]$_.Exception.Message }
+}
+if(-not $ok){
   $sd.ConsistencyLevel = 2
-  $consistency = 'crash'
+  $consistency = 'crash'; $backup = ''
   $r = $svc.CreateSnapshot($cs, $sd.GetText(1), 32768)
   try { Wait-HvJob $r 'CreateSnapshot' } catch { throw ($refused + '; asked again without the guest''s help: ' + [string]$_.Exception.Message) }
 }
@@ -288,7 +308,7 @@ $snap.ElementName = '` + name + `'
 $m = $vsms.ModifySystemSettings($snap.GetText(1))
 try { Wait-HvJob $m 'ModifySystemSettings' } catch { $w += ('the recovery checkpoint could not be named: ' + [string]$_.Exception.Message) }
 $found = @(Get-Checkpoints $vm | Where-Object { $_.name -eq '` + name + `' })
-Out-Json @{ checkpoint_id=([string]$snap.InstanceID -replace '^Microsoft:',''); checkpoint_type='Recovery'; consistency=$consistency; refused=$refused; warnings=$w; found=$found; drives=@(Get-Drives $vm $true) }
+Out-Json @{ checkpoint_id=([string]$snap.InstanceID -replace '^Microsoft:',''); checkpoint_type='Recovery'; consistency=$consistency; guest_backup=$backup; copy_refused=$copyRefused; refused=$refused; warnings=$w; found=$found; drives=@(Get-Drives $vm $true) }
 `
 }
 
@@ -569,6 +589,12 @@ func (s *Session) convertOwn(ctx context.Context) error {
 	if s.CheckpointID == "" {
 		return s.removeOwn(ctx)
 	}
+	if s.nothing {
+		// Not "copied nothing": also said of a copy stopped after it had
+		// sent data (the lab, release 144: 6 MiB sent).
+		s.tl.Event(trace.Info, "source.refpoint", "this copy did not finish (refused, stopped, paused or failed): its checkpoint is removed, not kept as a reference point; the reference point of the last good copy stays, and the next copy reads what was written since that one", nil)
+		return s.removeOwn(ctx)
+	}
 	if c.dropRequested(s.vm) {
 		s.tl.Event(trace.Info, "source.refpoint", "this VM's reader was detached: the checkpoint is removed, not kept as a reference point", nil)
 		err := s.removeOwn(ctx)
@@ -600,7 +626,7 @@ func (s *Session) convertOwn(ctx context.Context) error {
 		return s.removeOwn(ctx)
 	}
 	// The conversion merges the differencing files like a removal.
-	merged, err := c.waitMergedState(ctx, s.tl, s.vm, s.CheckpointID, s.before, sent)
+	merged, err := c.waitMergedState(ctx, s.tl, s.vm, s.CheckpointID, s.before, s.diffs, sent)
 	if err != nil {
 		s.tl.Event(trace.Warn, "source.refpoint", "reference point made, but the merge could not be followed: "+err.Error(), nil)
 	}

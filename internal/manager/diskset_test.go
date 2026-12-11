@@ -1,0 +1,89 @@
+package manager
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"hcimig/internal/dest"
+	"hcimig/internal/inventory"
+	"hcimig/internal/transfer"
+)
+
+// The first good copy fixes the set of source disks of a job; every later
+// copy is ordered with it; a copy from a reader that does not hold to it
+// and read another set counts as failed; a new VM starts afresh.
+func TestJobHoldsItsCopiesToTheFirstCopysDisks(t *testing.T) {
+	m, _ := collectorManager(t, t.TempDir())
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	src := &Node{ID: "src", Name: "vm", Kind: "agent", LastSeen: time.Now(), Machine: &inventory.Machine{Platform: "vmware"}, wake: make(chan struct{}, 1)}
+	m.Nodes[src.ID] = src
+	j := &Job{ID: "j", Name: "vm", State: "syncing", SourceNode: src.ID, VM: &dest.VM{ID: "1"}, Spec: &dest.VMSpec{Name: "vm"}, Passes: []Pass{{Start: time.Now()}}}
+	m.Jobs[j.ID] = j
+	three := []transfer.DiskRef{{Name: "Hard disk 1", Size: 50 << 30}, {Name: "Hard disk 2", Size: 100 << 30}, {Name: "Hard disk 3", Size: 100 << 30}}
+	m.passDone(j, &transfer.SendResult{Sent: three}, "")
+	if len(j.SrcDisks) != 3 || j.SrcDisks[1].Name != "Hard disk 2" || j.State != "synced" {
+		t.Fatalf("the first good copy fixes the set: %+v %q", j.SrcDisks, j.State)
+	}
+	if !diskNamesHold(src) || diskNamesHold(&Node{Machine: &inventory.Machine{Platform: "linux"}}) {
+		t.Fatal("names are held to for a VMware VM only")
+	}
+	// The same set again: fine, and the record is not replaced.
+	j.State, j.Passes = "syncing", append(j.Passes, Pass{Start: time.Now()})
+	m.passDone(j, &transfer.SendResult{Sent: []transfer.DiskRef{three[2], three[0], three[1]}}, "")
+	if j.State != "synced" || j.SrcDisks[0].Name != "Hard disk 1" {
+		t.Fatalf("the same disks: %q %+v", j.State, j.SrcDisks)
+	}
+	// A reader that did not hold to the order reports a copy of two disks.
+	j.State, j.Passes = "syncing", append(j.Passes, Pass{Start: time.Now()})
+	m.passDone(j, &transfer.SendResult{Sent: []transfer.DiskRef{three[0], three[2]}}, "")
+	lp := j.Passes[len(j.Passes)-1]
+	log := strings.Join(j.Log, "\n")
+	if j.State != "failed" || lp.OK || j.Memo != nil || !strings.Contains(log+j.Detail, transfer.DiskSetChanged) || !strings.Contains(log+j.Detail, "gone: Hard disk 2") || !strings.Contains(log+j.Detail, "do not cut over") {
+		t.Fatalf("a copy of another set of disks is a failed copy: %q ok=%v\n%s\n%s", j.State, lp.OK, j.Detail, log)
+	}
+	if len(j.SrcDisks) != 3 {
+		t.Fatal("the record of the first copy stays")
+	}
+	// An older reader that names no disks: the number and sizes it reports.
+	j2 := &Job{ID: "j2", Name: "old", State: "syncing", SourceNode: src.ID, VM: &dest.VM{ID: "2"}, Spec: &dest.VMSpec{Name: "old"}, Passes: []Pass{{Start: time.Now()}}}
+	m.Jobs[j2.ID] = j2
+	m.passDone(j2, &transfer.SendResult{Disks: []transfer.DiskStats{{Disk: 0, Size: 1 << 30}, {Disk: 1, Size: 2 << 30}}}, "")
+	if len(j2.SrcDisks) != 2 || j2.SrcDisks[1].Size != 2<<30 {
+		t.Fatalf("from an older reader: %+v", j2.SrcDisks)
+	}
+	j2.State, j2.Passes = "syncing", append(j2.Passes, Pass{Start: time.Now()})
+	m.passDone(j2, &transfer.SendResult{Disks: []transfer.DiskStats{{Disk: 0, Size: 1 << 30}}}, "")
+	if j2.State != "failed" || !strings.Contains(strings.Join(j2.Log, "\n")+j2.Detail, "there were 2, there are 1 now") {
+		t.Fatalf("one disk fewer from an older reader: %q %s", j2.State, j2.Detail)
+	}
+}
+
+// H3: a Hyper-V VM is held to its disks' places and identities. A set kept
+// before identities were reported takes them from the next good copy.
+func TestHyperVDiskIdentityHeld(t *testing.T) {
+	m, _ := collectorManager(t, t.TempDir())
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	src := &Node{ID: "hv", Name: "vm", Kind: "agent", LastSeen: time.Now(), Machine: &inventory.Machine{Platform: "hyperv"}, wake: make(chan struct{}, 1)}
+	m.Nodes[src.ID] = src
+	if !diskNamesHold(src) {
+		t.Fatal("a Hyper-V VM's disk names are its controller places: held to")
+	}
+	j := &Job{ID: "j", Name: "vm", State: "syncing", SourceNode: src.ID, VM: &dest.VM{ID: "1"}, Spec: &dest.VMSpec{Name: "vm"}, Passes: []Pass{{Start: time.Now()}}}
+	m.Jobs[j.ID] = j
+	m.passDone(j, &transfer.SendResult{Sent: []transfer.DiskRef{{Name: "Hard disk SCSI 0:0", Size: 40 << 30}, {Name: "Hard disk SCSI 0:1", Size: 8 << 30}}}, "")
+	next := func(ids ...string) {
+		j.State, j.Passes = "syncing", append(j.Passes, Pass{Start: time.Now()})
+		m.passDone(j, &transfer.SendResult{Sent: []transfer.DiskRef{{Name: "Hard disk SCSI 0:0", Size: 40 << 30, ID: ids[0]}, {Name: "Hard disk SCSI 0:1", Size: 8 << 30, ID: ids[1]}}}, "")
+	}
+	next("disk id a", "disk id b")
+	if j.State != "synced" || j.SrcDisks[1].ID != "disk id b" {
+		t.Fatalf("identities taken from a good copy of the same disks: %q %+v", j.State, j.SrcDisks)
+	}
+	next("disk id a", "disk id c")
+	if j.State != "failed" || !strings.Contains(j.Detail+strings.Join(j.Log, "\n"), "another disk in the same place: Hard disk SCSI 0:1 was disk id b, is disk id c now") {
+		t.Fatalf("another VHDX at SCSI 0:1: %q %s", j.State, j.Detail)
+	}
+}

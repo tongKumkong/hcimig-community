@@ -88,6 +88,7 @@ func (m *Manager) networkFirstStart(j *Job, said string) {
 			break
 		}
 	}
+	m.checkCardsSaid(j, said) // the row "cards" of the check after the cutover
 	if ok {
 		j.logStep(trace.Info, "network.first-start", trace.PhOK, "fixed IP settings: the new system reports from its first start: "+said, trace.F{"said": said})
 		return

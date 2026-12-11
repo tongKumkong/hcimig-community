@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/spaceguard"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
@@ -28,6 +30,11 @@ type Options struct {
 	// Trace receives the steps and PowerShell calls of this pass (nil: the
 	// client's logger).
 	Trace *trace.Logger
+	// Space: the free space kept on the volumes the checkpoint of a
+	// running VM grows on (space.go); nil: no look. Final: the copy is the
+	// final one of a cutover (the refusal says so).
+	Space *spaceguard.Config
+	Final bool
 }
 
 // Session is one opened VM: disks ready to read and, for a running VM, the
@@ -53,17 +60,28 @@ type Session struct {
 	// Notes about how the VM was read (also in Machine.Notes).
 	Notes []string
 
-	c        *Client
-	tl       *trace.Logger
-	vm       string
-	vmName   string
-	job      string
-	taken    bool              // Checkpoint-VM was sent (even if its answer was lost)
-	before   map[string]string // slot -> disk path before the checkpoint
+	c      *Client
+	tl     *trace.Logger
+	vm     string
+	vmName string
+	job    string
+	taken  bool              // Checkpoint-VM was sent (even if its answer was lost)
+	before map[string]string // slot -> disk path before the checkpoint
+	diffs  map[string]string // slot -> the differencing file the checkpoint gave the disk
+	// nothing: the pass copied nothing (refused, stopped, failed): its
+	// checkpoint is removed, not kept as a reference point (NothingCopied).
+	nothing  bool
 	disks    []*Disk
 	opened   time.Time
 	once     sync.Once
 	closeErr error
+	// closed: Close has begun (space.go: nothing is watched any more).
+	closed      int32
+	spaceBefore []spaceguard.Store
+	// backup: the answer of a checkpoint taken with the guest's help; what
+	// it means in the guest is said once its disks show which system it
+	// runs (guestBackupNote).
+	backup *psCheckpointResult
 }
 
 var unsafeJob = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
@@ -110,7 +128,7 @@ func (c *Client) Open(ctx context.Context, id string, o Options) (_ *Session, er
 		case strings.HasPrefix(cp.Name, prefix):
 			tl.Event(trace.Info, "source.snapshot-remove", fmt.Sprintf("removing leftover checkpoint %q of VM %q from an interrupted run", cp.Name, v.Name),
 				trace.F{"checkpoint": cp.Name, "checkpoint_id": cp.ID, "vm": v.Name})
-			if err := c.removeCheckpoint(context.Background(), tl, id, cp.ID, nil); err != nil {
+			if err := c.removeCheckpoint(context.Background(), tl, id, cp.ID, nil, nil); err != nil {
 				return nil, fmt.Errorf("hyperv: removing leftover checkpoint %q of %q: %w", cp.Name, v.Name, err)
 			}
 		case strings.HasPrefix(cp.Name, CheckpointPrefix):
@@ -152,6 +170,19 @@ func (c *Client) Open(ctx context.Context, id string, o Options) (_ *Session, er
 		}
 		if !s.Running {
 			s.note(fmt.Sprintf("VM is %s: read through a recovery checkpoint all the same, so that Hyper-V can say what is written before the next copy", strings.ToLower(v.State)))
+		}
+		if o.Space != nil && s.Running {
+			// A checkpoint of a running VM grows on the volumes of its
+			// disks: none is taken on a volume that is short of room.
+			stores, serr := c.volumes(pathsOf(paths))
+			if serr != nil {
+				s.note("the free space of the volumes of the VM's disks could not be read (" + serr.Error() + "): this copy runs without hcimig's look at it")
+			} else if low := spaceguard.CheckBefore(*o.Space, v.Name, stores); low != nil {
+				low.Final, low.SnapWord = o.Final, "checkpoint"
+				return nil, low
+			} else {
+				s.spaceBefore = stores
+			}
 		}
 		s.before = paths
 		if paths, err = s.checkpoint(ctx, v, prefix, read); err != nil {
@@ -199,6 +230,9 @@ func (c *Client) Open(ctx context.Context, id string, o Options) (_ *Session, er
 		d := byPath[di.Path]
 		d.info = di
 		s.Disks = append(s.Disks, d)
+	}
+	if s.backup != nil {
+		s.note(guestBackupNote(*s.backup, s.guestSystem()))
 	}
 	m.Notes = append(m.Notes, s.Notes...)
 	return s, nil
@@ -255,6 +289,7 @@ func (s *Session) checkpoint(ctx context.Context, v *psVMInfo, prefix string, re
 			break
 		}
 		s.note(fmt.Sprintf("recovery checkpoint %q (the kind backup products take; the guest is asked to flush its disks where its integration services allow it); after the copy it is kept as a reference point, so the next copy reads only what was written", s.CheckpointName))
+		s.backup = &r
 	case "production", "productiononly":
 		s.Consistency = "application"
 		s.note(fmt.Sprintf("production checkpoint %q (the guest flushed its disks through its integration services)", s.CheckpointName))
@@ -279,6 +314,8 @@ func (s *Session) checkpoint(ctx context.Context, v *psVMInfo, prefix string, re
 	// chain: per slot the file that holds the disk as it was at the
 	// checkpoint (the parent of the differencing file the disk got).
 	// moved: Hyper-V's two accounts of it do not agree (yet).
+	diffs := map[string]string{}
+	s.diffs = diffs
 	chain := func(drives []psDrive, cp *psCheckpoint) (out map[string]string, moved string, err error) {
 		now := map[string]psDrive{}
 		for _, d := range drives {
@@ -304,6 +341,7 @@ func (s *Session) checkpoint(ctx context.Context, v *psVMInfo, prefix string, re
 				moved = fmt.Sprintf("disk %s of %q: the checkpoint holds %s but the parent of the new file is %s", slot, v.Name, want, d.Parent)
 			}
 			out[slot] = d.Parent
+			diffs[slot] = d.Path
 		}
 		return out, moved, nil
 	}
@@ -359,6 +397,7 @@ var chainWait = 2 * time.Minute
 // its id) waiting for Hyper-V to merge it; for a VM that was off it checks
 // that the VM is still off. It is idempotent.
 func (s *Session) Close() error {
+	atomic.StoreInt32(&s.closed, 1)
 	s.once.Do(func() {
 		var reads, bytes int64
 		for _, d := range s.disks {
@@ -416,7 +455,7 @@ func (s *Session) removeOwn(ctx context.Context) error {
 		if attempt > 0 {
 			time.Sleep(s.c.cfg.PollEvery)
 		}
-		if last = s.c.removeCheckpoint(ctx, s.tl, s.vm, id, s.before); last == nil {
+		if last = s.c.removeCheckpoint(ctx, s.tl, s.vm, id, s.before, s.diffs); last == nil {
 			return nil
 		}
 	}
@@ -427,7 +466,7 @@ func (s *Session) removeOwn(ctx context.Context) error {
 // the checkpoint is no longer listed and, when before is given, each of
 // those slots is back on its earlier file. A merge that takes longer than
 // MergeTimeout is left to Hyper-V with a warning.
-func (c *Client) removeCheckpoint(ctx context.Context, tl *trace.Logger, vm, cpID string, before map[string]string) error {
+func (c *Client) removeCheckpoint(ctx context.Context, tl *trace.Logger, vm, cpID string, before, diffs map[string]string) error {
 	if !IsGUID(cpID) {
 		return fmt.Errorf("hyperv: %q is not a checkpoint id", cpID)
 	}
@@ -440,13 +479,13 @@ func (c *Client) removeCheckpoint(ctx context.Context, tl *trace.Logger, vm, cpI
 		tl.Event(trace.Info, "source.snapshot-remove", "checkpoint "+cpID+" is already gone", nil)
 		return nil
 	}
-	return c.waitMerged(ctx, tl, vm, cpID, before, sent)
+	return c.waitMerged(ctx, tl, vm, cpID, before, diffs, sent)
 }
 
 // waitMerged waits until checkpoint cpID is no longer listed and its
 // differencing files are merged (see removeCheckpoint).
-func (c *Client) waitMerged(ctx context.Context, tl *trace.Logger, vm, cpID string, before map[string]string, sent time.Time) error {
-	_, err := c.waitMergedState(ctx, tl, vm, cpID, before, sent)
+func (c *Client) waitMerged(ctx context.Context, tl *trace.Logger, vm, cpID string, before, diffs map[string]string, sent time.Time) error {
+	_, err := c.waitMergedState(ctx, tl, vm, cpID, before, diffs, sent)
 	return err
 }
 
@@ -484,13 +523,33 @@ type psMergeFailed struct {
 // says it failed (both said in the record; neither is an error of the copy:
 // the machine runs on, on its differencing file, and Hyper-V merges at the
 // next checkpoint operation, which the next copy is).
-func (c *Client) waitMergedState(ctx context.Context, tl *trace.Logger, vm, cpID string, before map[string]string, sent time.Time) (bool, error) {
+//
+// Only the disks still attached to the VM are waited for. A disk that was
+// taken out of the VM while the checkpoint held it never comes back to its
+// slot, and Hyper-V does not merge its differencing file (diffs names it):
+// the lab, 2026-12-11, waited here for half an hour, the next copy was
+// answered only "still busy", and the file stayed on the host. Such a disk
+// is named in the record with the file left; hcimig deletes no file of a
+// disk it no longer sees attached.
+func (c *Client) waitMergedState(ctx context.Context, tl *trace.Logger, vm, cpID string, before, diffs map[string]string, sent time.Time) (bool, error) {
 	start := time.Now()
 	if sent.IsZero() || sent.After(start) {
 		sent = start
 	}
 	deadline := start.Add(c.cfg.MergeTimeout)
 	nextAsk := start.Add(mergeAskAfter)
+	told := map[string]bool{}
+	// The disks that left the VM are said when the wait is over, with
+	// whether their differencing file is still on the host: Hyper-V may
+	// merge it when the disk is taken out (the lab, 2026-12-11: the record
+	// named a file Hyper-V had merged at the detach).
+	var gone []string
+	defer func() {
+		sort.Strings(gone)
+		for _, slot := range gone {
+			c.sayGone(ctx, tl, slot, before[slot], diffs[slot], cpID)
+		}
+	}()
 	for {
 		st, err := c.status(ctx, tl, vm)
 		if err == nil {
@@ -505,6 +564,13 @@ func (c *Client) waitMergedState(ctx context.Context, tl *trace.Logger, vm, cpID
 					now[d.slot()] = d.Path
 				}
 				for slot, p := range before {
+					if now[slot] == "" {
+						if !told[slot] {
+							told[slot] = true
+							gone = append(gone, slot)
+						}
+						continue
+					}
 					// Back on its earlier file, or on a file that is no
 					// differencing file at all: Hyper-V merged further
 					// than this checkpoint (an older file a failed merge
@@ -588,3 +654,116 @@ func isDiffFile(p string) bool {
 	l := strings.ToLower(p)
 	return strings.HasSuffix(l, ".avhdx") || strings.HasSuffix(l, ".avhd")
 }
+
+// guestSystem: "windows" or "linux" by the file systems on the VM's disks
+// as the checkpoint holds them, the boot disk first; "" when they do not
+// say. Hyper-V does not report the guest's system reliably, and the reader
+// has no other word for it.
+func (s *Session) guestSystem() string {
+	for _, sd := range s.Disks {
+		d, ok := sd.(*Disk)
+		if !ok {
+			continue
+		}
+		if sys := inventory.ProbeSystem(d.vd, d.info.SectorSize); sys != "" {
+			return sys
+		}
+	}
+	return ""
+}
+
+// guestBackupNote says what kind of backup the guest's backup service was
+// asked for when a recovery checkpoint was taken with its help, and what
+// that means in the guest (system: "windows", "linux", "" not known). A
+// Windows guest takes the checkpoint as a backup of its own: its
+// applications' writers see one, and Active Directory notes a backup time
+// (event 1917). A Linux guest's backup daemon (hv_vss_daemon) only freezes
+// its file systems for it (the lab, 2026-12-11: a Debian guest was given
+// the Windows text at every copy).
+func guestBackupNote(r psCheckpointResult, system string) string {
+	if system == "linux" {
+		return "the guest's backup daemon (hv_vss_daemon) froze its file systems for the checkpoint and let them go on; nothing in a Linux guest records it as a backup"
+	}
+	if system != "windows" {
+		what := "the guest's backup service was asked for a backup of the type copy, and the host took it"
+		switch {
+		case r.CopyRefused != "":
+			what = "Hyper-V refused a backup of the type copy in the guest (" + psError(r.CopyRefused) + "); the guest's own backup type was used"
+		case r.GuestBackupType != "copy":
+			what = "this Hyper-V has no setting for the guest's backup type (Windows Server 2016 and later have it); the guest's backup service chose its own"
+		}
+		return what + "; a Windows guest's applications take it for a backup (Active Directory and SQL Server record one), a Linux guest's file systems are only frozen for it"
+	}
+	const inside = "; inside a Windows guest the applications take it for a backup: Active Directory records a backup at each copy (event 1917; repadmin /showbackup shows the copy's time), so a migration copy resets its warning about a directory without a backup, and SQL Server adds a row to its backup history"
+	switch {
+	case r.GuestBackupType == "copy":
+		// Run on the lab (2026-12-11): the host took the type copy; SQL
+		// Server's rows were copy-only, and Active Directory still noted a
+		// backup at every copy. Said as it is, not as avoided.
+		return "the guest's backup service was asked for a backup of the type copy, and the host took it: SQL Server records the copy as copy-only (no log truncated, no differential base moved); " +
+			"Active Directory records a backup all the same (event 1917; repadmin /showbackup shows this copy's time), so every migration copy on this route resets its warning about a directory without a backup: keep your own backups of a domain controller going"
+	case r.CopyRefused != "":
+		return "Hyper-V refused a backup of the type copy in the guest (" + psError(r.CopyRefused) + "); the checkpoint was taken with the guest's own backup type, which may truncate application logs (SQL Server, Exchange)" + inside
+	default:
+		return "this Hyper-V has no setting for the guest's backup type (Windows Server 2016 and later have it); the guest's backup service chose its own" + inside
+	}
+}
+
+// scriptFilesExist: for each path, "yes" when the file is there.
+func scriptFilesExist(paths []string) string {
+	return prelude + `$p = @(` + psStrings(paths) + `)
+Out-Json @{ exists = @($p | ForEach-Object { if(Test-Path -LiteralPath $_ -PathType Leaf){ 'yes' } else { 'no' } }) }
+`
+}
+
+type psFilesExist struct {
+	Exists list[string] `json:"exists"`
+}
+
+// sayGone says what became of a disk that left the VM while checkpoint
+// cpID held it: its differencing file left on the host, or merged by
+// Hyper-V when the disk was taken out (looked at, not assumed).
+func (c *Client) sayGone(ctx context.Context, tl *trace.Logger, slot, file, diff, cpID string) {
+	f := trace.F{"slot": slot, "left": diff, "checkpoint": cpID}
+	if diff != "" {
+		var fe psFilesExist
+		err := c.run(ctx, tl, "files-exist", scriptFilesExist([]string{diff}), &fe)
+		switch {
+		case err == nil && len(fe.Exists) == 1 && fe.Exists[0] == "no":
+			f["left"], f["merged"] = "", true
+			tl.Event(trace.Info, "source.snapshot-remove", goneMergedText(slot, file, diff, cpID), f)
+			return
+		case err == nil && len(fe.Exists) == 1 && fe.Exists[0] == "yes":
+			f["seen"] = true
+		default:
+			f["seen"] = false // could not look: said as left, the safe word
+		}
+	}
+	tl.Event(trace.Warn, "source.snapshot-remove", goneDiskText(slot, file, diff, cpID), f)
+}
+
+// goneMergedText: a disk left the VM while a checkpoint held it, and Hyper-V
+// merged its differencing file at that moment: nothing is left of it.
+func goneMergedText(slot, file, diff, cpID string) string {
+	return fmt.Sprintf("disk %s (%s) is no longer attached to the VM: it was taken out while checkpoint %s held it. Its differencing file %s is not on the host any more: merged by Hyper-V when the disk was taken out, so nothing of it is left to delete. The other disks are merged as usual",
+		slot, file, cpID, diff)
+}
+
+// goneDiskText: a disk left the VM while a checkpoint of hcimig held it.
+func goneDiskText(slot, file, diff, cpID string) string {
+	left := diff
+	if left == "" {
+		left = "the differencing file (.avhdx) of " + file
+	}
+	return fmt.Sprintf("disk %s (%s) is no longer attached to the VM: it was taken out while checkpoint %s held it, so Hyper-V does not merge its differencing file back. Left on the host: %s; it belongs to a disk no longer attached; delete it when you are sure (it holds what was written to that disk after the checkpoint; hcimig does not delete a file of a disk it no longer sees attached). The other disks are merged as usual",
+		slot, file, cpID, left)
+}
+
+// NothingCopied tells the session that its pass copied nothing (refused,
+// stopped, failed): Close removes its checkpoint instead of keeping it as a
+// reference point. A pass whose data did not reach the new VM must not
+// become the point the next copy reads from, and with at most two points
+// kept per job, refused tries pushed out the last good copy's (the lab,
+// 2026-12-11: the next copy compared 48 GiB in full). The last good
+// copy's point stays, and the next copy reads what was written since it.
+func (s *Session) NothingCopied() { s.nothing = true }

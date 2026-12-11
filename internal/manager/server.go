@@ -128,9 +128,13 @@ func (m *Manager) Handler() http.Handler {
 	mux.HandleFunc("/api/mappings", m.admin(m.hMappings))
 	mux.HandleFunc("/api/waves", m.admin(m.hWaves))
 	mux.HandleFunc("/api/waves/", m.admin(m.hWaves))
+	mux.HandleFunc("/api/app-groups", m.admin(m.hAppGroups))
+	mux.HandleFunc("/api/app-groups/", m.admin(m.hAppGroups))
 	mux.HandleFunc("/api/mappings/resolve", m.admin(m.hResolve))
 	mux.HandleFunc("/api/jobs/batch", m.admin(m.hBatch))
 	mux.HandleFunc("/api/jobs/batch/", m.admin(m.hBatch))
+	mux.HandleFunc("/api/plans", m.admin(m.hPlans))
+	mux.HandleFunc("/api/plans/", m.admin(m.hPlans))
 	mux.HandleFunc("/api/summary", m.admin(m.hSummary))
 	mux.HandleFunc("/api/options", m.admin(m.hOptions))
 	mux.HandleFunc("/api/wan/codes", m.admin(m.hWANCodes))
@@ -149,6 +153,10 @@ func (m *Manager) Handler() http.Handler {
 	mux.HandleFunc("/api/bundle", m.admin(m.hManagerBundle))
 	mux.HandleFunc("/api/migration-report", m.admin(m.hMigrationReport))
 	mux.HandleFunc("/api/report-settings", m.admin(m.hReportSettings))
+	mux.HandleFunc("/api/notifications", m.admin(m.hNotifications))
+	mux.HandleFunc("/api/notifications/", m.admin(m.hNotifications))
+	mux.HandleFunc("/api/hooks", m.admin(m.hHooks))
+	mux.HandleFunc("/api/hooks/", m.admin(m.hHooks))
 	return withNow(mux)
 }
 
@@ -486,7 +494,14 @@ func (m *Manager) hJobs(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err)
 		return
 	}
-	nj, err := m.CreateJob(&Job{Name: j.Name, SourceNode: j.SourceNode, Disks: j.Disks, RaidAsIs: j.RaidAsIs, Destination: j.Destination, Params: j.Params,
+	if err := m.groupArgAllowed(acctOf(r), j.AppGroup); err != nil {
+		fail(w, 403, err)
+		return
+	}
+	// A source read through its platform: its reader looks at the VM now,
+	// so that the job has every disk added since its last look.
+	seen := m.freshLook(j.SourceNode)
+	nj, err := m.CreateJob(&Job{Name: j.Name, AppGroup: j.AppGroup, AppTier: j.AppTier, SourceNode: j.SourceNode, Disks: j.Disks, RaidAsIs: j.RaidAsIs, Destination: j.Destination, Params: j.Params,
 		Path: j.Path, IntervalMin: j.IntervalMin, KeepMAC: j.KeepMAC, Freeze: j.Freeze, ShutdownSrc: j.ShutdownSrc, SourceAfter: j.SourceAfter, StartDest: j.StartDest,
 		LimitMbps: j.LimitMbps, NoCompress: j.NoCompress, KeepAgent: j.KeepAgent, AutoStart: j.AutoStart, Target: j.Target, Wave: j.Wave,
 		acct: acctOf(r), Account: actorAccount(r), zone: reqZone(r)})
@@ -494,6 +509,14 @@ func (m *Manager) hJobs(w http.ResponseWriter, r *http.Request) {
 		m.auditResult(r, "job.create", j.SourceNode, err.Error(), trace.F{"destination": j.Destination})
 		fail(w, 400, err)
 		return
+	}
+	if seen != "" {
+		m.mu.Lock()
+		if m.Jobs[nj.ID] == nj {
+			nj.logStep(trace.Info, "inventory", "", seen, trace.F{"node_id": nj.SourceNode})
+			m.save()
+		}
+		m.mu.Unlock()
 	}
 	m.audit(r, "job.create", nj.ID, trace.F{"source_node": nj.SourceNode, "destination": nj.Destination, "name": nj.Name, "target": nj.Target, "wave": nj.Wave})
 	m.Flush() // a person's order is on disk before it is confirmed
@@ -552,6 +575,10 @@ func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
 			if j.State == "failed" {
 				fs = j.FailedStep
 			}
+			var ho *Handoff
+			if r.URL.Query().Get("handoff") == "1" {
+				ho = m.handoffOf(j)
+			}
 			b = lockedJSON(struct {
 				*Job
 				Token      string           `json:"token,omitempty"`
@@ -563,7 +590,12 @@ func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
 				// Nodes: the job's source and new VM as GET /api/nodes
 				// lists them, so the machine page needs no other call.
 				Nodes []jobNodeRow `json:"nodes"`
-			}{Job: j, FailedStep: fs, Adapting: m.adapting(j), Forecast: m.forecastFor(j), Log: m.fullLog(j), passSummary: summarizePasses(j), Nodes: m.jobNodes(j)})
+				// Handoff: the hand-off record (handoff.go), when the call
+				// asks for it (?handoff=1). Only here: no list and no state
+				// answer carries it, and the console's own calls for a job
+				// (Today reads a few at sign-in) stay as small as they were.
+				Handoff *Handoff `json:"handoff,omitempty"`
+			}{Job: j, FailedStep: fs, Adapting: m.adapting(j), Forecast: m.forecastFor(j), Log: m.fullLog(j), passSummary: summarizePasses(j), Nodes: m.jobNodes(j), Handoff: ho})
 		}
 		m.mu.Unlock()
 		if j == nil {
@@ -600,6 +632,12 @@ func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, fmt.Errorf("your account %s may not use wave %s", a.Name, r.URL.Query().Get("arg"))) // as /api/machines/act
 		return
 	}
+	if parts[1] == "set-app-group" {
+		if err := m.groupArgAllowed(acctOf(r), r.URL.Query().Get("arg")); err != nil {
+			fail(w, 403, err)
+			return
+		}
+	}
 	if a := acctOf(r); a != nil && a.Role != RoleAdmin && parts[1] == "bind" {
 		// A new VM of a machine outside the account's scope is not named
 		// to it (Action's refusal would say whose it is).
@@ -615,7 +653,14 @@ func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	err := m.Action(parts[0], parts[1], r.URL.Query().Get("arg"))
+	arg := r.URL.Query().Get("arg")
+	if parts[1] == "settings" {
+		arg = settingsBy(arg, whoOf(r)) // recorded with the choices that say who made them
+	}
+	err := m.Action(parts[0], parts[1], arg)
+	if err == nil {
+		m.noteCutoverBy(parts[0], parts[1], r.URL.Query().Get("arg"), whoOf(r)) // for the hand-off record
+	}
 	m.Flush() // a person's order (and what it changed) is on disk before the answer
 	res := ""
 	if err != nil {

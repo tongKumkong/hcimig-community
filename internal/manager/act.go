@@ -20,13 +20,15 @@ var actActions = map[string]string{
 	"pause":        "pause",
 	"resume":       "resume",
 	"remove":       "delete",
-	"set-wave":     "set-wave",     // arg: the wave, or "" to take the machine out
-	"handover":     "handover",     // SCP: hand over again (scpjob.go)
-	"start-anyway": "start-anyway", // SCP: start a VM whose hand-over failed where it is
-	"set-target":   "set-target",   // arg: the target as JSON (jobtarget.go)
-	"verify":       "verify",       // the copy that compares everything (re-reads the new VM's disks)
-	"settings":     "settings",     // arg: what changes as JSON (jobsettings.go)
-	"apply-rules":  "apply-rules",  // place it again by the mapping rules as they are now (jobtarget.go)
+	"set-wave":     "set-wave", // arg: the wave, or "" to take the machine out
+	// arg: "<application group>" or "<group>:<tier>"; "" takes the machine out (appgroup.go)
+	"set-app-group": "set-app-group",
+	"handover":      "handover",     // SCP: hand over again (scpjob.go)
+	"start-anyway":  "start-anyway", // SCP: start a VM whose hand-over failed where it is
+	"set-target":    "set-target",   // arg: the target as JSON (jobtarget.go)
+	"verify":        "verify",       // the copy that compares everything (re-reads the new VM's disks)
+	"settings":      "settings",     // arg: what changes as JSON (jobsettings.go)
+	"apply-rules":   "apply-rules",  // place it again by the mapping rules as they are now (jobtarget.go)
 }
 
 // ActReq is the body of POST /api/machines/act.
@@ -126,6 +128,11 @@ func (m *Manager) act(r *http.Request, req ActReq) (*ActResult, int, error) {
 	if a != nil && a.Role != RoleAdmin && req.Action == "set-wave" && req.Arg != "" && !listHas(a.Scope.Waves, string(req.Arg)) {
 		return nil, 403, fmt.Errorf("your account %s may not use wave %s", a.Name, req.Arg)
 	}
+	if req.Action == "set-app-group" {
+		if err := m.groupArgAllowed(a, string(req.Arg)); err != nil {
+			return nil, 403, err
+		}
+	}
 	set := m.scopedSet(m.machines(), a)
 	if req.Filter != nil {
 		if req.Expect == nil {
@@ -193,9 +200,16 @@ func (m *Manager) act(r *http.Request, req ActReq) (*ActResult, int, error) {
 				}
 				break
 			}
-			err = m.Action(row.ID, action, string(req.Arg))
+			arg := string(req.Arg)
+			if action == "settings" {
+				arg = settingsBy(arg, whoOf(r))
+			}
+			err = m.Action(row.ID, action, arg)
 		default:
 			err = m.Action(row.ID, action, string(req.Arg))
+		}
+		if err == nil {
+			m.noteCutoverBy(row.ID, action, string(req.Arg), whoOf(r)) // for the hand-off record
 		}
 		why := ""
 		if err != nil {

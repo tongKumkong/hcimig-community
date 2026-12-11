@@ -8,7 +8,7 @@ const assert = require('assert');
 const { makeWindow, mkEvent } = require('./fakedom');
 
 const WEB = path.join(__dirname, '..', 'web');
-const FILES = ['i18n.js', 'core.js', 'demo.js', 'demoapi.js', 'demoscp.js', 'demoops.js', 'ui.js', 'trail.js', 'check.js', 'hcisrc.js', 'fleet.js', 'scp.js', 'waves.js', 'acct.js', 'house.js', 'app.js'];
+const FILES = ['i18n.js', 'core.js', 'demo.js', 'demoapi.js', 'demoscp.js', 'demoops.js', 'demoplan.js', 'ui.js', 'trail.js', 'check.js', 'hcisrc.js', 'fleet.js', 'scp.js', 'waves.js', 'groups.js', 'acct.js', 'house.js', 'notify.js', 'plan.js', 'app.js'];
 const SRC = {};
 FILES.forEach((f) => { SRC[f] = fs.readFileSync(path.join(WEB, f), 'utf8'); });
 
@@ -48,6 +48,31 @@ function stateWith(jobs, extraNodes) {
   const HC = P.HC, C = HC.core;
 
   // -------------------------------------------------------- stage rules
+  // K3 (the lab, release 142): the manager's record keeps UTC; the console
+  // says every time of its text in the browser's zone, in every form the
+  // manager writes, and leaves quoted words of a guest or a platform alone.
+  await test('manager text says its times in the browser zone', () => {
+    const x = Date.UTC(2026, 11, 11, 0, 4, 5), d = new Date(x), p = (n) => String(n).padStart(2, '0');
+    const hm = p(d.getHours()) + ':' + p(d.getMinutes()), ymd = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+    const z = C.zone(x) ? ' ' + C.zone(x) : '';
+    const L = (s) => C.localTimes(s, x);
+    assert.strictEqual(L('trying again at 00:04 UTC (1 of 5)'), 'trying again at ' + hm + z + ' (1 of 5)');
+    assert.strictEqual(L('moment 00:04:05.7 UTC'), 'moment ' + hm + ':05.7' + z);
+    assert.strictEqual(L('start the new VM at 2026-12-11 00:04 UTC'), 'start the new VM at ' + ymd + ' ' + hm + z);
+    assert.strictEqual(L('2026-12-11 00:04:05Z an admin: give up'), ymd + ' ' + hm + ':05' + z + ' an admin: give up');
+    assert.strictEqual(L('chosen by admin on 2026-12-11 00:04Z'), 'chosen by admin on ' + ymd + ' ' + hm + z);
+    assert.strictEqual(L('copy of 2026-12-11T07:04:05+07:00'), 'copy of ' + ymd + ' ' + hm + ':05' + z);
+    assert.strictEqual(L('retrying since 07:04 UTC+07:00'), 'retrying since ' + hm + z);
+    assert.strictEqual(L('planned for 2026-12-11 05:34 +0530'), 'planned for ' + ymd + ' ' + hm + z);
+    ['the platform said "failed at 2026-12-11T00:04:05Z"', 'event 2026-12-11T00:04:05.123Z', 'since 07:04 Asia/Bangkok (UTC+07:00)', 'from 21:19:31 to 21:20:28', 'window 12:00-13:00']
+      .forEach((s) => assert.strictEqual(L(s), s));
+    const win = makeWindow('https://manager.test:8443/#/');
+    load(win, ['i18n.js', 'core.js', 'ui.js']);
+    const e = win.HC.ui.el('p', { class: 'small server-text' }, 'paused from 2026-12-11 00:04:05 UTC');
+    assert.strictEqual(e.textContent, 'paused from ' + ymd + ' ' + hm + ':05' + z, 'server text');
+    assert.strictEqual(win.HC.ui.el('p', { class: 'small' }, '00:04 UTC').textContent, '00:04 UTC', 'other text is not touched');
+  });
+
   await test('every job state maps to the right step', () => {
     const cases = [
       ['new', {}, 1], ['provisioned', { vm: {} }, 1], ['ready', { vm: {}, receiver: 'r' }, 2],
@@ -228,7 +253,7 @@ function stateWith(jobs, extraNodes) {
   await test('every translation key used in the code exists', () => {
     const { en } = HC.i18n.dicts;
     const used = new Set();
-    ['app.js', 'ui.js', 'core.js', 'trail.js', 'check.js', 'hcisrc.js', 'fleet.js', 'scp.js', 'waves.js', 'acct.js', 'house.js'].forEach((f) => {
+    ['app.js', 'ui.js', 'core.js', 'trail.js', 'check.js', 'hcisrc.js', 'fleet.js', 'scp.js', 'waves.js', 'groups.js', 'acct.js', 'house.js', 'notify.js', 'plan.js'].forEach((f) => {
       const re = /(?:\bt|\btn|HC\.t|HC\.tn|\btf|U\.tf|HC\.parts|label:)\s*\(?\s*'([a-z][\w.-]*\.[\w.-]+)'/g;
       let m;
       while ((m = re.exec(SRC[f]))) used.add(m[1]);
@@ -383,7 +408,7 @@ function stateWith(jobs, extraNodes) {
     // the groups that wait, each a way into the list.
     const S = A.summary;
     const rows = main.querySelector('.queue-list').querySelectorAll('[data-cause-row]');
-    assert.strictEqual(rows.length, Math.min(8, S.problems.length), 'one row a cause');
+    assert.strictEqual(rows.length, S.problems.length, 'one row a cause (those past the eighth behind a fold)');
     assert.ok(rows.every((r) => r.querySelector('a.needs-link') && /cause=/.test(r.querySelector('a.needs-link').getAttribute('href'))), 'each cause opens the list filtered on it');
     assert.ok(main.querySelector('[data-group-link="ready"]'), 'ready ones: a link with the count');
     const groups = main.querySelectorAll('[data-group]').map((g) => g.getAttribute('data-group'));
@@ -432,14 +457,14 @@ function stateWith(jobs, extraNodes) {
     const A = win.HC.app, I = win.HC.appInternals;
     const pick = (name) => A.M.jobs.filter((x) => x.name === name)[0];
     const dialogText = () => win.document.body.querySelector('dialog').textContent;
-    // erp-db01: quiesce, keep MAC, shut source down, start VM
+    // erp-db01 (a Windows agent): no pause of writes is claimed, the final copy reads a shadow copy set; keep MAC, shut source down, start VM
     let it = pick('erp-db01');
     let p = I.perform(it, it.actions[0]);
     await win.timers.advance(10);
     let d = win.document.body.querySelector('dialog');
     assert.ok(d && d.open, 'dialog open');
-    assert.ok(/Writes on the source pause during the final copy/.test(dialogText()) && /Then the SOURCE is shut down/.test(dialogText()) && /from its own disk/.test(dialogText()) && /MAC addresses/.test(dialogText()));
-    const input = d.querySelectorAll('input').filter((i) => i.getAttribute('type') !== 'radio')[0];
+    assert.ok(!/Writes on the source pause/.test(dialogText()) && /reads one shadow copy of all its volumes/.test(dialogText()) && /Then the SOURCE is shut down/.test(dialogText()) && /from its own disk/.test(dialogText()) && /MAC addresses/.test(dialogText()));
+    const input = d.querySelectorAll('input').filter((i) => i.getAttribute('type') !== 'radio' && i.getAttribute('data-key') !== 'cut-stop-services')[0];
     const ok = d.querySelectorAll('button').filter((b) => /Cut over now/.test(b.textContent))[0];
     assert.ok(ok.disabled, 'disabled before typing');
     input.value = 'erp-db0'; input.dispatchEvent(mkEvent('input'));
@@ -480,6 +505,8 @@ function stateWith(jobs, extraNodes) {
     // What each kind of source offers.
     assert.strictEqual(C.sourceChoices({ platform: 'vmware' }).join(','), 'keep,disconnect,shutdown');
     assert.strictEqual(C.sourceChoices({ platform: 'nutanix' }).join(','), 'keep,shutdown', 'a Nutanix VM cannot be disconnected by hcimig yet');
+    assert.strictEqual(C.sourceChoices({ platform: 'scp' }).join(','), 'keep,disconnect,shutdown', 'a VM read through SCP can be');
+    assert.strictEqual(C.disconnectHint({ platform: 'scp' }), 'after.disconnectHint.scp');
     assert.strictEqual(C.sourceChoices({ platform: 'linux', boot_image: true }).join(','), 'keep,shutdown', 'a machine in the hcimig image has nothing to disconnect');
     assert.strictEqual(C.sourceAfter({}), 'keep');
     assert.strictEqual(C.sourceAfter({ shutdown_source: true }), 'shutdown', 'a job from before the choice existed');
@@ -509,7 +536,7 @@ function stateWith(jobs, extraNodes) {
     dis.checked = true; dis.dispatchEvent(mkEvent('change'));
     assert.ok(both.hidden && text().indexOf(T('cut.disconnect')) >= 0 && text().indexOf(T('cut.startAfterNet')) >= 0 && text().indexOf(T('cut.noShutdown')) < 0, 'the list of steps follows the choice');
     assert.ok(text().indexOf(T('after.disconnectHint.windows')) >= 0, 'in the words for a Windows agent');
-    const input = d.querySelectorAll('input').filter((i) => i.getAttribute('type') !== 'radio')[0];
+    const input = d.querySelectorAll('input').filter((i) => i.getAttribute('type') !== 'radio' && i.getAttribute('data-key') !== 'cut-stop-services')[0];
     input.value = 'erp-db01'; input.dispatchEvent(mkEvent('input'));
     d.querySelectorAll('button').filter((b) => /Cut over now/.test(b.textContent))[0].click();
     await win.timers.advance(2000); await p;
@@ -517,6 +544,152 @@ function stateWith(jobs, extraNodes) {
     assert.strictEqual(it.job.state, 'cutover');
     assert.strictEqual(it.job.source_after, 'disconnect', 'the choice made in the dialog is what the cutover does');
     assert.strictEqual(it.job.shutdown_source, false);
+  });
+
+  // Pausing writes during the final copy is offered in the cutover dialog
+  // of a Linux machine with the agent, where the source's fate is chosen:
+  // the list of steps follows it, and it is saved with the choice. A
+  // Windows machine has no such option.
+  await test('cutover dialog: a Linux agent is offered the pause of writes, and it is saved', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en');
+    const A = win.HC.app, I = win.HC.appInternals, C = win.HC.core, T = (k, v) => win.HC.t(k, v);
+    const cut = (x) => (x.actions || []).filter((a) => a.id === 'cutover')[0];
+    let it = A.M.jobs.filter((x) => x.src && x.src.machine && x.src.machine.platform === 'linux' && !x.src.machine.boot_image && C.hasAgent(x.src) && x.job.state === 'synced' && cut(x))[0];
+    assert.ok(it, 'the demo has a Linux machine with the agent that can be cut over');
+    const name = it.name, was = !!it.job.freeze;
+    const p = I.perform(it, cut(it));
+    await win.timers.advance(10);
+    const d = win.document.body.querySelector('dialog');
+    const box = d.querySelectorAll('div').filter((x) => x.getAttribute('data-cut-pause'))[0];
+    assert.ok(box && box.textContent.indexOf(T('setup.freeze.linux')) >= 0, 'the pause is offered with the words of the set-up form');
+    const chk = box.querySelectorAll('input').filter((i) => i.getAttribute('type') === 'checkbox')[0];
+    assert.strictEqual(!!chk.checked, was, 'it shows what the machine is set to');
+    assert.ok(d.textContent.indexOf(T(was ? 'cut.freeze' : 'cut.noFreeze')) >= 0);
+    chk.checked = !was; chk.dispatchEvent(mkEvent('change'));
+    assert.ok(d.textContent.indexOf(T(was ? 'cut.noFreeze' : 'cut.freeze')) >= 0 && d.textContent.indexOf(T(was ? 'cut.freeze' : 'cut.noFreeze')) < 0, 'the list of steps follows the tick');
+    const input = d.querySelectorAll('input').filter((i) => i.getAttribute('type') !== 'radio' && i.getAttribute('type') !== 'checkbox' && i.getAttribute('data-key') !== 'cut-stop-services')[0];
+    input.value = name; input.dispatchEvent(mkEvent('input'));
+    d.querySelectorAll('button').filter((b) => /Cut over now/.test(b.textContent))[0].click();
+    await win.timers.advance(2000); await p;
+    it = A.M.jobs.filter((x) => x.name === name)[0];
+    assert.strictEqual(!!it.job.freeze, !was, 'the tick made in the dialog is what the cutover does');
+    // A Windows machine with the agent: nothing to pause, nothing offered.
+    const w = A.M.jobs.filter((x) => x.src && x.src.machine && x.src.machine.platform === 'windows' && x.job.state === 'synced' && cut(x))[0];
+    if (w) {
+      const p2 = I.perform(w, cut(w));
+      await win.timers.advance(10);
+      const d2 = win.document.body.querySelectorAll('dialog').filter((x) => x.open !== false).pop();
+      assert.strictEqual(d2.querySelectorAll('div').filter((x) => x.getAttribute('data-cut-pause')).length, 0, 'not offered for Windows');
+      void p2; // left open: the page is thrown away with the test
+    }
+  });
+
+  // Keeping the pause until the source is off the network: offered to a
+  // Linux agent under the pause, only while the pause is ticked and the
+  // source is to be shut down or disconnected; the list of steps follows
+  // it and it is saved as the job's setting pause_hold.
+  await test('cutover dialog: a Linux agent can keep the pause until the source is off the network', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en');
+    const A = win.HC.app, I = win.HC.appInternals, C = win.HC.core, T = (k, v) => win.HC.t(k, v);
+    const cut = (x) => (x.actions || []).filter((a) => a.id === 'cutover')[0];
+    let it = A.M.jobs.filter((x) => x.src && x.src.machine && x.src.machine.platform === 'linux' && !x.src.machine.boot_image && C.hasAgent(x.src) && x.job.state === 'synced' && cut(x))[0];
+    assert.ok(it, 'the demo has a Linux machine with the agent that can be cut over');
+    const name = it.name;
+    const p = I.perform(it, cut(it));
+    await win.timers.advance(10);
+    const d = win.document.body.querySelector('dialog');
+    const boxOf = (attr) => d.querySelectorAll('div').filter((x) => x.getAttribute(attr))[0];
+    const tick = (box, on) => { const c = box.querySelectorAll('input').filter((i) => i.getAttribute('type') === 'checkbox')[0]; if (!!c.checked !== on) { c.checked = on; c.dispatchEvent(mkEvent('change')); } return c; };
+    const radio = (v) => { const r = d.querySelectorAll('input').filter((i) => i.getAttribute('type') === 'radio' && i.value === v)[0]; r.checked = true; r.dispatchEvent(mkEvent('change')); };
+    const hold = boxOf('data-cut-hold');
+    assert.ok(hold && hold.textContent.indexOf(T('setup.pauseHold')) >= 0, 'the option is in the dialog');
+    tick(boxOf('data-cut-pause'), true);
+    radio('keep');
+    assert.strictEqual(!!hold.hidden, true, 'not shown for a source that stays in use');
+    radio('shutdown');
+    assert.strictEqual(!!hold.hidden, false, 'shown with the pause and "shut down"');
+    assert.strictEqual(!!tick(hold, false).checked, false, 'off unless chosen');
+    assert.ok(d.textContent.indexOf(T('cut.freezeHold')) < 0);
+    tick(hold, true);
+    assert.ok(d.textContent.indexOf(T('cut.freezeHold')) >= 0, 'the list of steps says that the pause is kept');
+    tick(boxOf('data-cut-pause'), false);
+    assert.strictEqual(!!hold.hidden, true, 'nothing to keep without the pause');
+    tick(boxOf('data-cut-pause'), true);
+    const input = d.querySelectorAll('input').filter((i) => i.getAttribute('type') !== 'radio' && i.getAttribute('type') !== 'checkbox' && i.getAttribute('data-key') !== 'cut-stop-services')[0];
+    input.value = name; input.dispatchEvent(mkEvent('input'));
+    d.querySelectorAll('button').filter((b) => /Cut over now/.test(b.textContent))[0].click();
+    await win.timers.advance(2000); await p;
+    it = A.M.jobs.filter((x) => x.name === name)[0];
+    assert.strictEqual((it.job.params || {}).pause_hold, 'on', 'saved as the job setting');
+    assert.strictEqual(it.job.source_after, 'shutdown');
+    assert.strictEqual(C.cutoverSteps(it.job, false, true, 'shutdown', it.src)[0], 'cut.freezeHold');
+    assert.strictEqual(C.cutoverSteps(it.job, false, true, 'keep', it.src)[0], 'cut.freeze');
+    assert.ok(!boxOf('data-cut-stop'), 'a Linux agent is not asked for services to stop');
+  });
+
+  // A Windows machine read by its agent: no pause of writes is offered or
+  // claimed. In the place of "keep writes paused" a person can name
+  // services that are stopped before the final copy: empty by default,
+  // names found on the machine are offered and never preselected, and the
+  // list is saved as the job's setting stop_services.
+  await test('cutover dialog: a Windows agent is never said to pause; services to stop before the final copy can be named', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en');
+    const A = win.HC.app, I = win.HC.appInternals, C = win.HC.core, T = (k, v) => win.HC.t(k, v);
+    const winSrc = { machine: { platform: 'windows' }, agent_files: { program: 'x' } };
+    // Whatever an older record holds, the steps never say "pause" for it.
+    for (const fz of [true, false]) {
+      const steps = C.cutoverSteps({ freeze: fz, start_destination: true }, false, true, 'keep', winSrc);
+      assert.strictEqual(steps[0], 'cut.winShadow', 'freeze ' + fz);
+      assert.ok(steps.indexOf('cut.freeze') < 0 && steps.indexOf('cut.freezeHold') < 0);
+    }
+    for (const p of ['hyperv', 'nutanix', 'scp']) assert.ok(C.cutoverSteps({ freeze: true }, false, false, 'keep', { machine: { platform: p } }).indexOf('cut.freeze') < 0, p + ': no pause claimed');
+    assert.ok(C.cutoverSteps({ freeze: true }, false, true, 'keep', { machine: { platform: 'linux', boot_image: true } }).indexOf('cut.freeze') < 0, 'a machine on the hcimig image');
+    assert.strictEqual(C.cutoverSteps({ freeze: true }, false, true, 'keep', { machine: { platform: 'linux' } })[0], 'cut.freeze');
+    assert.strictEqual(C.cutoverSteps({ freeze: true }, false, false, 'keep', { machine: { platform: 'vmware' } })[0], 'cut.freeze');
+    assert.strictEqual(C.cutoverSteps({ params: { stop_services: 'MSSQLSERVER,W3SVC' } }, false, true, 'keep', winSrc).slice(0, 2).join(' '), 'cut.winStop cut.winShadow');
+    assert.strictEqual(C.stopServices({ params: { stop_services: 'MSSQLSERVER, W3SVC' } }, winSrc).join('|'), 'MSSQLSERVER|W3SVC');
+    assert.strictEqual(C.stopServices({ params: { stop_services: 'mysql' } }, { machine: { platform: 'linux' } }).length, 0, 'only for a Windows agent');
+    assert.strictEqual(C.stopServices({ params: { stop_services: 'x' } }, { machine: { platform: 'windows', boot_image: true } }).length, 0);
+
+    const cut = (x) => (x.actions || []).filter((a) => a.id === 'cutover')[0];
+    let it = A.M.jobs.filter((x) => C.winAgent(x.src) && x.job.state === 'synced' && cut(x))[0];
+    assert.ok(it, 'the demo has a Windows machine with the agent that can be cut over');
+    assert.strictEqual(!!it.job.freeze, false, 'the demo, as the manager, keeps no pause for it');
+    const name = it.name;
+    // What the detection of roles will fill in: offered, not chosen.
+    A.demo.world.nodes[it.src.id].machine.stop_candidates = ['MSSQLSERVER', 'bad name', 'W3SVC'];
+    A.demo.world.changed(); await win.timers.advance(3000);
+    it = A.M.jobs.filter((x) => x.name === name)[0];
+    const p = I.perform(it, cut(it));
+    await win.timers.advance(10);
+    const d = win.document.body.querySelector('dialog');
+    const boxOf = (attr) => d.querySelectorAll('div').filter((x) => x.getAttribute(attr))[0];
+    assert.ok(!boxOf('data-cut-pause') && !boxOf('data-cut-hold'), 'no pause is offered');
+    assert.ok(d.textContent.indexOf(T('cut.freeze')) < 0 && d.textContent.indexOf(T('cut.winShadow')) >= 0, 'the steps say what holds the source');
+    const stop = boxOf('data-cut-stop');
+    assert.ok(stop && stop.textContent.indexOf(T('setup.stopSvc')) >= 0 && stop.textContent.indexOf(T('setup.stopSvcHint').slice(0, 40)) >= 0, 'the setting is in the dialog');
+    const field = stop.querySelectorAll('input')[0];
+    assert.strictEqual(field.value, '', 'empty unless somebody names services');
+    assert.ok(d.textContent.indexOf(T('cut.winStop')) < 0);
+    const adds = stop.querySelectorAll('button').filter((b) => b.getAttribute('data-stop-add'));
+    const offered = adds.map((b) => b.textContent);
+    assert.strictEqual(offered.join(','), 'MSSQLSERVER,W3SVC', 'names found on the machine are offered, only names');
+    adds[0].click();
+    assert.strictEqual(field.value, 'MSSQLSERVER');
+    assert.ok(d.textContent.indexOf(T('cut.winStop')) >= 0, 'the list of steps follows');
+    field.value = 'MSSQLSERVER, SQLSERVERAGENT'; field.dispatchEvent(mkEvent('input'));
+    const input = d.querySelectorAll('input').filter((i) => i.getAttribute('type') !== 'radio' && i.getAttribute('type') !== 'checkbox' && i.getAttribute('data-key') !== 'cut-stop-services')[0];
+    input.value = name; input.dispatchEvent(mkEvent('input'));
+    d.querySelectorAll('button').filter((b) => /Cut over now/.test(b.textContent))[0].click();
+    await win.timers.advance(2000); await p;
+    it = A.M.jobs.filter((x) => x.name === name)[0];
+    assert.strictEqual((it.job.params || {}).stop_services, 'MSSQLSERVER,SQLSERVERAGENT', 'saved as the job setting');
+    // The demo refuses what the manager refuses.
+    const lin = A.M.jobs.filter((x) => x.src && x.src.machine && x.src.machine.platform === 'linux' && x.job.state === 'synced')[0];
+    let refused = null;
+    A.demo.api('/api/jobs/' + lin.job.id + '/settings?arg=' + encodeURIComponent(JSON.stringify({ stop_services: ['mysql'] })), { method: 'POST' }).then(() => { refused = false; }, (e) => { refused = String(e && e.message); });
+    await win.timers.advance(2000);
+    assert.ok(/only for a Windows machine/.test(refused), 'refused for a Linux source: ' + refused);
   });
 
   // The dialog is read at a glance: a picture of what happens whose source
@@ -592,7 +765,7 @@ function stateWith(jobs, extraNodes) {
     const d = new Date(Date.now() + 3 * 3600 * 1000), pad = (n) => (n < 10 ? '0' : '') + n;
     at.value = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
     at.dispatchEvent(mkEvent('input'));
-    const typed = dlg.querySelectorAll('input').filter((i) => i.getAttribute('data-key') !== 'plan-at' && i.getAttribute('type') !== 'radio')[0];
+    const typed = dlg.querySelectorAll('input').filter((i) => i.getAttribute('data-key') !== 'plan-at' && i.getAttribute('data-key') !== 'cut-stop-services' && i.getAttribute('type') !== 'radio')[0];
     typed.value = it.name; typed.dispatchEvent(mkEvent('input'));
     dlg.querySelectorAll('button').filter((b) => /Plan it/.test(b.textContent))[0].click();
     await win.timers.advance(1500);
@@ -802,6 +975,34 @@ function stateWith(jobs, extraNodes) {
       const ok = A.M.items.filter((x) => x.name === 'intranet')[0];
       await visit(win, '#/machine/' + encodeURIComponent(ok.id));
       assert.ok(mainText(win).indexOf(T('story.done.title')) >= 0 && ok.tone === 'ok');
+    }
+  });
+
+  // The owner, 2026-12-11: "Left stopped on the old machine ... net start" right under the headline read as
+  // if every migration needs someone to start services. The new VM starts them itself: said first; the old
+  // machine is a quiet line after, and not there at all when the source was shut down.
+  await test('services stopped for the final copy: the page says the new VM starts them, the old machine is a quiet line', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, T = (k, v) => win.HC.t(k, v);
+      const it = A.M.items.filter((x) => x.name === 'intranet')[0];
+      const wj = A.demo.world.jobs[it.id];
+      wj.services_left_stopped = ['MSSQLSERVER', 'SQLSERVERAGENT'];
+      A.demo.world.changed(); await win.timers.advance(3000);
+      await visit(win, '#/machine/' + encodeURIComponent(it.id));
+      const body = win.document.querySelector('.next-body').textContent;
+      assert.ok(body.indexOf(T('story.done.svcLeft', { names: 'MSSQLSERVER, SQLSERVERAGENT' })) >= 0, 'the new VM starts them, said beside the story: ' + body);
+      assert.ok(body.indexOf('net start') < 0, 'no command in the story itself');
+      const q = win.document.querySelector('[data-story-quiet]');
+      assert.ok(q && /quiet-line/.test(q.getAttribute('class')) && q.textContent.indexOf(T('story.done.svcOld')) >= 0, 'the old machine in a quiet line');
+      assert.ok(q.textContent.indexOf('net start') >= 0, 'with the command for going back');
+      // A source that was shut down: nothing stays stopped there.
+      wj.source_ran_on = { how: 'shutdown', to: new Date().toISOString(), from: new Date().toISOString(), seconds: 1 };
+      A.demo.world.changed(); await win.timers.advance(3000);
+      await visit(win, '#/');
+      await visit(win, '#/machine/' + encodeURIComponent(it.id));
+      assert.ok(!win.document.querySelector('[data-story-quiet]'), 'no line about the old machine once it was shut down');
+      assert.ok(win.document.querySelector('.next-body').textContent.indexOf(T('story.done.svcLeft', { names: 'MSSQLSERVER, SQLSERVERAGENT' })) >= 0, 'the new VM line stays');
     }
   });
 
@@ -1589,11 +1790,17 @@ function stateWith(jobs, extraNodes) {
     const dj = Object.values(w.jobs).filter((j) => j.state === 'done')[0];
     dj.tools = 'waiting'; dj.tools_since = new Date(w.now - 45 * 60000).toISOString(); delete dj.tools_seen;
     w.changed(); await win.timers.advance(3000);
+    dj.check = w.demoCheck(dj, { check: 'pending' }, w.now - 46 * 60000); w._rowsClean = false;
+    w.changed(); await win.timers.advance(3000);
     const S = w.summary();
     assert.ok(S.unseen_vms >= 1 && w.machines({ unseen: 'yes' }).total === S.unseen_vms, 'the list filter finds the machines not seen started: ' + S.unseen_vms);
     assert.ok(w.machines({ unseen: 'yes' }).machines.some((r) => r.id === dj.id) && !w.machines({ unseen: 'no' }).machines.some((r) => r.id === dj.id), 'this one among them');
-    const un = main.querySelector('[data-unseen-vms]');
-    assert.ok(un && un.getAttribute('data-unseen-vms') === String(S.unseen_vms) && un.querySelector('a').getAttribute('href') === '#/machines?view=table&unseen=yes', 'Today counts them, with the way to the list');
+    // With the check after the cutover, Today says it once: the machines
+    // not checked yet (those not seen started are among them).
+    const un = main.querySelector('[data-unchecked]');
+    assert.ok(S.checks && S.checks.pending >= 1 && w.machines({ unchecked: 'yes' }).total === S.checks.pending && w.machines({ unchecked: 'yes' }).machines.some((r) => r.id === dj.id), 'the list filter finds the machines not checked yet: ' + (S.checks && S.checks.pending));
+    assert.ok(un && un.getAttribute('data-unchecked') === String(S.checks.pending) && un.querySelector('a').getAttribute('href') === '#/machines?view=table&unchecked=yes', 'Today counts them, with the way to the list');
+    assert.ok(!main.querySelector('[data-unseen-vms]'), 'and does not say it a second time');
     assert.strictEqual(main.querySelectorAll('.signin-banner').length, 1, 'one banner for every connection to sign in to');
     assert.ok(main.querySelector('.signin-banner').querySelectorAll('[data-signin-conn]').length >= 4, 'listing them');
     const causeRows = main.querySelector('.queue-rows').querySelectorAll('[data-cause-row]');
@@ -1739,6 +1946,36 @@ function stateWith(jobs, extraNodes) {
     assert.ok(/no longer had this VM/.test(main.querySelector('[data-origin-section]').textContent), 'said on its page');
   });
 
+  await test('the hand-off record on a machine\'s page: what the platform calls the VM, what people wrote about it, the new VM\'s addresses; a rule can go by a tag', async () => {
+    const win = await bootDemo('?demo=1&scale=500', 'en');
+    const A = win.HC.app, w = A.demo.world;
+    const main = win.document.getElementById('main');
+    const r = w.machineRows().filter((x) => x.kind === 'job' && x.cluster && x.host && !x.origin_gone)[0];
+    const wj = w.jobs[r.id];
+    wj.origin = Object.assign({}, wj.origin, { server_id: '0d5b7a2c-1111-4222-8333-444455556666', vm_uuid: '5031aaaa-bbbb-cccc-dddd-eeeeffff0001', bios_uuid: '4231aaaa-bbbb-cccc-dddd-eeeeffff0001',
+      tags: ['environment=production', 'tier=database'], attributes: { owner: 'finance' }, notes: 'Owner: finance <b>bold</b>' });
+    wj.source_ref = 'vm-4242';
+    wj.vm_addrs = [{ mac: 'fe:fc:fe:00:00:01', addrs: ['192.0.2.10/24'], from: 'guest', at: new Date().toISOString() }];
+    wj.carried = ['SCP tags: environment=production'];
+    w.changed();
+    await visit(win, '#/machine/' + encodeURIComponent(r.id));
+    await win.timers.advance(500);
+    const sec = main.querySelector('[data-origin-section]');
+    ['vm-4242', '0d5b7a2c-1111-4222-8333-444455556666', '5031aaaa-bbbb-cccc-dddd-eeeeffff0001', '4231aaaa-bbbb-cccc-dddd-eeeeffff0001', 'environment=production, tier=database', 'owner=finance', 'Owner: finance <b>bold</b>']
+      .forEach((s) => assert.ok(sec.textContent.indexOf(s) >= 0, 'the origin section says ' + s));
+    assert.ok(!sec.querySelector('b'), 'notes are text, never markup');
+    const ad = main.querySelector('[data-vm-addrs]');
+    assert.ok(ad && /fe:fc:fe:00:00:01/.test(ad.textContent) && /192\.0\.2\.10\/24/.test(ad.textContent) && /said at its first start/.test(ad.textContent), 'the new VM\'s addresses and who said them: ' + (ad && ad.textContent));
+    assert.ok(/SCP tags: environment=production/.test(main.textContent), 'what was carried over');
+    // The demo matches a rule on a tag and on an attribute as the manager does.
+    const pick = (match) => w.targetFor({ name: 'x', origin: wj.origin }, { rules: [{ name: 't', match: match, target: { destination: 'hci-a' } }] }).rule;
+    assert.strictEqual(pick({ tag: 'Environment=Prod*' }), 'rule t (1 of 1)', 'category=name with a wildcard');
+    assert.strictEqual(pick({ tag: 'database' }), 'rule t (1 of 1)', 'a name alone, any category');
+    assert.strictEqual(pick({ attribute: 'owner' }), 'rule t (1 of 1)', 'an attribute by its name');
+    assert.notStrictEqual(pick({ tag: 'environment=test' }), 'rule t (1 of 1)', 'another value does not match');
+    assert.notStrictEqual(pick({ attribute: 'owner=hr' }), 'rule t (1 of 1)', 'another attribute value does not match');
+  });
+
   await test('several managers: this one\'s name and id in Settings with rename; another manager\'s VM is a clear state with an explicit take-over', async () => {
     const win = await bootDemo('?demo=1&scale=500', 'en');
     const A = win.HC.app, w = A.demo.world;
@@ -1807,7 +2044,8 @@ function stateWith(jobs, extraNodes) {
     const rows = main.querySelectorAll('[data-dest-row]');
     const usedConn = new Set(A.S.destinations.map((d) => (d.params || {}).connection).filter(Boolean));
     const spareHci = A.S.connections.filter((c) => c.kind === 'hci' && !usedConn.has(c.name)).length;
-    const hciDests = A.S.destinations.filter((d) => d.driver !== 'manual').length;
+    // An SCP destination is on its pool's row on the SCP card, not among the HCI rows.
+    const hciDests = A.S.destinations.filter((d) => d.driver !== 'manual' && d.driver !== 'scp').length;
     assert.strictEqual(rows.length, hciDests + spareHci, 'one row for each HCI destination, and one for an HCI signed in without a destination');
     assert.ok(/tone-(bad|warn)/.test(rows[0].getAttribute('class')), 'a problem first');
     assert.ok(main.querySelectorAll('article.dest-card').length < 10, 'cards only for what needs a look');
@@ -2794,6 +3032,27 @@ function stateWith(jobs, extraNodes) {
       assert.ok(!A.M.byId(it.id).actions.some((a) => a.id === 'stop-retry'));
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
     });
+
+    await test('source datastore short of free space: the machine waits, with the numbers, and is not called a lost connection (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v);
+      const it0 = A.M.jobs.filter((x) => x.name === 'branch-pos')[0];
+      const j = w.jobs[it0.id];
+      const said = 'waits: its source datastore is short of free space \u2014 trying again at 02:15 (2 of 6). the source datastore is short of free space for the copy of a running VM: datastore "ds-prod-01" has 30.0 GiB free of 1000.0 GiB; hcimig keeps 50.0 GiB free on it (5 % of it, at least 10 GiB). No snapshot of "branch-pos" was taken and the VM was not touched';
+      j.failed_step = 'source.space'; j.retry_no = 2; j.retry_max = 6; j.detail = said;
+      w._rowsClean = false; w.changed(); win.dispatch('online'); await win.timers.advance(1000);
+      const it = A.M.byId(it0.id);
+      assert.ok(it && it.status === 'failed' && it.actions.some((a) => a.id === 'stop-retry'), 'a wait that can be stopped');
+      const main = win.document.getElementById('main');
+      await visit(win, '#/machine/' + encodeURIComponent(it.id)); await win.timers.advance(1000);
+      const text = T('story.retry.body', { time: win.HC.core.clock(it.job.retry_at), n: 2, max: 6 });
+      assert.ok(main.textContent.indexOf(T('story.retrySpace.title')) >= 0 && main.textContent.indexOf(text) >= 0, 'says that it waits for free space, and when it is tried again');
+      assert.ok(main.textContent.indexOf(T('story.retry.title')) < 0, 'not called a lost connection');
+      assert.ok(main.textContent.indexOf('30.0 GiB free of 1000.0 GiB') >= 0, 'the numbers of the datastore are on the page');
+      assert.ok(main.textContent.indexOf(T('story.retrySpace.todo')) >= 0, 'and what to do if it keeps waiting');
+      assert.strictEqual(win.HC.core.calmKind(said), 'wait', 'the line reads as a wait');
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
   }
 
   await test('retry fields from the real API: action and story only while retry_at is set', () => {
@@ -2981,6 +3240,17 @@ function stateWith(jobs, extraNodes) {
     assert.ok(C.cutoverSteps(job('a', 'synced'), false, false, 'keep', vmw).indexOf('cut.shutdownFirst') < 0, 'not when the source is kept');
     assert.ok(C.cutoverSteps(job('a', 'synced', { params: { shutdown_order: 'after' } }), false, false, 'shutdown', vmw).indexOf('cut.shutdown') >= 0, 'the old order by the job setting');
     assert.ok(C.cutoverSteps(job('a', 'synced'), false, true, 'shutdown', { machine: { platform: 'linux' }, agent_files: { program: '/x' } }).indexOf('cut.shutdownFirst') < 0, 'not for a machine with the agent');
+    // The same order for a Hyper-V VM, and for "disconnect" on both: the cards go first, then the final copy.
+    const hvs = { machine: { platform: 'hyperv' } };
+    assert.strictEqual(C.cutoverSteps(job('a', 'synced', { start_destination: true }), false, false, 'shutdown', hvs).slice(0, 3).join(' '), 'cut.shutdownFirst cut.final cut.start');
+    const scps = { machine: { platform: 'scp' } };
+    assert.strictEqual(C.cutoverSteps(job('a', 'synced', { start_destination: true }), false, false, 'shutdown', scps).slice(0, 3).join(' '), 'cut.shutdownFirst cut.final cut.start');
+    for (const s of [vmw, hvs, scps]) {
+      assert.strictEqual(C.cutoverSteps(job('a', 'synced', { start_destination: true }), false, false, 'disconnect', s).join(' '), 'cut.disconnectFirst cut.noFreeze cut.final cut.start cut.outageNetOff');
+      assert.ok(C.cutoverSteps(job('a', 'synced', { params: { shutdown_order: 'after' } }), false, false, 'disconnect', s).indexOf('cut.disconnect') >= 0, 'the old order by the job setting');
+    }
+    assert.ok(C.cutoverSteps(job('a', 'synced'), false, true, 'disconnect', { machine: { platform: 'windows' }, agent_files: { program: 'x' } }).indexOf('cut.disconnect') >= 0, 'an agent disables its own cards after the final copy');
+    assert.ok(C.cutoverSteps(job('a', 'synced'), false, false, 'keep', hvs).every((k) => !/First/.test(k)), 'nothing first when the source is kept');
     // The cutover forecast: what the final copy reads, a time when one is
     // known, and a warning only above the target with a known time.
     assert.strictEqual(C.forecastKeys(null), null);
@@ -3730,10 +4000,11 @@ function stateWith(jobs, extraNodes) {
     // A handful of pools: one plain list, no search, nothing folded.
     const scpCard = () => main().querySelector('[data-scp="scp-demo"]');
     assert.ok(!scpCard().querySelector('[data-pool-search]') && !scpCard().querySelectorAll('details').some((d) => /^pools-ready-/.test(d.getAttribute('data-fold') || '')), 'a short list stays plain');
-    // A not-ready pool: its own next step is the one main button; "through SCP" is the quiet other way.
+    // A pool with no HCI sign-in: through SCP is the one main button (owner 2026-12-11); the HCI sign-in is the quiet other way.
     const nr = rowsNow().filter((r) => r.getAttribute('data-pool-state') === 'needs-sign-in')[0];
     const nrBtns = nr.querySelector('.pool-actions');
-    assert.ok(/btn-primary/.test(byk(nrBtns, 'a', 'pool-do-' + nr.getAttribute('data-pool')).getAttribute('class')) && /btn-quiet/.test(byk(nrBtns, 'button', 'pool-route-' + nr.getAttribute('data-pool')).getAttribute('class')), 'one main button per pool');
+    assert.ok(/btn-quiet/.test(byk(nrBtns, 'a', 'pool-do-' + nr.getAttribute('data-pool')).getAttribute('class')) && /btn-primary/.test(byk(nrBtns, 'button', 'route-use-' + nr.getAttribute('data-pool')).getAttribute('class')), 'one main button per pool');
+    assert.strictEqual(nrBtns.querySelectorAll('.btn-primary').length, 1, 'and only one');
     // A pool with no HCI sign-in: linked by hand to an HCI connection.
     const si = rowsNow().filter((r) => r.getAttribute('data-pool-state') === 'needs-sign-in')[0];
     const pid = si.getAttribute('data-pool');
@@ -3781,9 +4052,10 @@ function stateWith(jobs, extraNodes) {
     const rows = card.querySelectorAll('[data-pool]');
     const states = rows.map((r) => r.getAttribute('data-pool-state'));
     ['ready', 'locked', 'needs-destination', 'needs-sign-in', 'not-a-target'].forEach((s) => assert.ok(states.indexOf(s) >= 0, s + ' shown: ' + states.join(',')));
-    assert.ok(rows.every((r) => r.querySelector('[data-pool-text]').textContent.length > 10), 'one sentence each');
+    // A pool with no network to copy on says so in its callout instead.
+    assert.ok(rows.filter((r) => r.getAttribute('data-pool-shape') !== 'no-net').every((r) => r.querySelector('[data-pool-text]').textContent.length > 10), 'one sentence each');
     const si = rows.filter((r) => r.getAttribute('data-pool-state') === 'needs-sign-in')[0];
-    assert.ok(/sign in to HCI 192\.0\.2\.25 to migrate into this pool/.test(si.textContent), 'the sentence as the manager says it');
+    assert.ok(/hcimig makes the new VMs through SCP here/.test(si.textContent), 'through SCP first');
     const btn = si.querySelector('a');
     assert.ok(btn && /Sign in to HCI 192\.0\.2\.25/.test(btn.textContent), 'with the button that does it');
     await visit(win, btn.getAttribute('href'));
@@ -3814,9 +4086,9 @@ function stateWith(jobs, extraNodes) {
       const main = win.document.getElementById('main');
       const row = () => main.querySelectorAll('[data-pool]').filter((r) => r.getAttribute('data-pool-state') === 'needs-sign-in' || /Pool-E/.test(r.textContent))[0];
       const r0 = row(), id = r0.getAttribute('data-pool');
-      if (lang === 'en') assert.ok(/or add an SCP destination for this pool/.test(r0.textContent), 'the sentence names the other way');
+      if (lang === 'en') assert.ok(/Sign in to HCI 192\.0\.2\.25 instead/.test(r0.textContent), 'the row names the other way');
       const open = byk(r0, 'button', 'pool-route-' + id);
-      assert.ok(open, 'a second way next to the HCI sign-in');
+      assert.ok(open && open.textContent.indexOf(win.HC.t('scp.route.more')) >= 0, 'the whole form behind More settings');
       assert.ok(r0.querySelector('a'), 'the HCI sign-in stays');
       open.click(); await win.timers.advance(600);
       const form = main.querySelector('[data-route-form="' + id + '"]');
@@ -3859,6 +4131,64 @@ function stateWith(jobs, extraNodes) {
       assert.ok(!main.querySelector('[data-dest-row="scp-pool-e"]'), 'no row among the HCI clusters');
       const now = main.querySelector('[data-pool="' + id + '"]').querySelector('[data-pool-dest="scp-pool-e"]');
       assert.ok(now && /management/.test(now.textContent) && /SAN-LUN01/.test(now.textContent) && !/dvs-mgmt/.test(now.textContent), 'names on the pool\'s line: ' + (now && now.textContent));
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+  });
+
+  await test('SCP pools without an HCI sign-in: through SCP is the default (owner 2026-12-11): made by itself with one network, the network in the row with several, the HCI sign-in with none (EN and TH)', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&scale=300', lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v);
+      const asked = [];
+      const orig = A.demo.api;
+      A.demo.api = (p, o) => { if (/\/route$/.test(p) && !(o && o.method === 'POST')) asked.push(p); return orig(p, o); };
+      await visit(win, '#/destinations'); await win.timers.advance(1500);
+      const main = win.document.getElementById('main');
+      const row = (n) => main.querySelector('[data-scp="scp-demo"]').querySelectorAll('[data-pool]').filter((r) => r.querySelector('strong').textContent === n)[0];
+      const primaries = (r) => r.querySelector('.pool-actions').querySelectorAll('.btn-primary');
+      // One network to copy on: made by itself. Ready, one quiet line, the HCI sign-in only as a quiet button.
+      const f = row('Pool-F'), fid = f.getAttribute('data-pool');
+      assert.ok(f.getAttribute('data-pool-state') === 'ready' && f.getAttribute('data-pool-shape') === 'auto', 'made by itself: ' + f.getAttribute('data-pool-shape'));
+      assert.ok(f.textContent.indexOf(T('scp.route.auto', { net: 'migration-copy' })) >= 0 && !f.querySelector('[data-pool-dest]'), 'one line, no table of settings: ' + f.textContent);
+      assert.ok(byk(f, 'button', 'pool-route-' + fid).textContent.indexOf(T('dest.change')) >= 0, 'its settings can be changed');
+      const fs = byk(f, 'a', 'pool-do-' + fid);
+      assert.ok(fs && /btn-quiet/.test(fs.getAttribute('class')) && fs.textContent === T('scp.do.signinInstead', { address: '192.0.2.26' }) && fs.getAttribute('href') === '#/destinations/new?address=192.0.2.26', 'the HCI sign-in, quiet');
+      assert.strictEqual(primaries(f).length, 0, 'nothing to do: no main button');
+      // Several networks: the choice in the row, "Use this pool" the main button, the rest behind More settings.
+      const e = () => row('Pool-E'), eid = e().getAttribute('data-pool');
+      assert.ok(e().getAttribute('data-pool-shape') === 'choose' && e().querySelector('.badge').textContent === T('scp.state.chooseNet'), 'its state says a network must be chosen');
+      const sel = byk(e(), 'select', 'route-net-' + eid);
+      assert.deepStrictEqual(sel.querySelectorAll('option').map((o) => o.value), ['', 'dvs-copy', 'dvs-mgmt'], 'the networks, none chosen');
+      assert.ok(byk(e(), 'button', 'route-use-' + eid).disabled && primaries(e()).length === 1 && !main.querySelector('[data-route-form]'), 'Use this pool waits for the network; no form open');
+      assert.ok(/btn-quiet/.test(byk(e(), 'a', 'pool-do-' + eid).getAttribute('class')), 'the HCI sign-in is the quiet one');
+      sel.value = 'dvs-mgmt'; sel.dispatchEvent(mkEvent('change')); await win.timers.advance(200);
+      assert.ok(!byk(e(), 'button', 'route-use-' + eid).disabled, 'chosen: it can be used');
+      byk(e(), 'button', 'pool-route-' + eid).click(); await win.timers.advance(600);
+      const form = main.querySelector('[data-route-form="' + eid + '"]');
+      assert.ok(form && byk(form, 'select', 'route-ds-' + eid), 'More settings opens the whole form');
+      assert.strictEqual(byk(form, 'select', 'route-net-' + eid).querySelectorAll('option').filter((o) => o.selected)[0].value, 'dvs-mgmt', 'with the network chosen in the row');
+      byk(form, 'button', 'route-cancel-' + eid).click(); await win.timers.advance(200);
+      // No network: the HCI sign-in is the only way, and the main button.
+      const d = row('Pool-D'), did = d.getAttribute('data-pool');
+      assert.ok(d.getAttribute('data-pool-shape') === 'no-net' && d.textContent.indexOf(T('scp.route.noNet')) >= 0 && !byk(d, 'select', 'route-net-' + did) && !byk(d, 'button', 'pool-route-' + did), 'no network to copy on: ' + d.textContent);
+      assert.ok(/btn-primary/.test(byk(d, 'a', 'pool-do-' + did).getAttribute('class')), 'the HCI way is the main button');
+      // Read once per pool while the card is shown, not on every drawing of the page.
+      w.changed(); await win.timers.advance(1500); w.changed(); await win.timers.advance(1500);
+      const per = {};
+      asked.forEach((p) => { per[p] = (per[p] || 0) + 1; });
+      assert.ok(Object.keys(per).length >= 3 && Object.keys(per).every((k) => per[k] === 1), 'one read per pool: ' + JSON.stringify(per));
+      // Use this pool, from the row.
+      byk(e(), 'button', 'route-use-' + eid).click(); await win.timers.advance(1500);
+      assert.ok(w.dests['scp-pool-e'] && w.dests['scp-pool-e'].params.network === 'dvs-mgmt' && !w.dests['scp-pool-e'].params.auto && e().getAttribute('data-pool-state') === 'ready', 'saved with the network chosen in the row');
+      assert.ok(/made through SCP/.test(e().textContent) && e().querySelector('[data-pool-dest="scp-pool-e"]'), 'a person\'s destination shows its settings');
+      // The one made by itself, removed by a person: the pool is not set up by itself again; the HCI sign-in comes first there.
+      w.handle('/api/destinations/scp-pool-f', { method: 'DELETE' });
+      byk(main, 'button', 'scp-refresh-scp-demo').click(); await win.timers.advance(1500); w.changed(); await win.timers.advance(1500);
+      const f2 = row('Pool-F');
+      assert.ok(f2.getAttribute('data-pool-state') === 'needs-sign-in' && !f2.getAttribute('data-pool-shape'), 'as before the change: ' + f2.getAttribute('data-pool-shape'));
+      assert.ok(/btn-primary/.test(byk(f2, 'a', 'pool-do-' + fid).getAttribute('class')) && byk(f2, 'button', 'pool-route-' + fid).textContent.indexOf(T('scp.route.open')) >= 0, 'sign in first, through SCP the quiet other way');
+      A.demo.api = orig;
       assert.deepStrictEqual(badText(win), []);
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
     }
@@ -4301,15 +4631,15 @@ function stateWith(jobs, extraNodes) {
 
   // ------------------------------ destinations, settings, sign-in pages
   for (const lang of ['en', 'th']) {
-    await test('settings: seven groups in a rail with their state; one shows at a time; a link opens a group (' + lang + ')', async () => {
+    await test('settings: eight groups in a rail with their state; one shows at a time; a link opens a group (' + lang + ')', async () => {
       const win = await bootDemo('?demo=1&all=1', lang);
       const A = win.HC.app, T = (k, v) => win.HC.t(k, v);
       await visit(win, '#/settings');
       const main = () => win.document.getElementById('main');
       const tabs = () => main().querySelectorAll('[data-set-tab]');
       const groups = () => main().querySelectorAll('[data-set-group]');
-      assert.deepStrictEqual(tabs().map((b) => b.getAttribute('data-set-tab')), ['copy', 'report', 'sites', 'security', 'people', 'house', 'manager']);
-      assert.strictEqual(groups().length, 7, 'every group is in the page');
+      assert.deepStrictEqual(tabs().map((b) => b.getAttribute('data-set-tab')), ['copy', 'report', 'sites', 'security', 'people', 'tell', 'house', 'manager']);
+      assert.strictEqual(groups().length, 8, 'every group is in the page');
       assert.ok(state0('house').textContent.indexOf(T('hk.sum', { n: 30 })) >= 0, 'housekeeping: archive after 30 days');
       const shown = () => groups().filter((g) => !g.hidden).map((g) => g.getAttribute('data-set-group'));
       assert.deepStrictEqual(shown(), ['copy'], 'copying first, alone');
@@ -4428,6 +4758,12 @@ function stateWith(jobs, extraNodes) {
     await win.timers.advance(500);
     assert.ok(main().querySelector('[data-wave-target]') && main().querySelector('[data-wave-limits]'), 'its target default and its limits');
     assert.ok(main().querySelector('[data-report="wave"]'), 'its report');
+    {
+      // The wave's hand-off files: one menu, the machines CSV and the CSV per network card, of this wave only.
+      const exp = main().querySelector('[data-more="wv-export"]');
+      const hrefs = exp.querySelectorAll('a').map((a) => a.getAttribute('href'));
+      assert.deepStrictEqual(hrefs, ['/api/migration-report?wave=w-pilot&format=csv', '/api/migration-report?wave=w-pilot&format=csv&rows=cards'], 'the wave\'s two CSVs');
+    }
     const tbl = main().querySelector('[data-fleet]');
     assert.ok(tbl, 'its machines through the table of All machines');
     const total = +main().querySelector('[data-total]').getAttribute('data-total');
@@ -4785,6 +5121,102 @@ function stateWith(jobs, extraNodes) {
     assert.ok(!/starts by itself/.test(main().textContent), 'and no promise that it starts by itself');
     assert.deepStrictEqual(badText(win), []);
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  await test('a cutover whose source\'s address answers on the new VM\'s network waits: the page says who answered, looking again is the one primary action, starting anyway is a confirmed word', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en');
+    const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v);
+    const main = () => win.document.getElementById('main');
+    const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+    const held = (source, cardsOff) => {
+      const j = Object.values(w.jobs).filter((x) => x.state === 'synced' && !x.source_hold && !x.cutover_plan && !x.test && (x.passes || []).length &&
+        w.nodes[x.receiver] && w.nodes[x.source_node])[0];
+      assert.ok(j, 'a machine in sync to hold');
+      j.state = 'failed'; j.failed_step = 'address.look'; j.source_after = 'keep';
+      j.passes.push({ ok: true, final: true, finalized: true, start: new Date(Date.now() - 60000).toISOString() });
+      j.detail = 'the final copy is complete and the system is adapted, but the new VM was NOT switched to its own disk and NOT started: 192.0.2.10 answers from 00:50:56:aa:bb:01 on the new VM\'s network.';
+      j.source_hold = { at: new Date().toISOString(), why: 'address', after: 'keep', look: '192.0.2.10#0', addrs: [{ ip: '192.0.2.10', mac: '00:50:56:aa:bb:01', card: 'eth0' }] };
+      if (source) j.source_hold.addrs[0].source = true;
+      if (cardsOff) j.source_hold.cards_off = true;
+      w._rowsClean = false; w.changed();
+      return j;
+    };
+    const open = async (j) => {
+      win.dispatch('online'); await win.timers.advance(1000);
+      await visit(win, '#/machine/' + encodeURIComponent(j.id));
+      await win.timers.advance(1500);
+    };
+    const btn = (j, id) => main().querySelector('[data-key="d-' + j.id + ':' + id + '"]');
+    // The source itself still answers.
+    const j1 = held(true, false);
+    await open(j1);
+    assert.ok(main().textContent.indexOf(T('story.addr.title')) >= 0, 'the story: ' + main().textContent.slice(0, 300));
+    assert.ok(/192\.0\.2\.10 \(00:50:56:aa:bb:01\) answered: that is .+ itself, still on this network/.test(main().textContent) && /not switched to its own disk and not started/.test(main().textContent) &&
+      /Nothing was done to the source/.test(main().textContent), 'who answered, and what was not done');
+    assert.ok(main().textContent.indexOf(T('story.addr.todoOwn')) >= 0, 'what to do');
+    const it1 = A.M.items.filter((x) => x.job && x.job.id === j1.id)[0];
+    assert.strictEqual(it1.turn, 'you', 'counts as needing a person, as a held start does');
+    const acts = it1.actions;
+    assert.ok(btn(j1, 'addr-look') && btn(j1, 'boot') && btn(j1, 'cutover') && !btn(j1, 'addr-cards-off') && !btn(j1, 'source-off'), 'look again, start anyway, cut over again; no cards-off where the platform cannot');
+    assert.ok(/Look again and start/.test(btn(j1, 'addr-look').textContent) && /Start anyway/.test(btn(j1, 'boot').textContent), 'named plainly');
+    assert.strictEqual((acts || []).filter((x) => x.primary).map((x) => x.id).join(','), 'addr-look', 'one primary action: look again');
+    // Starting anyway asks first and names the address.
+    btn(j1, 'boot').click(); await win.timers.advance(100);
+    assert.ok(/192\.0\.2\.10 \(00:50:56:aa:bb:01\)/.test(dlg().textContent) && /two machines answer on one address/.test(dlg().textContent) && /The record will say that you chose to start/.test(dlg().textContent), 'the confirmation: ' + dlg().textContent);
+    dlg().querySelectorAll('button').filter((b) => /Cancel/.test(b.textContent))[0].click(); await win.timers.advance(200);
+    assert.ok(w.jobs[j1.id].source_hold, 'cancelled: still waiting');
+    // Look again: no confirmation; the cutover goes on when nobody answers.
+    btn(j1, 'addr-look').click();
+    await win.timers.advance(2500);
+    assert.ok(!w.jobs[j1.id].source_hold && w.jobs[j1.id].state === 'done', 'looked again, nobody answers, started: ' + w.jobs[j1.id].state);
+    assert.ok(w.jobs[j1.id].log.some((l) => /looked again on its network: nobody answers any more/.test(l)) && !w.jobs[j1.id].log.some((l) => /a person started the new VM/.test(l)), 'recorded as a look, not as a person\'s word');
+    // Another machine holds the address; the platform can disconnect cards.
+    const j2 = held(false, true);
+    await open(j2);
+    assert.ok(/That is not a network card of .+: another machine holds this address/.test(main().textContent) && main().textContent.indexOf(T('story.addr.todoOther')) >= 0, 'another machine: said so');
+    assert.ok(btn(j2, 'addr-cards-off') && /network cards disconnected/.test(btn(j2, 'addr-cards-off').textContent), 'cards-off offered where the platform can');
+    btn(j2, 'addr-cards-off').click(); await win.timers.advance(100);
+    assert.ok(/every network card disconnected/.test(dlg().textContent) && /Connect the cards on the platform/.test(dlg().textContent), 'the confirmation says what it does: ' + dlg().textContent);
+    dlg().querySelectorAll('button').filter((b) => /Start disconnected/.test(b.textContent))[0].click();
+    await win.timers.advance(2500);
+    assert.ok(!w.jobs[j2.id].source_hold && w.jobs[j2.id].state === 'done' && w.jobs[j2.id].log.some((l) => /with its network cards disconnected, because 192\.0\.2\.10 answers from/.test(l)), 'started disconnected, recorded');
+    // Started on a person's word.
+    const j3 = held(false, false);
+    await open(j3);
+    btn(j3, 'boot').click(); await win.timers.advance(100);
+    dlg().querySelectorAll('button').filter((b) => /Start it anyway/.test(b.textContent))[0].click();
+    await win.timers.advance(2500);
+    assert.ok(w.jobs[j3.id].state === 'done' && w.jobs[j3.id].log.some((l) => /a person started the new VM although 192\.0\.2\.10 answers from 00:50:56:aa:bb:01/.test(l)), 'recorded as a person\'s word');
+    // While the new VM looks, or when its boot image does not report, the look is not offered twice.
+    const j4 = held(true, false);
+    j4.source_hold.looking = 'abc'; w._rowsClean = false; w.changed();
+    await open(j4);
+    assert.ok(!btn(j4, 'addr-look') && btn(j4, 'boot') && main().textContent.indexOf(T('story.addr.looking')) >= 0, 'looking: said, and not offered again');
+    // The words in Thai, technical terms in Latin letters.
+    const { th } = win.HC.i18n.dicts;
+    ['story.addr.title', 'story.addr.own', 'story.addr.other', 'story.addr.todoOwn', 'story.addr.todoOther', 'story.addr.looking', 'addr.look', 'addr.start', 'addr.cardsOff', 'addr.lookDone',
+      'addr.confirm.l1', 'addr.confirm.l3', 'addr.confirm.do', 'addr.cards.title', 'addr.cards.l1', 'addr.cards.l2', 'addr.cards.do', 'set.addr.label', 'set.addr.hint', 'set.addr.on', 'set.addr.off', 'cut.bothOnNoLook']
+      .forEach((k) => assert.ok(th[k] && /[฀-๿]/.test(th[k]), 'Thai text for ' + k));
+    assert.ok(/MAC address/.test(th['story.addr.todoOther']) && /ARP/.test(th['set.addr.hint']) && /IPv6/.test(th['set.addr.hint']), 'technical terms stay in Latin letters in Thai');
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  await test('settings: the look for the source\'s address before a new VM starts is on, says what it does and what it does not see, and can be switched off; the cutover dialog then says so', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en');
+    const A = win.HC.app, T = (k, v) => win.HC.t(k, v);
+    await visit(win, '#/settings');
+    const main = win.document.getElementById('main');
+    const box = (k) => main.querySelectorAll('input').filter((x) => x.getAttribute('data-key') === k)[0];
+    assert.ok(box('set-addr') && box('set-addr').checked === true, 'on by default');
+    assert.ok(main.textContent.indexOf(T('set.addr.label')) >= 0 && main.textContent.indexOf(T('set.addr.hint')) >= 0, 'label and hint shown');
+    assert.ok(/isn't started and the cutover waits for you/.test(T('set.addr.hint')) && /proxy ARP/.test(T('set.addr.hint')) && /IPv6 isn't looked for/.test(T('set.addr.hint')), 'the hint says what happens, when to switch it off, and what is not seen');
+    assert.ok(/waits for you/.test(T('cut.bothOn')) && /switched off/.test(T('cut.bothOnNoLook')), 'the cutover dialog\'s line for a source left running says which');
+    box('set-addr').checked = false; box('set-addr').dispatchEvent(mkEvent('change'));
+    await win.timers.advance(1500);
+    assert.strictEqual(A.S.options.address_check, false, 'switched off when asked');
+    assert.strictEqual(A.S.options.restore_ip, true, 'the IP switch is a separate one');
+    assert.ok(box('set-addr').checked === false, 'shown off');
   });
 
   await test('the cutover dialog asks SCP before the confirmation; a planned cutover that waits or did not start says so on the page', async () => {
@@ -5167,6 +5599,64 @@ function stateWith(jobs, extraNodes) {
     }
     assert.deepStrictEqual(badText(win), []);
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  await test('the new VM\'s TPM 2.0: one line on the machine page when the source has one ("as the source (the source has one)"), one choice under Advanced options and in the settings until the VM is made, sent as tpm; nothing for a source without one', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, w = A.demo.world;
+      const main = () => win.document.getElementById('main');
+      const sent = []; const act = w.action;
+      w.action = function (id, action, arg) { if (action === 'settings') sent.push(JSON.parse(arg)); return act.apply(this, arguments); };
+      const open = async (id) => { await visit(win, '#/machine/' + encodeURIComponent(id)); await win.timers.advance(1500); return main(); };
+      const fresh = Object.values(w.jobs).filter((x) => x.state === 'new' && !x.vm && !w.isManual(x) && x.spec && w.nodes[x.source_node]);
+      const j = fresh[0], o = fresh.filter((x) => x.source_node !== j.source_node)[0];
+      w.nodes[j.source_node].machine.tpm = '2.0'; w.changed();
+      await open(j.id);
+      const line = main().querySelector('[data-tpm]');
+      assert.ok(line && line.getAttribute('data-tpm') === 'source', lang + ': the line on the machine page');
+      if (lang === 'en') assert.ok(/TPM 2\.0 on the new VM/.test(main().textContent) && line.textContent === 'As the source (the source has one)', 'said in words: ' + line.textContent);
+      r3k(main(), 'button', 'd-jset').click(); await win.timers.advance(200);
+      let form = main().querySelector('[data-form="jset"]');
+      const sel = r3k(form, 'select', 'js-tpm');
+      assert.ok(sel && sel.querySelectorAll('option').length === 3 && form.querySelector('[data-tpm-field="source"]'), lang + ': one control with three values, as the source chosen');
+      assert.ok(/Suspend-BitLocker -RebootCount 0/.test(form.textContent), lang + ': the hint says what it means for BitLocker');
+      sel.value = 'off'; sel.dispatchEvent(mkEvent('change')); await win.timers.advance(50);
+      r3k(main(), 'button', 'js-save').click(); await win.timers.advance(1500);
+      assert.deepStrictEqual(sent, [{ tpm: 'off' }], lang + ': only the setting is sent');
+      assert.ok(w.jobs[j.id].params.tpm === 'off' && !w.jobs[j.id].spec.tpm, lang + ': kept as the job param, the new VM without one');
+      assert.strictEqual(main().querySelector('[data-tpm]').getAttribute('data-tpm'), 'off', lang + ': and read back');
+      assert.throws(() => w.action(j.id, 'settings', JSON.stringify({ tpm: 'yes' })), /source, on or off/);
+      // A source without a TPM: no line; the choice is still there before the VM is made.
+      if (o) {
+        w.nodes[o.source_node].machine.tpm = 'none'; w.changed();
+        await open(o.id);
+        assert.ok(!main().querySelector('[data-tpm]'), lang + ': no line for a source without a TPM');
+      }
+      // A made VM: the choice is not offered.
+      const made = Object.values(w.jobs).filter((x) => x.vm && !w.isManual(x) && x.state === 'synced' && !x.then_cutover)[0];
+      if (made) {
+        await open(made.id);
+        r3k(main(), 'button', 'd-jset').click(); await win.timers.advance(200);
+        assert.ok(!r3k(main().querySelector('[data-form="jset"]'), 'select', 'js-tpm'), lang + ': not offered once the VM is made');
+      }
+      // The set-up form: under Advanced options, sent as a job param only when it is not "as the source".
+      const src = A.M.sources.filter((s) => s.name === 'mail-gw')[0];
+      if (src && lang === 'en') {
+        await visit(win, '#/setup/' + src.id);
+        const m2 = win.document.getElementById('main');
+        m2.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'setup-adv-btn')[0].click(); await win.timers.advance(10);
+        const ts = win.document.getElementById('setup-adv').querySelectorAll('select').filter((s) => s.getAttribute('data-key') === 'setup-tpm')[0];
+        assert.ok(ts && win.document.getElementById('setup-adv').querySelectorAll('[data-tpm-field]').map((x) => x.getAttribute('data-tpm-field')).join() === 'source', 'under Advanced options, as the source by default');
+        ts.value = 'on'; ts.dispatchEvent(mkEvent('change')); await win.timers.advance(10);
+        m2.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'setup-save-only')[0].click();
+        await win.timers.advance(2000);
+        const it = A.M.byId(decodeURIComponent(win.location.hash.split('/')[2]));
+        assert.ok(it && it.job.params.tpm === 'on' && it.job.spec.tpm === true, 'the choice travels with the job');
+      }
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
   });
 
   await test('make the new VM again with other settings: typed, the VM is deleted, the machine is as before its VM was made; not for a hand-made VM', async () => {
@@ -5568,7 +6058,7 @@ function stateWith(jobs, extraNodes) {
     ctl.querySelectorAll('button').filter((b) => /Remove connection/.test(b.textContent))[0].click(); await win.timers.advance(100);
     lastBtn(win).click(); await win.timers.advance(1200);
     assert.ok(w.conns['scp-demo'], 'not removed under its destination');
-    assert.ok(/destination scp-pool-x makes its VMs through this SCP/.test(win.document.body.textContent), 'the manager\'s reason');
+    assert.ok(/destination [a-z0-9-, ]*scp-pool-x[a-z0-9-, ]* makes its VMs through this SCP/.test(win.document.body.textContent), 'the manager\'s reason');
     // Its address is on the card; with the key lost the card keeps what the
     // manager knows (address, the destinations that wait) and can be removed.
     const host = String(w.conns['scp-demo'].url).replace(/^https?:\/\//, '');
@@ -6163,7 +6653,8 @@ function stateWith(jobs, extraNodes) {
     const box = () => main().querySelectorAll('div').filter((x) => x.getAttribute('data-ceilings') != null)[0];
     assert.ok(box() && box().getAttribute('data-ceilings') === '0', 'the ceilings are on the page, none changed');
     const f = (k) => r3k(main(), 'input', 'ceil-' + k);
-    ['copies_per_host_max', 'copies_per_datastore_max', 'copies_per_site_max', 'copies_total_max', 'creates_per_destination_max', 'batch_parallel_max', 'handover_parallel_max'].forEach((k) => assert.ok(f(k), k + ' has a field'));
+    ['copies_per_host_max', 'copies_per_datastore_max', 'copies_per_site_max', 'copies_total_max', 'creates_per_destination_max', 'batch_parallel_max', 'handover_parallel_max', 'source_free_pct', 'source_free_gib'].forEach((k) => assert.ok(f(k), k + ' has a field'));
+    assert.ok(f('source_free_pct').getAttribute('placeholder') === 'default: 5' && f('source_free_gib').getAttribute('placeholder') === 'default: 10', 'the floor on a source datastore, with its defaults');
     assert.ok(f('copies_total_max').value === '' && f('copies_total_max').getAttribute('placeholder') === 'default: 100', 'an empty field with the default said');
     const sent = []; const h0 = w.handle.bind(w);
     w.handle = function (path, o) { if (path === '/api/options' && o && o.method === 'POST') sent.push(JSON.parse(JSON.stringify(o.body))); return h0(path, o); };
@@ -6181,6 +6672,13 @@ function stateWith(jobs, extraNodes) {
     set('copies_total_max', ''); r3k(main(), 'button', 'ceil-save').click(); await win.timers.advance(1500);
     assert.deepStrictEqual(sent[1], { copies_total_max: 0 }, 'empty goes back to the default');
     assert.ok(box().getAttribute('data-ceilings') === '1', 'one left');
+    // The floor on a source datastore: its own range, sent like the others.
+    set('source_free_pct', '80'); r3k(main(), 'button', 'ceil-save').click(); await win.timers.advance(300);
+    const err2 = main().querySelectorAll('p').filter((x) => x.getAttribute('data-ceil-error'))[0];
+    assert.ok(err2 && /Free space kept on a source datastore \(per cent\): a whole number from 1 to 50/.test(err2.textContent) && sent.length === 2, 'the share has its own range: ' + (err2 && err2.textContent));
+    set('source_free_pct', '8'); set('source_free_gib', '50'); r3k(main(), 'button', 'ceil-save').click(); await win.timers.advance(1500);
+    assert.deepStrictEqual(sent[2], { source_free_pct: 8, source_free_gib: 50 }, 'the floor is sent');
+    assert.ok(f('source_free_pct').value === '8' && f('source_free_gib').value === '50', 'and shown as set');
     w.handle = h0;
     assert.deepStrictEqual(badText(win), []);
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
@@ -6281,7 +6779,7 @@ function stateWith(jobs, extraNodes) {
     assert.ok(b && b.getAttribute('data-go-back') === 'shutdown', 'the steps are on the page');
     assert.ok(/Shut the new VM down first/.test(b.textContent) && /must never be on the network together/.test(b.textContent), 'the new VM off first, and why');
     assert.ok(/The source was shut down\. Power it on again on its platform\./.test(b.textContent), 'what the cutover did and its undo');
-    assert.ok(/hcimig copies one way/.test(b.textContent) && /hcimig does not do this for you/.test(b.textContent), 'what is lost, and that a person does it');
+    assert.ok(/hcimig copies one way/.test(b.textContent) && /hcimig does it only when you say so/.test(b.textContent), 'what is lost, and that it is done on a person\'s word only');
     b = await look('keep', 'seen keep');
     assert.ok(b.getAttribute('data-go-back') === 'keep' && /left running and on the network\. Nothing was changed on it/.test(b.textContent), 'a source left running');
     b = await look('disconnect', 'seen disconnect');
@@ -6290,6 +6788,116 @@ function stateWith(jobs, extraNodes) {
     const other = A.M.items.filter((x) => x.job && x.job.state === 'synced')[0];
     await visit(win, '#/machine/' + encodeURIComponent(other.id)); await win.timers.advance(1500);
     assert.ok(!box(), 'not on a machine that is not cut over');
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+  // ------------------------------------------------ the check after a cutover
+  for (const lang of ['en', 'th']) {
+    await test('after a cutover: the page and the row say checked, not checked yet or needs a look; Today counts them (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, w = A.demo.world, T = (k) => win.HC.t(k);
+      const main = () => win.document.getElementById('main');
+      const done = Object.values(w.jobs).filter((j) => j.state === 'done' && !j.target);
+      assert.ok(done.length >= 3, 'three finished machines in the demo');
+      const at = w.now - 3 * 3600000;
+      done.forEach((j, i) => { j.check = w.demoCheck(j, { check: i === 1 ? 'pending' : i === 2 ? 'look' : 'checked' }, at); });
+      w._rowsClean = false; w.changed(); await win.timers.advance(3000);
+      const page = async (j) => {
+        await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+        return main().querySelectorAll('div').filter((x) => x.getAttribute('data-check'))[0];
+      };
+      let c = await page(done[0]);
+      assert.ok(c && c.getAttribute('data-check') === 'checked' && c.textContent.indexOf(T('check.checked')) >= 0, 'checked, in one line');
+      assert.ok(!c.querySelectorAll('p').some((x) => x.classList.contains('tone-warn')), 'the good case is quiet');
+      assert.ok(c.querySelectorAll('li').filter((x) => x.getAttribute('data-check-row')).length >= 3, 'what each statement rests on, behind a fold');
+      c = await page(done[1]);
+      assert.ok(c.getAttribute('data-check') === 'pending' && c.textContent.indexOf(T('check.pending')) >= 0 && c.textContent.indexOf(T('check.pending.note')) >= 0, 'not checked yet is not a failure, and says so');
+      c = await page(done[2]);
+      // The story above is the check's: the state is its title and the reason stands before what to do, each said once.
+      const txt = main().textContent, nth = (s) => txt.split(s).length - 1;
+      assert.ok(c.getAttribute('data-check') === 'look' && nth(T('check.look')) === 1 && nth(done[2].check.why) === 1, 'needs a look, with why, said once');
+      assert.ok(txt.indexOf(done[2].check.why) < txt.indexOf(T('check.look.todo')), 'the reason before what to do');
+      assert.ok(main().textContent.indexOf(T('check.look.todo')) >= 0, 'and what to do');
+      // The list and Today, from the manager's rows and summary.
+      const S = w.summary(), row = (j) => w.machines({}).machines.filter((r) => r.id === j.id)[0];
+      assert.deepStrictEqual([S.checks.pending, S.checks.look], [1, 1]);
+      assert.ok(S.problems.some((p) => p.cause === 'check-look' && p.count === 1), 'needs a look is a cause of its own');
+      assert.ok(row(done[2]).check === 'look' && row(done[2]).turn === 'you' && row(done[2]).group === 'done', 'its row: a person\'s turn, and still done');
+      assert.ok(row(done[1]).check === 'pending' && row(done[1]).turn !== 'you' && !row(done[1]).cause, 'not checked yet asks nobody');
+      assert.ok(w.machines({ unchecked: 'yes' }).total === 1 && w.machines({ unchecked: 'yes' }).machines[0].id === done[1].id, 'the filter finds the ones not checked yet');
+      await visit(win, '#/'); await win.timers.advance(1500);
+      const un = main().querySelector('[data-unchecked]');
+      assert.ok(un && un.getAttribute('data-unchecked') === '1' && un.querySelector('a').getAttribute('href') === '#/machines?view=table&unchecked=yes', 'Today: a quiet count with the way to them');
+      assert.ok(main().querySelectorAll('li').some((x) => x.getAttribute('data-cause-row') === 'check-look' && x.textContent.indexOf(T('cause.check-look')) >= 0), 'Today: needs a look among what needs a person');
+      await visit(win, '#/machines?view=table&cause=check-look'); await win.timers.advance(1500);
+      assert.ok(main().textContent.indexOf(T('check.short.look')) >= 0 && main().textContent.indexOf(done[2].name) >= 0, 'the row says it');
+      // Settings: the look at the address can be switched off for the site.
+      await visit(win, '#/settings'); await win.timers.advance(1500);
+      assert.ok(win.document.body.textContent.indexOf(T('set.ans.label')) >= 0, 'the switch is with the other switches of a copy and cutover');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+  }
+  await test('going back after a cutover: on a person\'s order with the name typed; the new VM off and kept, the machine ready for a new cutover; not offered without a source or on an older manager', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en');
+    const A = win.HC.app, w = A.demo.world;
+    const main = () => win.document.getElementById('main');
+    const btn = (k) => win.document.body.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === k)[0];
+    const done = Object.values(w.jobs).filter((x) => x.state === 'done' && !x.target && w.nodes[x.source_node] && !w.isManual(x));
+    const j = done[0], other = done[1];
+    assert.ok(j && other, 'two finished machines with a source in the demo');
+    j.source_after = 'shutdown'; w.changed();
+    await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+    const b = btn('go-back-' + j.id);
+    assert.ok(b, 'the action is with the steps of going back');
+    b.click(); await win.timers.advance(600);
+    const d = win.document.body.querySelectorAll('dialog').slice(-1)[0];
+    assert.ok(/powers the new VM off/.test(d.textContent) && /not deleted/.test(d.textContent) && /stays on the new VM only/.test(d.textContent) && /started again by its reader/.test(d.textContent), 'what it does and what is lost, before it is done');
+    assert.strictEqual(w.jobs[j.id].state, 'done', 'nothing before the name is typed');
+    await typeAndConfirm(win, j.name); await win.timers.advance(2500);
+    const g = w.jobs[j.id];
+    assert.ok(g.state === 'failed' && g.failed_step === 'cutover.go-back' && g.back && !g.check && g.vm && g.passes[g.passes.length - 1].given_up, 'as the manager: not cut over any more, the new VM kept');
+    assert.strictEqual(w.machines({}).machines.filter((r) => r.id === j.id)[0].cause, 'went-back', 'its row has its own cause, not "the new VM does not report in"');
+    await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+    assert.ok(/Went back to the source/.test(main().textContent) && /powered off through the platform/.test(main().textContent), 'the page says what was done');
+    assert.ok(/Restart the new VM from the boot image/.test(main().textContent), 'the next step to a new cutover is offered');
+    assert.ok(!btn('go-back-' + j.id), 'not offered twice');
+    // A source hcimig no longer knows: the steps stay, the action is not offered.
+    delete w.nodes[other.source_node]; w.changed();
+    await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(other.id)); await win.timers.advance(1500);
+    assert.ok(main().querySelectorAll('div').some((x) => x.getAttribute('data-go-back')) && !btn('go-back-' + other.id), 'no source: nothing hcimig could bring back');
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    // An older manager: no check, no action; the steps by hand as before.
+    const old = await bootDemo('?demo=1&all=1&old=1', 'en');
+    const oj = Object.values(old.HC.app.demo.world.jobs).filter((x) => x.state === 'done')[0];
+    await visit(old, '#/machine/' + encodeURIComponent(oj.id)); await old.timers.advance(1500);
+    const om = old.document.getElementById('main');
+    assert.ok(!om.querySelectorAll('div').some((x) => x.getAttribute('data-check')), 'an older manager: no check line');
+    assert.ok(om.querySelectorAll('div').some((x) => x.getAttribute('data-go-back')) && /hcimig does not do this for you/.test(om.textContent), 'the steps by hand');
+    assert.ok(!old.document.body.querySelectorAll('button').some((x) => /^go-back-/.test(x.getAttribute('data-key') || '')), 'no action');
+    assert.deepStrictEqual(Object.keys(old.HC.i18n.missing), []);
+  });
+  await test('a wave is held when one of its machines needs a look after its cutover; a person releases it', async () => {
+    const win = await bootDemo('?demo=1&scale=3000', 'en');
+    const A = win.HC.app, w = A.demo.world;
+    const main = () => win.document.getElementById('main');
+    const j = Object.values(w.jobs).filter((x) => x.state === 'done' && !x.target)[0];
+    j.wave = 'w-pilot'; j.check = w.demoCheck(j, { check: 'look' }, w.now - 3600000);
+    w.waves['w-pilot'].hold = { job: j.id, name: j.name, why: j.check.why, at: new Date(w.now).toISOString() };
+    w._rowsClean = false; w.changed();
+    await visit(win, '#/waves/w-pilot'); await win.timers.advance(1500);
+    const hold = () => main().querySelectorAll('div').filter((x) => x.getAttribute('data-wave-hold'))[0];
+    assert.ok(hold() && hold().getAttribute('data-wave-hold') === j.id && hold().textContent.indexOf(j.name) >= 0 && hold().textContent.indexOf(j.check.why) >= 0, 'the wave says it is held, by which machine and why');
+    assert.ok(/planned cutovers that are left in this wave wait/.test(hold().textContent) && /Nothing that runs is stopped/.test(hold().textContent), 'and what that means');
+    const rel = win.document.body.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'wv-release')[0];
+    assert.ok(rel, 'a person can release it');
+    rel.click(); await win.timers.advance(2500);
+    assert.ok(!w.waves['w-pilot'].hold && !hold(), 'released');
+    assert.strictEqual(w.jobs[j.id].check.state, 'look', 'the machine itself is as it was');
+    // The setting is the wave's own, on by default.
+    await visit(win, '#/waves/w-pilot/edit'); await win.timers.advance(1500);
+    assert.ok(/Hold the planned cutovers when a machine of this wave needs a look/.test(main().textContent), 'the wave\'s setting');
     assert.deepStrictEqual(badText(win), []);
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
   });
@@ -6659,6 +7267,24 @@ function stateWith(jobs, extraNodes) {
     assert.deepStrictEqual(badText(win), []);
   });
 
+  await test('a menu is not drawn under the block after it: the page-enter animations keep no end state, and the block of an open menu is lifted', () => {
+    // The owner, 2026-12-11: after going from a machine back to the list,
+    // Export opened UNDER the sticky filter bar. The page-enter animation
+    // had fill-mode both: while .main keeps is-entering (the list redraws
+    // itself, so the class stays), every block of the page was a layer of
+    // its own and the menu could not leave its block. The fake DOM lays
+    // nothing out, so the style rules themselves are checked here; the
+    // real check was a hit-test of every menu on every demo page in Chrome.
+    const css = require('fs').readFileSync(require('path').resolve(__dirname, '..', 'web', 'app.css'), 'utf8');
+    const keeps = (css.match(/^[^\n{}]*(?:is-entering|is-fresh)[^\n{}]*\{[^}]*animation:[^;}]*\b(?:both|forwards)\b[^}]*\}/gm) || []);
+    assert.deepStrictEqual(keeps, [], 'a one-shot animation of a just-opened page keeps its end state (use backwards): each block becomes a layer and menus go under the next block');
+    assert.ok(/\.page > :has\(\.more\[open\]\) \{ z-index: (\d+); \}/.test(css), 'the block of an open menu is lifted');
+    const lift = Number(/\.page > :has\(\.more\[open\]\) \{ z-index: (\d+); \}/.exec(css)[1]);
+    const zOf = (sel) => { const m = new RegExp('^' + sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ' \\{[^}]*z-index: (\\d+)', 'm').exec(css); assert.ok(m, 'z-index of ' + sel); return Number(m[1]); };
+    ['.table-tools', '.bulk-bar', '.jump', '.rules-bar', '.fl-bulk'].forEach((bar) => assert.ok(zOf(bar) < lift, bar + ' (sticky) stays under the block of an open menu'));
+    assert.ok(lift < zOf('.topbar'), 'and that block stays under the top bar');
+  });
+
   await test('a menu opens where it can be seen: below its button, or above when a box around it would cut it off', async () => {
     const win = await bootDemo('?demo=1&scale=300', 'en');
     const U = win.HC.ui;
@@ -6693,7 +7319,8 @@ function stateWith(jobs, extraNodes) {
     const head = main().querySelector('.page-actions');
     const menu = head.querySelector('[data-more="export"]');
     assert.ok(menu && /Export/.test(menu.querySelector('summary').textContent), 'one Export button');
-    assert.strictEqual(head.querySelectorAll('a').filter((a) => a.getAttribute('data-report')).length, 2, 'report and CSV are in the menu');
+    assert.strictEqual(head.querySelectorAll('a').filter((a) => a.getAttribute('data-report')).length, 3, 'report, CSV and the CSV per network card are in the menu');
+    assert.ok(/rows=cards/.test(menu.querySelector('[data-report="cards"]').getAttribute('href')) && /one line per network card/.test(menu.textContent), 'the cards CSV says what it is');
     assert.ok(head.querySelectorAll('a').filter((a) => a.getAttribute('data-report')).every((a) => menu.contains(a)), 'and nowhere else in the head');
     assert.ok(/Report to read or print/.test(menu.textContent) && /CSV for a spreadsheet/.test(menu.textContent), 'each says what it is for');
     // Connections under the list: the first four, then one link to all of them.
@@ -6983,6 +7610,634 @@ function stateWith(jobs, extraNodes) {
       await visit(win, h);
       assert.ok(!main.querySelector('.skeleton, .sk, .sk-line'), h + ': no grey blocks');
       main.querySelectorAll('.loading').forEach((l) => assert.ok(l.getAttribute('data-loading') && l.getAttribute('data-loading') !== T('common.loading'), h + ': a loader says what it reads'));
+    }
+  });
+
+  for (const lang of ['en', 'th']) {
+    await test('volumes read without a shadow copy (' + lang + '): the Cut over dialog names them and asks for the person\'s word before the cutover is taken', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const w = A.demo.world, jobs = Object.keys(w.jobs).map((k) => w.jobs[k]);
+      const dlg = () => win.document.body.querySelector('dialog');
+      const erp = jobs.filter((x) => x.name === 'erp-db01')[0];
+      erp.shadow_live = { volumes: ['D: (no shadow copy: Win32_ShadowCopy.Create returned 0x8004231f)'], at: new Date().toISOString(), pass: 3 };
+      assert.throws(() => w.action(erp.id, 'cutover'), /without a shadow copy/, 'the manager refuses it as it is');
+      await visit(win, '#/machine/' + encodeURIComponent(erp.id)); w.changed(); await win.timers.advance(4000);
+      main().querySelectorAll('button').filter((x) => (x.getAttribute('data-key') || '') === 'd-' + erp.id + ':cutover')[0].click();
+      await win.timers.advance(50);
+      const d = dlg();
+      const hold = d.querySelector('[data-live-hold]');
+      assert.ok(hold && hold.getAttribute('data-live-hold') === 'word' && hold.textContent.indexOf('D: (no shadow copy') >= 0 && hold.textContent.indexOf(T('live.title')) >= 0, 'named, with the reason: ' + (hold && hold.textContent));
+      const i = d.querySelectorAll('input').filter((x) => ['radio', 'checkbox', 'datetime-local'].indexOf(x.getAttribute('type')) < 0 && x.getAttribute('data-key') !== 'cut-stop-services')[0];
+      i.value = erp.name; i.dispatchEvent(mkEvent('input'));
+      const press = async (label) => { d.querySelectorAll('button').filter((b) => b.textContent === label)[0].click(); await win.timers.advance(2000); };
+      await press(T('act.cutoverNow'));
+      assert.ok(dlg() && dlg().open && erp.state === 'synced' && !erp.shadow_live.accepted_at, 'without the word the dialog stays and nothing is asked of the manager');
+      const box = d.querySelectorAll('input').filter((x) => x.getAttribute('data-key') === 'cut-live-ack')[0];
+      box.checked = true; box.dispatchEvent(mkEvent('change'));
+      await press(T('act.cutoverNow'));
+      assert.ok(erp.shadow_live.accepted_at && erp.shadow_live.accepted_by, 'the word is recorded first, with who');
+      assert.strictEqual(erp.state, 'cutover', 'then the cutover is taken');
+    });
+    await test('roles (' + lang + '): the Cut over dialog says what the machine is; a domain controller is cut over with its source off first or on the person\'s word; its test start asks for an isolated network', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const w = A.demo.world, jobs = Object.keys(w.jobs).map((k) => w.jobs[k]);
+      const dlg = () => win.document.body.querySelector('dialog');
+      const open = async (j, act) => {
+        await visit(win, '#/machine/' + encodeURIComponent(j.id)); w.changed(); await win.timers.advance(4000);
+        const b = main().querySelectorAll('button').filter((x) => (x.getAttribute('data-key') || '') === 'd-' + j.id + ':' + act)[0];
+        assert.ok(b, act + ' offered for ' + j.name);
+        b.click(); await win.timers.advance(50);
+        assert.ok(dlg() && dlg().open, 'dialog open');
+        return dlg();
+      };
+      const typeName = (d, name) => { const i = d.querySelectorAll('input').filter((x) => ['radio', 'checkbox', 'datetime-local'].indexOf(x.getAttribute('type')) < 0 && x.getAttribute('data-key') !== 'cut-stop-services')[0]; i.value = name; i.dispatchEvent(mkEvent('input')); };
+      const press = async (d, label) => { d.querySelectorAll('button').filter((b) => b.textContent === label)[0].click(); await win.timers.advance(2000); };
+      const dcRole = { kind: 'domain-controller', evidence: 'Windows calls itself a domain controller (ProductType LanmanNT); service NTDS' };
+
+      // A machine without such a role: nothing about it in the dialog.
+      const plain = jobs.filter((x) => x.name === 'crm-app')[0];
+      let d = await open(plain, 'cutover');
+      assert.ok(!d.querySelector('[data-cut-roles]'), 'no role, no line');
+      await press(d, T('common.cancel'));
+
+      // SQL Server on a source hcimig runs in (seeded): one line, with the services to stop, in order.
+      const erp = jobs.filter((x) => x.name === 'erp-db01')[0];
+      assert.ok(erp.guest_roles && erp.guest_roles.roles[0].kind === 'sql-server', 'seeded');
+      d = await open(erp, 'cutover');
+      let line = d.querySelectorAll('p').filter((x) => x.getAttribute('data-role') === 'sql-server')[0];
+      // A Windows machine with the agent: the line points to the field below, where the same names are offered, none chosen for the person.
+      assert.ok(line && line.textContent === T('role.db.stopField', { what: 'SQL Server (default instance)', stop: 'SQLSERVERAGENT, MSSQLSERVER' }), 'the line: ' + (line && line.textContent));
+      const offered = d.querySelector('[data-cut-stop-found]');
+      assert.ok(offered && offered.getAttribute('data-cut-stop-found') === 'SQLSERVERAGENT,MSSQLSERVER', 'the services of the role are offered in the field');
+      assert.ok(!d.querySelector('[data-role-dc]'), 'not a domain controller');
+      await press(d, T('common.cancel'));
+
+      // The same machine is also a domain controller. hcimig runs in it and cannot take it off before the final copy:
+      // whatever is chosen for the source, the person's word is needed.
+      erp.guest_roles.roles = [dcRole].concat(erp.guest_roles.roles);
+      d = await open(erp, 'cutover');
+      let dc = d.querySelector('[data-role-dc]');
+      assert.ok(dc && dc.getAttribute('data-role-dc') === 'word' && dc.textContent.indexOf(T('role.dc.unsafe')) >= 0 && dc.textContent.indexOf(T('role.dc.way.none')) >= 0, 'refused as it is, with the safe ways: ' + (dc && dc.textContent));
+      typeName(d, erp.name);
+      await press(d, T('act.cutoverNow'));
+      assert.ok(dlg() && dlg().open && erp.state === 'synced' && !erp.role_ack, 'without the word the dialog stays and nothing is asked of the manager');
+      let box = d.querySelectorAll('input').filter((x) => x.getAttribute('data-key') === 'cut-role-ack')[0];
+      box.checked = true; box.dispatchEvent(mkEvent('change'));
+      await press(d, T('act.cutoverNow'));
+      assert.ok(erp.role_ack && erp.role_ack.kind === 'domain-controller', 'the word is recorded first');
+      assert.strictEqual(erp.state, 'cutover', 'then the cutover is taken');
+      assert.ok(erp.log.some((l) => /a person chose to cut over this domain controller/.test(l)), 'in the record');
+
+      // A domain controller read through its platform: shut down or disconnected first is the safe way, and no word is asked then.
+      const hv = jobs.filter((x) => x.name === 'fin-hv')[0];
+      delete hv.unreadable;
+      hv.guest_roles = { at: new Date().toISOString(), from: 'copied-disks', roles: [dcRole] };
+      assert.throws(() => w.action(hv.id, 'cutover'), /domain controller/, 'the manager refuses it as it is set up');
+      assert.throws(() => w.action(hv.id, 'cutover-at', new Date(Date.now() + 3600000).toISOString()), /domain controller/, 'and a planned cutover too');
+      d = await open(hv, 'cutover');
+      dc = d.querySelector('[data-role-dc]');
+      assert.ok(dc && dc.getAttribute('data-role-dc') === 'word' && dc.textContent.indexOf(T('role.dc.way.choose')) >= 0, 'left running: the word, and the choice that needs none');
+      const radios = d.querySelectorAll('input').filter((i) => i.getAttribute('type') === 'radio');
+      const off = radios.filter((r) => r.value === 'shutdown')[0];
+      off.checked = true; off.dispatchEvent(mkEvent('change'));
+      dc = d.querySelector('[data-role-dc]');
+      assert.ok(dc && dc.getAttribute('data-role-dc') === 'safe' && dc.textContent.indexOf(T('role.dc.safe.shutdown')) >= 0, 'shut down first: safe, said so');
+      assert.ok(!d.querySelectorAll('input').some((x) => x.getAttribute('data-key') === 'cut-role-ack'), 'no word asked');
+      typeName(d, hv.name);
+      await press(d, T('act.cutoverNow'));
+      assert.ok(hv.state === 'cutover' && hv.source_after === 'shutdown' && !hv.role_ack, 'cut over with the source shut down first, no word recorded: ' + hv.state);
+
+      // A test start of a domain controller's copy: only with the word that it stays isolated.
+      const fs2 = jobs.filter((x) => x.name === 'fileserver')[0];
+      w.nodes[fs2.source_node].online = true;
+      fs2.guest_roles = { at: new Date().toISOString(), from: 'source', roles: [dcRole] };
+      assert.throws(() => w.action(fs2.id, 'test-start'), /isolated/, 'the manager refuses it without the word');
+      d = await open(fs2, 'test-start');
+      assert.ok(d.querySelector('[data-test-dc]') && d.textContent.indexOf(T('test.dc')) >= 0, 'said in the dialog');
+      await press(d, T('act.testStart'));
+      assert.ok(dlg() && dlg().open && !fs2.test, 'not without the word');
+      box = d.querySelectorAll('input').filter((x) => x.getAttribute('data-key') === 'test-dc-isolated')[0];
+      box.checked = true; box.dispatchEvent(mkEvent('change'));
+      await press(d, T('act.testStart'));
+      assert.ok(fs2.test, 'with the word the test copy is made');
+    });
+  }
+  await test('notifications: Settings lists who is told, adds a webhook and an email destination without ever showing an address or a secret again, sends a test, saves how often', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en');
+    const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v);
+    const main = () => win.document.getElementById('main');
+    const key = (k, rootEl) => (rootEl || main()).querySelector('[data-key="' + k + '"]');
+    const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+    const type = (i, v) => { i.value = v; i.dispatchEvent(mkEvent('input')); };
+    const save = async () => { dlg().querySelectorAll('button').filter((b) => b.textContent === T('hk.save'))[0].click(); await win.timers.advance(1500); };
+    await visit(win, '#/settings?g=tell');
+    await win.timers.advance(800);
+    const card = () => main().querySelector('[data-notify-card]');
+    assert.ok(card() && main().querySelector('[data-hooks-card]'), 'both cards in the group');
+    assert.strictEqual(card().getAttribute('data-notify-n'), '1', 'the demo has one destination');
+    const tab = () => main().querySelectorAll('[data-set-tab]').filter((b) => b.getAttribute('data-set-tab') === 'tell')[0];
+    assert.ok(tab().textContent.indexOf('One destination') >= 0, 'the tab says how many are told: ' + tab().textContent);
+    assert.ok(/Last sent/.test(card().textContent), 'the last result of a destination');
+    // A webhook: its address and its secret are typed once.
+    key('ntf-add-webhook').click(); await win.timers.advance(100);
+    assert.ok(dlg().querySelector('[data-ntf-form="webhook"]') && dlg().querySelectorAll('input[type=checkbox]').length === 5, 'the form, with the five things to tell about');
+    type(key('ntf-name', dlg()), 'night shift');
+    type(key('ntf-url', dlg()), 'https:' + '//chat.demo.invalid/services/T000/B000/SECRETTOKEN');
+    type(key('ntf-secret', dlg()), 'the-shared-secret');
+    // Only finished cutovers and waves for this one.
+    ['problem', 'offline', 'platform'].forEach((c) => { const b = key('ntf-ev-' + c, dlg()); b.checked = false; b.dispatchEvent(mkEvent('change')); });
+    await save();
+    assert.strictEqual(card().getAttribute('data-notify-n'), '2', 'added');
+    const added = w.tell().dests[1];
+    const row = () => card().querySelector('[data-ntf="' + added.id + '"]');
+    assert.ok(row() && /night shift/.test(row().textContent) && row().textContent.indexOf('…OKEN') >= 0, 'listed with its host and the last four characters: ' + row().textContent);
+    assert.ok(main().textContent.indexOf('SECRETTOKEN') < 0 && main().textContent.indexOf('the-shared-secret') < 0, 'neither the address nor the secret is on the page');
+    assert.strictEqual(added.events.join(' '), 'cutover-done wave-done', 'what it is told about');
+    assert.ok(row().textContent.indexOf(T('nt.cat.cutover-done')) >= 0 && row().textContent.indexOf(T('nt.never')) >= 0, 'its row says what and that nothing was sent yet');
+    // A test message, and its result on the row.
+    key('ntf-test-' + added.id).click(); await win.timers.advance(1500);
+    assert.ok(/Last sent/.test(row().textContent), 'the test is the last result: ' + row().textContent);
+    // Changing it keeps the address: the form shows no address.
+    key('ntf-edit-' + added.id).click(); await win.timers.advance(100);
+    assert.strictEqual(key('ntf-url', dlg()).value, '', 'the address is not sent back');
+    assert.strictEqual(key('ntf-secret', dlg()).value, '', 'nor the secret');
+    const on = key('ntf-on', dlg()); on.checked = false; on.dispatchEvent(mkEvent('change'));
+    await save();
+    assert.ok(w.tell().dests[1].off && w.tell().dests[1].address_kept && row().textContent.indexOf(T('nt.off')) >= 0, 'switched off, address kept');
+    // An email destination: a password is not sent over a plain connection.
+    key('ntf-add-email').click(); await win.timers.advance(100);
+    type(key('ntf-name', dlg()), 'ops mail'); type(key('ntf-host', dlg()), 'relay.example.invalid'); type(key('ntf-from', dlg()), 'hcimig@example.invalid'); type(key('ntf-to', dlg()), 'ops@example.invalid, night@example.invalid');
+    await save();
+    assert.strictEqual(card().getAttribute('data-notify-n'), '3');
+    assert.strictEqual(w.tell().dests[2].to.join(' '), 'ops@example.invalid night@example.invalid');
+    assert.ok(card().querySelector('[data-ntf-kind="email"]').textContent.indexOf('relay.example.invalid:587') >= 0, 'the relay and its port');
+    // How often: saved, shown again.
+    const lim = card().querySelector('[data-fold="ntf-limits"]');
+    type(key('ntf-hour', lim), '12'); key('ntf-limits-save', lim).click(); await win.timers.advance(1500);
+    assert.strictEqual(w.tell().settings.per_hour, 12);
+    assert.strictEqual(key('ntf-hour', card()).value, '12', 'shown as saved');
+    // Removing asks first.
+    key('ntf-del-' + added.id).click(); await win.timers.advance(100);
+    dlg().querySelectorAll('button').filter((b) => b.textContent === T('nt.removeDo'))[0].click(); await win.timers.advance(1500);
+    assert.strictEqual(card().getAttribute('data-notify-n'), '2', 'removed');
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    // Thai: the same group, nothing untranslated.
+    const th = await bootDemo('?demo=1&all=1', 'th');
+    await visit(th, '#/settings?g=tell'); await th.timers.advance(800);
+    assert.ok(th.document.getElementById('main').querySelector('[data-notify-card]').textContent.indexOf('การแจ้งเตือน') >= 0);
+    assert.deepStrictEqual(Object.keys(th.HC.i18n.missing), []);
+  });
+
+  await test('cutover hooks: three points in Settings; a wave and a machine take a hook of their own or none behind a fold; a held new VM says why and offers both ways out', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en');
+    const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v);
+    const main = () => win.document.getElementById('main');
+    const key = (k, rootEl) => (rootEl || main()).querySelector('[data-key="' + k + '"]');
+    const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+    const type = (i, v) => { i.value = v; i.dispatchEvent(mkEvent('input')); };
+    const save = async () => { dlg().querySelectorAll('button').filter((b) => b.textContent === T('hk.save'))[0].click(); await win.timers.advance(1500); };
+    await visit(win, '#/settings?g=tell'); await win.timers.advance(800);
+    const card = () => main().querySelector('[data-hooks-card]');
+    const point = (p, rootEl) => (rootEl || card()).querySelector('[data-hook-point="' + p + '"]');
+    assert.deepStrictEqual(card().querySelectorAll('[data-hook-point]').map((x) => x.getAttribute('data-hook-point')), ['before-cutover', 'before-start', 'after-cutover'], 'the three points, in their order');
+    assert.ok(card().querySelectorAll('[data-hook-state="unset"]').length === 3, 'none set at first');
+    assert.ok(/hcimig runs no scripts/.test(card().textContent), 'says what a hook is');
+    // The manager's hook before the start.
+    key('hook-set-global-before-start').click(); await win.timers.advance(100);
+    assert.ok(/right before hcimig starts the new VM/.test(dlg().textContent) && /An answer that is not 2xx always stops/.test(dlg().textContent), 'the dialog says when it is asked and what a refusal does');
+    type(key('hook-url', dlg()), 'https:' + '//automation.demo.invalid/dns/switch/SECRETPATH');
+    type(key('hook-secret', dlg()), 'hook-secret');
+    await save();
+    const st = point('before-start').querySelector('[data-hook-state="own"]');
+    assert.ok(st && st.textContent.indexOf('…PATH') >= 0 && /waits 30 s/.test(st.textContent) && /no answer: stop/.test(st.textContent) && /signed/.test(st.textContent), 'set: ' + point('before-start').textContent);
+    assert.ok(main().textContent.indexOf('SECRETPATH') < 0 && main().textContent.indexOf('hook-secret') < 0, 'neither its address nor its secret is on the page');
+    // After the cutover nothing waits: no "on no answer" choice.
+    key('hook-set-global-after-cutover').click(); await win.timers.advance(100);
+    assert.ok(!/When there is no answer at all/.test(dlg().textContent), 'no gate choice after the cutover');
+    dlg().querySelectorAll('button').filter((b) => /Cancel/.test(b.textContent))[0].click(); await win.timers.advance(100);
+    // A test call says what came back.
+    key('hook-test-global-before-start').click(); await win.timers.advance(1500);
+    assert.ok(/The hook answered HTTP 200/.test(win.document.body.textContent), 'the test\'s answer');
+    // A wave: the manager's hook applies until the wave says otherwise.
+    w.wavesSeed && w.wavesSeed();
+    await visit(win, '#/waves/w-pilot'); await win.timers.advance(1200);
+    let fold = main().querySelector('[data-fold="hooks-wave-w-pilot"]');
+    assert.ok(fold, 'the fold on a wave');
+    assert.ok(!fold.querySelector('[data-hook-point]'), 'nothing asked for while it is closed');
+    fold.open = true; fold.dispatchEvent(mkEvent('toggle')); await win.timers.advance(1200);
+    fold = main().querySelector('[data-fold="hooks-wave-w-pilot"]');
+    assert.ok(point('before-start', fold).querySelector('[data-hook-state="wider"]') && /The manager's hook applies/.test(point('before-start', fold).textContent), 'the wider hook is named: ' + fold.textContent);
+    key('hook-off-wave-before-start', fold).click(); await win.timers.advance(1500);
+    fold = main().querySelector('[data-fold="hooks-wave-w-pilot"]');
+    assert.ok(point('before-start', fold).querySelector('[data-hook-state="none"]'), 'none here');
+    assert.ok(w.tell().hooks.waves['w-pilot']['before-start'].off, 'kept on the manager');
+    // A machine of that wave: none applies; it takes its own.
+    const j = Object.values(w.jobs).filter((x) => x.wave === 'w-pilot' && x.state !== 'done')[0];
+    assert.ok(j, 'a machine of the wave');
+    await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+    let mf = main().querySelector('[data-fold="hooks-machine-' + j.id + '"]');
+    assert.ok(mf, 'the fold on a machine');
+    mf.open = true; mf.dispatchEvent(mkEvent('toggle')); await win.timers.advance(1500);
+    mf = main().querySelector('[data-fold="hooks-machine-' + j.id + '"]');
+    assert.ok(point('before-start', mf).querySelector('[data-hook-state="unset"]'), 'its wave has none: ' + mf.textContent);
+    key('hook-set-machine-before-start', mf).click(); await win.timers.advance(100);
+    type(key('hook-url', dlg()), 'https:' + '//automation.demo.invalid/own/hook');
+    await save(); await win.timers.advance(800);
+    mf = main().querySelector('[data-fold="hooks-machine-' + j.id + '"]');
+    assert.ok(point('before-start', mf).querySelector('[data-hook-state="own"]'), 'its own hook: ' + mf.textContent);
+    assert.ok(w.hooksView(j.id).effective['before-start'].from === 'machine', 'the machine\'s own wins');
+
+    // Held by the hook before the start.
+    const h = Object.values(w.jobs).filter((x) => x.state === 'synced' && !x.source_hold && !x.cutover_plan && (x.passes || []).length && x.id !== j.id)[0];
+    const hold = (why) => {
+      h.state = 'failed'; h.failed_step = 'hook.before-start'; h.source_after = 'shutdown';
+      h.passes.push({ ok: true, final: true, finalized: true, start: new Date(Date.now() - 60000).toISOString() });
+      h.detail = 'the new VM is ready on its own disk but was not started: the cutover hook before the start did not agree';
+      h.hook_hold = why === 'silent' ? { at: new Date().toISOString(), point: 'before-start', why: 'silent', answer: 'it did not answer within 30s', where: 'https:' + '//automation.demo.invalid/…PATH', from: 'global' }
+        : { at: new Date().toISOString(), point: 'before-start', why: 'refused', status: 503, answer: 'the DNS change failed', where: 'https:' + '//automation.demo.invalid/…PATH', from: 'global' };
+      w._rowsClean = false; w.changed();
+    };
+    hold('refused');
+    win.dispatch('online'); await win.timers.advance(1000);
+    await visit(win, '#/machine/' + encodeURIComponent(h.id)); await win.timers.advance(1500);
+    assert.ok(/The new VM is ready, but the cutover hook did not agree/.test(main().textContent), 'the story: ' + main().textContent.slice(0, 300));
+    assert.ok(/answered HTTP 503: the DNS change failed/.test(main().textContent) && /was not started/.test(main().textContent) && /ask it again/.test(main().textContent), 'what it said, and what to do');
+    const ask = key('d-' + h.id + ':boot'), without = key('d-' + h.id + ':boot-without-hook');
+    assert.ok(ask && /Ask the hook again and start/.test(ask.textContent) && without && /Start without the hook/.test(without.textContent), 'both ways out');
+    // Without the hook: asked first, and the record says who decided.
+    without.click(); await win.timers.advance(100);
+    assert.ok(/is yours to do by hand/.test(dlg().textContent) && /The record will say that you chose to start/.test(dlg().textContent), 'the confirmation: ' + dlg().textContent);
+    dlg().querySelectorAll('button').filter((b) => /Cancel/.test(b.textContent))[0].click(); await win.timers.advance(200);
+    assert.ok(w.jobs[h.id].hook_hold, 'cancelled: still held');
+    key('d-' + h.id + ':boot-without-hook').click(); await win.timers.advance(100);
+    dlg().querySelectorAll('button').filter((b) => b.textContent === T('hookhold.startDo'))[0].click(); await win.timers.advance(2500);
+    assert.ok(!w.jobs[h.id].hook_hold && w.jobs[h.id].state === 'done', 'started on a person\'s word: ' + w.jobs[h.id].state);
+    assert.ok((w.jobs[h.id].log || []).join('\n').indexOf('although the cutover hook before the start had not agreed') >= 0, 'the record says so');
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    // Thai, silent hook.
+    const th = await bootDemo('?demo=1&all=1', 'th');
+    const tw = th.HC.app.demo.world, tj = Object.values(tw.jobs).filter((x) => x.state === 'synced' && !x.source_hold && !x.cutover_plan && (x.passes || []).length)[0];
+    tj.state = 'failed'; tj.failed_step = 'hook.before-start'; tj.passes.push({ ok: true, final: true, finalized: true, start: new Date(Date.now() - 60000).toISOString() });
+    tj.hook_hold = { at: new Date().toISOString(), point: 'before-start', why: 'silent', answer: 'it did not answer within 30s', where: 'https:' + '//automation.demo.invalid/…PATH', from: 'global' };
+    tw._rowsClean = false; tw.changed();
+    th.dispatch('online'); await th.timers.advance(1000);
+    await visit(th, '#/machine/' + encodeURIComponent(tj.id)); await th.timers.advance(1500);
+    const tm = th.document.getElementById('main');
+    assert.ok(tm.textContent.indexOf(th.HC.t('story.hookhold.title')) >= 0 && /ไม่ตอบ/.test(tm.textContent), 'the story in Thai');
+    tm.querySelector('[data-key="d-' + tj.id + ':boot"]').click(); await th.timers.advance(100);
+    th.document.body.querySelectorAll('dialog').slice(-1)[0].querySelectorAll('button').filter((b) => b.textContent === th.HC.t('hookhold.askDo'))[0].click(); await th.timers.advance(2500);
+    assert.ok(!tw.jobs[tj.id].hook_hold && tw.jobs[tj.id].state === 'done', 'asked again, agreed, started');
+    assert.deepStrictEqual(Object.keys(th.HC.i18n.missing), []);
+  });
+  await test('plan from a list: one quiet link on Add; the assessment from the list only; rows matched, previewed by state and applied; a newer list says what changed', async () => {
+    const win = await bootDemo('?demo=1', 'en');
+    const A = win.HC.app, w = A.demo.world;
+    const main = () => win.document.getElementById('main');
+    win.FileReader = function () { this.readAsArrayBuffer = function (f) { this.result = f.buf; this.onload(); }; };
+    const pick = async (key, f) => { const i = r3k(main(), 'input', key); i.files = [f]; i.dispatchEvent(mkEvent('change')); await win.timers.advance(1500); };
+    // Nothing of it on the daily pages; one line under the kinds on Add.
+    await visit(win, '#/');
+    assert.ok(!main().querySelector('[data-plan-link]') && !/RVTools/.test(main().textContent), 'Today says nothing of lists');
+    await visit(win, '#/machines?view=table');
+    assert.ok(!/RVTools/.test(main().textContent), 'All machines says nothing of lists');
+    await visit(win, '#/add');
+    const link = main().querySelector('[data-plan-link]');
+    assert.ok(link && /RVTools/.test(link.textContent) && link.querySelector('a').getAttribute('href') === '#/add/list', 'the way in');
+    assert.strictEqual(main().querySelectorAll('[data-plan-link]').length, 1);
+    await visit(win, '#/add/list');
+    assert.ok(/Nothing is asked of vCenter or of any machine/.test(main().textContent), 'says it asks nothing');
+    assert.ok(main().querySelector('[data-plan-pick="new"]') && main().querySelector('[data-plan-lists]').getAttribute('data-plan-lists') === '0', 'no list yet');
+    // A file above the limit is refused here, in words, and not sent.
+    await pick('plan-file', { name: 'huge.xlsx', size: 65 * 1024 * 1024, buf: new ArrayBuffer(8) });
+    assert.ok(/may be 64 MB at most/.test(main().querySelector('[data-plan-refusal]').textContent), main().querySelector('[data-plan-refusal]').textContent);
+    assert.strictEqual(Object.keys(w.plans || {}).length, 0, 'nothing was sent');
+    // A list is read: the page moves to it and says what the list says.
+    await pick('plan-file', { name: 'estate.xlsx', size: 48211, buf: new ArrayBuffer(8) });
+    const id = Object.keys(w.plans)[0];
+    assert.ok(id && win.location.hash.indexOf('#/add/list?list=' + id) === 0, 'opened: ' + win.location.hash);
+    const txt = () => main().textContent.replace(/\s+/g, ' ');
+    assert.ok(/From the list only/.test(txt()) && /Nothing was asked of any platform or machine\. Every machine is checked again, against the machine itself, when it is added\./.test(txt()), 'the basis');
+    const machines = +main().querySelector('[data-plan-machines]').getAttribute('data-plan-machines');
+    assert.strictEqual(machines, w.plans[id].meta.assessment.machines);
+    assert.ok(/1 template/.test(txt()) && /Run in the lab/.test(txt()) && /Not run yet/.test(txt()) && /from outside, nothing installed/.test(txt()) && /1 need the agent inside/.test(txt()), 'counts, proof and routes: ' + txt().slice(0, 900));
+    assert.ok(main().querySelector('[data-plan-systems]').querySelectorAll('tr').length >= 4, 'by system');
+    assert.ok(/raw device mapping \(RDM\)/.test(main().querySelector('[data-plan-flags]').textContent), 'what needs a second look');
+    assert.ok(/What a list cannot say/.test(txt()) && /Whether its disks are encrypted/.test(txt()), 'what cannot be known');
+    assert.ok(r3k(main(), 'button', 'plan-csv') && r3k(main(), 'button', 'plan-remove'), 'the CSV and Remove');
+    // Matching: nothing until a connection is chosen; then the preview.
+    assert.ok(/Nothing changes until you press Apply/.test(txt()) && !main().querySelector('[data-plan-items]'), 'no preview without a connection');
+    const conn = w.planSource().name;
+    const sel = r3k(main(), 'select', 'plan-conn'); sel.value = conn; sel.dispatchEvent(mkEvent('change'));
+    await win.timers.advance(1500);
+    const states = () => main().querySelectorAll('[data-plan-item]').map((r) => r.getAttribute('data-plan-state'));
+    assert.ok(states().length > 5 && states().indexOf('unmatched') >= 0 && states().indexOf('skip') >= 0 && states().indexOf('add') >= 0, 'every state: ' + states().join(','));
+    assert.strictEqual(states()[0], 'unmatched', 'what needs a person comes first: ' + states().join(','));
+    const todo = +main().querySelector('[data-plan-todo]').getAttribute('data-plan-todo');
+    assert.ok(todo > 0 && main().querySelectorAll('[data-plan-wave]').length >= 1 && /will be made/.test(txt()) && main().querySelectorAll('[data-plan-dest]').length === 1, 'what an apply would do');
+    assert.ok(/old-fileserver/.test(txt()) && /no VM of this name/.test(txt()), 'the unmatched row with its reason');
+    const jobsBefore = Object.keys(w.jobs).length, wavesBefore = Object.keys(w.waves || {}).length;
+    // One state at a time.
+    main().querySelectorAll('[data-plan-chip]').filter((c) => c.getAttribute('data-plan-chip') === 'unmatched')[0].click();
+    await win.timers.advance(1500);
+    assert.deepStrictEqual(states(), ['unmatched']);
+    assert.ok(/No VM of the connection fits/.test(txt()), 'the state explained');
+    main().querySelectorAll('[data-plan-chip]').filter((c) => c.getAttribute('data-plan-chip') === 'all')[0].click();
+    await win.timers.advance(1500);
+    assert.strictEqual(Object.keys(w.jobs).length, jobsBefore, 'a preview adds nothing');
+    assert.strictEqual(Object.keys(w.waves || {}).length, wavesBefore, 'a preview makes no wave');
+    // Apply: asked first, in the preview's words; then done as it said.
+    const adds = states().filter((s) => s === 'add').length;
+    r3k(main(), 'button', 'plan-apply').click(); await win.timers.advance(100);
+    const dlg = win.document.body.querySelectorAll('dialog').slice(-1)[0];
+    assert.ok(/Nothing is changed on the source machines/.test(dlg.textContent) && /will be made/.test(dlg.textContent) && /1 rows are not applied/.test(dlg.textContent), dlg.textContent);
+    lastBtn(win).click(); await win.timers.advance(1500);
+    assert.ok(/The list was applied/.test(txt()) && main().querySelector('[data-plan-waves-made]'), 'said when done: ' + txt().slice(-600));
+    assert.ok(w.waves['w-list-1'] && w.waves['w-list-2'], 'the waves the list names were made');
+    for (let i = 0; i < 14; i++) { w.tick(); await win.timers.advance(1000); }
+    assert.strictEqual(Object.keys(w.jobs).length, jobsBefore + adds, 'the machines the preview named were added, each once');
+    assert.strictEqual(main().querySelector('[data-plan-batch]').getAttribute('data-plan-batch'), 'done', 'the batch is followed to its end');
+    assert.ok(states().indexOf('add') < 0 && states().indexOf('same') >= 0, 'the preview after it: nothing left to add: ' + states().join(','));
+    assert.ok(!r3k(main(), 'button', 'plan-apply') && /Nothing to add or change/.test(txt()), 'nothing to apply twice');
+    // A newer list over it: what changed, and no machine twice.
+    await pick('plan-file-again', { name: 'estate-2.xlsx', size: 50000, buf: new ArrayBuffer(8) });
+    assert.strictEqual(Object.keys(w.plans).length, 1, 'the same list, a newer import');
+    assert.ok(/Import 2: what changed/.test(txt()) && /1 new, 1 changed, 0 no longer in the list/.test(main().querySelector('[data-plan-changes]').textContent), 'the changes');
+    await win.timers.advance(1500);
+    assert.strictEqual(Object.keys(w.jobs).length, jobsBefore + adds, 'no machine added by an import');
+    // The list of lists, and removing one.
+    await visit(win, '#/add/list');
+    assert.strictEqual(main().querySelectorAll('[data-plan-list]').length, 1);
+    assert.ok(/estate-2\.xlsx/.test(main().querySelector('[data-plan-list]').textContent));
+    await visit(win, '#/add/list?list=' + id);
+    r3k(main(), 'button', 'plan-remove').click(); await win.timers.advance(100);
+    assert.ok(/Machines added from it stay as they are/.test(win.document.body.querySelectorAll('dialog').slice(-1)[0].textContent));
+    lastBtn(win).click(); await win.timers.advance(1500);
+    assert.strictEqual(Object.keys(w.plans).length, 0);
+    assert.strictEqual(win.location.hash, '#/add/list');
+    assert.strictEqual(Object.keys(w.jobs).length, jobsBefore + adds, 'the machines stay');
+    // The audit record names what was done with the list.
+    const acts = w.audit.map((a) => a.action);
+    assert.ok(acts.indexOf('plan.import') >= 0 && acts.indexOf('plan.apply') >= 0 && acts.indexOf('plan.remove') >= 0 && !acts.some((a) => /preview/.test(a)), 'audited: ' + acts.slice(0, 8).join(','));
+  });
+
+  await test('plan from a list: Thai has every text; an older manager is not offered it', async () => {
+    const th = await bootDemo('?demo=1', 'th');
+    th.FileReader = function () { this.readAsArrayBuffer = function (f) { this.result = f.buf; this.onload(); }; };
+    const tm = () => th.document.getElementById('main');
+    await visit(th, '#/add');
+    assert.ok(/วางแผนจากรายการ/.test(tm().querySelector('[data-plan-link]').textContent));
+    await visit(th, '#/add/list');
+    const i = r3k(tm(), 'input', 'plan-file'); i.files = [{ name: 'estate.csv', size: 900, buf: new ArrayBuffer(8) }]; i.dispatchEvent(mkEvent('change'));
+    await th.timers.advance(1500);
+    const sel = r3k(tm(), 'select', 'plan-conn'); sel.value = th.HC.app.demo.world.planSource().name; sel.dispatchEvent(mkEvent('change'));
+    await th.timers.advance(1500);
+    assert.ok(tm().querySelectorAll('[data-plan-item]').length > 5, 'the preview in Thai');
+    assert.ok(!/⟦/.test(tm().textContent), 'no key without a text: ' + (/⟦[^⟧]*⟧/.exec(tm().textContent) || [''])[0]);
+    assert.ok(/จากรายการเท่านั้น/.test(tm().textContent) && /ไม่มีการถามอะไรจากแพลตฟอร์มหรือเครื่องใด/.test(tm().textContent), 'the basis in Thai');
+    assert.deepStrictEqual(Object.keys(th.HC.i18n.missing).filter((k) => /pl\./.test(k)), [], 'no text missing');
+    const old = await bootDemo('?demo=1&old=1', 'en');
+    await visit(old, '#/add');
+    assert.ok(!old.document.getElementById('main').querySelector('[data-plan-link]'), 'an older manager has no lists: no link');
+  });
+  // ------------------------------------------------ application groups
+  const groupOf = (w, name) => Object.values(w.jobs).filter((j) => j.app_group === name).sort((a, b) => (a.app_tier || 1) - (b.app_tier || 1) || (a.name < b.name ? -1 : 1));
+  async function typeAndConfirm(win, name) {
+    const d = win.document.body.querySelectorAll('dialog').slice(-1)[0];
+    const inp = d.querySelectorAll('input').filter((i) => i.getAttribute('type') !== 'radio' && i.getAttribute('type') !== 'checkbox').slice(-1)[0];
+    inp.value = name; inp.dispatchEvent(mkEvent('input'));
+    lastBtn(win).click(); await win.timers.advance(600);
+  }
+  await test('application groups: they live with Waves; a group shows its tiers and what is missing; its cutover is one order, nothing starts before every machine is ready, then tier by tier', async () => {
+    const win = await bootDemo('?demo=1&scale=3000', 'en');
+    const A = win.HC.app, w = A.demo.world;
+    const main = () => win.document.getElementById('main');
+    assert.ok(!main().querySelector('[data-today-groups-held]'), 'Today: nothing about groups while none is held');
+    assert.ok(!win.document.body.querySelectorAll('a').some((a) => a.getAttribute('data-key') === 'nav-groups'), 'no entry of its own in the navigation');
+    await visit(win, '#/waves');
+    const tab = main().querySelector('[data-ag-tab="groups"]');
+    assert.ok(tab && tab.getAttribute('href') === '#/groups', 'the waves list leads to the groups');
+    await visit(win, '#/groups');
+    assert.ok(win.document.body.querySelectorAll('a').some((a) => a.getAttribute('data-key') === 'nav-waves' && a.getAttribute('aria-current') === 'page'), 'Waves stays the place in the navigation');
+    const rows = main().querySelectorAll('[data-group]');
+    assert.deepStrictEqual(rows.map((r) => r.getAttribute('data-group') + ':' + r.getAttribute('data-group-state')), ['crm-portal:copying', 'erp-shop:ready']);
+    // One machine of crm-portal still copies: said before anybody asks.
+    await visit(win, '#/groups/crm-portal');
+    assert.strictEqual(main().querySelector('[data-group-not-ready]').getAttribute('data-group-not-ready'), '1');
+    assert.ok(/a copy of it is running/.test(main().querySelector('[data-group-not-ready]').textContent), 'with the manager\'s reason');
+    assert.ok(r3k(main(), 'button', 'ag-cutover').disabled, 'no cutover while a machine is not ready');
+    assert.deepStrictEqual(main().querySelectorAll('[data-tier]').map((x) => x.getAttribute('data-tier')), ['1', '2', '3']);
+    // erp-shop: four machines in three tiers, ready.
+    await visit(win, '#/groups/erp-shop');
+    const js = groupOf(w, 'erp-shop');
+    assert.deepStrictEqual(js.map((j) => j.app_tier), [1, 2, 2, 3]);
+    assert.strictEqual(main().querySelectorAll('[data-member]').length, 4);
+    assert.ok(/app_group=erp-shop/.test(main().querySelector('[data-report="group"]').getAttribute('href')), 'the report of the group');
+    const cut = r3k(main(), 'button', 'ag-cutover');
+    assert.ok(cut && !cut.disabled, 'the cutover is offered');
+    cut.click(); await win.timers.advance(50);
+    const d = win.document.body.querySelector('dialog');
+    assert.ok(/4 machines together/.test(d.textContent) && /reverse start order, tier 3 first/.test(d.textContent) && /No new VM is started until/.test(d.textContent), 'says what the order does: ' + d.textContent.slice(0, 300));
+    assert.ok(d.querySelector('[data-group-sources]'), 'and what happens to the sources');
+    assert.ok(lastBtn(win).disabled, 'the name of the group is typed first');
+    await typeAndConfirm(win, 'erp-shop');
+    assert.ok(js.every((j) => j.state === 'cutover'), 'every machine\'s final copy runs: ' + js.map((j) => j.state));
+    assert.ok(main().querySelector('[data-group-cut="final-copies"]'), 'one progress block');
+    assert.ok(!r3k(main(), 'button', 'ag-edit') && !main().querySelector('.ag-row-edit'), 'no change to the group while it is cut over');
+    // Together or not at all: nobody is started while anyone is still copying; then tier 1, 2, 3.
+    const order = [];
+    let sawAllWaiting = false;
+    for (let i = 0; i < 120 && w.appGroups['erp-shop']._cut.phase !== 'done'; i++) {
+      w.tick();
+      await win.timers.advance(1000);
+      const done = js.filter((j) => j.state === 'done'), waiting = js.filter((j) => j.group_wait);
+      if (waiting.length === 4) sawAllWaiting = true;
+      if (done.length) assert.ok(sawAllWaiting, 'a new VM was started before every machine was ready');
+      done.forEach((j) => { if (order.indexOf(j.name) < 0) order.push(j.name); });
+      if (waiting.length && waiting.length < 4 && !done.length) {
+        await visit(win, '#/machine/' + waiting[0].id);
+        assert.ok(/Ready, waiting for its group/.test(mainText(win)), 'a machine that waits says so on its page');
+        assert.ok(!main().querySelectorAll('button').some((b) => /:stop$/.test(b.getAttribute('data-key') || '')), 'and has no copy to stop');
+        await visit(win, '#/groups/erp-shop');
+      }
+    }
+    assert.strictEqual(w.appGroups['erp-shop']._cut.phase, 'done');
+    assert.strictEqual(order[0], js[0].name, 'tier 1 first');
+    assert.strictEqual(order[3], js[3].name, 'tier 3 last');
+    w.tick(); await win.timers.advance(6000);
+    assert.ok(main().querySelector('[data-group-last="done"]'), 'the end as a quiet line');
+    assert.ok(main().querySelectorAll('[data-part="up"]').length === 4, 'each machine up');
+    await visit(win, '#/groups');
+    assert.strictEqual(main().querySelector('[data-group="erp-shop"]').getAttribute('data-group-state'), 'done');
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  await test('application groups: a machine that fails holds the group with one reason on Today and on its page; "start the ones that are good" and "give up" are asked for and recorded (en, th)', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&scale=3000', lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v);
+      const main = () => win.document.getElementById('main');
+      const js = groupOf(w, 'erp-shop');
+      await visit(win, '#/groups/erp-shop');
+      r3k(main(), 'button', 'ag-cutover').click(); await win.timers.advance(50);
+      await typeAndConfirm(win, 'erp-shop');
+      // The web server's final copy fails.
+      const bad = js[3];
+      bad.state = 'failed'; bad.progress = null; bad.detail = 'the source stopped reporting during the pass';
+      w.tick(); await win.timers.advance(3000);
+      assert.strictEqual(w.appGroups['erp-shop']._cut.hold.why, 'member-failed');
+      const hold = main().querySelector('[data-group-hold="member-failed"]');
+      assert.ok(hold, lang + ': the hold on the group\'s page');
+      assert.ok(hold.querySelector('[data-hold-text]').textContent.indexOf(bad.name + ': ') === 0, 'names the machine, one reason');
+      assert.ok(hold.textContent.indexOf(T('ag.heldNone')) >= 0, 'says that nothing was started');
+      assert.ok(['ag-retry', 'ag-start-good', 'ag-give-up'].every((k) => r3k(hold, 'button', k)), 'the choices the manager gives');
+      assert.ok(!js.some((j) => j.state === 'done'), 'nothing started');
+      await visit(win, '#/');
+      w.changed(); await win.timers.advance(1500);
+      const today = main().querySelector('[data-today-groups-held="1"]');
+      assert.ok(today && today.querySelector('[data-held-group="erp-shop"]').getAttribute('href') === '#/groups/erp-shop', lang + ': Today shows the held group');
+      await visit(win, '#/groups');
+      assert.ok(main().querySelector('[data-group="erp-shop"]').classList.contains('is-held'));
+      // Start the ones that are good: asked with the names left out.
+      await visit(win, '#/groups/erp-shop');
+      r3k(main(), 'button', 'ag-start-good').click(); await win.timers.advance(50);
+      assert.ok(win.document.body.querySelector('dialog').textContent.indexOf(bad.name) >= 0, 'the machine left out is named');
+      lastBtn(win).click(); await win.timers.advance(600);
+      assert.ok(!w.appGroups['erp-shop']._cut.hold, 'the hold is over');
+      for (let i = 0; i < 120 && w.appGroups['erp-shop']._cut.phase !== 'done'; i++) { w.tick(); await win.timers.advance(1000); }
+      await win.timers.advance(6000);
+      assert.deepStrictEqual(js.map((j) => j.state), ['done', 'done', 'done', 'failed'], 'the good ones run, the other is left as it is');
+      assert.ok(main().querySelector('[data-part="left-out"]'), 'said on its row');
+      assert.ok(/start the ones that are good, without/.test(main().querySelector('.ag-decisions').textContent), 'the choice is on the page as the manager recorded it');
+      await visit(win, '#/');
+      w.changed(); await win.timers.advance(1500);
+      assert.ok(!main().querySelector('[data-today-groups-held]'), 'and Today is quiet again');
+      // Give up: another group, before anything is started.
+      const cr = groupOf(w, 'crm-portal');
+      cr.filter((j) => j.state === 'syncing').forEach((j) => { delete j.app_group; delete j.app_tier; });
+      await visit(win, '#/groups/crm-portal');
+      r3k(main(), 'button', 'ag-cutover').click(); await win.timers.advance(50);
+      await typeAndConfirm(win, 'crm-portal');
+      w.tick(); await win.timers.advance(2000);
+      r3k(main(), 'button', 'ag-give-up').click(); await win.timers.advance(50);
+      assert.ok(win.document.body.querySelector('dialog').textContent.indexOf(T('ag.ask.giveUp2')) >= 0, 'says that the sources come back');
+      lastBtn(win).click(); await win.timers.advance(600);
+      assert.ok(main().querySelector('[data-group-last="given-up"]'), lang + ': given up, as a line');
+      const members = groupOf(w, 'crm-portal');
+      assert.ok(members.every((j) => j.state === 'failed' && j.passes[j.passes.length - 1].given_up), 'no machine was started');
+      await visit(win, '#/machine/' + members[0].id);
+      const keys = main().querySelectorAll('button').map((b) => b.getAttribute('data-key') || '');
+      assert.ok(keys.some((k) => /:cutover$/.test(k)) && !keys.some((k) => /:boot$/.test(k)), 'a machine of a cutover given up is cut over again, not started: ' + keys.filter((k) => /:/.test(k)));
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+  });
+
+  await test('application groups: made and filled from the console; a machine\'s page names its group and its cutover dialog offers the group first; a rule can name one; scope and read-only', async () => {
+    const win = await bootDemo('?demo=1&scale=3000', 'en');
+    const A = win.HC.app, w = A.demo.world;
+    const main = () => win.document.getElementById('main');
+    const setKey = (k, v) => { const i = r3k(win.document.body, 'input', k); i.value = v; i.dispatchEvent(mkEvent('input')); };
+    // A new group: a bad name is said in the form, a good one leads to its page.
+    await visit(win, '#/groups/new');
+    setKey('ag-f-name', 'bad name');
+    r3k(main(), 'button', 'ag-f-save').click(); await win.timers.advance(300);
+    assert.ok(main().querySelector('.field-error'), 'a name with a space is refused in the form');
+    setKey('ag-f-name', 'hr-suite'); setKey('ag-f-note', 'payroll and its database');
+    r3k(main(), 'button', 'ag-f-save').click(); await win.timers.advance(1500);
+    assert.strictEqual(win.location.hash, '#/groups/hr-suite');
+    assert.ok(w.appGroups['hr-suite'] && w.appGroups['hr-suite'].note === 'payroll and its database');
+    // Add two machines to tier 2 through the search.
+    const cand = Object.values(w.jobs).filter((j) => j.state === 'synced' && !j.app_group).slice(0, 2);
+    r3k(main(), 'button', 'ag-add').click(); await win.timers.advance(50);
+    for (const j of cand) {
+      setKey('ag-add-q', j.name); await win.timers.advance(1200);
+      const box = r3k(win.document.body, 'input', 'ag-pick-' + j.id);
+      assert.ok(box, 'found by name: ' + j.name);
+      box.checked = true; box.dispatchEvent(mkEvent('change'));
+    }
+    const tierSel = r3k(win.document.body, 'select', 'ag-add-tier');
+    assert.ok(tierSel, 'the tier is chosen with them');
+    lastBtn(win).click(); await win.timers.advance(1500);
+    assert.deepStrictEqual(groupOf(w, 'hr-suite').map((j) => j.id).sort(), cand.map((j) => j.id).sort(), 'both are in the group');
+    assert.strictEqual(main().querySelectorAll('[data-member]').length, 2);
+    // Its tier is changed on its row; it is taken out with the button beside it.
+    const sel = r3k(main(), 'select', 'ag-tier-' + cand[0].id);
+    sel.value = '2'; sel.dispatchEvent(mkEvent('change')); await win.timers.advance(1500);
+    assert.strictEqual(w.jobs[cand[0].id].app_tier, 2);
+    assert.deepStrictEqual(main().querySelectorAll('[data-tier]').map((x) => x.getAttribute('data-tier')), ['1', '2']);
+    // On the machine's page: the group in its settings, and first in its cutover dialog.
+    await visit(win, '#/machine/' + cand[0].id);
+    await win.timers.advance(1500);
+    assert.ok(main().querySelector('[data-group-now="hr-suite"]'), 'the machine names its group');
+    main().querySelectorAll('button').filter((b) => /:cutover$/.test(b.getAttribute('data-key') || ''))[0].click();
+    await win.timers.advance(1500);
+    const dlg = win.document.body.querySelector('dialog');
+    const note = dlg.querySelector('[data-cut-group="hr-suite"]');
+    assert.ok(note, 'the cutover dialog says it is in a group');
+    assert.strictEqual(dlg.querySelector('.cut-body').firstChild, note, 'before everything else');
+    r3k(note, 'button', 'ag-cut-go').click(); await win.timers.advance(1500);
+    assert.ok(!win.document.body.querySelector('dialog'), 'the dialog closes');
+    assert.strictEqual(win.location.hash, '#/groups/hr-suite', 'and the group\'s cutover is where it leads');
+    assert.strictEqual(w.jobs[cand[0].id].state, 'synced', 'nothing was cut over');
+    r3k(main(), 'button', 'ag-out-' + cand[1].id).click(); await win.timers.advance(1500);
+    assert.ok(!w.jobs[cand[1].id].app_group, 'taken out');
+    // Planned: the time is shown, and can be dropped.
+    r3k(main(), 'button', 'ag-plan').click(); await win.timers.advance(50);
+    lastBtn(win).click(); await win.timers.advance(1500);
+    assert.ok(w.appGroups['hr-suite'].cutover_plan && main().querySelector('[data-group-plan]'), 'a planned time');
+    r3k(main(), 'button', 'ag-unplan').click(); await win.timers.advance(1500);
+    assert.ok(!w.appGroups['hr-suite'].cutover_plan && !main().querySelector('[data-group-plan]'));
+    // A mapping rule names a group and a tier; saving keeps them.
+    await visit(win, '#/rules');
+    await win.timers.advance(1500);
+    r3k(main(), 'button', 'rule-edit-0').click(); await win.timers.advance(300);
+    setKey('rule-ag-0', 'hr-suite'); setKey('rule-agt-0', '2');
+    r3k(main(), 'button', 'rules-save').click(); await win.timers.advance(1500);
+    assert.strictEqual(w.mappings.rules[0].app_group, 'hr-suite');
+    assert.strictEqual(w.mappings.rules[0].app_tier, 2);
+    assert.ok(main().querySelector('[data-rule-group="hr-suite"]'), 'said on the rule\'s card');
+    // Renamed in its form: the machines follow.
+    await visit(win, '#/groups/hr-suite/edit');
+    setKey('ag-f-name', 'hr-pay');
+    r3k(main(), 'button', 'ag-f-save').click(); await win.timers.advance(1500);
+    assert.strictEqual(win.location.hash, '#/groups/hr-pay');
+    assert.strictEqual(w.jobs[cand[0].id].app_group, 'hr-pay');
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+
+    // An operator sees a group when every machine of it is in their scope.
+    const op = await bootDemo('?demo=1&scale=3000&as=noi', 'th');
+    const ow = op.HC.app.demo.world, om = () => op.document.getElementById('main');
+    const seen = {}; ow.visibleRows(ow.machineRowsAll()).forEach((r) => { seen[r.id] = true; });
+    const all = Object.values(ow.jobs).filter((j) => !j.app_group && j.state === 'synced');
+    const mine = all.filter((j) => seen[j.id]).slice(0, 2), other = all.filter((j) => !seen[j.id])[0];
+    assert.ok(mine.length === 2 && other, 'the demo has machines inside and outside the operator\'s scope');
+    ow.appGroups['in-scope'] = Object.assign({}, ow.appGroups['erp-shop'], { name: 'in-scope' });
+    ow.appGroups['half-seen'] = Object.assign({}, ow.appGroups['erp-shop'], { name: 'half-seen' });
+    mine[0].app_group = 'in-scope'; mine[0].app_tier = 1; mine[1].app_group = 'half-seen'; mine[1].app_tier = 1; other.app_group = 'half-seen'; other.app_tier = 2;
+    await visit(op, '#/groups');
+    const names = om().querySelectorAll('[data-group]').map((r) => r.getAttribute('data-group'));
+    assert.ok(names.indexOf('in-scope') >= 0 && names.indexOf('half-seen') < 0, 'only the groups whose machines are all in scope: ' + names);
+    await visit(op, '#/groups/half-seen');
+    assert.ok(om().textContent.indexOf(op.HC.t('ag.goneTitle')) >= 0, 'a group that reaches out of the scope is not there for this account');
+    await visit(op, '#/groups/in-scope');
+    assert.ok(r3k(om(), 'button', 'ag-cutover'), 'an operator may cut over a group in scope');
+    assert.deepStrictEqual(Object.keys(op.HC.i18n.missing), []);
+    const ro = await bootDemo('?demo=1&scale=3000&as=lek', 'en');
+    const rw = ro.HC.app.demo.world, rm = () => ro.document.getElementById('main');
+    const rseen = {}; rw.visibleRows(rw.machineRowsAll()).forEach((r) => { rseen[r.id] = true; });
+    const rj = Object.values(rw.jobs).filter((j) => rseen[j.id] && !j.app_group)[0];
+    if (rj) {
+      rw.appGroups['look'] = Object.assign({}, rw.appGroups['erp-shop'], { name: 'look' });
+      rj.app_group = 'look'; rj.app_tier = 1;
+      await visit(ro, '#/groups/look');
+      assert.ok(!r3k(rm(), 'button', 'ag-cutover') && !r3k(rm(), 'button', 'ag-add') && !rm().querySelector('.ag-row-edit'), 'read-only: nothing to change');
+      assert.ok(rm().textContent.indexOf(ro.HC.t('acct.lookOnly')) >= 0);
     }
   });
 

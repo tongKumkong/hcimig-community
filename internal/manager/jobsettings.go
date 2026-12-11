@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
+	"hcimig/internal/inventory"
 	"hcimig/internal/trace"
 )
 
@@ -15,7 +17,14 @@ import (
 //
 //	limit_mbps         the speed limit of its copies, 0 = none
 //	path               auto | direct | relay
-//	freeze             pause writes on the source for the final copy
+//	freeze             pause writes on the source for the final copy (kept
+//	                   only where hcimig can: a Linux agent, a VMware VM)
+//	stop_services      a Windows agent: the services stopped on the source
+//	                   right before the final copy (a list of names; job
+//	                   param stop_services)
+//	shadow_set         a Windows agent: one shadow copy set of all volumes
+//	                   with the applications' writers (false: a shadow copy
+//	                   per volume; job param shadow_set=off)
 //	start_destination  start the new VM at the end of the cutover
 //	keep_agent         leave the agent on the source and the new VM
 //	keep_mac           the new VM gets the source's MAC addresses
@@ -25,6 +34,9 @@ import (
 //	nutanix_pd         a Nutanix VM: auto | existing | off, how changes are
 //	                   tracked through a protection domain (job param
 //	                   nutanix_pd, absent = auto)
+//	tpm                source | on | off: whether the new VM gets a TPM 2.0
+//	                   (source: when the source has a TPM; job param tpm,
+//	                   absent = source). Until the new VM is made
 //
 // All of them are read when a copy or the cutover starts, so a change
 // holds from the next copy. None can change once the cutover has started.
@@ -32,11 +44,41 @@ import (
 // do (nutanix_pd decides whether the next copy adds a protection domain on
 // the source cluster, or snapshots in the VM's own, or removes hcimig's).
 
+// settingsByKey: the HTTP layer adds who asks to a settings order under
+// this key (it is not a setting).
+const settingsByKey = "_by"
+
+// settingsBy adds who asks to a settings order's JSON object (arg as sent
+// is kept when it is not one).
+func settingsBy(arg, by string) string {
+	var in map[string]json.RawMessage
+	if json.Unmarshal([]byte(arg), &in) != nil || in == nil {
+		return arg
+	}
+	b, _ := json.Marshal(by)
+	in[settingsByKey] = b
+	out, _ := json.Marshal(in)
+	return string(out)
+}
+
 // setSettings applies arg to the job. m.mu held.
 func (m *Manager) setSettings(j *Job, arg string) error {
 	var in map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(arg), &in); err != nil || len(in) == 0 {
 		return errors.New(`settings: give a JSON object with what changes, e.g. {"limit_mbps": 200, "path": "relay"}`)
+	}
+	// Who asks: put in by the HTTP layer (settingsBy), for the choices that
+	// are recorded with who made them (pause_hold).
+	by := "a person"
+	if raw, ok := in[settingsByKey]; ok {
+		var v string
+		if json.Unmarshal(raw, &v) == nil && strings.TrimSpace(v) != "" {
+			by = clip(strings.TrimSpace(v), 80)
+		}
+		delete(in, settingsByKey)
+		if len(in) == 0 {
+			return errors.New(`settings: give a JSON object with what changes, e.g. {"limit_mbps": 200, "path": "relay"}`)
+		}
 	}
 	if j.State == "cutover" || j.State == "done" || j.ThenCutover {
 		return errors.New("the cutover has started or is over: these settings cannot change any more")
@@ -95,6 +137,36 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 	if err := flag("freeze", &nj.Freeze, "writes are paused on the source during the final copy", "writes are not paused during the final copy"); err != nil {
 		return err
 	}
+	if src := m.Nodes[j.SourceNode]; nj.Freeze && !j.Freeze && freezeIdle(src) {
+		// Asked for where hcimig cannot do it: not set, and said why
+		// (winsource.go). The other settings of the same request are taken.
+		nj.Freeze = false
+		delete(f, "freeze")
+		said = said[:len(said)-1]
+		said = append(said, "writes are NOT paused during the final copy, although that was asked: hcimig cannot pause the writes of this kind of source ("+freezeInstead(src)+")")
+		f["freeze_refused"] = true
+	}
+	// Services to stop on a Windows source before the final copy, and the
+	// shadow copy set of its volumes (winsource.go).
+	stop, wasStop := j.Params["stop_services"], j.Params["stop_services"]
+	if raw, ok := in["stop_services"]; ok {
+		v, err := m.setStopServices(j, raw)
+		if err != nil {
+			return err
+		}
+		if stop = v; stop != wasStop {
+			f["stop_services"] = stop
+			if stop == "" {
+				said = append(said, "no service is stopped on the source before the final copy")
+			} else {
+				said = append(said, "these services are stopped on the source right before the final copy (with the services that depend on them), started again if the cutover does not happen, and left stopped after it: "+strings.ReplaceAll(stop, ",", ", "))
+			}
+		}
+	}
+	shadowSet, wasShadowSet := j.Params["shadow_set"] != "off", j.Params["shadow_set"] != "off"
+	if err := flag("shadow_set", &shadowSet, "a Windows agent reads all volumes from one shadow copy set taken at one moment, with the applications' writers", "a Windows agent makes a shadow copy per volume, one after the other, without the applications' writers"); err != nil {
+		return err
+	}
 	if err := flag("start_destination", &nj.StartDest, "the new VM is started at the end of the cutover", "the new VM is left off at the end of the cutover"); err != nil {
 		return err
 	}
@@ -135,6 +207,20 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 	if err := flag("virtio", &virtio, "the new VM starts from a VirtIO disk when its system has the driver", "the new VM stays on an IDE disk after the cutover"); err != nil {
 		return err
 	}
+	// The pause kept until the source is off the network (pausehold.go).
+	// What the person sees is what will be done: hcimig's preselection
+	// counts as on; a person's answer, either way, is kept as their choice.
+	hold := holdPause(j, m.Nodes[j.SourceNode]) || j.Params["pause_hold"] == "on"
+	wasHold := hold
+	_, holdAsked := in["pause_hold"]
+	if err := flag("pause_hold", &hold, "an agent on a Linux system keeps the writes paused after the final copy until the machine is off the network (when it is to be shut down or disconnected)", "the pause of writes ends when the new VM has every disk stored"); err != nil {
+		return err
+	}
+	if hold && !wasHold {
+		if n := m.Nodes[j.SourceNode]; n == nil || n.Machine == nil || n.Machine.Platform != "linux" || n.Machine.BootImage {
+			return errors.New("pause_hold: only for a Linux machine with the hcimig agent on its own system")
+		}
+	}
 	// Change tracking through a protection domain: a Nutanix VM only.
 	pd := nutanixPDMode(j)
 	wasPD := pd
@@ -156,6 +242,36 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 				said = append(said, "changes are tracked through a protection domain: hcimig's own for a VM in none, else hcimig's local snapshots in the VM's existing domain")
 			default:
 				said = append(said, "changes are not tracked through a protection domain: every copy compares the whole disk (the one hcimig added is removed by the next copy)")
+			}
+		}
+	}
+	// The new VM's TPM (tpm.go): what it is made with, so only until it is made.
+	tpm := tpmMode(j)
+	wasTPM := tpm
+	if raw, ok := in["tpm"]; ok {
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil || (v != "source" && v != "on" && v != "off") {
+			return errors.New("tpm: source, on or off")
+		}
+		if v != tpm {
+			if j.Spec == nil {
+				return errors.New("tpm: this machine has no description of its new VM")
+			}
+			if j.VM != nil {
+				return errors.New("tpm: the new VM is already made: turn its TPM on or off on the platform (Sangfor HCI: Enable TPM 2.0, with the VM powered off), or make the new VM again (Change where it goes)")
+			}
+			if n := m.Nodes[j.SourceNode]; v == "source" && (n == nil || n.Machine == nil) {
+				return errors.New("tpm: whether the source has a TPM is not known now (it has not reported in): try again when it is online")
+			}
+			tpm = v
+			f["tpm"] = v
+			switch v {
+			case "on":
+				said = append(said, "the new VM is made with a TPM 2.0")
+			case "off":
+				said = append(said, "the new VM is made without a TPM")
+			default:
+				said = append(said, "the new VM gets a TPM 2.0 when the source has a TPM")
 			}
 		}
 	}
@@ -205,9 +321,9 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 	}
 	for k := range in {
 		switch k {
-		case "limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd":
+		case "limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm":
 		default:
-			keys := []string{"limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd"}
+			keys := []string{"limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm"}
 			sort.Strings(keys)
 			return fmt.Errorf("settings: %q cannot be changed here (these can: %s)", k, strings.Join(keys, ", "))
 		}
@@ -232,6 +348,44 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 			j.Params["virtio"] = "off"
 		}
 	}
+	if stop != wasStop {
+		if j.Params == nil {
+			j.Params = map[string]string{}
+		}
+		if stop == "" {
+			delete(j.Params, "stop_services")
+		} else {
+			j.Params["stop_services"] = stop
+			m.stopServicesCheck(j) // the source says in the record whether it has services of these names
+		}
+	}
+	if shadowSet != wasShadowSet {
+		if j.Params == nil {
+			j.Params = map[string]string{}
+		}
+		if shadowSet {
+			delete(j.Params, "shadow_set")
+		} else {
+			j.Params["shadow_set"] = "off"
+		}
+	}
+	if holdAsked && (hold != wasHold || j.Params["pause_hold"] == "") {
+		// A person's answer, also one that confirms the preselection: kept
+		// as their choice, with who and when.
+		if j.Params == nil {
+			j.Params = map[string]string{}
+		}
+		was := j.Params["pause_hold"]
+		j.Params["pause_hold"] = map[bool]string{true: "on", false: "off"}[hold]
+		if was != j.Params["pause_hold"] {
+			now := time.Now().UTC()
+			j.PauseHoldBy, j.PauseHoldAt = by, &now
+			if hold == wasHold {
+				said = append(said, map[bool]string{true: "keeping the writes paused until the source is off the network is confirmed", false: "the writes are not kept paused until the source is off the network"}[hold])
+			}
+			f["pause_hold_by"] = by
+		}
+	}
 	if pd != wasPD {
 		if pd == "auto" {
 			delete(j.Params, "nutanix_pd")
@@ -241,6 +395,21 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 			}
 			j.Params["nutanix_pd"] = pd
 		}
+	}
+	if tpm != wasTPM {
+		if tpm == "source" {
+			delete(j.Params, "tpm")
+		} else {
+			if j.Params == nil {
+				j.Params = map[string]string{}
+			}
+			j.Params["tpm"] = tpm
+		}
+		var mach *inventory.Machine
+		if n := m.Nodes[j.SourceNode]; n != nil {
+			mach = n.Machine
+		}
+		j.Spec.TPM = tpmFor(j, mach)
 	}
 	if j.Spec != nil && j.VM == nil {
 		j.Spec.CPUs, j.Spec.MemoryMB = int(nc), nm

@@ -68,7 +68,9 @@ func TestCopyThatOutlivedAnOutageIsTakenBack(t *testing.T) {
 	m, j, _ := setup()
 	report(m, Report{Job: "j1", Pass: 1, Progress: &transfer.Progress{}})
 	m.mu.Lock()
-	if j.State != "syncing" || j.RetryAt != nil || j.RetryNo != 0 || j.Detail != "" || j.Passes[0].Error != "" {
+	// The try spent still counts until the copy moves data (K1, release
+	// 142: the count stayed at "1 of 5" over many such rounds).
+	if j.State != "syncing" || j.RetryAt != nil || j.RetryNo != 1 || j.Detail != "" || j.Passes[0].Error != "" {
 		t.Fatalf("after its report: state %q (%s), retry planned %v, pass %+v", j.State, j.Detail, j.RetryAt != nil, j.Passes[0])
 	}
 	m.mu.Unlock()
@@ -87,7 +89,8 @@ func TestCopyThatOutlivedAnOutageIsTakenBack(t *testing.T) {
 		t.Fatalf("after the automatic try: state %q, pass %d, %d pass records", j.State, j.PassNo, len(j.Passes))
 	}
 	m.mu.Unlock()
-	report(m, Report{Job: "j1", Pass: 2, Done: true, Error: SourceBusy})
+	// The answer now says with what and since when (H2): still that answer.
+	report(m, Report{Job: "j1", Pass: 2, Done: true, Error: SourceBusy + ": that copy runs since 02:14:15 UTC (2m19s)"})
 	m.mu.Lock()
 	if j.State != "syncing" || j.PassNo != 1 || len(j.Passes) != 1 || j.RetryAt != nil {
 		t.Fatalf("after the refusal: state %q (%s), pass %d, %d pass records", j.State, j.Detail, j.PassNo, len(j.Passes))

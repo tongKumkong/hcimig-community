@@ -38,8 +38,13 @@ import (
 //     run are not paused then: a long copy that is stopped has to read the
 //     source again from the start, which costs the host more, not less.
 //
-// A cutover never waits and is never part of a try. A fixed number can be
-// set in Settings instead (Options.CopiesPerHost); then nothing is tried.
+// A cutover never waits and is never part of a try; while its final copy
+// reads its source, the other copies from that host give way to it
+// (cutoverfirst.go). A try that ends without a result (another copy ended
+// or started meanwhile, too little was read) does not stay as one copy
+// more than the number at once: it is paused like a try that did not stay.
+// A fixed number can be set in Settings instead (Options.CopiesPerHost);
+// then nothing is tried.
 
 var (
 	paceSettle     = 30 * time.Second // after the copies on a host changed, before measuring
@@ -254,7 +259,7 @@ func (m *Manager) paceTick() {
 	now := m.now()
 	run := map[string][]*Job{}
 	for _, j := range m.Jobs {
-		if j.State != "syncing" && j.State != "cutover" {
+		if !running(j) {
 			continue
 		}
 		for _, k := range m.gatesOf(j, m.Nodes[j.SourceNode]) {
@@ -344,10 +349,43 @@ func (m *Manager) paceUndecided(key string, hp *hostPace, why string) {
 	p := hp.probe
 	hp.probe = nil
 	hp.next = m.now().Add(paceAgain)
-	if j := m.Jobs[p.job]; j != nil {
-		j.logStep(trace.Info, "copy.pace", trace.PhSkip, fmt.Sprintf("the try with one more copy at once on %s ended without a result (%s): this copy goes on, and the number at once stays %d",
-			gateLabel(key), why, m.paceLimit(key)), trace.F{"host": paceHost(key), "why": why})
+	j := m.Jobs[p.job]
+	if j == nil {
+		return
 	}
+	// The try's copy is one more than the number that stays when the others
+	// still run: it does not stay as an extra copy (the lab, 2026-12-11:
+	// three copies read from a host that "takes 1 at once", one of them a
+	// cutover's final copy). Paused like a try that did not stay.
+	limit := m.gateLimit(key)
+	if running(j) && len(m.runningAt(key, j)) >= limit {
+		msg := fmt.Sprintf("the try with one more copy at once on %s ended without a result (%s); the number at once stays %d", gateLabel(key), why, limit)
+		if m.pacePause(j, msg) {
+			return // the record of the pause says the rest
+		}
+		j.logStep(trace.Info, "copy.pace", trace.PhSkip, msg+". This copy goes on (it is part of a cutover, or is ending)", trace.F{"host": paceHost(key), "why": why})
+		return
+	}
+	j.logStep(trace.Info, "copy.pace", trace.PhSkip, fmt.Sprintf("the try with one more copy at once on %s ended without a result (%s): this copy goes on, and the number at once stays %d",
+		gateLabel(key), why, m.paceLimit(key)), trace.F{"host": paceHost(key), "why": why})
+}
+
+// runningAt: the copies running through gate key now, other than j.
+// m.mu held.
+func (m *Manager) runningAt(key string, j *Job) []*Job {
+	var out []*Job
+	for _, o := range m.Jobs {
+		if o == j || !running(o) {
+			continue
+		}
+		for _, k := range m.gatesOf(o, m.Nodes[o.SourceNode]) {
+			if k == key {
+				out = append(out, o)
+				break
+			}
+		}
+	}
+	return out
 }
 
 // paceDecide acts on a measurement.
@@ -446,7 +484,7 @@ func (m *Manager) paceView() []map[string]interface{} {
 	}
 	running := map[string]int{}
 	for _, j := range m.Jobs {
-		if j.State == "syncing" || j.State == "cutover" {
+		if (j.State == "syncing" || j.State == "cutover") && j.GroupWait == nil {
 			if k := turnKey(m.Nodes[j.SourceNode]); k != "" {
 				running[k]++
 			}

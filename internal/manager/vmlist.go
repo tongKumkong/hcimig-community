@@ -183,6 +183,10 @@ func (m *Manager) hConnVMs(w http.ResponseWriter, r *http.Request, c *Connection
 	m.mu.Lock()
 	added := m.addedOf(c.Name)
 	m.mu.Unlock()
+	if r.URL.Query().Get("format") == "csv" {
+		m.connVMsCSV(w, r, c, l, f, added)
+		return
+	}
 	out := []vmRow{}
 	total := 0
 	from, to := 0, -1

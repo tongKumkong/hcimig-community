@@ -38,7 +38,7 @@ Thai: [quick-start.th.md](quick-start.th.md)
 
 From now on hcimig creates each new VM on that HCI by itself.
 
-No HCI sign-in, only SCP? Add the SCP instead (**Add an SCP**). For each resource pool that says **Needs the HCI sign-in**, press **Make VMs through SCP** and choose the network the new VMs copy on (it must reach the manager): hcimig then makes the VMs through SCP.
+No HCI sign-in, only SCP? Add the SCP instead (**Add an SCP**): hcimig then makes the VMs through SCP. A resource pool where SCP's admin project has one network to copy on is set up by itself (its row says **Ready**). Where it has several, choose in the pool's row the network the new VMs copy on (it must reach the manager) and press **Use this pool**; **More settings** has the datastore, VM group, name and boot image.
 
 ## 3. Add a machine
 
@@ -55,6 +55,13 @@ Open **Add** and choose what the machine is.
 | A machine that is switched off, or too old for the agent | **Powered-off machine** | Start it from the boot ISO the page offers. |
 
 The machine then appears in the console with a set-up form.
+
+**Many machines, and a list of them already?** Under the kinds of machine, **Plan from a list** reads
+an RVTools export or a CSV (`docs/example-list.csv` shows the columns). Before anything is connected
+it says how many machines there are, how big, which systems hcimig has been run with, and which need
+the agent and why: from the list only, each machine is checked again when it is added. With the
+platform connected, the same list with a `wave` or `destination` column filled in is matched to the
+VMs, shown as a preview, and applied. See section 2.4 of `docs/operations.md`.
 
 ## 4. Copy
 

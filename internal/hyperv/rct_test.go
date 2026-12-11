@@ -99,6 +99,9 @@ func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
 		json.Unmarshal(out, &m)
 		m["checkpoint_type"] = "Recovery"
 		m["consistency"] = "application"
+		if strings.Contains(script, "$sd.GuestBackupType = 2") {
+			m["guest_backup"] = "copy"
+		}
 		if r.refused != "" {
 			m["consistency"], m["refused"] = "crash", r.refused
 		}
@@ -511,8 +514,17 @@ func TestRCTCheckpointWithoutTheGuestsHelp(t *testing.T) {
 // the reference point is never chosen by its creation time.
 func TestRCTScriptsAsTheHostNeedsThem(t *testing.T) {
 	cp := scriptRCTCheckpoint(vmID, "hcimig-x")
-	if strings.Count(cp, "$svc.CreateSnapshot(") != 2 || !strings.Contains(cp, "$sd.ConsistencyLevel = 2") || !strings.Contains(cp, "consistency=$consistency") {
+	if strings.Count(cp, "$svc.CreateSnapshot(") != 3 || !strings.Contains(cp, "$sd.ConsistencyLevel = 2") || !strings.Contains(cp, "consistency=$consistency") {
 		t.Fatalf("no second try without the guest:\n%s", cp)
+	}
+	// The guest is asked for a copy-type backup where Hyper-V has the
+	// setting, first; refused, once more without it, then without the guest.
+	iCopy, iNoCopy, iCrash := strings.Index(cp, "$sd.GuestBackupType = 2"), strings.Index(cp, "$sd.GuestBackupType = 0"), strings.Index(cp, "$sd.ConsistencyLevel = 2")
+	if !strings.Contains(cp, "if($sd.PSObject.Properties['GuestBackupType'])") || iCopy < 0 || iNoCopy < iCopy || iCrash < iNoCopy || !strings.Contains(cp, "guest_backup=$backup; copy_refused=$copyRefused") || strings.Index(cp, "$sd.GuestBackupType = 2") > strings.Index(cp, "$svc.CreateSnapshot(") {
+		t.Fatalf("no copy-type backup asked of the guest:\n%s", cp)
+	}
+	if strings.Count(cp, "{") != strings.Count(cp, "}") || strings.Count(cp, "(") != strings.Count(cp, ")") {
+		t.Fatalf("unbalanced script:\n%s", cp)
 	}
 	cv := scriptRCTConvert(vmID, vmID, []string{`D:\a.vhdx`})
 	// The conversion starts the merge: it asks nothing about the disk
@@ -639,5 +651,194 @@ func TestPSErrorReadsCLIXML(t *testing.T) {
 	}
 	if psError("plain text\n") != "plain text" {
 		t.Fatal(psError("plain text\n"))
+	}
+}
+
+// The record says what kind of backup the guest was asked for, and that a
+// Windows guest's applications see each copy as a backup.
+func TestRCTGuestBackupTypeInTheRecord(t *testing.T) {
+	r := newRCTFake(t, "Running")
+	c := rctClient(r, "")
+	c.cfg.OpenDisk = (&opener{system: "windows"}).open
+	s, err := c.Open(context.Background(), vmID, Options{Job: "job-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes := strings.Join(s.Notes, "\n")
+	s.Close()
+	// V6, the lab 2026-12-11: said as it is, not as avoided.
+	if !strings.Contains(notes, "backup of the type copy, and the host took it") || !strings.Contains(notes, "SQL Server records the copy as copy-only") ||
+		!strings.Contains(notes, "Active Directory records a backup all the same") || !strings.Contains(notes, "resets its warning") {
+		t.Fatalf("notes: %s", notes)
+	}
+	for _, c := range []struct {
+		r    psCheckpointResult
+		want string
+	}{
+		{psCheckpointResult{CopyRefused: "Invalid parameter (32773)"}, "refused a backup of the type copy in the guest (Invalid parameter (32773))"},
+		{psCheckpointResult{}, "no setting for the guest's backup type"},
+	} {
+		if n := guestBackupNote(c.r, "windows"); !strings.Contains(n, c.want) {
+			t.Fatalf("%q lacks %q", n, c.want)
+		}
+	}
+	// A crash-consistent checkpoint says nothing of a backup in the guest.
+	r2 := newRCTFake(t, "Running")
+	r2.refused = "Production checkpoints cannot be created (32770)"
+	s2, err := rctClient(r2, "").Open(context.Background(), vmID, Options{Job: "job-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n2 := strings.Join(s2.Notes, "\n")
+	s2.Close()
+	if strings.Contains(n2, "backup of the type") {
+		t.Fatalf("crash notes speak of a guest backup: %s", n2)
+	}
+}
+
+// N3, the lab 2026-12-11 (release 142): a Debian guest was told at every
+// copy that SQL Server and Active Directory record a backup. What is said
+// follows the system the disks show; not known, one neutral clause.
+func TestGuestBackupNoteFollowsTheGuestSystem(t *testing.T) {
+	notes := func(system string) string {
+		r := newRCTFake(t, "Running")
+		c := rctClient(r, "")
+		c.cfg.OpenDisk = (&opener{system: system}).open
+		s, err := c.Open(context.Background(), vmID, Options{Job: "job-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		return strings.Join(s.Notes, "\n")
+	}
+	lin := notes("linux")
+	if !strings.Contains(lin, "the guest's backup daemon (hv_vss_daemon) froze its file systems for the checkpoint") ||
+		strings.Contains(lin, "SQL Server") || strings.Contains(lin, "Active Directory") || strings.Contains(lin, "domain controller") {
+		t.Fatalf("Linux guest: %s", lin)
+	}
+	unknown := notes("")
+	if !strings.Contains(unknown, "a Windows guest's applications take it for a backup (Active Directory and SQL Server record one), a Linux guest's file systems are only frozen for it") ||
+		strings.Contains(unknown, "domain controller") || strings.Contains(unknown, "copy-only") {
+		t.Fatalf("guest not known: %s", unknown)
+	}
+	if w := notes("windows"); !strings.Contains(w, "keep your own backups of a domain controller going") {
+		t.Fatalf("Windows guest: %s", w)
+	}
+}
+
+// H4, the lab 2026-12-11: every refused try of a copy turned its
+// checkpoint into a reference point ("the next copy reads only what is
+// written from now on"), two are kept per job, and the last good copy's
+// point was destroyed: the next good copy compared 48 GiB whole. A copy
+// that copied nothing now removes its checkpoint; the last good one's
+// point stays and the next copy reads what was written since it.
+func TestRCTCopyOfNothingKeepsTheLastGoodPoint(t *testing.T) {
+	r := newRCTFake(t, "Running")
+	c := rctClient(r, "")
+	var said bytes.Buffer
+	c.cfg.Trace = trace.New(trace.Options{Node: "HV01", Role: "source", Stderr: &said})
+	t1, _, _ := rctPass(t, c, nil)
+	for i := 0; i < 3; i++ { // three refused tries
+		s, err := c.Open(context.Background(), vmID, Options{Job: "job-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.NothingCopied()
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if strings.Count(r.opList(), "rct-convert") != 1 || len(r.destroys) != 0 {
+		t.Fatalf("a copy of nothing became a reference point: ops %s, destroyed %v", r.opList(), r.destroys)
+	}
+	if !strings.Contains(said.String(), "this copy did not finish (refused, stopped, paused or failed): its checkpoint is removed, not kept as a reference point") || strings.Contains(said.String(), "copied nothing") {
+		t.Fatalf("record:\n%s", said.String())
+	}
+	r.write(bootBase, 4096, 512)
+	_, ext, errs := rctPass(t, c, t1)
+	if errs[0] != nil || errs[1] != nil || fmt.Sprint(ext[0]) != "[{4096 512}]" {
+		t.Fatalf("the next good copy after the refused ones: %v %v", ext, errs)
+	}
+}
+
+// H2, the lab 2026-12-11: a disk taken out of the VM while hcimig's
+// checkpoint held it never comes back to its slot; the merge wait looked
+// for it for half an hour (MergeTimeout) and its .avhdx stayed on the host
+// unnamed. Now only the disks still attached are waited for, and the one
+// that left is named with the file left.
+func TestRCTDiskRemovedDuringThePass(t *testing.T) {
+	r := newRCTFake(t, "Running")
+	c := rctClient(r, "")
+	c.cfg.MergeTimeout = time.Minute
+	var said bytes.Buffer
+	c.cfg.Trace = trace.New(trace.Options{Node: "HV01", Role: "source", Stderr: &said})
+	s, err := c.Open(context.Background(), vmID, Options{Job: "job-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The disk at SCSI 0:1 is taken out of the VM; its differencing file stays.
+	r.fakeHV.mu.Lock()
+	var left string
+	var kept []map[string]interface{}
+	for _, d := range r.fakeHV.drives {
+		if d["cl"] == 1 {
+			left = d["path"].(string)
+			continue
+		}
+		kept = append(kept, d)
+	}
+	r.fakeHV.drives = kept
+	r.fakeHV.mu.Unlock()
+	s.NothingCopied() // the copy was refused: the disk set changed
+	t0 := time.Now()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(t0); d > 10*time.Second {
+		t.Fatalf("waited %s for a disk that left the VM", d)
+	}
+	if !strings.HasSuffix(left, ".avhdx") || !strings.Contains(said.String(), "disk SCSI 0:1 ("+bootBase+") is no longer attached") ||
+		!strings.Contains(said.String(), "Left on the host: "+left+"; it belongs to a disk no longer attached; delete it when you are sure") {
+		t.Fatalf("left %s; record:\n%s", left, said.String())
+	}
+	for _, d := range r.fakeHV.drives {
+		if strings.HasSuffix(d["path"].(string), ".avhdx") {
+			t.Fatalf("the disk still attached was not merged: %v", d["path"])
+		}
+	}
+}
+
+// V5a, the lab 2026-12-11: the record said "Left on the host: ...avhdx"
+// for a file Hyper-V had merged when the disk was taken out. The file is
+// looked for before it is named.
+func TestRCTDiskRemovedAndMergedByHyperV(t *testing.T) {
+	r := newRCTFake(t, "Running")
+	c := rctClient(r, "")
+	c.cfg.MergeTimeout = time.Minute
+	var said bytes.Buffer
+	c.cfg.Trace = trace.New(trace.Options{Node: "HV01", Role: "source", Stderr: &said})
+	s, err := c.Open(context.Background(), vmID, Options{Job: "job-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.fakeHV.mu.Lock()
+	var left string
+	var kept []map[string]interface{}
+	for _, d := range r.fakeHV.drives {
+		if d["cl"] == 1 {
+			left = d["path"].(string)
+			continue
+		}
+		kept = append(kept, d)
+	}
+	r.fakeHV.drives = kept
+	r.fakeHV.merged = map[string]bool{left: true} // merged at the detach
+	r.fakeHV.mu.Unlock()
+	s.NothingCopied()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(said.String(), "Left on the host") || !strings.Contains(said.String(), "Its differencing file "+left+" is not on the host any more: merged by Hyper-V when the disk was taken out") {
+		t.Fatalf("record:\n%s", said.String())
 	}
 }

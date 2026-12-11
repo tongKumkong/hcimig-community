@@ -23,6 +23,7 @@ var apiFeatures = []string{
 	"connections.tree",          // /api/connections/{name}/tree
 	"connections.tree.folder",   // ?by=folder
 	"connections.vms",           // /api/connections/{name}/vms
+	"hooks",                     // /api/hooks: cutover hooks; job.hook_hold, act boot without-hook
 	"jobs.target",               // PUT /api/jobs/{id}/target, act set-target
 	"jobs.settings",             // POST /api/jobs/{id}/settings, act settings: settings after the set-up
 	"jobs.plain-disks",          // machine.plain on a source; raid_as_is on POST /api/jobs; plain_disks, plain_changes on a job
@@ -35,6 +36,7 @@ var apiFeatures = []string{
 	"machines.apply-rules",      // act apply-rules; rule in rows, as a filter and a facet
 	"machines.plan",             // plan in rows, as a filter and a facet; plans in the summary; plan_waiting/plan_missed in a wave's counts
 	"options.ceilings",          // ceilings in GET /api/options: value, default, max, set
+	"options.source-free",       // source_free_pct / source_free_gib in /api/options; retry_why "space" and failed_step source.space on a job
 	"manager.new-vm-key",        // new_vm_key in GET /api/manager (generation and dates, never the key)
 	"accounts.sessions",         // sessions in GET /api/accounts; POST /api/accounts/{name}/signout
 	"collector.where",           // address and remote in a connection's collector
@@ -48,6 +50,8 @@ var apiFeatures = []string{
 	"machines.half-made",        // job.half_made_vm; action remove-half-made (arg "" or "gone"); provision is refused while one is on record
 	"machines.pipeline",         // interval, step, next_sync, queue_* in rows; queued / paused filters
 	"manager.network",           // /api/manager/network
+	"notifications",             // /api/notifications: who is told when hcimig needs a person
+	"after-check",               // job.check (the check after the cutover), job.back and the action go-back, a wave's hold (release-hold), checks in /api/summary
 	"mappings",                  // /api/mappings
 	"mappings.resolve",          // POST /api/mappings/resolve
 	"mappings.resolve.networks", // networks per card in the dry run
@@ -64,6 +68,8 @@ var apiFeatures = []string{
 	"connections.inventory.own", // operators read vms / tree of connections in scope or their own
 	"summary",                   // GET /api/summary
 	"waves",                     // /api/waves
+	"plans",                     // /api/plans: a list of machines imported, assessed, matched and applied
+	"app-groups",                // /api/app-groups: application groups and their cutover (app_group, app_tier, group_wait on a job)
 }
 
 // apiLevel goes up by one with each round of changes to the contract.

@@ -63,15 +63,17 @@ func toolsScheduled(log string) bool {
 // m.mu held.
 func (m *Manager) toolsExpect(j *Job, drv dest.Driver) {
 	j.Tools, j.ToolsSince, j.ToolsSeen, j.toolsErr, j.toolsHinted = "", nil, nil, "", false
+	now := time.Now()
+	if j.ToolsKey != nil && j.ToolsKey.Expires.Before(now.Add(toolsReportTTL)) {
+		// 7 days from the new VM's start. Also without a tools install: the
+		// first start reports "I am up" with the same code (aftercheckrun.go).
+		j.ToolsKey.Expires = now.Add(toolsReportTTL)
+	}
 	if !j.StartDest || len(j.Passes) == 0 || !j.Passes[len(j.Passes)-1].Tools {
 		return
 	}
-	now := time.Now()
 	j.ToolsSince = &now
 	j.ToolsLog = m.toolsLogOf(j)
-	if j.ToolsKey != nil && j.ToolsKey.Expires.Before(now.Add(toolsReportTTL)) {
-		j.ToolsKey.Expires = now.Add(toolsReportTTL) // 7 days from the new VM's start
-	}
 	if _, ok := drv.(dest.ToolsReporter); !ok {
 		// SCP and other platforms: hcimig does not know a call that says
 		// what the platform sees of its tools in a VM.
@@ -194,6 +196,7 @@ func (m *Manager) toolsAnswer(j *Job, running bool, err error) {
 		msg := fmt.Sprintf("the platform no longer has VM %q (id %s): %v. Its guest tools are not asked about any more", j.VM.Name, j.VM.ID, err)
 		lt.Event(trace.Info, "tools.vm-gone", msg, trace.F{"vmid": j.VM.ID})
 		j.addLog(msg)
+		m.checkRow(j, rowStarted, rowLook, fmt.Sprintf("the platform no longer has the new VM %q (asked %s): it was deleted or moved there", j.VM.Name, now.UTC().Format(checkTime)))
 	case err == nil && running:
 		j.Tools, j.ToolsSeen = "running", &now
 		if j.ToolsKey != nil && j.ToolsReport != nil && (j.ToolsReport.Event == "ok" || j.ToolsReport.Event == "gave-up") {
@@ -203,6 +206,7 @@ func (m *Manager) toolsAnswer(j *Job, running bool, err error) {
 		set("installed, seen at " + now.UTC().Format("2006-01-02 15:04") + " UTC")
 		lt.Event(trace.Info, "tools.running", msg, trace.F{"vmid": j.VM.ID, "after_s": int64(after.Seconds())})
 		j.addLog(msg)
+		m.checkUp(j, fmt.Sprintf("the platform reports its guest tools from inside the VM (seen %s, %s after its start)", now.UTC().Format(checkTime), after.Round(time.Second)))
 	case after >= toolsWait && !j.toolsHinted:
 		// Once: what to look at. The state stays "not reported yet".
 		j.toolsHinted = true

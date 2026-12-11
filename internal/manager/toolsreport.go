@@ -105,7 +105,16 @@ type toolsReportIn struct {
 
 // The env keys kept (others are dropped).
 var toolsEnvKeys = []string{"system", "os_id", "os_version", "os_name", "kernel", "arch", "init", "packages", "selinux", "apparmor",
-	"firmware", "root_bus", "initramfs", "caption", "edition", "build", "ps_version", "network"}
+	"firmware", "root_bus", "initramfs", "caption", "edition", "build", "ps_version", "network", "addrs"}
+
+// envMax: how long a kept env value may be. "addrs" (the addresses of
+// every card, handoff.go) may be longer than the others.
+func envMax(k string) int {
+	if k == "addrs" {
+		return 600
+	}
+	return 200
+}
 
 func hashToolsCode(code string) string {
 	s := sha256.Sum256([]byte(code))
@@ -116,10 +125,9 @@ func hashToolsCode(code string) string {
 // j and puts what the adaptation needs into o. A code issued before for
 // this job is no longer good. m.mu held.
 func (m *Manager) toolsReportOptions(j *Job, o map[string]string) {
-	if o["guest_tools"] == "0" {
-		j.ToolsKey = nil
-		return
-	}
+	// Also when no tools install is asked for (guest_tools=0): where the
+	// adaptation places a first-start script at all, that script says "I
+	// am up" with this code (the check after the cutover).
 	code := proto.NewToken()
 	trace.Secret(code)
 	now := time.Now()
@@ -264,6 +272,11 @@ func (m *Manager) toolsReportIn(j *Job, in *toolsReportIn, now time.Time) {
 	ev := clean(in.Event, 16, false)
 	switch ev {
 	case "start", "try", "ok", "failed", "gave-up":
+	case "up":
+		// The first-start script of a system without a tools install: one
+		// word that it is up, with its cards and addresses.
+		m.firstStartUp(j, in, now)
+		return
 	default:
 		ev = "other"
 	}
@@ -276,9 +289,15 @@ func (m *Manager) toolsReportIn(j *Job, in *toolsReportIn, now time.Time) {
 	}
 	env := map[string]string{}
 	for _, k := range toolsEnvKeys {
-		if v := clean(in.Env[k], 200, false); v != "" {
+		if v := clean(in.Env[k], envMax(k), false); v != "" {
 			env[k] = v
 		}
+	}
+	// The addresses the new system has, for the hand-off record. Checked
+	// one by one (parseGuestAddrs); not kept a second time in the report.
+	if as := env["addrs"]; as != "" {
+		m.vmAddrsIn(j, parseGuestAddrs(as, now))
+		delete(env, "addrs")
 	}
 	if len(env) > 0 {
 		rep.Env = env
@@ -382,6 +401,9 @@ func (m *Manager) toolsReportIn(j *Job, in *toolsReportIn, now time.Time) {
 	if ev != "start" && ev != "try" {
 		j.addLog(msg)
 	}
+	// Whatever it says of the tools: a system that reports is up.
+	m.checkUp(j, fmt.Sprintf("the new system itself reported to the manager at %s (its first-start script)", now.UTC().Format(checkTime)))
+	m.checkAddrsSaid(j)
 	// The job's line: the platform's word wins for "installed".
 	if late {
 		m.save()
@@ -472,4 +494,42 @@ func (m *Manager) toolsLogIn(j *Job, system string) string {
 		return toolsLogFor(system, nil)
 	}
 	return m.toolsLogOf(j)
+}
+
+// firstStartUp records the report "up": the new system's first-start
+// script ran and reached the manager. Sent where no tools install is
+// scheduled (with one, its "start" report says the same). m.mu held.
+func (m *Manager) firstStartUp(j *Job, in *toolsReportIn, now time.Time) {
+	env := map[string]string{}
+	for _, k := range toolsEnvKeys {
+		if v := clean(in.Env[k], envMax(k), false); v != "" {
+			env[k] = v
+		}
+	}
+	if as := env["addrs"]; as != "" {
+		m.vmAddrsIn(j, parseGuestAddrs(as, now))
+	}
+	vm := "the new VM"
+	if j.VM != nil && j.VM.Name != "" {
+		vm = fmt.Sprintf("the new VM %q", j.VM.Name)
+	}
+	what := firstOf(env["os_name"], env["caption"], env["os_id"])
+	msg := fmt.Sprintf("%s reports from its first start that its system is up", vm)
+	if what != "" {
+		msg += "; system: " + what
+	}
+	f := trace.F{"event": "up", "tls": clean(in.TLS, 40, false), "tool": clean(in.Tool, 20, false)}
+	for k, v := range env {
+		if k != "addrs" {
+			f["env_"+k] = v
+		}
+	}
+	j.logStep(trace.Info, "check.first-start", trace.PhOK, msg, f)
+	m.checkUp(j, fmt.Sprintf("the new system itself reported to the manager at %s (its first-start script)", now.UTC().Format(checkTime)))
+	if nw := env["network"]; nw != "" {
+		m.networkFirstStart(j, nw)
+	} else {
+		m.checkAddrsSaid(j)
+	}
+	m.save()
 }

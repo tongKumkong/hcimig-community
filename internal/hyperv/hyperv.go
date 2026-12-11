@@ -4,11 +4,11 @@
 // parent of the new .avhdx) with the pure-Go reader in internal/vhdx. Nothing
 // is installed in the guest.
 //
-// Every PowerShell call goes through one Runner (tests use a fake; there is
-// no Hyper-V where this was written). The PowerShell cmdlets and properties
-// used are the documented ones of the Hyper-V module of Windows Server 2012 R2
-// and later; none of them has been run against a real host yet (see
-// platform.Untested).
+// Every PowerShell call goes through one Runner (tests use a fake). The
+// PowerShell cmdlets and properties used are the documented ones of the
+// Hyper-V module of Windows Server 2012 R2 and later. Run for real on
+// Windows Server 2022 only (platform.TestedVersions); every other host
+// version gets "not tested with this version" in the host check.
 package hyperv
 
 import (
@@ -18,6 +18,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"hcimig/internal/inventory"
@@ -47,12 +48,17 @@ type Config struct {
 	// LedgerDir holds this host's record of the reference points hcimig
 	// keeps (resilient change tracking, rct.go); "": kept in memory only.
 	LedgerDir string
+	// VolumeSpace says how large the volume of a folder is and how much of
+	// it is free (nil: Windows is asked, space_windows.go).
+	VolumeSpace func(dir string) (Volume, error)
 }
 
 // Client talks to the Hyper-V of this host.
 type Client struct {
 	cfg Config
 	led ledgers
+	// space: the floor for the notes of Inventory (space.go).
+	space atomic.Value
 }
 
 // New makes a Client.
@@ -237,7 +243,8 @@ func (c *Client) Inventory(ctx context.Context, id string) (*inventory.Machine, 
 	if err != nil {
 		return nil, err
 	}
-	m, _ := machine(v)
+	m, plans := machine(v)
+	m.Notes = append(m.Notes, c.spaceNotes(v, plans)...)
 	return m, nil
 }
 
@@ -272,6 +279,15 @@ func machine(v *psVMInfo) (*inventory.Machine, []diskPlan) {
 		if v.Firmware != nil && strings.EqualFold(v.Firmware.SecureBoot, "On") {
 			m.Notes = append(m.Notes, "Secure Boot is on for this VM: it must be off on the new VM (or use a template whose firmware settings match)")
 		}
+	}
+	// A virtual TPM is for generation 2 only (and is always version 2.0).
+	switch {
+	case gen == 1:
+		m.TPM = "none"
+	case gen == 2 && strings.EqualFold(v.TPM, "on"):
+		m.TPM = "2.0"
+	case gen == 2 && strings.EqualFold(v.TPM, "off"):
+		m.TPM = "none"
 	}
 	if gen != 1 && gen != 2 {
 		m.Notes = append(m.Notes, fmt.Sprintf("Hyper-V reported generation %d; BIOS firmware assumed", gen))
@@ -341,7 +357,7 @@ func machine(v *psVMInfo) (*inventory.Machine, []diskPlan) {
 		if ss != 512 && ss != 4096 {
 			ss = 512
 		}
-		m.Disks = append(m.Disks, inventory.Disk{Name: "Hard disk " + d.slot(), Path: d.Path, Size: int64(d.Size), SectorSize: ss,
+		m.Disks = append(m.Disks, inventory.Disk{Name: "Hard disk " + d.slot(), Path: d.Path, Ident: d.ident(), Size: int64(d.Size), SectorSize: ss,
 			Bus: strings.ToLower(d.CT), Model: strings.TrimSpace(d.Format + " " + d.Type), Boot: d.slot() == bootSlot})
 	}
 	if gen != 2 && len(m.Disks) > 0 {
@@ -438,6 +454,36 @@ func (c *Client) IsOff(ctx context.Context, id string) (bool, error) {
 	return strings.EqualFold(st.State, "Off"), nil
 }
 
+// Look is what Hyper-V says of a VM right now: its state, since when it
+// runs (now less its Uptime; nil when it is off) and its network adapters
+// that are on a virtual switch.
+type Look struct {
+	State   string
+	Since   *time.Time
+	CardsOn []string
+}
+
+// LookAt reads a VM's state, uptime and connected adapters in one script.
+func (c *Client) LookAt(ctx context.Context, id string) (*Look, error) {
+	if !IsGUID(id) {
+		return nil, fmt.Errorf("hyperv: %q is not a VM id", id)
+	}
+	var out struct {
+		State   string       `json:"state"`
+		Uptime  int64        `json:"uptime_s"`
+		CardsOn list[string] `json:"cards_on"`
+	}
+	if err := c.run(ctx, nil, "look", scriptLook(id), &out); err != nil {
+		return nil, err
+	}
+	l := &Look{State: out.State, CardsOn: out.CardsOn}
+	if !strings.EqualFold(out.State, "Off") && out.Uptime > 0 {
+		t := time.Now().Add(-time.Duration(out.Uptime) * time.Second).UTC()
+		l.Since = &t
+	}
+	return l, nil
+}
+
 // Start starts a VM that is off and waits until Hyper-V calls it running:
 // for a source that was shut down before a final copy whose cutover then
 // did not happen.
@@ -458,6 +504,7 @@ func (c *Client) Start(ctx context.Context, id string) error {
 // WasConnected is where one network adapter of a VM was connected before
 // DisconnectNICs.
 type WasConnected struct {
+	ID     string `json:"id,omitempty"` // the adapter's own id in Hyper-V: what ReconnectNICs finds it by
 	Name   string `json:"name"`
 	Switch string `json:"switch"`
 	MAC    string `json:"mac"`
@@ -488,4 +535,35 @@ func (c *Client) DisconnectNICs(ctx context.Context, id string) (was []WasConnec
 		return nil, false, err
 	}
 	return out.Was, out.Noted, nil
+}
+
+// ReconnectNICs connects the adapters DisconnectNICs took off their
+// virtual switches to those switches again, and no other: the way back
+// when the cutover a VM was taken off the network for did not happen. It
+// returns what it connected. An adapter that could not be connected is an
+// error that names it; the others are connected all the same.
+func (c *Client) ReconnectNICs(ctx context.Context, id string, was []WasConnected) (done []string, err error) {
+	if !IsGUID(id) {
+		return nil, fmt.Errorf("hyperv: %q is not a VM id", id)
+	}
+	var w []WasConnected
+	for _, x := range was {
+		if x.ID != "" && x.Switch != "" {
+			w = append(w, x)
+		}
+	}
+	if len(w) == 0 {
+		return nil, nil
+	}
+	var out struct {
+		Done   []string `json:"done"`
+		Failed []string `json:"failed"`
+	}
+	if err := c.run(ctx, nil, "reconnect", scriptReconnect(id, w), &out); err != nil {
+		return nil, err
+	}
+	if len(out.Failed) > 0 {
+		return out.Done, fmt.Errorf("hyperv: not connected again: %s", strings.Join(out.Failed, "; "))
+	}
+	return out.Done, nil
 }

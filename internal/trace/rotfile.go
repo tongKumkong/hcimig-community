@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,6 +22,7 @@ type RotFile struct {
 	OnRotate func()
 
 	mu    sync.Mutex
+	shut  bool // Shut: closed for good, writes are dropped
 	f     *os.File
 	size  int64
 	dirty bool
@@ -30,6 +32,9 @@ type RotFile struct {
 func (r *RotFile) open() error {
 	if r.f != nil {
 		return nil
+	}
+	if r.shut {
+		return errShut
 	}
 	if err := os.MkdirAll(filepath.Dir(r.Path), 0o700); err != nil {
 		return err
@@ -117,6 +122,26 @@ func (r *RotFile) Sync() bool {
 func (r *RotFile) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.f == nil {
+		return nil
+	}
+	r.f.Sync()
+	err := r.f.Close()
+	r.f = nil
+	return err
+}
+
+// errShut: a write to a file that was shut.
+var errShut = errors.New("the file was closed for good (its folder is being removed)")
+
+// Shut closes the file for good: a later write is dropped and does not
+// create the file or its folder again (an agent removing itself closes its
+// readable log first, and a line still on its way must not bring the
+// folder back after the removal).
+func (r *RotFile) Shut() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.shut = true
 	if r.f == nil {
 		return nil
 	}

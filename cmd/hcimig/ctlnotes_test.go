@@ -27,7 +27,7 @@ func TestCutoverNotes(t *testing.T) {
 		{"keep", true, true, "file", nil},
 		{"keep", false, true, "runs", nil}, // the new VM is not started
 	} {
-		got := cutoverNotes("web01", c.after, c.start, c.keepMAC, c.kind)
+		got := cutoverNotes("web01", c.after, c.start, c.keepMAC, c.kind, "")
 		if len(got) != len(c.want) {
 			t.Errorf("%+v: %d note(s), want %d: %q", c, len(got), len(c.want), got)
 			continue
@@ -61,6 +61,19 @@ func TestNodeTable(t *testing.T) {
 	for i, w := range want {
 		if g := strings.Join(strings.Fields(got[i]), " "); (i == 0 && !strings.HasPrefix(g, w)) || (i > 0 && g != w) {
 			t.Errorf("line %d: %q, want %q", i, g, w)
+		}
+	}
+}
+
+// The note follows the machine's address check: with "warn" the new VM is
+// started although the address answers (lab r139, ops 9: the note said it
+// would not be).
+func TestCutoverNoteFollowsTheAddressCheck(t *testing.T) {
+	for mode, want := range map[string]string{"": "the new VM is NOT started", "hold": "the new VM is NOT started",
+		"warn": "the new VM is started all the same", "off": "does not look for the source's address"} {
+		got := cutoverNotes("web01", "keep", true, false, "runs", mode)
+		if len(got) != 1 || !strings.Contains(got[0], want) || mode == "warn" && strings.Contains(got[0], "NOT started") {
+			t.Errorf("%q: %q", mode, got)
 		}
 	}
 }

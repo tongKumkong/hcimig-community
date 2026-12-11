@@ -51,7 +51,7 @@ Commands:
                                  --arg keep|disconnect|shutdown; apply-rules places machines the mapping rules
                                  placed again (until their new VM is made); settings --arg '{"path":"relay"}' changes
                                  what a migration will do (limit_mbps, path, freeze, start_destination, keep_agent,
-                                 keep_mac, virtio, cpus, memory_mb), from its next copy. Prints what was done and what was refused
+                                 keep_mac, virtio, cpus, memory_mb, tpm), from its next copy. Prints what was done and what was refused
                                  and why; exit 5 when something was refused
   batch <connection> [--refs vm-1,vm-2 | --from FILE.csv | --cluster C --host H --folder F --q TEXT]
            [--destination D] [--interval MIN] [--source-after ...] [--auto-start] [--wave W]
@@ -61,6 +61,32 @@ Commands:
                                  Runs in the manager; prints progress until done. --key: the same key
                                  again returns that batch instead of starting another. VMs already added
                                  are skipped. Exit 5 when some were refused
+  list                           the lists of machines imported for planning (an RVTools export, a CSV)
+  list import FILE [--replace LIST]
+                                 read a list: an RVTools .xlsx as exported, its sheets as CSV, or a CSV with
+                                 hcimig's own columns (docs/example-list.csv). Prints what the list alone says:
+                                 counts, sizes, systems with hcimig's proof for each, what needs an agent and
+                                 why. Nothing is asked of any platform. --replace: a newer export of that list
+                                 (prints what changed; machines are not added twice)
+  list show <list>               the same assessment again
+  list from <connection> [-o FILE]
+                                 the connection's VMs as a list in hcimig's columns, to fill in and import
+                                 (when there is no RVTools export or CSV to start from)
+  list csv <list> [-o FILE]      the list in hcimig's columns, to fill in wave, group, order, destination,
+                                 datastore, network_map, window_start, window_end, owner, note and import again
+  list preview <list> <connection> [--wave W1,W2] [--show STATE] [--q TEXT]
+                                 match the rows to the connection's VMs (UUID, then BIOS UUID, then name within
+                                 its datacenter, cluster and folder) and print what an apply would add, change
+                                 and make. Rows that match no VM or could be two are listed, never guessed.
+                                 States: add, update, same, not-planned, skip, ambiguous, unmatched, refused
+  list apply <list> <connection> [--wave W1,W2] [--key KEY] [--no-wait] --yes
+           [--auto-start] [--interval MIN] [--source-after ...] [--limit-mbps N] [--set K=V]
+                                 do what the preview says: make the waves that are missing (admin), move and
+                                 update machines already added, add the others as one batch (as ctl batch).
+                                 The machines are added and not started unless --auto-start is given; the
+                                 other set-up flags are those of batch. Without --yes it prints the preview
+                                 and exits 2. Exit 5 when some were refused
+  list remove <list> --yes       remove a list from the manager (machines added from it stay)
   job <job>                      one job with its log and passes
   create --source S [--name N] [--destination D] [--disks sda,sdb] [--interval MIN]
          [--pool P --tenant T --vm-group G --network REF[=IP],... --storage-class C]  (SCP target; also for batch)
@@ -78,6 +104,18 @@ Commands:
                                 destination that is a physical server, or a system that may be
                                 migrated back; a destination that reports itself as a physical
                                 machine is left as it is by default, adapt=on adapts it all the same.
+                                A Windows machine read by its agent: stop_services=NAME;NAME names
+                                services that are stopped on the source right before the final copy
+                                (with the services that depend on them), started again if the cutover
+                                does not happen and left stopped after it. The names "sc query" shows
+                                after SERVICE_NAME, e.g. --set "stop_services=MSSQLSERVER;W3SVC".
+                                None by default. shadow_set=off: a shadow copy per volume instead of
+                                one set of all volumes with the applications' writers.
+         --no-quiesce           writes on the source are not paused for the final copy. The pause
+                                exists for a Linux machine read by its agent (its file systems are
+                                frozen) and for a VMware VM (a quiesced snapshot); for every other
+                                source nothing is paused, with or without this flag, and the job
+                                says so.
          [--source-after keep|disconnect|shutdown]
                                 what is done to the source at cutover. Default keep: nothing, it keeps
                                 running on the network. disconnect: its network cards are disabled (it
@@ -85,8 +123,16 @@ Commands:
                                 VMware or Hyper-V VM before the final copy, so nothing it writes is
                                 missed; it is started again if the cutover does not happen). With
                                 either, the new VM starts when that is done. With keep the new VM
-                                starts beside the running source (same name, same fixed address):
-                                take the source off the network yourself, or add --no-start.
+                                would start beside the running source (same name, same fixed
+                                address): when the source's address answers on the new VM's network
+                                the new VM is NOT started and the cutover waits (start-held). Take
+                                the source off the network yourself, or add --no-start.
+         [--address-check hold|warn|off]
+                                the look for the source's address before the new VM starts (also
+                                for batch; the same as --set address_check=...). Default hold: an
+                                address that answers stops the cutover before the switch. warn:
+                                it is recorded and the new VM is started even if its address
+                                answers. off: the new VM does not look.
                                 --destination: without it, the one configured destination; "manual"
                                 only when none is configured or asked for by name; with several, say which.
          [--keep-agent]          (default: the agent is removed from the source after cutover)
@@ -97,10 +143,23 @@ Commands:
                                  the note and delete nothing
   bind <job> <vm>                use this booted VM for the job (its disks are overwritten)
   sync <job>                     start a sync pass now
-  test-start <job>               a test start: the platform clones the new VM as it is after the last
+  test-start <job> [isolated]    a test start: the platform clones the new VM as it is after the last
                                  copy, the clone is adapted and started with its network cards
                                  disconnected. The source is not asked anything and the migration goes
-                                 on (Sangfor HCI). The job shows the test VM and its state
+                                 on (Sangfor HCI). The job shows the test VM and its state. For a
+                                 machine found to be a domain controller add "isolated": your word
+                                 that the test VM stays off every network production can reach
+  accept-role <job> domain-controller|off
+                                 a machine found to be a domain controller is cut over only with its
+                                 source shut down or off the network before the final copy. This is
+                                 your recorded word to cut it over as it is set up (the only domain
+                                 controller of its domain, or one that no longer replicates); "off"
+                                 takes it back
+  accept-live <job> yes|no       a Windows machine whose last copy read a volume while Windows was
+                                 running, without a shadow copy, is not cut over: what was being
+                                 written then may not fit together. This is your recorded word (with
+                                 your name and the time) to cut it over as it is; "no" takes it back.
+                                 Copied powered off from the boot image, it needs no word
   test-end <job>                 power the test VM off and remove it (HCI: to its Recycle Bin)
   reimage <job>                  restart the new VM from the manager's current boot image
   verify <job>                   a copy that reads and compares every block of the new VM's disks and
@@ -111,6 +170,23 @@ Commands:
                                  change what is done to the source at cutover (see create)
   cutover <job> --yes            final pass, adapt the guest, switch over (a source that names what it
                                  wrote gets an ordinary copy first when the last one is over 10 minutes old)
+  start-held <job> look | anyway --yes | cards-off --yes
+                                 a cutover that waits with its new VM not started. Before the start
+                                 the new VM's boot image asks on its own network (ARP) whether the
+                                 source's IPv4 addresses answer; when one does, nothing is switched
+                                 or started and the job says which address and which MAC address.
+                                 look: ask again, the cutover goes on by itself when nobody answers.
+                                 anyway: start it on your word (recorded; also for a cutover that
+                                 waits because the source was not confirmed off). cards-off: start
+                                 it with its network cards disconnected (Sangfor HCI, not via SCP)
+  go-back <job> --arg <its name>  after a cutover: power the new VM off through its platform (it is
+                                 not deleted, its disks are not touched), then bring the source back
+                                 the way hcimig took it off. What hcimig cannot do for the source it
+                                 says. The machine's name is the confirmation: this changes
+                                 production machines. What was written on the new VM stays there
+  boot <job> [--arg without-hook]
+                                 start the new VM of a cutover that stopped before the start. A cutover hook
+                                 that held it is asked again; without-hook starts it on your own word
   handover <job>                 SCP: hand the cut-over VM to its tenant, group and networks again
                                  (safe to repeat; what is done already is skipped)
   target <job> [--destination D] [--datastore S] [--pool P --tenant T --vm-group G] [--network REF[=IP],...]
@@ -125,6 +201,33 @@ Commands:
   plan <job> "YYYY-MM-DD HH:MM"|off
                                  start the cutover by itself at that local time (a maintenance window);
                                  not started if the machine is not ready within an hour of it; off cancels
+  app-group                      the application groups: machines of one service (a database, its
+                                 application servers, its web servers) that are cut over together, in an
+                                 order, or not at all
+  app-group show <group>         its machines by tier, and its cutover (what it waits for, what to choose)
+  app-group create <group> [--note TEXT]
+  app-group add <group> <job>... [--tier N]
+                                 put machines in; tier 1 starts first, machines of one tier start together
+                                 (a machine is in one group at most)
+  app-group tier <group> <job>... --tier N
+  app-group remove <group> <job>...
+  app-group cutover <group> --yes
+                                 cut the whole group over as one order. Refused, with the list of what is
+                                 missing, unless every machine is ready. Final copies run in reverse start
+                                 order (sources that are shut down or disconnected first go in that
+                                 order, each confirmed before the next tier); no new VM is started until
+                                 every machine's final copy and adaptation are good; then the new VMs
+                                 start tier by tier from tier 1
+  app-group plan <group> "YYYY-MM-DD HH:MM"|off
+                                 start the group's cutover by itself at that local time
+  app-group retry <group>        a held cutover: try what failed again (or wait longer)
+  app-group start-good <group> --yes
+                                 a held cutover: start the machines that are good, without the others
+                                 (recorded as your decision)
+  app-group give-up <group> --yes
+                                 a held cutover, before any new VM is started: take it back (sources
+                                 that were shut down or disconnected come back in start order)
+  app-group delete <group>       remove the group; its machines stay
   stop <job>                     stop the running copy (blocks already copied are kept; not during
                                  the guest adaptation); waits until the job is usable again
   wait <job> [--state synced|done|ready] [--timeout SECONDS]
@@ -140,9 +243,15 @@ Commands:
   trail <job> [--level debug|info|warn|error] [--step S] [--follow] [--json]
                                  every step of the job from every component (default level info;
                                  --step finalize also shows finalize.*; --json prints one event per line)
-  report [<job>] [-o FILE] [--csv] [--lang en|th]
+  report [<job>] [-o FILE] [--csv] [--cards] [--wave W | --group G] [--lang en|th] [--full]
                                  the migration report for one job or all: what was migrated, every copy,
-                                 the cutover time, what is left to do (HTML; --csv: one line per machine)
+                                 the cutover time, what is left to do (HTML; --csv: one line per machine,
+                                 with the hand-off record: the source platform's ids, MAC addresses,
+                                 networks and addresses of both machines, notes, attributes and tags;
+                                 --cards: CSV with one line per network card, for firewall rules and
+                                 DHCP; --wave: only that wave's machines; --group: the report of one
+                                 application group (its cutover, tier by tier); --full: a page for every machine,
+                                 not only for those that are not closed)
   bundle [<job>] [-o FILE]       download the diagnostics bundle (.tar.gz) to attach to a support ticket;
                                  start reading at steps.txt inside it. Without <job>: the manager's own
                                  log, node logs and settings (for problems before any machine exists)
@@ -179,7 +288,7 @@ Commands:
   wan join-code [--for linux|windows|hyperv|vmware|nutanix|other] [--hours 24] [--uses 1]
                                  a one-time code and the command to run on the remote machine
   wan revoke <code-id>           make a join code unusable
-
+` + ctlNotifyHelp + `
 <job>, S and <vm> are names or ids. Typical unattended run:
   hcimig ctl create --source web01 --interval 30 && hcimig ctl provision web01 &&
   hcimig ctl wait web01 --state ready && hcimig ctl sync web01 && hcimig ctl wait web01 --state synced &&
@@ -303,6 +412,9 @@ func (c *ctl) sourceKind(node string) string {
 	return "runs"
 }
 
+// queryEscape: a value for a query string (where a local "url" hides the package).
+func queryEscape(s string) string { return url.QueryEscape(s) }
+
 func list(s map[string]interface{}, key string) []map[string]interface{} {
 	var out []map[string]interface{}
 	if l, ok := s[key].([]interface{}); ok {
@@ -395,7 +507,28 @@ func (c *ctl) jobFacts(j map[string]interface{}, cause string) {
 		fmt.Printf("   stopped at: %s\n", st)
 	}
 	if cause != "" {
-		fmt.Printf("   cause: %s\n", cause)
+		fmt.Printf("   cause: %s\n", localTimes(cause))
+	}
+	// The check after the cutover: one line, then what each statement
+	// rests on, as the manager recorded it.
+	if c, ok := j["check"].(map[string]interface{}); ok && str(j, "state") == "done" {
+		line := map[string]string{"checked": "Migrated, checked", "look": "Migrated, needs a look"}[str(c, "state")]
+		if line == "" {
+			line = "Migrated, not checked yet"
+		}
+		if w := str(c, "why"); w != "" {
+			line += ": " + localTimes(w)
+		}
+		fmt.Printf("   check: %s\n", line)
+		for _, x := range list(c, "rows") {
+			fmt.Printf("     %-8s %-8s %s\n", str(x, "key"), str(x, "state"), localTimes(str(x, "text")))
+		}
+	}
+	if b, ok := j["back"].(map[string]interface{}); ok && str(j, "state") == "failed" && str(j, "failed_step") == "cutover.go-back" {
+		// Only while the machine stands where going back left it: the
+		// record stays on the job, but after a new copy or cutover its
+		// "THE SOURCE IS STILL OFF" was a stale alarm (the lab, release 141).
+		fmt.Printf("   went back: %s. %s\n", localTimes(str(b, "vm")), localTimes(str(b, "source")))
 	}
 	if p, ok := j["progress"].(map[string]interface{}); ok && (str(j, "state") == "syncing" || str(j, "state") == "cutover") {
 		done, _ := p["total_done"].(float64)
@@ -454,7 +587,7 @@ func logLineLocal(line string, zone *time.Location, created string) string {
 	const withZone = "2006-01-02 15:04:05 -07:00"
 	if len(line) > len(withZone) && line[len(withZone)] == ' ' {
 		if t, err := time.Parse(withZone, line[:len(withZone)]); err == nil {
-			return t.Local().Format("2006-01-02 15:04:05") + line[len(withZone):]
+			return t.Local().Format("2006-01-02 15:04:05") + manager.LocalTimes(line[len(withZone):], time.Local, t)
 		}
 	}
 	if len(line) < 15 || line[14] != ' ' {
@@ -510,6 +643,15 @@ func ctlMain(args []string) {
 		hc: &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{TLSClientConfig: proto.PinnedTLS(pin)}}}
 
 	cmd, a := rest[0], rest[1:]
+	// Notifications and cutover hooks parse their own flags (ctlnotify.go).
+	switch cmd {
+	case "notify":
+		c.notifyCmd(a)
+		return
+	case "hooks":
+		c.hooksCmd(a)
+		return
+	}
 	// Flags may follow the positional arguments (ctl cutover web01 --yes).
 	sub := newFlags("ctl " + cmd)
 	yes := sub.Bool("yes", false, "confirm")
@@ -524,6 +666,7 @@ func ctlMain(args []string) {
 	raid := sub.String("raid", "", "")
 	var sets multi
 	sub.Var(&sets, "set", "")
+	addrCheck := sub.String("address-check", "", "") // create, batch: the job setting address_check
 	noQ := sub.Bool("no-quiesce", false, "")
 	// What is done to the source at cutover is never chosen for the
 	// person: without a flag nothing is done to it. The two older flags
@@ -541,7 +684,9 @@ func ctlMain(args []string) {
 	follow := sub.Bool("follow", false, "")
 	outF := sub.String("o", "", "")
 	reportCSV := sub.Bool("csv", false, "")
+	reportCards := sub.Bool("cards", false, "")
 	reportLang := sub.String("lang", "en", "")
+	reportFull := sub.Bool("full", false, "")
 	subJSON := sub.Bool("json", false, "")
 	place := sub.String("place", "", "")
 	dstore := sub.String("datastore", "", "")
@@ -588,6 +733,8 @@ func ctlMain(args []string) {
 	hours := sub.Int("hours", 24, "")
 	uses := sub.Int("uses", 1, "")
 	keepAgent := sub.Bool("keep-agent", false, "")
+	tierF := sub.Int("tier", 0, "")
+	noteF := sub.String("note", "", "")
 	forget := sub.Bool("forget", false, "")
 	deep := sub.Bool("deep", false, "")
 	vmF := sub.String("vm", "", "")
@@ -614,6 +761,8 @@ func ctlMain(args []string) {
 	noWait := sub.Bool("no-wait", false, "")
 	force := sub.Bool("force", false, "")
 	waitFor := sub.Bool("wait", false, "")
+	replace := sub.String("replace", "", "") // list import: the list this file is a newer export of
+	show := sub.String("show", "", "")       // list preview: only the rows in this state
 	var pos []string
 	for len(a) > 0 {
 		if strings.HasPrefix(a[0], "-") {
@@ -622,6 +771,10 @@ func ctlMain(args []string) {
 			continue
 		}
 		pos, a = append(pos, a[0]), a[1:]
+	}
+	if *addrCheck != "" {
+		// A flag of its own for the job setting; the manager checks the value.
+		sets = append(sets, "address_check="+*addrCheck)
 	}
 	arg := func(i int, what string) string {
 		if len(pos) <= i {
@@ -640,6 +793,13 @@ func ctlMain(args []string) {
 			// a site also uploads the boot image, minutes on a slow link.
 			old := c.hc.Timeout
 			c.hc.Timeout = 20 * time.Minute
+			defer func() { c.hc.Timeout = old }()
+		}
+		if action == "cutover" || action == "boot" {
+			// A cutover hook is asked before the manager answers: up to two
+			// minutes when it is set so (hooks.go).
+			old := c.hc.Timeout
+			c.hc.Timeout = 3 * time.Minute
 			defer func() { c.hc.Timeout = old }()
 		}
 		if _, err := c.call("POST", p, nil); err != nil {
@@ -689,7 +849,7 @@ func ctlMain(args []string) {
 			if st == "" {
 				st = str(j, "state")
 			}
-			fmt.Printf("%-*s %-12s %-10s %s\n", w, name, st, sch, d)
+			fmt.Printf("%-*s %-12s %-10s %s\n", w, name, st, sch, localTimes(d))
 		}
 	}
 	printNodes := func(ns []map[string]interface{}, kind string) {
@@ -711,7 +871,21 @@ func ctlMain(args []string) {
 		if len(pos) > 0 {
 			id = str(job(), "id")
 		}
-		c.report(id, *outF, *reportCSV, *reportLang)
+		if mf.group != "" && id != "" {
+			fatal("report: give a machine or --group, not both")
+		}
+		if mf.group != "" && mf.wave != "" {
+			fatal("report: give --wave or --group, not both")
+		}
+		if mf.group != "" {
+			// The report of one application group (--group is a filter of
+			// the machine list elsewhere; a report has none: lab,
+			// 2026-12-11, it wrote the report of all machines instead).
+			if _, err := c.call("GET", "/api/app-groups/"+pathEscape(mf.group), nil); err != nil {
+				fatal("report --group %s: %v (the report of one application group: give the group's name, see hcimig ctl app-group list)", mf.group, err)
+			}
+		}
+		c.report(id, *outF, *reportCSV, *reportCards, mf.wave, mf.group, *reportLang, *reportFull)
 		return
 	case "bundle":
 		if len(pos) == 0 {
@@ -838,6 +1012,23 @@ func ctlMain(args []string) {
 			body["setup"].(map[string]interface{})["target"] = t
 		}
 		c.batch(conn, body, !*noWait)
+	case "list":
+		lo := listOpts{replace: *replace, waves: splitList(mf.wave), show: *show, q: mf.q, key: *key, out: *outF, yes: *yes, wait: !*noWait}
+		if *autoStart || *interval > 0 || *srcAfter != "" || *keepSrc || *shutSrc || *limit > 0 || *noQ || *noStart || *keepMAC || len(sets) > 0 {
+			// The set-up of ctl batch, for the machines the list adds.
+			after, err := sourceAfterFlag(*srcAfter, *keepSrc, *shutSrc)
+			if err != nil {
+				fatal("%v", err)
+			}
+			lo.setup = map[string]interface{}{"interval_min": *interval, "keep_mac": *keepMAC, "freeze": !*noQ, "source_after": after,
+				"start_destination": !*noStart, "path": *path, "limit_mbps": *limit, "auto_start": *autoStart}
+			if p, err := setFlags(sets); err != nil {
+				fatal("%v", err)
+			} else if p != nil {
+				lo.setup["params"] = p
+			}
+		}
+		c.lists(pos, lo)
 	case "job":
 		j := job()
 		row, cause := c.jobRow(j)
@@ -902,8 +1093,95 @@ func ctlMain(args []string) {
 			}
 		})
 	case "provision", "sync", "handover", "verify", "test-start", "test-end", "reimage":
-		act(job(), cmd, "")
+		av := ""
+		if cmd == "test-start" && len(pos) > 1 {
+			// "isolated": the word asked for a domain controller's test VM.
+			av = pos[1]
+		}
+		act(job(), cmd, av)
 		c.emit(map[string]string{"ok": cmd}, func() { fmt.Println(cmd, "started") })
+	case "start-held":
+		// A cutover that waits with the new VM not started (the job's
+		// source_hold): because an address of the source answered on the
+		// new VM's network, or because the source was not confirmed off.
+		j := job()
+		how := ""
+		if len(pos) > 1 {
+			how = pos[1]
+		}
+		hold, _ := j["source_hold"].(map[string]interface{})
+		if hold == nil {
+			fatal("start-held %s: this machine's cutover does not wait with its new VM not started", str(j, "name"))
+		}
+		switch how {
+		case "look":
+			act(j, "boot", "look")
+			c.emit(map[string]string{"ok": "start-held", "how": "look"}, func() {
+				fmt.Println("the new VM looks again whether the address answers on its network; the cutover goes on by itself when nobody does (see: hcimig ctl job " + str(j, "name") + ")")
+			})
+		case "anyway", "cards-off":
+			if !*yes {
+				fatal("start-held %s %s starts the new VM on your word, although hcimig could not see that it is safe: repeat with --yes to confirm", str(j, "name"), how)
+			}
+			arg := ""
+			if how == "cards-off" {
+				arg = "cards-off"
+			}
+			act(j, "boot", arg)
+			c.emit(map[string]string{"ok": "start-held", "how": how}, func() { fmt.Println("the new VM is being started; the record says it was a person's choice") })
+		default:
+			fatal("start-held <job> look | anyway --yes | cards-off --yes (look: only for a cutover that waits because an address answered)")
+		}
+	case "accept-role":
+		// A person's word to cut over a domain controller whose source
+		// keeps running on the network past the final copy; "off" takes
+		// it back. Recorded with the machine and in the audit record.
+		v := arg(1, "domain-controller|off")
+		act(job(), "accept-role", v)
+		c.emit(map[string]string{"ok": "accept-role", "arg": v}, func() {
+			if v == "off" {
+				fmt.Println("taken back: the cutover is refused again as the machine is set up")
+			} else {
+				fmt.Println("recorded: this machine is cut over as it is set up")
+			}
+		})
+	case "accept-live":
+		// A person's word to cut over a Windows machine whose last copy
+		// read volumes without a shadow copy; "no" takes it back.
+		// Recorded with the machine (who and when) and in the audit record.
+		v := arg(1, "yes|no")
+		if v != "yes" && v != "no" {
+			fatal("accept-live <job> yes|no")
+		}
+		act(job(), "accept-live", v)
+		c.emit(map[string]string{"ok": "accept-live", "arg": v}, func() {
+			if v == "no" {
+				fmt.Println("taken back: the cutover is refused again while the last copy read a volume without a shadow copy")
+			} else {
+				fmt.Println("recorded: this machine is cut over although its last copy read volumes without a shadow copy")
+			}
+		})
+	case "go-back":
+		if *argF == "" {
+			fatal("go-back: give the machine's name with --arg to confirm (it changes production machines)")
+		}
+		act(job(), "go-back", queryEscape(*argF))
+		// Said what was done (it printed nothing, lab 2026-12-10): the
+		// record of the going back, read again.
+		after := job()
+		back, _ := after["back"].(map[string]interface{})
+		c.emit(map[string]interface{}{"ok": "go-back", "back": back}, func() {
+			fmt.Println("went back after the cutover:")
+			fmt.Println("   new VM: " + str(back, "vm"))
+			fmt.Println("   source: " + str(back, "source"))
+			fmt.Println("   to cut over again: restart the new VM from the hcimig image, copy, then cut over")
+		})
+	case "boot":
+		// The new VM of a cutover that stopped before the start. A cutover
+		// hook that held it is asked again; --arg without-hook starts it on
+		// the caller's word (the record says so).
+		act(job(), "boot", *argF)
+		c.emit(map[string]string{"ok": cmd}, func() { fmt.Println("the new VM is switched to its disk and started as chosen") })
 	case "bind":
 		act(job(), "bind", str(find(c.nodes("receiver"), "vm", arg(1, "<vm>")), "id"))
 		c.emit(map[string]string{"ok": "bind"}, func() { fmt.Println("bound") })
@@ -919,7 +1197,7 @@ func ctlMain(args []string) {
 			j = c.jobByRef(str(j, "id"))
 			st := str(j, "state")
 			if j["stopping"] == nil && st != "syncing" && st != "cutover" {
-				c.emit(j, func() { fmt.Println(str(j, "name"), "is", st+":", str(j, "detail")) })
+				c.emit(j, func() { fmt.Println(str(j, "name"), "is", st+":", localTimes(str(j, "detail"))) })
 				return
 			}
 			if time.Now().After(deadline) {
@@ -1017,6 +1295,8 @@ func ctlMain(args []string) {
 			fatal("%v", err)
 		}
 		c.emit(out, func() { fmt.Println("restore of manager", out["manager_id"], "staged:", out["applies"]) })
+	case "app-group":
+		c.appGroup(pos, *tierF, *noteF, *yes)
 	case "interval":
 		act(job(), "interval", arg(1, "<minutes>"))
 		c.emit(map[string]string{"ok": "interval"}, func() { fmt.Println("schedule set") })
@@ -1108,9 +1388,16 @@ func ctlMain(args []string) {
 		}
 		// What the console shows before a cutover: the source is left
 		// running and the new VM is started beside it.
+		if cmd == "cutover" && str(j, "app_group") != "" {
+			// Its service is cut over together by the group's own order.
+			fmt.Fprintf(os.Stderr, "note: %s is in application group %s. This cuts over this machine ALONE; to cut the group over together, in its order: hcimig ctl app-group cutover %s --yes\n", str(j, "name"), str(j, "app_group"), str(j, "app_group"))
+		}
 		if cmd == "cutover" {
-			for _, n := range cutoverNotes(str(j, "name"), str(j, "source_after"), j["start_destination"] == true, j["keep_mac"] == true, c.sourceKind(str(j, "source_node"))) {
+			for _, n := range cutoverNotes(str(j, "name"), str(j, "source_after"), j["start_destination"] == true, j["keep_mac"] == true, c.sourceKind(str(j, "source_node")), str(obj(j, "params"), "address_check")) {
 				fmt.Fprintln(os.Stderr, n)
+			}
+			if ph, _ := j["pause_hold"].(map[string]interface{}); ph != nil && ph["fits"] == true {
+				fmt.Fprintln(os.Stderr, "note: "+localTimes(pauseHoldWords(str(j, "name"), str(j, "id"), ph)))
 			}
 		}
 		act(j, cmd, arg)
@@ -1128,8 +1415,11 @@ func ctlMain(args []string) {
 				c.emit(j, func() { fmt.Println(str(j, "name"), "is", st) })
 				return
 			}
-			if st == "failed" {
-				c.emit(j, func() { fmt.Println(str(j, "name"), "FAILED:", str(j, "detail")) })
+			// "failed" with a copy waiting its turn is the state from before
+			// that copy, as above (the lab, release 143: "FAILED: gives way
+			// to the cutover of ..." for a copy that then ran).
+			if _, queued := j["queued_at"]; st == "failed" && !queued {
+				c.emit(j, func() { fmt.Println(str(j, "name"), "FAILED:", localTimes(str(j, "detail"))) })
 				os.Exit(4)
 			}
 			if time.Now().After(deadline) {
@@ -1252,7 +1542,7 @@ func (c *ctl) nodeUninstall(ref string, forget bool, wait time.Duration) {
 			return
 		case st == "partial" || st == "refused" || st == "unreachable":
 			c.emit(map[string]interface{}{"node": str(n, "name"), "state": st, "removal": r}, func() {
-				fmt.Println(str(n, "name")+":", st, str(r, "detail"))
+				fmt.Println(str(n, "name")+":", st, localTimes(str(r, "detail")))
 				if res, ok := r["result"].(map[string]interface{}); ok {
 					if l, ok := res["left"].([]interface{}); ok {
 						for _, x := range l {
@@ -1379,15 +1669,29 @@ func (c *ctl) bundle(id, out string) {
 
 // report downloads the migration report: for one job or for all of them,
 // as a page (HTML, prints well) or as CSV with one line per machine.
-func (c *ctl) report(id, out string, asCSV bool, lang string) {
+func (c *ctl) report(id, out string, asCSV, cards bool, wave, group, lang string, full bool) {
 	q := url.Values{}
 	if id != "" {
 		q.Set("job", id)
 	}
-	if asCSV {
+	if wave != "" {
+		q.Set("wave", wave)
+	}
+	if group != "" {
+		q.Set("app_group", group)
+	}
+	if cards {
+		// One line per network card (the hand-off record).
+		q.Set("format", "csv")
+		q.Set("rows", "cards")
+	} else if asCSV {
 		q.Set("format", "csv")
 	} else {
 		q.Set("lang", lang)
+		if full {
+			// Every machine with its own page, not only those that are not closed.
+			q.Set("full", "1")
+		}
 		// Times as on this computer's clock, not the manager's.
 		_, off := time.Now().Zone()
 		q.Set("tz", strconv.Itoa(off/60))
@@ -1415,6 +1719,10 @@ func (c *ctl) report(id, out string, asCSV bool, lang string) {
 		fatal("writing %s: %v", out, err)
 	}
 	c.emit(map[string]interface{}{"file": out, "bytes": n}, func() {
+		if asCSV || cards {
+			fmt.Printf("wrote %s (%d KiB).\n", out, (n+1023)/1024)
+			return
+		}
 		fmt.Printf("wrote %s (%d KiB). Open it in a browser; print it to keep it as a PDF.\n", out, (n+1023)/1024)
 	})
 }
@@ -1777,7 +2085,7 @@ func printReport(rep map[string]interface{}) {
 	fmt.Printf("%-8s %-45s %s\n", "RESULT", "CHECK", "DETAIL")
 	for _, x := range cs {
 		m := x.(map[string]interface{})
-		fmt.Printf("%-8s %-45s %s\n", strings.ToUpper(str(m, "status")), str(m, "title"), str(m, "detail"))
+		fmt.Printf("%-8s %-45s %s\n", strings.ToUpper(str(m, "status")), str(m, "title"), localTimes(str(m, "detail")))
 		if s := str(m, "status"); s == "fail" || s == "warn" {
 			if b := str(m, "blocks"); b != "" {
 				fmt.Printf("%-8s %-45s blocks: %s\n", "", "", b)
@@ -1853,8 +2161,9 @@ func agoShort(d time.Duration) string {
 // cutoverNotes is what "ctl cutover" says about the source before it asks
 // for the cutover, as the console's dialog does. kind: "runs" (a machine
 // running its own system), "image" (a machine started from the hcimig
-// image, its own system off) or "file" (a disk image file).
-func cutoverNotes(name, after string, start, keepMAC bool, kind string) []string {
+// image, its own system off) or "file" (a disk image file). addrCheck: the
+// job's address_check ("" or "hold": the default).
+func cutoverNotes(name, after string, start, keepMAC bool, kind, addrCheck string) []string {
 	if !start {
 		return nil
 	}
@@ -1862,7 +2171,17 @@ func cutoverNotes(name, after string, start, keepMAC bool, kind string) []string
 	keep := after == "" || after == "keep"
 	switch {
 	case keep && kind == "runs":
-		out = append(out, "note: nothing is done to the source of "+name+" (a source that runs keeps running) and the new VM is started: unless the source is off, both will be on the network with the same name and, where the address is fixed, the same address. Take the source off the network or shut it down before the new VM is used. To have hcimig do it, say so before the cutover: source-after <job> disconnect|shutdown")
+		// What the look before the start does follows the machine's
+		// address_check: with "warn" the new VM is started all the same
+		// (lab r139, ops 9: the note said it would not be).
+		look := "Before the start the new VM looks for the source's address on its own network: when it answers, the new VM is NOT started and the cutover waits for you (start-held <job> look, once the source is off that network)."
+		switch addrCheck {
+		case "warn":
+			look = "Before the start the new VM looks for the source's address on its own network: when it answers, that is recorded as a warning and the new VM is started all the same (this machine's address check is set to warn)."
+		case "off":
+			look = "The new VM does not look for the source's address before it starts (this machine's address check is off)."
+		}
+		out = append(out, "note: nothing is done to the source of "+name+" (a source that runs keeps running) and the new VM is started: unless the source is off, both will be on the network with the same name and, where the address is fixed, the same address. "+look+" Take the source off the network or shut it down before the new VM is used. To have hcimig do it, say so before the cutover: source-after <job> disconnect|shutdown")
 	case keep && kind == "image":
 		// Its own system is off now, so nothing clashes at the cutover;
 		// it does when somebody starts the machine from its own disk
@@ -1948,6 +2267,11 @@ func (c *ctl) refsByName(conn string, names []string) []string {
 	return out
 }
 
+// localTimes: the times the manager wrote into a line (in its own zone,
+// "21:07 UTC") in this computer's zone, as every other time ctl shows (the
+// lab, release 141: "paused since 21:07 UTC" under a local job log).
+func localTimes(s string) string { return manager.LocalTimes(s, time.Local, time.Now()) }
+
 // localZone: this computer's time zone for the manager (X-Hcimig-TZ): its
 // IANA name when it can be told (TZ, /etc/localtime), else its offset now.
 func localZone() string {
@@ -2002,3 +2326,6 @@ func setFlags(sets []string) (map[string]string, error) {
 	}
 	return p, nil
 }
+
+// pathEscape is url.PathEscape where a variable hides the package's name.
+func pathEscape(s string) string { return url.PathEscape(s) }

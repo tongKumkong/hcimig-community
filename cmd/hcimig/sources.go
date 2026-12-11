@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -10,8 +11,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"hcimig/internal/collector"
 	"hcimig/internal/inventory"
+	"hcimig/internal/manager"
+	"hcimig/internal/nutanix"
+	"hcimig/internal/scp"
 	"hcimig/internal/source"
+	"hcimig/internal/spaceguard"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 	"hcimig/internal/vmware"
@@ -31,25 +37,49 @@ type passSource struct {
 	open func(tl *trace.Logger, quiesce bool, disks []string) (*inventory.Machine, []transfer.SourceDisk, func() error, error)
 	// final is set while the cutover's final pass opens the source (a
 	// reader that keeps something between passes gives it back after it).
-	final    bool
+	final bool
+	// copied is set when this pass's data reached the new VM (every disk
+	// stored, or the pass ended well); a reader that keeps a point to read
+	// the next pass from keeps only such a pass's (Hyper-V, H4).
+	copied   atomic.Bool
 	shutdown func() error
 	// isOff: the source VM is powered off right now. nil: cannot tell.
 	isOff func() (bool, error)
+	// look: what the platform says of the source VM right now (power
+	// state, when it was started, which cards are connected), for the
+	// manager's question before a cutover that waited with its source off
+	// goes on (manager/srclook.go). nil: cannot.
+	look func() (*manager.SourceLook, error)
 	// start powers the source VM on again: after a cutover that did not
 	// happen although the source had been shut down for it. nil: cannot.
 	start func() error
 	// disconnect takes the source off the network without stopping it and
 	// without changing where its network cards are connected; it returns
 	// what it did, in words for the log. nil: this computer's own cards
-	// (an agent), or a platform where this build cannot.
-	disconnect func() (string, error)
+	// (an agent), or a platform where this build cannot. cards are the
+	// cards it changed, with what reconnect needs to put each back.
+	disconnect func() (did string, cards []manager.NetCard, err error)
+	// reconnect connects exactly those cards again as they were: after a
+	// cutover that did not happen although the source had been taken off
+	// the network for it. nil: cannot.
+	reconnect func(cards []manager.NetCard) (string, error)
 	// held: set by open when the source is held by something that can run
 	// out by itself (frozen file systems); see source.Session.Held.
 	held func() error
+	// pauses: opening it with this quiesce pauses the machine's writes (a
+	// Linux machine read by its own agent, its file systems frozen): the
+	// copy connects to the new VM first (connectfirst.go). nil: never.
+	pauses func(quiesce bool) bool
 	// storesLeft: set by open when stores of shadow copies were not read
 	// ("31 file(s), 4.1 GiB"): the adaptation is told, and has Windows
 	// remove them at its first start.
 	storesLeft string
+	// shadow: set by open on a Windows machine read by its own agent: how
+	// its volumes were held for this pass (source.ShadowNote). nil elsewhere.
+	shadow *source.ShadowNote
+	// noShadowSet: set before open from the manager's order
+	// (manager.Command.NoShadowSet).
+	noShadowSet bool
 	// plain: set before open by a pass whose manager asked for the
 	// source's software RAID as plain disks (inventory/plain.go); the
 	// disks named to open are then disks of the reader's plan.
@@ -61,6 +91,25 @@ type passSource struct {
 	// through a protection domain (manager.Command.ProtectionDomain:
 	// auto | existing | off; "" from a manager that does not say).
 	pd string
+	// The free space kept on the platform's storage while a snapshot or
+	// checkpoint of the source is held (space.go). spaceCfg: the floor,
+	// set before open (the manager's order, or this reader's own).
+	// space: set by open when it left something growing there: reads the
+	// stores it grows on (nil stores: nothing is held any more).
+	// spaceBefore: what open's own look found; spaceWord: "snapshot" or
+	// "checkpoint".
+	spaceCfg    spaceguard.Config
+	space       func() ([]spaceguard.Store, error)
+	spaceBefore []spaceguard.Store
+	spaceWord   string
+	// spaceCheck: the same look without opening anything, for a final
+	// copy that would first take the source off the network: a source
+	// that will be refused is not touched for it. nil: no such look.
+	spaceCheck func() error
+	// checkFirst: a reader through the platform, whose inventory is the
+	// VM's description: the disk set is checked against it before a
+	// snapshot or checkpoint is asked for (diskSetFirst).
+	checkFirst bool
 }
 
 func localSource(so source.Options) *passSource {
@@ -70,6 +119,8 @@ func localSource(so source.Options) *passSource {
 		open: func(tl *trace.Logger, quiesce bool, disks []string) (*inventory.Machine, []transfer.SourceDisk, func() error, error) {
 			o := so
 			o.Freeze = so.Freeze || quiesce
+			o.NoShadowSet = so.NoShadowSet || ps.noShadowSet
+			ps.shadow = nil
 			if ps.plain {
 				o.Plain, o.PlainPick, o.PlainIDs = true, disks, ps.plainIDs
 			} else if len(disks) > 0 {
@@ -94,6 +145,10 @@ func localSource(so source.Options) *passSource {
 				names = append(names, fmt.Sprintf("%s(%s,%s)", d.Name, transfer.Human(d.Size), d.Table))
 			}
 			ps.held = s.Held
+			ps.shadow = s.Shadow
+			if s.Shadow != nil {
+				sp.Set("shadow", s.Shadow)
+			}
 			sp.Set("opened", names)
 			sp.Set("notes", s.Machine.Notes)
 			if len(s.Volumes) > 0 {
@@ -133,6 +188,9 @@ func localSource(so source.Options) *passSource {
 			}
 			return s.Machine, s.Disks, cleanup, nil
 		},
+		pauses: func(quiesce bool) bool {
+			return runtime.GOOS == "linux" && len(so.Images) == 0 && (so.Freeze || quiesce)
+		},
 	}
 	return ps
 }
@@ -158,9 +216,24 @@ func vsphereConnect(a *agentFlags) *vmware.Client {
 	trace.Secret(pass)
 	c, err := vmware.Connect(vmware.Config{URL: a.vsphere, User: user, Password: pass, Thumbprint: a.vsThumb, Logf: logf, Trace: tl()})
 	if err != nil {
-		fatal("vSphere %s: %v", a.vsphere, err)
+		fatal("%svSphere %s: %v", refusedMark(err), a.vsphere, err)
 	}
 	return c
+}
+
+// refusedMark is put before a reader's last words when its platform refused
+// the user name and password themselves (wrong, changed, locked, disabled,
+// expired): "SIGN-IN REFUSED: ". A collector that reads it stops trying that
+// sign-in for a while instead of starting the reader again and again, which
+// is what locks an account out (collector.RefusedMark). Only the platform's
+// own, unmistakable answer counts, as for the manager's own sign-ins: a
+// server that does not answer, a certificate or a missing right never does.
+func refusedMark(err error) string {
+	var s *scp.SignInRefused
+	if vmware.IsFault(err, "InvalidLogin") || nutanix.IsStatus(err, 401) || errors.As(err, &s) {
+		return collector.RefusedMark + ": "
+	}
+	return ""
 }
 
 func findVM(c *vmware.Client, ref string) vmware.VMSummary {
@@ -234,10 +307,21 @@ func vsphereSource(a *agentFlags) *passSource {
 		os.Exit(0)
 	}
 	logf("vSphere %s (%s): VM %q is %s", a.vsphere, c.About().FullName, vm.Name, vm.PowerState)
-	return &passSource{
-		name:      vm.Name,
-		inventory: func() (*inventory.Machine, error) { return c.Inventory(vm.Ref) },
+	var ps *passSource
+	ps = &passSource{
+		checkFirst: true,
+		name:       vm.Name,
+		spaceCfg:   a.spaceDefault(),
+		inventory: func() (*inventory.Machine, error) {
+			// A datastore of the VM that is under the floor is a note of
+			// the inventory: said when the machine is added.
+			cfg := ps.spaceCfg
+			c.SetSpace(&cfg)
+			return c.Inventory(vm.Ref)
+		},
+		spaceCheck: func() error { return c.CheckSpace(vm.Ref, ps.spaceCfg, true) },
 		open: func(tl *trace.Logger, quiesce bool, disks []string) (*inventory.Machine, []transfer.SourceDisk, func() error, error) {
+			ps.space, ps.spaceBefore, ps.spaceWord = nil, nil, "snapshot"
 			// A reader lives for days: the VM may have been started or stopped
 			// since it was found (the lab's trail said poweredOff for a VM
 			// that was running, 2026-12-03).
@@ -247,10 +331,25 @@ func vsphereSource(a *agentFlags) *passSource {
 			sp := tl.Step("source.snapshot", trace.F{"vm": vm.Name, "vm_ref": vm.Ref, "power": vm.PowerState, "quiesce": quiesce || a.freeze,
 				"cbt": vm.ChangeTracking, "server": c.About().FullName})
 			owner, ownerName, adopt := getReaderOwner()
+			cfg := ps.spaceCfg
 			s, err := c.Open(vm.Ref, vmware.Options{Quiesce: quiesce || a.freeze, EnableCBT: a.vsEnableCBT, IgnoreCBT: a.vsNoCBT || atomic.LoadInt32(&allocDistrust) == 1, SkipUnused: a.vsSkipUnused, Logf: sp.Logf,
-				Owner: owner, OwnerName: ownerName, Adopt: adopt})
+				Owner: owner, OwnerName: ownerName, Adopt: adopt, Space: &cfg, Final: ps.final})
+			if low := asSpaceLow(err); low != nil {
+				// Not a failed snapshot: none was asked for. The step that
+				// failed is the look at the datastore, with its numbers.
+				sp.Skip("no snapshot was taken: a datastore of the VM is short of free space")
+				return nil, nil, nil, tl.Step("source.space", spaceFields(low)).End(err)
+			}
 			if err != nil {
 				return nil, nil, nil, sp.End(err)
+			}
+			if before := s.SpaceBefore(); len(before) > 0 && s.SnapshotName() != "" {
+				ps.space, ps.spaceBefore = s.Space, before
+				var free []string
+				for _, st := range before {
+					free = append(free, fmt.Sprintf("%s: %s free of %s (floor %s)", st.Name, transfer.Human(st.Free), transfer.Human(st.Capacity), transfer.Human(cfg.Floor(st.Capacity))))
+				}
+				sp.Set("datastores", free)
 			}
 			for _, n := range s.Machine.Notes {
 				sp.Infof("note: %s", n)
@@ -269,7 +368,15 @@ func vsphereSource(a *agentFlags) *passSource {
 				rs := tl.Step("source.snapshot-remove", trace.F{"snapshot": s.SnapshotName()})
 				return rs.End(s.Close())
 			}
-			return s.Machine, s.Disks, cleanup, nil
+			// A job may copy only some of the VM's disks ("Disks to copy").
+			// The other readers applied the choice; this one sent every
+			// disk, and the new VM, made for the chosen ones, refused each
+			// copy with a reason that pointed at a grown or added disk.
+			m, sd, perr := pickForJob(s.Machine, s.Disks, disks, cleanup)
+			if perr != nil {
+				return nil, nil, nil, perr
+			}
+			return m, sd, cleanup, nil
 		},
 		shutdown: func() error {
 			logf("shutting down source VM %q", vm.Name)
@@ -283,24 +390,53 @@ func vsphereSource(a *agentFlags) *passSource {
 			st, err := c.PowerState(vm.Ref)
 			return st == "poweredOff", err
 		},
+		look: func() (*manager.SourceLook, error) {
+			l, err := c.Look(vm.Ref)
+			if err != nil {
+				return nil, err
+			}
+			return &manager.SourceLook{On: l.State != "poweredOff", State: l.State, Since: l.Boot, Cards: true, CardsOn: l.CardsOn}, nil
+		},
 		start: func() error {
 			logf("starting source VM %q again", vm.Name)
 			return c.PowerOn(vm.Ref, 5*time.Minute)
 		},
 		// "Connected" and "Connect at power on" are switched off on every
 		// network card; each card stays on its port group.
-		disconnect: func() (string, error) {
+		disconnect: func() (string, []manager.NetCard, error) {
 			logf("disconnecting the network cards of source VM %q (each stays on its port group)", vm.Name)
-			cards, err := c.SetNICsConnected(vm.Ref, false, 5*time.Minute)
+			was, err := c.DisconnectNICs(vm.Ref, 5*time.Minute)
+			if err != nil {
+				return "", nil, err
+			}
+			if len(was) == 0 {
+				return "no network card was connected", nil, nil
+			}
+			var labels []string
+			var cards []manager.NetCard
+			for _, w := range was {
+				labels = append(labels, w.Label)
+				cards = append(cards, manager.NetCard{ID: w.Key, Name: w.Label, Was: fmt.Sprintf("start=%v conn=%v", w.Start, w.Conn)})
+			}
+			return "disconnected, each still on its network: " + strings.Join(labels, "; ") + ". To go back: tick Connected and Connect at power on again in the VM's settings", cards, nil
+		},
+		reconnect: func(cards []manager.NetCard) (string, error) {
+			logf("connecting the network cards of source VM %q again", vm.Name)
+			var was []vmware.NICState
+			for _, k := range cards {
+				was = append(was, vmware.NICState{Key: k.ID, Label: k.Name, Start: !strings.Contains(k.Was, "start=false"), Conn: !strings.Contains(k.Was, "conn=false")})
+			}
+			done, err := c.RestoreNICs(vm.Ref, was, 5*time.Minute)
 			if err != nil {
 				return "", err
 			}
-			if len(cards) == 0 {
-				return "no network card was connected", nil
+			if len(done) == 0 {
+				return "every card hcimig had disconnected is connected already", nil
 			}
-			return "disconnected, each still on its network: " + strings.Join(cards, "; ") + ". To go back: tick Connected and Connect at power on again in the VM's settings", nil
+			return "connected again as before: " + strings.Join(done, "; "), nil
 		},
 	}
+	return ps
 }
 
 // storesOption tells the adaptation that the copy left stores of shadow

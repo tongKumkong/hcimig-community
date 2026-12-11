@@ -322,8 +322,10 @@ func (m *Manager) allowed(ri *reqInfo, r *http.Request) error {
 	p, get := r.URL.Path, r.Method == http.MethodGet
 	no := fmt.Errorf("your account %s (%s) may not %s %s", a.Name, a.Role, r.Method, p)
 	switch {
-	case get && (p == "/api/machines" || p == "/api/summary" || p == "/api/me" || p == "/api/waves" || p == "/api/connections" || p == "/api/capabilities"):
-		return nil
+	case get && (p == "/api/machines" || p == "/api/summary" || p == "/api/me" || p == "/api/waves" || p == "/api/connections" || p == "/api/capabilities" || p == "/api/plans"):
+		return nil // /api/plans: the lists the account imported (plan.go)
+	case get && (p == "/api/app-groups" || strings.HasPrefix(p, "/api/app-groups/")):
+		return nil // the handler shows the groups whose machines are all in the account's scope
 	case p == "/api/logout", p == "/api/me/password", get && p == "/api/events":
 		return nil // the stream says "changed" and carries no data
 	case get && strings.HasPrefix(p, "/api/waves/"):
@@ -354,6 +356,10 @@ func (m *Manager) allowed(ri *reqInfo, r *http.Request) error {
 		return nil // an install code in the account's source scope (credentials.go)
 	case p == "/api/jobs" || p == "/api/jobs/batch" || p == "/api/machines/act" || p == "/api/mappings/resolve":
 		return nil // the handlers check the scope of what is named
+	case p == "/api/plans" || strings.HasPrefix(p, "/api/plans/"):
+		return nil // a list is its importer's; applying one checks the scope of every machine (plan.go)
+	case p == "/api/app-groups" || strings.HasPrefix(p, "/api/app-groups/"):
+		return nil // the handler checks the scope of the group's machines and of those named
 	case strings.HasPrefix(p, "/api/jobs/batch/"), get && strings.HasPrefix(p, "/api/machines/act/"):
 		return nil // filtered by the handler
 	case strings.HasPrefix(p, "/api/jobs/") && strings.HasSuffix(p, "/takeover"):
@@ -574,7 +580,7 @@ func (m *Manager) hMePassword(w http.ResponseWriter, r *http.Request) {
 // "/api/me"). abilitiesOf follows the route policy (allowed).
 var allAbilities = []string{"view", "jobs.create", "jobs.act", "jobs.target", "batch", "resolve", "waves.act", "sources.add",
 	"jobs.takeover", "mappings.edit", "destinations.edit", "connections.edit", "scp.edit", "settings", "network", "accounts",
-	"audit", "archive", "backup", "restore", "password.own"}
+	"audit", "archive", "backup", "restore", "password.own", "plans"}
 
 func abilitiesOf(a *Account) []string {
 	if a == nil || a.Role == RoleAdmin {
@@ -582,7 +588,7 @@ func abilitiesOf(a *Account) []string {
 	}
 	out := []string{"view", "password.own"}
 	if a.Role == RoleOperator {
-		out = append(out, "jobs.create", "jobs.act", "jobs.target", "batch", "resolve")
+		out = append(out, "jobs.create", "jobs.act", "jobs.target", "batch", "resolve", "plans")
 		if len(a.Scope.Waves) > 0 {
 			out = append(out, "waves.act")
 		}

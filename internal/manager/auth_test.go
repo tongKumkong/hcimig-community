@@ -350,6 +350,14 @@ func TestResetPasswordFromTheManagersMachine(t *testing.T) {
 	if _, err := os.Stat(ResetFile(m.cfg.DataDir)); !os.IsNotExist(err) {
 		t.Error("the reset request stays")
 	}
+	// The new setup code is written right after the password is cleared:
+	// wait for the file instead of reading it in the same instant.
+	for {
+		if _, err := os.Stat(SetupFile(m.cfg.DataDir)); err == nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	code := readCode(t, m)
 	if st, _ := c.do("GET", "/api/state", nil); st != 401 {
 		t.Errorf("a session survived the reset: %d", st)

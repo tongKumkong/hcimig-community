@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"hcimig/internal/transfer"
 )
 
 func managerAt(t *testing.T, dir string, inMemory bool) *Manager {
@@ -224,6 +226,62 @@ func TestPassInterruptedByRestartContinues(t *testing.T) {
 	}
 	if b.State != "failed" || b.RetryAt != nil || !strings.Contains(b.Detail, "run it again") {
 		t.Fatalf("interrupted cutover must wait for a person: state %s retry %v detail %q", b.State, b.RetryAt, b.Detail)
+	}
+}
+
+// The source does not need the manager to copy. A copy that ran on while
+// the manager restarted is taken up again at the source's next report, and
+// the automatic try it refuses is withdrawn (the lab, release 145's start:
+// both stayed "failed" while they copied, and the copy's end was not taken).
+func TestCopyThatRanThroughARestartIsTakenBack(t *testing.T) {
+	for _, tryFirst := range []bool{false, true} {
+		dir := t.TempDir()
+		m := managerAt(t, dir, false)
+		src := agentWithFiles(t, m, "src-r3", "52:54:00:00:0b:03", nil)
+		j0, _ := readyJob(t, m, src, &Job{Name: "r3"})
+		m.mu.Lock()
+		if err := m.startPass(m.Jobs[j0.ID], false); err != nil {
+			t.Fatal(err)
+		}
+		m.save()
+		m.mu.Unlock()
+
+		m2 := managerAt(t, dir, false)
+		j, n := m2.Jobs[j0.ID], m2.Nodes[src.ID]
+		if j.State != "failed" || j.RetryAt == nil || j.LostPass != 1 || j.PassNo != 1 {
+			t.Fatalf("after the restart: state %q, retry planned %v, lost pass %d, pass %d", j.State, j.RetryAt != nil, j.LostPass, j.PassNo)
+		}
+		if tryFirst {
+			m2.mu.Lock()
+			n.LastSeen = time.Now()
+			at := time.Now().Add(-time.Second)
+			j.RetryAt = &at
+			m2.mu.Unlock()
+			m2.schedulerTick()
+			m2.mu.Lock()
+			if j.State != "syncing" || j.PassNo != 2 {
+				t.Fatalf("after the automatic try: state %q (%s), pass %d", j.State, j.Detail, j.PassNo)
+			}
+			m2.mu.Unlock()
+			if err := m2.report(n.ID, n.Secret, &Report{Job: j.ID, Pass: 2, Done: true, Error: SourceBusy + ": that copy runs since 07:12:56 UTC (21m25s)"}); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := m2.report(n.ID, n.Secret, &Report{Job: j.ID, Pass: 1, Progress: &transfer.Progress{}}); err != nil {
+			t.Fatal(err)
+		}
+		m2.mu.Lock()
+		if j.State != "syncing" || j.PassNo != 1 || len(j.Passes) != 1 || j.RetryAt != nil {
+			t.Fatalf("try first %v: the copy that ran on is not taken back: state %q (%s), pass %d, %d pass records, retry planned %v", tryFirst, j.State, j.Detail, j.PassNo, len(j.Passes), j.RetryAt != nil)
+		}
+		m2.mu.Unlock()
+		if err := m2.report(n.ID, n.Secret, &Report{Job: j.ID, Pass: 1, Done: true, Result: &transfer.SendResult{}}); err != nil {
+			t.Fatal(err)
+		}
+		m2.mu.Lock()
+		if j.State != "synced" || !j.Passes[0].OK || j.LostPass != 0 {
+			t.Fatalf("try first %v: the end of the copy is not taken: state %q (%s), pass %+v", tryFirst, j.State, j.Detail, j.Passes[0])
+		}
+		m2.mu.Unlock()
 	}
 }
 

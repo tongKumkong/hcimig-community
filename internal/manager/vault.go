@@ -37,6 +37,10 @@ import (
 type vaultFile struct {
 	V     int                  `json:"v"`
 	Items map[string]vaultItem `json:"items"`
+	// Secrets: what the manager holds besides platform sign-ins (the
+	// addresses and shared secrets of notification destinations and cutover
+	// hooks, an SMTP password: outcall.go), by name. Sealed like a sign-in.
+	Secrets map[string]vaultItem `json:"secrets,omitempty"`
 }
 
 type vaultItem struct {
@@ -154,7 +158,29 @@ func (m *Manager) vaultSave() {
 		}
 		out.Items[c.Name] = vaultItem{URL: c.URL, User: c.User, Box: box, Saved: time.Now().UTC()}
 	}
-	if len(out.Items) == 0 {
+	for name, v := range m.secrets {
+		if v == "" {
+			continue
+		}
+		if key == nil {
+			k, err := m.vaultKey(true)
+			if err != nil {
+				m.vaultWarn("the sign-ins could not be kept on the data disk", err)
+				return
+			}
+			key = k
+		}
+		box, err := vaultSeal(key, secretAAD+name, "", "", v)
+		if err != nil {
+			m.vaultWarn("the sign-ins could not be kept on the data disk", err)
+			return
+		}
+		if out.Secrets == nil {
+			out.Secrets = map[string]vaultItem{}
+		}
+		out.Secrets[name] = vaultItem{Box: box, Saved: time.Now().UTC()}
+	}
+	if len(out.Items) == 0 && len(out.Secrets) == 0 {
 		os.Remove(fp)
 		return
 	}
@@ -168,6 +194,9 @@ func (m *Manager) vaultSave() {
 		m.vaultWarn("the sign-ins could not be kept on the data disk", err)
 	}
 }
+
+// secretAAD: a kept secret opens only under its own name.
+const secretAAD = "secret\x00"
 
 func (m *Manager) vaultWarn(msg string, err error) {
 	if m.tr != nil {
@@ -198,6 +227,18 @@ func (m *Manager) vaultLoad() int {
 	if err != nil {
 		m.vaultWarn("the key of the kept sign-ins is missing; enter the passwords again", err)
 		return 0
+	}
+	for name, it := range vf.Secrets {
+		p, err := vaultOpen(key, secretAAD+name, "", "", it.Box)
+		if err != nil || p == "" {
+			m.vaultWarn(fmt.Sprintf("the kept secret %q does not open; enter it again (Settings, Notifications and Cutover hooks)", name), errors.New("it was written with another key or is damaged"))
+			continue
+		}
+		trace.Secret(p)
+		if m.secrets == nil {
+			m.secrets = map[string]string{}
+		}
+		m.secrets[name] = p
 	}
 	n := 0
 	for name, it := range vf.Items {

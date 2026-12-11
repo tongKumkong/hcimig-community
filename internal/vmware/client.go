@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"hcimig/internal/trace"
@@ -51,6 +52,10 @@ type About struct {
 	Build      string
 	APIType    string // "VirtualCenter" or "HostAgent"
 	APIVersion string
+	// InstanceUUID: the server's own id (about.instanceUuid): the same for
+	// a vCenter whatever name or address it is reached by. Empty on
+	// servers that do not report one.
+	InstanceUUID string
 }
 
 // IsVCenter reports whether the server is vCenter (not a standalone host).
@@ -65,7 +70,10 @@ type serviceContent struct {
 	// not report them.
 	AuthorizationManager moRef
 	LicenseManager       moRef
-	About                About
+	// CustomFields: the manager of custom attribute names (metadata.go);
+	// empty on servers that have none.
+	CustomFields moRef
+	About        About
 }
 
 // Client is a logged-in vSphere session. It is safe for concurrent use.
@@ -81,6 +89,8 @@ type Client struct {
 	cookie  string // raw value of vmware_soap_session
 	session string // key of the current session (UserSession.key), for HasPrivilegeOnEntity
 	gen     int64  // incremented on every successful login
+	// tagsNote: how the last listing's reading of the tags went (metadata.go).
+	tagsNote string
 
 	lmu      sync.Mutex // serializes logins
 	loggedIn bool
@@ -98,6 +108,8 @@ type Client struct {
 	// preferNFC: /folder refused a running VM's disk here (ESXi 7 and
 	// later): running disks are opened over NFC at once (nfcread.go).
 	preferNFC int32
+	// space: the floor notes of an inventory are held against (SetSpace).
+	space atomic.Value
 }
 
 // readStats aggregates ranged disk reads into one event per 30 s.
@@ -284,8 +296,8 @@ func (c *Client) traceSOAP(method string, start time.Time, err error) {
 // recorded on its own (offset and file path, no query values).
 func (c *Client) noteRead(u string, off int64, n int, d time.Duration, err error) {
 	tl := c.cfg.Trace
-	if tl == nil {
-		return
+	if tl == nil || errors.Is(err, ErrClosed) {
+		return // a read ended because its session was closed: a planned end, not a read
 	}
 	c.rmu.Lock()
 	st := &c.rstat
@@ -395,6 +407,7 @@ func (c *Client) serviceContent() error {
 		SessionManager:       rv.child("sessionManager").ref(),
 		AuthorizationManager: rv.child("authorizationManager").ref(),
 		LicenseManager:       rv.child("licenseManager").ref(),
+		CustomFields:         rv.child("customFieldsManager").ref(),
 		About: About{
 			Name:       rv.str("about", "name"),
 			FullName:   rv.str("about", "fullName"),
@@ -402,6 +415,8 @@ func (c *Client) serviceContent() error {
 			Build:      rv.str("about", "build"),
 			APIType:    rv.str("about", "apiType"),
 			APIVersion: rv.str("about", "apiVersion"),
+
+			InstanceUUID: rv.str("about", "instanceUuid"),
 		},
 	}
 	if c.sc.PropertyCollector.Value == "" || c.sc.SessionManager.Value == "" {

@@ -55,7 +55,9 @@ func TestStopConfirmedBySource(t *testing.T) {
 	if j.State != "ready" || j.Stopping != nil || j.RetryAt != nil || !p.Stopped || p.OK || p.Error != StoppedByOperator || j.FailedStep != "" {
 		t.Fatalf("after the stop: state %s retry %v pass %+v failed %q", j.State, j.RetryAt, p, j.FailedStep)
 	}
-	if !strings.Contains(j.Detail, "reads the source from the start again and sends only what the new VM does not have yet") {
+	// A first copy compares every block: the words for it (pausedGoesOn),
+	// not "what the source wrote since the last good copy" (there is none).
+	if !strings.Contains(j.Detail, "blocks already copied are kept: its next pass compares every block again") || strings.Contains(j.Detail, "since the last good copy") {
 		t.Errorf("detail: %q", j.Detail)
 	}
 	// Usable again: the next copy starts, and the job can be removed.

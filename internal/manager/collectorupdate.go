@@ -36,6 +36,7 @@ import (
 	"strings"
 	"time"
 
+	"hcimig/internal/spaceguard"
 	"hcimig/internal/trace"
 )
 
@@ -96,6 +97,18 @@ type Options struct {
 	// settings back at its first start (default: it does, when the cards
 	// can be told apart; finalize.sh, block winnet).
 	NoRestoreIP bool `json:"no_restore_ip,omitempty"`
+	// NoAddressCheck: the boot image in a new VM does not look, before the
+	// VM's start, whether the source's addresses answer on its network
+	// (default: it looks, and a cutover waits for a person when one does;
+	// addrcheck.go). A machine's own address_check setting wins.
+	NoAddressCheck bool `json:"no_address_check,omitempty"`
+	// NoAnswerLook: after a cutover the manager does not look whether the
+	// new VM answers on its address (a few TCP connects; aftercheckrun.go).
+	// A machine's own answer_look setting wins. CheckTellMinutes: how long
+	// a new VM may stay "not checked yet" before a person is told once (0:
+	// by how long this destination's new VMs take).
+	NoAnswerLook     bool `json:"no_answer_look,omitempty"`
+	CheckTellMinutes int  `json:"check_tell_minutes,omitempty"`
 	// CopiesPerHost: how many copies may read from one platform host (an
 	// ESXi host) at the same time; the others wait their turn. 0, the
 	// default: the manager finds the number for each host by itself, from
@@ -111,6 +124,12 @@ type Options struct {
 	CopiesPerSiteMax         int `json:"copies_per_site_max,omitempty"`
 	CopiesTotalMax           int `json:"copies_total_max,omitempty"`
 	CreatesPerDestinationMax int `json:"creates_per_destination_max,omitempty"`
+	// SourceFreePct, SourceFreeGiB: the free space hcimig keeps on a source
+	// datastore (or Hyper-V volume) while a snapshot or checkpoint of a
+	// running VM grows there (spacefloor.go): the larger of this share of
+	// the store and this amount. 0 = the default (5 per cent, 10 GiB).
+	SourceFreePct int `json:"source_free_pct,omitempty"`
+	SourceFreeGiB int `json:"source_free_gib,omitempty"`
 	// BatchParallelMax: the most readers a batch add starts at once
 	// (batch.go; 0: 32).
 	BatchParallelMax int `json:"batch_parallel_max,omitempty"`
@@ -128,6 +147,10 @@ type Options struct {
 	// (reportmore.go).
 	ReportCustomer string `json:"report_customer,omitempty"`
 	ReportLogo     string `json:"report_logo,omitempty"`
+	// CarryTags: after a hand-over to SCP the source VM's tags are put on
+	// the new VM as SCP tags (handoff.go, scp.AddTags). Default off: the
+	// calls are from SCP's document and were never run on a real SCP.
+	CarryTags bool `json:"carry_tags,omitempty"`
 }
 
 // versionOlder says whether build version a is older than b. Versions are
@@ -807,6 +830,10 @@ func (m *Manager) hOptions(w http.ResponseWriter, r *http.Request) {
 			ChangeRecord     map[string]string `json:"change_record"`
 			GuestTools       *bool             `json:"guest_tools"`
 			RestoreIP        *bool             `json:"restore_ip"`
+			AddressCheck     *bool             `json:"address_check"`
+			AnswerLook       *bool             `json:"answer_look"`
+			CheckTellMinutes *int              `json:"check_tell_minutes"`
+			CarryTags        *bool             `json:"carry_tags"`
 			CopiesPerHost    *int              `json:"copies_per_host"`
 			CopiesPerHostMax *int              `json:"copies_per_host_max"`
 			// Ceilings (0 = default).
@@ -818,6 +845,9 @@ func (m *Manager) hOptions(w http.ResponseWriter, r *http.Request) {
 			HandoverParallelMax      *int    `json:"handover_parallel_max"`
 			ArchiveAfterDays         *int    `json:"archive_after_days"`
 			TimeZone                 *string `json:"time_zone"`
+			// The floor on a source datastore (0 = default).
+			SourceFreePct *int `json:"source_free_pct"`
+			SourceFreeGiB *int `json:"source_free_gib"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<12)).Decode(&in); err != nil {
 			fail(w, 400, err)
@@ -945,6 +975,26 @@ func (m *Manager) hOptions(w http.ResponseWriter, r *http.Request) {
 			m.mu.Unlock()
 			m.tr.Event(trace.Info, "api", fmt.Sprintf("the most %s set to %d (0 = the default)", c.what, *c.v), trace.F{"what": c.what, "value": *c.v})
 		}
+		for _, c := range []struct {
+			v    *int
+			to   *int
+			max  int
+			what string
+		}{{in.SourceFreePct, &m.Options.SourceFreePct, spaceguard.MaxSharePct, "per cent of a source datastore kept free while a snapshot is held"},
+			{in.SourceFreeGiB, &m.Options.SourceFreeGiB, spaceguard.MaxAmountGiB, "GiB kept free on a source datastore while a snapshot is held"}} {
+			if c.v == nil {
+				continue
+			}
+			if *c.v < 0 || *c.v > c.max {
+				fail(w, 400, fmt.Errorf("the %s: a number from 1 to %d, or 0 for the default", c.what, c.max))
+				return
+			}
+			m.mu.Lock()
+			*c.to = *c.v
+			m.save()
+			m.mu.Unlock()
+			m.tr.Event(trace.Info, "api", fmt.Sprintf("the %s set to %d (0 = the default); it applies from the next copy that starts", c.what, *c.v), trace.F{"what": c.what, "value": *c.v})
+		}
 		if in.RestoreIP != nil {
 			m.mu.Lock()
 			m.Options.NoRestoreIP = !*in.RestoreIP
@@ -952,6 +1002,42 @@ func (m *Manager) hOptions(w http.ResponseWriter, r *http.Request) {
 			m.mu.Unlock()
 			m.tr.Event(trace.Info, "api", fmt.Sprintf("giving a migrated Windows its fixed IP settings back switched %s", map[bool]string{true: "on", false: "off"}[*in.RestoreIP]),
 				trace.F{"restore_ip": *in.RestoreIP})
+		}
+		if in.AddressCheck != nil {
+			m.mu.Lock()
+			m.Options.NoAddressCheck = !*in.AddressCheck
+			m.save()
+			m.mu.Unlock()
+			m.tr.Event(trace.Info, "api", fmt.Sprintf("looking, before a new VM is started, whether its source's address answers on its network switched %s", map[bool]string{true: "on", false: "off"}[*in.AddressCheck]),
+				trace.F{"address_check": *in.AddressCheck})
+		}
+		if in.AnswerLook != nil {
+			m.mu.Lock()
+			m.Options.NoAnswerLook = !*in.AnswerLook
+			m.save()
+			m.mu.Unlock()
+			m.tr.Event(trace.Info, "api", fmt.Sprintf("looking, after a cutover, whether the new VM answers on its address switched %s", map[bool]string{true: "on", false: "off"}[*in.AnswerLook]),
+				trace.F{"answer_look": *in.AnswerLook})
+		}
+		if in.CheckTellMinutes != nil {
+			v := *in.CheckTellMinutes
+			if v < 0 || v > 24*60 {
+				fail(w, 400, errors.New("check_tell_minutes: 0 (by how long this destination's new VMs take) to 1440"))
+				return
+			}
+			m.mu.Lock()
+			m.Options.CheckTellMinutes = v
+			m.save()
+			m.mu.Unlock()
+			m.tr.Event(trace.Info, "api", fmt.Sprintf("the wait before a person is told that a migrated machine is not checked yet set to %d minutes (0: adaptive)", v), trace.F{"check_tell_minutes": v})
+		}
+		if in.CarryTags != nil {
+			m.mu.Lock()
+			m.Options.CarryTags = *in.CarryTags
+			m.save()
+			m.mu.Unlock()
+			m.tr.Event(trace.Info, "api", fmt.Sprintf("putting a source VM's tags on its new VM in SCP switched %s", map[bool]string{true: "on", false: "off"}[*in.CarryTags]),
+				trace.F{"carry_tags": *in.CarryTags})
 		}
 		if in.TimeZone != nil {
 			tz := strings.TrimSpace(*in.TimeZone)
@@ -986,11 +1072,21 @@ func (m *Manager) hOptions(w http.ResponseWriter, r *http.Request) {
 
 // optionsView: the switches as the console shows them. m.mu held.
 func (m *Manager) optionsView() map[string]interface{} {
+	out := m.optionsView0()
+	if m.Options.CarryTags {
+		// Sent only when on (the default is off): the state every console
+		// reads at sign-in is at its size budget.
+		out["carry_tags"] = true
+	}
+	return out
+}
+
+func (m *Manager) optionsView0() map[string]interface{} {
 	return map[string]interface{}{"collector_auto_update": !m.Options.NoCollectorAutoUpdate, "agent_auto_update": !m.Options.NoAgentAutoUpdate, "version": m.cfg.Version,
 		// keep_signins: the switch; signins_kept: they really are on a disk
 		// (the switch is on AND this manager's data survives a restart).
 		"skip_unused": m.Options.SkipUnused, "track_changes": !m.Options.NoChangeTracking, "guest_tools": !m.Options.NoGuestTools,
-		"restore_ip": !m.Options.NoRestoreIP, "copies_per_host": m.Options.CopiesPerHost, "copies_per_host_max": m.paceCeil(),
+		"restore_ip": !m.Options.NoRestoreIP, "address_check": !m.Options.NoAddressCheck, "answer_look": !m.Options.NoAnswerLook, "check_tell_minutes": m.Options.CheckTellMinutes, "copies_per_host": m.Options.CopiesPerHost, "copies_per_host_max": m.paceCeil(),
 		"copies_per_datastore_max": orDefault(m.Options.CopiesPerDatastoreMax, storeCeil), "copies_per_site_max": orDefault(m.Options.CopiesPerSiteMax, siteCeil),
 		"copies_total_max": orDefault(m.Options.CopiesTotalMax, totalCeil), "creates_per_destination_max": m.createCeil(),
 		"archive_after_days": orDefault(m.Options.ArchiveAfterDays, defaultArchiveDays), "time_zone": m.Options.TimeZone,
@@ -998,6 +1094,8 @@ func (m *Manager) optionsView() map[string]interface{} {
 		"change_record":         m.recordModesView(),
 		"batch_parallel_max":    orDefault(m.Options.BatchParallelMax, batchParallelMax),
 		"handover_parallel_max": orDefault(m.Options.HandoverParallelMax, opParallelMax),
+		"source_free_pct":       orDefault(m.Options.SourceFreePct, spaceguard.DefaultSharePct),
+		"source_free_gib":       orDefault(m.Options.SourceFreeGiB, spaceguard.DefaultAmountGiB),
 		"ceilings":              m.ceilingsView()}
 }
 
@@ -1026,7 +1124,11 @@ func (m *Manager) ceilingsView() []ceilingView {
 		{"copies_total_max", o.CopiesTotalMax, totalCeil, 10000},
 		{"creates_per_destination_max", o.CreatesPerDestinationMax, createCeil, 100},
 		{"batch_parallel_max", o.BatchParallelMax, batchParallelMax, 500},
-		{"handover_parallel_max", o.HandoverParallelMax, opParallelMax, 100}} {
+		{"handover_parallel_max", o.HandoverParallelMax, opParallelMax, 100},
+		// Not ceilings but a floor, changed in the same place: the free
+		// space kept on a source datastore (spacefloor.go).
+		{"source_free_pct", o.SourceFreePct, spaceguard.DefaultSharePct, spaceguard.MaxSharePct},
+		{"source_free_gib", o.SourceFreeGiB, spaceguard.DefaultAmountGiB, spaceguard.MaxAmountGiB}} {
 		out = append(out, ceilingView{Key: c.key, Value: orDefault(c.v, c.d), Default: c.d, Max: c.max, Set: c.v > 0})
 	}
 	return out

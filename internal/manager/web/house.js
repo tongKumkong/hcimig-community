@@ -120,7 +120,7 @@
     }
 
     // ------------------------------------------------------------ audit
-    var FAMILIES = ['job', 'jobs', 'machines', 'wave', 'mappings', 'destination', 'connection', 'scp', 'node', 'settings', 'account', 'archive', 'manager', 'api'];
+    var FAMILIES = ['job', 'jobs', 'machines', 'wave', 'plan', 'mappings', 'destination', 'connection', 'scp', 'node', 'settings', 'account', 'archive', 'manager', 'api'];
     // dayEdge: a day of the date field (local time) as the instant it starts or ends.
     function dayEdge(d, end) { var x = d ? new Date(d + (end ? 'T23:59:59.999' : 'T00:00:00')) : null; return x && !isNaN(x.getTime()) ? x.toISOString() : ''; }
     function loadAudit(force) {

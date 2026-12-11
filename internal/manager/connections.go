@@ -41,6 +41,14 @@ type Connection struct {
 	// PoolLinks (scp): resource pool id -> the HCI connection it is linked
 	// to by hand (scpconn.go; without one, by the cluster's address).
 	PoolLinks map[string]string `json:"pool_links,omitempty"`
+	// AutoRoute (scp): "new" for a connection added since pools are made
+	// ready through SCP by themselves (scpauto.go), until its first read
+	// of the pools; "on" after it. Empty for one added before, or by an
+	// account that is not an admin: nothing is made by itself there.
+	AutoRoute string `json:"auto_route,omitempty"`
+	// RouteRemoved (scp): the pools whose SCP destination a person
+	// removed: none is made by itself there again.
+	RouteRemoved []string `json:"route_removed,omitempty"`
 	// ServerName (scp): the name the server answers under when URL gives
 	// its address (TLS server name and Host header; sites without DNS).
 	ServerName string `json:"server_name,omitempty"`
@@ -261,12 +269,16 @@ func (m *Manager) hConnections(w http.ResponseWriter, r *http.Request) {
 	if old := m.Conns[in.Name]; old != nil && old.Kind == in.Kind {
 		if old.Kind == "scp" {
 			c.PoolLinks = old.PoolLinks // unlocking again keeps the links
+			c.AutoRoute, c.RouteRemoved = old.AutoRoute, old.RouteRemoved
 			if c.ServerName == "" {
 				c.ServerName = old.ServerName // and the name its certificate is checked against
 			}
 		}
 		oc := *old
 		oldPin = &oc // its pinned certificate (certpin.go)
+	}
+	if m.Conns[in.Name] == nil && in.Kind == "scp" && (a == nil || a.Role == RoleAdmin) {
+		c.AutoRoute = "new" // its pools may be made ready through SCP by themselves (scpauto.go)
 	}
 	m.mu.Unlock()
 	switch k := connKinds[in.Kind]; {
@@ -327,8 +339,12 @@ func (m *Manager) hConnections(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, fmt.Errorf("connection kind %q is not available", in.Kind))
 		return
 	}
+	autoRoute := c.AutoRoute == "new"
 	m.addConnection(c)
 	m.logf("connection %q (%s) signed in as %s", c.Name, c.About, c.User)
+	if autoRoute {
+		go m.scpAutoRoutes(c.Name, true) // the console's first read of the pools waits for it
+	}
 	go m.ResumeLocal(c.Name) // VMs it read before a restart, if any
 	// Everything hcimig will need from it is tried now, in the background;
 	// the console shows the result when it arrives.
@@ -763,7 +779,28 @@ func (m *Manager) addConnection(c *Connection) {
 		}
 	}
 	c.fresh = false
+	old := m.Conns[c.Name]
 	m.Conns[c.Name] = c
+	if old != nil && old.Kind == c.Kind && (old.password != c.password || old.User != c.User) {
+		// Signed in again with another password: a collector's readers
+		// still hold the old one and would go on with it (after a
+		// rotation, every one of them refused). They are sent the new one;
+		// a reader that is up takes it for its next start, one that waits
+		// because the old sign-in was refused starts with it at once.
+		if col, n := m.collectorOf(c); col != nil && n != nil && col.State == "ready" && c.Kind != "hyperv" {
+			if col.sent == nil {
+				col.sent = map[string]time.Time{}
+			}
+			for _, v := range col.VMs {
+				col.sent[v.VM] = time.Now()
+				m.enqueue(n, Command{Cmd: "attach", Attach: m.attachSpec(c, v.VM, v.Name)})
+			}
+			if len(col.VMs) > 0 {
+				m.tr.Event(trace.Info, "collector.attach", fmt.Sprintf("the new sign-in of %s is sent to collector %q for its %d reader(s)", c.Name, col.Name, len(col.VMs)),
+					trace.F{"connection": c.Name, "collector": col.Name, "vms": len(col.VMs)})
+			}
+		}
+	}
 	m.save()
 	m.vaultSave()
 	m.mu.Unlock()

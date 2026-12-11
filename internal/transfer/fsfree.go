@@ -96,6 +96,12 @@ func (sd *sendDisk) touchesFree(b, bs int64) bool {
 	return len(sd.free) > 0 && overlaps(sd.free, b*bs, bs)
 }
 
+// touchesLive: block b (of size bs) has bytes in a range read as it lies on
+// a running machine (LiveAreaHinter).
+func (sd *sendDisk) touchesLive(b, bs int64) bool {
+	return len(sd.liveAreas) > 0 && overlaps(sd.liveAreas, b*bs, bs)
+}
+
 // overlapBytes: how many bytes of [off, off+ln) lie inside the extents.
 func overlapBytes(ext []Extent, off, ln int64) int64 {
 	end := off + ln

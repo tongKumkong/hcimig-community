@@ -245,6 +245,12 @@ func switchBody(raw map[string]json.RawMessage, opt SwitchOptions) (map[string]i
 	if json.Unmarshal(raw["advance_param"], &was) == nil && len(was["bios"]) > 0 {
 		adv["bios"] = was["bios"]
 	}
+	// A VM with a TPM keeps it: sent back as read, only when it is on
+	// (any other VM's edit is as it was before hcimig gave TPMs).
+	var tpm int
+	if json.Unmarshal(was["tpm_enabled"], &tpm) == nil && tpm == 1 {
+		adv["tpm_enabled"] = 1
+	}
 	// A UEFI VM with the Cirrus display adapter gets Standard VGA. With
 	// Cirrus the platform's UEFI firmware leaves a system no usable memory
 	// below 1 MB: a migrated Debian 12 stayed in its boot loader ("cannot

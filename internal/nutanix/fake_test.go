@@ -101,11 +101,14 @@ type fake struct {
 	tasks      map[string]*fTask
 	networks   map[string]string
 	vgs        []map[string]interface{}
-	pds        []map[string]interface{}
-	pdsx       *pdState // protection domains made through the API (pd_fake_test.go)
-	noID       bool     // GET /cluster without "id"
-	calls      []string
-	injects    map[string]*inject // "METHOD path" -> failures
+	// v3VMs: the answer of GET v3 /vms/{uuid} for a VM, as it is sent
+	// (absent: the call is not there, 404).
+	v3VMs   map[string]string
+	pds     []map[string]interface{}
+	pdsx    *pdState // protection domains made through the API (pd_fake_test.go)
+	noID    bool     // GET /cluster without "id"
+	calls   []string
+	injects map[string]*inject // "METHOD path" -> failures
 
 	multicluster   bool
 	hypervisors    []string
@@ -836,6 +839,16 @@ func (f *fake) v3(w http.ResponseWriter, r *http.Request, p string) {
 	if r.Method == "PUT" && len(seg) == 3 && seg[0] == "images" && seg[2] == "file" {
 		f.upload(w, r, seg[1], "v3")
 		return
+	}
+	if r.Method == "GET" && len(seg) == 2 && seg[0] == "vms" {
+		f.mu.Lock()
+		body, ok := f.v3VMs[seg[1]]
+		f.mu.Unlock()
+		if ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(body))
+			return
+		}
 	}
 	if !(r.Method == "GET" && len(seg) == 3 && seg[0] == "images" && seg[2] == "file") {
 		v3err(w, 404, "ENTITY_NOT_FOUND", "no such fake call")

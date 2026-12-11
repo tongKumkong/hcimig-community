@@ -52,24 +52,38 @@ type fakeSnap struct {
 
 type fakeVM struct {
 	id, name, power, guest, firmware, tools string
+	hwv                                     string // config.version; "" = vmx-13
+	guestID                                 string
 	cpus                                    int
 	mem                                     int64
 	template, cbt                           bool
-	ctrls                                   string // controller <device> XML (already rendered, element name placeholder %s)
-	disks                                   []fakeDisk
-	nics                                    string
-	nicEdits, nicRaw                        []string // what ReconfigVM_Task was asked to do to devices
-	networks                                string
-	bootKey                                 int
-	snaps                                   []fakeSnap
-	toolsMissing                            bool // quiesced snapshots fail
-	noSnapPerm                              bool
-	noRead                                  bool
-	changeGen                               int
+	cbtAsked                                int // times ReconfigVM_Task asked for changed-block tracking
+	// noOwnChangeID: as a real ESXi 6.5: only a snapshot's configuration
+	// carries the disks' change ids, the VM's own does not.
+	noOwnChangeID    bool
+	ctrls            string // controller <device> XML (already rendered, element name placeholder %s)
+	disks            []fakeDisk
+	nics             string
+	nicEdits, nicRaw []string // what ReconfigVM_Task was asked to do to devices
+	networks         string
+	bootKey          int
+	snaps            []fakeSnap
+	toolsMissing     bool // quiesced snapshots fail
+	noSnapPerm       bool
+	noRead           bool
+	changeGen        int
 	// noCtk: tracking is switched on but has no files yet (it was enabled
 	// while the VM was off): questions fail until a snapshot is taken.
 	noCtk      bool
 	annotation string
+	// stores: every datastore the VM has a file on (default: datastore-11);
+	// snapDir: its snapshot directory, "[datastore] dir" (space_test.go).
+	stores  []string
+	snapDir string
+	// uuid, instUUID: config.uuid and config.instanceUuid; custom: custom
+	// attribute key -> value (metadata_test.go).
+	uuid, instUUID string
+	custom         map[string]string
 }
 
 type fakeTask struct {
@@ -134,6 +148,18 @@ type fakeVC struct {
 	licence   [2]string       // editionKey, name ("" = an evaluation licence)
 	privAsked []string        // entities HasPrivilegeOnEntity was asked about
 	restrict  bool            // write calls fail with RestrictedVersion (free licence)
+
+	// Free space of datastores (space_test.go): RefreshDatastore calls
+	// seen, whether they are refused, and what a refresh does (the numbers
+	// a datastore really has reach its summary only then).
+	refreshed   []string
+	refreshDeny bool
+	onRefresh   func(ds string)
+	// Notes, custom attributes and tags (metadata_test.go). fields: custom
+	// attribute key -> name; rest: the REST interface (nil: 404, a server
+	// without it).
+	fields map[string]string
+	rest   http.HandlerFunc
 }
 
 func newFake(t *testing.T) *fakeVC {
@@ -161,6 +187,18 @@ func newFake(t *testing.T) *fakeVC {
 		io.WriteString(w, `<?xml version="1.0" encoding="UTF-8" ?><namespaces version="1.0"><namespace><name>urn:vim25</name><version>6.5</version><priorVersions><version>6.0</version></priorVersions></namespace></namespaces>`)
 	})
 	mux.HandleFunc("/folder/", f.folder)
+	for _, p := range []string{"/api/", "/rest/"} {
+		mux.HandleFunc(p, func(w http.ResponseWriter, r *http.Request) {
+			f.mu.Lock()
+			h := f.rest
+			f.mu.Unlock()
+			if h == nil {
+				http.NotFound(w, r)
+				return
+			}
+			h(w, r)
+		})
+	}
 	f.srv = httptest.NewTLSServer(mux)
 	t.Cleanup(f.srv.Close)
 	return f
@@ -291,7 +329,7 @@ func (f *fakeVC) dispatch(w http.ResponseWriter, req *node) (string, bool) {
 		if f.apiType == "HostAgent" {
 			am, lm = "ha-authmgr", "ha-license-manager"
 		}
-		return fmt.Sprintf(`<returnval><rootFolder type="Folder">%s</rootFolder><propertyCollector type="PropertyCollector">%s</propertyCollector><viewManager type="ViewManager">%s</viewManager><about><name>%s</name><fullName>%s 6.5.0 build-1</fullName><vendor>VMware, Inc.</vendor><version>6.5.0</version><build>1</build><apiType>%s</apiType><apiVersion>6.5</apiVersion></about><sessionManager type="SessionManager">%s</sessionManager><authorizationManager type="AuthorizationManager">%s</authorizationManager><licenseManager type="LicenseManager">%s</licenseManager><fileManager type="FileManager">%s</fileManager></returnval>`,
+		return fmt.Sprintf(`<returnval><rootFolder type="Folder">%s</rootFolder><propertyCollector type="PropertyCollector">%s</propertyCollector><viewManager type="ViewManager">%s</viewManager><about><name>%s</name><fullName>%s 6.5.0 build-1</fullName><vendor>VMware, Inc.</vendor><version>6.5.0</version><build>1</build><apiType>%s</apiType><apiVersion>6.5</apiVersion><instanceUuid>0d5b7a2c-1111-4222-8333-444455556666</instanceUuid></about><sessionManager type="SessionManager">%s</sessionManager><customFieldsManager type="CustomFieldsManager">CustomFieldsManager</customFieldsManager><authorizationManager type="AuthorizationManager">%s</authorizationManager><licenseManager type="LicenseManager">%s</licenseManager><fileManager type="FileManager">%s</fileManager></returnval>`,
 			root, pc, vm, name, name, f.apiType, sm, am, lm, fm), false
 	case "HasPrivilegeOnEntity":
 		if f.noPrivAPI {
@@ -385,6 +423,7 @@ func (f *fakeVC) dispatch(w http.ResponseWriter, req *node) (string, bool) {
 	case "ReconfigVM_Task":
 		vm := f.vms[req.str("_this")]
 		if req.str("spec", "changeTrackingEnabled") == "true" {
+			vm.cbtAsked++
 			vm.cbt = true
 		}
 		for _, dc := range req.child("spec").children("deviceChange") {
@@ -451,6 +490,17 @@ func (f *fakeVC) dispatch(w http.ResponseWriter, req *node) (string, bool) {
 		return "", false
 	case "MakeDirectory", "CreateVM_Task", "PowerOnVM_Task", "Destroy_Task", "DeleteDatastoreFile_Task", "SearchDatastore_Task":
 		return f.collectorCall(w, req)
+	case "RefreshDatastore":
+		ds := req.str("_this")
+		if f.refreshDeny {
+			writeFault(w, "NoPermission", "Permission to perform this operation was denied.", `<object type="Datastore">`+ds+`</object><privilegeId>System.Read</privilegeId>`)
+			return "", true
+		}
+		f.refreshed = append(f.refreshed, ds)
+		if f.onRefresh != nil {
+			f.onRefresh(ds)
+		}
+		return "", false
 	}
 	writeFault(w, "NotImplemented", "fake does not implement "+req.Name, "")
 	return "", true
@@ -495,8 +545,9 @@ func (f *fakeVC) retrieve(w http.ResponseWriter, req *node) (string, bool) {
 }
 
 func (f *fakeVC) vmPage(ids []string, req *node) string {
-	paths := []string{"name", "runtime.powerState", "config.guestFullName", "config.hardware.numCPU", "config.hardware.memoryMB",
-		"config.hardware.device", "config.template", "config.changeTrackingEnabled", "snapshot", "runtime.host", "parent", "datastore"}
+	paths := []string{"name", "runtime.powerState", "config.guestFullName", "config.guestId", "config.hardware.numCPU", "config.hardware.memoryMB",
+		"config.hardware.device", "config.template", "config.changeTrackingEnabled", "snapshot", "runtime.host", "parent", "datastore",
+		"config.uuid", "config.instanceUuid", "config.annotation", "customValue"}
 	var b strings.Builder
 	b.WriteString("<returnval>")
 	n := len(ids)
@@ -537,7 +588,7 @@ func (vm *fakeVM) deviceXML(elem string, snap *fakeSnap) string {
 			mode = "persistent"
 		}
 		chg := ""
-		if vm.cbt {
+		if vm.cbt && (snap != nil || !vm.noOwnChangeID) {
 			cid := fmt.Sprintf("52 aa/%d", vm.changeGen+100)
 			if snap != nil {
 				cid = snap.changeID
@@ -591,11 +642,28 @@ func (f *fakeVC) vmProp(vm *fakeVM, p string) (string, bool) {
 	case "parent":
 		return `<val xsi:type="ManagedObjectReference" type="Folder">group-v31</val>`, true
 	case "datastore":
+		if len(vm.stores) > 0 {
+			var b strings.Builder
+			for _, s := range vm.stores {
+				b.WriteString(`<ManagedObjectReference type="Datastore" xsi:type="ManagedObjectReference">` + s + `</ManagedObjectReference>`)
+			}
+			return val("ArrayOfManagedObjectReference", b.String()), true
+		}
 		return `<val xsi:type="ArrayOfManagedObjectReference"><ManagedObjectReference type="Datastore" xsi:type="ManagedObjectReference">datastore-11</ManagedObjectReference></val>`, true
+	case "config.files.snapshotDirectory":
+		if vm.snapDir == "" {
+			return "", false
+		}
+		return val("xsd:string", esc(vm.snapDir)), true
 	case "runtime.consolidationNeeded":
 		return val("xsd:boolean", "false"), true
 	case "config.guestFullName":
 		return val("xsd:string", esc(vm.guest)), true
+	case "config.guestId":
+		if vm.guestID == "" {
+			return "", false
+		}
+		return val("xsd:string", esc(vm.guestID)), true
 	case "config.hardware.numCPU":
 		return val("xsd:int", strconv.Itoa(vm.cpus)), true
 	case "config.hardware.memoryMB":
@@ -610,6 +678,11 @@ func (f *fakeVC) vmProp(vm *fakeVM, p string) (string, bool) {
 		return val("xsd:boolean", strconv.FormatBool(vm.template)), true
 	case "config.changeTrackingEnabled":
 		return val("xsd:boolean", strconv.FormatBool(vm.cbt)), true
+	case "config.version":
+		if vm.hwv == "" {
+			return val("xsd:string", "vmx-13"), true
+		}
+		return val("xsd:string", vm.hwv), true
 	case "config.bootOptions":
 		bo := "<bootDelay>0</bootDelay>"
 		if vm.bootKey != 0 {
@@ -617,7 +690,34 @@ func (f *fakeVC) vmProp(vm *fakeVM, p string) (string, bool) {
 		}
 		return val("VirtualMachineBootOptions", bo), true
 	case "config.annotation":
+		if vm.annotation == "" {
+			return "", false // an unset property is absent
+		}
 		return val("xsd:string", esc(vm.annotation)), true
+	case "config.uuid":
+		if vm.uuid == "" {
+			return "", false
+		}
+		return val("xsd:string", vm.uuid), true
+	case "config.instanceUuid":
+		if vm.instUUID == "" {
+			return "", false
+		}
+		return val("xsd:string", vm.instUUID), true
+	case "customValue":
+		if len(vm.custom) == 0 {
+			return "", false
+		}
+		var keys []string
+		for k := range vm.custom {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var b strings.Builder
+		for _, k := range keys {
+			fmt.Fprintf(&b, `<CustomFieldValue xsi:type="CustomFieldStringValue"><key>%s</key><value>%s</value></CustomFieldValue>`, k, esc(vm.custom[k]))
+		}
+		return val("ArrayOfCustomFieldValue", b.String()), true
 	case "snapshot":
 		if len(vm.snaps) == 0 {
 			return "", false
@@ -671,6 +771,17 @@ func (f *fakeVC) object(w http.ResponseWriter, ref moRef, paths []string) (strin
 				}
 			}
 		}
+	case "CustomFieldsManager":
+		var keys []string
+		for k := range f.fields {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var fb strings.Builder
+		for _, k := range keys {
+			fmt.Fprintf(&fb, `<CustomFieldDef><key>%s</key><name>%s</name><type>xsd:string</type><managedObjectType>VirtualMachine</managedObjectType></CustomFieldDef>`, k, esc(f.fields[k]))
+		}
+		add("field", val("ArrayOfCustomFieldDef", fb.String()))
 	case "LicenseManager":
 		ed, name := f.licence[0], f.licence[1]
 		if ed == "" {
@@ -1028,6 +1139,16 @@ func TestInventoryMapping(t *testing.T) {
 		m.NICs[1].MAC != "00:50:56:aa:00:02" || m.NICs[1].Network != "DPG-dvportgroup-7" {
 		t.Fatalf("nics: %+v", m.NICs)
 	}
+	// A virtual TPM is a device of its own.
+	if m.TPM != "none" {
+		t.Fatalf("a VM without a VirtualTPM device: TPM %q", m.TPM)
+	}
+	nics := f.vms["vm-1"].nics
+	f.vms["vm-1"].nics += `<%s xsi:type="VirtualTPM"><key>11000</key><deviceInfo><label>Virtual TPM</label><summary>Virtual TPM</summary></deviceInfo></%s>`
+	if m, _ = c.Inventory("vm-1"); m.TPM != "2.0" || len(m.NICs) != 2 {
+		t.Fatalf("a VM with a VirtualTPM device: TPM %q, nics %+v", m.TPM, m.NICs)
+	}
+	f.vms["vm-1"].nics = nics
 	// An explicit boot order wins over controller order.
 	f.vms["vm-1"].bootKey = 16000
 	m, _ = c.Inventory("vm-1")
@@ -1890,6 +2011,30 @@ func TestNetworkCardsAreDisconnectedInPlace(t *testing.T) {
 	if _, err := c.SetNICsConnected("vm-1", true, time.Minute); err != nil || len(vm.nicEdits) != 1 || !strings.Contains(vm.nicEdits[0], "4001 start=true conn=true") {
 		// The fake keeps returning the cards as they were: card 1 says connected, so only card 2 (no settings) is sent.
 		t.Fatalf("connect again: %v %v", err, vm.nicEdits)
+	}
+	// Disconnecting for a cutover names each card's key and how it was;
+	// the way back touches the named cards only and puts each as it was.
+	vm.nicEdits, vm.nicRaw = nil, nil
+	was, err := c.DisconnectNICs("vm-1", time.Minute)
+	if err != nil || len(was) != 2 {
+		t.Fatalf("disconnect with the state before: %+v %v", was, err)
+	}
+	sort.Slice(was, func(i, k int) bool { return was[i].Key < was[k].Key })
+	if was[0].Key != "4000" || !was[0].Start || !was[0].Conn || was[0].Label != "Network adapter 1 (VM Network)" || was[1].Key != "4001" {
+		t.Fatalf("state before: %+v", was)
+	}
+	// The fake keeps returning the cards as they were (card 1 connected,
+	// card 2 without settings). Restoring card 2 alone as "connect at power
+	// on, not connected" sends that card and no other.
+	vm.nicEdits, vm.nicRaw = nil, nil
+	done, err := c.RestoreNICs("vm-1", []NICState{{Key: "4001", Start: true, Conn: false}}, time.Minute)
+	if err != nil || len(done) != 1 || len(vm.nicEdits) != 1 || !strings.Contains(vm.nicEdits[0], "4001 start=true conn=false") {
+		t.Fatalf("restore one card: %v %v %v", done, err, vm.nicEdits)
+	}
+	// A card that is as it was already, and a key the VM does not have: nothing is sent.
+	n := f.count("ReconfigVM_Task")
+	if done, err := c.RestoreNICs("vm-1", []NICState{{Key: "4000", Start: true, Conn: true}, {Key: "9999", Start: true, Conn: true}}, time.Minute); err != nil || len(done) != 0 || f.count("ReconfigVM_Task") != n {
+		t.Fatalf("nothing to restore: %v %v, %d call(s)", done, err, f.count("ReconfigVM_Task")-n)
 	}
 	// A VM that is powered off cannot have a card "connected": only "connect at power on" is set.
 	off, _ := f.webVM("vm-2", "poweredOff")

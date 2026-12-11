@@ -13,7 +13,19 @@
     var e = doc.createElement(tag);
     setAttrs(e, attrs);
     for (var i = 2; i < arguments.length; i++) add(e, arguments[i]);
+    if (attrs && /(^| )server-text( |$)/.test(attrs['class'] || '')) serverTimes(e);
     return e;
+  }
+  // serverTimes: text the manager wrote (class server-text) says its times
+  // in this browser's zone, as every other time on the page (the manager's
+  // record keeps UTC; HC.core.localTimes).
+  function serverTimes(e) {
+    var lt = HC.core && HC.core.localTimes;
+    if (!lt) return;
+    var cs = e.childNodes;
+    for (var i = 0; i < cs.length; i++) {
+      if (cs[i].nodeType === 3) { var v = lt(cs[i].data); if (v !== cs[i].data) cs[i].data = v; }
+    }
   }
   function setAttrs(e, a) {
     if (!a) return;
@@ -525,6 +537,9 @@
         finish(true);
       } });
       var cancel = button(o.cancel || t('common.cancel'), { variant: 'secondary', onClick: function () { finish(false); } });
+      // handle: the caller may close the dialog from inside its body (a
+      // link in it that leads to another page).
+      if (o.handle) o.handle.close = function () { finish(false); };
       d.appendChild(el('div', { class: 'dialog-inner' },
         el('div', { class: 'dialog-head' }, o.icon ? el('span', { class: 'dialog-icon', 'aria-hidden': 'true' }, icon(o.icon)) : null,
           el('h2', { class: 'dialog-title', id: 'dlg-title' }, o.title)),

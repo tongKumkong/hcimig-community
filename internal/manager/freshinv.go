@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/trace"
@@ -17,8 +18,9 @@ import (
 // and a disk added since was not listed, until somebody restarted the agent
 // (the lab, 2026-12-06: an md set marked failed, the job made right after
 // said "2 of 2 members ... state active"). An agent that runs in the
-// machine itself now looks again every few minutes while no copy runs and
-// sends the inventory with its next poll when anything in it changed.
+// machine itself, and a reader of a VM through its platform, now look again
+// every few minutes while no copy runs and send the inventory with the next
+// poll when anything in it changed.
 //
 // noteMachine takes it. The machine's kind does not change this way: a
 // platform other than the one it enrolled with is not taken (that is a
@@ -28,14 +30,18 @@ func (m *Manager) noteMachine(id, secret string, mc *inventory.Machine) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n := m.Nodes[id]
-	if n == nil || !eq(secret, n.Secret) || n.Kind != "agent" || n.Via != "" || n.Machine == nil || mc == nil {
+	// A reader started by a collector (Via) is taken too: it reads a VM
+	// through its platform, and a disk added to that VM must be known when
+	// the job is made (the lab, 2026-12-10: the new VM got one disk of two).
+	if n == nil || !eq(secret, n.Secret) || n.Kind != "agent" || n.Machine == nil || mc == nil {
 		return
 	}
 	old := n.Machine
 	if mc.Platform != old.Platform || mc.BootImage != old.BootImage || len(mc.Disks) == 0 {
 		return
 	}
-	n.Machine = mc
+	n.Machine, n.InvAt = seenOS(n, mc), time.Now()
+	m.invArrived(n.ID)
 	// What changed is said the way the machine's migration reads it: one
 	// that turns its software RAID into plain disks speaks of the plain
 	// disks, not of sets "copied with their disks".
@@ -71,7 +77,14 @@ func (m *Manager) noteMachine(id, secret string, mc *inventory.Machine) {
 		return
 	}
 	if len(added)+len(gone) == 0 && disksNow == disksBefore {
-		return // something small (free space, an address): kept, not said
+		// Something small (free space, an address): kept, not said. A job
+		// refused for its disks is still told when they fit again: the
+		// disk added and removed between two looks was never in the record
+		// (the lab, 2026-12-11), so "no change" can be the way back.
+		if job != nil {
+			m.diskSetFitsAgain(job, n, is)
+		}
+		return
 	}
 	f := trace.F{"node": n.Name, "node_id": n.ID, "notes_new": added, "notes_gone": gone}
 	msg := fmt.Sprintf("source %q reports a changed inventory", n.Name)
@@ -93,6 +106,9 @@ func (m *Manager) noteMachine(id, secret string, mc *inventory.Machine) {
 		job.addLog(clip(msg, 900))
 	}
 	lt.Log(trace.Event{Level: trace.Info, Step: "inventory", Ph: trace.PhOK, Msg: clip(msg, 900), F: f})
+	if job != nil {
+		m.diskSetFitsAgain(job, n, is)
+	}
 	m.save()
 }
 
@@ -139,4 +155,99 @@ func diskNames(mc *inventory.Machine) string {
 	}
 	sort.Strings(out)
 	return strings.Join(out, ", ")
+}
+
+// A fresh look before a job is made.
+//
+// A reader through a platform looks at its VM again every few minutes
+// (cmd/hcimig/invwatch.go): a job made within those minutes of a disk
+// being added to the VM was made from the old record, and its new VM got
+// too few disks. Before a job is made for such a source, the manager asks
+// its reader to look now and waits for the answer a short while
+// (freshLookWait); the job is made from what it says. A reader that does
+// not answer in time, or is older than this order: the job is made as
+// before, and its record says when the disks were last seen.
+
+// CmdInventoryNow is the order to look at once; KnowsInventoryNow is how a
+// reader says it takes it.
+const (
+	CmdInventoryNow   = "inventory-now"
+	KnowsInventoryNow = "inventory-now"
+)
+
+// freshLookWait bounds the wait; freshLookAge: an inventory younger than
+// this is not asked for again (a reader that just enrolled).
+var (
+	freshLookWait = 15 * time.Second
+	freshLookAge  = 30 * time.Second
+)
+
+// invArrived wakes whoever waits for node id's inventory. m.mu held.
+func (m *Manager) invArrived(id string) {
+	for _, ch := range m.invWait[id] {
+		close(ch)
+	}
+	delete(m.invWait, id)
+}
+
+// freshLook asks the reader of source id for a look at its VM before a job
+// is made for it, and returns the line for the job's record when the job
+// is made from an older look ("" = from a fresh one, or not a reader).
+// Not under m.mu: it waits.
+func (m *Manager) freshLook(id string) string {
+	m.mu.Lock()
+	n := m.Nodes[id]
+	if n == nil || n.Kind != "agent" || n.Machine == nil || n.Machine.BootImage || n.VMRef == "" || !n.online() {
+		m.mu.Unlock()
+		return ""
+	}
+	if !n.InvAt.IsZero() && time.Since(n.InvAt) < freshLookAge {
+		m.mu.Unlock()
+		return ""
+	}
+	seen := n.InvAt
+	if !contains(n.Knows, KnowsInventoryNow) {
+		m.mu.Unlock()
+		return lastSeenLine(seen, "its reader is older than this order to look again")
+	}
+	ch := make(chan struct{})
+	if m.invWait == nil {
+		m.invWait = map[string][]chan struct{}{}
+	}
+	m.invWait[id] = append(m.invWait[id], ch)
+	m.enqueue(n, Command{Cmd: CmdInventoryNow})
+	m.mu.Unlock()
+	t := time.NewTimer(freshLookWait)
+	defer t.Stop()
+	select {
+	case <-ch:
+		return ""
+	case <-t.C:
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	w := m.invWait[id]
+	for i, c := range w {
+		if c == ch {
+			m.invWait[id] = append(w[:i:i], w[i+1:]...)
+			break
+		}
+	}
+	if len(m.invWait[id]) == 0 {
+		delete(m.invWait, id)
+	}
+	select {
+	case <-ch:
+		return "" // it came while the lock was being taken
+	default:
+	}
+	return lastSeenLine(n.InvAt, fmt.Sprintf("its reader did not answer a fresh look within %s", freshLookWait))
+}
+
+func lastSeenLine(at time.Time, why string) string {
+	when := "an unknown time"
+	if !at.IsZero() {
+		when = at.UTC().Format("2006-01-02 15:04:05 MST")
+	}
+	return "the source's disks are as its reader last saw them, at " + when + " (" + why + "): a disk added to the VM since then is not in this migration. Its reader looks again every few minutes and the record says it when the disks changed"
 }

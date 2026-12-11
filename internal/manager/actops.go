@@ -163,6 +163,9 @@ func (m *Manager) runOp(op *ActOp, action, arg string, todo []*machineRow, ar *h
 			go func() {
 				t0 := time.Now()
 				err := m.Action(it.ID, actActions[action], arg)
+				if err == nil {
+					m.noteCutoverBy(it.ID, actActions[action], arg, whoOf(ar)) // for the hand-off record
+				}
 				results <- opResult{it, err, time.Since(t0)}
 			}()
 		}

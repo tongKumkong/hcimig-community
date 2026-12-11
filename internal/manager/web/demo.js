@@ -48,6 +48,14 @@
   var GB = 1073741824, MB = 1048576;
 
   function iso(t) { return new Date(t).toISOString(); }
+  // As the manager (winsource.go): "pause writes for the final copy" is
+  // kept only for a Linux agent on its own system and a VMware VM; a
+  // machine that has not said what it is keeps it as it came.
+  function canPauseSrc(n) {
+    var m = (n && n.machine) || {};
+    return !m.platform || (m.platform === 'linux' && !m.boot_image) || m.platform === 'vmware';
+  }
+  var SVC_NAME = /^[A-Za-z0-9_.$-]{1,80}$/;
   function stamp(t) {
     var d = new Date(t), p = function (n) { return (n < 10 ? '0' : '') + n; };
     return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds()) + ' ';
@@ -72,7 +80,7 @@
     this.tls = { custom: false };
     // Settings > Collectors; ?collector=<state> shows the vCenter's collector
     // in one update state (available, signin, running, late, failed, current).
-    this.options = { collector_auto_update: true, agent_auto_update: true, keep_signins: true, skip_unused: false, track_changes: true, guest_tools: true, restore_ip: true, copies_per_host: 0 };
+    this.options = { collector_auto_update: true, agent_auto_update: true, keep_signins: true, skip_unused: false, track_changes: true, guest_tools: true, restore_ip: true, address_check: true, answer_look: true, check_tell_minutes: 0, copies_per_host: 0 };
     this.opts = opts;
     if (opts.scale) { this.seedScale(opts.scale); return; }
     if (opts.count === 0) { this.seedEmpty(); return; }
@@ -528,7 +536,7 @@
   W.spec = function (n, name, keepMac) {
     var m = n.machine;
     return { name: name, cpus: m.cpus, memory_mb: m.memory_mb, firmware: m.firmware, disk_mb: m.disks.map(function (d) { return Math.ceil(d.size / MB); }), disk_bus: 'virtio',
-      nics: m.nics.map(function (x) { return { mac: keepMac ? x.mac : '', model: 'virtio', connect: true }; }), os: m.os };
+      nics: m.nics.map(function (x) { return { mac: keepMac ? x.mac : '', model: 'virtio', connect: true }; }), os: m.os, tpm: m.tpm === '2.0' || m.tpm === '1.2' || undefined };
   };
   W.preflight = function (m) {
     var w = [];
@@ -542,11 +550,34 @@
     if (j.log.length > 200) j.log = j.log.slice(-200);
   };
   // job(src, opts): opts.state, dest, interval, passes [[minutesAgo, changedGB, seconds, final, ok, error]], progress, ...
+  W.checkOptions = function () {
+    return this.old ? {} : { answer_look: this.options.answer_look !== false, check_tell_minutes: this.options.check_tell_minutes || 0 };
+  };
+  // demoCheck: the check after a cutover as the manager records it
+  // (aftercheck.go): the rows, the state (the worst row), one sentence why.
+  W.demoCheck = function (j, o, at) {
+    var src = this.nodes[j.source_node] || {}, addr = (src.ips || [])[0] || '192.0.2.40', win = /windows/i.test((j.spec && j.spec.os) || ''), port = win ? 3389 : 22;
+    var t0 = at, t1 = at + 4 * 60000, when = function (t) { return iso(t).slice(0, 16).replace('T', ' ') + ' UTC'; };
+    var kind = o.check || (j.tools === 'running' ? 'checked' : 'pending');
+    var rows = [], row = function (key, state, text, t) { rows.push({ key: key, state: state, text: text, at: iso(t) }); };
+    if (this.isManual(j)) row('started', 'unknown', 'hcimig does not operate this destination: you start the new VM yourself', t0);
+    else row('started', 'checked', 'the platform started the new VM from its own disk (' + when(t0) + ')', t0);
+    if (kind === 'pending') row('up', 'unknown', 'nothing has said yet that its system is up: no report from its first start, and the platform\'s tools do not answer', t0);
+    else row('up', 'checked', 'the platform\'s tools answer in the new system (' + when(t1) + ')', t1);
+    if (kind === 'look') row('answers', 'look', addr + ' answered on port ' + port + ' before the cutover (the source) and does not answer now, ' + Math.round((t1 + 21 * 60000 - t0) / 60000) + ' minutes after the start: no connection was accepted or refused', t1 + 21 * 60000);
+    else if (kind === 'pending') row('answers', 'unknown', addr + ' did not answer before the cutover either, so its silence now says nothing', t1);
+    else row('answers', 'checked', addr + ' accepts connections on port ' + port + ', as before the cutover (' + when(t1) + ')', t1);
+    if (kind !== 'pending') row('cards', win ? 'checked' : 'unknown', win ? 'the new system reports that every card got its settings' : 'the new system reports its addresses; one address of the source is not among them (a card on DHCP gets its own)', t1);
+    var why = kind === 'look' ? 'it answered on ' + addr + ' before the cutover and does not answer now' : kind === 'pending' ? 'nothing has said yet that its system is up' : '';
+    var c = { state: kind, why: why || undefined, since: iso(kind === 'checked' ? t1 : t0), rows: rows };
+    if (kind === 'look') c.told = 'look';
+    return c;
+  };
   W.job = function (src, o) {
     var id = this.id('j'), t0 = this.now - (o.ageMin || 300) * 60000;
     var j = {
       id: id, name: o.name || src.name, source_node: src.id, destination: o.dest || 'HCI Bangkok', path: o.path || 'auto', interval_min: o.interval != null ? o.interval : 30,
-      keep_mac: !!o.keepMac, freeze: o.freeze !== false, shutdown_source: o.after ? o.after === 'shutdown' : !!o.shutdown, source_after: o.after || (o.shutdown ? 'shutdown' : ''), start_destination: o.start !== false, limit_mbps: o.limit || 0, no_compress: false, keep_agent: !!o.keepAgent,
+      keep_mac: !!o.keepMac, freeze: o.freeze !== false && canPauseSrc(src), shutdown_source: o.after ? o.after === 'shutdown' : !!o.shutdown, source_after: o.after || (o.shutdown ? 'shutdown' : ''), start_destination: o.start !== false, limit_mbps: o.limit || 0, no_compress: false, keep_agent: !!o.keepAgent,
       queued_at: o.queuedBehind ? iso(this.now - 4 * 60000) : undefined, queued_behind: o.queuedBehind || undefined,
       state: o.state, detail: o.detail || '', spec: this.spec(src, o.name || src.name, !!o.keepMac), receiver: '', passes: [], next_sync: ZERO, log: [], created: iso(t0)
     };
@@ -585,6 +616,12 @@
       if (o.state === 'cutover') this.jobLog(j, this.now - (o.runningMin || 2) * 60000, 'CUTOVER started: final pass (quiesce source: ' + j.freeze + ')');
     }
     if (o.heard) j.heard = { source_at: iso(this.now - o.heard * 60000), text: 'no progress for a minute; the source was last heard ' + o.heard + ' min ago', session_over: false };
+    if (o.roles) {
+      // As the manager: what the machine was found to be (roles.go).
+      j.guest_roles = { at: iso(t0), from: src.machine.platform === 'windows' || src.machine.platform === 'linux' ? 'source' : 'copied-disks', roles: o.roles };
+      // An agent reports them with its machine (inventory), where the cutover dialog reads the services to offer.
+      if (j.guest_roles.from === 'source') src.machine.roles = o.roles;
+    }
     if (o.unreadable) {
       j.unreadable = { bytes: o.unreadable * 1048576, at: iso(this.now - 40 * 60000), final: false, detail: o.unreadable + ' MiB of the source could not be read (disk 1 at 128849018880): the cutover is refused unless someone accepts zeros there', accepted: false };
       this.jobLog(j, this.now - 40 * 60000, j.unreadable.detail);
@@ -606,6 +643,8 @@
       else if (j.tools === 'waiting') j.tools_since = iso(this.now - (o.doneMin || 600) * 60000 + 60000);
       // The last final pass (one cutover and its automatic retries).
       if (!this.isManual(j)) j.final_id = 'fin-' + id.slice(-6) + '-1';
+      // The check after the cutover, as the manager records it.
+      j.check = this.demoCheck(j, o, this.now - (o.doneMin || 600) * 60000);
       this.cleanupDone(j, src, o);
     }
     if (o.log) o.log.forEach(function (l) { self.jobLog(j, self.now - 60000, l); });
@@ -718,7 +757,7 @@
         t = span(t, 'source', n, 'source.snapshot', 9000 + r() * 5000, 'temporary snapshot taken', { startMsg: 'taking a temporary snapshot', f: { snapshot: 'hcimig-' + j.id, quiesce: !!(p.final && j.freeze), cbt: false } });
         ev(t + 200, 'source', n, 'api.vsphere', '', 'debug', 'CreateSnapshot_Task → success', { dur: 8400, f: { method: 'CreateSnapshot_Task' } });
       } else if (win) {
-        t = span(t, 'source', n, 'source.vss', 4000 + r() * 6000, 'shadow copies created', { startMsg: 'creating VSS shadow copies', f: { volumes: disks.length > 1 ? 'C:, D:' : 'C:', writers: 'none (crash-consistent)' } });
+        t = span(t, 'source', n, 'source.vss', 4000 + r() * 6000, 'one shadow copy set of all volumes, taken at one moment with the applications\' writers', { startMsg: 'making one shadow copy set of all volumes', f: { shadow: { mode: 'writers', volumes: disks.length > 1 ? ['C:', 'D:'] : ['C:'], writers: ['System Writer', 'Registry Writer', 'SqlServerWriter'] } } });
       } else if (p.final && j.freeze && plat === 'linux') {
         t = span(t, 'source', n, 'source.freeze', 800, 'filesystems frozen', { startMsg: 'sync, then freezing filesystems', f: { mounts: '/, /boot', auto_thaw_min: 60 } });
       } else {
@@ -898,6 +937,7 @@
     this.hciFailedRecord();
     var a = this.agent.bind(this), J = this.job.bind(this);
     J(a('erp-db01', 'Windows Server 2019 Standard', 'windows', 'uefi', 8, 32, [80, 200], { older: true }), { state: 'synced', interval: 30, shutdown: true, keepMac: true, ageMin: 400,
+      roles: [{ kind: 'sql-server', name: 'MSSQLSERVER', evidence: 'service MSSQLSERVER (the default instance)', stop: ['SQLSERVERAGENT', 'MSSQLSERVER'] }],
       passX: { 0: { unused: 61, unused_read: 1.2 }, 1: { written_during: 0.3 } }, passes: [[212, 190, 5040], [92, 1.6, 480], [28, 1.2, 420]] });
     J(a('web01', 'Ubuntu 24.04.1 LTS', 'vmware', 'bios', 4, 8, [80, 200]), { state: 'syncing', progressPct: 42, runningMin: 50, ageMin: 70, heard: 2 });
     J(a('fin-hv', 'Windows Server 2019 Standard', 'hyperv', 'uefi', 4, 16, [100, 60], { vm: '5f1c2a90-6b1e-4c1a-9d10-0a1b2c3d4e01' }), { state: 'synced', interval: 60, ageMin: 600,
@@ -915,7 +955,7 @@
     J(a('legacy-2008', 'Windows Server 2008 R2 Enterprise', 'windows', 'bios', 2, 8, [60], { offlineMin: 2800 }), { state: 'done', dest: 'manual', ageMin: 5000, doneMin: 2900, removal: 'unreachable', guest: 'removed',
       passes: [[4900, 41, 2600], [3000, 0.8, 200], [2905, 0.3, 140, true]] });
     J(a('intranet', 'Ubuntu 20.04.6 LTS', 'linux', 'bios', 2, 4, [40], { offlineMin: 6990 }), { state: 'done', ageMin: 9000, doneMin: 7000, shutdown: true, removal: 'removed', passes: [[8800, 22, 900], [7010, 0.2, 60, true]] });
-    J(a('old-crm', 'Rocky Linux 8.9 (Green Obsidian)', 'linux', 'bios', 2, 8, [60]), { state: 'done', ageMin: 4000, doneMin: 1500, keepAgent: true, passes: [[3900, 30, 1200], [1505, 0.2, 80, true]] });
+    J(a('old-crm', 'Rocky Linux 8.9 (Green Obsidian)', 'linux', 'bios', 2, 8, [60]), { state: 'done', ageMin: 4000, doneMin: 1500, keepAgent: true, check: 'look', passes: [[3900, 30, 1200], [1505, 0.2, 80, true]] });
     J(a('pay-gw', 'Debian GNU/Linux 11 (bullseye)', 'linux', 'bios', 2, 4, [30]), { state: 'done', ageMin: 4000, doneMin: 1400, guest: 'nothing', tools: 'waiting', passes: [[3900, 12, 600], [1405, 0.1, 60, true]] });
     J(a('hr-old', 'Windows Server 2016 Standard', 'windows', 'bios', 4, 8, [80]), { state: 'done', ageMin: 4000, doneMin: 1300, removal: 'partial', guest: 'partial', passes: [[3900, 40, 1900], [1305, 0.4, 120, true]] });
     J(a('mail-old', 'Ubuntu 18.04.6 LTS', 'linux', 'bios', 2, 4, [40]), { state: 'done', ageMin: 400, doneMin: 2, removal: 'removing', passes: [[390, 20, 900], [3, 0.1, 50, true]] });
@@ -1228,7 +1268,7 @@
       host_pace: this.options.copies_per_host ? [] : (this.hostPace || [
         { host: 'esx-bkk-01', at_once: 2, running: 2, trying: false, mb_s: 96, last: { kind: 'kept', n: 2, tried: 2, mb_s: 96, before_mb_s: 52, slower: 1.1, at: iso(this.now - 25 * 60000) } },
         { host: 'esx-bkk-02', at_once: 1, running: 1, trying: false, mb_s: 47, last: { kind: 'back', n: 1, tried: 2, mb_s: 18, before_mb_s: 47, slower: 3.4, at: iso(this.now - 50 * 60000) }, next_try: iso(this.now + 40 * 60000) }]),
-      options: { change_record: this.recordModes(), collector_auto_update: this.options.collector_auto_update, agent_auto_update: this.options.agent_auto_update, version: W.VERSION, skip_unused: this.options.skip_unused, track_changes: this.options.track_changes, guest_tools: this.options.guest_tools, restore_ip: this.options.restore_ip, copies_per_host: this.options.copies_per_host, copies_per_host_max: 4, keep_signins: this.options.keep_signins, signins_kept: this.options.keep_signins && this.auth.persistent, persistent: this.auth.persistent }
+      options: Object.assign(this.checkOptions(), { change_record: this.recordModes(), collector_auto_update: this.options.collector_auto_update, agent_auto_update: this.options.agent_auto_update, version: W.VERSION, skip_unused: this.options.skip_unused, track_changes: this.options.track_changes, guest_tools: this.options.guest_tools, restore_ip: this.options.restore_ip, address_check: this.options.address_check, copies_per_host: this.options.copies_per_host, copies_per_host_max: 4, keep_signins: this.options.keep_signins, signins_kept: this.options.keep_signins && this.auth.persistent, persistent: this.auth.persistent })
     });
   };
   // A connection as /api/state shows it: its collector with the builds.
@@ -1248,6 +1288,128 @@
     { id: 'image', support: 'tested', agentless: false }, { id: 'vmware', support: 'tested', agentless: true },
     { id: 'hyperv', support: 'tested', agentless: true }, { id: 'nutanix', support: 'tested', agentless: true }];
   function fail(msg, status, code) { var e = new Error(msg); e.status = status || 400; if (code) e.code = code; return e; }
+  // Notifications and cutover hooks (notify.go, hooks.go): the manager's
+  // answers in the same shape. The demo calls nothing and sends nothing.
+  var TELL_CATS = ['problem', 'offline', 'platform', 'cutover-done', 'wave-done'], HOOK_POINTS = ['before-cutover', 'before-start', 'after-cutover'];
+  function maskWhere(u) {
+    var m = /^https:\/\/([^/?#]+)([^?#]*)/.exec(u), tail = m ? m[2].replace(/\/$/, '') : '';
+    return m ? 'https://' + m[1] + (tail.length > 1 ? '/…' + tail.slice(-4) : '') : u;
+  }
+  W.tell = function () {
+    return this.tellState || (this.tellState = { seq: 2, settings: { gather_seconds: 0, per_hour: 0, offline_minutes: 0 }, hooks: { global: {}, waves: {}, machines: {} },
+      dests: [{ id: 'nd1', name: 'ops chat', kind: 'webhook', off: false, events: [], created: iso(Date.now() - 86400e3), by: 'admin', has_secret: true, where: 'https:' + '//chat.demo.invalid/…k3Qz', fingerprint: '', address_kept: true,
+        last: { at: iso(Date.now() - 3600e3), ok: true, kind: 'cutover.done', error: '' }, sent_last_hour: 1, held_back: 0 }] });
+  };
+  W.tellView = function () {
+    var T = this.tell(), s = T.settings;
+    return JSON.parse(JSON.stringify({ destinations: T.dests, settings: { gather_seconds: s.gather_seconds || 30, per_hour: s.per_hour || 30, offline_minutes: s.offline_minutes || 10, defaults: { gather_seconds: 30, per_hour: 30, offline_minutes: 10 } },
+      categories: TELL_CATS, signins_kept: this.options.keep_signins !== false }));
+  };
+  W.hooksView = function (job) {
+    var H = this.tell().hooks, self = this, j = job && this.jobs[job];
+    var lv = function (set, extra) { var o = extra || {}; HOOK_POINTS.forEach(function (p) { o[p] = set[p] || null; }); return o; };
+    var out = { global: lv(H.global), waves: {}, machines: {}, points: HOOK_POINTS, limits: { gate_default_seconds: 30, after_default_seconds: 10, max_seconds: 120 }, signins_kept: this.options.keep_signins !== false };
+    Object.keys(H.waves).forEach(function (w) { out.waves[w] = lv(H.waves[w]); });
+    Object.keys(H.machines).forEach(function (id) { out.machines[id] = lv(H.machines[id], { name: (self.jobs[id] || {}).name || id }); });
+    if (j) {
+      var eff = {};
+      HOOK_POINTS.forEach(function (p) {
+        var m = (H.machines[j.id] || {})[p], w = j.wave ? (H.waves[j.wave] || {})[p] : null, h = m || w || H.global[p], from = m ? 'machine' : w ? 'wave' : 'global';
+        if (h) eff[p] = h.off ? { off: true, from: from } : Object.assign({ from: from }, h);
+      });
+      out.job = j.id; out.wave = j.wave || ''; out.effective = eff;
+    }
+    return JSON.parse(JSON.stringify(out));
+  };
+  W.hookLevel = function (scope, name, make) {
+    var H = this.tell().hooks;
+    if (scope === 'global') return H.global;
+    if (scope === 'wave') { if (!this.waves || !this.waves[name]) throw fail('there is no wave called "' + name + '"'); return H.waves[name] || (make ? (H.waves[name] = {}) : {}); }
+    if (scope === 'machine') { if (!this.jobs[name]) throw fail('no such job'); return H.machines[name] || (make ? (H.machines[name] = {}) : {}); }
+    throw fail('scope: global, wave or machine');
+  };
+  W.tellHandle = function (p, q, method, body) {
+    var T = this.tell(), m, who = (this.session && this.session.name) || 'admin';
+    body = body || {};
+    if (p === '/api/notifications' && method === 'GET') return this.tellView();
+    if (p === '/api/notifications' && method === 'POST') {
+      var st = body.settings, d = body.destination;
+      if (st) ['gather_seconds', 'per_hour', 'offline_minutes'].forEach(function (k) { if (typeof st[k] === 'number') { if (st[k] < 0) throw fail(k + ': 0 (the default) or more'); T.settings[k] = st[k]; } });
+      if (d) {
+        var cur = d.id ? T.dests.filter(function (x) { return x.id === d.id; })[0] : null, fresh = !cur;
+        if (d.id && !cur) throw fail('there is no such destination', 404);
+        if (fresh) {
+          if (d.kind !== 'webhook' && d.kind !== 'email') throw fail('kind: webhook or email');
+          cur = { id: 'nd' + (T.seq++), name: '', kind: d.kind, off: false, events: [], created: iso(Date.now()), by: who, has_secret: false, fingerprint: '', last: null, sent_last_hour: 0, held_back: 0 };
+          if (d.kind === 'webhook') Object.assign(cur, { where: '', address_kept: false }); else Object.assign(cur, { host: '', port: 587, tls: 'starttls', user: '', from: '', to: [] });
+        } else cur = Object.assign({}, cur);
+        if (typeof d.name === 'string') cur.name = d.name.trim();
+        if (!cur.name) throw fail('a destination needs a name');
+        if (typeof d.off === 'boolean') cur.off = d.off;
+        if (d.events) { if (d.events.some(function (c) { return TELL_CATS.indexOf(c) < 0; })) throw fail('events: any of ' + TELL_CATS.join(', ')); cur.events = d.events.slice(); }
+        if (typeof d.fingerprint === 'string') { var fp = d.fingerprint.replace(/[:\s]/g, '').toLowerCase(); if (fp && !/^[0-9a-f]{64}$/.test(fp)) throw fail('the fingerprint is the SHA-256 of the certificate: 64 hex digits'); cur.fingerprint = fp; }
+        if (cur.kind === 'webhook') {
+          if (d.url) { if (!/^https:\/\/[^/@\s]+(\/\S*)?$/.test(d.url)) throw fail('the address must start with https://'); cur.where = maskWhere(d.url); cur.address_kept = true; }
+          if (!cur.where) throw fail('a webhook needs its address (https://...)');
+          if (typeof d.secret === 'string') cur.has_secret = !!d.secret;
+        } else {
+          ['host', 'tls', 'user', 'from'].forEach(function (k) { if (typeof d[k] === 'string') cur[k] = d[k].trim(); });
+          if (d.port) cur.port = d.port;
+          if (d.to) cur.to = d.to.slice();
+          if (typeof d.password === 'string') cur.has_secret = !!d.password;
+          if (!cur.host) throw fail('an email destination needs its SMTP relay (host)');
+          if (!/^[^@\s]+@[^@\s]+$/.test(cur.from.replace(/^.*<|>$/g, ''))) throw fail('from: an email address');
+          if (!cur.to.length) throw fail('to: at least one address');
+          if (cur.tls === 'none' && cur.user && cur.has_secret) throw fail('a password is not sent over a connection that is not encrypted: choose STARTTLS or TLS, or leave user and password empty');
+        }
+        if (fresh) T.dests.push(cur); else T.dests[T.dests.map(function (x) { return x.id; }).indexOf(cur.id)] = cur;
+      }
+      this.changed();
+      return this.tellView();
+    }
+    if ((m = /^\/api\/notifications\/([^/]+)(\/test)?$/.exec(p))) {
+      var id = decodeURIComponent(m[1]), one = T.dests.filter(function (x) { return x.id === id; })[0];
+      if (!one) throw fail('there is no such destination', 404);
+      if (m[2] && method === 'POST') { one.last = { at: iso(Date.now()), ok: true, kind: 'test', error: '' }; return Object.assign({}, one.last); }
+      if (!m[2] && method === 'DELETE') { T.dests = T.dests.filter(function (x) { return x.id !== id; }); this.changed(); return this.tellView(); }
+    }
+    if (p === '/api/hooks' && method === 'GET') return this.hooksView(q.job);
+    if (p === '/api/hooks' && method === 'POST') {
+      if (HOOK_POINTS.indexOf(body.point) < 0) throw fail('point: one of ' + HOOK_POINTS.join(', '));
+      var name = body.scope === 'global' ? '' : body.name, old = this.hookLevel(body.scope, name, false)[body.point], h;
+      if (body.off) {
+        if (body.scope === 'global') throw fail('"none here" is for a wave or a machine: remove the manager\'s own hook instead');
+        h = { off: true, set: iso(Date.now()), by: who };
+      } else {
+        h = old && !old.off ? Object.assign({}, old) : { where: '', fingerprint: '', timeout_seconds: 0, on_silent: '', has_secret: false, address_kept: false };
+        if (body.url) { if (!/^https:\/\/[^/@\s]+(\/\S*)?$/.test(body.url)) throw fail('the address must start with https://'); h.where = maskWhere(body.url); h.address_kept = true; }
+        if (!h.where) throw fail('a hook needs its address (https://...)');
+        if (typeof body.fingerprint === 'string') h.fingerprint = body.fingerprint.replace(/[:\s]/g, '').toLowerCase();
+        if (typeof body.timeout_seconds === 'number') { if (body.timeout_seconds < 0 || body.timeout_seconds > 120) throw fail('timeout_seconds: 1 to 120'); h.timeout_seconds = body.timeout_seconds; }
+        if (!h.timeout_seconds) h.timeout_seconds = body.point === 'after-cutover' ? 10 : 30;
+        if (typeof body.on_silent === 'string') { if (body.on_silent === 'go' && body.point === 'after-cutover') throw fail('on_silent is for the two gates: nothing waits for the hook after the cutover'); h.on_silent = body.on_silent === 'go' ? 'go' : 'stop'; }
+        if (body.point === 'after-cutover') h.on_silent = ''; else if (!h.on_silent) h.on_silent = 'stop';
+        if (typeof body.secret === 'string') h.has_secret = !!body.secret;
+        h.set = iso(Date.now()); h.by = who;
+      }
+      this.hookLevel(body.scope, name, true)[body.point] = h;
+      this.changed();
+      return this.hooksView('');
+    }
+    if (p === '/api/hooks' && method === 'DELETE') {
+      var lv = this.hookLevel(q.scope, q.scope === 'global' ? '' : q.name, false);
+      if (!lv[q.point]) throw fail('there is no such hook', 404);
+      delete lv[q.point];
+      this.changed();
+      return this.hooksView('');
+    }
+    if (p === '/api/hooks/test' && method === 'POST') {
+      var th = this.hookLevel(body.scope, body.scope === 'global' ? '' : body.name, false)[body.point];
+      if (!th || th.off) throw fail('there is no such hook', 404);
+      return { ok: true, status: 200, answer: '', error: '', took_ms: 42, where: th.where, delivery: 'demo' };
+    }
+    throw fail('GET, POST or DELETE', 405);
+  };
   // GET /api/wan: the settings, the one firewall rule, who connected, the join codes.
   W.wanView = function () {
     var w = this.wan, self = this, hp = String(w.public_address || '').split(':');
@@ -1314,6 +1476,7 @@
       var ic = { id: 'ic' + valid, expires: iso(Date.now() + life * 3600e3), valid: valid, valid_choices: ['24h', '7d', '30d'], uses: 0, account: '' };
       return Object.assign({ manager_url: u, iso: base + '/dl/site.iso', install_code: ic, hyperv_code: { id: 'hvc1', expires: iso(Date.now() + 24 * 3600e3) } }, demoCommands(base, u, 'DEMO-CODE-' + valid.toUpperCase(), false));
     }
+    if (/^\/api\/(notifications|hooks)(\/|$)/.test(p)) return this.tellHandle(p, q, method, body);
     if (p === '/api/report-settings') {
       var rs = this.reportSettings || (this.reportSettings = { customer: '', logo: '' });
       if (method === 'POST') {
@@ -1330,6 +1493,12 @@
       if (method === 'POST' && typeof body.track_changes === 'boolean') { this.options.track_changes = body.track_changes; this.changed(); }
       if (method === 'POST' && typeof body.guest_tools === 'boolean') { this.options.guest_tools = body.guest_tools; this.changed(); }
       if (method === 'POST' && typeof body.restore_ip === 'boolean') { this.options.restore_ip = body.restore_ip; this.changed(); }
+      if (method === 'POST' && typeof body.address_check === 'boolean') { this.options.address_check = body.address_check; this.changed(); }
+      if (method === 'POST' && typeof body.answer_look === 'boolean') { this.options.answer_look = body.answer_look; this.changed(); }
+      if (method === 'POST' && typeof body.check_tell_minutes === 'number') {
+        if (body.check_tell_minutes < 0 || body.check_tell_minutes > 1440) throw fail('check_tell_minutes: 0 (the manager finds it) to 1440');
+        this.options.check_tell_minutes = body.check_tell_minutes; this.changed();
+      }
       if (method === 'POST' && typeof body.copies_per_host === 'number') { this.options.copies_per_host = body.copies_per_host; this.changed(); }
       if (method === 'POST' && body.change_record) {
         var cr = this.options.change_record = Object.assign({}, this.options.change_record);
@@ -1340,7 +1509,7 @@
         });
         this.changed();
       }
-      if (p === '/api/options') return Object.assign({ change_record: this.recordModes() }, { collector_auto_update: this.options.collector_auto_update, agent_auto_update: this.options.agent_auto_update, version: W.VERSION, skip_unused: this.options.skip_unused, track_changes: this.options.track_changes, guest_tools: this.options.guest_tools, restore_ip: this.options.restore_ip, copies_per_host: this.options.copies_per_host, copies_per_host_max: 4, keep_signins: this.options.keep_signins, signins_kept: this.options.keep_signins && this.auth.persistent, persistent: this.auth.persistent });
+      if (p === '/api/options') return Object.assign({ change_record: this.recordModes() }, this.checkOptions(), { collector_auto_update: this.options.collector_auto_update, agent_auto_update: this.options.agent_auto_update, version: W.VERSION, skip_unused: this.options.skip_unused, track_changes: this.options.track_changes, guest_tools: this.options.guest_tools, restore_ip: this.options.restore_ip, address_check: this.options.address_check, copies_per_host: this.options.copies_per_host, copies_per_host_max: 4, keep_signins: this.options.keep_signins, signins_kept: this.options.keep_signins && this.auth.persistent, persistent: this.auth.persistent });
     }
     if ((m = /^\/api\/connections\/([^/]+)\/collector\/update$/.exec(p)) && method === 'POST') {
       var uc = this.conns[decodeURIComponent(m[1])];
@@ -1620,11 +1789,21 @@
     // Software RAID as plain disks (the default where the reader offers it).
     var plan = n.machine.plain && (n.machine.plain.changes || []).length && !b.raid_as_is ? n.machine.plain : null;
     var from = plan ? plan.disks : n.machine.disks;
-    if (b.disks && b.disks.length && !from.some(function (d) { return b.disks.indexOf(d.name) >= 0; })) throw fail('none of the selected disks exist on the source');
+    if (b.disks && b.disks.length) {
+      // As the manager (disksleft.go, chosenDisksExist): every disk asked for must be there; the refusal names them.
+      var have = from.map(function (d) { return String(d.name).toLowerCase(); });
+      var missing = b.disks.filter(function (w) { return have.indexOf(String(w).toLowerCase()) < 0; });
+      if (missing.length) {
+        var names = from.map(function (d) { return '"' + d.name + '" (' + HC.core.size(d.size) + ')'; });
+        throw fail((missing.length < b.disks.length ? 'a selected disk does not exist on the source' : 'none of the selected disks exist on the source') +
+          ': asked for ' + missing.map(function (w) { return '"' + w + '"'; }).join(', ') + '; the source has ' + (names.join(', ') || 'none') + '. Give the disks by these names');
+      }
+    }
     var j = this.job(n, { state: 'new', name: b.name || n.name, dest: dest, interval: b.interval_min || 0, keepMac: b.keep_mac, freeze: b.freeze, shutdown: b.shutdown_source, after: b.source_after, start: b.start_destination, limit: b.limit_mbps, path: b.path, ageMin: 0, keepAgent: b.keep_agent });
     j.created = iso(Date.now());
     if (this.session && this.session.name) j.account = this.session.name; // the named account that set it up ('' = admin)
     if (b.params) j.params = b.params;
+    if (j.params && j.params.tpm) { if (j.params.tpm === 'on') j.spec.tpm = true; else delete j.spec.tpm; }
     if (b.auto_start && !this.isManual(j)) { j.auto_start = true; j._autoAt = Date.now() + 1500; }
     if (b.raid_as_is) j.raid_as_is = true;
     if (plan) {
@@ -1699,8 +1878,47 @@
     var net = p.network_name || p.network || '';
     return { at: iso(at), storage: tg.datastore || p.storage_name || p.storage || '', networks: ((j.spec || {}).nics || []).map(function (n, i) { return (!tg.pool && tg.cards && tg.cards[i] && tg.cards[i].network) || net; }) };
   };
+  // As the manager (roles.go): what the machine was found to be, for the
+  // Cut over dialog, and what holds the cutover of a domain controller.
+  var ROLE_LABEL = { 'domain-controller': 'domain controller', exchange: 'Exchange server', 'failover-cluster': 'Windows failover cluster node', postgresql: 'PostgreSQL', mysql: 'MySQL / MariaDB', oracle: 'Oracle Database', mongodb: 'MongoDB' };
+  var DC_WHY = 'this machine is a domain controller, and as set up its source keeps running on the network until after the final copy: the new VM would start with a state the other domain controllers have moved past (USN rollback). Choose that the source is shut down, or taken off the network, at the cutover where its platform does that before the final copy, or confirm that you want to go on as it is (accept-role domain-controller)';
+  W.roleLabel = function (r) { return r.kind === 'sql-server' ? (r.name === 'MSSQLSERVER' ? 'SQL Server (default instance)' : 'SQL Server (instance ' + r.name + ')') : ROLE_LABEL[r.kind] || r.kind; };
+  W.isDC = function (j) { return ((j.guest_roles || {}).roles || []).some(function (r) { return r.kind === 'domain-controller'; }); };
+  W.dcOffFirst = function (j, after) {
+    var src = this.nodes[j.source_node];
+    return HC.core.shutdownFirst(j, src, after) || HC.core.disconnectFirst(j, src, after);
+  };
+  W.dcHold = function (j) {
+    var src = this.nodes[j.source_node], m = (src && src.machine) || {};
+    if (!this.isDC(j) || j.role_ack || m.boot_image || this.dcOffFirst(j, HC.core.sourceAfter(j))) return '';
+    return DC_WHY;
+  };
+  // As the manager (shadowlive.go): the last copy of a Windows machine read
+  // volumes without a shadow copy.
+  W.liveHoldOf = function (j) {
+    var l = j.shadow_live, src = this.nodes[j.source_node], m = (src && src.machine) || {};
+    if (!l || m.boot_image) return null;
+    var h = { holds: !l.accepted_at, why: 'the last copy of this machine read ' + (l.volumes || []).join('; ') + ' while Windows was running, without a shadow copy. Make another copy that reads them from a shadow copy, migrate the machine powered off from the boot image, or confirm that you want to go on as it is (accept-live yes)', volumes: l.volumes || [], at: l.at, accepted: !!l.accepted_at };
+    if (l.accepted_at) { h.accepted_at = l.accepted_at; h.accepted_by = l.accepted_by || 'admin'; }
+    return h;
+  };
+  W.cutoverHold = function (j) { var h = this.liveHoldOf(j); return this.dcHold(j) || (h && h.holds ? h.why : ''); };
+  W.cutoverRoles = function (j) {
+    var self = this, src = this.nodes[j.source_node], m = (src && src.machine) || {}, hold;
+    var roles = ((j.guest_roles || {}).roles || []).map(function (r) {
+      var c = { kind: r.kind, label: self.roleLabel(r), evidence: r.evidence, note: self.roleLabel(r) + ' (' + r.evidence + ')' };
+      if (r.name) c.name = r.name;
+      if (r.stop && r.stop.length) c.stop = r.stop;
+      if (r.kind === 'domain-controller' && !m.boot_image) {
+        hold = { kind: r.kind, holds: !!self.dcHold(j), why: DC_WHY, safe_after: ['shutdown', 'disconnect'].filter(function (a) { return self.dcOffFirst(j, a); }), accepted: !!j.role_ack };
+        if (j.role_ack) hold.accepted_at = j.role_ack.at;
+      }
+      return c;
+    });
+    return { roles: roles, hold: hold };
+  };
   W.cutoverCheck = function (j) {
-    var lp = j.passes.filter(function (p) { return p.ok; }).pop(), r = this.recordOf(j), notNow = '';
+    var lp = j.passes.filter(function (p) { return p.ok; }).pop(), r = this.recordOf(j), notNow = '', cr = this.cutoverRoles(j);
     if (j.state === 'done' || j.state === 'cutover') notNow = 'the cutover has started or is over';
     else if (j.state === 'syncing') notNow = 'a copy is running';
     else if (j.state !== 'synced' && j.state !== 'ready') notNow = 'the machine is not copied and ready (' + j.state + ')';
@@ -1711,7 +1929,8 @@
     var scpAsked = !!(j.target && j.target.pool && !(j.scp && j.scp.state === 'done')), scpNo = scpAsked && j.scp_refuse ? j.scp_refuse : '';
     if (scpNo && !notNow) notNow = 'SCP would not take the new VM: ' + scpNo;
     return { job: j.id, can: !notNow, not_now: notNow, scp_asked: scpAsked || undefined, scp: scpNo || undefined, steps: notNow ? [] : (cmp ? ['compare', 'final'] : ['final']), forecast: fc, short_cutover: this.shortCutover(j),
-      record: { mode: r.mode, from: (j.params || {}).change_record ? 'job' : 'default', proven: false, kind: r.kind, note: '' }, record_wrong: j.record_wrong || null, unreadable: j.unreadable || null };
+      record: { mode: r.mode, from: (j.params || {}).change_record ? 'job' : 'default', proven: false, kind: r.kind, note: '' }, record_wrong: j.record_wrong || null, unreadable: j.unreadable || null,
+      roles: cr.roles, role_hold: cr.hold, live_hold: this.liveHoldOf(j) || undefined };
   };
   W.action = function (id, action, arg) {
     var j = this.jobs[id], self = this;
@@ -1732,7 +1951,7 @@
     }
     var lp = j.passes[j.passes.length - 1];
     // Any operator action cancels a pending automatic retry.
-    if (j.retry_at && action !== 'cutover-at' && action !== 'virtio' && action !== 'source-after') {
+    if (j.retry_at && action !== 'cutover-at' && action !== 'virtio' && action !== 'source-after' && action !== 'accept-role' && action !== 'accept-live') {
       delete j.retry_at; delete j.retry_no; delete j.retry_max;
       if (j.state === 'failed') j.detail = 'the connection was lost; automatic retries were stopped (blocks already copied are kept)';
       this.jobLog(j, Date.now(), 'automatic retries cancelled by an operator action (' + action + ')');
@@ -1752,6 +1971,28 @@
         if (!j.unreadable) throw fail('no part of this source was left unread');
         j.unreadable.accepted = arg === 'yes'; j.unreadable.accepted_at = j.unreadable.accepted ? iso(Date.now()) : undefined;
         this.jobLog(j, Date.now(), j.unreadable.accepted ? 'a person accepted zeros where the source could not be read: the next final pass goes on' : 'zeros no longer accepted: a cutover is refused while parts cannot be read');
+        break;
+      case 'accept-role':
+        // As the manager: a person's word to cut over a domain controller as it is.
+        if (j.state === 'cutover' || j.state === 'done') throw fail('the cutover has started or is over');
+        if (arg === 'domain-controller') {
+          if (!this.isDC(j)) throw fail('this machine was not found to be a domain controller: there is nothing to confirm');
+          j.role_ack = { kind: arg, at: iso(Date.now()) };
+          this.jobLog(j, Date.now(), 'a person chose to cut over this domain controller although its source is not shut down or taken off the network before the final copy: theirs to have checked that it is the only domain controller of its domain, or that it no longer replicates');
+        } else if (arg === 'off' || arg === 'no') {
+          if (j.role_ack) this.jobLog(j, Date.now(), 'the word to cut over this domain controller as it is was taken back');
+          delete j.role_ack;
+        } else throw fail('arg: "domain-controller" (go on with this domain controller as it is) or "off"');
+        break;
+      case 'accept-live':
+        if (j.state === 'cutover' || j.state === 'done') throw fail('the cutover has started or is over');
+        if (arg === 'yes') {
+          if (!j.shadow_live) throw fail('the last copy of this machine read every volume from a shadow copy: there is nothing to confirm');
+          j.shadow_live.accepted_at = iso(Date.now()); j.shadow_live.accepted_by = 'admin';
+          this.jobLog(j, Date.now(), 'a person chose to cut over this machine although its last copy read volumes while Windows was running, without a shadow copy');
+        } else if (arg === 'no' || arg === 'off') {
+          if (j.shadow_live) { delete j.shadow_live.accepted_at; delete j.shadow_live.accepted_by; }
+        } else throw fail('arg: "yes" (go on with the volumes read without a shadow copy) or "no"');
         break;
       case 'claim-keep':
         if (!j.claimed) throw fail('no second machine claims this new VM');
@@ -1780,7 +2021,7 @@
           j.progress = null; delete j._speed; delete j.stopping;
           j.state = j.passes.some(function (x) { return x !== pass && x.ok && !x.final; }) ? 'synced' : 'ready';
           j.detail = pass.final ? 'the cutover was stopped before the guest adaptation: nothing was switched and the source keeps running; blocks already copied are kept'
-            : 'the copy was stopped by the operator; blocks already copied are kept: the next copy reads the source from the start again and sends only what the new VM does not have yet';
+            : 'the copy was stopped by the operator; blocks already copied are kept: the next copy reads again what the source wrote since the last good copy (all of it where the source keeps no record of its writes) and sends only what the new VM does not have yet';
           self.jobLog(j, Date.now(), 'copy stopped by the operator; the source confirmed and released the snapshot it held');
           self.changed();
         }, 1500);
@@ -1818,6 +2059,7 @@
         this.bind(j, r);
         break;
       case 'sync': case 'cutover':
+        if (action === 'cutover' && this.cutoverHold(j)) throw fail(this.cutoverHold(j));
         this.startPass(j, action === 'cutover');
         break;
       case 'settings':
@@ -1829,15 +2071,47 @@
         if ('limit_mbps' in ch && !(ch.limit_mbps >= 0 && ch.limit_mbps <= 100000 && Math.floor(ch.limit_mbps) === ch.limit_mbps)) throw fail('limit_mbps: a whole number of Mbit/s, 0 for no limit');
         if ('keep_mac' in ch && !!ch.keep_mac !== !!j.keep_mac && j.vm && this.isManual(j)) throw fail('keep_mac: the new VM was made by hand with its cards: set their MAC addresses on the platform');
         Object.keys(ch).forEach(function (k) {
-          if (['limit_mbps', 'path', 'freeze', 'start_destination', 'keep_agent', 'keep_mac', 'virtio', 'cpus', 'memory_mb', 'nutanix_pd'].indexOf(k) < 0) throw fail('settings: "' + k + '" cannot be changed here');
+          if (['limit_mbps', 'path', 'freeze', 'start_destination', 'keep_agent', 'keep_mac', 'virtio', 'cpus', 'memory_mb', 'nutanix_pd', 'pause_hold', 'stop_services', 'shadow_set', 'tpm'].indexOf(k) < 0) throw fail('settings: "' + k + '" cannot be changed here');
         });
         if ('virtio' in ch) { j.params = j.params || {}; if (ch.virtio) delete j.params.virtio; else j.params.virtio = 'off'; delete ch.virtio; }
+        // A Linux agent only: the pause kept until the source is off the network (job param).
+        if ('pause_hold' in ch) {
+          var hn = this.nodes[j.source_node];
+          if (ch.pause_hold && (!hn || !hn.machine || hn.machine.platform !== 'linux' || hn.machine.boot_image)) throw fail('pause_hold: only for a Linux machine with the hcimig agent on its own system');
+          j.params = Object.assign({}, j.params); j.params.pause_hold = ch.pause_hold ? 'on' : 'off'; delete ch.pause_hold;
+        }
+        // Asked for where nothing can be paused: not set (as the manager).
+        if (ch.freeze && !canPauseSrc(this.nodes[j.source_node])) delete ch.freeze;
+        // A Windows agent only: services stopped before the final copy, and
+        // the shadow copy set of all volumes (job params).
+        if ('stop_services' in ch) {
+          var wn = this.nodes[j.source_node], names = [], seen = {};
+          (Array.isArray(ch.stop_services) ? ch.stop_services.join(',') : String(ch.stop_services || '')).split(/[\s,;]+/).filter(Boolean).forEach(function (n) {
+            if (!SVC_NAME.test(n)) throw fail('stop_services: "' + n + '" is not a service\'s name: give the name "sc query" shows after SERVICE_NAME');
+            if (!seen[n.toLowerCase()]) { seen[n.toLowerCase()] = 1; names.push(n); }
+          });
+          if (names.length > 20) throw fail('stop_services: at most 20 services');
+          if (names.length && (!wn || !wn.machine || wn.machine.platform !== 'windows' || wn.machine.boot_image)) throw fail('stop_services: only for a Windows machine with the hcimig agent on its own system');
+          j.params = Object.assign({}, j.params); if (names.length) j.params.stop_services = names.join(','); else delete j.params.stop_services; delete ch.stop_services;
+        }
+        if ('shadow_set' in ch) { j.params = Object.assign({}, j.params); if (ch.shadow_set) delete j.params.shadow_set; else j.params.shadow_set = 'off'; delete ch.shadow_set; }
         // A Nutanix VM only: tracking through a protection domain (job param).
         if ('nutanix_pd' in ch) {
           var sn = this.nodes[j.source_node];
           if (!sn || !sn.machine || sn.machine.platform !== 'nutanix') throw fail('nutanix_pd: only for a VM read from a Nutanix AHV cluster');
           if (['auto', 'existing', 'off'].indexOf(ch.nutanix_pd) < 0) throw fail('nutanix_pd: auto, existing or off');
           j.params = Object.assign({}, j.params); if (ch.nutanix_pd !== 'auto') j.params.nutanix_pd = ch.nutanix_pd; else delete j.params.nutanix_pd; delete ch.nutanix_pd;
+        }
+        // The new VM's TPM 2.0: until it is made (job param).
+        if ('tpm' in ch) {
+          if (['source', 'on', 'off'].indexOf(ch.tpm) < 0) throw fail('tpm: source, on or off');
+          if (ch.tpm !== ((j.params || {}).tpm || 'source')) {
+            if (j.vm) throw fail('tpm: the new VM is already made: turn its TPM on or off on the platform (Sangfor HCI: Enable TPM 2.0, with the VM powered off), or make the new VM again (Change where it goes)');
+            var tn = this.nodes[j.source_node], tt = ((tn && tn.machine) || {}).tpm;
+            j.params = Object.assign({}, j.params); if (ch.tpm !== 'source') j.params.tpm = ch.tpm; else delete j.params.tpm;
+            if (j.spec) { if (ch.tpm === 'on' || (ch.tpm === 'source' && (tt === '2.0' || tt === '1.2'))) j.spec.tpm = true; else delete j.spec.tpm; }
+          }
+          delete ch.tpm;
         }
         // The size: until the new VM is made.
         ['cpus', 'memory_mb'].forEach(function (k) {
@@ -1849,6 +2123,8 @@
         this.jobLog(j, Date.now(), 'settings changed, from the next copy: ' + Object.keys(ch).map(function (k) { return k + ' ' + ch[k]; }).join('; '));
         break;
       case 'test-start':
+        if (arg && arg !== 'isolated') throw fail('arg: empty, or "isolated" (the test VM\'s network cannot reach production: asked for a domain controller)');
+        if (this.isDC(j) && arg !== 'isolated') throw fail('this machine is a domain controller: a test copy of it that reaches the other domain controllers, or their clients, damages the directory. hcimig starts the test VM with its network cards disconnected; the test start is made only on your word that the test VM stays off every network production can reach (test-start with arg isolated)');
         if (j.test) throw fail('this machine has a test VM already (' + j.test.vm.name + '): end that test first');
         if (j.state !== 'synced') throw fail('a test start needs a finished copy and no copy running (the job is ' + j.state + '): run a copy, then try again');
         if (!j.vm) throw fail('this machine has no new VM on a platform');
@@ -1859,6 +2135,24 @@
         if (!j.test) throw fail('this machine has no test VM');
         this.jobLog(j, Date.now(), 'TEST ENDED: the test VM "' + j.test.vm.name + '" was powered off and removed. The new VM and the source were not touched');
         delete j.test;
+        break;
+      case 'go-back':
+        // As the manager (goback.go): the machine's name typed, the new VM
+        // powered off first, then the source the way it was taken off.
+        if (j.state !== 'done') throw fail('there is no finished cutover to go back from');
+        if (!this.nodes[j.source_node]) throw fail('hcimig no longer knows this machine\'s source (it was removed from hcimig): there is nothing it could bring back');
+        if (String(arg || '') !== j.name) throw fail('going back changes production machines: give the machine\'s name (' + j.name + ') as the argument to confirm');
+        var after = j.source_after || (j.shutdown_source ? 'shutdown' : 'keep'), manual = this.isManual(j);
+        var bk = { at: iso(Date.now()), by: (this.session && this.session.name) || 'admin',
+          vm: manual ? 'hcimig does not operate this destination and did not power the new VM off: make sure it is off' : 'the new VM "' + ((j.vm && j.vm.name) || j.name) + '" was powered off through the platform and is kept as it is',
+          source: after === 'keep' ? 'nothing was done to the source at the cutover, so nothing was done to it now' : after === 'shutdown' ? 'the source was told to start again through its reader' : 'the source\'s network cards were told to connect again through its reader',
+          check: j.check ? j.check.state : undefined, why: j.check ? j.check.why : undefined };
+        if (manual) bk.by_hand = true;
+        j.back = bk; delete j.check; delete j.tools; delete j.tools_seen; delete j.tools_since;
+        j.state = 'failed'; j.failed_step = 'cutover.go-back';
+        j.detail = 'went back after the cutover: ' + bk.vm + '. ' + bk.source + '. What was written on the new VM since the cutover is on the new VM only.';
+        if (j.passes && j.passes.length) j.passes[j.passes.length - 1].given_up = true;
+        this.jobLog(j, Date.now(), 'WENT BACK on the order of ' + bk.by + ': ' + j.detail);
         break;
       case 'reimage':
         if (!j.vm || j.state === 'syncing' || j.state === 'cutover' || j.state === 'done') throw fail('the new VM cannot be restarted while the job is ' + j.state);
@@ -1880,6 +2174,7 @@
         if (!arg && j.wave && this.waves && this.waves[j.wave] && this.waveGive) this.waveGive(j, this.waves[j.wave]);
         break;
       case 'cutover-at':
+        if (arg && arg !== 'off' && this.cutoverHold(j)) throw fail(this.cutoverHold(j));
         if (!arg || arg === 'off') { delete j.cutover_plan; delete j.plan_wait; delete j.plan_missed; } else { j.cutover_plan = arg; delete j.plan_wait; delete j.plan_missed; }
         break;
       case 'interval':
@@ -1888,12 +2183,36 @@
         break;
       case 'boot':
         if (!lp || !lp.final) throw fail('no final pass yet');
+        if (j.source_hold && j.source_hold.why === 'address') {
+          // As the manager (addrcheck.go): the cutover waits before the
+          // switch because an address of the source answered.
+          var hw = (j.source_hold.addrs || []).map(function (x) { return x.ip + ' answers from ' + x.mac; }).join('; ');
+          if (arg === 'look') {
+            // In the demo the machine that answered is gone by now.
+            this.jobLog(j, Date.now(), 'the new VM looked again on its network: nobody answers any more; the cutover that waited for this goes on');
+          } else if (arg === 'cards-off') {
+            if (!j.source_hold.cards_off) throw fail('this destination cannot start a VM with its network cards disconnected through hcimig');
+            this.jobLog(j, Date.now(), 'a person started the new VM with its network cards disconnected, because ' + hw + ' on its network. Connect the cards on the platform when that machine is off the network');
+          } else if (!arg) {
+            this.jobLog(j, Date.now(), 'a person started the new VM although ' + hw + ' on its network: theirs to have checked');
+          } else throw fail('start the new VM of a cutover that waits for its address: look, cards-off or nothing, not "' + arg + '"');
+          delete j.source_hold;
+          this.finishCutover(j);
+          break;
+        }
+        if (arg === 'look' || arg === 'cards-off') throw fail('this machine\'s cutover does not wait because of an address that answered');
         if (j.source_hold) { this.jobLog(j, Date.now(), 'a person started the new VM although hcimig could not confirm that the source is off: theirs to have checked'); delete j.source_hold; }
+        if (j.hook_hold) {
+          this.jobLog(j, Date.now(), arg === 'without-hook' ? 'a person started the new VM although the cutover hook before the start had not agreed: theirs to have checked'
+            : 'the cutover hook before the new VM is started (' + j.hook_hold.where + ', set for all machines) agreed: HTTP 200');
+          delete j.hook_hold;
+        }
         this.finishCutover(j);
         break;
       case 'source-off':
         // As the manager: tell the source again, then start the new VM.
         if (!j.source_hold) throw fail('this machine does not wait for its source to go off');
+        if (j.source_hold.why === 'address') throw fail('this machine\'s cutover waits because an address of the source answered on the new VM\'s network: take the machine that answers off the network yourself, then choose Look again and start');
         if (!j.source_hold.again) throw fail('the source cannot be told again from here (it is not reporting, or hcimig was removed from it): shut it down or disconnect it by hand, then start the new VM');
         delete j.source_hold; this.jobLog(j, Date.now(), 'the source is off (its platform said so after 4s); the new VM was started then');
         this.finishCutover(j);
@@ -2018,7 +2337,7 @@
       api: function (path, o) {
         return new Promise(function (res, rej) {
           // The list calls answer as fast as the manager's (a few ms there).
-          setTimeout(function () { try { res(w.handle(path, o || {})); } catch (e) { rej(e); } }, /\/cutover-check$/.test(path) ? 0 : /^\/api\/state(\?|$)/.test(path) ? 60 : /^\/api\/(machines|summary|jobs\/[^/]+$|jobs\/batch\/|connections\/[^/]+\/(tree|vms\?.*page_size|scp)|mappings|waves|archive|audit|me$|accounts|capabilities|connections$|manager\/network|options)/.test(path) && (o || {}).method !== 'POST' || /^\/api\/mappings\/resolve/.test(path) ? 20 : 450);
+          setTimeout(function () { try { res(w.handle(path, o || {})); } catch (e) { rej(e); } }, /\/cutover-check$/.test(path) ? 0 : /^\/api\/state(\?|$)/.test(path) ? 60 : /^\/api\/(machines|summary|jobs\/[^/]+$|jobs\/batch\/|connections\/[^/]+\/(tree|vms\?.*page_size|scp)|mappings|waves|app-groups|archive|audit|me$|accounts|capabilities|connections$|manager\/network|options)/.test(path) && (o || {}).method !== 'POST' || /^\/api\/mappings\/resolve/.test(path) ? 20 : 450);
         });
       },
       subscribe: function (f) {

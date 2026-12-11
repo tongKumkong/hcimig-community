@@ -680,7 +680,7 @@ func (d *Driver) Create(spec *dest.VMSpec) (*dest.VM, error) {
 	cs := scp.ConfigSpec{Name: spec.Name, Description: vmDesc,
 		PoolID: d.pool(), DatastoreID: ds.ID, GroupID: d.p["group"], StoragePolicyID: pol.PolicyID,
 		Cores: dest.CopyCores(spec), MemoryMB: spec.MemoryMB, DiskMB: spec.DiskMB,
-		VirtIO: spec.DiskBus != "ide", UEFI: spec.Firmware == "uefi", CDFirst: true, Cards: cards}
+		VirtIO: spec.DiskBus != "ide", UEFI: spec.Firmware == "uefi", CDFirst: true, Cards: cards, TPM: spec.TPM}
 	if cs.Cores != spec.CPUs {
 		// dest.MinCopyCoresUEFI says why; BootDisk gives the system its own.
 		d.tl.Event(trace.Info, "provision.create", fmt.Sprintf("the new VM gets %d cores while it copies instead of the source's %d: with UEFI firmware and one core the boot image does not start on Sangfor HCI, which runs SCP's VMs. It gets %d at the switch to its own disk",
@@ -729,6 +729,10 @@ func (d *Driver) Create(spec *dest.VMSpec) (*dest.VM, error) {
 		byID = err == nil
 	}
 	if err != nil {
+		if spec.TPM {
+			// An SCP without a virtual TPM may refuse the field: say so.
+			err = fmt.Errorf("%w (the VM was asked with a TPM 2.0, because the source has one or the machine's setting asks for it: an SCP version without a virtual TPM refuses that. Set \"TPM 2.0 on the new VM\" to off for this machine and try again)", err)
+		}
 		return nil, sp.End(err)
 	}
 	if byID {
@@ -753,10 +757,10 @@ func (d *Driver) Create(spec *dest.VMSpec) (*dest.VM, error) {
 		return vm, sp.End(fmt.Errorf("SCP made VM %s but its CD drives do not hold the boot image %s: delete the VM in SCP and try again", srv.Name, im.Name))
 	}
 	if byID {
-		sp.EndMsg(nil, fmt.Sprintf("VM %s made through SCP in resource pool %s (datastore %s), the boot image in its CD drive by id; HCI's tools ISO is not in the VM (SCP keeps only the drive it is given)", srv.Name, d.pool(), ds.Name))
+		sp.EndMsg(nil, fmt.Sprintf("VM %s made through SCP in resource pool %s (datastore %s), the boot image in its CD drive by id; HCI's tools ISO is not in the VM (SCP keeps only the drive it is given)%s", srv.Name, d.pool(), ds.Name, map[bool]string{true: "; with a TPM 2.0"}[cs.TPM]))
 		return vm, nil
 	}
-	sp.EndMsg(nil, fmt.Sprintf("VM %s made through SCP in resource pool %s (datastore %s), the boot image and HCI's tools ISO in its CD drives", srv.Name, d.pool(), ds.Name))
+	sp.EndMsg(nil, fmt.Sprintf("VM %s made through SCP in resource pool %s (datastore %s), the boot image and HCI's tools ISO in its CD drives%s", srv.Name, d.pool(), ds.Name, map[bool]string{true: "; with a TPM 2.0"}[cs.TPM]))
 	return vm, nil
 }
 
@@ -1095,6 +1099,16 @@ func (d *Driver) imageOut(ctx context.Context, vm *dest.VM) error {
 // ReimageDropsTools: Reimage leaves the VM without HCI's tools ISO
 // (dest.ToolsDropper).
 func (d *Driver) ReimageDropsTools() bool { return true }
+
+// Stop powers the VM off (dest.Stopper): a person went back after a
+// cutover. SCP's own power-off, as before a restart from the boot image;
+// the VM and its disks stay as they are.
+func (d *Driver) Stop(vm *dest.VM) error {
+	ctx, cancel := ctxFor(createTimeout)
+	defer cancel()
+	sp := d.tl.Step("power.dest-off", trace.F{"server": vm.ID})
+	return sp.End(d.stop(ctx, vm))
+}
 
 // Reimage restarts the VM from the manager's current boot image
 // (dest.Reimager). SCP replaces the VM's CD drives with the one given, so

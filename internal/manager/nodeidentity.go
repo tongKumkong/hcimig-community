@@ -123,6 +123,137 @@ func (m *Manager) mayReclaim(n *Node, r *RegisterReq, remote string, s *enrolSco
 	return nil
 }
 
+// sameMachineAgain finds the known source an agent installed again belongs
+// to when its install command is not the one that enrolled it (an install
+// code finds only the nodes it enrolled itself). The lab, 2026-12-10: the
+// cutover removed hcimig from a source that was kept, a person went back,
+// and the agent installed again with a fresh command enrolled as a NEW
+// node; the job stayed bound to the old one and could neither copy nor be
+// made again. It is the same source when:
+//
+//   - both carry the same machine identity (inventory.Machine.MachineID:
+//     the hardware UUID and the system's own id), or
+//   - the known one is from an agent too old to report it, hcimig removed
+//     itself from it at a cutover, and the name and a network card's MAC
+//     address are the same (never the name alone).
+//
+// Only a source that is not reporting, in the same account, and never one
+// started from the boot image (findNode knows those by their cards).
+// mayReclaim then checks the network it reports from. m.mu held.
+func (m *Manager) sameMachineAgain(r *RegisterReq, s *enrolScope) *Node {
+	if r.Kind != "agent" || r.Machine == nil || r.Machine.BootImage || s == nil || s.how != "code" {
+		return nil
+	}
+	var best *Node
+	for _, e := range m.Nodes {
+		if e.Kind != "agent" || e.Machine == nil || e.Machine.BootImage || e.online() || e.Account != s.account || e.MigratedFrom != "" {
+			continue
+		}
+		same := false
+		switch {
+		case r.Machine.MachineID != "" && e.Machine.MachineID != "":
+			same = r.Machine.MachineID == e.Machine.MachineID
+		case e.Machine.MachineID == "":
+			same = e.Removal != nil && e.Removal.Job != "" && e.Name == r.Name && sameMACs(e.Machine, r.Machine)
+		}
+		if !same {
+			continue
+		}
+		// One that a migration still waits for first, then the latest seen.
+		if best == nil || (m.Jobs[e.JobID] != nil) && m.Jobs[best.JobID] == nil || (m.Jobs[e.JobID] != nil) == (m.Jobs[best.JobID] != nil) && e.LastSeen.After(best.LastSeen) {
+			best = e
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	how := "the same machine identity (hardware UUID and system id)"
+	if !strings.HasPrefix(best.Machine.MachineID, "dmi=") {
+		how = "the same machine identity (the id Windows gave itself at setup)"
+	}
+	if best.Machine.MachineID == "" {
+		how = "the same name and network card, and hcimig had removed itself from it at a cutover"
+	}
+	text := fmt.Sprintf("the hcimig agent installed again on %q is source %s (%s): it takes that source's place, with its migrations", r.Name, best.ID, how)
+	m.tr.Event(trace.Info, "enroll", text, trace.F{"node_id": best.ID, "node": r.Name})
+	if j := m.jobOfSource(best.ID); j != nil {
+		j.logStep(trace.Info, "enroll", trace.PhOK, text+". The next copy goes on from it", trace.F{"node_id": best.ID})
+	}
+	return best
+}
+
+// sourceAgain: an agent installed again, or a reader of a VM its host
+// started again (it came without its id and secret), was found as a
+// source hcimig knows by its name and network cards, among the nodes its
+// install command enrolled before. Its
+// migration's record says so, as it does the first time (sameMachineAgain):
+// the lab, release 141, saw only "enrolled (id …)" from the second
+// install on, because the same command now finds the node itself. m.mu
+// held.
+func (m *Manager) sourceAgain(n *Node, r *RegisterReq) {
+	if n.Kind != "agent" || r.Machine == nil || r.Machine.BootImage {
+		return
+	}
+	j := m.jobOfSource(n.ID)
+	if j == nil {
+		return
+	}
+	text := fmt.Sprintf("the hcimig agent installed again on %q is this migration's source again (source %s: the same name and network cards, enrolled before by the same install command). The next copy goes on from it", r.Name, n.ID)
+	via := r.Via
+	if via == "" {
+		via = n.Via
+	}
+	if via != "" {
+		// A VM read from outside: nothing is installed in it, and nobody
+		// installed anything now. Its reader was started again by the
+		// host that runs it (the lab, release 143: after the host service
+		// started a reader the manager asked for, the trail said "the
+		// hcimig agent installed again").
+		text = fmt.Sprintf("the reader of %q was started again by %s and is this migration's source again (source %s: the same VM, by its name and network cards). Nothing was installed. The next copy goes on from it", r.Name, via, n.ID)
+	}
+	j.logStep(trace.Info, "enroll", trace.PhOK, text, trace.F{"node_id": n.ID})
+}
+
+// jobOfSource: the job whose source is node id and that is not finished,
+// else nil. m.mu held.
+func (m *Manager) jobOfSource(id string) *Job {
+	for _, j := range m.Jobs {
+		if j.SourceNode == id && j.State != "done" {
+			return j
+		}
+	}
+	return nil
+}
+
+// adoptWentBack is the safety net behind sameMachineAgain: a source that
+// enrolled as a new node is given a migration that went back and whose own
+// source node is gone or no longer reports, when the machine identity
+// recorded at that cutover (Job.SrcMachineID) is the new node's. Never by
+// name. m.mu held.
+func (m *Manager) adoptWentBack(n *Node) {
+	if n.Kind != "agent" || n.Machine == nil || n.Machine.MachineID == "" || n.Machine.BootImage {
+		return
+	}
+	for _, j := range m.Jobs {
+		if j.Back == nil || j.State != "failed" || j.FailedStep != stepGoBack || j.SrcMachineID != n.Machine.MachineID || j.Account != n.Account || j.SourceNode == n.ID {
+			continue
+		}
+		old := m.Nodes[j.SourceNode]
+		if old != nil && old.online() {
+			continue
+		}
+		was := j.SourceNode
+		if old != nil && old.JobID == j.ID {
+			old.JobID = ""
+		}
+		j.SourceNode, n.JobID = n.ID, j.ID
+		j.logStep(trace.Info, "enroll", trace.PhOK, fmt.Sprintf("the hcimig agent installed again on %q has the machine identity this migration's source had at its cutover: it is this migration's source from now on (it was node %s, which no longer reports). The next copy goes on from it", n.Name, was),
+			trace.F{"node_id": n.ID, "was": was})
+		m.save()
+		return
+	}
+}
+
 // nameTaken: a new collector or Hyper-V host may not take the name of one
 // that is still reporting (its connection follows the name), unless the
 // manager made its code for that collector (an update). m.mu held.
@@ -217,7 +348,7 @@ func (m *Manager) resolveClaim(j *Job, recreate bool) error {
 		rcv.JobID = ""
 		rcv.switchedOff()
 	}
-	j.VM, j.Receiver, j.Claimed, j.Passes, j.Made, j.Memo = nil, "", nil, nil, nil, nil // the memo belongs to the deleted disks
+	j.VM, j.Receiver, j.Claimed, j.Passes, j.Made, j.Memo, j.SrcDisks = nil, "", nil, nil, nil, nil, nil // the memo belongs to the deleted disks
 	j.State, j.Detail = "new", ""
 	j.logStep(trace.Info, "bind.claimed", trace.PhOK, "the claimed new VM was deleted; a new one is created", trace.F{"choice": "recreate"})
 	m.save()

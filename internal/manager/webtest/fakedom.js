@@ -21,6 +21,13 @@ class Node {
     if (w && !this.childNodes.length && this.getAttribute && this.getAttribute('id') === 'main') w.pageYOffset = 0;
     return c;
   }
+  insertBefore(n, ref) {
+    if (!ref) return this.appendChild(n);
+    if (n.parentNode) n.parentNode.removeChild(n);
+    const i = this.childNodes.indexOf(ref);
+    if (i < 0) throw new Error('insertBefore: not a child');
+    this.childNodes.splice(i, 0, n); n.parentNode = this; return n;
+  }
   replaceChild(n, old) {
     const i = this.childNodes.indexOf(old);
     if (i < 0) throw new Error('replaceChild: not a child');

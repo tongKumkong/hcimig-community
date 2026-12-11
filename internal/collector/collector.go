@@ -14,6 +14,7 @@ package collector
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -67,7 +68,18 @@ type VMStatus struct {
 	LastError  string    `json:"last_error,omitempty"` // why it last ended, also once it runs again
 	Restarts   int       `json:"restarts"`
 	Since      time.Time `json:"since"`
+	// SignInRefused: the platform refused this reader's user name and
+	// password; the readers of its connection wait (Supervisor.RefusedHold).
+	SignInRefused bool `json:"sign_in_refused,omitempty"`
 }
+
+// RefusedMark is in the last line of a reader that ended because its
+// platform refused the user name and password (wrong, changed, locked,
+// disabled, expired): the platform's own, unmistakable answer, never a
+// server that did not answer or a certificate. The collector then stops
+// trying that sign-in for a while: trying it again and again is what locks
+// an account out.
+const RefusedMark = "SIGN-IN REFUSED"
 
 // Status is what a collector (or a Hyper-V host) sends with each poll.
 type Status struct {
@@ -132,6 +144,7 @@ type Proc interface {
 	Wait() error      // until it ends
 	Stop()            // ask it to end (it cleans up its snapshot first)
 	LastLine() string // last line it printed, for the error report
+	Tail() []string   // its last lines (tailLines, tailBytes at most), for the host's record when it ends unexpectedly
 }
 
 // Starter starts a child; tests replace it.
@@ -152,6 +165,14 @@ type Supervisor struct {
 	// Restart pauses: BackoffMin doubling up to BackoffMax; a child that ran
 	// longer than StableAfter starts again from BackoffMin.
 	BackoffMin, BackoffMax, StableAfter time.Duration
+	// RefusedHold: after a platform refused a connection's sign-in, none of
+	// that connection's readers is started with the same sign-in before this
+	// time has passed, and then only one of them tries. Account lockout
+	// rules count failures within minutes: one try in 15 minutes stays
+	// under the usual ones (the manager's own rule, signInRetry). A reader
+	// that then stays up longer than RefusedProbe ends the hold. HoldPoll:
+	// how often a waiting reader looks whether it may go on.
+	RefusedHold, RefusedProbe, HoldPoll time.Duration
 	// Output receives the children's own output lines (nil: stderr). Their
 	// events reach the manager by themselves; these lines are for the
 	// collector's console only.
@@ -162,6 +183,112 @@ type Supervisor struct {
 	running int // last count announced
 	ending  int // readers told to stop (Detach) whose process has not ended yet
 	seen    []Attach
+	signIns map[string]*signIn // by connection
+}
+
+// signIn is what the collector knows of one connection's sign-in. Readers
+// of one connection share a user name and password, so they are not all
+// started with a sign-in nobody has seen work: one reader goes first, the
+// others follow once it stayed up (the platform took the sign-in). When the
+// platform refuses it, nobody tries it again before until, and then again
+// only one. (Before: every reader started again and again by itself, 5 s
+// doubling to 5 min, each start a failed sign-in: 50 readers after a
+// password rotation were about 600 failures an hour on that account.)
+type signIn struct {
+	cred   [32]byte  // which sign-in (a new one starts afresh)
+	proven bool      // a reader stayed up with it
+	at     time.Time // the first refusal
+	until  time.Time // refused: not tried again before
+	n      int       // refusals in a row
+	trying *entry    // the one reader that tries it now
+}
+
+// credOf tells one sign-in from another without keeping it.
+func credOf(a Attach) [32]byte {
+	return sha256.Sum256([]byte(a.Kind + "\x00" + a.URL + "\x00" + a.Auth + "\x00" + a.User + "\x00" + a.Password))
+}
+
+// holdKey: the readers that share a sign-in.
+func holdKey(a Attach) string {
+	if a.Connection != "" {
+		return a.Connection
+	}
+	return a.Kind + " " + a.URL + " " + a.User
+}
+
+// held reports whether e must wait before its reader is started, and, when
+// that is because the platform refused the sign-in, until when. s.mu held.
+func (s *Supervisor) held(e *entry) (wait bool, refusedUntil time.Time) {
+	if e.spec.Kind == "hyperv" {
+		return false, time.Time{} // no sign-in: the host's own service
+	}
+	if s.signIns == nil {
+		s.signIns = map[string]*signIn{}
+	}
+	k, cred := holdKey(e.spec), credOf(e.spec)
+	st := s.signIns[k]
+	if st == nil || st.cred != cred {
+		// Never tried, or a person signed in again: tried at once, by one.
+		s.signIns[k] = &signIn{cred: cred, trying: e}
+		return false, time.Time{}
+	}
+	switch {
+	case st.proven:
+		return false, time.Time{}
+	case time.Now().Before(st.until):
+		return true, st.until
+	case st.trying != nil && st.trying != e:
+		return true, time.Time{}
+	}
+	st.trying = e
+	return false, time.Time{}
+}
+
+// signInRefused notes a refusal for e's connection. s.mu held.
+func (s *Supervisor) signInRefused(e *entry) time.Time {
+	if s.signIns == nil {
+		s.signIns = map[string]*signIn{}
+	}
+	k, now := holdKey(e.spec), time.Now()
+	st := s.signIns[k]
+	if st == nil || st.cred != credOf(e.spec) {
+		st = &signIn{cred: credOf(e.spec)}
+		s.signIns[k] = st
+	}
+	if st.n == 0 {
+		st.at = now
+	}
+	st.n++
+	st.proven, st.until, st.trying = false, now.Add(s.RefusedHold), nil
+	return st.until
+}
+
+// signInTaken: a reader of e's connection stayed up, so the platform took
+// the sign-in; the others go on. s.mu held.
+func (s *Supervisor) signInTaken(e *entry) {
+	st := s.signIns[holdKey(e.spec)]
+	if st == nil || st.cred != credOf(e.spec) || st.proven {
+		return
+	}
+	was := st.n
+	st.proven, st.trying, st.n, st.until = true, nil, 0, time.Time{}
+	if was > 0 {
+		s.Trace.Event(trace.Info, "collector.attach", fmt.Sprintf("the platform takes the sign-in of connection %s again; its readers go on", e.spec.Connection), trace.F{"connection": e.spec.Connection, "refused": was})
+	}
+}
+
+// refusedText is what a reader that waits says of itself.
+func refusedText(conn string, until time.Time) string {
+	return fmt.Sprintf("the platform refused the sign-in of connection %s: this VM is not read, and the sign-in is not tried again before %s so that the account is not locked out. Sign in again on the connection in hcimig",
+		conn, until.Local().Format("15:04"))
+}
+
+// signInFree: e no longer tries its connection's sign-in (its reader ended
+// for another reason, or it was detached); the next one may. s.mu held.
+func (s *Supervisor) signInFree(e *entry) {
+	if st := s.signIns[holdKey(e.spec)]; st != nil && st.trying == e {
+		st.trying = nil
+	}
 }
 
 type entry struct {
@@ -174,6 +301,7 @@ type entry struct {
 	proc     Proc
 	stop     chan struct{}
 	stopped  bool
+	refused  bool // waits because the platform refused its connection's sign-in
 }
 
 func key(conn, vm string) string { return conn + "/" + vm }
@@ -190,6 +318,15 @@ func (s *Supervisor) defaults() {
 	}
 	if s.StableAfter <= 0 {
 		s.StableAfter = 10 * time.Minute
+	}
+	if s.RefusedHold <= 0 {
+		s.RefusedHold = 15 * time.Minute
+	}
+	if s.RefusedProbe <= 0 {
+		s.RefusedProbe = 20 * time.Second
+	}
+	if s.HoldPoll <= 0 {
+		s.HoldPoll = 5 * time.Second
 	}
 	if s.Start == nil {
 		s.Start = ExecStarter(s.Output)
@@ -307,7 +444,7 @@ func (s *Supervisor) Status() Status {
 	st := Status{Collector: true, VMs: []VMStatus{}}
 	for _, e := range s.vms {
 		v := VMStatus{VM: e.spec.VM, Connection: e.spec.Connection, Name: e.spec.Name, Running: e.running,
-			LastError: e.err, Restarts: e.restarts, Since: e.since}
+			LastError: e.err, Restarts: e.restarts, Since: e.since, SignInRefused: e.refused}
 		if !e.running {
 			v.Error = e.err
 		}
@@ -432,12 +569,35 @@ func (s *Supervisor) childEnv(enroll string) []string {
 
 func (s *Supervisor) run(e *entry) {
 	backoff := s.BackoffMin
+	defer func() {
+		s.mu.Lock()
+		s.signInFree(e)
+		s.mu.Unlock()
+	}()
 	for attempt := 0; ; attempt++ {
 		s.mu.Lock()
 		if e.stopped {
 			s.mu.Unlock()
 			return
 		}
+		if wait, until := s.held(e); wait {
+			// Its connection's sign-in was refused (not tried again until
+			// the hold is over or a new sign-in arrives), or another
+			// reader is trying it first.
+			if !until.IsZero() && !e.refused {
+				e.refused = true
+				e.err = refusedText(e.spec.Connection, until)
+			}
+			s.mu.Unlock()
+			select {
+			case <-e.stop:
+				return
+			case <-time.After(s.HoldPoll):
+			}
+			attempt--
+			continue
+		}
+		e.refused = false
 		a := e.spec
 		label := a.Name
 		if label == "" {
@@ -486,16 +646,28 @@ func (s *Supervisor) run(e *entry) {
 			p, err = s.Start(spec)
 		}
 		start := time.Now()
+		var tail []string
 		if err == nil {
 			e.proc, e.running, e.since = p, true, start
 		} else {
 			e.err = "could not start the reader: " + err.Error()
+			s.signInFree(e)
 		}
 		s.mu.Unlock()
 		if err == nil {
 			sp.EndMsg(nil, fmt.Sprintf("reading VM %s (%s) from %s", label, a.VM, from))
 			s.announce()
+			// A reader signs in first: one that is still up after
+			// RefusedProbe was taken by the platform.
+			up := time.AfterFunc(s.RefusedProbe, func() {
+				s.mu.Lock()
+				if e.running && e.proc == p {
+					s.signInTaken(e)
+				}
+				s.mu.Unlock()
+			})
 			err = p.Wait()
+			up.Stop()
 			msg := "the reader ended by itself"
 			if err != nil {
 				msg = err.Error()
@@ -503,6 +675,7 @@ func (s *Supervisor) run(e *entry) {
 			if l := strings.TrimSpace(p.LastLine()); l != "" {
 				msg += ": " + l
 			}
+			tail = p.Tail()
 			s.mu.Lock()
 			e.running, e.proc = false, nil
 			if e.ending {
@@ -514,10 +687,26 @@ func (s *Supervisor) run(e *entry) {
 				e.err = trace.Redact(msg)
 				e.restarts++
 			}
+			refusedUntil := time.Time{}
+			if !stopped && strings.Contains(msg, RefusedMark) {
+				refusedUntil = s.signInRefused(e)
+				e.refused = true
+				e.err = refusedText(e.spec.Connection, refusedUntil) + " (" + trace.Redact(msg) + ")"
+			} else {
+				s.signInFree(e)
+			}
 			s.mu.Unlock()
 			s.announce()
 			if stopped {
 				return
+			}
+			if !refusedUntil.IsZero() {
+				// No restart loop with a sign-in the platform refuses.
+				s.Trace.Event(trace.Error, "collector.attach", fmt.Sprintf("the platform refused the sign-in of connection %s (reader of VM %s): none of its readers tries it again before %s. Sign in again on the connection in hcimig",
+					a.Connection, label, refusedUntil.Local().Format("15:04")),
+					trace.F{"vm": a.VM, "connection": a.Connection, "error": trace.Redact(msg), "retry_at": refusedUntil.UTC().Format(time.RFC3339)})
+				backoff = s.BackoffMin
+				continue
 			}
 			if time.Since(start) > s.StableAfter {
 				backoff = s.BackoffMin
@@ -528,8 +717,15 @@ func (s *Supervisor) run(e *entry) {
 		s.mu.Lock()
 		errText := e.err
 		s.mu.Unlock()
-		s.Trace.Event(trace.Warn, "collector.attach", fmt.Sprintf("reader for VM %s stopped; starting it again in %s", label, backoff.Round(time.Second)),
-			trace.F{"vm": a.VM, "connection": a.Connection, "error": errText, "retry_in_s": int64(backoff.Seconds())})
+		said := ""
+		if len(tail) > 1 {
+			// What it wrote last, in the line itself, so that the cause (a
+			// panic and its stack) can be read in the host's own log and
+			// from the bundle (tailLines).
+			said = fmt.Sprintf(". Its last %d lines of output:\n%s", len(tail), strings.Join(tail, "\n"))
+		}
+		s.Trace.Event(trace.Warn, "collector.attach", fmt.Sprintf("reader for VM %s stopped; starting it again in %s%s", label, backoff.Round(time.Second), said),
+			trace.F{"vm": a.VM, "connection": a.Connection, "error": errText, "retry_in_s": int64(backoff.Seconds()), "last_lines": len(tail)})
 		select {
 		case <-e.stop:
 			return
@@ -592,6 +788,7 @@ func (p *execProc) Stop() {
 }
 
 func (p *execProc) LastLine() string { return p.out.last() }
+func (p *execProc) Tail() []string   { return p.out.lastLines() }
 
 // ExecStarter starts real processes; their output lines go to out (nil:
 // stderr) with the child's label in front.
@@ -626,7 +823,20 @@ type lineWriter struct {
 	out    io.Writer
 	buf    []byte
 	lastL  string
+	tail   []string
+	tailN  int // bytes in tail
 }
+
+// tailLines, tailBytes: how much of a reader's last output is kept for the
+// record of a reader that ended unexpectedly. The lab, release 144: a
+// reader of the Hyper-V host service ended with a Go panic, and the host
+// kept only its last line ("exit status 2: hcimig/cmd/hcimig/managed.go:621
+// +0x9a5"); the panic message and the stack above it were kept nowhere
+// (the service's standard error goes nowhere).
+const (
+	tailLines = 40
+	tailBytes = 4 << 10
+)
 
 func (l *lineWriter) Write(p []byte) (int, error) {
 	l.mu.Lock()
@@ -642,6 +852,12 @@ func (l *lineWriter) Write(p []byte) (int, error) {
 		if line != "" {
 			line = trace.Redact(line)
 			l.lastL = line
+			l.tail = append(l.tail, line)
+			l.tailN += len(line) + 1
+			for len(l.tail) > 1 && (len(l.tail) > tailLines || l.tailN > tailBytes) {
+				l.tailN -= len(l.tail[0]) + 1
+				l.tail = l.tail[1:]
+			}
 			fmt.Fprintf(l.out, "%s%s\n", l.prefix, line)
 		}
 	}
@@ -655,4 +871,10 @@ func (l *lineWriter) last() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.lastL
+}
+
+func (l *lineWriter) lastLines() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.tail...)
 }

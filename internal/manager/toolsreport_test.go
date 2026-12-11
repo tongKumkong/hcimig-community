@@ -344,11 +344,13 @@ func TestToolsNoReportHint(t *testing.T) {
 	if !strings.Contains(w.j1.Detail, "no report received from the new VM") || !strings.Contains(w.j1.Detail, "/var/log/hcimig-vmtools.log") {
 		t.Fatalf("detail: %q", w.j1.Detail)
 	}
-	// Guest tools switched off: no code at all.
+	// Guest tools switched off: the code is still issued, because the new
+	// system's first start reports "I am up" with it (the check after the
+	// cutover); nothing of a tools install is asked for.
 	j := w.j2
 	o := map[string]string{"guest_tools": "0"}
 	m.toolsReportOptions(j, o)
-	if j.ToolsKey != nil || o["tools_report_token"] != "" {
+	if j.ToolsKey == nil || o["tools_report_token"] == "" || o["tools_report_url"] == "" || o["guest_tools"] != "0" {
 		t.Fatalf("tools off: %v %v", j.ToolsKey, o)
 	}
 }

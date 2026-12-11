@@ -66,3 +66,28 @@ func TestNotesDiff(t *testing.T) {
 		t.Fatalf("a set that stopped is a change: %q", a)
 	}
 }
+
+// A reader of a VM through its platform, started by a collector, sends the
+// VM's description again when it changed: a disk added to the VM after the
+// reader enrolled is on the new VM made for the next job (the lab,
+// 2026-12-10: the job was made with 1 disk of 2, and adding the machine
+// again read the same old record).
+func TestPlatformReaderRecordIsRefreshed(t *testing.T) {
+	m, _ := testManager(t)
+	one := []inventory.Disk{{Name: "Hard disk 1", Size: 60 << 30, Boot: true, Bootable: true}}
+	n, err := m.register(&RegisterReq{Kind: "agent", Name: "vc-win2022-G1", Machine: &inventory.Machine{Hostname: "g1", Platform: "vmware", OS: "Windows Server 2022", Firmware: "uefi",
+		CPUs: 2, MemoryMB: 4096, Disks: one, NICs: []inventory.NIC{{Name: "Network adapter 1", MAC: "00:50:56:00:00:01"}}}}, "192.0.2.20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	n.Via = "hcimig-collector-5bc3"
+	fresh := *n.Machine
+	m.mu.Unlock()
+	fresh.Disks = append(append([]inventory.Disk(nil), one...), inventory.Disk{Name: "Hard disk 2", Size: 2 << 30})
+	m.noteMachine(n.ID, n.Secret, &fresh)
+	j := addJob(t, m, n)
+	if len(j.Spec.DiskMB) != 2 {
+		t.Fatalf("the new VM is made for %d disk(s) (%v); the VM has 2", len(j.Spec.DiskMB), j.Spec.DiskMB)
+	}
+}

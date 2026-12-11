@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -55,8 +56,20 @@ func TestAgentUpdatesItselfBetweenCopies(t *testing.T) {
 	if c := cmds(n); len(c) != 0 {
 		t.Fatalf("asked during a copy: %v", c)
 	}
-	// Between copies: asked once, with the manager's version.
+	// A copy the manager lost sight of and has a try planned for (its own
+	// restart): it may still run on the agent, so not asked either; and
+	// the try that is due while something makes the copy wait writes no
+	// "started" line (the lab, release 145's start: one every 15 s).
 	m.mu.Lock()
+	at := time.Now().Add(time.Minute)
+	j.State, j.LostPass, j.RetryAt, j.RetryNo = "failed", 1, &at, 1
+	m.mu.Unlock()
+	if c := cmds(n); len(c) != 0 {
+		t.Fatalf("asked while a lost copy may still run: %v", c)
+	}
+	m.mu.Lock()
+	j.LostPass, j.RetryAt, j.RetryNo = 0, nil, 0
+	// Between copies: asked once, with the manager's version.
 	j.State = "synced"
 	m.mu.Unlock()
 	if c := cmds(n); len(c) != 1 || c[0] != "update" {
@@ -71,6 +84,22 @@ func TestAgentUpdatesItselfBetweenCopies(t *testing.T) {
 	m.mu.Unlock()
 	if !strings.Contains(why, "is updating itself to 2026.12.03.0900") {
 		t.Fatalf("gate: %q", why)
+	}
+	// An automatic try that is due meanwhile waits too, and does not say
+	// that it started.
+	m.mu.Lock()
+	m.Nodes["rcv-u"] = &Node{ID: "rcv-u", Kind: "receiver", Name: "vm-u", LastSeen: time.Now(), Secret: "x", JobID: j.ID, IPs: []string{"192.0.2.77"}, wake: make(chan struct{}, 1)}
+	j.Receiver = "rcv-u"
+	due := time.Now().Add(-time.Second)
+	j.State, j.RetryAt, j.RetryNo = "failed", &due, 1
+	before := len(j.Passes)
+	m.runRetry(j)
+	waits := j.State == "failed" && j.RetryAt != nil && len(j.Passes) == before && strings.Contains(j.Detail, "is updating itself") && !strings.Contains(strings.Join(j.Log, "\n"), "automatic try")
+	said := fmt.Sprintf("state %q, retry %v, passes %d (before %d), detail %q\n%s", j.State, j.RetryAt != nil, len(j.Passes), before, j.Detail, strings.Join(j.Log, "\n"))
+	j.State, j.RetryAt, j.RetryNo, j.Detail = "synced", nil, 0, ""
+	m.mu.Unlock()
+	if !waits {
+		t.Fatalf("a try that only waits: %s", said)
 	}
 	// It reports in on the new version: done.
 	n = reg("2026.12.03.0900", true)

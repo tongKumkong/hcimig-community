@@ -23,7 +23,7 @@ The real console against the real manager, so the two cannot drift apart.
   walks Today, All machines (search, each group, a facet, paging, choose all
   and a bulk action), a machine in several states (copying, in sync, failed,
   done, hand-over failed), Add (connections, tree, batch set-up with the
-  picker, the rules' dry run, an SCP pool and tenant), waves, destinations,
+  picker, the rules' dry run, an SCP pool and tenant), waves, application groups, destinations,
   every settings group, the archive, the audit record and accounts.
 - On every page: no script error, no call answered 4xx/5xx that the page
   did not expect, and every field read is present. Each answer is wrapped

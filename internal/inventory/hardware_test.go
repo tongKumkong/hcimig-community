@@ -6,6 +6,33 @@ import (
 	"testing"
 )
 
+// The machine's identity rests on its hardware UUID, never on a name.
+func TestReadMachineID(t *testing.T) {
+	tree := func(uuid, mid string) string {
+		root := t.TempDir()
+		if uuid != "" {
+			os.MkdirAll(filepath.Join(root, "sys/class/dmi/id"), 0o755)
+			os.WriteFile(filepath.Join(root, "sys/class/dmi/id/product_uuid"), []byte(uuid+"\n"), 0o600)
+		}
+		if mid != "" {
+			os.MkdirAll(filepath.Join(root, "etc"), 0o755)
+			os.WriteFile(filepath.Join(root, "etc/machine-id"), []byte(mid+"\n"), 0o644)
+		}
+		return root
+	}
+	for _, c := range []struct{ uuid, mid, want string }{
+		{"4C4C4544-0042-3510-8050-B4C04F4D4A32", "0123456789abcdef0123456789abcdef", "dmi=4c4c4544-0042-3510-8050-b4c04f4d4a32;mid=0123456789abcdef0123456789abcdef"},
+		{"4c4c4544-0042-3510-8050-b4c04f4d4a32", "", "dmi=4c4c4544-0042-3510-8050-b4c04f4d4a32"},
+		{"", "0123456789abcdef0123456789abcdef", ""},                                     // no hardware UUID: no identity
+		{"00000000-0000-0000-0000-000000000000", "0123456789abcdef0123456789abcdef", ""}, // a placeholder
+		{"FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF", "", ""},
+	} {
+		if got := ReadMachineID(tree(c.uuid, c.mid)); got != c.want {
+			t.Errorf("uuid %q mid %q: %q, want %q", c.uuid, c.mid, got, c.want)
+		}
+	}
+}
+
 func hwTree(t *testing.T, flags, vendor, model, xen string) string {
 	t.Helper()
 	root := t.TempDir()

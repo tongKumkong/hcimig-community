@@ -68,6 +68,11 @@ type RecordMiss struct {
 	Repaired bool `json:"repaired"`
 	// Missed: blocks that differed although the record did not report them.
 	Missed int64 `json:"missed"`
+	// Writers: the source is a Windows agent that read its copies from
+	// shadow copy sets with the applications' writers. Such writers write
+	// into the shadow copy itself, which the record cannot see: the likely
+	// cause, said with the miss (internal/source/writerareas.go).
+	Writers bool `json:"writers,omitempty"`
 	// What the source and its platform are (for learning from it).
 	Platform string           `json:"platform,omitempty"`
 	Agent    string           `json:"agent,omitempty"`
@@ -85,6 +90,10 @@ type RecordMissDisk struct {
 	// nothing changed); Sampled: blocks outside them that were compared.
 	Areas   int   `json:"areas"`
 	Sampled int64 `json:"sampled,omitempty"`
+	// Where: for each missed block whose old content the receiver read
+	// before the repair (release 143), the 4 KiB pieces that differed and
+	// what holds each on the source, in words (transfer.DiskStats.MissedWhere).
+	Where []string `json:"where,omitempty"`
 }
 
 // recordKind: the kind of source a node is, for the record rule.
@@ -283,6 +292,19 @@ func (m *Manager) compareFirst(j *Job) (bool, time.Duration) {
 	if j.NoMemo {
 		return false, 0 // every copy compares everything already
 	}
+	if j.RecordLost != nil {
+		// The new VM was restarted (from the boot image, as after going
+		// back) and knows nothing of its disks: without a compare first the
+		// final copy compares everything with the source off (the lab,
+		// 2026-12-11: 60 GiB, the compare the manager had queued waited
+		// behind another copy and the cutover went ahead of it).
+		return true, compareTime(j)
+	}
+	if m.attemptLeftNoRecord(j) {
+		// The same for a cutover that did not happen after its final copy:
+		// the compare runs first, while the source keeps running.
+		return true, compareTime(j)
+	}
 	t := m.recordTrust(j)
 	if !t.checkedNow() {
 		return false, 0
@@ -301,6 +323,12 @@ func (m *Manager) compareFirst(j *Job) (bool, time.Duration) {
 // the record and the forecast: the record is not proven, or it is and a
 // person chose to have it checked all the same. m.mu held.
 func (m *Manager) notTrustedWhy(j *Job) string {
+	if w := recordLostWords(j); w != "" {
+		return w
+	}
+	if m.attemptLeftNoRecord(j) {
+		return attemptNoRecordWords
+	}
 	if t := m.recordTrust(j); t.Proven {
 		if t.From == "job" {
 			return "this source's record of what changed is checked, as chosen for this machine"
@@ -589,12 +617,20 @@ func (m *Manager) recordMissed(j *Job, p *Pass, res *transfer.SendResult, audit 
 			continue
 		}
 		total += d.RecordMissed
-		rm.Disks = append(rm.Disks, RecordMissDisk{Disk: d.Disk, Size: d.Size, Missed: d.RecordMissed, MissedAt: d.MissedAt, Areas: d.RecordAreas, Sampled: d.Sampled})
+		rd := RecordMissDisk{Disk: d.Disk, Size: d.Size, Missed: d.RecordMissed, MissedAt: d.MissedAt, Areas: d.RecordAreas, Sampled: d.Sampled}
+		for i, w := range d.MissedWhere {
+			if i == 16 {
+				break
+			}
+			rd.Where = append(rd.Where, clipWords(w, 1200))
+		}
+		rm.Disks = append(rm.Disks, rd)
 	}
 	if total == 0 {
 		return
 	}
 	rm.Missed = total
+	rm.Writers = usedWriterSets(j)
 	p.RecordMissed = total
 	j.RecordWrong, j.NoMemo = rm, true
 	how := rm.How
@@ -605,8 +641,49 @@ func (m *Manager) recordMissed(j *Job, p *Pass, res *transfer.SendResult, audit 
 	if audit {
 		by = "the compare-everything copy"
 	}
-	j.logStep(trace.Error, "source.record-missed", trace.PhFail, fmt.Sprintf("the change record of %s missed %d block(s) (found by %s): repaired; short cutovers are off for this machine, every later copy compares everything",
-		how, total, by), trace.F{"kind": rm.Kind, "mech": rm.Mech, "missed": total, "audit": audit, "disks": len(rm.Disks)})
+	j.logStep(trace.Error, "source.record-missed", trace.PhFail, fmt.Sprintf("the change record of %s missed %d block(s) (found by %s): repaired; short cutovers are off for this machine, every later copy compares everything%s%s",
+		how, total, by, missWhereWords(rm), writersMissWords(rm)), trace.F{"kind": rm.Kind, "mech": rm.Mech, "missed": total, "audit": audit, "disks": len(rm.Disks), "writer_sets": rm.Writers})
+}
+
+// missWhereWords: where exactly the missed blocks differed, as the copy found
+// it (the 4 KiB pieces and what holds them on the source); "" when no disk
+// says (a receiver or a source older than release 143).
+func missWhereWords(rm *RecordMiss) string {
+	var parts []string
+	for _, d := range rm.Disks {
+		for _, w := range d.Where {
+			parts = append(parts, fmt.Sprintf("disk %d %s", d.Disk, w))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return ". Where exactly: " + strings.Join(parts, "; ")
+}
+
+// usedWriterSets: a copy of j was read from a shadow copy set with the
+// applications' writers (a Windows agent).
+func usedWriterSets(j *Job) bool {
+	if j.Shadow != nil && j.Shadow.Mode == "writers" {
+		return true
+	}
+	for _, p := range j.Passes {
+		if p.Shadow == "writers" {
+			return true
+		}
+	}
+	return false
+}
+
+// writersMissWords: the likely reason of a miss on a machine read from
+// writer sets ("" otherwise). The record is not blamed blindly: what the
+// writers write into the shadow copy never reaches the disk, so no record
+// of the disk's writes can name it.
+func writersMissWords(rm *RecordMiss) string {
+	if rm == nil || !rm.Writers {
+		return ""
+	}
+	return ". The likely reason: this machine is read from shadow copy sets with the applications' writers, and a shadow copy with application writers changes blocks hcimig's change record cannot see (a database finishing its own recovery inside the shadow copy). The files hcimig knows to be rewritten so (NTFS metadata, the databases of Active Directory, DFS Replication, Certificate Services and the DHCP server) are read at every copy; the record of the copy names the files of the blocks that were missed"
 }
 
 // verifySplit says of a verify's repaired differences which were in what

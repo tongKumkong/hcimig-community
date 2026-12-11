@@ -60,6 +60,31 @@ type PassHeard struct {
 	SessionOver  bool       `json:"session_over,omitempty"` // the new VM's session ended: a problem
 }
 
+// dataMoved: p says that more of the disks was read, compared or sent
+// than prev did, within one pass (a new pass's first report, a phase that
+// changes, the same numbers again: not that).
+func dataMoved(prev, p *transfer.Progress) bool {
+	if prev == nil || p == nil {
+		return false
+	}
+	if p.Disk != prev.Disk {
+		return p.Disk > prev.Disk
+	}
+	return p.TotalDone > prev.TotalDone || p.SentBytes > prev.SentBytes || p.WireBytes > prev.WireBytes ||
+		p.ReadBytes > prev.ReadBytes || p.Scanned > prev.Scanned
+}
+
+// dataSeen: the running copy moved data. It gets through again: what said
+// it could not (LinkTrouble) is over, and the automatic tries spent on it
+// start from the first again. m.mu held.
+func (m *Manager) dataSeen(j *Job, now time.Time) {
+	at := now.UTC()
+	j.MovedAt, j.LinkTrouble = &at, nil
+	if j.RetryNo > 0 && j.RetryAt == nil && j.RetryWhy == "" {
+		m.retryDone(j)
+	}
+}
+
 // progressSeen notes a progress report of the running pass that moved on.
 // m.mu held.
 func (j *Job) progressSeen(now time.Time) {
@@ -84,7 +109,7 @@ func (j *Job) silenceLimit() time.Duration {
 }
 
 func passRunning(j *Job) bool {
-	return (j.State == "syncing" || j.State == "cutover") && j.Stopping == nil && j.busy == "" && len(j.Passes) > 0
+	return (j.State == "syncing" || j.State == "cutover") && j.Stopping == nil && j.busy == "" && len(j.Passes) > 0 && j.GroupWait == nil
 }
 
 // adapting: the receiver is adapting the guest or has done it. m.mu held.
@@ -118,6 +143,15 @@ func (m *Manager) passDeadCause(j *Job, now time.Time) string {
 	if now.Sub(last) < j.silenceLimit() {
 		return ""
 	}
+	if m.readerRetrying(j, now) {
+		// The reader is trying to reach the new VM again by itself, and
+		// says so: the retry is its own while its attempts keep coming
+		// (the lab, release 142: ended here every 75 s while the reader
+		// was at attempts 3..20, which lifted the group's hold). When it
+		// gives up it ends the pass itself; when its word stops too, the
+		// silence above ends it.
+		return ""
+	}
 	why := fmt.Sprintf("the copy stopped: the new VM ended its session (%s) and the reader has sent nothing for %s", orText(st.LastError, st.Phase), now.Sub(last).Round(time.Second))
 	if st.LastError == "" || networkFailure(st.LastError) {
 		why += " (connection lost)"
@@ -128,7 +162,7 @@ func (m *Manager) passDeadCause(j *Job, now time.Time) string {
 // passWatchTick ends the passes that are dead, and says on the others
 // that stand still what was last heard. m.mu held.
 func (m *Manager) passWatchTick() {
-	now := time.Now()
+	now := m.now()
 	for _, j := range m.Jobs {
 		if why := m.passDeadCause(j, now); why != "" {
 			// The source may still be at it (a link that came back): its
@@ -172,7 +206,11 @@ func (m *Manager) passHeard(j *Job, now time.Time) {
 		at := st.Updated
 		h.SessionEnded, h.SessionError, h.SessionOver = &at, st.LastError, true
 		what += fmt.Sprintf("; the new VM's session ended at %s with %s", m.shownClock(at), orText(st.LastError, "no error"))
-		what += fmt.Sprintf("; the copy is ended and tried again by itself at about %s", m.shownClock(last.Add(j.silenceLimit())))
+		if m.readerRetrying(j, now) {
+			what += fmt.Sprintf("; the reader tries to reach it again by itself (%s), so the copy is left to it while its attempts keep coming", m.readerAttemptText(j))
+		} else {
+			what += fmt.Sprintf("; the copy is ended and tried again by itself at about %s", m.shownClock(last.Add(j.silenceLimit())))
+		}
 	}
 	h.Text = what
 	if j.Heard == nil || j.Heard.Text != h.Text {

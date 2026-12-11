@@ -208,6 +208,22 @@ func (m *Manager) ingest(id, secret string, b *trace.Batch, size int) (uint64, e
 		if m.sourceOffEvent(j, e) {
 			changed = true
 		}
+		m.groupSourceBack(j, e)
+		if m.sourceMoment(j, e) {
+			changed = true
+		}
+		if m.backSourceEvent(j, e) {
+			changed = true
+		}
+		if m.linkTroubleEvent(j, e) {
+			changed = true
+		}
+		// The source let its writes go on by itself, although its pause
+		// was to be kept until it is off the network (pausehold.go).
+		if e.Step == "source.thaw" && e.Role == "source" && j.SrcPaused {
+			j.SrcPaused, j.pauseAsked = false, true
+			changed = true
+		}
 		// How long the new VM took to adapt the copied system: what the
 		// console says while the next one runs ("the last ones took ...").
 		if e.Step == "finalize" && e.Ph == trace.PhOK && e.Role == "receiver" && e.Pass == j.PassNo && e.DurMS > 0 {

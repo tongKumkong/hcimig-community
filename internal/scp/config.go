@@ -71,6 +71,8 @@ type ConfigSpec struct {
 	// StoragePolicyID: a storage policy of the datastore (StoragePolicy.
 	// PolicyID); "" = not sent, SCP takes the datastore's default.
 	StoragePolicyID string
+	// TPM: the VM gets a virtual TPM 2.0 (advanced_option.tpm_enabled 1).
+	TPM bool
 }
 
 // ConfigCard is a network card on a classic switch.
@@ -258,7 +260,10 @@ func (s ConfigSpec) configBody() (map[string]interface{}, error) {
 		bios["bios_type"] = "UEFI"
 	}
 	gb := (s.MemoryMB + 1023) / 1024
-	vblk, kvmclock := 0, 0
+	vblk, kvmclock, tpm := 0, 0, 0
+	if s.TPM {
+		tpm = 1
+	}
 	if s.VirtIO {
 		vblk = 1
 	}
@@ -277,7 +282,7 @@ func (s ConfigSpec) configBody() (map[string]interface{}, error) {
 		},
 		"advanced_option": map[string]interface{}{
 			"ha_enabled": 1, "abnormal_recovery_enabled": 1, "important": 0, "encrypted": 0, "fully_clone": 0, "kvm_clock_enabled": kvmclock,
-			"tpm_enabled": 0, "board_type": "Q35", "file_filter_enabled": 0, "ple_enabled": 0, "network_affinity_enabled": 0, "sand_box_enabled": 0,
+			"tpm_enabled": tpm, "board_type": "Q35", "file_filter_enabled": 0, "ple_enabled": 0, "network_affinity_enabled": 0, "sand_box_enabled": 0,
 			"boot_with_host_enabled": 0, "timing_sync_vm_clock_enabled": 0, "l3_cache_enabled": 0, "dual_screen_enabled": 0,
 			"nested_virtualization_enabled": 0, "vd_agent_enabled": 0, "has_3d_fast_path": 0, "vmtools_install_state": "NOT_INSTALLED",
 			"turbo_mode_enabled": 0, "uuid": map[string]interface{}{"enable": 0, "uuid": randomUUID(), "only_2_qemu": 0},

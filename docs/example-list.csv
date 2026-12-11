@@ -1,0 +1,8 @@
+name,uuid,bios_uuid,datacenter,cluster,folder,power,os,cpus,memory_mb,disks,provisioned_mb,used_mb,networks,flags,wave,group,order,destination,datastore,network_map,window_start,window_end,owner,note
+shop-web-01,5001aaaa-0000-0000-0000-000000000001,,DC-Example,Cluster-A,Shop/Web,on,Ubuntu Linux (64-bit),4,8192,1,81920,40960,VM Network,,w-shop,shop,2,hci-a,,VM Network=prod-10,2027-01-16 22:00,2027-01-17 04:00,A. Person,front end; start after the database
+shop-web-02,5001aaaa-0000-0000-0000-000000000002,,DC-Example,Cluster-A,Shop/Web,on,Ubuntu Linux (64-bit),4,8192,1,81920,38912,VM Network,,w-shop,shop,2,hci-a,,VM Network=prod-10,2027-01-16 22:00,2027-01-17 04:00,A. Person,
+shop-db-01,5001aaaa-0000-0000-0000-000000000003,,DC-Example,Cluster-A,Shop/DB,on,Microsoft Windows Server 2019 (64-bit),8,32768,3,614400,409600,VM Network,,w-shop,shop,1,hci-a,ssd-pool,VM Network=prod-10,2027-01-16 22:00,2027-01-17 04:00,B. Person,database: stop the application first
+files-01,,4201bbbb-0000-0000-0000-000000000004,DC-Example,Cluster-B,Office,on,Microsoft Windows Server 2016 (64-bit),4,16384,2,2097152,1572864,VM Network,rdm,w-office,,,hci-b,,,,,C. Person,has an RDM: the agent inside
+print-01,,,DC-Example,Cluster-B,Office,off,Microsoft Windows Server 2012 (64-bit),2,4096,1,61440,30720,VM Network,,w-office,,,hci-b,,,,,C. Person,
+build-07,,,DC-Example,Cluster-B,Dev,on,Red Hat Enterprise Linux 8 (64-bit),8,16384,2,204800,102400,Dev Network,,,,,,,,,,,not planned yet
+tpl-ubuntu-2204,,,DC-Example,Cluster-A,Templates,off,Ubuntu Linux (64-bit),2,2048,1,20480,4096,,template,,,,,,,,,,

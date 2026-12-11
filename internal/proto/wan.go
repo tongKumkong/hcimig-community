@@ -86,35 +86,160 @@ const FramePing = 'P'
 type deadlineConn struct {
 	net.Conn
 	idle int64 // time.Duration, atomic
+	// tight: the shorter idle time while the link is watched tightly
+	// (Conn.Tighten; 0: not). heard: when a read last brought bytes
+	// (UnixNano), whatever the mode.
+	tight int64
+	heard int64
+}
+
+// limit: the idle time of a call now (0: none).
+func (d *deadlineConn) limit() time.Duration {
+	t := atomic.LoadInt64(&d.idle)
+	if t > 0 {
+		if s := atomic.LoadInt64(&d.tight); s > 0 && s < t {
+			t = s
+		}
+	}
+	return time.Duration(t)
 }
 
 func (d *deadlineConn) Read(p []byte) (int, error) {
-	if t := atomic.LoadInt64(&d.idle); t > 0 {
-		d.Conn.SetReadDeadline(time.Now().Add(time.Duration(t)))
+	if t := d.limit(); t > 0 {
+		d.Conn.SetReadDeadline(time.Now().Add(t))
 	}
-	return d.Conn.Read(p)
+	n, err := d.Conn.Read(p)
+	if n > 0 {
+		atomic.StoreInt64(&d.heard, time.Now().UnixNano())
+	}
+	return n, err
 }
 
 func (d *deadlineConn) Write(p []byte) (int, error) {
-	if t := atomic.LoadInt64(&d.idle); t > 0 {
-		d.Conn.SetWriteDeadline(time.Now().Add(time.Duration(t)))
+	if t := d.limit(); t > 0 {
+		d.Conn.SetWriteDeadline(time.Now().Add(t))
 	}
 	return d.Conn.Write(p)
 }
 
-// StartKeepalive sends a ping frame every `every` and makes the connection
-// fail after `idle` without progress in either direction of a call. It stops
-// by itself when a write fails (the connection was closed).
+// Watching a link tightly (the lab, release 141: a final copy whose
+// connection was blackholed while the source's writes were paused noticed it
+// only at the 60 s idle time, and its 30 s window to reconnect came on top:
+// the writes stayed paused for 1 min 44 s). While a side's work holds
+// something up for as long as the link lives (a source whose writes are
+// paused), Tighten makes a dead link known sooner:
+//   - pings every TightPingEvery instead of every `every`;
+//   - a read or write that makes no progress for the tight idle time fails
+//     (the other end pings every 15 s: the tight idle time must stay above
+//     that, TightIdle);
+//   - on Linux, the kernel gives up on data not acknowledged for
+//     TightUserTimeout (TCP_USER_TIMEOUT), and probes an idle link every
+//     TightPingEvery: a direct link that is cut is noticed within about
+//     TightPingEvery + TightUserTimeout. Through a relay the first hop's
+//     kernel may be fine while the far side is gone; the idle time covers
+//     that.
+//
+// Loosen puts the ordinary limits back (and gives a call that waits now the
+// ordinary time again).
+var (
+	TightPingEvery   = 5 * time.Second
+	TightIdle        = 20 * time.Second
+	TightUserTimeout = 10 * time.Second
+)
+
+// Tighten watches the link tightly from now on (see above).
+func (c *Conn) Tighten() {
+	if c.dl == nil {
+		return
+	}
+	atomic.StoreInt64(&c.dl.tight, int64(TightIdle))
+	tcpWatch(c.dl.Conn, TightPingEvery, TightUserTimeout)
+}
+
+// Loosen ends Tighten.
+func (c *Conn) Loosen() {
+	if c.dl == nil || atomic.SwapInt64(&c.dl.tight, 0) == 0 {
+		return
+	}
+	tcpWatch(c.dl.Conn, keepAlive, 0)
+	if t := time.Duration(atomic.LoadInt64(&c.dl.idle)); t > 0 {
+		now := time.Now()
+		c.dl.Conn.SetReadDeadline(now.Add(t))
+		c.dl.Conn.SetWriteDeadline(now.Add(t))
+	}
+}
+
+// Heard: when a read on this connection last brought bytes (zero: never).
+func (c *Conn) Heard() time.Time {
+	if c.dl == nil {
+		return time.Time{}
+	}
+	if n := atomic.LoadInt64(&c.dl.heard); n > 0 {
+		return time.Unix(0, n)
+	}
+	return time.Time{}
+}
+
+// tcpConnOf finds the TCP connection under c (TLS, buffered); nil if none.
+func tcpConnOf(c net.Conn) *net.TCPConn {
+	for i := 0; i < 8 && c != nil; i++ {
+		switch v := c.(type) {
+		case *net.TCPConn:
+			return v
+		case *tls.Conn:
+			c = v.NetConn()
+		case *bufConn:
+			c = v.Conn
+		case *deadlineConn:
+			c = v.Conn
+		case interface{ NetConn() net.Conn }:
+			c = v.NetConn()
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+// tcpWatch sets the TCP keep-alive period and, where the system has it,
+// the user timeout (0: the system's own) of the connection under c.
+func tcpWatch(c net.Conn, keep, user time.Duration) {
+	tc := tcpConnOf(c)
+	if tc == nil {
+		return
+	}
+	tc.SetKeepAlive(true)
+	tc.SetKeepAlivePeriod(keep)
+	setUserTimeout(tc, user)
+}
+
+// StartKeepalive sends a ping frame every `every` (TightPingEvery while
+// Tighten holds) and makes the connection fail after `idle` without
+// progress in either direction of a call. It stops by itself when a write
+// fails (the connection was closed).
 func (c *Conn) StartKeepalive(every, idle time.Duration) {
 	if c.dl == nil || every <= 0 || idle <= 0 {
 		return
 	}
 	atomic.StoreInt64(&c.dl.idle, int64(idle))
+	tick := every
+	if TightPingEvery > 0 && TightPingEvery < tick {
+		tick = TightPingEvery
+	}
 	c.kaOnce.Do(func() {
 		go func() {
-			t := time.NewTicker(every)
+			t := time.NewTicker(tick)
 			defer t.Stop()
-			for range t.C {
+			last := time.Now()
+			for now := range t.C {
+				gap := every
+				if atomic.LoadInt64(&c.dl.tight) > 0 && TightPingEvery > 0 {
+					gap = TightPingEvery
+				}
+				if now.Sub(last) < gap-tick/2 {
+					continue
+				}
+				last = now
 				c.wmu.Lock()
 				err := c.writeFrame(FramePing)
 				if err == nil {

@@ -121,6 +121,7 @@ var TestedVersions = []TestedVersion{
 	{Platform: "nutanix", Product: "Nutanix AOS", Version: "7.3"},
 	{Platform: "hyperv", Product: "Windows Hyper-V", Version: "20348"}, // the Windows build number: Windows Server 2022
 	{Platform: "vmware", Product: "VMware ESXi", Version: "6.5"},
+	{Platform: "vmware", Product: "VMware vCenter Server", Version: "6.7"}, // with ESXi 6.5 hosts behind it
 	{Platform: "scp", Product: "Sangfor SCP", Version: "6.12"},
 }
 

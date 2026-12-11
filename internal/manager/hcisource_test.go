@@ -268,6 +268,28 @@ func bootSource(t *testing.T, m *Manager, name string, macs ...string) *Node {
 	return n
 }
 
+// An HCI VM read from the boot image: whether it has a TPM is its own
+// setting (tpm_enabled), also when the image saw none.
+func TestHCISourceTPMFromItsSetting(t *testing.T) {
+	m, _, _ := hciSourceSetup(t)
+	for _, c := range []struct{ setting, want string }{{"1", "2.0"}, {"0", "none"}, {"", ""}} {
+		m.mu.Lock()
+		m.HCISources = map[string]*HCISource{"r1": {ID: "r1", Conn: "hci1", VMID: "101", Name: "web01", MACs: []string{macWeb},
+			State: hsStarting, Settings: map[string]string{"tpm_enabled": c.setting}, Created: time.Now()}}
+		m.mu.Unlock()
+		n := bootSource(t, m, "web01-"+c.setting, macWeb)
+		m.mu.Lock()
+		got := n.Machine.TPM
+		m.mu.Unlock()
+		if got != c.want {
+			t.Errorf("tpm_enabled %q: TPM %q, want %q", c.setting, got, c.want)
+		}
+		m.mu.Lock()
+		delete(m.Nodes, n.ID)
+		m.mu.Unlock()
+	}
+}
+
 func TestHCISourceWholePath(t *testing.T) {
 	m, srv, f := hciSourceSetup(t)
 

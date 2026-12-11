@@ -34,7 +34,7 @@
     // can: an ability of /api/me (round 5); without the list, from the role.
     var ROLE_CAN = {
       admin: null, // everything
-      operator: ['view', 'password.own', 'jobs.create', 'jobs.act', 'jobs.target', 'batch', 'resolve', 'waves.act'],
+      operator: ['view', 'password.own', 'jobs.create', 'jobs.act', 'jobs.target', 'batch', 'resolve', 'plans', 'waves.act'],
       'read-only': ['view', 'password.own']
     };
     function can(x) {

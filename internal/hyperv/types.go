@@ -97,6 +97,27 @@ type psDrive struct {
 	Parent   string `json:"parent"`
 	LSS      num    `json:"lss"`
 	VHDError string `json:"vhd_error"`
+	// Base, BaseID: the file at the root of the disk's chain of
+	// differencing files and its disk identifier (VHDX; "" for a VHD or
+	// where Get-VHD did not say). The disk's identity (ident).
+	Base   string `json:"base"`
+	BaseID string `json:"base_id"`
+}
+
+// ident is the disk's identity across copies (inventory.Disk.Ident): the
+// disk identifier of the chain's base VHDX, which moves with the file
+// (storage migration) and is another for another disk; else the base
+// file's path. "" when the chain could not be followed: then nothing is
+// held to but the slot and the number of disks.
+func (d psDrive) ident() string {
+	id := strings.Trim(strings.TrimSpace(d.BaseID), "{}")
+	if id != "" && strings.Trim(id, "0-") != "" {
+		return "disk id " + strings.ToLower(id)
+	}
+	if d.Base != "" {
+		return "file " + strings.ToLower(d.Base)
+	}
+	return ""
 }
 
 func (d psDrive) slot() string {
@@ -139,24 +160,27 @@ type psFirmware struct {
 }
 
 type psVMInfo struct {
-	ID             string             `json:"id"`
-	Name           string             `json:"name"`
-	State          string             `json:"state"`
-	Generation     num                `json:"generation"`
-	CPUs           num                `json:"cpus"`
-	Memory         num                `json:"memory"`
-	DynamicMemory  flag               `json:"dynamic_memory"`
-	Clustered      flag               `json:"clustered"`
-	Replication    string             `json:"replication"`
-	CheckpointType string             `json:"checkpoint_type"`
-	Version        string             `json:"version"` // configuration version ("9.0")
-	Path           string             `json:"path"`
-	Host           string             `json:"host"`
-	HostOS         string             `json:"host_os"`
-	Disks          list[psDrive]      `json:"disks"`
-	NICs           list[psNIC]        `json:"nics"`
-	Firmware       *psFirmware        `json:"firmware"`
-	Checkpoints    list[psCheckpoint] `json:"checkpoints"`
+	ID             string        `json:"id"`
+	Name           string        `json:"name"`
+	State          string        `json:"state"`
+	Generation     num           `json:"generation"`
+	CPUs           num           `json:"cpus"`
+	Memory         num           `json:"memory"`
+	DynamicMemory  flag          `json:"dynamic_memory"`
+	Clustered      flag          `json:"clustered"`
+	Replication    string        `json:"replication"`
+	CheckpointType string        `json:"checkpoint_type"`
+	Version        string        `json:"version"` // configuration version ("9.0")
+	Path           string        `json:"path"`
+	Host           string        `json:"host"`
+	HostOS         string        `json:"host_os"`
+	Disks          list[psDrive] `json:"disks"`
+	NICs           list[psNIC]   `json:"nics"`
+	Firmware       *psFirmware   `json:"firmware"`
+	// TPM: whether the VM has a virtual TPM (Get-VMSecurity), "on" or
+	// "off"; "" when the host could not say (a generation 1 VM has none).
+	TPM         string             `json:"tpm"`
+	Checkpoints list[psCheckpoint] `json:"checkpoints"`
 }
 
 type psListVM struct {
@@ -185,11 +209,16 @@ type psCheckpointResult struct {
 	CheckpointType string `json:"checkpoint_type"`
 	// Consistency of a recovery checkpoint: "application" (taken with the
 	// guest's help) or "crash" (Hyper-V refused that, Refused says why).
-	Consistency string             `json:"consistency"`
-	Refused     string             `json:"refused"`
-	Warnings    list[string]       `json:"warnings"`
-	Found       list[psCheckpoint] `json:"found"`
-	Drives      list[psDrive]      `json:"drives"`
+	Consistency string `json:"consistency"`
+	// GuestBackupType: "copy" when the guest's backup service was asked
+	// for a copy-type backup; empty when the host has no such setting or
+	// refused it (CopyRefused says why).
+	GuestBackupType string             `json:"guest_backup"`
+	CopyRefused     string             `json:"copy_refused"`
+	Refused         string             `json:"refused"`
+	Warnings        list[string]       `json:"warnings"`
+	Found           list[psCheckpoint] `json:"found"`
+	Drives          list[psDrive]      `json:"drives"`
 }
 
 type psRemoveResult struct {

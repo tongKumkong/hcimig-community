@@ -242,7 +242,11 @@ func (s *Server) track(pc *proto.Conn, job string, open bool) {
 
 // Drop closes the connections of job (the operator stopped the copy). The
 // guest adaptation is never interrupted. Blocks already written stay.
-func (s *Server) Drop(job string) (int, error) {
+func (s *Server) Drop(job string) (int, error) { return s.DropWhy(job, false) }
+
+// DropWhy is Drop; paused: the manager paused the copy to go on later, and
+// the session's steps end as paused, not as stopped or failed.
+func (s *Server) DropWhy(job string, paused bool) (int, error) {
 	if s.R != nil && s.R.Status().Phase == "finalizing" {
 		return 0, errors.New("the guest is being adapted; that is not interrupted")
 	}
@@ -255,7 +259,9 @@ func (s *Server) Drop(job string) (int, error) {
 	}
 	s.mu.Unlock()
 	for _, pc := range cs {
-		if s.R != nil {
+		if s.R != nil && paused {
+			s.R.MarkPaused(pc)
+		} else if s.R != nil {
 			s.R.MarkDropped(pc)
 		}
 		pc.Close()

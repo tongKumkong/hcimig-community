@@ -1,0 +1,141 @@
+package receiver
+
+// A look at the copied disks between two copies: what the system on them
+// is used for (a domain controller, a database server: inventory/roles.go).
+// A source that is read through its platform has nothing running in it
+// that could say, and the manager must know long before the cutover.
+//
+// The look is the boot image's probe-guest, run on this machine's
+// destination disks. It writes nothing: the disks are switched to
+// read-only for its time, file systems are mounted read-only without
+// journal replay, and everything is released again. The release is run a
+// second time from here whatever happened to the look (cut short, killed):
+// the next copy must find disks nobody holds and that can be written.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"hcimig/internal/inventory"
+	"hcimig/internal/trace"
+	"hcimig/internal/transfer"
+)
+
+// How long a look and its release may take. Together they stay well under
+// the time a sender waits for a new pass to be accepted (one minute): the
+// session is held during a look.
+var (
+	LookLimit    = 30 * time.Second
+	releaseLimit = 15 * time.Second
+)
+
+// LookCommand returns a transfer.Receiver.Look that runs command (the boot
+// image's /usr/lib/hcimig/probe-guest) on the destination disks.
+func LookCommand(command string, logf func(string, ...interface{})) func(tl *trace.Logger, targets []transfer.TargetInfo) (*inventory.GuestLook, error) {
+	return func(tl *trace.Logger, targets []transfer.TargetInfo) (*inventory.GuestLook, error) {
+		var devs []string
+		for _, t := range targets {
+			// Only real disks: an image file has no partitions to look at.
+			if strings.HasPrefix(t.Device, "/dev/") && !strings.ContainsAny(t.Device, " \t\n'\"") {
+				devs = append(devs, t.Device)
+			}
+		}
+		if len(devs) == 0 {
+			return nil, errors.New("no destination disk is a device")
+		}
+		env := append(os.Environ(), "HCIMIG_PROBE_DISKS="+strings.Join(devs, " "))
+		// Whatever happens to the look: release, from here too.
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), releaseLimit)
+			defer cancel()
+			rel := exec.CommandContext(ctx, command, "--release")
+			rel.Env = env
+			if out, err := rel.CombinedOutput(); err != nil {
+				tl.Event(trace.Warn, "guest.look", fmt.Sprintf("releasing the disks after the look: %v %s", err, strings.TrimSpace(string(out))), nil)
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), LookLimit)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, command)
+		cmd.Env = env
+		var out, errb bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errb
+		err := cmd.Run()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("it took longer than %s and was ended", LookLimit)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: %v %s", command, err, firstLine(errb.String()))
+		}
+		return ParseLook(out.Bytes())
+	}
+}
+
+// ParseLook reads what probe-guest printed: one line of JSON. What it
+// carries is text read off a disk: bounded and cleaned here.
+func ParseLook(b []byte) (*inventory.GuestLook, error) {
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || len(b) > 64<<10 {
+		return nil, errors.New("the look printed nothing that can be read")
+	}
+	var g inventory.GuestLook
+	if err := json.Unmarshal(b, &g); err != nil {
+		return nil, fmt.Errorf("the look's answer cannot be read: %v", err)
+	}
+	g.Hostname, g.OS, g.Platform = cleanText(g.Hostname, 63), cleanText(g.OS, 80), cleanText(g.Platform, 16)
+	if f := g.Facts; f != nil {
+		f.ProductType = cleanText(f.ProductType, 16)
+		f.Services, f.Units, f.Procs = cleanNames(f.Services, inventory.InterestingService), cleanNames(f.Units, inventory.InterestingUnit), nil
+		if f.ProductType == "" && len(f.Services) == 0 && len(f.Units) == 0 && !f.Oratab {
+			g.Facts = nil
+		}
+	}
+	return &g, nil
+}
+
+// cleanNames keeps at most 64 names that are of the kind asked for and
+// made of plain characters.
+func cleanNames(in []string, want func(string) bool) []string {
+	var out []string
+	for _, s := range in {
+		s = cleanText(s, 64)
+		if s == "" || !want(s) || strings.ContainsAny(s, " \\/\"'<>|&;`") {
+			continue
+		}
+		if out = append(out, s); len(out) == 64 {
+			break
+		}
+	}
+	return out
+}
+
+func cleanText(s string, n int) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(s))
+	if len(s) > n {
+		s = s[:n]
+	}
+	return s
+}
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
+}

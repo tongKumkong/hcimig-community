@@ -34,7 +34,12 @@ func TestCtlMachinesPagesAndCSV(t *testing.T) {
 				if q.Get("q") != "" && q.Get("q") != name {
 					continue
 				}
-				rows = append(rows, map[string]interface{}{"id": fmt.Sprintf("id%04d", i), "kind": "job", "name": name, "ips": []string{"10.0.0.1"}, "status": "ready"})
+				row := map[string]interface{}{"id": fmt.Sprintf("id%04d", i), "kind": "job", "name": name, "ips": []string{"10.0.0.1"}, "status": "ready"}
+				if q.Get("ref") == "1" {
+					// The source platform's reference of the VM, sent when asked.
+					row["source_ref"] = fmt.Sprintf("=vm-%d", i)
+				}
+				rows = append(rows, row)
 			}
 			total := n
 			if q.Get("q") != "" {
@@ -74,5 +79,15 @@ func TestCtlMachinesPagesAndCSV(t *testing.T) {
 	}
 	if refs := readCSVColumnOpt(f, "ref"); refs != nil {
 		t.Fatalf("ref column found: %v", refs)
+	}
+	// The columns of before stay where they were; source_ref is the last
+	// one, and a value a spreadsheet would run as a formula is made text.
+	head := strings.Split(strings.TrimSpace(strings.SplitN(b.String(), "\n", 2)[0]), ",")
+	before := "id,kind,name,source,status,group,cause,site,platform,connection,datacenter,cluster,host,folder,destination,wave,os,ips,percent,created"
+	if strings.Join(head[:len(head)-1], ",") != before || head[len(head)-1] != "source_ref" {
+		t.Fatalf("columns: %v", head)
+	}
+	if refs := readCSVColumn(f, "source_ref"); len(refs) != 3 || refs[2] != "'=vm-2" {
+		t.Fatalf("source_ref: %v", refs)
 	}
 }

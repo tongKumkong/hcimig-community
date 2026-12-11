@@ -14,17 +14,17 @@
   var H = 3600000, D = 24 * H;
   // The calls this demo knows, as an up-to-date manager would list them.
   // GET /api/capabilities, as docs/api.md lists them (round 5).
-  var FEATURES = ['accounts', 'accounts.sessions', 'archive', 'backup', 'batch', 'batch.selects', 'capabilities', 'machines.half-made', 'scp.deep-check', 'settings.virtio', 'destinations.rename', 'act.remove-with-vm', 'nodes.forget-stops-reader', 'collector.where', 'scp.route-policy-image', 'machines.no-tools', 'connections.server-name',
+  var FEATURES = ['after-check', 'notifications', 'hooks', 'accounts', 'accounts.sessions', 'archive', 'backup', 'batch', 'batch.selects', 'capabilities', 'machines.half-made', 'scp.deep-check', 'settings.virtio', 'destinations.rename', 'act.remove-with-vm', 'nodes.forget-stops-reader', 'collector.where', 'scp.route-policy-image', 'machines.no-tools', 'connections.server-name',
     'connections.tree', 'connections.tree.folder', 'connections.vms', 'jobs.target', 'jobs.time-zone',
-    'machines', 'machines.act', 'machines.act.operations', 'machines.apply-rules', 'machines.pipeline', 'machines.plan', 'manager.new-vm-key', 'options.ceilings', 'manager.network',
+    'machines', 'machines.act', 'machines.act.operations', 'machines.apply-rules', 'machines.pipeline', 'machines.plan', 'manager.new-vm-key', 'options.ceilings', 'options.source-free', 'manager.network',
     'mappings', 'mappings.resolve', 'mappings.resolve.networks', 'mappings.scp-ids', 'scp',
     'scp.tenants.quota', 'state.slim', 'state.lean', 'audit', 'audit.filters', 'accounts.cookie',
-    'me.abilities', 'act.target-object', 'connections.inventory.own', 'summary', 'waves'];
+    'me.abilities', 'act.target-object', 'connections.inventory.own', 'summary', 'waves', 'plans', 'app-groups'];
   var ABILITIES = {
-    operator: ['view', 'password.own', 'jobs.create', 'jobs.act', 'jobs.target', 'batch', 'resolve', 'waves.act'],
+    operator: ['view', 'password.own', 'jobs.create', 'jobs.act', 'jobs.target', 'batch', 'resolve', 'plans', 'waves.act'],
     'read-only': ['view', 'password.own'],
     admin: ['view', 'password.own', 'jobs.create', 'jobs.act', 'jobs.target', 'batch', 'resolve', 'waves.act', 'jobs.takeover', 'mappings.edit',
-      'destinations.edit', 'connections.edit', 'scp.edit', 'settings', 'network', 'accounts', 'audit', 'archive', 'backup', 'restore']
+      'destinations.edit', 'connections.edit', 'scp.edit', 'settings', 'network', 'accounts', 'audit', 'archive', 'backup', 'restore', 'plans']
   };
 
   // ------------------------------------------------------------- waves
@@ -87,7 +87,20 @@
     });
     var state = !c.machines ? 'planned' : c.done === c.machines ? 'done' : c.cutting_over ? 'cutting-over' : c.ready + c.done === c.machines ? 'ready'
       : !c.copying && !c.ready && !c.done && !c.problems ? 'planned' : 'copying';
+    // Held by a machine that needs a look after its cutover: only while
+    // that machine still does (as the manager ends the hold by itself).
+    var hj = w.hold && this.jobs[w.hold.job];
+    if (w.hold && !(hj && hj.state === 'done' && hj.check && hj.check.state === 'look' && hj.wave === w.name)) delete w.hold;
     return Object.assign(clone(w), { state: state, counts: c });
+  };
+  // An older manager has no check after the cutover: no record of it on a
+  // job, no setting, no hold.
+  W.oldCut = function () {
+    if (this._oldCut) return;
+    this._oldCut = true;
+    var self = this;
+    Object.keys(this.jobs).forEach(function (k) { var j = self.jobs[k]; delete j.check; delete j.back; delete j.answer_before; });
+    this._rowsClean = false;
   };
   W.wavesList = function () {
     var self = this, rows = this.machineRows();
@@ -112,6 +125,12 @@
       if (t < Date.parse(w.window_start) || t > Date.parse(w.window_end)) throw fail('the time ' + at + ' is outside the window of wave ' + w.name + ' (' + w.window_start + ' to ' + w.window_end + ')');
       each(this.waveJobs(w.name), function (j) { self.actOne(j, 'plan-cutover', iso(t)); });
     } else if (action === 'pause' || action === 'resume') each(this.waveJobs(w.name), function (j) { self.actOne(j, action); });
+    else if (action === 'release-hold') {
+      // As the manager: a person lets the planned cutovers of a held wave go on.
+      if (!w.hold) throw fail('the wave is not held', 409);
+      delete w.hold; this._rowsClean = false; this.changed();
+      return { ok: true };
+    }
     else throw fail('unknown action "' + action + '"');
     this._rowsClean = false; this.changed();
     return { action: action, wave: w.name, done: done, refused: refused };
@@ -246,6 +265,7 @@
     body = body || {}; was = was || {};
     if ((m = /^\/api\/waves\/([^/]+)\/([^/]+)$/.exec(p))) { act = 'wave.' + m[2]; target = decodeURIComponent(m[1]); }
     else if ((m = /^\/api\/waves(\/([^/]+))?$/.exec(p))) { act = method === 'POST' ? 'wave.create' : method === 'DELETE' ? 'wave.remove' : 'wave.change'; target = m[2] ? decodeURIComponent(m[2]) : ''; }
+    else if ((m = /^\/api\/plans(\/([^/]+)(\/apply)?)?$/.exec(p))) { act = m[3] ? 'plan.apply' : method === 'DELETE' ? 'plan.remove' : 'plan.import'; target = m[2] ? decodeURIComponent(m[2]) : ''; }
     else if (p === '/api/machines/act') act = 'machines.act';
     else if (p === '/api/jobs/batch') act = 'jobs.batch';
     else if (p === '/api/mappings') act = 'mappings.set';
@@ -265,6 +285,307 @@
     else if ((m = /^\/api\/nodes\/([^/]+)$/.exec(p)) && method === 'DELETE') { act = 'node.remove'; target = m[1]; }
     this.audit.unshift({ at: iso(Date.now()), actor: this.session ? this.session.name : 'admin', action: act, target: target, remote: '192.0.2.10:51234', result: err ? (err.message || 'HTTP ' + (err.status || 400)) : '', f: f });
   };
+  // ------------------------------------------------- application groups
+  // The machines of one service, cut over together (docs: application
+  // groups). The answers have the manager's shapes; the cutover is played:
+  // every final copy first, no new VM started until all are in, then the
+  // tiers one after another.
+  var GROUP_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, GROUP_TIERS = 20;
+  W.groupsSeed = function () {
+    if (this.appGroups) return;
+    this.appGroups = {};
+    var self = this, jobs = vals(this.jobs).sort(function (a, b) { return a.id < b.id ? -1 : 1; });
+    var mk = function (name, note) {
+      return (self.appGroups[name] = { name: name, note: note, account: '', tier_wait_seconds: 0, hold_after_minutes: 0, cutover_plan: null, plan_wait: '', plan_missed: null, created: iso(Date.now() - 5 * D) });
+    };
+    // Only at the size of a real migration: the small demo keeps its
+    // machines as they are (make a group there to see one).
+    if (jobs.length < 100) return;
+    var free = function (st) { return jobs.filter(function (j) { var s = self.nodes[j.source_node], r = self.nodes[j.receiver]; return j.state === st && !j.app_group && !j.paused && !j.cutover_plan && s && s.online && r && r.online; }); };
+    var ready = free('synced').slice(-7), copying = free('syncing').slice(-1);
+    if (ready.length < 7) return;
+    mk('erp-shop', 'the shop: database, two application servers, web');
+    [1, 2, 2, 3].forEach(function (tier, i) { ready[i].app_group = 'erp-shop'; ready[i].app_tier = tier; });
+    mk('crm-portal', 'customer portal');
+    [1, 2, 2].forEach(function (tier, i) { ready[4 + i].app_group = 'crm-portal'; ready[4 + i].app_tier = tier; });
+    if (copying[0]) { copying[0].app_group = 'crm-portal'; copying[0].app_tier = 3; }
+  };
+  W.groupJobs = function (name) {
+    var self = this;
+    return Object.keys(this.jobs).map(function (k) { return self.jobs[k]; }).filter(function (j) { return j.app_group === name; })
+      .sort(function (a, b) { return (a.app_tier || 1) - (b.app_tier || 1) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0); });
+  };
+  W.groupSees = function (g, js) {
+    if (!this.limited()) return true;
+    if (!js.length) return g.account === this.session.name;
+    var seen = {};
+    this.visibleRows(this.machineRowsAll()).forEach(function (r) { seen[r.id] = true; });
+    return js.every(function (j) { return seen[j.id]; });
+  };
+  function groupCounts(js) {
+    var c = { machines: 0, tiers: 0, ready: 0, copying: 0, done: 0, problems: 0 };
+    js.forEach(function (j) {
+      c.machines++; c.tiers = Math.max(c.tiers, j.app_tier || 1);
+      if (j.state === 'done') c.done++; else if (j.state === 'synced') c.ready++; else if (j.state === 'failed') c.problems++; else c.copying++;
+    });
+    return c;
+  }
+  function cutActive(c) { return !!c && !c.ended; }
+  function groupState(g, c) {
+    if (cutActive(g._cut) && g._cut.hold) return 'held';
+    if (cutActive(g._cut)) return 'cutting-over';
+    if (!c.machines) return 'empty';
+    if (c.done === c.machines) return 'done';
+    if (c.ready + c.done === c.machines) return c.done ? 'partly-done' : 'ready';
+    return 'copying';
+  }
+  // partOf: where a machine stands in the group's cutover (the manager's memberStatus).
+  function partOf(c, mem, j) {
+    if (mem.note && mem.left) return 'left-out';
+    if (c.phase === 'given-up') return 'given-up';
+    if (mem.up) return 'up';
+    if (j.state === 'done') return 'started';
+    if (j.state === 'failed') return 'failed';
+    if (j.group_wait) return mem.told ? 'source-told' : 'ready';
+    return 'final-copy';
+  }
+  W.groupCutView = function (g) {
+    var c = g._cut, self = this;
+    if (!c) return null;
+    var v = { id: c.id, asked: c.asked, by: c.by, phase: c.phase, active: cutActive(c), tier: c.tier, tiers: c.tiers, hold: c.hold ? clone(c.hold) : null, ended: c.ended || null, why: c.why || '', decisions: c.decisions.slice(),
+      machines: 0, ready: 0, started: 0, up: 0, failed: 0, left_out: 0 };
+    Object.keys(c.members).forEach(function (id) {
+      var j = self.jobs[id], mem = c.members[id];
+      if (!j) return;
+      var st = partOf(c, mem, j);
+      if (st === 'left-out') { v.left_out++; return; }
+      v.machines++;
+      if (st === 'ready' || st === 'source-told') v.ready++; else if (st === 'started') v.started++; else if (st === 'up') { v.started++; v.up++; } else if (st === 'failed') v.failed++;
+    });
+    return v;
+  };
+  W.groupPublic = function (g) { var x = {}; Object.keys(g).forEach(function (k) { if (k.charAt(0) !== '_') x[k] = g[k]; }); return clone(x); };
+  W.groupNotReady = function (g, js) {
+    var self = this, out = [], open = 0;
+    js.forEach(function (j) {
+      if (j.state === 'done') return;
+      open++;
+      var s = self.nodes[j.source_node], r = self.nodes[j.receiver], why = '';
+      if (j.paused) why = 'it is paused: resume it first';
+      else if (j.state !== 'synced') why = j.state === 'failed' ? 'its last copy failed: ' + (j.detail || 'see its record') : j.state === 'syncing' ? 'a copy of it is running: wait until it is in sync' : 'it has no finished copy yet';
+      else if (!s || !s.online) why = 'the source agent is not reporting in';
+      else if (!r || !r.online) why = 'its new VM is not reporting in';
+      if (why) out.push({ id: j.id, name: j.name, reason: why });
+    });
+    if (!open) out.push({ id: '', name: g.name, reason: js.length ? 'every machine of the group is cut over already' : 'the group has no machines' });
+    return out;
+  };
+  W.groupDetail = function (g) {
+    var self = this, js = this.groupJobs(g.name), c = groupCounts(js), sources = { keep: 0, disconnect: 0, shutdown: 0 }, cut = g._cut;
+    var members = js.map(function (j) {
+      var after = j.source_after || (j.shutdown_source ? 'shutdown' : 'keep'), mem = cut && cut.members[j.id];
+      if (j.state !== 'done') sources[after] = (sources[after] || 0) + 1;
+      return { id: j.id, name: j.name, tier: j.app_tier || 1, state: j.state, status: mem ? partOf(cut, mem, j) : '', note: mem ? mem.note || '' : '', up_how: mem ? mem.up_how || '' : '', skipped: false,
+        source_after: after, source_first: false, wave: j.wave || '', detail: String(j.detail || '').slice(0, 300) };
+    });
+    return { group: this.groupPublic(g), state: groupState(g, c), counts: c, members: members, sources: sources, not_ready: cutActive(cut) ? [] : this.groupNotReady(g, js), cutover: this.groupCutView(g) };
+  };
+  W.groupsHeld = function () {
+    var self = this;
+    return vals(this.appGroups || {}).filter(function (g) { return cutActive(g._cut) && g._cut.hold && self.groupSees(g, self.groupJobs(g.name)); })
+      .map(function (g) { var h = g._cut.hold; return { name: g.name, since: h.at, why: h.why, machine: h.name, text: h.text }; })
+      .sort(function (a, b) { return a.since < b.since ? -1 : a.since > b.since ? 1 : a.name < b.name ? -1 : 1; }).slice(0, 20);
+  };
+  W.groupWho = function () { return this.session ? this.session.name : 'an admin'; };
+  // groupAssign: as the manager's set-app-group: "" takes the machine out.
+  W.groupAssign = function (j, name, tier) {
+    if (j.app_group && cutActive((this.appGroups[j.app_group] || {})._cut)) throw fail('application group ' + j.app_group + ' is being cut over: its machines stay as they are until that is over');
+    if (!name) { delete j.app_group; delete j.app_tier; return; }
+    var g = this.appGroups[name];
+    if (!g) throw fail('no such application group: ' + name);
+    if (cutActive(g._cut)) throw fail('application group ' + name + ' is being cut over: its machines stay as they are until that is over');
+    if (j.state === 'done' || j.state === 'cutover') throw fail('the cutover has started or is over');
+    if (tier < 0 || tier > GROUP_TIERS) throw fail('a tier is a number from 1 to ' + GROUP_TIERS);
+    j.app_tier = tier || (j.app_group === name ? j.app_tier : 0) || 1;
+    j.app_group = name;
+  };
+  W.groupCutStart = function (g) {
+    var self = this, js = this.groupJobs(g.name), miss = this.groupNotReady(g, js);
+    if (miss.length) { var e = fail('application group ' + g.name + ' cannot be cut over yet: ' + miss.length + ' of its machines are not ready', 409); e.body = { refused: miss, action: 'cutover', group: g.name }; throw e; }
+    var c = groupCounts(js);
+    g._cut = { id: 'gc' + Date.now().toString(36), asked: iso(Date.now()), by: this.groupWho(), phase: 'final-copies', tier: c.tiers, tiers: c.tiers, hold: null, ended: null, why: '', decisions: [], members: {} };
+    g.cutover_plan = null; g.plan_wait = ''; g.plan_missed = null;
+    js.forEach(function (j) {
+      if (j.state === 'done') return;
+      g._cut.members[j.id] = { tier: j.app_tier || 1 };
+      self.startPass(j, true);
+      self.jobLog(j, Date.now(), 'cutover of application group ' + g.name + ': this machine\'s final copy starts; its new VM is started with the group');
+    });
+  };
+  // A member's final copy and adaptation are done: it waits for its group.
+  var groupBaseFinish = W.finishCutover;
+  W.finishCutover = function (j) {
+    var g = j.app_group && (this.appGroups || {})[j.app_group], c = g && g._cut;
+    if (cutActive(c) && c.members[j.id] && !c.members[j.id].started && !c.members[j.id].left) {
+      j.group_wait = { since: iso(Date.now()), switched: true };
+      j.detail = 'ready: waits for the other machines of application group ' + g.name;
+      this.jobLog(j, Date.now(), 'switched to its own disks, not started: waits for the other machines of application group ' + g.name);
+      return;
+    }
+    return groupBaseFinish.apply(this, arguments);
+  };
+  W.groupsTick = function () {
+    var self = this, now = Date.now(), dirty = false;
+    vals(this.appGroups || {}).forEach(function (g) {
+      // A planned cutover whose time has come.
+      if (g.cutover_plan && !cutActive(g._cut) && Date.parse(g.cutover_plan) <= now) {
+        try { self.groupCutStart(g); } catch (e) { g.plan_missed = { at: g.cutover_plan, why: e.message, when: iso(now) }; g.cutover_plan = null; }
+        dirty = true;
+      }
+      var c = g._cut;
+      if (!cutActive(c) || c.hold) return;
+      var ids = Object.keys(c.members).filter(function (id) { return self.jobs[id] && !c.members[id].left; });
+      var inTier = function (t) { return ids.filter(function (id) { return c.members[id].tier === t; }); };
+      if (c.phase === 'final-copies') {
+        var bad = ids.filter(function (id) { return self.jobs[id].state === 'failed'; })[0];
+        if (bad) {
+          var bj = self.jobs[bad];
+          c.hold = { at: iso(now), why: 'member-failed', job: bad, name: bj.name, text: 'its cutover failed: ' + (bj.detail || 'see its record') + ' No new VM of the group has been started.', choices: ['retry', 'start-good', 'give-up'] };
+          dirty = true; return;
+        }
+        if (ids.every(function (id) { return self.jobs[id].group_wait; })) { c.phase = 'sources-off'; c.tier = c.tiers; dirty = true; }
+        return;
+      }
+      if (c.phase === 'sources-off') {
+        // One tier a second, the last tier first.
+        inTier(c.tier).forEach(function (id) { var j = self.jobs[id]; if ((j.source_after || (j.shutdown_source ? 'shutdown' : 'keep')) !== 'keep') c.members[id].told = true; });
+        if (c.tier > 1) c.tier--; else { c.phase = 'starting'; c.tier = 1; c._at = 0; }
+        dirty = true; return;
+      }
+      if (c.phase === 'starting') {
+        var tier = inTier(c.tier);
+        if (!c._at) {
+          tier.forEach(function (id) { var j = self.jobs[id]; c.members[id].started = iso(now); delete j.group_wait; groupBaseFinish.call(self, j); });
+          c._at = now; dirty = true; return;
+        }
+        if (now - c._at < 3000) return;
+        tier.forEach(function (id) { c.members[id].up = iso(now); c.members[id].up_how = 'its guest tools answer'; });
+        c._at = 0; dirty = true;
+        if (c.tier < c.tiers) { c.tier++; return; }
+        c.phase = 'done'; c.ended = iso(now);
+      }
+    });
+    if (dirty) this.changed();
+  };
+  var groupBaseTick = W.tick;
+  W.tick = function () { groupBaseTick.apply(this, arguments); this.groupsTick(); };
+  W.groupsHandle = function (name, action, method, body) {
+    this.groupsSeed();
+    var self = this, G = this.appGroups, who = this.groupWho();
+    var check = function (b) {
+      if (!GROUP_NAME.test(String(b.name || ''))) throw fail('an application group needs a name of letters, digits, . _ - (at most 64, no spaces)');
+      if (b.tier_wait_seconds < 0 || b.tier_wait_seconds > 3600) throw fail('tier_wait_seconds: 0 to 3600');
+      if (b.hold_after_minutes < 0 || b.hold_after_minutes > 1440) throw fail('hold_after_minutes: 0 to 1440');
+    };
+    if (!name) {
+      if (method === 'GET') {
+        return { groups: vals(G).map(function (g) { var js = self.groupJobs(g.name); return { g: g, js: js }; }).filter(function (x) { return self.groupSees(x.g, x.js); })
+          .map(function (x) { var c = groupCounts(x.js); return Object.assign(self.groupPublic(x.g), { state: groupState(x.g, c), counts: c, cutover: self.groupCutView(x.g) }); })
+          .sort(function (a, b) { return a.name < b.name ? -1 : 1; }) };
+      }
+      if (method !== 'POST') throw fail('GET or POST', 405);
+      check(body);
+      if (G[body.name]) throw fail('application group ' + body.name + ' exists already');
+      G[body.name] = { name: body.name, note: String(body.note || ''), account: this.limited() ? this.session.name : '', tier_wait_seconds: +body.tier_wait_seconds || 0, hold_after_minutes: +body.hold_after_minutes || 0,
+        cutover_plan: null, plan_wait: '', plan_missed: null, created: iso(Date.now()) };
+      this.changed();
+      return this.groupPublic(G[body.name]);
+    }
+    var g = G[name];
+    if (!g || !this.groupSees(g, this.groupJobs(name))) throw fail('no such application group: ' + name, 404);
+    var active = cutActive(g._cut);
+    if (!action) {
+      if (method === 'GET') return this.groupDetail(g);
+      if (method === 'DELETE') {
+        if (active) throw fail('application group ' + name + ' is being cut over: it cannot be removed now');
+        var had = this.groupJobs(name);
+        had.forEach(function (j) { delete j.app_group; delete j.app_tier; });
+        delete G[name]; this.changed();
+        return { ok: true, machines: had.length };
+      }
+      if (method !== 'PUT') throw fail('GET, PUT or DELETE', 405);
+      check(Object.assign({}, body, { name: name }));
+      g.note = String(body.note || ''); g.tier_wait_seconds = +body.tier_wait_seconds || 0; g.hold_after_minutes = +body.hold_after_minutes || 0;
+      this.changed();
+      return this.groupPublic(g);
+    }
+    if (method !== 'POST') throw fail('POST', 405);
+    var out = { action: action, group: name, done: [], refused: [] };
+    var each = function (ids, fn) {
+      arr(ids).forEach(function (id) {
+        var j = self.jobs[id];
+        try { if (!j) throw fail('no such machine'); fn(j); out.done.push(id); } catch (e) { out.refused.push({ id: id, name: j ? j.name : id, reason: e.message }); }
+      });
+    };
+    switch (action) {
+      case 'rename':
+        if (!GROUP_NAME.test(String(body.to || ''))) throw fail('an application group needs a name of letters, digits, . _ - (at most 64, no spaces)');
+        if (G[body.to]) throw fail('application group ' + body.to + ' exists already');
+        if (active) throw fail('application group ' + name + ' is being cut over: it cannot be renamed now');
+        var moved = this.groupJobs(name);
+        moved.forEach(function (j) { j.app_group = body.to; });
+        delete G[name]; g.name = body.to; G[body.to] = g;
+        out.group = body.to; out.name = body.to; out.was = name; out.machines = moved.length;
+        break;
+      case 'add': each(body.ids, function (j) { self.groupAssign(j, name, +body.tier || 0); }); break;
+      case 'set-tier':
+        if (!(body.tier >= 1 && body.tier <= GROUP_TIERS)) throw fail('a tier is a number from 1 to ' + GROUP_TIERS);
+        each(body.ids, function (j) { if (j.app_group !== name) throw fail('it is not in application group ' + name); self.groupAssign(j, name, +body.tier); });
+        break;
+      case 'remove': each(body.ids, function (j) { if (j.app_group !== name) throw fail('it is not in application group ' + name); self.groupAssign(j, '', 0); }); break;
+      case 'cutover':
+        if (active) throw fail('application group ' + name + ' is being cut over already');
+        this.groupCutStart(g);
+        out.done = Object.keys(g._cut.members); out.cutover = this.groupCutView(g);
+        break;
+      case 'plan':
+        if (active) throw fail('application group ' + name + ' is being cut over already');
+        if (!body.at) { g.cutover_plan = null; g.plan_wait = ''; g.plan_missed = null; break; }
+        if (isNaN(Date.parse(body.at)) || Date.parse(body.at) < Date.now() - 60000) throw fail('the time of a planned cutover is in the future');
+        g.cutover_plan = iso(Date.parse(body.at)); g.plan_wait = ''; g.plan_missed = null; out.at = g.cutover_plan;
+        break;
+      case 'retry': case 'start-good': case 'give-up':
+        var c = g._cut;
+        if (!active || (action !== 'give-up' && !c.hold)) throw fail('the group\'s cutover is not held: there is nothing to ' + (action === 'retry' ? 'try again' : 'decide'));
+        if (action === 'give-up' && c.phase !== 'final-copies') throw fail('new VMs of the group are started already: this cutover cannot be given up any more');
+        var ids = Object.keys(c.members).filter(function (id) { return self.jobs[id] && !c.members[id].left; });
+        if (action === 'retry') {
+          ids.forEach(function (id) { var j = self.jobs[id]; if (j.state === 'failed') self.startPass(j, true); });
+          c.decisions.push(who + ': try again'); c.hold = null;
+        } else if (action === 'start-good') {
+          var left = ids.filter(function (id) { return self.jobs[id].state === 'failed'; });
+          left.forEach(function (id) { c.members[id].left = true; c.members[id].note = 'left out by ' + who + ': it was not ready (member-failed)'; });
+          c.decisions.push(who + ': start the ones that are good, without ' + left.map(function (id) { return self.jobs[id].name; }).join(', ')); c.hold = null;
+        } else {
+          ids.forEach(function (id) {
+            var j = self.jobs[id], lp = j.passes[j.passes.length - 1];
+            if (j.state === 'done') return;
+            if (lp && lp.final) lp.given_up = true;
+            delete j.group_wait; j.progress = null; delete j._speed; delete j._finAt; delete j.adapting;
+            j.state = 'failed'; j.detail = 'the cutover of application group ' + name + ' was given up by ' + who + ': no new VM was started; the copies are kept';
+            self.jobLog(j, Date.now(), j.detail);
+          });
+          c.decisions.push(who + ': give up this cutover'); c.hold = null; c.phase = 'given-up'; c.ended = iso(Date.now()); c.why = 'given up by ' + who;
+        }
+        out.cutover = this.groupCutView(g);
+        break;
+      default: throw fail('no such action: ' + action, 404);
+    }
+    this._rowsClean = false;
+    this.changed();
+    return out;
+  };
+
   W.netSeed = function () {
     if (this.net) return;
     this.net = { managed: true, settings: { net: 'static', ip: '192.0.2.50/24', gw: '192.0.2.1', dns: '192.0.2.53 192.0.2.54', nic: 'ens192' },
@@ -272,14 +593,15 @@
   };
 
   // ------------------------------------------------------------ routes
-  var READ_OK = /^\/api\/(me|events|machines|summary|waves(\/[^/]+)?|connections|jobs\/[^/]+|jobs\/batch(\/[^/]+)?|capabilities|auth)$/;
+  var READ_OK = /^\/api\/(me|events|machines|summary|waves(\/[^/]+)?|app-groups(\/[^/]+)?|connections|jobs\/[^/]+|jobs\/batch(\/[^/]+)?|capabilities|auth)$/;
   var baseHandle = W.handle;
   W.handle = function (path, o) {
     var url = path.split('?'), p = url[0], q = {}, method = o.method || 'GET', body = o.body || {}, m, self = this;
     if (typeof body === 'string') { try { body = JSON.parse(body); } catch (e) { body = {}; } }
     (url[1] || '').split('&').forEach(function (kv) { var x = kv.split('='); if (x[0]) q[decodeURIComponent(x[0])] = decodeURIComponent((x[1] || '').replace(/\+/g, ' ')); });
     // An older manager (?demo=1&old=1): none of the newer calls.
-    if (this.old && /^\/api\/(capabilities|machines|summary|waves|me|accounts|archive|audit|backup|restore|manager\/network|mappings)/.test(p)) throw fail('404 page not found', 404);
+    if (this.old) this.oldCut();
+    if (this.old && /^\/api\/(capabilities|machines|summary|waves|app-groups|me|accounts|archive|audit|backup|restore|manager\/network|mappings|plans)/.test(p)) throw fail('404 page not found', 404);
     if (p === '/api/login' && body.name) {
       this.accountsSeed();
       var a = this.accounts[String(body.name).trim()];
@@ -312,7 +634,7 @@
         if (!c0 || !(has(s.scope.connections, cn0) || c0.account === s.name)) throw fail('no such connection', 404);
       } else if (method === 'GET' && !READ_OK.test(p)) throw this.mayNot(p === '/api/state' ? 'read the whole state (it is for admins)' : 'read ' + p);
       if (method !== 'GET' && s.role === 'read-only') throw this.mayNot('change anything (read-only)');
-      if (method !== 'GET' && !/^\/api\/(machines\/act|jobs(\/batch)?|jobs\/[^/]+\/[a-z-]+|waves\/[^/]+\/[a-z-]+|mappings\/resolve)$/.test(p)) throw this.mayNot(/^\/api\/waves/.test(p) ? 'change waves themselves (admins do)' : 'do this (admins do)');
+      if (method !== 'GET' && !/^\/api\/(machines\/act|jobs(\/batch)?|jobs\/[^/]+\/[a-z-]+|waves\/[^/]+\/[a-z-]+|app-groups(\/[^/]+(\/[a-z-]+)?)?|mappings\/resolve)$/.test(p)) throw this.mayNot(/^\/api\/waves/.test(p) ? 'change waves themselves (admins do)' : 'do this (admins do)');
       if ((m = /^\/api\/waves\/([^/]+)/.exec(p)) && !this.mayWave(decodeURIComponent(m[1]))) throw fail('no such wave', 404);
       if ((m = /^\/api\/jobs\/([^/]+)$/.exec(p)) && m[1] !== 'batch' && !this.visibleRows(this.machineRowsAll()).some(function (r) { return r.id === m[1]; })) throw fail('no such job', 404);
     }
@@ -329,6 +651,8 @@
       if (!one || lim && !(has(s.scope.connections, one.name) || one.account === s.name)) throw fail('no such connection', 404);
       return one;
     }
+    // Application groups.
+    if ((m = /^\/api\/app-groups(?:\/([^/]+))?(?:\/([a-z-]+))?$/.exec(p))) return this.groupsHandle(m[1] ? decodeURIComponent(m[1]) : '', m[2] || '', method, body);
     // Waves.
     if (p === '/api/waves' && method === 'GET') return { waves: this.wavesList() };
     if (p === '/api/waves' && method === 'POST') {
@@ -461,7 +785,7 @@
       CEIL.forEach(function (c) {
         if (body[c[0]] == null) return;
         var n = +body[c[0]];
-        if (!(n >= 0 && n <= c[2]) || Math.floor(n) !== n) throw fail('the most ' + c[3] + ': a number from 1 to ' + c[2] + ', or 0 for the default');
+        if (!(n >= 0 && n <= c[2]) || Math.floor(n) !== n) throw fail((c[4] || 'the most ') + c[3] + ': a number from 1 to ' + c[2] + ', or 0 for the default');
         if (n) co[c[0]] = n; else delete co[c[0]];
       });
       self2.changed();
@@ -513,6 +837,7 @@
     if (p === '/api/auth' && res) res.accounts = !!(this.accounts && Object.keys(this.accounts).length);
     if (p === '/api/summary' && res) res.waves = this.wavesList().filter(function (w) { return Date.parse(w.window_end) > Date.now(); }).slice(0, 5)
       .map(function (w) { return { name: w.name, window_start: w.window_start, window_end: w.window_end, state: w.state, machines: w.counts.machines }; });
+    if (p === '/api/summary' && res) { this.groupsSeed(); res.app_groups_held = this.groupsHeld(); }
     if (p === '/api/state' && res && res.options) Object.assign(res.options, { time_zone: this.options.time_zone || '', archive_after_days: this.options.archive_after_days || 30 }, this.ceilingsNow());
     // The shell (jobs=0) and a few named jobs (ids=), as docs/api.md.
     if (p === '/api/state' && res && q.jobs === '0') { var jobsAll = this.jobs; res.jobs = []; res.nodes = res.nodes.filter(function (n) { return (!n.job_id || !jobsAll[n.job_id]) && (n.kind === 'collector' || n.kind === 'hyperv-host'); }).map(function (n) { var c = Object.assign({}, n); delete c.status; return c; }); }
@@ -529,7 +854,8 @@
   var CEIL = [['copies_per_host_max', 4, 16, 'copies at the same time from one host'], ['copies_per_datastore_max', 16, 1000, 'copies at once writing to one datastore'],
     ['copies_per_site_max', 16, 1000, 'copies at once read at one other site'], ['copies_total_max', 100, 10000, 'copies at once in all'],
     ['creates_per_destination_max', 8, 100, 'new VMs created at once on one destination'], ['batch_parallel_max', 32, 500, 'readers a batch add starts at once'],
-    ['handover_parallel_max', 8, 100, 'hand-overs to SCP at once']];
+    ['handover_parallel_max', 8, 100, 'hand-overs to SCP at once'],
+    ['source_free_pct', 5, 50, 'per cent of a source datastore kept free while a snapshot is held', 'the '], ['source_free_gib', 10, 100000, 'GiB kept free on a source datastore while a snapshot is held', 'the ']];
   W.ceilingsNow = function () {
     var co = this.options.ceil || {}, out = { ceilings: [] };
     CEIL.forEach(function (c) { out[c[0]] = co[c[0]] || c[1]; out.ceilings.push({ key: c[0], value: co[c[0]] || c[1], default: c[1], max: c[2], set: !!co[c[0]] }); });

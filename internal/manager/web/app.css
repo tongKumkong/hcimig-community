@@ -1064,12 +1064,18 @@ body {
 .badge.tone-ok .badge-dot { box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 25%, transparent); }
 
 /* ------------------------------------------------------- page entrance */
-.main.is-entering .page > * { animation: enter 320ms var(--ease-out) both; }
+/* The one-shot animations of a page that was just opened fill BACKWARDS only:
+   an animation that keeps its end state (both, forwards) leaves each block
+   its own layer for as long as the class stays, and a menu that opens out
+   of one block (Export in the page head) is then drawn UNDER the next block
+   (the sticky filter bar). Seen 2026-12-11 after going back from a machine
+   to the list. */
+.main.is-entering .page > * { animation: enter 320ms var(--ease-out) backwards; }
 .main.is-entering .page > *:nth-child(2) { animation-delay: 40ms; }
 .main.is-entering .page > *:nth-child(3) { animation-delay: 80ms; }
 .main.is-entering .page > *:nth-child(4) { animation-delay: 120ms; }
 .main.is-entering .page > *:nth-child(n+5) { animation-delay: 160ms; }
-.main.is-entering .turn-grid > * { animation: enter 360ms var(--ease-out) both; }
+.main.is-entering .turn-grid > * { animation: enter 360ms var(--ease-out) backwards; }
 .main.is-entering .turn-grid > *:nth-child(2) { animation-delay: 70ms; }
 .main.is-entering .turn-grid > *:nth-child(3) { animation-delay: 140ms; }
 @keyframes enter { from { opacity: 0; transform: translateY(8px); } }
@@ -1141,7 +1147,7 @@ body {
 .tile-chip.tone-info { background: var(--info-soft); color: var(--info); }
 .fleet { display: flex; gap: 3px; height: 8px; border-radius: var(--r-pill); overflow: hidden; background: var(--surface-3); }
 .fleet-seg { flex: 1 1 0; min-width: 6px; border-radius: 2px; transform-origin: left; }
-.main.is-entering .fleet-seg { animation: grow 600ms var(--ease-out) both; }
+.main.is-entering .fleet-seg { animation: grow 600ms var(--ease-out) backwards; }
 .fleet-seg.is-bad { background: var(--bad-solid); }
 .fleet-seg.is-you { background: var(--warn-solid); }
 .fleet-seg.is-auto { background: var(--grad-accent); }
@@ -1336,6 +1342,10 @@ a.q-act { min-height: 36px; padding: 0 var(--sp-2); font-weight: var(--fw-semibo
 .more > summary::-webkit-details-marker { display: none; }
 .more > summary .icon { width: 14px; height: 14px; transition: transform var(--t-med) var(--ease); }
 .more[open] > summary .icon { transform: rotate(180deg); }
+/* The block of the page an open menu belongs to is drawn above the blocks
+   after it and above the sticky bars inside them (3-15), below the top bar
+   (20): whatever made the blocks layers of their own. */
+.page > :has(.more[open]) { z-index: 16; }
 .more-panel { position: absolute; z-index: 30; right: 0; top: calc(100% + 6px); min-width: 250px; display: flex; flex-direction: column; gap: 2px; padding: var(--sp-2);
   border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface); color: var(--ink); box-shadow: var(--shadow-3); }
 .more-up .more-panel, .more[data-side="up"] .more-panel { top: auto; bottom: calc(100% + 8px); }
@@ -1422,7 +1432,7 @@ a.q-act { min-height: 36px; padding: 0 var(--sp-2); font-weight: var(--fw-semibo
 /* copies chart */
 .page-detail .chart { height: 132px; gap: 8px; padding: var(--sp-4); align-items: flex-end; background: linear-gradient(180deg, var(--surface), var(--surface-2)); }
 .page-detail .chart-bar { max-width: 34px; background: var(--grad-accent); border-radius: 6px 6px 3px 3px; opacity: 1; transform-origin: bottom; }
-.main.is-entering .page-detail .chart-bar { animation: rise-bar 500ms var(--ease-out) both; }
+.main.is-entering .page-detail .chart-bar { animation: rise-bar 500ms var(--ease-out) backwards; }
 .page-detail .chart-bar.is-final { background: var(--grad-ok); }
 @keyframes rise-bar { from { transform: scaleY(0); } }
 
@@ -1523,7 +1533,7 @@ a.q-act { min-height: 36px; padding: 0 var(--sp-2); font-weight: var(--fw-semibo
 .route-go .icon { width: 16px; height: 16px; }
 .route-groups .route-card:hover .route-go, .route-groups .route-card:focus-visible .route-go { background: var(--accent-solid); color: #FFFFFF; transform: translateX(3px); }
 .route-groups .route-card .route-title .badge { margin-left: 6px; }
-.main.is-entering .route-groups .route-card { animation: enter 360ms var(--ease-out) both; }
+.main.is-entering .route-groups .route-card { animation: enter 360ms var(--ease-out) backwards; }
 .main.is-entering .route-groups .route-card:nth-child(2) { animation-delay: 40ms; }
 .main.is-entering .route-groups .route-card:nth-child(3) { animation-delay: 80ms; }
 .main.is-entering .route-groups .route-card:nth-child(4) { animation-delay: 120ms; }
@@ -1581,7 +1591,7 @@ a.q-act { min-height: 36px; padding: 0 var(--sp-2); font-weight: var(--fw-semibo
 .add-step-title { font-weight: var(--fw-semibold); font-size: var(--fs-md); line-height: 1.4; }
 .add-step.is-main .add-step-title { font-size: var(--fs-lg); }
 .add-step-body > .muted { font-size: var(--fs-sm); }
-.main.is-entering .add-step { animation: enter 360ms var(--ease-out) both; }
+.main.is-entering .add-step { animation: enter 360ms var(--ease-out) backwards; }
 .main.is-entering .add-step:nth-child(2) { animation-delay: 60ms; }
 .main.is-entering .add-step:nth-child(3) { animation-delay: 120ms; }
 
@@ -1803,7 +1813,7 @@ a.q-act { min-height: 36px; padding: 0 var(--sp-2); font-weight: var(--fw-semibo
 
 .set-body { min-width: 0; }
 .set-group { display: flex; flex-direction: column; gap: var(--sp-4); min-width: 0; }
-.set-group.is-fresh { animation: enter 220ms var(--ease-out) both; }
+.set-group.is-fresh { animation: enter 220ms var(--ease-out) backwards; }
 .set-group-head { display: flex; align-items: center; gap: var(--sp-3); padding: 0 var(--sp-1) var(--sp-1); }
 .tile-icon.set-group-icon { width: 48px; height: 48px; border-radius: 14px; background: var(--grad-accent); color: #FFFFFF; border-color: transparent; box-shadow: var(--hi-solid), 0 8px 18px -8px var(--accent-solid); }
 .tile-icon.set-group-icon .icon { width: 22px; height: 22px; }
@@ -2377,6 +2387,17 @@ a.q-act { min-height: 36px; padding: 0 var(--sp-2); font-weight: var(--fw-semibo
 .wv-machines { margin-top: var(--sp-4); }
 .wv-window { gap: var(--sp-3); align-items: flex-start; flex-wrap: wrap; }
 .wv-window .field { flex: 1 1 200px; }
+/* Application groups (groups.js): they reuse the waves' rows and cards. */
+.ag-tabs { margin-bottom: var(--sp-3); }
+.ag-tabs .seg-btn { text-decoration: none; }
+.ag-row-note, .ag-row-line { margin: 0; }
+.ag-tier { margin-top: var(--sp-3); }
+.ag-tier-title { margin: 0 0 var(--sp-2); font-size: var(--fs-md); font-weight: var(--fw-semibold); }
+.ag-row-edit .row { flex-wrap: nowrap; justify-content: flex-end; }
+.ag-progress, .ag-actions, .ag-today, .ag-hold { margin-bottom: var(--sp-4); }
+.ag-progress p, .ag-last p { margin: 0 0 var(--sp-2); }
+.ag-decisions { margin: 0 0 var(--sp-3) var(--sp-5); padding: 0; }
+.ag-add-list { display: flex; flex-direction: column; gap: var(--sp-1); max-height: 260px; overflow: auto; margin: var(--sp-2) 0 var(--sp-3); }
 .wv-new { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-3); border: 1px dashed var(--line-strong); border-radius: var(--r-md); margin-top: var(--sp-2); }
 .wv-today { margin: var(--sp-5) 0; }
 .wv-today .card-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); }
@@ -2465,3 +2486,12 @@ a.q-act { min-height: 36px; padding: 0 var(--sp-2); font-weight: var(--fw-semibo
 .rec-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .rec-head select { max-width: 220px; }
 .rec-mechs { display: grid; gap: 2px; }
+
+/* Planning from a list (plan.js): one panel of the Add page. Layout only;
+   every colour and size is the console's own. */
+.plan-panel, .plan-lists, .plan-assess, .plan-match { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
+.plan-head .card-title { display: flex; align-items: center; gap: var(--sp-2); }
+.plan-count { display: inline-flex; align-items: center; gap: 6px; margin-right: var(--sp-3); }
+.plan-unknown > summary { cursor: pointer; font-weight: var(--fw-semibold); font-size: var(--fs-sm); padding: var(--sp-1) 0; }
+.plan-unknown .dl-list { padding: var(--sp-2) 0 0 var(--sp-4); list-style: disc; }
+.plan-table td { vertical-align: top; }

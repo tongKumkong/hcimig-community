@@ -151,6 +151,13 @@ const drivesPS = `function Get-Drives($vm, $vhd){
       $h.exists = [bool](Test-Path -LiteralPath $x.Path)
       try { $v = Get-VHD -Path $x.Path; $h.size=[int64]$v.Size; $h.format=[string]$v.VhdFormat; $h.type=[string]$v.VhdType; $h.parent=[string]$v.ParentPath; $h.lss=[int]$v.LogicalSectorSize }
       catch { $h.vhd_error = [string]$_.Exception.Message }
+      if($v -and -not $h.vhd_error){
+        try {
+          $b = $v; $n = 0
+          while($b.ParentPath -and $n -lt 64){ $b = Get-VHD -Path $b.ParentPath; $n++ }
+          if(-not $b.ParentPath){ $h.base=[string]$b.Path; $h.base_id=[string]$b.DiskIdentifier }
+        } catch {}
+      }
     }
     $r += $h
   }
@@ -201,11 +208,13 @@ if($vm.Generation -eq 2){
   }
   $fw = @{ secure_boot=[string]$f.SecureBoot; boot=$bo }
 }
+$tpm = ''
+if($vm.Generation -eq 2){ try { $tpm = $(if((Get-VMSecurity -VM $vm -ErrorAction Stop).TpmEnabled){'on'}else{'off'}) } catch {} }
 $os = ''; try { $os = [string](Get-WmiObject Win32_OperatingSystem).Caption } catch {}
 Out-Json @{ id=[string]$vm.Id; name=[string]$vm.Name; state=[string]$vm.State; generation=[int]$vm.Generation; cpus=[int]$vm.ProcessorCount;
   memory=[int64]$vm.MemoryStartup; dynamic_memory=[bool]$vm.DynamicMemoryEnabled; clustered=[bool]$vm.IsClustered; replication=[string]$vm.ReplicationState;
   checkpoint_type=[string]$vm.CheckpointType; version=[string]$vm.Version; path=[string]$vm.Path; host=[string]$env:COMPUTERNAME; host_os=$os;
-  disks=@(Get-Drives $vm $true); nics=$nics; firmware=$fw; checkpoints=@(Get-Checkpoints $vm) }
+  disks=@(Get-Drives $vm $true); nics=$nics; firmware=$fw; tpm=$tpm; checkpoints=@(Get-Checkpoints $vm) }
 `
 }
 
@@ -234,6 +243,16 @@ Out-Json @{ removed=$true; missing=$false }
 `
 }
 
+// scriptLook reports the power state, how long the VM has run (Uptime, 0
+// when it is off) and its network adapters that are on a virtual switch.
+// Nothing is changed (manager/srclook.go).
+func scriptLook(id string) string {
+	return prelude + psVM(id) + `$on = @()
+foreach($n in @(Get-VMNetworkAdapter -VM $vm)){ if($n.SwitchName){ $on += ([string]$n.Name + ' (' + [string]$n.MacAddress + ') on virtual switch "' + [string]$n.SwitchName + '"') } }
+Out-Json @{ state=[string]$vm.State; uptime_s=[int64]$vm.Uptime.TotalSeconds; cards_on=@($on) }
+`
+}
+
 // scriptStatus reports power state, status text, drives and checkpoints.
 func scriptStatus(id string) string {
 	return prelude + drivesPS + psVM(id) + `Out-Json @{ state=[string]$vm.State; status=[string]$vm.Status; drives=@(Get-Drives $vm $false); checkpoints=@(Get-Checkpoints $vm) }
@@ -250,7 +269,7 @@ func scriptStatusDisks(id string) string {
 
 // cmdletsOf names the cmdlets a script calls, for the trail (never the
 // script itself).
-var cmdletRE = regexp.MustCompile(`\b(Get|Checkpoint|Remove|Test|Set|Disconnect|Start|Stop)-(VM[A-Za-z]*|VHD|Path|WmiObject)\b`)
+var cmdletRE = regexp.MustCompile(`\b(Get|Checkpoint|Remove|Test|Set|Connect|Disconnect|Start|Stop)-(VM[A-Za-z]*|VHD|Path|WmiObject)\b`)
 
 func cmdletsOf(script string) []string {
 	seen := map[string]bool{}
@@ -296,16 +315,73 @@ foreach($n in $nics){
   if($n.SwitchName){
     $vl = ''
     try { $v = Get-VMNetworkAdapterVlan -VMNetworkAdapter $n; if($v -and [string]$v.OperationMode -eq 'Access'){ $vl = [string]$v.AccessVlanId } } catch {}
-    $was += @{ name=[string]$n.Name; switch=[string]$n.SwitchName; mac=[string]$n.MacAddress; vlan=$vl }
+    $was += @{ id=[string]$n.Id; name=[string]$n.Name; switch=[string]$n.SwitchName; mac=[string]$n.MacAddress; vlan=$vl }
   }
 }
 $noted = $false
 if($was.Count -gt 0){
   $parts = @($was | ForEach-Object { $t = $_.name + ' (' + $_.mac + ') on virtual switch "' + $_.switch + '"'; if($_.vlan){ $t += ' VLAN ' + $_.vlan }; $t })
-  $line = 'hcimig ' + (Get-Date -Format 'yyyy-MM-dd HH:mm') + ': migrated to Sangfor HCI, network adapters disconnected. They were: ' + ($parts -join '; ') + '. To go back, connect each to the same virtual switch.'
+  $line = 'hcimig ' + (Get-Date -Format 'yyyy-MM-dd HH:mm') + ': migrated to Sangfor HCI, network adapters disconnected. They were: ' + ($parts -join '; ') + '. To go back, connect each to the same virtual switch; if the guest still shows the adapter as disconnected, disconnect and connect it once more.'
   try { $old = [string]$vm.Notes; if($old){ $old += [Environment]::NewLine }; Set-VM -VM $vm -Notes ($old + $line); $noted = $true } catch {}
   foreach($n in $nics){ if($n.SwitchName){ Disconnect-VMNetworkAdapter -VMNetworkAdapter $n } }
 }
 Out-Json @{ was=@($was); noted=$noted }
+`
+}
+
+// scriptReconnect is the way back from scriptDisconnect when the cutover it
+// was done for did not happen: each adapter it names, found by its own id,
+// is connected to the virtual switch it was on. An adapter that is on a
+// switch again (somebody connected it meanwhile) is left as it is; one that
+// is gone, or a switch that is gone, is said and the rest go on. The line
+// the disconnect wrote into the VM's notes is taken out again when it is
+// still the last line and every adapter is back.
+//
+// Each adapter is connected, disconnected and connected again. Seen on a
+// Windows Server 2022 host with a Windows Server 2022 guest (2026-12-10):
+// after a checkpoint taken while the adapter was off its switch, which is
+// what the final copy does, the first connect did not reach the guest in 6
+// of 10 tries (host: connected; guest: media disconnected, for minutes),
+// and a second disconnect and connect brought the link up in 6 of 6. The
+// host cannot see the guest's link, so the second round is always made.
+func scriptReconnect(id string, was []WasConnected) string {
+	var want []string
+	for _, w := range was {
+		want = append(want, "@{ id="+psQuote(w.ID)+"; name="+psQuote(w.Name)+"; sw="+psQuote(w.Switch)+" }")
+	}
+	return prelude + psVM(id) + `$nics = @(Get-VMNetworkAdapter -VM $vm)
+$want = @(` + strings.Join(want, ",") + `)
+$done = @()
+$failed = @()
+foreach($w in $want){
+  $n = $nics | Where-Object { [string]$_.Id -eq $w.id } | Select-Object -First 1
+  if(-not $n){ $failed += ($w.name + ': this adapter is no longer on the VM'); continue }
+  if($n.SwitchName){ continue }
+  try {
+    Connect-VMNetworkAdapter -VMNetworkAdapter $n -SwitchName $w.sw
+    # Once more, off and on. A checkpoint taken while the adapter was off
+    # its switch, as the final copy does, leaves the guest deaf to the next
+    # connect: the host says connected, the guest's link stays down. A
+    # second disconnect and connect reaches it (lab, 2026-12-10).
+    Start-Sleep -Seconds 3
+    Disconnect-VMNetworkAdapter -VMNetworkAdapter $n
+    Start-Sleep -Seconds 2
+    Connect-VMNetworkAdapter -VMNetworkAdapter $n -SwitchName $w.sw
+    $done += ([string]$n.Name + ' on virtual switch "' + $w.sw + '"')
+  } catch { $failed += ([string]$n.Name + ' to virtual switch "' + $w.sw + '": ' + $_.Exception.Message) }
+}
+$noted = $false
+if($failed.Count -eq 0){
+  try {
+    $lines = @(([string]$vm.Notes) -split "\r?\n")
+    if($lines.Count -gt 0 -and $lines[$lines.Count-1] -like 'hcimig *network adapters disconnected*'){
+      $keep = @()
+      if($lines.Count -gt 1){ $keep = @($lines[0..($lines.Count-2)]) }
+      Set-VM -VM $vm -Notes ($keep -join [Environment]::NewLine)
+      $noted = $true
+    }
+  } catch {}
+}
+Out-Json @{ done=@($done); failed=@($failed); noted=$noted }
 `
 }

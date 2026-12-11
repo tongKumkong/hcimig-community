@@ -58,6 +58,12 @@ type Msg struct {
 	Size   int64      `json:"size,omitempty"`
 	Rehash bool       `json:"rehash,omitempty"`
 	Stats  *DiskStats `json:"stats,omitempty"`
+	// Diffs (disk_begin, release 143): the receiver reads what a block held
+	// before it writes it and keeps which 4 KiB pieces differed, and answers
+	// for the blocks the sender names as missed by the record (disk_end's
+	// Stats.MissedAt) in disk_ack's Stats.MissedDiffs. A compare-everything
+	// copy asks it. An older receiver ignores the field and answers nothing.
+	Diffs bool `json:"diffs,omitempty"`
 
 	// finish / done
 	Final   bool              `json:"final,omitempty"`
@@ -68,6 +74,13 @@ type Msg struct {
 	// Seal (hello_ok, done): see PassMemo.
 	Seal string `json:"seal,omitempty"`
 }
+
+// LookOption: a finish of a pass that is not final carries this option set
+// to "1" when the manager wants to know what the copied system is used for
+// (inventory/roles.go). The receiver then looks at the disks after it has
+// answered the pass (Receiver.Look) and says what it found in its status
+// (Status.Guest). A receiver that does not know the option ignores it.
+const LookOption = "look"
 
 // TargetInfo tells the sender where each source disk lands.
 type TargetInfo struct {
@@ -108,6 +121,12 @@ type DiskStats struct {
 	// pass (ChangeTracker); only those and the check blocks were read. Set
 	// together with NotRead; 0 with NotRead > 0 means "nothing written".
 	Written int64 `json:"written,omitempty"`
+	// Named: the bytes the source platform named as written (the sum of its
+	// areas); Written counts the whole blocks that hold them, which were
+	// read. Two figures of one thing: said together, never one for the
+	// other (the lab, release 144: "45.4 MiB ... written" from the reader
+	// and "340.0 MiB were written" in the pass's line).
+	Named int64 `json:"named,omitempty"`
 	// Resumed: blocks an earlier attempt of this pass had read and
 	// delivered before its connection broke; not read again (Seen).
 	Resumed int64 `json:"resumed,omitempty"`
@@ -124,6 +143,15 @@ type DiskStats struct {
 	// areas the record reported (-1: it said nothing changed).
 	RecordMissed int64   `json:"record_missed,omitempty"`
 	MissedAt     []int64 `json:"missed_at,omitempty"`
+	// MissedDiffs (filled in by a receiver from release 143 when the
+	// sender asked it to, DiskBegin.Diffs): for each block of MissedAt
+	// whose old content it read before the repair overwrote it, which 4 KiB
+	// pieces of it differed. An older receiver leaves it out.
+	MissedDiffs []BlockDiff `json:"missed_diffs,omitempty"`
+	// MissedWhere: the same in words, with the owner of each differing
+	// piece as the source names it (PlaceOwnerNamer): for the record
+	// (source.record-missed). Set by the sender.
+	MissedWhere []string `json:"missed_where,omitempty"`
 	// WrittenDuring: blocks of a running source that differed outside the
 	// old record but were written while this copy ran, as the record says
 	// when asked again after the disk was read (DuringTracker). Sent; not a
@@ -286,6 +314,98 @@ type FreeFileHinter interface {
 	FreeFileAreas() []Extent
 }
 
+// BlockDiff says which 4 KiB pieces of one block differed between what the
+// destination held and what the sender wrote there (DiskStats.MissedDiffs).
+type BlockDiff struct {
+	Offset int64 `json:"offset"` // the block's byte offset on the disk
+	Pieces int   `json:"pieces"` // 4 KiB pieces that differed
+	// At: the byte offsets on the disk of the first diffPiecesKept of them.
+	At []int64 `json:"at,omitempty"`
+	// WasZero: every differing piece held zeros on the destination before
+	// (the new VM had nothing there; a piece the source never had in use
+	// at an earlier copy, or one read as free).
+	WasZero bool `json:"was_zero,omitempty"`
+}
+
+// diffPiece is the unit of a BlockDiff; diffPiecesKept how many offsets one
+// keeps.
+const (
+	diffPiece      = 4096
+	diffPiecesKept = 16
+)
+
+// blockDiff compares a block as the destination held it (old) with what is
+// written there now (cur; nil: zeros), piece by piece.
+func blockDiff(off int64, old, cur []byte) BlockDiff {
+	d := BlockDiff{Offset: off, WasZero: true}
+	n := len(old)
+	if cur != nil && len(cur) < n {
+		n = len(cur)
+	}
+	for p := 0; p < n; p += diffPiece {
+		e := p + diffPiece
+		if e > n {
+			e = n
+		}
+		var same bool
+		if cur == nil {
+			same = allZero(old[p:e])
+		} else {
+			same = bytes.Equal(old[p:e], cur[p:e])
+		}
+		if same {
+			continue
+		}
+		d.Pieces++
+		if len(d.At) < diffPiecesKept {
+			d.At = append(d.At, off+int64(p))
+		}
+		if d.WasZero && !allZero(old[p:e]) {
+			d.WasZero = false
+		}
+	}
+	if d.Pieces == 0 {
+		d.WasZero = false
+	}
+	return d
+}
+
+func allZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// PlaceOwnerNamer is optionally implemented by a SourceDisk that can say
+// what holds each of the given byte places of the disk, one by one (on
+// Windows: the cluster and the file stream of the NTFS shadow copy this
+// pass reads). The sender asks it for the 4 KiB pieces a receiver found
+// different in a block the record missed (MissedDiffs). One answer per
+// place, "" when nothing is known. Like ClusterOwnerNamer it is a
+// diagnosis: quick, never failing.
+type PlaceOwnerNamer interface {
+	PlaceOwners(offs []int64) []string
+}
+
+// LiveAreaHinter is optionally implemented by a SourceDisk of a running
+// machine that reads some ranges as they lie on the disk while the rest
+// comes from a snapshot (a Windows source: a FAT32 volume, the EFI system
+// partition and the space outside every volume, beside volumes read from
+// shadow copies). The record of written areas covers them like any other
+// range and they are read as it says; but nothing holds them still, so a
+// write after the pass's cut can be in what is read, and a disk may hand
+// back other data there without a write (zeros after a trim). So a block
+// that touches them and differs from the destination is sent, but it is
+// never evidence against the record (as for FreeSpaceHinter), and check
+// blocks are moved off them. LiveAreas returns sorted byte ranges of the
+// disk; nil means none.
+type LiveAreaHinter interface {
+	LiveAreas() []Extent
+}
+
 // ClusterOwnerNamer is optionally implemented by a SourceDisk that can say
 // which files hold given places of the disk in the state this pass reads
 // (on Windows: asked of the NTFS shadow copy). The sender asks it when
@@ -321,6 +441,32 @@ type ChangeTracker interface {
 	// token (an earlier pass's ChangeToken) and the state this pass reads.
 	// An error means "not known": everything is compared.
 	ChangedSince(token string) ([]Extent, error)
+}
+
+// ChangeAsker is optionally implemented by a ChangeTracker whose
+// ChangedSince also lays out the pass's reading for its answer (VMware: the
+// areas named become what the pass reads ahead). AskChangedSince only asks:
+// for a question that is not "what does this pass read" (goOn).
+type ChangeAsker interface {
+	AskChangedSince(token string) ([]Extent, error)
+}
+
+// LateChangeTracker is optionally implemented by a ChangeTracker whose
+// platform can say what was written since an earlier pass's token although
+// the state this pass reads has no token of its own. VMware: a powered-off
+// VM is read without a snapshot, and only a snapshot carries a change id;
+// the question "what was written since id X" is still answered for the
+// disk as it stands. Without this the final copy of a cutover that shuts
+// the source down first compared the whole disk (the lab, release 143:
+// 60 GiB in 16 min 41 s with the source off).
+//
+// The pass then keeps the earlier token as its own: what was written since
+// that older point covers what is written after this pass too, so a later
+// pass asks from it and reads a little more, never less.
+type LateChangeTracker interface {
+	ChangeTracker
+	// AnswersWithoutToken: ChangedSince answers although ChangeToken is "".
+	AnswersWithoutToken() bool
 }
 
 // CacheDropper is optionally implemented by a TargetDisk whose reads may

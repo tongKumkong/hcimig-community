@@ -39,19 +39,20 @@ label removed).
 | Boot image (BIOS and UEFI, RAM-only, console menu with static IP / VLAN tag / bond / DHCP retry / LLDP) | Boots and receives under BIOS and UEFI in QEMU. LLDP display, a tagged port and LACP not yet seen against a real switch (`docs/hardware.md`) |
 | Linux agent, including filesystem freeze with auto-thaw guard | Run inside live systems: Debian 12 (live pass from the raw disk, then a frozen final pass; the system thawed and the copy booted cleanly at the frozen point in time; killing the agent while frozen: the guard thawed the system), Rocky Linux 9.6 (UEFI, LVM, SELinux enforcing) and CentOS 6.6 (no systemd; LVM and md RAID sets). Not yet run with the agent: a running Btrfs system, the Debian/Ubuntu releases of 2025 and later, a RHEL-family 10 |
 | Guest adaptation on Linux (initramfs, device names, NIC names, UEFI fallback loader) | Run on real guests that then started on HCI: Debian 12 (BIOS and UEFI), Ubuntu 22.04, Rocky Linux 9.6 and AlmaLinux 9.9 (dracut), CentOS 6.6, CentOS 5.4, 4.8 and 3.9 (mkinitrd, kudzu), Fedora 45 and openSUSE Leap 16.0 on Btrfs (as cold copies, BIOS and UEFI). **Not yet run:** mkinitcpio (Arch), SLES, Secure Boot, unified kernel images / systemd-boot |
-| Windows agent (VSS shadow copies via WMI, raw disk) | Run on the lab: Windows Server 2019 (UEFI), Windows Server 2022 (the whole path several times, write tracking under load) and Windows 7 SP1, each migrated to HCI with the agent. Not yet run with the agent: Server 2008 R2, 2012, 2012 R2, a BitLocker volume. Windows older than 7 / 2008 R2 cannot run the agent and is migrated switched off (see *Build*) |
+| Windows agent (VSS shadow copies, raw disk) | Run on the lab: Windows Server 2019 (UEFI), Windows Server 2022 (the whole path several times, write tracking under load) and Windows 7 SP1, each migrated to HCI with the agent, with a shadow copy per volume through WMI. **Since 2026-12-10 a copy asks for one shadow copy set of all volumes with the applications' VSS writers, and a person can name services to stop before the final copy: both are built and tested against fakes, and not yet run on a real Windows** (the per-volume way is what a copy falls back to). Not yet run with the agent: Server 2008 R2, 2012, 2012 R2, a BitLocker volume. Windows older than 7 / 2008 R2 cannot run the agent and is migrated switched off (see *Build*) |
 | Guest adaptation on Windows (inbox IDE/AHCI boot-start in the offline registry, VirtIO driver from HCI's tools image) | Run on the lab: Windows Server 2022 (BIOS), Windows Server 2019 (UEFI) and Windows 7 SP1 started on HCI from a VirtIO disk; **Windows Server 2003 R2 SP2 (32-bit)**, sent as a disk image file, started from a VirtIO disk with the driver put in offline (the platform's tools do not install by themselves on it). One early run asked for a disk check afterwards (cause not established) |
 | VMware agentless source (snapshot, read over HTTPS, CBT for what changed between copies; as a list of unused areas only when switched on) | Run against a real standalone ESXi 6.5: sign in, list VMs, inventory, cold read of a powered-off VM, and a live read of a running VM from a temporary snapshot; interrupting the pass removed the snapshot. Since then, through vCenter 6.7: completed copies of Ubuntu and Windows Server boot on HCI, and a powered-off VM's unused areas are skipped with changed-block tracking (switched on by the manager). **Not yet verified: quiesced snapshots, reading only the written areas of a running VM.** ESXi 7 and later refuse a running VM's disks over HTTPS (seen on ESXi 8.0.3, HTTP 500): such disks are read over NFC (port 902). Run so far on a real ESXi 8.0.3: the read itself (a running VM's base disk frozen by a snapshot, opened read-only and read by offset); **not yet a whole migration that way** |
 | Manager, relay, schedule, one-click cutover, web console, `hcimig ctl` | Tested end to end with the manual destination |
 | Collector at a VMware site (a small VM that reads the VMs there, see *VMware site on a slow link*) | Tested against a fake vSphere (vCenter and ESXi shapes) and with a real `hcimig collector` process enrolling with a local manager. Since then deployed through a real vCenter 6.7 (image upload, VM creation, start, enrolment) and used for full migrations. **Not verified: distributed port groups, a collector restarted in the middle of a copy, an update to a newer build on a real vSphere** |
 | Destination driver for Sangfor HCI, direct (no SCP) | Run end to end against a real HCI 6.12.0 through the manager: sign in, list datastores/networks/ISOs, pre-check, create the VM (boot disk first, CD-first boot order, VirtIO disk while it copies, e1000 then; VirtIO cards from 2026-12-09, not yet run), start it from the ISO, then power off, empty the CD drive and switch to disk boot (VirtIO when the migrated system carries the driver, IDE otherwise). **Not yet run: UEFI VM creation, more than one disk through the driver, keeping source MAC addresses.** The manager uploads the boot image to the destination's datastore when the destination is saved |
-| Hyper-V agentless source (`hcimig hyperv-host` on the host, checkpoint, pure-Go VHDX/VHD reader) | **Tested on one real host** (Windows Server 2022 with the Hyper-V role, nested on the lab; VM configuration version 10.0). 2026-12-06 and 07: generation 1 and generation 2 Linux guests (Debian 12, AlmaLinux 9.9) copied and started on HCI; the host agent as a service (install, restart of the host, a killed service, removal). 2026-12-10: two running Windows Server 2022 guests migrated whole under steady writes, generation 2 (UEFI, Secure Boot, two SCSI disks) and generation 1 (BIOS, one IDE disk): application-consistent checkpoints, every copy after the first read only what Hyper-V reported as written, on each disk and across a restart of the guest; the compare of every block before each cutover found nothing the record had missed; cutovers of 1 to 2 min; the new VMs started on VirtIO disks with every checksum equal. That run found two defects, fixed and run again the same day: a source with "shut down" chosen was shut down after the cutover and its last minute of writes stayed on the old VM (it is now shut down before the final copy; with the fix the new VM held the source's last write, and a cutover stopped on purpose started the source again); and each copy of a VM with several disks left errors 16000 and 15268 in Hyper-V's own log (the change tracking ids are now asked by drive: none since). **Not run:** a failover cluster or disks on shared storage, another host version (the check on the host says "not tested with this Windows version" there), older Windows guests read this way, the host service stopped in the middle of a copy on a Windows guest. A `.vhd` disk whose change tracking id Hyper-V does not accept is compared whole at every copy. Open: a checkpoint merge that Hyper-V itself fails (seen 2026-12-06 on one Linux guest); reference points left by an install from before 2026-12-07 are not listed by the host check. Also proven without Hyper-V: the VHDX/VHD reader byte for byte against images made by qemu-img, and the PowerShell answers through a fake host |
+| Hyper-V agentless source (`hcimig hyperv-host` on the host, checkpoint, pure-Go VHDX/VHD reader) | **Tested on one real host** (Windows Server 2022 with the Hyper-V role, nested on the lab; VM configuration version 10.0). 2026-12-06 and 07: generation 1 and generation 2 Linux guests (Debian 12, AlmaLinux 9.9) copied and started on HCI; the host agent as a service (install, restart of the host, a killed service, removal). 2026-12-10: two running Windows Server 2022 guests migrated whole under steady writes, generation 2 (UEFI, Secure Boot, two SCSI disks) and generation 1 (BIOS, one IDE disk): application-consistent checkpoints, every copy after the first read only what Hyper-V reported as written, on each disk and across a restart of the guest; the compare of every block before each cutover found nothing the record had missed; cutovers of 1 to 2 min; the new VMs started on VirtIO disks with every checksum equal. That run found two defects, fixed and run again the same day: a source with "shut down" chosen was shut down after the cutover and its last minute of writes stayed on the old VM (it is now shut down before the final copy; with the fix the new VM held the source's last write, and a cutover stopped on purpose started the source again); and each copy of a VM with several disks left errors 16000 and 15268 in Hyper-V's own log (the change tracking ids are now asked by drive: none since). **Not run:** a failover cluster or disks on shared storage, another host version (the check on the host says "not tested with this Windows version" there), older Windows guests read this way, the host service stopped in the middle of a copy on a Windows guest. A `.vhd` disk whose change tracking id Hyper-V does not accept is compared whole at every copy. 2026-12-10: "disconnect" before the final copy, proven from inside a Windows Server 2022 guest; found and fixed there: adapters put back after a cutover that did not happen are connected twice, because the first connect after the final copy's checkpoint does not always reach the guest. Open: a checkpoint merge that Hyper-V itself fails (seen 2026-12-06 on one Linux guest); reference points left by an install from before 2026-12-07 are not listed by the host check. Also proven without Hyper-V: the VHDX/VHD reader byte for byte against images made by qemu-img, and the PowerShell answers through a fake host |
 | Sangfor HCI as a source (*Add a machine → Sangfor HCI VM → HCI only*: the manager starts a powered-off VM from the boot image and puts it back afterwards) | **Untested on a real HCI.** Tested against a simulated HCI only (sign-in, list, add, start, report in, put back, a failure half-way, a manager restart). The VM list call was not recorded from a real HCI; a VM can also be added by its ID. A running VM is refused: it must be shut down first (no clone or snapshot call is built) |
 | Nutanix AHV agentless source | **Tested on one real cluster** (AOS 7.3.0.6, 2026-12-09: a running Windows Server 2022 VM, BIOS, one 200 GiB disk, migrated whole and read by a collector on the cluster). Built from Nutanix's published API (Prism Element; each copy takes a snapshot and reads it through a temporary volume group over iSCSI, else temporary disk images, all removed afterwards). By default (the machine's setting "Track changes with a protection domain" = Automatic; job param `nutanix_pd`: `auto`, `existing`, `off`) a VM that is in no protection domain gets one of hcimig's own, holding only it, and each copy reads a local snapshot of it so later copies read only the regions changed since the last one; the domain is removed when the job is done or deleted (see changes.md 3.3). Proven on that cluster: the first copy read only the 46 GiB that hold data, later copies took 50 to 74 s for what was written in between, and the compare of the whole disk before the cutover found nothing missed; so this record is trusted by default (no compare before the cutover; "checked" can still be chosen). Not yet run: a VM already in a protection domain (`existing`: stays "not proven", a compare comes before its cutover), disks in several storage containers, Linux guests, UEFI |
 | Machines at other sites (public listener, join codes, relay through one port, proxy, automatic retry) | Tested in one process with real sockets: a forwarder with another external port standing in for NAT, a remote source and destination VM enrolling with join codes, passes through the upgraded relay, the link cut mid-pass and during the guest adaptation, and the same through an HTTP CONNECT proxy. **Run on the lab once through a real address translation (2026-12-07, Sangfor SCP 6.12 tenant networks):** the manager inside one tenant network, reachable from outside only at TCP 443 of a mapped outside address; a Windows agent source in another network enrolled with a join code; the hand-made new VM in a second tenant network that could reach only the public address; a 40 GiB first copy through the relay with the path taken away twice mid-copy (the new VM's way out, then the manager's public address: both times the copy went on where it had stopped); cutover; the migrated Windows seen up. The same day and layout, a Hyper-V host: its service installed with a join code through the public port, one Linux VM (UEFI, two disks) copied through the relay to a hand-made new VM and cut over; the system answers on the tenant network (after the VM's display adapter was set to Standard VGA by hand). And a new VM the manager made itself through SCP in a network that cannot reach the manager's inside address: it reported in through the public port, was copied, cut over (the product set Standard VGA itself), handed to the tenant and put on the tenant's network; the system came up at its first start and reported its tools. In the two runs with a VM the manager made, the disk data went directly from the source to the new VM (the lab's networks reach each other); in the runs with hand-made VMs inside the tenant network it went through the relay. Later that day: **a second tenant as a second customer** (a Linux system on software RAID with the agent, handed to the second tenant on its own network; the first tenant's machines untouched), and **a collector at the VMware site joining through the public port** (deployed by the manager, which was signed in to the ESXi itself; its reader enrolled with a one-time reader code; a Windows Server VM copied with all disk data through the relay, cut over and handed to its tenant, tools reported). **Not run:** the internet itself (loss, delay, idle timeouts), a proxy device, a VMware site the manager cannot reach at all (the manager signs in to vCenter itself: not built), a running VMware VM across such a path (see *Machines at other sites*) |
 | Sangfor SCP as a destination (a tenant, group, network and quota in SCP; the new VM is created on the pool's HCI and handed over to SCP at the cutover) | Run on a real SCP 6.12.0 on the lab: sign-in with keys, pools and what each needs, Linux and Windows VMs handed over into a tenant with a VPC subnet and fixed IP, and without a tenant. Not run yet: a classic (non-VPC) network, a second pool |
 | Auto-install of Sangfor guest tools (vmTools) at the first start | Proven on HCI for Ubuntu 22.04 and for Windows Server (tools reported by HCI two to four minutes after the first start, nobody signed in). Linux without systemd (rc.local) is built, **not yet run** on a real system |
 | Windows static-IP restore (fixed IPv4 settings set again on the new card at the first start, when the card is certain) | Run on the lab (2026-12-06): Windows Server 2022 with two cards, on e1000 and on VirtIO cards, got both fixed settings back at the first start by itself and reported it to the manager; Windows 7 with one card. Not yet run: Server 2008 R2 / 2012, a Windows read without the agent |
+| Application groups (the machines of one service cut over as one order: sources off in reverse start order, no new VM started until every final copy is good, start by tier; a hold with "start the ones that are good" or "give up") | **Untested on real systems.** Tested against the manager's test platforms only (the order of the sources, the hold and both choices, the start by tier with its wait and time limit, a manager restart in the middle, scope, 200 groups of 10 machines). Not yet run: a real three-tier service with a client recording what was confirmed. The waiting times are first values (`docs/operations.md` 6.1) |
 | Test start before cutover (a clone of the new VM started with its cards disconnected; nothing happens on the source) | Run on the lab on HCI (2026-12-06): Rocky Linux 9.6 (UEFI) and the Windows Server 2003 image. Not yet: through SCP, a test network |
 
 The **manual** destination works everywhere as a fallback: hcimig tells you which VM to create, you
@@ -81,7 +82,7 @@ the job's trail and the diagnostics bundle say so.
 | Hyper-V agentless (`hcimig hyperv-host` on the host) | Tested on one real host: Windows Server 2022, running Windows Server 2022 and Linux guests of generation 1 and 2 (2026-12-06 to 2026-12-10). Not run: a failover cluster, other host versions (see *Status*) |
 | Nutanix AHV agentless (sign in to Prism Element) | Tested on one real cluster: AOS 7.3, a running Windows Server 2022 VM |
 | Sangfor HCI VM → HCI only, powered off (sign in to HCI; the manager starts the VM from the boot image) | **Untested on a real HCI**: tested against a simulated HCI only. Running VMs are refused |
-| Sangfor HCI VM → HCI with SCP, running (sign in to SCP; SCP and HCI 6.11.3 or newer) | Tested on the lab (2026-12-03) with SCP 6.12.0 only: a running Rocky Linux 9 and a running Windows Server 2019, one disk each, nothing in the guest, never stopped. Not yet run with several disks or another SCP version. Read through the platform's backup interface: a temporary snapshot per copy, changed-block tracking switched on in the VM and left on. VMs that SCP only manages on VMware are not read this way (add their vCenter) |
+| Sangfor HCI VM → HCI with SCP, running (sign in to SCP; SCP and HCI 6.11.3 or newer) | Tested on the lab (2026-12-03) with SCP 6.12.0 only: a running Rocky Linux 9 and a running Windows Server 2019, one disk each, nothing in the guest, never stopped. Not yet run with several disks or another SCP version. Read through the platform's backup interface: a temporary snapshot per copy, changed-block tracking switched on in the VM and left on. VMs that SCP only manages on VMware are not read this way (add their vCenter) "Shut down" and "disconnect" before the final copy ran on the lab on 2026-12-10 (SCP 6.12, a Rocky Linux 9 guest; a cutover stopped on purpose put the source back each time); the edit that disconnects the cards also wrote the disks' IO mode into the VM's settings (`docs/changes.md`) |
 
 For an important machine on an untested platform, use the agent inside the guest instead (it works on
 any platform), and when something fails, please send the diagnostics file.
@@ -329,8 +330,9 @@ limit, so one failure never hides the others.
 
 The result is **ready**, **limited** (something only some migrations need failed, e.g. snapshots: running
 VMs cannot be copied, powered-off ones can) or **blocked**, and says **not tested with this version** for
-every product version that has not been run for real (only Sangfor HCI 6.12 and VMware ESXi 6.5 so far;
-the list is `TestedVersions` in `internal/platform/platform.go`). A warning never stops anything; a
+every product version that has not been run for real (run so far: Sangfor HCI 6.11 and 6.12, Sangfor
+SCP 6.12, VMware ESXi 6.5 and vCenter 6.7, Hyper-V on Windows Server 2022, Nutanix AOS 7.3; the list is
+`TestedVersions` in `internal/platform/platform.go`). A warning never stops anything; a
 failure refuses exactly the work it blocks, with the check's sentence (reading a running VM, creating a
 VM on a destination, deploying a collector).
 
@@ -598,8 +600,8 @@ has **not been reviewed by a third party** and has never been exposed to the rea
 
 | Source | Normal pass | Final pass |
 |---|---|---|
-| Linux agent | live read; the result is like a machine that lost power | `--freeze`: `sync`, then every filesystem is frozen for the pass. A guard process thaws them if the agent dies or after `--freeze-max` minutes; a final copy cut short by that limit is refused, not cut over on |
-| Windows agent | each NTFS/ReFS volume is read from a VSS shadow copy (crash-consistent; application writers are not involved yet) | same; stop the applications first for strict consistency |
+| Linux agent | live read; the result is like a machine that lost power | `--freeze`: `sync`, then every filesystem is frozen for the pass. A guard process thaws them if the agent dies or after `--freeze-max` minutes; a final copy cut short by that limit is refused, not cut over on. With the job setting `pause_hold` (cutover dialog: "Keep writes paused until the source is off the network"; off by default) and a source that is to be shut down or taken off the network, the freeze is kept after the final copy until the machine's cards are down: no write the source confirmed over the network after the final copy is missing on the new VM ([changes.md](changes.md), section 1.5; run on the lab 2026-12-10 on Rocky Linux 9.6 only) |
+| Windows agent | all NTFS/ReFS volumes are read from **one VSS shadow copy set, taken at one moment with the applications' writers** (SQL Server, Exchange, Active Directory and the others close their data as for a backup; backup type "copy", so no log is truncated). When that cannot be made the copy steps down and says so: a set without writers (one moment, as after a power cut), then a shadow copy per volume (seconds apart). Built 2026-12-10 and tested against a fake requester; **not yet run on a real Windows** ([changes.md](changes.md), section 2.3) | the same set. Nothing pauses writes on Windows: what is written after the set is taken is not on the new VM. For that, name the services to stop before the final copy (`stop_services`, the cutover dialog; none by default): they are stopped on the source, started again if the cutover does not happen and left stopped after it ([changes.md](changes.md), section 2.5), or choose to shut the source down |
 | VMware | temporary snapshot, always removed | quiesced snapshot (needs VMware Tools), or power the VM off |
 | Hyper-V | temporary checkpoint (production when allowed), always removed | same, or shut the VM down |
 | Boot ISO (cold) | the system is not running: fully consistent | same |
@@ -646,6 +648,37 @@ address of both a source and a new VM, or a source VM that is being put back), n
 the console says why (`WAITING`). An image without a manager in its settings waits for a copy on its
 own as before.
 
+## Free space on the source datastore
+
+A running VMware VM is copied from a temporary snapshot, a running Hyper-V VM from a temporary
+checkpoint. From that moment the guest's writes go into a new file next to each disk, and it grows for
+as long as the copy runs. hcimig does not let that file fill the datastore:
+
+- Before the snapshot it reads the free space and capacity of the datastores of the VM's disks (and of
+  the VM's snapshot directory), and takes no snapshot when one is under the **floor**: the larger of
+  5 % of the datastore and 10 GiB (on a small datastore at most a quarter of it), plus what this VM
+  wrote during a copy of that length before, when the manager knows it.
+- While the snapshot is held it looks again about every two minutes, and ends the copy and removes the
+  snapshot when the datastore is under the floor, or will be within ten minutes and before the copy
+  ends. The copy so far is kept; the next copy sends the rest.
+- The machine then *waits*: the manager tries the copy again by itself after 15 min, 30 min, 1 h, 2 h,
+  4 h and 8 h, and reports a failure only after that. A final copy (a cutover) is not tried again.
+- A VM that is off is read without a snapshot that grows: the rule does not apply to it.
+- Hyper-V: the same for the volume of each disk file (drive, mounted folder, cluster shared volume or
+  share), asked from Windows on the host.
+
+The floor is set in *Settings > Copying and cutover > Ceilings for large sites* (`source_free_pct`,
+`source_free_gib` in `POST /api/options`) and goes to the reader with every order to copy. Without the
+manager: `hcimig agent --vsphere ... --source-free-pct 8 --source-free-gib 50` (0 or left out: the
+defaults). The step is `source.space`: a failed step with the numbers when a copy was refused or ended,
+one line per pass ("looked at N time(s) ... least room ...") when there was room. A look that cannot be
+made (the account may not read the datastore, the server does not answer) does not stop a copy: the
+record says once that the copy runs without it.
+
+All numbers here (5 %, 10 GiB, the quarter, two minutes, ten minutes, the doubling of the VM's own
+growth, the waits) are first values, tested against simulated platforms only. vSAN reports raw free
+space before its storage policy: see operations.md, section 2.2.
+
 ## Several machines of one host
 
 Copies that read VMs of the same platform host (an ESXi host) share that host's disks and its link. How
@@ -682,11 +715,24 @@ source is online. While a copy is still running or the source is offline it wait
 start one hour after the planned time it is not started, nothing is changed, and the record says so.
 The plan can be changed or cancelled until then, and cutting over by hand drops it.
 
+## Application groups: one service, cut over together
+
+The machines of one business service (a database, its application servers, its web servers) can be put
+into an **application group** with a start order, under *Waves → Application groups* or with
+`hcimig ctl app-group`. The group is cut over as one order: the sources go off in the reverse of the
+start order, no new VM is started until the final copy and adaptation of every machine are good, and
+the new VMs start tier by tier. When a machine fails, nothing is started: the group is held and asks
+whether to try again, to start the ones that are good, or to give the cutover up (the sources then come
+back in start order). The whole behaviour, its waiting times and its limits:
+[docs/operations.md](operations.md#61-application-groups-one-service-cut-over-together) (ภาษาไทย:
+[docs/operations.th.md](operations.th.md)); every step and its way back:
+[docs/changes.md](changes.md#51-the-cutover-of-an-application-group).
+
 ## Migration report
 
 The console offers **Report** on the list of machines (all machines, and a CSV with one line per
 machine) and **Report for this machine** on a machine's page; the command line has
-`hcimig ctl report [<job>] [-o FILE] [--csv] [--lang en|th]`. The report is one HTML file with nothing
+`hcimig ctl report [<job>] [-o FILE] [--csv] [--cards] [--wave W] [--lang en|th]`. The report is one HTML file with nothing
 loaded from elsewhere: open it in a browser and print it to keep it as a PDF. Per machine it says what
 was migrated from where to where, the options chosen, every copy with its numbers, when the cutover
 was and how long it took, the steps of the cutover with the time each took, what the adaptation did
@@ -699,6 +745,29 @@ Times are written in the time zone of the browser that asks for the report (of t
 `hcimig ctl report`), and the page says which zone that is; only the lines of the record keep the
 manager's clock. A customer's name and a logo (PNG or JPEG) for the first page are set once under
 *Settings → Migration report* and are on every report after that.
+
+**The hand-off record.** For the teams that keep the CMDB, the firewall rules, the backup and the
+monitoring, the CSV also carries, after the columns it always had (those stay where they were): what the
+source platform calls the VM (`source_ref`; for VMware also the vCenter's id, the VM's instance UUID and
+its BIOS UUID), where it was, every card of the source and of the new VM with MAC address, network and
+addresses, whether the MAC addresses were kept, the disks with the bus they ended on, who ordered the
+cutover, what was done to the source, and the notes, custom attributes and tags of a VMware VM. A second
+CSV has one line per network card, for firewall rules and DHCP: **Export → CSV, one line per network
+card** in the console (on *All machines* and on a wave's page), `hcimig ctl report --cards` on the
+command line; `--wave W` limits either file to one wave. The same record of one machine is `handoff` in
+`GET /api/jobs/<id>?handoff=1`. The addresses of the new VM are there once the new system reported them at its
+first start (or, through SCP, the fixed address SCP gave the card); until then that cell is empty.
+`hcimig ctl machines --csv` gained one column at its end, `source_ref`. The columns and what each
+holds: [operations.md, section 8.10](operations.md#810-after-the-wave-the-hand-off-record).
+
+| Part of the hand-off record | Status |
+|---|---|
+| The record, both CSV files, `handoff` in the API | built; tested against the test platforms, not on a lab |
+| VMware notes, custom attributes, ids | built; read with the VM list in the same call; tested against the fake vCenter, not on a real one |
+| VMware tags (vCenter's tagging interface, `/api` and `/rest` spellings) | built from VMware's reference; **not run against a real vCenter** |
+| New VM's addresses from its first-start report (Linux `ip`, Windows WMI) | built; the scripts were not run in a real guest |
+| Source tags onto the new VM as SCP tags (`carry_tags`, off by default) | built from SCP's document; **not run against a real SCP** |
+| Notes into an HCI or SCP description, Hyper-V notes, Nutanix categories | not built |
 
 ## Sangfor HCI as a source
 
@@ -751,6 +820,10 @@ Script: `bootimg/rootfs/usr/lib/hcimig/finalize.sh`, readable and editable on si
   tested with stand-in registry hives only, not yet on a real Windows.
 - An encrypted system volume (BitLocker, LUKS) is copied as it is and cannot be adapted: the record
   says so and what to do. See [docs/after-migration.md](after-migration.md), section 11.
+- The new VM gets a virtual TPM 2.0 of its own when the source has a TPM, or when the machine's setting
+  asks for one (Sangfor HCI "Enable TPM 2.0", SCP likewise). It is a new, empty TPM: the keys of the
+  source's TPM do not move. Built and tested locally; the read of each source's TPM and the switch on
+  SCP are not yet proven on real systems. See section 11 of the same guide.
 - UEFI: installs the fallback loader `EFI/BOOT/BOOTX64.EFI` when missing, because firmware boot
   entries do not travel with a disk.
 - GPT: moves the backup header when the new disk is larger.

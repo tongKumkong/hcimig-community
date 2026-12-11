@@ -93,6 +93,19 @@ func TestContractServer(t *testing.T) {
 func contractFixtures(m *Manager) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Notifications and cutover hooks: one of each kind, so that every
+	// field the console reads of them is in an answer. Nothing is sent:
+	// the notifier is not started and no cutover runs here.
+	sent := time.Now().Add(-time.Hour)
+	m.Notify = &NotifySettings{Destinations: []*NotifyDest{
+		{ID: "nd-chat", Name: "ops chat", Kind: "webhook", Where: outWhere("https://chat.example.invalid/hook/contract"), Created: sent, By: "admin"},
+		{ID: "nd-mail", Name: "ops mail", Kind: "email", Events: []string{"problem"}, Host: "relay.example.invalid", Port: 587, TLS: "starttls", From: "hcimig@example.invalid", To: []string{"ops@example.invalid"}, Created: sent, By: "admin"},
+	}}
+	m.secrets = map[string]string{"notify/nd-chat/url": "https://chat.example.invalid/hook/contract", "notify/nd-chat/secret": "contract",
+		hookSecretName("global", hookStart, "url"): "https://automation.example.invalid/hook/contract"}
+	m.ntf.dest = map[string]*notifyDestState{"nd-chat": {last: &NotifyResult{At: sent, OK: true, Kind: "cutover.done"}, sent: []time.Time{sent.Add(30 * time.Minute)}},
+		"nd-mail": {last: &NotifyResult{At: sent, Kind: "machine.failed", Error: "the relay did not answer within 15s"}, held: 2}}
+	m.Hooks = &HookSettings{Global: HookSet{hookStart: {Where: outWhere("https://automation.example.invalid/hook/contract"), Set: sent, By: "admin"}}}
 	for name, c := range m.Conns {
 		if name == "scp" || name == "hci-a" {
 			continue

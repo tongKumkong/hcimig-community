@@ -39,7 +39,13 @@ type Receiver struct {
 	// sender is told the pass is done (the manager then switches the VM to
 	// its own disk and this machine's memory is lost): flush the logs here.
 	BeforeDone func(tl *trace.Logger)
-	Logf       func(format string, args ...interface{})
+	// Look, when set, reads what the system on the disks is used for
+	// (inventory/roles.go) without writing to them: after a pass that is
+	// not final, ended well on every disk, and asked for it (LookOption).
+	// No pass writes meanwhile (the session is held). nil, or an error:
+	// the pass is answered without it; a look never fails a pass.
+	Look func(tl *trace.Logger, targets []TargetInfo) (*inventory.GuestLook, error)
+	Logf func(format string, args ...interface{})
 
 	session sync.Mutex // one sender at a time
 	// lastFinal is the answer of the last final pass whose guest adaptation
@@ -75,6 +81,30 @@ type Status struct {
 	// memory its record of what is on the disks is gone, so whoever keeps
 	// a PassMemo for this receiver knows from a new Run that it is void.
 	Run string `json:"run,omitempty"`
+	// Guest: what the last look at the copied disks found (Receiver.Look,
+	// asked for with LookOption), and when. Kept until the next look or
+	// the end of this run of the program.
+	Guest   *inventory.GuestLook `json:"guest,omitempty"`
+	GuestAt *time.Time           `json:"guest_at,omitempty"`
+	// AddrLook: the answer to the manager's last order to look again
+	// whether the source's addresses answer on this machine's network
+	// (internal/addrlook; the order "addr-probe").
+	AddrLook *AddrLook `json:"addr_look,omitempty"`
+}
+
+// AddrLook is the answer to one repeated address look (Status.AddrLook).
+type AddrLook struct {
+	// ID names the order, so that an answer is never taken for another's.
+	ID string `json:"id"`
+	// Result is the text of addrlook.Result (what follows "RESULT addr-probe=").
+	Result string    `json:"result"`
+	At     time.Time `json:"at"`
+}
+
+// SetAddrLook keeps the answer to a repeated address look in the status
+// the manager reads.
+func (r *Receiver) SetAddrLook(id, result string) {
+	r.setStatus(func(s *Status) { s.AddrLook = &AddrLook{ID: id, Result: result, At: time.Now().UTC()} })
 }
 
 // timesMS returns where the time went so far: waiting for the sender,
@@ -273,6 +303,47 @@ type recvDisk struct {
 	// (see DiskStats.RecvIdleMS and the two after it).
 	idleNS, queueNS, writeNS int64
 	lastProg                 time.Time
+	// diffs (Msg.Diffs): before a block is written, what it held is read
+	// and the 4 KiB pieces that differ are kept (diffAt, by the block's
+	// offset; at most diffKeep blocks), for the blocks the sender names at
+	// disk_end as missed by the record.
+	diffs  bool
+	diffMu sync.Mutex
+	diffAt map[int64]BlockDiff
+}
+
+// diffKeep bounds the blocks a disk keeps differing pieces for: a
+// compare-everything copy writes what changed, usually far fewer.
+const diffKeep = 16384
+
+// noteDiff keeps the differing pieces of a block written in this session
+// (the first write of it: what the destination held before the session).
+func (d *recvDisk) noteDiff(off int64, old, cur []byte) {
+	bd := blockDiff(off, old, cur)
+	if bd.Pieces == 0 {
+		return
+	}
+	d.diffMu.Lock()
+	defer d.diffMu.Unlock()
+	if d.diffAt == nil {
+		d.diffAt = map[int64]BlockDiff{}
+	}
+	if _, ok := d.diffAt[off]; !ok && len(d.diffAt) < diffKeep {
+		d.diffAt[off] = bd
+	}
+}
+
+// missedDiffs answers for the blocks the sender names (at most 16).
+func (d *recvDisk) missedDiffs(at []int64) []BlockDiff {
+	d.diffMu.Lock()
+	defer d.diffMu.Unlock()
+	var out []BlockDiff
+	for _, off := range at {
+		if bd, ok := d.diffAt[off]; ok && len(out) < 64 {
+			out = append(out, bd)
+		}
+	}
+	return out
 }
 
 // Serve handles one authenticated sender connection until it finishes or
@@ -289,11 +360,25 @@ func (r *Receiver) Serve(c *proto.Conn) (finalized bool, err error) { return r.S
 // MarkDropped: c is about to be closed because a person stopped the copy
 // (receiver.Server.Drop). The session on it then ends its steps as
 // stopped, not as failed.
-func (r *Receiver) MarkDropped(c *proto.Conn) { r.dropped.Store(c, true) }
+func (r *Receiver) MarkDropped(c *proto.Conn) { r.markDropped(c, StoppedStep) }
 
-func (r *Receiver) wasDropped(c *proto.Conn) bool {
-	_, ok := r.dropped.LoadAndDelete(c)
-	return ok
+// MarkPaused: c is about to be closed because the manager paused the copy
+// (to go on later): its steps end as paused, not as failed.
+func (r *Receiver) MarkPaused(c *proto.Conn) { r.markDropped(c, PausedStep) }
+
+func (r *Receiver) markDropped(c *proto.Conn, why string) { r.dropped.Store(c, why) }
+
+// wasDropped: c was closed by a stop or a pause; why says which.
+func (r *Receiver) wasDropped(c *proto.Conn) (why string, ok bool) {
+	v, ok := r.dropped.LoadAndDelete(c)
+	if !ok {
+		return "", false
+	}
+	why, _ = v.(string)
+	if why == "" {
+		why = StoppedStep
+	}
+	return why, true
 }
 
 // ServeLogged is Serve recording the steps (disk.open, disk.hash,
@@ -317,14 +402,15 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 		if err != nil {
 			c.WriteJSON(Msg{Op: "error", Error: err.Error()})
 			r.setStatus(func(s *Status) { s.Phase = "failed"; s.LastError = err.Error() })
+			why, dropped := r.wasDropped(c)
 			if cur != nil && cur.span != nil && !cur.span.Ended() {
 				cur.span.Set("written_bytes", atomic.LoadInt64(&cur.written))
-				if r.wasDropped(c) {
-					cur.span.Skip(StoppedStep)
+				if dropped {
+					cur.span.Skip(why)
 				} else {
 					cur.span.End(err)
 				}
-			} else if r.wasDropped(c) {
+			} else if dropped {
 				// A person stopped the copy: said once, by the one who
 				// closed the connection (pass.stop), not as a failure.
 			} else if step != "finalize" {
@@ -473,7 +559,20 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 				if prev != nil {
 					<-prev.done // the earlier frame of this block first
 				}
-				werr := d.write(h, payload, bs, &pool)
+				var old []byte
+				if d.diffs {
+					// What the block held, for the pieces that differ (a
+					// read that fails only leaves this block without them).
+					old = AlignedBuf(int(h.RawLen))
+					if n, rerr := d.dev.ReadAt(old, int64(h.Offset)); rerr != nil && n < len(old) {
+						old = nil
+					}
+				}
+				var seen func([]byte)
+				if old != nil {
+					seen = func(cur []byte) { d.noteDiff(int64(h.Offset), old, cur) }
+				}
+				werr := d.write(h, payload, bs, &pool, seen)
 				d.tab.endWrite(blk, me, werr == nil, h.Hash)
 				if werr != nil {
 					atomic.AddInt64(&d.werrs, 1)
@@ -496,6 +595,15 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 				return false, err
 			}
 			switch m.Op {
+			case stopOp:
+				// The sender ends the session on purpose: a person's stop
+				// or the manager's pause (SayStop). Its steps end that way.
+				why := m.Error
+				if why != PausedStep {
+					why = StoppedStep
+				}
+				r.markDropped(c, why)
+				return false, errors.New(why)
 			case "disk_begin":
 				if cur != nil {
 					return false, errors.New("disk_begin while another disk is open")
@@ -507,7 +615,7 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 				if m.Size <= 0 || m.Size > dev.Size() {
 					return false, fmt.Errorf("source disk %d is %d bytes, destination %s is only %d", m.Disk, m.Size, dev.Name(), dev.Size())
 				}
-				d := &recvDisk{idx: m.Disk, dev: dev, size: m.Size, lastProg: time.Now()}
+				d := &recvDisk{idx: m.Disk, dev: dev, size: m.Size, lastProg: time.Now(), diffs: m.Diffs}
 				d.tab = r.tableFor(dev, bs, m.Size, m.Rehash)
 				d.span = tl.Step("disk.write", trace.F{"disk": m.Disk, "disk_name": dev.Name(), "size": m.Size, "device_size": dev.Size(), "rehash": m.Rehash})
 				cur = d
@@ -536,6 +644,9 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 				cur = nil
 				st := DiskStats{Disk: d.idx, WriteErrors: atomic.LoadInt64(&d.werrs), WrittenBytes: atomic.LoadInt64(&d.written)}
 				st.RecvIdleMS, st.WriteQueueMS, st.WriteMS = d.timesMS()
+				if d.diffs && m.Stats != nil && len(m.Stats.MissedAt) > 0 {
+					st.MissedDiffs = d.missedDiffs(m.Stats.MissedAt)
+				}
 				d.span.Set("idle_ms", st.RecvIdleMS)
 				d.span.Set("queue_ms", st.WriteQueueMS)
 				d.span.Set("write_ms", st.WriteMS)
@@ -566,6 +677,7 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 				ended[d.idx] = true
 			case "finish":
 				done := Msg{Op: "done", OK: true}
+				lookAfter := false
 				if m.Final {
 					r.setSeal("") // the adaptation changes the disks
 					// ... behind the block tables: a later session (a cutover
@@ -626,6 +738,9 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 				} else {
 					r.setStatus(func(s *Status) { s.Phase = "idle" })
 					if len(ended) == len(mapped) {
+						// What the copied system is used for, when asked:
+						// looked at once the pass is answered (below).
+						lookAfter = r.Look != nil && m.Options[LookOption] == "1"
 						// Every disk of this pass ended well: seal it.
 						done.Seal = newSeal()
 						r.setSeal(done.Seal)
@@ -640,6 +755,13 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 				// first, with a ping of its still unread, can cost it the
 				// answer (proto.Conn.DrainPeer).
 				c.DrainPeer(donePeerWait)
+				if lookAfter {
+					// The pass is answered and the source has let go: the
+					// look delays nothing there. The session is still
+					// held, so no pass writes meanwhile (the next one
+					// waits for its hello to be answered).
+					r.look(tl, targets)
+				}
 				return m.Final && done.OK, nil
 			default:
 				return false, fmt.Errorf("unexpected message %q", m.Op)
@@ -748,6 +870,37 @@ func newSeal() string {
 }
 
 // dropCaches drops the cache of every target disk (CacheDropper).
+// look runs Look, records it and puts what it found into the status (the
+// manager reads it there). A look that fails is a line in the record,
+// never a pass's failure, and leaves the last look's result as it was.
+func (r *Receiver) look(tl *trace.Logger, targets []TargetInfo) {
+	sp := tl.Step("guest.look", trace.F{"disks": len(targets)})
+	g, err := r.Look(tl, targets)
+	// The look read through other devices (partitions, volumes): nothing
+	// of it stays in a cache the next pass or the adaptation reads through.
+	r.dropCaches(tl)
+	if err != nil {
+		sp.EndMsg(nil, "the copied system could not be looked at (the copy is not affected): "+err.Error())
+		return
+	}
+	if g == nil {
+		g = &inventory.GuestLook{}
+	}
+	if g.Facts == nil {
+		sp.EndMsg(nil, "the copied disks were looked at (read only): nothing that decides how this machine may be migrated was found")
+	} else {
+		sp.Set("product_type", g.Facts.ProductType)
+		sp.Set("services", g.Facts.Services)
+		sp.Set("units", g.Facts.Units)
+		sp.EndMsg(nil, "the copied disks were looked at (read only) for what the system is used for")
+	}
+	now := time.Now().UTC()
+	// Not through setStatus: this is not news about a pass (Updated).
+	r.mu.Lock()
+	r.status.Guest, r.status.GuestAt = g, &now
+	r.mu.Unlock()
+}
+
 func (r *Receiver) dropCaches(tl *trace.Logger) {
 	for _, d := range r.Disks {
 		if cd, ok := d.(CacheDropper); ok {
@@ -900,12 +1053,17 @@ func (r *Receiver) streamHashes(c *proto.Conn, d *recvDisk, bs int, zh *zeroHash
 
 var inflaters = sync.Pool{New: func() interface{} { return flate.NewReader(bytes.NewReader(nil)) }}
 
-func (d *recvDisk) write(h proto.DataHeader, payload []byte, bs int, pool *sync.Pool) error {
+// seen (nil: not wanted) is given what the block holds now, once it is
+// written (nil for a block of zeros): receiver diffs.
+func (d *recvDisk) write(h proto.DataHeader, payload []byte, bs int, pool *sync.Pool, seen func([]byte)) error {
 	off, ln := int64(h.Offset), int64(h.RawLen)
 	switch h.Flags {
 	case proto.FlagZero:
 		if err := d.dev.Zero(off, ln); err != nil {
 			return err
+		}
+		if seen != nil {
+			seen(nil)
 		}
 	case proto.FlagRaw:
 		if int64(len(payload)) != ln {
@@ -913,6 +1071,9 @@ func (d *recvDisk) write(h proto.DataHeader, payload []byte, bs int, pool *sync.
 		}
 		if _, err := d.dev.WriteAt(payload, off); err != nil {
 			return err
+		}
+		if seen != nil {
+			seen(payload)
 		}
 	case proto.FlagDeflate:
 		raw := pool.Get().([]byte)
@@ -931,6 +1092,9 @@ func (d *recvDisk) write(h proto.DataHeader, payload []byte, bs int, pool *sync.
 		}
 		if _, err := d.dev.WriteAt(raw[:ln], off); err != nil {
 			return err
+		}
+		if seen != nil {
+			seen(raw[:ln])
 		}
 	default:
 		return fmt.Errorf("unknown block encoding %d", h.Flags)

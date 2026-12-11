@@ -104,3 +104,114 @@ func ReadHardware(root string) *Hardware {
 	}
 	return h
 }
+
+// ReadMachineID reads Machine.MachineID from a Linux system under root: the
+// firmware's hardware UUID (/sys/class/dmi/id/product_uuid, readable by
+// root only) and the system's own id (/etc/machine-id, or the older
+// /var/lib/dbus/machine-id). Both are kept: a VM cloned from a template may
+// share the system's id, and a system moved to other hardware keeps it, so
+// the pair is what an agent installed again on the same machine has and
+// nothing else has. "" when the hardware UUID cannot be read or is a
+// placeholder: a name and the network cards alone never make a machine.
+func ReadMachineID(root string) string {
+	b, _ := os.ReadFile(filepath.Join(root, "/sys/class/dmi/id/product_uuid"))
+	u := strings.ToLower(strings.TrimSpace(string(b)))
+	if !UsableUUID(u) {
+		return ""
+	}
+	id := "dmi=" + u
+	for _, f := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
+		v, _ := os.ReadFile(filepath.Join(root, f))
+		if s := strings.ToLower(strings.TrimSpace(string(v))); len(s) == 32 && strings.Trim(s, "0") != "" {
+			return id + ";mid=" + s
+		}
+	}
+	return id
+}
+
+// UsableUUID: u (lower case, 36 characters) is a hardware UUID that tells
+// one machine from another. Firmware that has none to give says all zeros,
+// all F, or a placeholder some boards ship with by the thousand.
+func UsableUUID(u string) bool {
+	if len(u) != 36 || strings.Trim(u, "0-") == "" || strings.Trim(u, "f-") == "" {
+		return false
+	}
+	for _, bad := range []string{"03000200-0400-0500-0006-000700080009"} {
+		if u == bad {
+			return false
+		}
+	}
+	return true
+}
+
+// SMBIOSUUID is the system's hardware UUID from the firmware's SMBIOS
+// tables as Windows hands them out (GetSystemFirmwareTable 'RSMB': an
+// 8-byte header with the SMBIOS version, then the structures). It is
+// written as Linux writes product_uuid: from SMBIOS 2.6 on, the first three
+// fields are little-endian. "" when there is no usable one.
+func SMBIOSUUID(raw []byte) string {
+	if len(raw) < 8 {
+		return ""
+	}
+	major, minor := raw[1], raw[2]
+	n := int(uint32(raw[4]) | uint32(raw[5])<<8 | uint32(raw[6])<<16 | uint32(raw[7])<<24)
+	t := raw[8:]
+	if n < len(t) {
+		t = t[:n]
+	}
+	for len(t) >= 4 {
+		typ, l := t[0], int(t[1])
+		if l < 4 || l > len(t) {
+			return ""
+		}
+		if typ == 1 && l >= 0x19 {
+			b := t[8:24]
+			if major > 2 || major == 2 && minor >= 6 {
+				b = []byte{b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]}
+			}
+			const hex = "0123456789abcdef"
+			var sb strings.Builder
+			for i, c := range b {
+				if i == 4 || i == 6 || i == 8 || i == 10 {
+					sb.WriteByte('-')
+				}
+				sb.WriteByte(hex[c>>4])
+				sb.WriteByte(hex[c&15])
+			}
+			if u := sb.String(); UsableUUID(u) {
+				return u
+			}
+			return ""
+		}
+		if typ == 127 {
+			return "" // the end of the table
+		}
+		// The strings after the formatted part end with two zero bytes.
+		i := l
+		for i+1 < len(t) && !(t[i] == 0 && t[i+1] == 0) {
+			i++
+		}
+		if i+2 > len(t) {
+			return ""
+		}
+		t = t[i+2:]
+	}
+	return ""
+}
+
+// WindowsMachineID makes Machine.MachineID of a Windows system from its
+// hardware UUID (SMBIOSUUID) and the id Windows gave itself at setup
+// (HKLM\SOFTWARE\Microsoft\Cryptography MachineGuid): "dmi=<uuid>;guid=<id>",
+// or "guid=<id>" alone when the firmware gives no usable UUID. "" when
+// Windows has no id of its own either: a UUID alone is not taken, so that
+// two systems on one board (a disk moved) are never one source.
+func WindowsMachineID(uuid, guid string) string {
+	g := strings.ToLower(strings.Trim(strings.TrimSpace(guid), "{}"))
+	if !UsableUUID(g) {
+		return ""
+	}
+	if u := strings.ToLower(strings.TrimSpace(uuid)); UsableUUID(u) {
+		return "dmi=" + u + ";guid=" + g
+	}
+	return "guid=" + g
+}

@@ -106,8 +106,9 @@ function routeOf(method, url) {
   let p = new URL(url, 'http://x').pathname;
   p = p.replace(/^(\/api\/jobs\/batch\/)[^/]+/, '$1{id}')
     .replace(/^(\/api\/jobs\/)(?!batch(\/|$))[^/]+/, '$1{id}')
-    .replace(/^(\/api\/(connections|destinations|waves|accounts)\/)[^/]+/, '$1{name}')
+    .replace(/^(\/api\/(connections|destinations|waves|app-groups|accounts)\/)[^/]+/, '$1{name}')
     .replace(/^(\/api\/nodes\/)[^/]+/, '$1{id}')
+    .replace(/^(\/api\/plans\/)[^/]+/, '$1{list}')
     .replace(/^(\/api\/wan\/codes\/)[^/]+/, '$1{id}');
   return method + ' ' + p;
 }
@@ -227,7 +228,13 @@ const BUDGETS = [
   // Paging reads two pages of 100 rows. In the default order the first
   // pages are the rows with the most to say (problems, copies under way),
   // about 1 KB each, so it gets a little more than the other list steps.
-  [/^sign-in/, 200e3], [/Today$/, 100e3], [/All machines: paging/, 220e3], [/All machines/, 200e3], [/^Machine/, 150e3],
+  // Sign-in reads the slim state once. At the size walked here (hundreds of
+  // clusters) about 155 KB of it are the connections and destinations, the
+  // same at 20 machines as at 20,000; the rest are settings, which grew by
+  // a few hundred bytes with the functions of 2026-12-10 (address look,
+  // free-space floor, roles, hand-off). 210 KB leaves that room and still
+  // fails when anything per machine comes back into it.
+  [/^sign-in/, 210e3], [/Today$/, 100e3], [/All machines: paging/, 220e3], [/All machines/, 200e3], [/^Machine/, 150e3],
   [/^Add/, 600e3], [/[Ww]ave/, 200e3], [/^Destinations/, 300e3], [/.*/, 300e3]
 ];
 const CALL_MAX = 1e6;
@@ -271,6 +278,10 @@ async function walk(n, base, token, opts) {
     await raw(base, token, 'POST', '/api/waves', { name: 'w-contract', note: 'contract run', window_start: later(1), window_end: later(7), max_copies: 5 }).catch(() => {});
     const some = jobs.filter((j) => j.state === 'synced' || j.state === 'ready').slice(0, 5).map((j) => j.id);
     await raw(base, token, 'POST', '/api/machines/act', { action: 'set-wave', arg: 'w-contract', ids: some }).catch((e) => R.errors.push({ page: 'setup', route: 'POST /api/machines/act', status: 0, msg: e.message }));
+    // An application group of three of them, in two tiers.
+    await raw(base, token, 'POST', '/api/app-groups', { name: 'g-contract', note: 'contract run' }).catch(() => {});
+    await raw(base, token, 'POST', '/api/app-groups/g-contract/add', { ids: some.slice(0, 3), tier: 1 }).catch((e) => R.errors.push({ page: 'setup', route: 'POST /api/app-groups/{name}/add', status: 0, msg: e.message }));
+    await raw(base, token, 'POST', '/api/app-groups/g-contract/set-tier', { ids: some.slice(1, 2), tier: 2 }).catch(() => {});
     await raw(base, token, 'POST', '/api/accounts', { name: 'contract-op', role: 'operator', password: 'contract-run-password-1', scope: { connections: [vsphere], waves: ['w-contract'] } }).catch(() => {});
   }
 
@@ -355,6 +366,43 @@ async function walk(n, base, token, opts) {
     const go = byKey(main(win), 'inv-go'); if (!go || go.disabled) throw new Error('Add is not offered: ' + (main(win).querySelector('[data-form="inv-setup"]') || main(win)).textContent.replace(/\s+/g, ' ').slice(-700));
     go.click(); await settle(win, R, 4000);
   });
+  // Planning from a list: the link on Add, a list read by the manager (a
+  // CSV with hcimig's own columns, naming VMs of the fake vCenter and one
+  // that is nowhere), its assessment, the preview against the connection,
+  // one state, and the apply.
+  await step(win, 'Add: from a list, the assessment', async () => {
+    await visit(win, '#/add');
+    if (!main(win).querySelector('[data-plan-link]')) throw new Error('Add has no link to planning from a list');
+    await visit(win, '#/add/list');
+    const vms = await raw(base, token, 'GET', '/api/connections/' + encodeURIComponent(vsphere) + '/vms?page_size=200');
+    const free = (vms.vms || []).filter((v) => !v.added && !v.blocked).slice(0, 6);
+    if (free.length < 3) throw new Error('the fake vCenter has no VMs left to add');
+    const os = ['Ubuntu Linux (64-bit)', 'Microsoft Windows Server 2016 (64-bit)', 'Red Hat Enterprise Linux 9 (64-bit)', 'FreeBSD 13 (64-bit)', '', 'Debian GNU/Linux 12 (64-bit)'];
+    const csv = 'name,ref,os,power,cpus,memory_mb,provisioned_mb,flags,wave,group,order,destination,owner,note\n' +
+      free.map((v, i) => [v.name, v.ref, os[i], 'on', 2, 4096, 40960, i === 1 ? 'rdm' : '', i < 4 ? 'w-contract-list' : '', 'g1', i + 1, i < 4 ? anyDest : '', 'A. Person', 'from the contract run'].join(',')).join('\n') +
+      '\nnot-there-01,,Debian GNU/Linux 12 (64-bit),on,2,4096,40960,,w-contract-list,,,' + anyDest + ',,\ntpl-contract,,Ubuntu Linux (64-bit),off,1,1024,10240,template,,,,,,\n';
+    win.FileReader = function () { this.readAsArrayBuffer = function (f) { this.result = f.buf; this.onload(); }; };
+    const inp = byKey(main(win), 'plan-file');
+    if (!inp) throw new Error('no file field: ' + main(win).textContent.replace(/\s+/g, ' ').slice(0, 300));
+    inp.files = [{ name: 'contract-list.csv', size: csv.length, buf: Buffer.from(csv) }]; inp.dispatchEvent(mkEvent('change'));
+    await settle(win, R, 2500);
+    if (!/list=/.test(win.location.hash) || !main(win).querySelector('[data-plan-assess]')) throw new Error('the list was not read: ' + alertsOf(win).join(' | ') + ' ' + win.location.hash);
+  });
+  await step(win, 'Add: from a list, matched, previewed and applied', async () => {
+    const sel = byKey(main(win), 'plan-conn'); if (!sel) throw new Error('no connection to choose');
+    setVal(sel, vsphere); await settle(win, R, 2500);
+    if (!main(win).querySelector('[data-plan-items]')) throw new Error('no preview: ' + alertsOf(win).join(' | '));
+    const chip = main(win).querySelectorAll('[data-plan-chip]').filter((c) => c.getAttribute('data-plan-chip') === 'unmatched')[0];
+    if (!chip) throw new Error('the row that is nowhere is not listed as unmatched');
+    chip.click(); await settle(win, R, 1500);
+    main(win).querySelectorAll('[data-plan-chip]').filter((c) => c.getAttribute('data-plan-chip') === 'all')[0].click(); await settle(win, R, 1500);
+    const ap = byKey(main(win), 'plan-apply');
+    if (!ap || ap.disabled) throw new Error('Apply is not offered: ' + main(win).textContent.replace(/\s+/g, ' ').slice(-600));
+    ap.click(); await settle(win, R, 200);
+    lastDialogButton(win).click(); await settle(win, R, 5000);
+    if (!main(win).querySelector('[data-plan-batch]')) throw new Error('the list was not applied: ' + alertsOf(win).join(' | '));
+    await visit(win, '#/add/list');
+  });
   await step(win, 'Mapping rules', () => visit(win, '#/rules'));
   await step(win, 'Waves', () => visit(win, '#/waves'));
   await step(win, 'One wave', () => visit(win, '#/waves/w-contract', 2000));
@@ -366,11 +414,17 @@ async function walk(n, base, token, opts) {
     byKey(main(win), 'wv-f-save').click(); await settle(win, R, 1500);
     if (!/w-contract-2/.test(win.location.hash)) throw new Error('the wave was not made: ' + alertsOf(win).join(' | '));
   });
+  await step(win, 'Application groups', () => visit(win, '#/groups'));
+  await step(win, 'One application group', async () => {
+    await visit(win, '#/groups/g-contract', 2000);
+    if (!main(win).querySelector('[data-member]')) throw new Error('the group\'s machines are not shown: ' + main(win).textContent.replace(/\s+/g, ' ').slice(0, 300));
+  });
   await step(win, 'Destinations (with SCP)', () => visit(win, '#/destinations', 2000));
   await step(win, 'Settings: copying', () => visit(win, '#/settings'));
   await step(win, 'Settings: report', () => visit(win, '#/settings?g=report'));
   await step(win, 'Settings: sites (WAN)', () => visit(win, '#/settings?g=sites'));
   await step(win, 'Settings: security', () => visit(win, '#/settings?g=security'));
+  await step(win, 'Settings: notifications and hooks', () => visit(win, '#/settings?g=tell'));
   await step(win, 'Settings: housekeeping', () => visit(win, '#/settings?g=house'));
   await step(win, 'Settings: the manager, network read', () => visit(win, '#/settings?g=manager'));
   await step(win, 'Archive', () => visit(win, '#/archive'));
@@ -391,7 +445,9 @@ async function walk(n, base, token, opts) {
   await step(op, 'operator: All machines', () => visit(op, '#/machines?view=table'));
   await step(op, 'operator: Waves', () => visit(op, '#/waves'));
   await step(op, 'operator: one wave', () => visit(op, '#/waves/w-contract', 2000));
+  await step(op, 'operator: application groups', () => visit(op, '#/groups'));
   await step(op, 'operator: Add', () => visit(op, '#/add/vmware?conn=' + encodeURIComponent(vsphere), 3000));
+  await step(op, 'operator: Add from a list', () => visit(op, '#/add/list', 2000));
   return { R, lines, demoIds: ids };
 }
 
@@ -417,16 +473,26 @@ async function demoCheck(samples, problems, known) {
   const jid = Object.keys(w.jobs).sort()[0];
   const conn = (A.S.connections.filter((c) => c.kind === 'vsphere' && c.unlocked)[0] || {}).name;
   const scpConn = (A.S.connections.filter((c) => c.kind === 'scp')[0] || {}).name;
+  // A list of the demo's own, for the calls that name one.
+  let demoList = '';
+  {
+    let got;
+    A.demo.api('/api/plans?name=contract-list.csv', { method: 'POST' }).then((x) => { got = x; }, () => { got = null; });
+    for (let i = 0; i < 40 && got === undefined; i++) await win.timers.advance(100);
+    demoList = (got && got.id) || '';
+  }
   const sub = (route, url) => {
     const p = url.replace(/^\/api\/jobs\/(?!batch)[^/?]+/, '/api/jobs/' + jid)
       .replace(/^\/api\/connections\/[^/?]+(?=\/scp)/, '/api/connections/' + encodeURIComponent(scpConn || ''))
       .replace(/^\/api\/connections\/[^/?]+(?!\/scp)(?=\/|$|\?)/, '/api/connections/' + encodeURIComponent(conn || ''))
-      .replace(/^\/api\/waves\/[^/?]+/, '/api/waves/w-pilot');
-    return p;
+      .replace(/^\/api\/waves\/[^/?]+/, '/api/waves/w-pilot')
+      .replace(/^\/api\/app-groups\/[^/?]+/, '/api/app-groups/erp-shop')
+      .replace(/^\/api\/plans\/[^/?]+/, '/api/plans/' + demoList);
+    return /^\/api\/plans\//.test(p) ? p.replace(/([?&]connection=)[^&]*/, '$1' + encodeURIComponent(conn || '')) : p;
   };
   let compared = 0;
   for (const [route, s] of samples) {
-    if (/\{id\}|batch|events|accounts\/\{|destinations\/\{|mappings\/\{|nodes/.test(route) && !/^GET \/api\/(jobs\/\{id\}|connections\/\{name\}\/(vms|tree)|waves\/\{name\})$/.test(route)) continue;
+    if (/\{id\}|batch|events|accounts\/\{|destinations\/\{|mappings\/\{|nodes/.test(route) && !/^GET \/api\/(jobs\/\{id\}|connections\/\{name\}\/(vms|tree)|waves\/\{name\}|app-groups\/\{name\})$/.test(route)) continue;
     let d;
     try {
       const pr = A.demo.api(sub(route, s.url), {});

@@ -40,7 +40,10 @@
     if (tok) init.headers.Authorization = 'Bearer ' + tok;
     // Job names are in the zone of whoever asks (docs: time zone).
     if (o.method === 'POST' && /^\/api\/jobs(\/batch)?$/.test(path) && HS.browserZone()) init.headers['X-Hcimig-TZ'] = HS.browserZone();
+    if (/^\/api\/plans(\/|\?|$)/.test(path) && o.method === 'POST' && HS.browserZone()) init.headers['X-Hcimig-TZ'] = HS.browserZone(); // times in a list without a zone
     if (o.body !== undefined) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(o.body); }
+    // A file as it is (a list of machines, plan.js).
+    if (o.raw !== undefined) { init.headers['Content-Type'] = 'application/octet-stream'; init.body = o.raw; }
     return root.fetch(path, init).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {
         if (r.status === 401 && !/^\/api\/(login|setup|auth)$/.test(path)) {
@@ -119,20 +122,23 @@
     var q = [];
     if (o.job) q.push('job=' + enc(o.job));
     if (o.wave) q.push('wave=' + enc(o.wave));
+    if (o.app_group) q.push('app_group=' + enc(o.app_group));
     // tz: this browser's offset from UTC in minutes, so the report's times
     // are the reader's and not the manager's.
-    if (o.csv) q.push('format=csv'); else q.push('lang=' + HC.lang(), 'tz=' + (-new Date().getTimezoneOffset()));
+    // cards: the CSV with one line per network card (the hand-off record).
+    if (o.cards) q.push('format=csv', 'rows=cards'); else if (o.csv) q.push('format=csv'); else q.push('lang=' + HC.lang(), 'tz=' + (-new Date().getTimezoneOffset()));
     var a = el('a', { class: 'btn btn-' + (o.variant || 'secondary') + ' btn-sm', href: '/api/migration-report?' + q.join('&'), download: '',
-      'data-report': o.job ? 'machine' : o.wave ? 'wave' : o.csv ? 'csv' : 'all', title: t(o.csv ? 'report.csvHint' : 'report.hint') },
+      'data-report': o.cards ? 'cards' : o.csv ? (o.wave ? 'wave-csv' : 'csv') : o.job ? 'machine' : o.wave ? 'wave' : o.app_group ? 'group' : 'all', title: t(o.cards ? 'report.cardsHint' : o.csv ? 'report.csvHint' : 'report.hint') },
       icon('download'), el('span', { class: 'btn-label' }, o.label || t(o.csv ? 'report.csv' : o.job ? 'report.one' : o.wave ? 'report.wave' : 'report.all')));
-    if (A.demo || sessionToken()) a.addEventListener('click', function (e) { e.preventDefault(); download(a.getAttribute('href'), o.csv ? 'migration-report.csv' : ''); });
+    if (A.demo || sessionToken()) a.addEventListener('click', function (e) { e.preventDefault(); download(a.getAttribute('href'), o.cards ? 'migration-cards.csv' : o.csv ? 'migration-report.csv' : ''); });
     return a;
   }
   // exportMenu: the two ways to take the list out (a page to read or
   // print, a CSV for a spreadsheet) behind one button: they were two
   // buttons side by side in the head of All machines.
   function exportMenu() {
-    return U.more(t('report.export'), [reportLink({ variant: 'quiet', label: t('report.menu.page') }), reportLink({ csv: true, variant: 'quiet', label: t('report.menu.csv') })], { key: 'export' });
+    return U.more(t('report.export'), [reportLink({ variant: 'quiet', label: t('report.menu.page') }), reportLink({ csv: true, variant: 'quiet', label: t('report.menu.csv') }),
+      reportLink({ cards: true, variant: 'quiet', label: t('report.menu.cards') })], { key: 'export' });
   }
   // planTime: the planned cutover's date and time as this browser shows it.
   function planTime(ms) {
@@ -361,7 +367,7 @@
       var ps = j.passes || [], lp = ps.length ? ps[ps.length - 1] : null;
       out.push(j.id, j.name, j.state, j.detail, j.destination, j.receiver, j.interval_min, j.next_sync, j.retry_at, j.retry_no, j.failed_step, j.queued_at, j.queued_behind,
         j.start_destination, j.not_adapted, j.keep_agent, j.auto_start, j.then_cutover, j.stopping, j.source_after, j.adapting, j.provisioned_at, j.limit_mbps, j.keep_mac, j.freeze, j.path,
-        jsig(j.cutover_plan), j.plan_wait || '', jsig(j.plan_missed), jsig(j.cutover_forecast), jsig(j.target), jsig(j.scp), j.paused, j.wave, jsig(j.guest_cleanup), jsig(j.params), jsig(j.disks), j.vm ? j.vm.id : '', ps.length, jsig(lp), j.progress ? j.progress.phase || '+' : '-', (j.log || []).length,
+        jsig(j.cutover_plan), j.plan_wait || '', jsig(j.plan_missed), jsig(j.cutover_forecast), jsig(j.target), jsig(j.scp), j.paused, j.wave, jsig(j.guest_cleanup), jsig(j.params), jsig(j.disks), jsig(j.disks_left), j.vm ? j.vm.id : '', ps.length, jsig(lp), j.progress ? j.progress.phase || '+' : '-', (j.log || []).length,
         jsig(j.heard), jsig(j.claimed), jsig(j.unreadable), jsig(j.record_wrong), j.tools, j.tools_seen);
     });
     (S.nodes || []).forEach(function (n) {
@@ -442,6 +448,7 @@
   function leanRoute(r) {
     r = r || A.route || parseRoute();
     if (/^wave/.test(r.name)) return 'wave';
+    if (/^group/.test(r.name)) return 'group';
     if (AC.limited() || (A.lean && (r.name === 'machines' || r.name === 'machine' || r.name === 'today'))) return r.name === 'machine' ? 'machine' : r.name === 'today' ? 'today' : r.name === 'machines' ? 'table' : '';
     if (r.name === 'machines') return machinesView(r) === 'table' ? 'table' : '';
     return r.name === 'today' || r.name === 'machine' ? r.name : '';
@@ -460,6 +467,7 @@
     var every = A.lean ? 15000 : 2000;
     if (lean === 'today') { FL.loadSummary(); if (A.lean) todayJobs(true); stateEvery(every); return; }
     if (lean === 'machine') { refreshJob(A.route.id); if (!AC.limited()) stateEvery(every); return; }
+    if (lean === 'group') { GP.changed(A.route); if (!AC.limited()) stateEvery(15000); return; }
     if (lean === 'wave') { if (A.waves) A.waves.at = 0; if (A.wave) A.wave.at = 0; WV.list(); FL.refresh(); if (!AC.limited()) stateEvery(5000); else requestRender(); return; }
     load();
   }
@@ -685,7 +693,7 @@
   function navActive(r, id) {
     if (id === 'today') return r.name === 'today';
     if (id === 'machines') return r.name === 'machines' || r.name === 'machine' || r.name === 'setup';
-    if (id === 'waves') return /^wave/.test(r.name);
+    if (id === 'waves') return /^wave|^group/.test(r.name);
     if (id === 'destinations') return /^dest/.test(r.name);
     if (id === 'add') return r.name === 'add';
     if (id === 'settings') return r.name === 'settings' || r.name === 'accounts' || r.name === 'archive' || r.name === 'audit';
@@ -850,6 +858,10 @@
         if (!seg[1]) return { name: 'waves', q: q };
         if (seg[1] === 'new') return { name: 'waveNew', q: q };
         return { name: seg[2] === 'edit' ? 'waveEdit' : 'wave', id: seg[1], q: q };
+      case 'groups':
+        if (!seg[1]) return { name: 'groups', q: q };
+        if (seg[1] === 'new') return { name: 'groupNew', q: q };
+        return { name: seg[2] === 'edit' ? 'groupEdit' : 'group', id: seg[1], q: q };
       case 'accounts': return { name: 'accounts', q: q };
       case 'archive': return { name: 'archive', q: q };
       case 'audit': return { name: 'audit', q: q };
@@ -875,6 +887,10 @@
     if (r.name === 'wave') return WV.waveScreen(r);
     if (r.name === 'waveNew') return WV.editScreen(null);
     if (r.name === 'waveEdit') return WV.editScreen(r.id);
+    if (r.name === 'groups') return GP.listScreen();
+    if (r.name === 'group') return GP.groupScreen(r);
+    if (r.name === 'groupNew') return GP.editScreen(null);
+    if (r.name === 'groupEdit') return GP.editScreen(r.id);
     if (!A.S && r.name === 'machines' && leanRoute(r) === 'table') return machinesScreen(r);
     if (!A.S && r.name === 'today' && A.summary) return todayScreen();
     if (!A.S) {
@@ -903,7 +919,7 @@
       case 'machines': return machinesScreen(r);
       case 'machine': return detailScreen(r.id);
       case 'setup': return setupScreen(r.id);
-      case 'add': return addScreen(r.kind);
+      case 'add': return addScreen(r.kind, r);
       case 'destinations': return destinationsScreen();
       case 'destNew': return hciScreen(null);
       case 'destEdit': return hciScreen(r.id);
@@ -976,7 +992,30 @@
   // The platform a connection kind reads.
   function connPlatform(kind) { return { vsphere: 'vmware', hyperv: 'hyperv', nutanix: 'nutanix' }[kind] || kind; }
   function inSentence(s) { s = String(s || ''); return s.charAt(0).toLowerCase() + s.slice(1); }
-  function statusLabel(it) { return t(it.claimed ? 'status.claimed' : it.status === 'done' && it.job && it.job.not_adapted === 'asked' ? 'status.done-asis' : it.status === 'done' && it.job && it.job.not_adapted ? 'status.done-unadapted' : it.retrying ? 'status.retrying' : it.planAt ? 'status.planned' : it.status === 'done' && it.job && it.job.scp && it.job.scp.state === 'done' ? 'status.done.scp' : 'status.' + it.status); }
+  function statusLabel(it) {
+    var s = t(it.claimed ? 'status.claimed' : it.status === 'done' && it.job && it.job.not_adapted === 'asked' ? 'status.done-asis' : it.status === 'done' && it.job && it.job.not_adapted ? 'status.done-unadapted' : it.retrying ? 'status.retrying' : it.planAt ? 'status.planned' : it.status === 'done' && it.job && it.job.scp && it.job.scp.state === 'done' ? 'status.done.scp' : 'status.' + it.status);
+    // Cut over: what the check after it says, in the same words everywhere.
+    var c = it.status === 'done' && it.job && it.job.check;
+    return c ? t('check.status', { status: s, check: t('check.short.' + checkState(c)) }) : s;
+  }
+  function checkState(c) { return c.state === 'look' ? 'look' : c.state === 'checked' ? 'checked' : 'pending'; }
+  // checkLine: the check after the cutover on the machine's page: one line
+  // (checked, not checked yet, needs a look with the sentence why), and
+  // behind a fold what each statement rests on, as the manager wrote it.
+  // said: the story above already carries the state and its reason.
+  function checkLine(it, said) {
+    var j = it.job, c = j && j.state === 'done' && j.check;
+    if (!c) return null;
+    var st = checkState(c), tone = { checked: 'ok', done: 'neutral', look: 'warn', unknown: 'neutral' };
+    var rows = (c.rows || []).map(function (r) {
+      return el('li', { 'data-check-row': r.key, 'data-check-row-state': r.state }, el('strong', null, t('check.row.' + r.key)), ' ',
+        U.badge(tone[r.state] || 'neutral', t('check.rowState.' + (tone[r.state] ? r.state : 'unknown'))), ' ', el('span', { class: 'server-text' }, r.text));
+    });
+    return el('div', { class: 'stack', 'data-check': st },
+      said ? null : el('p', { class: 'plan-note' + (st === 'look' ? ' tone-warn' : '') }, icon(st === 'checked' ? 'check' : st === 'look' ? 'alert' : 'clock'),
+        el('span', null, el('strong', null, t('check.' + st)), c.why ? ': ' : '', c.why ? el('span', { class: 'server-text' }, c.why) : null, st === 'pending' ? ' ' + t('check.pending.note') : '')),
+      rows.length ? fold('check-' + j.id, t('check.rows.title'), el('ul', { class: 'small stack', 'data-check-rows': String(rows.length) }, rows), 'fold-quiet') : null);
+  }
   function progressText(it, eta) {
     var p = it.job.progress;
     if (!p || !p.total_size) return t('prog.starting');
@@ -1050,6 +1089,9 @@
       case 'copying-first': case 'copying': case 'cutting-over':
         s.title = t('story.' + it.status + '.title');
         s.body = t(it.status === 'cutting-over' ? 'story.cutting.body' : it.job && it.job.then_cutover ? 'story.catchUp.body' : 'story.copying.body');
+        // Its part of the cutover is over: it waits for the rest of its
+        // application group, and is started in its turn.
+        if (j.group_wait) { s.title = t('ag.story.waitTitle'); s.body = t('ag.story.waitBody', { group: j.app_group || '' }); }
         break;
       case 'synced':
         s.title = t('story.synced.title');
@@ -1060,11 +1102,53 @@
         if (it.planAt) { s.body = t('plan.note', { at: planTime(it.planAt), when: C.when(j.cutover_plan, now) }); s.extra = null; }
         break;
       case 'failed':
+        if (C.wentBack(j)) {
+          // A person went back after the cutover: what was done, and what
+          // is left for a person, in the manager's words.
+          s.title = t('back.done.title');
+          // left_off: the source was off before the cutover and was left
+          // off, not something hcimig failed to do.
+          var bk = j.back.by_hand ? 'Hand' : (j.back.left_off ? 'LeftOff' : '');
+          s.body = t('back.done.body' + bk);
+          s.server = j.detail || null;
+          s.todo = t('back.done.todo' + bk);
+          break;
+        }
+        if (retryPending(j) && j.failed_step === 'source.space') {
+          // The source datastore is short of free space: the copy waits
+          // for room and is tried again by itself, hours apart.
+          s.title = t('story.retrySpace.title');
+          s.body = retryText(j);
+          s.server = j.detail || null;
+          s.todo = t('story.retrySpace.todo');
+          break;
+        }
         if (retryPending(j)) {
           // A network failure the manager retries by itself: say when, not "something went wrong".
           s.title = t('story.retry.title');
           s.body = retryText(j);
           s.todo = t('story.retry.todo');
+          break;
+        }
+        if (j.hook_hold) {
+          // The cutover hook before the start did not agree: the new VM
+          // is ready and was not started.
+          var hh = j.hook_hold;
+          s.title = t('story.hookhold.title');
+          // What the cutover's order left the source in while it waits.
+          var hsrc = t('story.hookhold.src.' + ({ off: 'off', 'net-off': 'net-off', 'was-off': 'was-off' }[hh.source] || 'none'));
+          s.body = hh.why === 'silent' ? t('story.hookhold.silent', { where: hh.where || '', answer: hh.answer || '', src: hsrc }) : t('story.hookhold.refused', { where: hh.where || '', status: hh.status || 0, answer: hh.answer ? ': ' + hh.answer : '', src: hsrc });
+          s.todo = t('story.hookhold.todo');
+          break;
+        }
+        if (j.source_hold && j.source_hold.why === 'address') {
+          // The final copy is complete; nothing was switched or started,
+          // because an address of the source answers on the new VM's
+          // network. Who answers is said, and whether it is the source.
+          var ha = j.source_hold.addrs || [], own = ha.length > 0 && ha.every(function (x) { return x.source; });
+          s.title = t('story.addr.title');
+          s.body = t(own ? 'story.addr.own' : 'story.addr.other', { src: src || it.name, who: ha.map(function (x) { return x.ip + ' (' + x.mac + ')'; }).join(', ') });
+          s.todo = j.source_hold.looking ? t('story.addr.looking') : t(own ? 'story.addr.todoOwn' : 'story.addr.todoOther');
           break;
         }
         if (j.source_hold) {
@@ -1115,6 +1199,17 @@
           s.todo = t(j.not_adapted === 'unknown' ? 'story.unadapted.unknownTodo' : 'story.unadapted.encryptedTodo');
         }
         s.server = j.detail || null;
+        // The check after the cutover found something: that is the story.
+        // Its reason stands where the manager's sentence stands, before what to do, and is not said twice.
+        if (j.check && j.check.state === 'look' && !s.todo) { s.title = t('check.look.title'); s.todo = t('check.look.todo'); if (j.check.why) { s.server = j.check.why; s.checkSaid = true; } }
+        // Services a person chose to have stopped before the final copy: the new VM starts them by itself
+        // (stopping them did not change how they start); on the old machine they stay stopped, said in a
+        // quiet line, unless it was shut down (then they start with it, should it ever be started again).
+        if ((j.services_left_stopped || []).length) {
+          s.extra = t('story.done.svcLeft', { names: j.services_left_stopped.join(', ') });
+          var ro = j.source_ran_on;
+          if (!(ro && ro.how === 'shutdown' && ro.to && !C.isZeroTime(ro.to))) s.quiet = t('story.done.svcOld');
+        }
         var left = cleanLeft(it);
         if (left && !s.todo) { s.title = tn('story.done.leftTitle', left, { n: left }); s.todo = t('story.done.leftTodo'); }
         break;
@@ -1140,7 +1235,7 @@
   // An automatic retry after a lost connection is pending (the manager
   // sets retry_at only then; the job stays "failed").
   function retryPending(j) { return !!(j && j.state === 'failed' && j.retry_at && !C.isZeroTime(j.retry_at)); }
-  function retryText(j) { return t('story.retry.body', { time: C.clock(j.retry_at), n: j.retry_no || 1, max: j.retry_max || 5 }); }
+  function retryText(j) { return t('story.retry.body', { time: C.clock(j.retry_at), n: j.retry_no || 1, max: j.retry_max || (j.failed_step === 'source.space' ? 6 : 5) }); }
   // canRestart: the page offers to start the new VM from the boot image again.
   function canRestart(it) { return it.actions.some(function (a) { return a.id === 'reimage'; }); }
   function failedTodo(it) {
@@ -1203,7 +1298,28 @@
       // A planned cutover that did not start was seen: its note leaves the page, Today and the lists.
       case 'plan-seen': return jobAct('cutover-at', 'off', 'done.planSeen');
       case 'source-off': return jobAct('source-off', null, 'hold.againDone');
+      // The cutover waits because an address of the source answered on
+      // the new VM's network: the new VM looks again, and the cutover
+      // goes on by itself when nobody answers any more.
+      case 'addr-look': return jobAct('boot', 'look', 'addr.lookDone');
+      case 'addr-cards-off':
+        return U.dialog({ title: t('addr.cards.title', { name: name }), icon: 'alert', confirm: t('addr.cards.do'),
+          lines: [t('addr.cards.l1'), t('addr.cards.l2'), t('addr.confirm.l3')] })
+          .then(function (ok) { if (ok) return jobAct('boot', 'cards-off', 'hold.started'); });
+      case 'boot-without-hook':
+        return U.dialog({ title: t('hookhold.startTitle', { name: name }), icon: 'alert', confirm: t('hookhold.startDo'), danger: true, lines: [t('hookhold.startL1'), t('hookhold.startL2')] })
+          .then(function (ok) { if (ok) return jobAct('boot', 'without-hook', 'hold.started'); });
       case 'boot':
+        // Held by the cutover hook before the start: it is asked again.
+        if (j.hook_hold) {
+          return U.dialog({ title: t('hookhold.askTitle', { name: name }), confirm: t('hookhold.askDo'), lines: [t('hookhold.askL1')] })
+            .then(function (ok) { if (ok) return jobAct('boot', null, 'hookhold.started'); });
+        }
+        if (j.source_hold && j.source_hold.why === 'address') {
+          return U.dialog({ title: t('hold.confirm.title', { name: name }), icon: 'alert', confirm: t('addr.confirm.do'), danger: true,
+            lines: [t('addr.confirm.l1', { who: (j.source_hold.addrs || []).map(function (x) { return x.ip + ' (' + x.mac + ')'; }).join(', ') }), t('hold.confirm.l2'), t('addr.confirm.l3')] })
+            .then(function (ok) { if (ok) return jobAct('boot', null, 'hold.started'); });
+        }
         // Held because the source was not confirmed off: starting it is a
         // person's word that the source is off (the record says so).
         if (j.source_hold) {
@@ -1226,19 +1342,39 @@
         return U.dialog({ title: t('confirm.claimRecreate.title', { name: name }), lines: [t('confirm.claimRecreate.l1'), t('confirm.claimRecreate.l2')], confirm: t('act.claimRecreate'), danger: true })
           .then(function (ok) { if (ok) return jobAct('claim-recreate', null, 'done.claimRecreate'); });
       case 'stop':
+        if (j.state === 'failed' && (j.source_hold || j.hook_hold)) {
+          return U.dialog({ title: t('confirm.giveUpHeld.title', { name: name }), confirm: t('act.giveUpHeld'), danger: true,
+            lines: [t('confirm.giveUpHeld.l1'), t(j.source_net_off_first ? 'confirm.giveUpHeld.net' : 'confirm.giveUpHeld.off')] })
+            .then(function (ok) { if (ok) return jobAct('stop', null, 'done.stop'); });
+        }
         return U.dialog({ title: t('confirm.stop.title', { name: name }), confirm: t('act.stopNow'), danger: true,
           lines: [t('confirm.stop.l1'), j.state === 'cutover' ? t('confirm.stop.cut') : t('confirm.stop.l2')] })
           .then(function (ok) { if (ok) return jobAct('stop', null, 'done.stop'); });
       case 'test-start':
-        // What a test start is and is not, before it is made.
-        return U.dialog({ title: t('test.title', { name: name }), confirm: t('act.testStart'),
-          lines: [t('test.l1', { dest: whereLabel(j) }), t('test.l2'), t('test.l3')] }).then(function (ok) {
-          if (ok) return jobAct('test-start', null, 'test.started');
+        // What a test start is and is not, before it is made. A domain
+        // controller's copy must never reach the others: the manager makes
+        // the test only on the person's word that it stays isolated.
+        var isDC = ((j.guest_roles || {}).roles || []).some(function (r) { return r.kind === 'domain-controller'; });
+        var th = { isolated: false };
+        var dcAsk = isDC ? U.callout('warn', t('role.dc.title'), [el('p', { class: 'small' }, t('test.dc')),
+          U.checkbox(th, 'isolated', t('test.dc.ack'), null, { key: 'test-dc-isolated' })], { cls: 'callout-sm', icon: 'alert' }) : null;
+        if (dcAsk) dcAsk.setAttribute('data-test-dc', '1');
+        return U.dialog({ title: t('test.title', { name: name }), confirm: t('act.testStart'), body: dcAsk,
+          lines: [t('test.l1', { dest: whereLabel(j) }), t('test.l2'), t('test.l3')],
+          validate: isDC ? function () { return th.isolated ? false : t('test.dc.ackNeeded'); } : null }).then(function (ok) {
+          if (ok) return jobAct('test-start', isDC ? 'isolated' : null, 'test.started');
         });
       case 'test-end':
         return U.dialog({ title: t('test.endTitle', { vm: (j.test && j.test.vm && j.test.vm.name) || name }), confirm: t('act.testEnd'),
           lines: [t('test.endL1', { dest: whereLabel(j) })] }).then(function (ok) {
           if (ok) return jobAct('test-end', null, 'test.ended');
+        });
+      case 'go-back':
+        // Going back after a cutover: what it does, what stays on the new
+        // VM only, and the machine's name typed (it changes production).
+        return U.dialog({ title: t('back.ask.title', { name: name }), confirm: t('back.act'), danger: true, typed: name, icon: 'alert', cls: 'dialog-wide',
+          lines: [t(it.manual ? 'back.ask.l1manual' : 'back.ask.l1', { dest: whereLabel(j) }), t('back.ask.l2.' + C.sourceAfter(j)), t('back.ask.l3'), t('back.ask.l4')] }).then(function (ok) {
+          if (ok) return jobAct('go-back', name, 'back.done.toast');
         });
       case 'reimage':
         // Start the new VM from the boot image again: what it costs first.
@@ -1342,19 +1478,70 @@
   function sourceChoice(it, holder, took) {
     var j = it.job, m = (it.src && it.src.machine) || {};
     holder.after = C.sourceAfter(j);
+    // Pausing writes during the final copy is chosen when the machine is
+    // set up; it is offered here again, where the cutover is decided
+    // (owner, 2026-12-10: "not sure where you show it"). Only where it
+    // does something: a Linux agent, a VMware VM that keeps running.
+    var canPause = canFreeze(m) && !m.boot_image;
+    if (canPause) holder.freeze = !!j.freeze;
+    // Kept until the source is off the network: a Linux agent, with the
+    // pause, when the source is shut down or disconnected (pausehold.go).
+    var canHold = canPause && m.platform === 'linux';
+    if (canHold) holder.pause_hold = C.pauseHoldWanted(j);
+    // Preselected by hcimig (a database, an application group) and not
+    // chosen by a person: said under the box, which can be unticked.
+    var holdWhy = canHold && !(j.params || {}).pause_hold && j.pause_hold && j.pause_hold.preset;
+    // A Windows machine read by its agent has no such pause. What a person
+    // can have instead: services that are stopped on the source right
+    // before the final copy (job setting stop_services, winsource.go).
+    // Empty unless somebody names them.
+    var canStop = C.winAgent(it.src);
+    if (canStop) holder.stop_services = C.stopServices(j, it.src).join(', ');
     var list = el('ol', { class: 'cut-steps' });
-    var both = U.callout('warn', t(it.manual ? 'cut.keepManual' : 'cut.bothOn'), null, { cls: 'cut-both callout-sm', role: 'status' });
+    // Left running beside the new VM: the new VM looks for the source's
+    // address before its start and the cutover waits when it answers
+    // (unless that look is off for this machine or for the manager).
+    var noLook = (j.params || {}).address_check === 'off' || (j.params || {}).address_check === 'warn' ||
+      (!(j.params || {}).address_check && ((A.S && A.S.options) || {}).address_check === false);
+    var both = U.callout('warn', t(it.manual ? 'cut.keepManual' : noLook ? 'cut.bothOnNoLook' : 'cut.bothOn'), null, { cls: 'cut-both callout-sm', role: 'status' });
     var flow = cutFlow(it, holder, took);
     var show = function () {
       while (list.firstChild) list.removeChild(list.firstChild);
-      C.cutoverSteps(j, it.manual, C.hasAgent(it.src), holder.after, it.src).forEach(function (k) { list.appendChild(el('li', null, t(k))); });
+      var jj = canPause ? Object.assign({}, j, { freeze: !!holder.freeze, params: Object.assign({}, j.params || {}, { pause_hold: canHold && holder.pause_hold ? 'on' : 'off' }) })
+        : canStop ? Object.assign({}, j, { params: Object.assign({}, j.params || {}, { stop_services: holder.stop_services || '' }) }) : j;
+      if (hold) hold.hidden = !(holder.freeze && (holder.after === 'shutdown' || holder.after === 'disconnect'));
+      C.cutoverSteps(jj, it.manual, C.hasAgent(it.src), holder.after, it.src).forEach(function (k) { list.appendChild(el('li', null, t(k))); });
+      if (pause) pause.hidden = C.shutdownFirst(j, it.src, holder.after); // a VM that is off for the final copy has nothing to pause
       both.hidden = !(holder.after === 'keep' && (it.manual || j.start_destination));
       flow.show();
+      if (holder.onAfter) holder.onAfter(); // what the choice means for the machine's role (roleCut)
     };
     var radios = sourceAfterRadios(holder, 'after', m, show);
+    var pause = canPause ? el('div', { class: 'cut-pause', 'data-cut-pause': '1' },
+      U.checkbox(holder, 'freeze', t(m.platform === 'linux' ? 'setup.freeze.linux' : 'setup.freeze'), t(m.platform === 'vmware' ? 'setup.freezeHint.vmware' : 'setup.freezeHint.linux'), { key: 'cut-freeze', onChange: show })) : null;
+    var hold = canHold ? el('div', { class: 'cut-pause cut-hold', 'data-cut-hold': '1' },
+      U.checkbox(holder, 'pause_hold', t('setup.pauseHold'), t('setup.pauseHoldHint'), { key: 'cut-pause-hold', onChange: show }),
+      holdWhy ? el('p', { class: 'small muted', 'data-cut-hold-preset': '1' }, t('setup.pauseHoldPreset'), ' ', el('span', { class: 'server-text' }, holdWhy)) : null) : null;
+    // Names found on the source by whatever looks at what it runs
+    // (machine.stop_candidates) are offered, never preselected.
+    // Where none were named for it, the services of the roles found on the
+    // machine (machine.roles: SQL Server, Exchange) are, in their stop order.
+    var cand = (m.stop_candidates || []).slice();
+    if (!cand.length) (m.roles || []).forEach(function (r) { (r.stop || []).forEach(function (n) { if (cand.indexOf(n) < 0) cand.push(n); }); });
+    var found = canStop ? cand.filter(function (n) { return /^[A-Za-z0-9_.$-]{1,80}$/.test(n); }) : [];
+    var stopIn = canStop ? U.input(holder, 'stop_services', { placeholder: t('setup.stopSvcNone'), key: 'cut-stop-services', onInput: show }) : null;
+    var stop = canStop ? el('div', { class: 'cut-pause cut-stop', 'data-cut-stop': '1' },
+      U.field(t('setup.stopSvc'), stopIn, { hint: t('setup.stopSvcHint'), optional: true }),
+      found.length ? el('p', { class: 'small muted', 'data-cut-stop-found': found.join(',') }, t('setup.stopSvcFound'), ' ', found.map(function (n) {
+        return el('button', { type: 'button', class: 'btn btn-quiet btn-sm', 'data-stop-add': n, on: { click: function () {
+          var have = String(holder.stop_services || '').split(/[\s,;]+/).filter(Boolean);
+          if (have.map(function (x) { return x.toLowerCase(); }).indexOf(n.toLowerCase()) < 0) have.push(n);
+          holder.stop_services = have.join(', '); stopIn.value = holder.stop_services; show();
+        } } }, n);
+      })) : null) : null;
     show();
     return { list: list, flow: flow.node, details: afterDetails(m), ask: el('fieldset', { class: 'fs fs-inner cut-source', 'data-cut-source': '1' },
-      el('legend', { class: 'field-label' }, t('cut.afterTitle', { name: (it.src && it.src.name) || it.name })), radios, both) };
+      el('legend', { class: 'field-label' }, t('cut.afterTitle', { name: (it.src && it.src.name) || it.name })), radios, pause, hold, stop, both) };
   }
   // fold: details folded by default whose open state survives the page
   // being redrawn by a live update (A.folds, by key).
@@ -1372,10 +1559,25 @@
   }
   // saveSourceAfter records the choice made in a dialog when it differs
   // from what the job holds; the cutover is not started when that fails.
-  function saveSourceAfter(j, after) {
-    if (!after || after === j.source_after) return Promise.resolve(true);
-    return api('/api/jobs/' + enc(j.id) + '/source-after?arg=' + enc(after), { method: 'POST' })
-      .then(function () { return true; }, function (e) { failToast(e, 'err.sourceAfter'); return false; });
+  function saveSourceAfter(j, after, holder) {
+    // The pause chosen in the dialog, when it differs from the job's.
+    var ch = {}, some = false;
+    if (holder && typeof holder.freeze === 'boolean' && holder.freeze !== !!j.freeze) { ch.freeze = holder.freeze; some = true; }
+    if (holder && typeof holder.pause_hold === 'boolean' && holder.pause_hold !== C.pauseHoldWanted(j)) { ch.pause_hold = holder.pause_hold; some = true; }
+    // The services to stop before the final copy (a Windows agent), when the list differs.
+    if (holder && typeof holder.stop_services === 'string') {
+      var want = holder.stop_services.split(/[\s,;]+/).filter(Boolean), had = String((j.params || {}).stop_services || '').split(/[\s,;]+/).filter(Boolean);
+      if (want.join(',') !== had.join(',')) { ch.stop_services = want; some = true; }
+    }
+    var fz = some
+      ? api('/api/jobs/' + enc(j.id) + '/settings?arg=' + enc(JSON.stringify(ch)), { method: 'POST' }).then(function () { return true; }, function (e) { failToast(e, 'err.action'); return false; })
+      : Promise.resolve(true);
+    return fz.then(function (ok) {
+      if (!ok) return false;
+      if (!after || after === j.source_after) return true;
+      return api('/api/jobs/' + enc(j.id) + '/source-after?arg=' + enc(after), { method: 'POST' })
+        .then(function () { return true; }, function (e) { failToast(e, 'err.sourceAfter'); return false; });
+    });
   }
   // cutoverCheck: what a cutover chosen now would do (GET .../cutover-check,
   // round 9); null when the manager has no such call.
@@ -1411,6 +1613,71 @@
       fc.compare_first ? el('p', { class: 'small' + (steps.length ? ' muted' : ''), 'data-cc-checked': '1' }, steps.length ? t('cc.checkedWhy') : t(took ? 'cc.checked' : 'cc.checkedNoTime', { compare: cmp || t('cc.unknownTime'), took: took })) : null,
       ago ? el('p', { class: 'small muted', 'data-cc-age': String(fc.last_copy_age_s || 0) }, t('cc.lastCopy', { ago: ago })) : null);
   }
+  // roleCut: what the machine was found to be (a domain controller, a
+  // database server: cutover-check's roles) and what that means for the
+  // cutover as it is chosen in this dialog. Shown only for a machine with
+  // such a role. A domain controller whose source would run on past the
+  // final copy needs the person's word: a box, asked for before the
+  // dialog is taken.
+  var LINUX_DB = ['postgresql', 'mysql', 'oracle', 'mongodb'];
+  function roleCut(cc, it, holder) {
+    var roles = (cc && cc.roles) || [], rh = (cc && cc.role_hold) || null;
+    if (!roles.length) return null;
+    var j = it.job, m = (it.src && it.src.machine) || {};
+    var box = el('div', { class: 'cut-roles', 'data-cut-roles': roles.map(function (r) { return r.kind; }).join(',') });
+    holder.roleAck = !!(rh && rh.accepted);
+    var safe = function () { return !rh || (rh.safe_after || []).indexOf(holder.after) >= 0; };
+    var show = function () {
+      while (box.firstChild) box.removeChild(box.firstChild);
+      var off = C.shutdownFirst(j, it.src, holder.after) || !!m.boot_image;
+      roles.forEach(function (r) {
+        if (r.kind === 'domain-controller') {
+          var ok = safe();
+          var c = U.callout(ok ? 'info' : 'bad', t('role.dc.title'), [
+            el('p', { class: 'small' }, t(!rh ? 'role.dc.off' : ok ? 'role.dc.safe.' + holder.after : 'role.dc.unsafe')),
+            ok ? null : el('p', { class: 'small' }, t((rh.safe_after || []).length ? 'role.dc.way.choose' : 'role.dc.way.none')),
+            ok ? null : U.checkbox(holder, 'roleAck', t('role.dc.ack'), null, { key: 'cut-role-ack' })], { cls: 'callout-sm', icon: ok ? 'info' : 'alert' });
+          c.setAttribute('data-role-dc', ok ? 'safe' : 'word');
+          box.appendChild(c);
+          return;
+        }
+        var stop = (r.stop || []).length ? (LINUX_DB.indexOf(r.kind) >= 0 ? 'systemctl stop ' + r.stop.join(' ') : r.stop.join(', ')) : '';
+        // A Windows machine with the agent has the field for it right below (cutSource): the note points there, it does not ask for hand work.
+        var key = r.kind === 'failover-cluster' ? 'role.cluster' : off ? 'role.db.off' : stop && C.winAgent(it.src) ? 'role.db.stopField' : stop ? 'role.db.stop' : 'role.db.noStop';
+        box.appendChild(el('p', { class: 'plan-note', 'data-role': r.kind }, icon('info'), el('span', null, t(key, { what: r.label || r.kind, stop: stop }))));
+      });
+    };
+    show();
+    holder.onAfter = show;
+    return { node: box,
+      // missing: the word is needed and not given. give: record it before the cutover is asked for.
+      missing: function () { return !!rh && !safe() && !holder.roleAck; },
+      give: function () {
+        if (!rh || safe() || !holder.roleAck || rh.accepted) return Promise.resolve(true);
+        return api('/api/jobs/' + enc(j.id) + '/accept-role?arg=domain-controller', { method: 'POST' }).then(function () { return true; }, function (e) { failToast(e, 'err.action'); return false; });
+      } };
+  }
+  // liveCut: the last copy of a Windows machine read volumes while
+  // Windows ran, without a shadow copy (cutover-check's live_hold). The
+  // cutover is refused unless the person gives their word: a box, asked
+  // for before the dialog is taken, as for a domain controller.
+  function liveCut(cc, j, holder) {
+    var lh = (cc && cc.live_hold) || null;
+    if (!lh) return null;
+    holder.liveAck = !!lh.accepted;
+    var vols = (lh.volumes || []).join('; '), at = C.when(lh.at, Date.now());
+    var node = lh.accepted
+      ? U.callout('warn', t('live.title'), el('p', { class: 'small' }, t('live.accepted', { at: at, vols: vols, who: lh.accepted_by || '—' })), { cls: 'callout-sm', icon: 'info' })
+      : U.callout('bad', t('live.title'), [el('p', { class: 'small' }, t('live.unsafe', { at: at, vols: vols })),
+        U.checkbox(holder, 'liveAck', t('live.ack'), null, { key: 'cut-live-ack' })], { cls: 'callout-sm', icon: 'alert' });
+    node.setAttribute('data-live-hold', lh.accepted ? 'accepted' : 'word');
+    return { node: node,
+      missing: function () { return lh.holds && !holder.liveAck; },
+      give: function () {
+        if (!lh.holds || !holder.liveAck) return Promise.resolve(true);
+        return api('/api/jobs/' + enc(j.id) + '/accept-live?arg=yes', { method: 'POST' }).then(function () { return true; }, function (e) { failToast(e, 'err.action'); return false; });
+      } };
+  }
   function cutoverDialog(it) {
     return cutoverCheck(it.job).then(function (cc) { return cutoverDialogWith(it, cc); });
   }
@@ -1421,7 +1688,7 @@
     // cutover (the list of steps says it too), not the length of the last copy.
     var ccTime = !!(cc && cc.forecast && cc.forecast.seconds > 0);
     if (ccTime) took = C.duration(cc.forecast.seconds);
-    var holder = {}, sc = sourceChoice(it, holder, took);
+    var holder = {}, sc = sourceChoice(it, holder, took), dlg = {};
     // At a glance first (what happens), then only what needs attention,
     // then the choice for the source right above the name to type. The
     // full list of steps and the forecast's reasoning are folded.
@@ -1432,6 +1699,7 @@
     var older = olderImage(it) ? U.callout('warn', t('older.cut', { vm: olderImage(it), mgr: buildOf() }), null, { cls: 'callout-sm' }) : null;
     if (older) older.setAttribute('data-older-cut', '1');
     var un = (cc && cc.unreadable) || j.unreadable;
+    var role = roleCut(cc, it, holder), live = liveCut(cc, j, holder);
     var body = el('div', { class: 'cut-body' },
       un ? unreadableJob(Object.assign({}, j, { unreadable: un }), true, holder) : null,
       cc ? cutCheckBlock(cc) : null,
@@ -1444,16 +1712,22 @@
       !fk && !ccTime && lp && lp.seconds > 300 ? U.callout('warn', t('cut.lastCopyLong', { took: C.duration(lp.seconds) }), null, { cls: 'cut-long callout-sm', icon: 'clock' }) : null,
       !fk && !ccTime && lp && lp.seconds <= 300 && lp.start && Date.now() - C.ms(lp.start) > 2 * 3600 * 1000 ? U.callout('warn', t('cut.lastCopyOld', { ago: C.ago(lp.start, Date.now()) }), null, { cls: 'cut-old callout-sm', icon: 'clock' }) : null,
       fk && fk.long ? U.callout('warn', t('cut.fc.long', { took: C.duration(fc.seconds) }), null, { cls: 'callout-sm', icon: 'clock' }) : null,
+      live ? live.node : null,
+      // Right above the choice it depends on.
+      role ? role.node : null,
       sc.ask);
     // Said first, not after everything else was read.
     if (it.status === 'src-offline') body.insertBefore(U.callout('bad', t('cut.srcOffline'), null, { cls: 'callout-sm' }), body.firstChild);
+    // In an application group: the group's cutover is offered first.
+    var gnote = GP.cutNote(j, function () { if (dlg.close) dlg.close(); });
+    if (gnote) body.insertBefore(gnote, body.firstChild);
     // A machine that goes into an SCP pool is not cut over "to HCI".
     var cutTg = (it.job || {}).target || {}, cutInto = scpPlaced(it.job) ? (cutTg.pool_name || cutTg.pool) + (cutTg.tenant_name || cutTg.tenant ? ' · ' + (cutTg.tenant_name || cutTg.tenant) : '') : '';
-    return U.dialog({ title: cutInto ? t('cut.title.scp', { name: it.name, into: cutInto }) : t('cut.title', { name: it.name }), body: body, confirm: t('act.cutoverNow'), danger: true, typed: it.name, cls: 'dialog-wide dialog-cut', icon: 'next',
-      typedLabel: t('confirm.typeName', { name: it.name }), validate: cc && !cc.can ? function () { return true; } : null }).then(function (ok) {
+    return U.dialog({ title: cutInto ? t('cut.title.scp', { name: it.name, into: cutInto }) : t('cut.title', { name: it.name }), body: body, confirm: t('act.cutoverNow'), danger: true, typed: it.name, cls: 'dialog-wide dialog-cut', icon: 'next', handle: dlg,
+      typedLabel: t('confirm.typeName', { name: it.name }), validate: cc && !cc.can ? function () { return true; } : role || live ? function () { return role && role.missing() ? t('role.dc.ackNeeded') : live && live.missing() ? t('live.ackNeeded') : false; } : null }).then(function (ok) {
       if (!ok) return false;
       var z = un && holder.zeros !== !!un.accepted ? api('/api/jobs/' + enc(j.id) + '/accept-unreadable?arg=' + (holder.zeros ? 'yes' : 'no'), { method: 'POST' }).then(function () { return true; }, function (e) { failToast(e, 'err.action'); return false; }) : Promise.resolve(true);
-      return z.then(function (go) { return go ? saveSourceAfter(j, holder.after) : false; });
+      return z.then(function (go) { return go && role ? role.give() : go; }).then(function (go) { return go && live ? live.give() : go; }).then(function (go) { return go ? saveSourceAfter(j, holder.after, holder) : false; });
     });
   }
   // planDialog asks for the time of a planned cutover (a maintenance
@@ -1461,24 +1735,34 @@
   // what the cutover does is shown, and the name must be typed: it will
   // run with nobody at the screen.
   function planDialog(it) {
+    // The manager is asked what the machine is: a planned cutover of a
+    // domain controller is refused when it is saved, not when its time
+    // comes with nobody there.
+    return cutoverCheck(it.job).then(function (cc) { return planDialogWith(it, cc); });
+  }
+  function planDialogWith(it, cc) {
     var j = it.job, cur = C.planned(j);
     var pad = function (n) { return (n < 10 ? '0' : '') + n; };
     var local = function (d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes()); };
     var holder = { at: cur ? local(new Date(cur)) : '' };
     var err = el('p', { class: 'field-error', role: 'alert', hidden: true }, icon('alert'), t('plan.past'));
     var sc = sourceChoice(it, holder);
+    var role = roleCut(cc, it, holder);
     var pfc = j.cutover_forecast || {};
     var body = el('div', { class: 'cut-body' },
       U.field(t('plan.label'), U.input(holder, 'at', { type: 'datetime-local', key: 'plan-at' }), { hint: t('plan.hint') }), err,
       pfc.compare_first ? el('p', { class: 'small', 'data-plan-compare': '1' }, t('cc.planCompare', { took: pfc.compare_seconds > 0 ? C.duration(pfc.compare_seconds) : t('cc.unknownTime') })) : null,
       sc.flow,
       cutFold(sc),
+      role ? role.node : null,
       sc.ask);
     var bad = function () { var d = new Date(holder.at); return !holder.at || isNaN(d.getTime()) || d.getTime() <= Date.now(); };
     return U.dialog({ title: t('plan.title', { name: it.name }), body: body, confirm: t('act.planSave'), danger: true, typed: it.name, cls: 'dialog-wide dialog-cut', icon: 'clock',
-      typedLabel: t('confirm.typeName', { name: it.name }), validate: function () { err.hidden = !bad(); return bad(); } }).then(function (ok) {
+      typedLabel: t('confirm.typeName', { name: it.name }), validate: function () { err.hidden = !bad(); return bad() || (role && role.missing() ? t('role.dc.ackNeeded') : false); } }).then(function (ok) {
       if (!ok || bad()) return null;
-      return saveSourceAfter(j, holder.after).then(function (saved) { return saved ? new Date(holder.at).toISOString() : null; });
+      // The choice for the source first: with it the manager judges the plan.
+      return (role ? role.give() : Promise.resolve(true)).then(function (go) { return go ? saveSourceAfter(j, holder.after, holder) : false; })
+        .then(function (saved) { return saved ? new Date(holder.at).toISOString() : null; });
     });
   }
   function scheduleDialog(it) {
@@ -1553,7 +1837,12 @@
     // many there are, with the way to them.
     // Cut over and started, and the platform has not seen the system start:
     // not a failure by itself, somebody looks at the console.
-    if (s.unseen_vms) page.appendChild(el('p', { class: 'quiet-line small', 'data-unseen-vms': String(s.unseen_vms) }, icon('info'),
+    // Cut over and not checked yet: a quiet count, with the way to them. It
+    // takes the place of the line below where the manager has the check.
+    var unck = s.checks ? s.checks.pending || 0 : 0;
+    if (unck) page.appendChild(el('p', { class: 'quiet-line small', 'data-unchecked': String(unck) }, icon('info'),
+      el('span', null, tn('today.unchecked', unck, { n: unck }) + ' '), el('a', { href: '#/machines?view=table&unchecked=yes' }, t('today.testVMs.show'))));
+    if (s.unseen_vms && !s.checks) page.appendChild(el('p', { class: 'quiet-line small', 'data-unseen-vms': String(s.unseen_vms) }, icon('info'),
       el('span', null, tn('today.unseen', s.unseen_vms, { n: s.unseen_vms }) + ' '), el('a', { href: '#/machines?view=table&unseen=yes' }, t('today.testVMs.show'))));
     if (s.test_vms) page.appendChild(el('p', { class: 'quiet-line small', 'data-test-vms': String(s.test_vms) }, icon('info'),
       el('span', null, tn('today.testVMs', s.test_vms, { n: s.test_vms }) + ' '), el('a', { href: '#/machines?view=table&test=yes' }, t('today.testVMs.show'))));
@@ -1573,6 +1862,10 @@
       el('p', { class: 'queue-title' }, t('today.also')),
       FL.causeRows(s, 8),
       el('div', { class: 'fl-groups' }, g.ready ? FL.groupLink('fl.group.ready', g.ready, 'ready', 'ok') : null, g['to-start'] ? FL.groupLink('fl.group.to-start', g['to-start'], 'to-start', 'info') : null));
+    // A group cutover that is held waits for a person's choice, with new
+    // VMs switched and not started: said before everything else.
+    var gh = GP.todayHeld(s);
+    if (gh) page.appendChild(gh);
     page.appendChild(U.section(t('today.next'), counts.you ? el('div', { class: 'next-grid' + (you.length ? '' : ' is-single') }, you.length ? el('div', { class: 'next-feature' }, turnCard(you[0])) : null, queue)
       : el('p', { class: 'quiet-line all-clear' }, el('span', { class: 'all-clear-icon' }, icon('check')), t('today.nothingForYou')), { count: counts.you, cls: 'sec-turn' }));
     var wt = WV.todayCard(s);
@@ -1746,6 +2039,7 @@
       s.server ? el('blockquote', { class: 'server-says' }, el('span', { class: 'server-label' }, s.serverLabel || t('common.managerSays')), U.hintText('srv-' + it.id, s.server, { cls: 'server-text', lines: 2, min: 80 })) : null,
       stoppedAt(it, hero),
       s.todo ? el('div', { class: 'todo-box' }, U.hintText('todo-' + it.id, [el('strong', null, t('common.whatToDo')), ' ', s.todo], { cls: 'todo', tag: 'p', lines: 2, text: s.todo, min: 80 })) : null,
+      s.quiet && !o.inline ? el('p', { class: 'quiet-line small', 'data-story-quiet': '1' }, icon('info'), el('span', null, s.quiet)) : null,
       bindPicker(it),
       el('span', { class: 'grow' }),
       el('div', { class: 'card-actions' },
@@ -2219,6 +2513,8 @@
       s.server ? el('blockquote', { class: 'server-says' }, el('span', { class: 'server-label' }, s.serverLabel || t('common.managerSays')), U.hintText('dsrv-' + it.id, s.server, { cls: 'server-text', lines: 3, min: 200 })) : null,
       s.todo ? el('p', { class: 'todo' }, el('strong', null, t('common.whatToDo')), ' ', s.todo) : null,
       fixHere(it),
+      checkLine(it, s.checkSaid),
+      s.quiet ? el('p', { class: 'quiet-line small', 'data-story-quiet': '1' }, icon('info'), el('span', null, s.quiet)) : null,
       s.iso ? jobIso(j) : null,
       j && recordWrongLoud(j) ? recordWrongCallout(j.record_wrong, false, j) : null,
       j && j.unreadable && j.state !== 'done' ? unreadableJob(j, false) : null,
@@ -2270,7 +2566,13 @@
     var rows = [[t('origin.site'), o.site === 'local' ? t('fl.siteLocal') : o.site], [t('origin.connection'), o.connection], [t('origin.platform'), o.platform ? t('fl.plat.' + o.platform) : ''],
       [t('origin.datacenter'), o.datacenter], [t('origin.cluster'), o.cluster], [t('origin.host'), o.host], [t('origin.folder'), o.folder],
       [t('origin.networks'), (o.networks || []).join(', ')], [t('origin.datastores'), (o.datastores || []).join(', ')],
-      [t('origin.at'), o.at ? C.ago(o.at, Date.now()) : '']].filter(function (x) { return x[1]; });
+      [t('origin.at'), o.at ? C.ago(o.at, Date.now()) : ''],
+      // What the platform calls the VM and what people wrote about it
+      // there (the hand-off record; the whole of it is in the report's CSV).
+      [t('origin.ref'), (it.job && it.job.source_ref) || (it.src && it.src.vm_ref) || ''], [t('origin.serverId'), o.server_id], [t('origin.vmUuid'), o.vm_uuid], [t('origin.biosUuid'), o.bios_uuid],
+      [t('origin.tags'), (o.tags || []).join(', ')],
+      [t('origin.attrs'), Object.keys(o.attributes || {}).sort().map(function (k) { return k + '=' + o.attributes[k]; }).join(', ')],
+      [t('origin.notes'), o.notes ? U.hintText('onotes-' + it.id, o.notes, { lines: 3, min: 200 }) : '']].filter(function (x) { return x[1]; });
     return el('section', { class: 'spec-card', 'data-origin-section': '1' }, el('h3', { class: 'spec-title' }, t('origin.title')),
       o.gone ? el('p', { class: 'small warn-text' }, t('origin.goneLong', { where: o.connection || o.site })) : null,
       U.dl(rows));
@@ -2505,6 +2807,7 @@
       [t('setup.dest'), el('span', { 'data-dest-now': j.destination, 'data-into': intoPool(j) ? '1' : null }, whereLabel(j))],
       intoPool(j) ? [t('tg.madeOn'), el('span', { class: 'muted' }, destLabel(j.destination))] : null,
       hasCap('waves') ? [t('wv.field'), j.wave ? el('a', { href: '#/waves/' + enc(j.wave), 'data-wave-now': j.wave }, j.wave) : el('span', { class: 'muted', 'data-wave-now': '' }, t('wv.none'))] : null,
+      GP.jobRow(j),
       [t('setup.schedule'), C.intervalText(j.interval_min)],
       j.state !== 'done' && j.interval_min > 0 && !C.isZeroTime(j.next_sync) ? [t('detail.nextCopy'), C.when(j.next_sync, Date.now())] : null,
       [t('setup.after'), el('span', { class: 'set-after' }, icon(AFTER_ICON[C.sourceAfter(j)]), t('after.' + C.sourceAfter(j)))],
@@ -2517,7 +2820,9 @@
       [t('setup.keepMac'), yesNo(j.keep_mac)],
       it.manual ? null : [t('setup.virtio'), (j.params || {}).virtio === 'off' ? t('detail.virtioOff') : t('detail.virtioOn')],
       isNutanix(it.src) ? [t('setup.nutanixPD'), el('span', { 'data-nutanix-pd': nxpdMode(j) }, t('nxpd.mode.' + nxpdMode(j)))] : null,
-      [t('setup.disks'), (j.disks || []).length ? j.disks.join(', ') : t('setup.disksAll')],
+      srcTPM(it.src) === 'yes' || tpmMode(j) !== 'source' ? [t('setup.tpm'), el('span', { 'data-tpm': tpmMode(j) }, tpmLabel(tpmMode(j), it.src))] : null,
+      [t('setup.disks'), el('span', { 'data-disks-left': (j.disks_left || []).length }, (j.disks || []).length ? j.disks.join(', ') : t('setup.disksAll'),
+        (j.disks || []).length && (j.disks_left || []).length ? ' · ' + t('setup.disksLeft', { list: j.disks_left.map(function (d) { return d.name + ' (' + C.size(d.size) + ')'; }).join(', ') }) : '')],
       j.plain_disks ? [t('setup.raid'), el('ul', { class: 'dl-list', 'data-job-plain': '1' }, (j.plain_changes || []).map(function (c) { return el('li', null, t('setup.plainLine', { set: c.set, from: (c.from || []).join(', '), size: C.size(c.size) })); }))]
         : j.raid_as_is ? [t('setup.raid'), el('span', { 'data-job-plain': '0' }, t('detail.raidAsIs'))] : null,
       (j.params || {}).adapt === 'off' ? [t('setup.asIs'), el('span', { 'data-job-asis': '1' }, t('common.yes'))] : null,
@@ -2525,7 +2830,7 @@
       [t('setup.path'), t(path)],
       j.no_compress ? [t('detail.compress'), t('common.no')] : null,
       [t('rec.field'), el('span', { 'data-record-now': (j.params || {}).change_record || 'default' }, t('rec.mode.short.' + ((j.params || {}).change_record || 'default')))]
-    ]), 'fold-quiet'), open ? retargetBlock(it) : null);
+    ]), 'fold-quiet'), j.state !== 'done' ? NT.hookFold('machine', j.id, j.id) : null, open ? retargetBlock(it) : null);
   }
   // settingsForm: what was chosen at the set-up and can still change until
   // the cutover starts. Only what differs is sent; a change holds from the
@@ -2535,7 +2840,7 @@
     A.forms.jset = { id: j.id, limit_mbps: j.limit_mbps ? String(j.limit_mbps) : '', path: j.path || 'auto', freeze: !!j.freeze, start_destination: !!j.start_destination,
       remove_agent: !j.keep_agent, keep_mac: !!j.keep_mac, virtio: (j.params || {}).virtio !== 'off', after: C.sourceAfter(j), err: null, limErr: null,
       cpus: String((j.spec || {}).cpus || ''), mem_gb: (j.spec || {}).memory_mb ? String(Math.round((j.spec.memory_mb / 1024) * 100) / 100) : '', sizeErr: null,
-      record: (j.params || {}).change_record || 'default', nutanix_pd: nxpdMode(j) };
+      record: (j.params || {}).change_record || 'default', nutanix_pd: nxpdMode(j), tpm: tpmMode(j) };
     A.forms.retarget = null; A.forms.rewave = null; render();
   }
   function settingsForm(it, F) {
@@ -2553,6 +2858,7 @@
       var ch = {};
       if (canSize && cpus !== sp.cpus) ch.cpus = cpus;
       if (canSize && Math.ceil(memMB / 512) * 512 !== sp.memory_mb) ch.memory_mb = memMB;
+      if (canSize && F.tpm !== tpmMode(j)) ch.tpm = F.tpm;
       if ((lim ? +lim : 0) !== (j.limit_mbps || 0)) ch.limit_mbps = lim ? +lim : 0;
       if (F.path !== (j.path || 'auto')) ch.path = F.path;
       if (canFreeze(m) && F.freeze !== !!j.freeze) ch.freeze = F.freeze;
@@ -2586,7 +2892,8 @@
       canSize ? el('fieldset', { class: 'fs fs-inner', 'data-jset-size': '1' }, el('legend', { class: 'field-label' }, t('jset.size')),
         el('p', { class: 'field-hint' }, t('jset.sizeHint', { cpus: m.cpus || (j.spec || {}).cpus, mem: C.size(((m.memory_mb || (j.spec || {}).memory_mb) || 0) * 1048576) })),
         U.field(t('jset.cpus'), U.input(F, 'cpus', { inputmode: 'numeric', key: 'js-cpus' })),
-        U.field(t('jset.mem'), U.input(F, 'mem_gb', { inputmode: 'decimal', key: 'js-mem' }), { error: F.sizeErr })) :
+        U.field(t('jset.mem'), U.input(F, 'mem_gb', { inputmode: 'decimal', key: 'js-mem' }), { error: F.sizeErr }),
+        tpmField(F, it.src, 'js-tpm')) :
         j.vm && !it.manual ? el('p', { class: 'small muted', 'data-jset-size': 'made' }, t('jset.sizeMade')) : null,
       // A list, not the three cards of the set-up: this card is narrow.
       U.field(t('setup.after'), U.select(F, 'after', offered.map(function (k) { return [k, t('after.' + k)]; }), { key: 'js-after', onChange: function () { render(); } }),
@@ -2926,10 +3233,21 @@
       !it.manual ? [t('vm.iso'), p.iso || p.image_name || t('vm.isoAuto')] : null,
       j.vm ? [t('vm.onPlatform'), j.vm.name + (j.vm.id ? ' (' + j.vm.id + ')' : '')] : null,
       toolsRow(j),
+      vmAddrsRow(j),
+      (j.carried || []).length ? [t('vm.carried'), j.carried.join('; ')] : null,
       j.final_id ? [t('vm.finalId'), el('span', { class: 'small', 'data-final-id': j.final_id }, el('span', { class: 'mono' }, j.final_id), el('span', { class: 'muted' }, ' ' + t('vm.finalIdHint')))] : null,
       j.vm && !it.manual && j.state === 'done' ? [t('vm.power'), powerCell(it)] : null,
       rcv ? [t('vm.receiver'), el('span', null, rcv.name, ' ', U.badge(rcv.online ? 'ok' : 'bad', rcv.online ? t('common.online') : t('common.offline')), (rcv.ips || []).length ? ' ' + rcv.ips.join(', ') : '')] : null
     ]));
+  }
+  // vmAddrsRow: the addresses of the new VM's cards, and who said them:
+  // the new system itself at its first start, or its platform.
+  function vmAddrsRow(j) {
+    var as = j.vm_addrs || [];
+    if (!as.length) return null;
+    return [t('vm.addrs'), el('ul', { class: 'dl-list', 'data-vm-addrs': '1' }, as.map(function (a) {
+      return el('li', null, el('span', { class: 'mono' }, a.mac), ' ' + (a.addrs || []).join(', ') + ' ', el('span', { class: 'muted' }, '(' + t('vm.addrsFrom.' + (a.from === 'guest' ? 'guest' : 'platform')) + ')'));
+    }))];
   }
   // lastPaused: the manager paused this machine's last copy (one more copy
   // at once from its host was tried and did not stay). queueRule says in
@@ -3134,7 +3452,7 @@
 
   // collWhere: where a collector reads, by the platform of what it reads.
   function collWhere(p) { return t(p === 'nutanix' ? 'coll.where.nx' : p === 'scp' ? 'coll.where.scp' : 'coll.where.vmware'); }
-  function canFreeze(m) { return !!m && (m.platform === 'linux' || m.platform === 'vmware'); }
+  function canFreeze(m) { return !!m && ((m.platform === 'linux' && !m.boot_image) || m.platform === 'vmware'); }
   // A VM read from a Nutanix cluster: it tracks changes through a
   // protection domain (job param nutanix_pd: auto, the default when unset;
   // existing; off).
@@ -3149,6 +3467,20 @@
     if (mode === 'auto') return t('nxpd.hint.inAuto', { name: pd.name });
     if (!pd.usable) return t('nxpd.hint.unusable', { name: pd.name, why: pd.why || '' });
     return t(pd.vms === 1 ? 'nxpd.hint.existing1' : 'nxpd.hint.existing', { name: pd.name, n: pd.vms });
+  }
+  // The new VM's TPM 2.0: as the source (the default), on or off; set
+  // when the new VM is made.
+  function srcTPM(n) {
+    var v = ((n && n.machine) || {}).tpm;
+    return v === '2.0' || v === '1.2' ? 'yes' : v === 'none' ? 'no' : 'unknown';
+  }
+  function tpmMode(j) { var v = (j.params || {}).tpm; return v === 'on' || v === 'off' ? v : 'source'; }
+  function tpmLabel(mode, n) { return mode === 'source' ? t('tpm.mode.source', { has: t('tpm.has.' + srcTPM(n)) }) : t('tpm.mode.' + mode); }
+  function tpmField(F, n, key) {
+    if (F.tpm !== 'on' && F.tpm !== 'off') F.tpm = 'source';
+    return el('div', { 'data-tpm-field': F.tpm },
+      U.field(t('setup.tpm'), U.select(F, 'tpm', ['source', 'on', 'off'].map(function (k) { return [k, tpmLabel(k, n)]; }), { key: key, onChange: function () { render(); } }),
+        { hint: srcTPM(n) === 'yes' || F.tpm === 'on' ? t('tpm.hint') : null }));
   }
   function nxpdField(F, n, key) {
     if (F.nutanix_pd !== 'existing' && F.nutanix_pd !== 'off') F.nutanix_pd = 'auto';
@@ -3253,6 +3585,7 @@
       // Automatic unless changed: a protection domain of hcimig's own for
       // a VM in none (removed at the end), nothing for a VM in one.
       isNutanix(n) ? nxpdField(f, n, 'setup-nxpd') : null,
+      tpmField(f, n, 'setup-tpm'),
       // Rarely needed, so under More options: a destination that is a
       // physical machine, or a system that may be migrated back. For every
       // destination; on a VM the platform creates the hint adds what that
@@ -3285,6 +3618,7 @@
       if (f.virtio === false && !(chosen && chosen.driver === 'manual')) body.params = { virtio: 'off' };
       if (asIs) { body.params = body.params || {}; body.params.adapt = 'off'; if (plan) body.raid_as_is = true; }
       if (f.nutanix_pd && f.nutanix_pd !== 'auto' && isNutanix(n)) { body.params = body.params || {}; body.params.nutanix_pd = f.nutanix_pd; }
+      if (f.tpm === 'on' || f.tpm === 'off') { body.params = body.params || {}; body.params.tpm = f.tpm; }
       // An SCP pool: the target says where; the manager's refusal is shown
       // as it said it, before anything is copied.
       if (f.tgt && f.tgt.mode === 'pool') {
@@ -3527,7 +3861,7 @@
       })),
       el('p', { class: 'small muted', 'data-way-note': '1' }, t('add.way.note')));
   }
-  function addScreen(kind) {
+  function addScreen(kind, r) {
     var f = A.forms.add || (A.forms.add = { known: null });
     if (!f.known) { f.known = {}; (A.S.nodes || []).forEach(function (n) { f.known[n.id] = 1; }); }
     // The agent install commands are for admins (an operator gets 403).
@@ -3549,7 +3883,8 @@
     if (kind) {
       panel = el('div', { class: 'card add-panel', 'data-add-kind': kind }, route ? kindHead(route) : null);
       if (kind === 'hci' || kind === 'scp') panel.appendChild(sangforWays(kind));
-      if (kind === 'sangfor') panel.appendChild(sangforWays(null));
+      if (kind === 'list') panel.appendChild(PL.panel(r)); // from a list the customer already has (plan.js)
+      else if (kind === 'sangfor') panel.appendChild(sangforWays(null));
       else if (kind === 'vmware') panel.appendChild(signinPanel('vsphere'));
       else if (kind === 'nutanix') panel.appendChild(signinPanel('nutanix'));
       else if (kind === 'hci') panel.appendChild(signinPanel('hci'));
@@ -3583,7 +3918,10 @@
       // Platforms already signed in: straight to their VM lists.
       kind ? null : connLinks(),
       kind ? null : el('p', { class: 'route-ask' }, t('add.choose')),
-      nav);
+      nav,
+      // A list of the machines exists already (an RVTools export, a CSV):
+      // one quiet line, its page behind it.
+      kind ? null : PL.link());
     // The first ten by name, then how many more: a batch of thousands must not become a box of thousands of lines.
     if (appeared.length) page.appendChild(U.callout('ok', t('add.appeared'), [el('ul', { class: 'plain-list', 'data-appeared': String(appeared.length) }, appeared.slice(0, 10).map(function (n) {
       return el('li', { class: 'plain-row' }, el('strong', null, n.name), A.M.sourceById(n.id) ? U.linkButton(t('act.setup'), '#/setup/' + enc(n.id), { variant: 'primary', size: 'sm' }) : null);
@@ -3819,7 +4157,9 @@
         vmwareTrackCheckbox(),
         vmwareSkipCheckbox(),
         guestToolsCheckbox(),
-        restoreIPCheckbox()),
+        restoreIPCheckbox(),
+        addressCheckCheckbox(),
+        answerLookCheckbox()),
       recordModesBlock());
   }
   // recordModesBlock: per kind of source, off / checked / trusted, with the
@@ -3870,6 +4210,41 @@
         if (A.S) A.S.options = r;
         U.toast(t(r.restore_ip ? 'set.ip.on' : 'set.ip.off'), 'ok');
       }, function (e) { failToast(e, 'err.action'); }).then(function () { F.saving = false; A.forms.rip = null; render(); return load(); });
+    } });
+  }
+  // Before a new VM is started its boot image looks whether the source's
+  // address answers on its network; a cutover waits for a person when one
+  // does, unless this is switched off (a network where every address
+  // answers). A machine's own address_check setting wins.
+  function addressCheckCheckbox() {
+    var o = (A.S && A.S.options) || {};
+    if (!('address_check' in o)) return null; // a manager from before the look
+    var F = A.forms.addrCheck;
+    if (!F || !F.saving) F = A.forms.addrCheck = { on: o.address_check !== false };
+    return U.checkbox(F, 'on', t('set.addr.label'), t('set.addr.hint'), { key: 'set-addr', disabled: !!F.saving, onChange: function (v) {
+      if (isOffline()) { U.toast(t('conn.actionOffline'), 'bad'); F.on = !v; render(); return; }
+      F.saving = true;
+      api('/api/options', { method: 'POST', body: { address_check: !!v } }).then(function (r) {
+        if (A.S) A.S.options = r;
+        U.toast(t(r.address_check ? 'set.addr.on' : 'set.addr.off'), 'ok');
+      }, function (e) { failToast(e, 'err.action'); }).then(function () { F.saving = false; A.forms.addrCheck = null; render(); return load(); });
+    } });
+  }
+  // After a cutover the manager looks whether the new VM answers on its
+  // address (a few TCP connects), unless this is switched off. A machine's
+  // own answer_look setting wins.
+  function answerLookCheckbox() {
+    var o = (A.S && A.S.options) || {};
+    if (!('answer_look' in o)) return null; // a manager from before the check after the cutover
+    var F = A.forms.ansLook;
+    if (!F || !F.saving) F = A.forms.ansLook = { on: o.answer_look !== false };
+    return U.checkbox(F, 'on', t('set.ans.label'), t('set.ans.hint'), { key: 'set-ans', disabled: !!F.saving, onChange: function (v) {
+      if (isOffline()) { U.toast(t('conn.actionOffline'), 'bad'); F.on = !v; render(); return; }
+      F.saving = true;
+      api('/api/options', { method: 'POST', body: { answer_look: !!v } }).then(function (r) {
+        if (A.S) A.S.options = r;
+        U.toast(t(r.answer_look ? 'set.ans.on' : 'set.ans.off'), 'ok');
+      }, function (e) { failToast(e, 'err.action'); }).then(function () { F.saving = false; A.forms.ansLook = null; render(); return load(); });
     } });
   }
   // The destination platform's guest tools install themselves at the first
@@ -4055,8 +4430,8 @@
   // current state, so the page answers "how is this set?" before anything
   // is opened; one group shows at a time. Every group stays in the page
   // (hidden), so what a group loads and its forms keep working.
-  var SET_GROUPS = ['copy', 'report', 'sites', 'security', 'people', 'house', 'manager'];
-  var SET_ICON = { copy: 'refresh', report: 'list', sites: 'globe', security: 'lock', people: 'users', house: 'box', manager: 'server' };
+  var SET_GROUPS = ['copy', 'report', 'sites', 'security', 'people', 'tell', 'house', 'manager'];
+  var SET_ICON = { copy: 'refresh', report: 'list', sites: 'globe', security: 'lock', people: 'users', tell: 'net', house: 'box', manager: 'server' };
   function setGroupNow(r) {
     var g = r && r.q && r.q.g;
     if (SET_GROUPS.indexOf(g) >= 0) return g;
@@ -4081,12 +4456,13 @@
       return { tone: 'neutral', text: t('set.sum.certBuiltin') };
     }
     if (g === 'people') { var al = A.accts && A.accts.list; return al ? { tone: al.length ? 'ok' : 'neutral', text: al.length ? tn('acct.count', al.length, { n: al.length }) : t('acct.onlyOwner') } : { tone: 'neutral', text: t('acct.sumOwner') }; }
+    if (g === 'tell') return NT.summary();
     if (g === 'house') return { tone: 'neutral', text: t('hk.sum', { n: o.archive_after_days || 30 }) };
     var persistent = o.persistent != null ? o.persistent !== false : !(A.auth && A.auth.persistent === false);
     return persistent ? { tone: 'ok', text: t('set.sum.disk') } : { tone: 'warn', text: t('set.keep.memoryTitle') };
   }
-  var SET_TITLE = { copy: 'set.copy.title', report: 'set.report.title', sites: 'set.g.sites', security: 'set.g.security', people: 'set.g.people', house: 'set.g.house', manager: 'set.g.manager' };
-  var SET_LINE = { copy: 'set.copy.intro', report: 'set.report.intro', sites: 'wan.intro', security: 'set.g.securityLine', people: 'set.g.peopleLine', house: 'set.g.houseLine', manager: 'set.g.managerLine' };
+  var SET_TITLE = { copy: 'set.copy.title', report: 'set.report.title', sites: 'set.g.sites', security: 'set.g.security', people: 'set.g.people', tell: 'set.g.tell', house: 'set.g.house', manager: 'set.g.manager' };
+  var SET_LINE = { copy: 'set.copy.intro', report: 'set.report.intro', sites: 'wan.intro', security: 'set.g.securityLine', people: 'set.g.peopleLine', tell: 'set.g.tellLine', house: 'set.g.houseLine', manager: 'set.g.managerLine' };
   function settingsScreen() {
     if (!A.wan && !A.wanLoading && !A.wanErr) loadWan();
     if (!A.tls && !A.tlsLoading && !A.tlsErr) loadTLS();
@@ -4097,6 +4473,7 @@
       sites: sitesCards(),
       security: [passwordCard(), tlsCard()],
       people: [peopleCard()],
+      tell: [NT.notifyCard(), NT.hooksCard()],
       house: [HS.archiveCard(), HS.backupCard(), HS.auditCard()],
       manager: [managerCard(), HS.networkCard(), HS.timeZoneCard(), keepCard(), diagSection()]
     };
@@ -4199,8 +4576,11 @@
     var kind = plat === 'vmware' || plat === 'vsphere' ? 'vmware' : plat === 'hyperv' ? 'hyperv' : /windows/i.test(os) ? 'windows' : 'linux';
     var src = after === 'disconnect' ? t('back.disc.' + kind) : t('back.' + after);
     var where = j.target && j.target.pool ? t('back.onScp') : t('back.onDest', { dest: j.destination || '' });
+    // Where the manager can do the first two steps on a person's order.
+    var can = C.canGoBack(A.S, j, it.src) && AC.canAct();
     return fold('back-' + j.id, t('back.title'), el('div', { class: 'stack', 'data-go-back': after, 'data-go-back-kind': after === 'disconnect' ? kind : null },
-      el('p', { class: 'small muted' }, t('back.intro')),
+      el('p', { class: 'small muted' }, t(can ? 'back.introDo' : 'back.intro')),
+      can ? el('div', { class: 'row' }, button(t('back.act') + '…', { variant: 'secondary', size: 'sm', danger: true, key: 'go-back-' + j.id, onClick: function () { return perform(it, { id: 'go-back' }); } })) : null,
       el('ol', { class: 'small net-steps' },
         el('li', null, t('back.s1', { where: where })),
         el('li', { 'data-go-back-source': '1' }, t('back.was.' + after) + ' ' + src),
@@ -5951,15 +6331,28 @@
   }
   // Named accounts (acct.js), housekeeping (house.js), waves (waves.js).
   var AC = HC.acct.make({ A: A, api: function (p, o) { return api(p, o); }, render: function () { render(); }, waves: { load: function () { return WV.load(); } } });
+  // Notifications and cutover hooks (notify.js).
+  var NT = HC.notify.make({ A: A, feat: function (x) { return feat(x); }, api: function (p, o) { return api(p, o); }, render: function () { render(); }, requestRender: function () { requestRender(); },
+    failToast: function (e, k) { return failToast(e, k); }, fold: function (a, b, c, d, e) { return fold(a, b, c, d, e); }, isAdmin: function () { return AC.isAdmin(); } });
   var HS = HC.house.make({ A: A, feat: function (x) { return feat(x); }, api: function (p, o) { return api(p, o); }, render: function () { render(); }, requestRender: function () { requestRender(); }, load: function () { return load(); },
     failToast: function (e, k) { return failToast(e, k); }, back: function (h, l) { return back(h, l); }, download: function (h, n) { return download(h, n); },
     replaceHash: function (h) { return replaceHash(h); }, hashWith: function (p, q) { return hashWith(p, q); }, waves: { list: function () { return WV.list(); } } });
   var WV = HC.waves.make({ A: A, api: function (p, o) { return api(p, o); }, render: function () { render(); }, requestRender: function () { requestRender(); }, go: function (h) { go(h); },
-    back: function (h, l) { return back(h, l); }, failToast: function (e, k) { return failToast(e, k); }, isAdmin: function () { return AC.isAdmin(); }, canAct: function () { return AC.canAct(); },
+    back: function (h, l) { return back(h, l); }, failToast: function (e, k) { return failToast(e, k); }, isAdmin: function () { return AC.isAdmin(); }, canAct: function () { return AC.canAct(); }, hookFold: function (s, n) { return NT.hookFold(s, n); },
+    tabs: function (now) { return feat('app-groups') ? GP.tabs(now) : null; },
     reportLink: function (o) { return reportLink(o); }, fold: function (a, b, c, d) { return fold(a, b, c, d); }, table: function (r, o) { return FL.machinesTable(r, o); }, planNotes: function (p, w) { return FL.planNotes(p, w); }, refreshTable: function () { FL.refresh(); }, notForYou: function () { return AC.notForYou(); },
     scp: { newTarget: function (d) { return SC.newTarget(d); }, fromTarget: function (x, d) { return SC.fromTarget(x, d); }, targetPart: function (f, o) { return SC.targetPart(f, o); }, targetOf: function (f) { return SC.targetOf(f); }, missing: function (f, n) { return SC.missing(f, n); } } });
+  // Planning from a list the customer already has (plan.js).
+  var PL = HC.plan.make({ A: A, api: function (p, o) { return api(p, o); }, render: function () { render(); }, requestRender: function () { requestRender(); }, go: function (h) { go(h); },
+    feat: function (x) { return feat(x); }, can: function (x) { return AC.can(x); }, isSource: function (c) { return !!KINDS[c.kind]; }, offline: function () { return isOffline(); },
+    hashWith: function (p, q) { return hashWith(p, q); }, replaceHash: function (h) { return replaceHash(h); }, download: function (h, n) { return download(h, n); }, failToast: function (e, k) { return failToast(e, k); },
+    addSteps: function () { return addSteps.apply(null, arguments); }, addStep: function (a, b, c) { return addStep(a, b, c); } });
+  // Application groups (groups.js): with Waves, no entry of their own.
+  var GP = HC.groups.make({ A: A, api: function (p, o) { return api(p, o); }, render: function () { render(); }, requestRender: function (d) { requestRender(d); }, go: function (h) { go(h); },
+    back: function (h, l) { return back(h, l); }, failToast: function (e, k) { return failToast(e, k); }, canAct: function () { return AC.canAct(); }, feat: function (x) { return feat(x); },
+    reportLink: function (o) { return reportLink(o); }, fold: function (a, b, c, d) { return fold(a, b, c, d); }, notForYou: function () { return AC.notForYou(); } });
   // The screens that ask the manager for one page at a time (fleet.js).
-  var SC = HC.scp.make({ A: A, api: function (p, o) { return api(p, o); }, render: function () { render(); }, load: function () { return load(); }, go: function (h) { go(h); },
+  var SC = HC.scp.make({ A: A, api: function (p, o) { return api(p, o); }, render: function () { render(); }, load: function () { return load(); }, go: function (h) { go(h); }, feat: function (x) { return feat(x); },
     back: function (h, l) { return back(h, l); }, fold: function (a, b, c, d) { return fold(a, b, c, d); }, failToast: function (e, k) { return failToast(e, k); }, destLabel: function (n) { return destLabel(n); }, openByDest: function () { return openByDest(); },
     isAdmin: function () { return AC.isAdmin(); }, certBlock: function (c) { return certBlock(c); }, refusedBlock: function (c) { return refusedBlock(c); }, checkFor: function (k, n, r, c, d, a) { return checkFor(k, n, r, c, d, a); }, checkBadgeFor: function (n, r, c, d) { return checkBadgeFor(n, r, c, d); }, removeConnButton: function (c) { return removeConnButton(c); }, resignButton: function (c) { return resignButton(c); }, removeDestButton: function (d) { return removeDestButton(d); } });
   var FL = HC.fleet.make({ scp: SC, waves: WV, canAct: function () { return AC.canAct(); }, feat: function (x) { return feat(x); }, A: A, api: function (p, o) { return api(p, o); }, dropJob: function (id) { dropJob(id); }, render: function () { render(); }, requestRender: function () { requestRender(); },
@@ -6029,7 +6422,7 @@
       if ((!small || /[?&]scp=1\b/.test(search)) && A.demo.world.scpSeed) A.demo.world.scpSeed();
       // Waves, accounts, the audit record: in the enterprise demo, and with ops=1.
       var dw = A.demo.world;
-      if (!small || /[?&]ops=1\b/.test(search)) { dw.wavesSeed(); dw.accountsSeed(); dw.auditSeed(); }
+      if (!small || /[?&]ops=1\b/.test(search)) { dw.wavesSeed(); dw.groupsSeed(); dw.accountsSeed(); dw.auditSeed(); }
       dw.netSeed();
       // An older manager (old=1); a named account (as=noi, as=lek).
       if (/[?&]old=1\b/.test(search)) dw.old = true;

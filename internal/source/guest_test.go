@@ -35,6 +35,21 @@ func TestGuestIdentity(t *testing.T) {
 		t.Fatal("boot_image expected")
 	}
 
+	// What the boot image read of the system's use on the disks (its
+	// "look") becomes the machine's roles; text that is not such an
+	// answer is ignored.
+	m = &inventory.Machine{Hostname: "hcimig", Platform: "linux"}
+	guestIdentity(m, env(map[string]string{"HCIMIG_BOOT_IMAGE": "1", "HCIMIG_GUEST_PLATFORM": "windows",
+		"HCIMIG_GUEST_LOOK": `{"product_type":"LanmanNT","services":["NTDS","MSSQL$ERP"]}`}))
+	if len(m.Roles) != 2 || m.Roles[0].Kind != inventory.RoleDC || m.Roles[1].Kind != inventory.RoleSQL || m.Roles[1].Name != "ERP" {
+		t.Fatalf("roles from the look expected, got %+v", m.Roles)
+	}
+	m = &inventory.Machine{Hostname: "hcimig", Platform: "linux"}
+	guestIdentity(m, env(map[string]string{"HCIMIG_GUEST_LOOK": `not json`}))
+	if len(m.Roles) != 0 {
+		t.Fatalf("no roles from text that is not an answer, got %+v", m.Roles)
+	}
+
 	// Only a name; an unknown platform word is ignored.
 	m = &inventory.Machine{Hostname: "hcimig", OS: "Ubuntu 24.04 LTS", Kernel: "6.8.0", Platform: "linux"}
 	guestIdentity(m, env(map[string]string{"HCIMIG_GUEST_HOSTNAME": "db1", "HCIMIG_GUEST_PLATFORM": "solaris"}))

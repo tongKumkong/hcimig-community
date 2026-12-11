@@ -378,6 +378,9 @@ is "$(evs | tr '\n' ',')" "ok 1 0,start 1 None," "Linux: a good install reports 
 is "$(jget ok 'd["job"],d["seconds"]>=0,d["tls"],d["tool"],d["wrapper"]')" "('job-7', True, 'pinned', 'curl', 'done')" "Linux: the end report names the job, the time taken, the key check and the tool"
 is "$(jget start 'd["env"]["system"],bool(d["env"]["kernel"]),bool(d["env"]["arch"]),d["env"]["init"] in ("systemd","openrc","upstart","sysvinit","other"),d["env"]["firmware"] in ("uefi","bios")')" "('linux', True, True, True, True)" "Linux: the reports carry what the system is (kernel, architecture, init system, firmware)"
 is "$(jget ok 'all(k in d["env"] for k in ("os_id","os_version","os_name","packages","selinux","apparmor","root_bus","initramfs"))')" True "Linux: the record has distribution, packages, SELinux/AppArmor, root disk bus and initramfs tool"
+# The addresses of the cards, for the hand-off record: "mac=address/prefix;"
+# pairs, or empty where this system has no ip command; never anything else.
+is "$(jget ok '__import__("re").fullmatch(r"(([0-9a-f]{2}:){5}[0-9a-f]{2}=[0-9a-fA-F.:]+/[0-9]+;)*", d["env"]["addrs"]) is not None')" True "Linux: the report carries the cards' addresses as mac=address/prefix pairs (or none)"
 a=$(cat "$RR"/out/req.*.args); c=$(cat "$RR"/out/req.*.cfg 2>/dev/null)
 case "$a" in *"$TOK"*) fail "the code is on curl's command line" ;; *) ok "Linux: the code is not on the command line" ;; esac
 case "$c" in *"Authorization: HcimigTools $TOK"*) ok "Linux: the code goes in an Authorization header from a file" ;; *) fail "no Authorization header: $c" ;; esac

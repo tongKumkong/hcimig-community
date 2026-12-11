@@ -107,6 +107,56 @@ In the console they are in *Settings > Copying and cutover > Ceilings for large 
 each, with its default; an empty field is the default, and only what you change is sent. The change is in
 the audit record as `settings.change`, with the values.
 
+**Free space on a source datastore** (`internal/spaceguard`, `internal/manager/spacefloor.go`): the last
+two fields of that list are not ceilings but a floor. A running VMware VM is copied from a snapshot, a
+running Hyper-V VM from a checkpoint, and that grows on the storage of the VM's disks for as long as the
+copy runs. A datastore that fills up stops every VM on it, so hcimig keeps a part of it free:
+
+| Setting (`POST /api/options`) | Default | Range | Meaning |
+|---|---|---|---|
+| `source_free_pct` | 5 | 1 to 50 | this share of the datastore (or the volume of a Hyper-V host) stays free |
+| `source_free_gib` | 10 | 1 to 100000 | and at least this much, whatever the size of the store; the default 10 GiB is never more than a quarter of a small store |
+
+The floor is the larger of the two. It has no off switch. Both defaults are first values, not measured on
+a production site: raise them where datastores are shared with machines that grow fast.
+
+- **Before a copy**: the reader reads the free space and the capacity of the datastores the snapshot will
+  grow on (those of the VM's disks, and of its snapshot directory when that is elsewhere), in one call.
+  Under the floor, no snapshot is taken and the VM is not touched. From its second copy on, what the VM
+  wrote between its last two copies is added to the floor for this look (the rate it wrote at, times how
+  long its last copy took, doubled): a VM that writes a lot needs more room than the floor alone.
+- **During a copy**: the same look about every 2 minutes (between 30 seconds and 10 minutes: more often
+  near the floor, less often when the platform answers slowly). The copy is ended, and its snapshot
+  removed, when the free space is under the floor, or when it falls so fast that the floor would be
+  reached in under 10 minutes and before the copy can end. What was copied is kept.
+- **What happens to the machine**: it is not a failure to look at. Its line says "waits: its source
+  datastore is short of free space", with the datastore, its free space and the floor, and the copy is
+  tried again by itself after 15 and 30 minutes, then 1, 2, 4 and 8 hours. Only when the sixth try finds
+  the datastore still short does the machine count as one that needs you.
+- **At a cutover**: the final copy is under the same rule, but is never tried again by itself. The
+  cutover did not happen and nothing was switched; a source that was taken off the network for it is put
+  back (section 8.8, and changes.md 3.1). With "shut the source down first" the VM is off when it is
+  read: no snapshot grows, and the rule does not apply.
+- **A VM that is off** is read without a snapshot that grows, and is not concerned.
+- **Where you see it earlier**: when a machine is added, a running VM on a datastore under the floor has a
+  pre-check line that says so; the check of a vSphere connection names the datastores under the floor
+  (as information: a datastore that is full on purpose, for ISO files, is no fault of the connection).
+  That line is made with the floor the reader was started with: for a VM read through a collector or a
+  Hyper-V host that is the default floor until its first copy, whatever Settings says; the copies
+  themselves always use the floor from Settings.
+- **vCenter's numbers**: vCenter renews a datastore's free space only about every half hour by itself.
+  When the number has not moved since the reader's last look, it asks vCenter to refresh that datastore
+  first (`RefreshDatastore`: a read on the host, nothing on the datastore changes). An account that may
+  not ask is served with vCenter's numbers as they are, and the step says so (`numbers_may_be_old`).
+- **vSAN**: the free space of a vSAN datastore is the cluster's raw free space, before its storage
+  policy is applied (a mirrored object takes twice what the guest writes), and vSAN itself asks for more
+  slack than 5 %. Set the floor higher for vSAN (25 to 30 per cent is what VMware recommends to keep
+  free). hcimig does not read the policy. Not run on a vSAN yet.
+- **Nutanix, SCP, HCI as a source**: no look. A Nutanix snapshot does not grow in a file next to the
+  disk, and the container's free space is not in a call the reader makes for a VM.
+
+Built and tested against simulated platforms; not yet run against a real datastore that fills up.
+
 **Per host** (reference.md "Several machines of one host", `internal/manager/pace.go`):
 
 - A host starts with one copy at a time. Each copy reports how much it read and how long the host took.
@@ -122,6 +172,42 @@ the audit record as `settings.change`, with the values.
 - At a number that stayed, the host is watched. When it takes more than twice as long per MiB as when
   the number was taken, three measurements in a row, new copies wait at one fewer. Running copies are
   not paused: a long copy that is stopped has to read its source again.
+- A try that ends without a result (another copy of that host ended or started meanwhile, or the copies
+  read too little to tell) does not stay as one copy more than the number: it is paused like a try that
+  did not stay, and waits its turn.
+- **A cutover's final copy comes first** (`internal/manager/cutoverfirst.go`). While it reads its source
+  (the source is off, off the network or paused), every other copy from the same host or through the
+  same site (collector, link between sites) is paused at a block boundary: its source releases its
+  snapshot or checkpoint, what it wrote stays on its new VM, and it waits in the line. No new copy starts
+  from that host or site. The destination's datastore is not part of this rule (since 2026-12-11, after
+  release 143; before, no copy to the same datastore started either: one HCI usually has one datastore
+  for every machine, and on the lab every due copy waited 45 s to 4.5 min for unrelated cutovers while
+  its own host was idle); the datastore keeps only its own count of copies at once. When the final copy
+  has read its source (the new VM adapts the system), they go on by themselves. Each one's record says
+  "gives way to the cutover of <name>" and, at the end, either "this copy goes on" or, when the host's
+  or the site's own line still holds it, "this copy takes its place in the line again (waits for …)".
+  The copy before a cutover (its source keeps
+  running) and other final copies do not give way. What it costs the paused copy: its next pass reads
+  again what was written since its last good copy (all of the disk where the source keeps no record of
+  its writes, such as a first copy) and sends only what the new VM does not have yet.
+- **A paused copy that compares every block goes on where that is provably right.** A copy that had no
+  record of what is on the new VM to go by (the first one, one after the new VM was restarted from the
+  boot image, a verify, the compare before a cutover) may be paused (by a try of one more copy at once,
+  or to give way to a cutover), stopped by a person, or broken off. Since release 145 its reader keeps
+  what it compared, in its memory, and the next pass of the job does not read that again where the
+  source provably still holds it:
+  - the source is in the same state (a powered-off VMware VM whose disk is unchanged): all of it is used;
+  - the platform's record of writes (VMware changed-block tracking, Hyper-V, SCP) names what was
+    written since: all of it is used but those areas, which are read again. Not where that record is
+    not proven yet (mode "checked") or is off;
+  - otherwise (a running source without such a record, other disks, a compare that tests the source's
+    record, a reader that was started again) the compare starts from the first block, as before.
+
+  Either way what is already on the new VM is not sent again: a block is skipped only when the new VM
+  gives for it the hash read from the source then. The next pass's first lines (step "Go on from a copy
+  that stopped") say which, and why. A reader of release 144 or older compares every block again and
+  the pause line says so ("its reader is older than this manager"). Until release 143 the line said
+  "goes on from the blocks already copied" in every case.
 - A source that names no host (an agent inside the machine, Hyper-V, Nutanix) is not held at the host
   gate.
 
@@ -165,6 +251,116 @@ within 10 minutes is `refused` with "its reader did not report in within 10m0s".
 # All machines that wait their turn, and what they wait for (API; the CLI has no --queued flag)
 curl -sk -H "Authorization: Bearer $TOKEN" 'https://192.0.2.10:8443/api/machines?queued=yes&page_size=50'
 ```
+
+### 2.4 Planning from the list you already have
+
+A customer with thousands of VMs already has a list: an RVTools export, or a spreadsheet somebody
+keeps. hcimig reads that list, so the plan does not have to be clicked together VM by VM.
+
+Open **Add**, then **Plan from a list** (the link under the kinds of machine). Admins and operators
+have it. It works **before any platform is connected** and again after.
+
+**What you can give it**
+
+- the RVTools export (`.xlsx`) as it is;
+- the same sheets saved as CSV (one file, or several in a `.zip`);
+- a CSV with hcimig's own column names. `docs/example-list.csv` is a small one to copy.
+
+The manager reads the file and keeps only the cleaned rows, not the file. Nothing in the file is run:
+formulas are not evaluated and macros are not opened. A file may be 64 MiB and hold 100,000 machines
+at most; a larger one is refused with a sentence that says how to split it. At most 20 lists are kept.
+
+> The RVTools column names hcimig looks for were taken from public sample exports of RVTools 3.x and
+> 4.x. **No real export has been run through it yet.** If your export names a column differently, the
+> page says which column it did not find ("Not in the file"), and the numbers that depend on it are
+> shown as not known rather than as zero. Tell the project when that happens.
+
+**Step 1: the assessment (no platform needed)**
+
+The page says, from the list only:
+
+- how many machines, CPUs, memory and disk (provisioned, in use, used inside the systems);
+- how many are powered off, and how many are templates or placeholders (these are left out);
+- **by system**, with hcimig's own record: *Run in the lab*, *Not run yet* (built for it, nobody has
+  reported a run: try one machine first), *Copied as it is* (not Linux or Windows: the disks are
+  copied, nothing inside is adapted), or *System not named* (the list does not say what it is);
+- how each machine would be read: from outside with nothing installed, or with the agent inside, and
+  **why** (an RDM, an independent disk, a disk shared between VMs, a vSAN or vVol datastore);
+- what a list cannot say: whether the machine still looks like that, snapshots, encryption, whether the
+  destination has room. hcimig does not keep a table of destination limits; the destination is asked
+  when the machine is added.
+
+Every line of it is **from the list only; each machine is checked again when it is added**. Use it to
+size the work and to find the machines that need a second look. **Download as CSV** gives every row
+with its verdict, for the customer's report or for step 2.
+
+```sh
+hcimig ctl list import estate.xlsx        # prints the assessment and the list's id
+hcimig ctl list csv <list> -o plan.csv    # every row with its verdict
+hcimig ctl list from vc-north -o plan.csv # no RVTools export or CSV: the connection's VMs as a list
+```
+
+**Step 2: write the plan into the list**
+
+Fill in these columns of the CSV (any of them; leave the rest empty) and import it again with
+**Import a newer list over this one**:
+
+| Column | What to write |
+|---|---|
+| `wave` | the wave the machine belongs to (section 6) |
+| `destination` | the destination by its name in hcimig. Empty: the mapping rules (section 5), the wave's target or the only destination decide, as for any machine |
+| `datastore`, `network_map` | only with `destination`: the datastore for the new VM, and `source network=destination network` pairs with `;` between |
+| `window_start`, `window_end` | the wave's cutover window, as `2027-01-16 22:00`. Used when the wave is made from the list |
+| `group`, `order` | the application the machine belongs to and its place in the start order. The machine is put into the application group of that name (section 6.1), with `order` as its tier (1 starts first); the group is made when there is none. Write the name as a group's name: letters, digits, `. _ -`, no spaces. A name or an order that does not fit does not refuse the machine: it is added without a group, and its record says why. A list never takes a machine out of a group or moves it to another: for that, change it on the group's page |
+| `owner`, `note` | who to ask, and anything worth knowing. Kept with the machine and written into its trail |
+
+A newer import does not make a second list: it replaces the one it is imported over, and the page says
+what changed (new rows, changed rows, rows no longer there). That note is replaced by the next import.
+
+**Step 3: match and apply (with the platform connected)**
+
+Choose the connection whose VMs the list describes. hcimig matches each row to a VM: by the VM's UUID,
+then its BIOS UUID, then its name within the datacenter, cluster and folder the row gives. **It never
+guesses.** The preview shows every row in one of these groups:
+
+| Group | Meaning |
+|---|---|
+| To add | found, and the list gives it a wave or a destination |
+| To change | already added; the list moves it to another wave or changes its group, owner or note |
+| Already as the list says | nothing to do |
+| No wave or destination | found, but the row gives neither: fill one in and import again |
+| Left out | a template, a placeholder, a machine without a disk |
+| Could be several VMs | two VMs fit the row. Give the row a UUID, or its cluster and folder |
+| No VM found | no VM fits, or the row's UUID belongs to no VM (a VM of the same name is then another machine) |
+| Cannot be added | found, but it cannot be added as the list says, with the reason: the destination does not exist, your account's scope does not cover the wave or the destination, the VM cannot be read from outside |
+
+The preview also says which waves will be made and how much each destination would receive (CPUs,
+memory, disk). **Nothing changes until you press Apply.**
+
+**Apply** does what the preview says, through the same path as adding a cluster by hand (section 2.2:
+the batch, its readers, its limits; your role and scope are checked for every machine). By default
+the machines are **added and not started**; tick "Also start the first copy of each machine now" to start them. Waves that do
+not exist are made (admins only; for an operator the rows of a wave that does not exist are "Cannot be added: an admin makes waves"). Each machine's trail gets
+a line "Plan from a list" that says what the list gave it.
+
+What an apply never does: remove a machine, change a machine whose row left the list, change where an
+already added machine goes (do that on the machine), change an existing wave's window, or touch a
+source. Applying the same list twice adds nothing twice.
+
+```sh
+hcimig ctl list preview <list> vc-north --show unmatched
+hcimig ctl list apply <list> vc-north --wave w-finance --yes
+```
+
+**Good to know**
+
+- A list is seen by the account that imported it and by admins.
+- **Lists are not in the manager's backup** (section 10). Keep the file; after a restore import it
+  again. What the list said about a machine that was added is in the backup, with the machine.
+- The limits above (64 MiB, 100,000 machines, 20 lists) are first guesses, not measured on a
+  customer's export.
+- Platforms other than VMware: a CSV of hcimig's own columns works for any connection (rows are
+  matched by the VM's id or name). The assessment's "how they would be read" speaks about VMware.
 
 ---
 
@@ -317,6 +513,12 @@ which rule places it now.
   `folder` matches that folder or one below it (`Finance` matches `Finance/Payroll`).
   `network` matches when it is one of the source's networks.
   `name` is a pattern on the source VM's name with `*` and `?`, case ignored.
+  `tag` matches when the source VM has that tag: `"tag": "environment=production"` (category=name, as
+  hcimig shows it), or the tag's name alone for any category. `attribute` matches a custom attribute:
+  `"attribute": "owner=finance*"`, or the attribute's name alone for any value. `*` and `?` work in
+  both parts, case ignored. Tags and attributes are read from vCenter (section 8.10); a machine whose
+  platform gave none matches no such rule. The dry run (section 5.4) shows each machine's tags and
+  attributes beside the rule that took it.
 - `target`: where it goes. `destination`, `datastore`, `networks` (per source network; `"*"` for every
   other card), or an SCP route (`pool`, `tenant`, `group`, ...; see section 7).
 - Every rule needs a unique `name`, and its target must say something.
@@ -450,7 +652,9 @@ put in a wave shows the wave's choice for the source; choosing there sets it for
 machines, settings and the accounts limited to it move with it.
 
 **Planning a wave's cutover** says how many sources are left running, taken off the network and shut down,
-and warns for those that stay: such a source and its new VM are both on the network after the cutover.
+and warns for those that stay: such a source and its new VM would both be on the network after the
+cutover, so each of those cutovers waits, with its new VM not started, when the source's address answers
+on the new VM's network (8.4).
 
 The wave's `state` is worked out: `planned`, `copying`, `ready` (every machine copied, or done),
 `cutting-over`, `done`. `counts` has `machines`, `new`, `copying`, `ready`, `cutting_over`, `done`,
@@ -512,6 +716,166 @@ Refusals you may see:
 For one machine: `hcimig ctl plan <job> "2026-12-12 22:00"` (local time), `off` cancels. For many:
 `hcimig ctl act plan-cutover --wave w-finance --group ready --arg "2026-12-12 22:00" --yes`.
 
+### 6.1 Application groups: one service, cut over together
+
+An **application group** is the machines of one business service: a database, its application servers,
+its web servers. The group has a **start order**: tier 1 starts first, the machines of one tier start
+together. Its cutover is one order: the machines are cut over together, in that order, or not at all.
+
+- A machine is in one group at most. A group can be inside a wave, across waves, or without one.
+- Admins and operators make and fill groups. An operator sees and acts on a group when every machine
+  of it is in their scope (and on an empty group they made); a group that reaches outside is not there
+  for that account. Read-only accounts look.
+- In the console groups live with the waves: *Waves → Application groups*. There is no entry of their
+  own, and Today shows a group only when its cutover is held.
+
+**Making and filling a group**
+
+```sh
+hcimig ctl app-group create erp-shop --note "the shop: database, application, web"
+hcimig ctl app-group add erp-shop a1b2c3d4e5 --tier 1            # the database
+hcimig ctl app-group add erp-shop b2c3d4e5f6 c3d4e5f6a7 --tier 2 # the application servers
+hcimig ctl app-group add erp-shop d4e5f6a7b8 --tier 3            # the web server
+hcimig ctl app-group show erp-shop
+hcimig ctl app-group tier erp-shop d4e5f6a7b8 --tier 2
+hcimig ctl app-group remove erp-shop d4e5f6a7b8
+```
+
+Other ways in: the group's page (*Add machines*, and the tier on each row); `"app_group": "erp-shop",
+"app_tier": 2` in a job or a batch (the group is made when it is not there); the action `set-app-group`
+for many machines (`hcimig ctl act set-app-group --ids a1b2c3d4e5,b2c3d4e5f6 --arg erp-shop:2 --yes`,
+`--arg ""` takes them out); and a mapping rule with `app_group` and `app_tier`: the first rule that
+matches a machine gives it that group when the machine is added. Machines that are there already are
+not moved by a rule, and a rule is not changed when its group is renamed (edit the rule too). A machine
+cannot join, leave or change tier while its group is being cut over.
+
+**The cutover of a group**
+
+Asked for with *Cut over the group…* on its page (the group's name is typed), with
+`hcimig ctl app-group cutover erp-shop --yes`, at a planned time (*Plan the cutover…*, or
+`hcimig ctl app-group plan erp-shop "2026-12-12 22:00"`; `off` drops it), or by its wave: a wave's
+*plan the cutover* plans a group once, for all its machines, when every machine of the group that is
+still to cut over is in that wave; otherwise those machines are refused with that reason.
+
+1. **Nothing is changed unless every machine is ready.** Each must have a good copy and pass the checks
+   a single cutover makes. The refusal lists what is missing, machine by machine; the group's page
+   shows the same list before anybody asks. A planned cutover that cannot start within one hour of its
+   time is not started, and the group says why.
+2. **A copy first.** What a single cutover runs before its final copy (the catch-up of what was written
+   since the last copy, or the compare of a change record that is not proven) runs for every machine
+   while every source keeps working. These copies take their turn at the limits like any copy. When
+   one of them fails, the group's page names the machine and why at once. A copy that hcimig does not
+   try again by itself holds the group at once; one that it tries again holds the group when it still
+   fails after the group's hold time (*Hold the group after*). The choices are those of step 5: *Try
+   again* (now, without waiting for the automatic try), *Start the ones that are good* (the failed
+   machine is left out, the rest goes on to its final copies), *Give up*. Nothing was changed yet.
+   A copy that **cannot reach its new VM** and keeps trying (its connection refused or lost, the
+   reader's attempts 1 to 20) is named on the group's page from its first failed attempt: "its copy
+   before the cutover cannot reach the new VM, retrying since <time>, attempt N of 20". It holds the
+   group, with the same choices, when it has made no progress for the group's hold time counted from
+   the cutover's order (or from its last progress), without waiting for the copy to give up. *Try
+   again* then gives it the hold time once more (its copy goes on trying by itself); *Start the ones
+   that are good* leaves it out. A copy that gives up while the group is held for it keeps the group
+   held, as a failed copy.
+   The hold time counts the time **without progress** (data read, compared or sent): a pass that starts
+   again, by the manager's automatic try or taken up again, does not start it anew, and a hold that was
+   raised stays until a person answers, the machine is left out, or its copy really moves data again.
+   While the reader keeps saying that it retries (a warning younger than twice its pause between
+   attempts plus a minute), the manager leaves the retry to it: it does not end that pass as lost even
+   when the new VM has ended its session, and starts no automatic try of its own. When the reader gives
+   up (after its 20 attempts) or falls silent, the usual rule applies again. Automatic tries count up
+   over such rounds ("automatic try 2 of 5") and start from the first again only when the copy moves data.
+3. **Final copies in reverse start order, moment by moment.** The last tier first, tier 1 last. The
+   final copies of a tier start when the tier behind it **has taken its moment**, not merely started
+   its copies: a source that is shut down or disconnected before its final copy (VMware, Hyper-V or SCP
+   VM read without an agent, with that choice) is confirmed off; an agent says that its writes are
+   paused (Linux with "Also pause writes"), its shadow copy is made (Windows) or its source is opened;
+   a VM read through its platform says its snapshot is made. So nothing in front still talks to what
+   is behind it once that is copied. A source that does not say so within 2 minutes is not waited for
+   longer (its record says so). The moments are recorded per tier in the group's record and in the
+   report. Final copies read from one source host start 15 seconds apart.
+4. **No new VM is started until every machine is that far.** A machine whose final copy and adaptation
+   are good is switched to its own disk and waits, not started. Its page says "Ready, waiting for its
+   group".
+5. **If one fails, nothing is started.** The others wait, switched and not started, for 30 minutes (per
+   group: *Hold the group after*). Then, or at once when a machine failed for good, the group is **held**
+   with one reason, and waits for a person:
+
+   | Choice | What it does |
+   |---|---|
+   | *Try again* (`app-group retry`) | the failed machines' cutovers are started again; the others keep waiting |
+   | *Start the ones that are good* (`app-group start-good --yes`) | the machines that are not ready are left out of this cutover and the rest goes on. Your name and the machines left out are written into the record. A machine left out stays as it is, or ends its own cutover by itself, and is cut over alone later |
+   | *Give up this cutover* (`app-group give-up --yes`) | no new VM is started. Sources that were shut down or disconnected for it come back in start order, tier 1 first; the new VMs that were switched go back to the hcimig image, so the next copy sends only what changed. The group can be cut over again |
+
+   A hold ends by itself when its cause is gone (the machine that was behind became ready).
+6. **Sources off, then the start by tier.** When every machine is ready, the sources that are still on
+   are told what was chosen for them, in reverse start order. Then the new VMs start: tier 1, and each
+   next tier when the tier before is **up**. A machine counts as up when its guest tools answer; where
+   no tools are reported, when the platform says it runs and the tier's wait is over (2 minutes; per
+   group: *Wait after a tier starts*); a hand-made VM counts after the wait; a machine set not to start
+   its new VM counts at once. If a tier is not up after 20 minutes, the group is held and names the
+   machine it waits for; *Try again* waits longer, *Go on without it* starts the next tiers on your word.
+
+From step 6 on there is no way back by hcimig, as after any cutover (section 8.8).
+
+**Nothing is added to what was chosen for the sources**, with one exception. Each machine keeps its own
+choice (left running, disconnected, shut down). The cutover dialog of the group says how many sources
+stay on the network: such a source and its new VM are both on the network afterwards. The exception
+(since 2026-12-11): for a Linux machine read by its own agent, with "Also pause writes" and "shut down"
+or "disconnect", "Keep writes paused until the source is off the network" is ticked by hcimig in a group
+(docs/changes.md, "Preselected for databases and application groups"; a database found on a machine
+preselects it outside a group too). The group's dialog lists those machines, each with its box and why, and unticking one is
+saved for that machine with your name before the cutover starts.
+
+**While writes are paused.** The group's page and each machine's page say "writes on the source paused
+since <time>" for as long as a final copy keeps a source's writes paused; a failed copy is named there
+with its reason and when hcimig tries again. A final copy that pauses a source's writes (a Linux machine
+read by its own agent) pauses them only once the new VM has answered on the data connection (connected,
+and the token handshake done): while the new VM cannot be reached, its attempts are those of any copy
+and the writes are not touched (the record says "This machine's writes are NOT paused"). While they are
+paused the connection is watched closely (a ping every 5 s; a read or write that makes no progress for
+20 s ends it; on Linux the kernel ends it when data stays unacknowledged for 10 s), and a lost
+connection gets one window of 30 s counted from when the new VM was last heard. So the writes go on
+again at most about 30 s after the link went silent, and this final copy ends as failed; the next try
+is a new final copy that again pauses only once the new VM answers.
+
+**Going back after a group cutover.** When a person goes back from the cutover of machines of a group
+(section 8.8), the group's state is `went-back` and each such machine says *Went back*, not "up".
+
+**While a group is cut over**, its machines take orders from the group only: a single stop, copy or
+cutover of a member is refused with "this machine is in the cutover of application group erp-shop,
+which is running". When no group cutover runs, a member can still be cut over alone; the dialog and the
+command line say first that it is in a group and where the group's cutover is.
+
+**After a manager restart** the cutover goes on where it was: what was asked, who is ready and what was
+decided are on the manager's disk. A new VM whose start was under way when the manager stopped is not
+started a second time: the machine says "look on the platform" and the group is held.
+
+**What you see.** One state per group (`copying`, `ready`, `cutting-over`, `held`, `done`,
+`partly-done`, `went-back`) and one progress line ("3 of 4 ready, 0 started, 0 up"); each machine keeps its own
+record with the group's steps in it. The migration report has a section per group with its tiers, its
+cutover, how long it was held for a person, each machine's final-copy moment and how long its writes
+were paused or it ran on after it, how long the service was away (per tier and for the whole stack:
+from the first source that went off, or whose writes stayed paused until then, to the last new VM
+counted as up), and the choices made (`hcimig ctl report --group erp-shop`, or
+`GET /api/migration-report?app_group=erp-shop` for one group); the CSV has the columns `app_group`
+and `app_tier`.
+
+| The manager says | What to do |
+|---|---|
+| "the cutover of application group erp-shop was not started: 1 of its machines is not ready. Nothing was changed" | read the list under it; finish or fix that machine, or take it out of the group |
+| "application group erp-shop is cutting over: its machines stay as they are until that is over" | wait, or give the cutover up on the group's page |
+| "your account noi may not use application group erp-shop" | a machine of the group is outside your scope; ask an admin |
+| "already in application group crm-portal: a machine is in one group at most (take it out there first)" | take it out of the other group first |
+
+**Limits to know.** The times above are first values, not yet tuned on real services. A Linux agent
+source that keeps its writes paused until it is off the network lets them go on by itself when no order
+reaches it for 15 minutes: in a group whose other machines take longer than that, its application may
+write again before the source is taken off (the machine's record says so). At most 25 planned group
+cutovers are started per scheduler round; the others start in the next rounds, in the order of their
+times. The cutover of a group has been run against the manager's test platforms only; see the status
+table in [reference.md](reference.md#status--read-this-first).
+
 ---
 
 ## 7. SCP as a destination
@@ -519,8 +883,8 @@ For one machine: `hcimig ctl plan <job> "2026-12-12 22:00"` (local time), `off` 
 Details: docs/api.md, section H. The route offered is the **admin route**: the new VM is made and copied
 on the HCI cluster of an SCP resource pool, like any HCI destination. At the cutover, after the VM is
 switched to its own disk and before it is started, SCP is asked to find it, hand it to the tenant (when
-there is one), and put it into its group and onto its networks. (A route through SCP itself, without an
-HCI sign-in, is not offered.)
+there is one), and put it into its group and onto its networks. A pool whose HCI you are not signed in
+to is used **through SCP** instead (section 7.1a).
 
 ### 7.1 Set-up, once
 
@@ -544,6 +908,40 @@ card under *Destinations*, each pool's line says which HCI connection it uses an
 by the cluster's address" or "linked by hand"), with **Link to an HCI connection** / **Change the link**
 (admins). The same PUT as above does it from a script. Link the cluster the pool is really made of: with a
 wrong link the new VMs are made on another cluster and SCP refuses them at the hand-over.
+
+### 7.1a Without an HCI sign-in: through SCP (the default)
+
+A pool with no HCI route ready (`needs-sign-in`, `locked`, `needs-destination`) is used through SCP alone:
+an **SCP destination** of the pool makes the VMs with SCP's API, under the admin project while they copy.
+Its one real choice is the network the new VMs copy on (a classic switch or an edge port group of the
+admin project in the pool, that reaches the manager); the datastore is automatic (the virtual datastore
+with most room) and the name `scp-<pool>`.
+
+- **One network to copy on**: when you add the SCP, and when you press **List again** on its card, the
+  manager saves the pool's SCP destination by itself with that network (its parameters say `"auto": "1"`;
+  the log has a `scp.route` line and the audit record a `destination.add` by `manager`). The row says
+  **Ready** and, in one line, the network; **Change settings** edits it (it is then yours: the mark goes).
+  It is checked through SCP as any SCP destination (below).
+- **Several networks**: the row says **Choose the network to copy on**, with the network list and
+  **Use this pool** in it. **More settings** opens the whole form (datastore, storage policy, VM group,
+  name, boot image).
+- **No network**: the row says **No network to copy on**; create one in SCP, or sign in to the HCI.
+
+The HCI sign-in stays offered as the quiet other way on these rows. What it adds: a **test start** before
+the cutover (cloning the new VM) needs it.
+
+Not made by itself:
+
+- for an SCP connection added before this release (only **List again** of one added since does it), and
+  while this manager has exactly one destination: a job created without a destination
+  (`hcimig ctl create` without `--destination`) goes to that one, and a second destination would turn it
+  into "say which". Set the pool up in its row then;
+- for a pool whose SCP destination a person removed (the pool's row then has the HCI sign-in first and
+  **Make VMs through SCP** beside it, as before; `route_removed` in the pool list);
+- when the name `scp-<pool>` belongs to another destination;
+- for an SCP added by an account that is not an admin.
+
+When a pool's HCI route becomes ready later, new VMs go that way (`route: hci`, the default when both are).
 
 ### 7.2 With a tenant, or without
 
@@ -886,6 +1284,34 @@ Today's summary (`/api/summary`) lists every cause with its count and up to five
      final one, while the source keeps running)
 4. Check what each machine does to its source (`keep` by default). If you chose `keep`, take the source
    off the network yourself before you start the new VM.
+   **Domain controllers and database servers.** Read "Checked before starting" on each machine's page
+   (API: `guest_roles` of the job; for a VM read through its platform it is filled after the first
+   copy). A machine found to be a domain controller is cut over only with its source shut down or off
+   the network before the final copy (`source-after` `shutdown` or `disconnect` on VMware, Hyper-V and
+   SCP), or on a person's recorded word (`hcimig ctl accept-role <job> domain-controller`); decide
+   which before the window, because a wave's "plan cutover" lists such a machine as refused with the
+   reason. While such a cutover waits for a person (an address that answered), the source stays off; a
+   cutover whose source ran again after its final copy is not let go on from that copy (section on the
+   address look below). For SQL Server, Exchange and the Linux databases the line names the services to stop for
+   the final copy. The whole of it, with the usual alternative of building a new domain controller:
+   [after-migration.md](after-migration.md), section 13.
+   **Each copy of a Windows VM read through Hyper-V counts inside it as a backup** (the checkpoint is
+   taken with the guest's backup service): Active Directory notes a backup time at every copy (event
+   1917), so its warning about a domain controller without a backup stays silent while copies run,
+   although hcimig asks for a backup of the type copy: keep your own backups going. SQL Server notes a copy-only backup and truncated no log on the lab;
+   Exchange is untested. The quiesced final copy on VMware is untested in this respect. Details:
+   [changes.md](changes.md), sections 3.1 and 3.2. A Windows agent tells the writers that no backup
+   was made, and Active Directory notes nothing (section 2.3 there).
+   **A Windows machine with the agent keeps running and writing during and after its final copy:
+   nothing pauses it.** Its final copy reads one shadow copy set of all volumes, taken with the
+   applications' writers, so a database arrives as its own backup would hold it; what is written after
+   that moment is on the old machine only. For a machine whose data must be complete: in its cutover
+   dialog, name the services to stop before the final copy (**Services to stop before the final copy**:
+   the names `sc query` shows, for example `MSSQLSERVER, SQLSERVERAGENT`; `hcimig ctl act settings
+   --arg '{"stop_services":["MSSQLSERVER"]}'` for many). They are stopped on the source right before
+   the final copy, started again by hcimig if the cutover does not happen, and left stopped after it.
+   Save the names before the window: the machine's record then says whether the source has services
+   of these names and which services depend on them and are stopped with them.
 5. For SCP: the quota checks run again at the cutover. Run the dry run (section 5.4) the day before.
 6. Look at **Short cutover** on each machine (`short_cutover` in `GET /api/machines`): yes or no, and
    why. A "no" means that machine's final copy reads its whole disks: plan its downtime by size, or
@@ -956,6 +1382,75 @@ fixed.
   - check the source yourself, shut it down or disconnect it by hand, then **Start the new VM**
     (`POST /api/jobs/<id>/boot`). The record says that a person chose to start.
   Before 2026-12-04 the new VM was started all the same and only the record said so.
+- **The source's address answers on the new VM's network** (since 2026-12-10; a change to the default
+  flow). At the end of the final copy, before anything is switched, the boot image in the new VM asks on
+  the new VM's own network cards whether the source's IPv4 addresses answer (a few ARP probes that set no
+  address and change nothing). Nobody answers: one line in the record, and the cutover goes on as before.
+  Somebody answers: **the new VM is not switched to its own disk and not started**, nothing is done to the
+  source, and the machine is in Problems ("Not started: the source's address is in use"). Its page names
+  the address and the MAC address that answered, and says whether that is the source itself or another
+  machine.
+  This is what now happens with the default choice "Leave it as it is" when the source and the new VM are
+  on the same network: the cutover ends waiting for you instead of starting a second machine with the
+  same address. With "Shut the source down" or "Take it off the network" the source's own answer is
+  expected and nothing waits because of it; an answer from another machine waits all the same.
+  Ways on:
+  - take the machine that answers off the network (shut the source down, disable its cards), then **Look
+    again and start** (`hcimig ctl start-held <job> look`, `POST /api/jobs/<id>/boot?arg=look`): the new VM
+    asks again and the cutover goes on by itself when nobody answers;
+  - **Start anyway** (`hcimig ctl start-held <job> anyway --yes`): your word, recorded, for an address that
+    is meant to answer;
+  - **Start with network cards disconnected** (Sangfor HCI, not for a VM handed to SCP): the new VM starts
+    with every card disconnected; connect them on the platform later;
+  - **Cut over again**: a new final copy, which looks anew. Use it when the source kept running for long:
+    the new VM holds the source as it was at the end of the final copy, and the page says how long ago.
+  A source that hcimig shut down or disconnected before the final copy (a VMware, Hyper-V or SCP VM)
+  **stays off (or off the network) while the machine waits**, for as long as it waits (since
+  2026-12-11; before, it was started again at once, and a release then went on from the old copy: on the
+  lab a domain controller wrote 520 directory objects in between that the new VM never had). It is
+  started or connected again only when you give the cutover up (*Give up this cutover*, or
+  `hcimig ctl stop <job>`). If hcimig itself put the source back (an older manager), letting
+  the cutover go on makes a new final copy first, with the source off again; for a domain controller it
+  is refused: cut over again.
+  **A source started outside hcimig while the cutover waits** (since 2026-12-11, after release 143; on the lab a domain
+  controller was started by hand on its Hyper-V host and the release went on, said "the source is off"
+  and started the new VM beside it): the manager asks the source's reader what the platform says now
+  (VMware: power state and boot time; Hyper-V: state and uptime; SCP: power state; for a source taken off
+  the network: which cards are connected) about once a minute while the cutover waits, and again before
+  any release goes on (*Look again and start*, the look finding nobody, *start anyway*, a hook's release).
+  A source seen running is written into the machine's record at once, as a warning with the time it
+  started ("THE SOURCE WAS STARTED OUTSIDE HCIMIG (since about 09:52 UTC) …"), and into its application
+  group's hold. Then:
+  - a domain controller is refused, also on your word: cut over again;
+  - another machine is **not** shut down again by hcimig (somebody started it, perhaps on purpose) and the
+    cutover keeps waiting: cut over again (a new final copy, with the source shut down first), or shut
+    the source down yourself and then choose *start anyway*: the new VM starts from the old copy, and the
+    record says that what the source wrote while it ran is not on it. *Start anyway* is refused while the
+    source still runs: hcimig never starts the new VM beside it;
+  - the reader does not answer within 20 s, cannot ask its platform, or is release 143 or older: "could
+    not be confirmed". The manager's own release (the look finding nobody) does not go on; *start anyway*
+    does, recorded as your word. Update the readers (the Hyper-V host service, the VMware collector or
+    reader, the SCP reader) before a cutover with the source off first.
+  The record's line "the source is off" now says only what is known: "its platform said so at 09:55" after
+  a look; on the straight way, where the cutover goes on at once after the final copy, that it goes on at
+  once. What no platform tells: a source that was started and shut down again while the cutover waited
+  is off when asked.
+  What the look cannot see, and then says so in the record without stopping anything: IPv6 addresses; a
+  new VM whose card has no link; a boot image from before 2026-12-10; a source read through its platform
+  whose Linux gets its address from DHCP (only fixed addresses can be read from the copied system; a
+  Windows also gives the DHCP address of a lease that has not run out); a machine that answers only on
+  another network segment (an isolated or different destination network: nobody answers, the VM starts).
+  The record line of a look that found nobody names the network it looked on ("nobody answered there" on
+  the new VM's network, by name), and says when the source was still on its own network and did not
+  answer either: then the source's own network was not visible to the look (a Hyper-V internal switch, for
+  one), and the look says only that no machine on the new VM's network holds the address. The check after
+  the cutover looks at the address the new system reports; for a source read through its platform, which
+  reports none, at the first address set in the copied system's own settings.
+  A network device that answers for every address (proxy ARP) makes every cutover wait: set
+  `address_check=warn` for those machines (`--address-check warn`), or switch "Look for the source's
+  address before starting a new VM" off in Settings.
+  In a wave, or with several machines chosen, each machine waits on its own and counts as needing you on
+  Today ("Your turn"), as a source that is not confirmed off does; the others go on.
 
 ### 8.5 Verify: the copy that compares everything
 
@@ -977,7 +1472,12 @@ and does not read them; the new VM gets zeros there. A copy, a verify and the cu
 proportion to the data, not to the size of the disk. The source's step says, per volume, for example
 "C: NTFS 39.7 GiB, 8.2 GiB in use; 31.5 GiB of free space is not read". ReFS and FAT volumes, a volume whose
 shadow copy failed, and everything outside the volumes (partition table, EFI partition) are read whole; the
-line then says why. A verify compares free space as zeros, so space freed since the last copy (a deleted file)
+line then says why. From release 142 a FAT32 or exFAT volume with a drive letter is named as read without a
+shadow copy (below, "read while Windows was running"), every volume read so is read in full at every copy,
+the space outside every volume is read at every copy when it is at most 1 GiB per disk, and a copy after a
+change of a disk's partitions (a volume made larger or smaller, a new or deleted partition) reads and
+compares everything on that disk that is not the same volume at the same place ("the partitions of
+PhysicalDriveN changed since the last copy"): a disk may hand back zeros there without a write. A verify compares free space as zeros, so space freed since the last copy (a deleted file)
 is zeroed on the new VM and is not counted against the source's record of written areas.
 
 **Page file and hibernation file.** VSS does not keep the content of the page files (`pagefile.sys`,
@@ -988,6 +1488,15 @@ and a zeroed hibernation file just means a normal start. One thing is lost: a cr
 in the page file and that Windows has not yet saved as `MEMORY.DMP`. Save such a dump before the cutover. The step
 says, per volume, for example "C: page file and hibernation file: 1.4 GiB in 1 file(s) not read (pagefile.sys
 1.4 GiB)"; a file that cannot be looked up is read as before, and the line says why.
+
+**Files Windows leaves out of shadow copies.** Windows deletes, inside every shadow copy, the files listed in the
+registry under `HKLM\SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToSnapshot` (Windows Update logs,
+Outlook offline files, the shadow copy stores). They are not on the new VM, as after any restore of a backup;
+their folders are. Since release 143 the copies made with the writers read the indexes of those folders at every
+copy, as their deletion changes them with no write to the disk; the record line says, per volume, how many
+("C: 12 folder index(es) of files Windows leaves out of shadow copies …"). Since release 143 too, a volume read
+without a shadow copy, the EFI partition and the space outside every volume are read in full at the first copy
+and after a change of the partitions, and then where the record of writes names a write.
 
 ### 8.6 Keep the night quiet
 
@@ -1008,11 +1517,69 @@ creation, retry, planned cutover) until resumed. Pausing does not touch a cutove
 and read the new number. The answer lists what was done and what was refused, with the reason; the CLI
 exits 5 when something was refused.
 
+### 8.7a After a cutover: checked, not checked yet, needs a look
+
+After a cutover hcimig checks what it can see of the new VM and says which of three it is: on the
+machine's page, in its row in the list, and in `hcimig ctl job <job>`.
+
+| It says | It means | What you do |
+|---|---|---|
+| **Migrated, checked** | the new system itself was seen up: the platform's tools answer in it, or it reported from its first start, or it accepted a connection on its address | nothing |
+| **Migrated, not checked yet** | nothing has said yet that its system is up. This is not a failure: hcimig cannot see into this machine (no tools yet, no report, an address the manager cannot reach) | nothing at first. When it stays so, open the VM's console |
+| **Migrated, needs a look** | something was found: the platform says the VM is not running or is gone; its fixed IP settings were not given back, or not all were set; data disks its system cannot see; it answered on its address before the cutover and does not answer now; or anything else the migration report finds that needs a person (the adaptation warned, a disk is hidden from the system, zeros where the source could not be read, a hook that did not answer, volumes read without a shadow copy, the new VM started although the source's address answered) | look at the VM's console. The page says what was found and what to do |
+
+The page, `hcimig ctl job` and the migration report give the same verdict: the report's statements
+decide it. When the report finds something the check's own rows do not, the check gets a row "The
+migration report finds nothing to look at" that says "Needs a look" with the first such statement
+(and how many more there are); it goes when that is put right. It is worked out by the manager in the
+background, a few seconds after the check changes.
+
+**hcimig changes nothing because of this check.** It does not stop, disconnect or change the new VM,
+and it does not touch the source. It tells a person (notification `check.look`), and the planned
+cutovers that are left in the machine's wave wait (below). The machine stays "Migrated".
+
+Behind the line, the page lists what was checked and what each statement rests on: the VM was started,
+its system is up, it answers on its address, its network cards have their settings, its data disks.
+Each row is "Checked" (something looked, and it was right), "Done, not checked" (hcimig did it and
+nothing has looked since), "Needs a look" or "Not checked". A row is never called checked when nothing
+looked.
+
+- **It answers on its address.** A few TCP connections from the manager to the machine's main address
+  (Windows: ports 3389, 445, 135, 5985, 443, 80; other systems: 22, 443, 80, 3389, 445): once before
+  the cutover, and up to six times in the 25 minutes after the start. No ping, no scan of other
+  addresses, no data sent. Only "it answered before the cutover and is silent now" is a finding. A
+  manager that cannot reach that network learns nothing and says "Not checked"; that is never a problem.
+  When the source stays on the network with the same address, nothing is looked at (an answer would
+  say nothing). Switch it off for the site in Settings ("After a cutover, look whether the new VM
+  answers on its address"; `answer_look` in `POST /api/options`), or for one machine with its setting
+  `answer_look` = `off`.
+- **"Not checked yet" is told once** (notification `check.pending`), when it has lasted longer than
+  machines on that destination take to come up: twice the longest of the last 20 that were seen up,
+  never less than 10 minutes or more than 2 hours. Until three have been measured it is 20 minutes
+  (a first guess, not a measured value). To fix the time yourself: `check_tell_minutes` in
+  `POST /api/options` (0: the manager finds it). At that moment the platform is asked once whether
+  the VM runs; "stopped" is a finding.
+- **Today** counts "needs a look" with what needs a person (cause "Migrated, needs a look"). "Not
+  checked yet" is one quiet line with the way to those machines (the list filter `unchecked=yes`).
+- **A wave is held** when one of its machines needs a look: its planned cutovers that are left wait,
+  and past the window they are recorded as not started, as any planned cutover that could not start.
+  Nothing that runs is stopped, and a cutover you start by hand is not held. The hold ends when that
+  machine no longer needs a look, when you go back for it (8.8), or when you choose **Release the
+  hold** on the wave's page (`POST /api/waves/<name>/release-hold`). "Not checked yet" holds
+  nothing. This is the wave's own setting, on by default (the wave's form; `no_check_hold`).
+- **An application group** (section 6) counts a member as up from this check as well, and does not
+  count one that needs a look.
+- A machine alone, in no wave and no group, gets the same check and the same telling.
+
+Not checked: whether the application works. That is still yours: the checklist is section 9 of
+docs/after-migration.md.
+
 ### 8.8 Going back after a cutover
 
-hcimig copies one way and does not go back for you: going back changes production machines, so a person
-does it. The page of a finished machine has the steps under **Going back to the source**, for what that
-cutover did. In order:
+hcimig copies one way, and going back changes production machines: hcimig never goes back by itself.
+A person does it, by hand with the steps below, or with the action **Go back**, which does steps 1
+and 2 on your order (after the steps). The page of a finished machine has the steps under **Going back
+to the source**, for what that cutover did. In order:
 
 1. **Shut the new VM down first** (on its HCI, or in SCP in its tenant). The source and the new VM have
    the same addresses and must never be on the network together.
@@ -1031,10 +1598,50 @@ cutover did. In order:
    Every change hcimig makes to a source, with its undo, is in docs/changes.md.
 3. **What was written on the new VM after the cutover is only there.** Moving that data back is for the
    application's team; decide early, before much is written.
-4. **In hcimig the machine stays finished**, as the record of what was done; nothing there needs undoing.
-   To migrate it again later, remove the machine (you choose whether its new VM is deleted, section 7.8)
-   and add it again: the first copy then runs in full. If its agent was removed at the cutover, install
-   the agent again first.
+4. **When you went back by hand, the machine stays finished in hcimig**, as the record of what was
+   done; nothing there needs undoing. To migrate it again later, remove the machine (you choose whether
+   its new VM is deleted, section 7.8) and add it again: the first copy then runs in full. If its agent
+   was removed at the cutover, install the agent again first.
+
+**The action Go back** (administrators and operators; on the machine's page under "Going back to the
+source", or `hcimig ctl go-back <job> --arg <the machine's name>`). You type the machine's name; the
+order is in the audit log and in the machine's record. It does this, in this order:
+
+1. **It powers the new VM off through its platform** (HCI or SCP). This is the platform's power-off,
+   not a shutdown from inside the system: if you can still reach the system, shut it down yourself
+   first; a VM that is already off is fine. The VM is not deleted and its disks are not touched. If the
+   platform refuses, nothing else is done and the source is left as it is, so the two are never on the
+   network together. On a manual destination hcimig cannot power the VM off: you shut it down before
+   you confirm.
+2. **It brings the source back the way hcimig took it off**, where it can:
+
+   | The cutover... | Go back |
+   |---|---|
+   | left the source running and on the network | nothing is done to it |
+   | shut down a VM that is read through its platform | its reader is told to start it again |
+   | disconnected the cards of such a VM | its reader connects again exactly the cards it disconnected |
+   | shut down, or took off the network, a machine with an agent or one started from the boot image | hcimig cannot: nothing on that machine listens any more. The page says what you do (power it on, or enable its cards on its console) |
+   | left services stopped on the source (chosen at the cutover) | you start them: the page names them |
+
+   Where the reader is not reporting, or the record does not say which cards were disconnected, the
+   page says so and you do that step by hand (the table of step 2 above). Once the agent on a source
+   you powered on (or put back on the network) reports again, the page and `hcimig ctl job` say "The
+   source is on again: hcimig's agent on it reports since ..." instead of "THE SOURCE IS STILL OFF";
+   `ctl job` shows its "went back:" line only while the machine stands where going back left it, not
+   after a new copy or cutover.
+3. **What was written on the new VM since the cutover stays on the new VM only.** hcimig says so
+   before you confirm and in the record.
+4. **The machine then counts as not cut over**: "Went back to the source", in the list with what needs
+   a person. The new VM is kept, off, for you to look at. To cut over again: choose **Restart the new
+   VM from the boot image** on its page, wait until it reports in, then copy and cut over; the copy
+   compares everything and sends only what differs. Starting that VM as it is from hcimig is refused.
+   Unlike a machine that waits between copies, whose restarted new VM gets that compare started by
+   itself, nothing is started after going back: you went back for a reason, and you decide when the
+   machine is copied to again (the record says so). A cutover asked for before that copy runs the
+   compare first, with the source on.
+
+Go back is not offered when hcimig no longer knows the machine's source, or when the source VM is gone
+from its platform: there is nothing it could bring back. A hook is not called for going back.
 
 ### 8.9 A test start: look at the migrated machine, the source left alone
 
@@ -1065,6 +1672,10 @@ What a test VM is not:
 - It has MAC addresses of its own, and a Windows in it does not get the source's fixed addresses
   back. A Linux keeps its own network files, so a fixed address in them is the source's: connect a
   test VM only to a network the source is not on. hcimig never connects it.
+- **A domain controller's test VM must never reach the other domain controllers or their clients.**
+  For a machine found to be one, the test start is refused until you tick that the test VM stays
+  off every network production can reach (`hcimig ctl test-start <job> isolated`); the record says
+  that you did ([after-migration.md](after-migration.md), section 13.2).
 - It takes the room of the machine's disks on the datastore until the test is ended.
 - Guest tools are scheduled as at a cutover, but a test VM never reports them to the manager.
 
@@ -1072,7 +1683,272 @@ Where: Sangfor HCI that hcimig is signed in to (run on the lab with HCI 6.12.0).
 SCP alone, and not for a VM made by hand: there, clone the new VM on the platform yourself while
 no copy runs; that clone holds the copied system before its adaptation.
 
+### 8.10 After the wave: the hand-off record
+
+The teams that keep the CMDB, the firewall rules, the backup and the monitoring need to know what moved
+and what it is called now. hcimig writes that down per machine, from what it recorded; nothing in it is
+guessed. Two files, for one wave or for all machines:
+
+| File | One line per | Where |
+|---|---|---|
+| machines CSV | machine | a wave's page → **Export** → *CSV for a spreadsheet*; *All machines* → **Export**; `hcimig ctl report --csv --wave w-finance -o machines.csv` |
+| cards CSV | network card | the same menus → *CSV, one line per network card*; `hcimig ctl report --cards --wave w-finance -o cards.csv` |
+
+**The machines CSV** keeps the columns it always had, in their place; the hand-off columns come after
+them, so a sheet or an import built on the old columns keeps working. The new columns:
+
+| Columns | What they hold |
+|---|---|
+| `job_id`, `wave` | hcimig's id of the migration, and its wave |
+| `source_site`, `source_connection`, `source_datacenter`, `source_cluster`, `source_host`, `source_folder` | where the machine was |
+| `source_ref` | what the source platform calls the VM: a vCenter's managed object id (`vm-42`), the VM id of Hyper-V, the VM uuid of Nutanix, the id of SCP or HCI. Empty for a machine read by an agent inside it |
+| `source_server_id`, `source_vm_uuid`, `source_bios_uuid` | VMware: the vCenter's own id (its instance UUID), the VM's instance UUID, and the BIOS UUID the guest system sees. A CMDB usually finds a VM by one of these |
+| `source_macs`, `source_networks`, `source_ips` | every card of the source, in card order |
+| `new_macs`, `new_networks`, `mac_kept` | every card of the new VM, in the same order; `mac_kept` is `yes`, `no` or `some` |
+| `new_ips`, `new_ips_from` | the addresses of the new VM and who said them: `guest` (the new system itself, at its first start), `platform` (the fixed address SCP gave the card) or `adaptation` (nothing reported: the fixed settings the adaptation gave the card, as it said). Empty until one of them said so |
+| `firmware`, `disks` | BIOS or UEFI; each disk as `name bytes bus` (the bus it ended on: `virtio` or `ide`) |
+| `cutover_by` | who ordered the cutover: the account's name, `admin` for the administrator's token, `somchai (planned)` when it started by itself at the time that person had set |
+| `source_after`, `source_before_final` | what the cutover did to the source (`keep`, `disconnect`, `shutdown`), and whether it was shut down (`off`) or taken off the network (`net-off`) before the final copy |
+| `source_notes`, `source_attributes`, `source_tags` | what people wrote about the VM on the source platform (below) |
+| `carried_to_new_vm` | what of that was written onto the new VM |
+| `disks_left_out` | the source's disks this migration does not copy, as chosen under "Disks to copy" (`name bytes`), so that nobody takes the new VM for the whole machine |
+
+Several values in one cell are joined with `; `. A cell that starts with `=`, `+`, `-` or `@` gets a
+leading `'`, so a spreadsheet shows it as text and never runs it as a formula.
+
+**The cards CSV** has one line per card: card 1 of the source beside card 1 of the new VM (that is how
+hcimig makes the new VM's cards), with `source_mac`, `source_network`, `source_ips`, `new_mac`,
+`new_network`, `new_ips`, `new_ips_from`, `mac_kept`, `nic_model` and `cutover_at`. This is the file for
+firewall rules, DHCP reservations and IP address management. A line with `other` in the `card` column
+holds addresses the new system reported on something that is not one of the VM's cards (a bond or a
+bridge of its own).
+
+**Where the new VM's addresses come from.** The new system reports them itself with its first-start
+report (the same report that says whether the guest tools installed): every card's MAC address with its
+addresses. That needs the new VM to reach the manager once after the cutover, and guest tools left on
+(the default). A new VM that cannot reach the manager has an empty `new_ips`; the source's addresses are
+in the line beside it, and a system that kept its fixed settings has the same ones. hcimig does not
+read addresses from the HCI platform.
+
+**Notes, custom attributes and tags of VMware VMs.** When hcimig lists a vCenter's VMs it also reads,
+read-only, each VM's notes (the first 2,000 characters), its custom attributes, and its tags with their
+categories, written `category=name`. Tags come from vCenter's tagging interface with a sign-in of its
+own; a direct ESXi host has no tags, and a vCenter account without the right to read them gives none.
+Neither is an error: the VM list says in one line that tags were not read, and everything else works.
+They are on the machine's page (*Machines* tab, *Where it comes from*), in the hand-off record, and a
+mapping rule can use them (section 5.1). Nutanix and SCP VMs give their description as notes. Hyper-V
+notes and Nutanix categories are not read.
+
+**Carrying them onto the new VM.** They are always in the hand-off record. Onto the platform:
+
+- SCP: hcimig can put the source's tags on the new VM as SCP tags, after the hand-over. This is **off
+  by default** because the calls come from SCP's document and were never run against a real SCP; switch
+  it on with `POST /api/options {"carry_tags": true}` after trying it on a test tenant. A tag that
+  cannot be written is one line in the machine's record, never a failed migration. At most 20 tags,
+  each at most 64 characters (first guesses).
+- HCI, and notes anywhere: not written. hcimig does not know a field of an HCI VM for them, and SCP's
+  description takes 100 characters and already carries hcimig's own mark.
+
+### 8.11 Being told without watching: notifications
+
+Nobody watches Today all night. An admin sets, in Settings under "Notifications and hooks", who is
+told when hcimig needs a person:
+
+- **A webhook**: any HTTPS address that takes a JSON document. Most chat tools give you such an
+  address for a channel ("incoming webhook"); the message's `text` field is one plain line they show
+  as it is. A ticket system or your monitoring can take the same document (docs/api.md,
+  "Notifications").
+- **Email**, through your own SMTP relay: its host and port, STARTTLS or TLS, a user and password if
+  the relay wants one, a From address and one or more To addresses.
+
+Add as many as you need (20 at most), and choose for each what it is told about: a machine that needs
+a person, something that went offline, a destination that cannot be used, a finished cutover, a
+finished wave. A night-shift channel may want everything; a project mailbox only the finished waves.
+Press **Send a test** after adding one: the result is shown on its row, and so is the result of every
+later message.
+
+What you get, and what you do not:
+
+- One message when a thing *starts* to need a person. None while it stays so, also when its reason
+  changes on the way (a failed machine whose source went offline and came back is not told again). What
+  was already wrong when you added the first destination is not sent: look at Today for that. A machine
+  that is fine again by the time the gathered messages go out (a held cutover started meanwhile) is
+  left out of them.
+- A collector that takes 200 machines with it is **one** message ("200 machines need you: the
+  collector vc-north-col is offline: web-01, web-02 … and 195 more"), not 200.
+- A source, a collector or a new VM that stops reporting is told after 10 minutes of silence: most
+  come back by themselves.
+- A failure that hcimig tries again by itself is not told. When it gives up, it is.
+- Each destination gets at most 30 messages in an hour. The last one says that more are held back;
+  the console has them all.
+- "Wave finished" comes when nothing in the wave moves by itself any more: every machine is cut over
+  or needs a person. The message has the counts.
+
+The three numbers (gather for 30 s, 30 an hour, offline after 10 minutes) are first values, not
+measured at a real site. Change them under "How often" if they do not fit yours.
+
+A destination that does not answer never slows a copy or a cutover: messages wait in their own line,
+are tried three times and then dropped, and the destination's row in Settings says why. A mail relay's
+permanent refusal (an answer starting with 5, such as "550 user unknown") is not tried again.
+
+The address of a chat webhook is a secret (anyone who has it can post to your channel), so the console
+shows only its host and last four characters, and it is stored with the platform sign-ins. If "Keep
+sign-ins" is off, addresses are forgotten when the manager restarts and the row says "enter it again".
+
+From the command line: `hcimig ctl notify`, `notify add-webhook --name "ops chat" --url-file FILE`,
+`notify test "ops chat"` (`hcimig ctl help`). Addresses and passwords are read from a file, so that
+they are not left in the shell's history.
+
+### 8.12 Your own automation around a cutover: hooks
+
+A cutover is rarely alone: a change ticket has to be open, a DNS record or a load balancer has to
+point at the new VM, monitoring has to be told. A **cutover hook** lets hcimig ask your automation at
+the right moment instead of a person doing it from a list. A hook is an HTTPS address of yours that
+gets a JSON document about the machine (docs/api.md, "Cutover hooks"). hcimig runs no scripts
+(docs/security.md says why): the address is your automation's own entry, for example a job template
+of your automation platform or a small service next to your DNS.
+
+| Point | When it is asked | If it does not answer 2xx |
+|---|---|---|
+| Before the cutover | when a cutover is asked for, by a person or at its planned time; nothing is changed yet | the cutover does not start. A person sees the answer; a planned cutover is dropped with the reason and is shown as a planned cutover that did not start |
+| Before the new VM is started | after the final copy, when the source has been shut down or disconnected (if you chose that), right before hcimig starts the new VM | the new VM is **not started**. The machine shows "The new VM is ready, but the cutover hook did not agree" with the hook's answer, and waits |
+| After the cutover | when the cutover is finished | nothing waits: three tries, then a warning in the machine's record (and a notification) so that you do by hand what the hook does |
+
+Use the first for "may this cutover happen now?" (an approved change, a backup that finished). Use the
+second for what must be true before users reach the new VM (DNS, load balancer). Use the third for
+book-keeping (close the ticket, update the inventory).
+
+Set them in Settings for all machines. A wave or a machine can have its own hook for a point, or "None
+here": open the wave or the machine, "Cutover hooks of this wave / machine". The narrowest one wins.
+**Send a test** calls the hook with `"test": true` and shows what came back; make your automation answer 200
+to a test without doing anything.
+
+When a machine is held before the start, on its page:
+
+- **Ask the hook again and start**: after you put right what the hook complained about.
+- **Start without the hook…**: you take over what the hook would have done. The record says that a
+  person chose this.
+- **Stop**: gives the cutover up. The new VM is not started. The source is put back as it was before
+  the cutover, the way going back does it: a VMware, Hyper-V or SCP VM that hcimig shut down is started
+  again by its reader, network cards its reader disconnected are connected again; where hcimig cannot
+  (a machine shut down from inside, cards hcimig has no record of), the record says what to do by hand.
+  A source that was off already before the final copy stays off. The new VM, already switched to its
+  own disk, is restarted from the hcimig image, so that the next copy reaches it; where the platform
+  cannot do that, the record and every refusal say to restart it from the image first (on the
+  machine's page: *Start it from the boot image again*). The next copy compares everything.
+
+While it is held, a source you chose to shut down or disconnect is already off, and the new VM is not
+on yet: the service is down. This is on purpose (the alternative is a new VM that users cannot find,
+or two machines on one address), but it means a hook before the start must be reliable and quick.
+
+Time: a gate waits 30 seconds for the answer unless you set another limit (120 at most), and that time
+is part of the cutover, which is meant to stay under five minutes. A hook that needs longer should
+answer at once and do its work before it is asked (the first gate), not hold the second one. With no
+answer at all the cutover stops; "on no answer: go on" is there for a hook that is nice to have, and
+the record then says the cutover went on without an answer. A refusal always stops.
+
+Your automation should check the signature (set a shared secret; header `X-Hcimig-Signature`), and it
+may be asked twice for the same machine, so it must give the same answer to the same question.
+
+From the command line: `hcimig ctl hooks`, `hooks set before-start --url-file FILE --secret-file FILE`,
+`hooks set before-cutover --wave night-1 --url-file FILE`, `hooks none before-start --job web-01`,
+`hooks test before-start`. A machine that is held: `hcimig ctl boot web-01` asks the hook again and
+starts the new VM; `hcimig ctl boot web-01 --arg without-hook` starts it on your own word.
+
 ---
+
+### 8.13 The migration report: what it says and how to read it
+
+The report is the sheet you hand over: for one machine, for a wave, for an application group or for
+all machines. It is one HTML file that opens without the network and prints on A4, in English or Thai.
+Get it from a machine's page or a wave's page (**Export**), or with `hcimig ctl report <job> -o report.html`,
+`hcimig ctl report --wave w-finance -o wave.html` (`--lang th` for Thai).
+
+Every statement in it has one of four states, shown as a shape and a word, and one line that says what
+it rests on:
+
+| State | Meaning |
+|---|---|
+| **Checked** | hcimig looked, and it was so |
+| **Done, not checked** | hcimig ordered it; nothing looked afterwards |
+| **Needs a look** | a check found a problem: a person has to look |
+| **Not checked** | hcimig cannot tell (it does not test applications, for example) |
+
+Nothing is "Checked" without a record behind it. Whether the new system came up is answered only by the
+check after the cutover; a machine without that check (cut over by an older build, or the check has not
+run yet) has those lines as "Not checked" and is "Not checked yet" as a whole.
+
+A machine's page, top to bottom:
+
+1. **The verdict**: the worst state, in one sentence. Then four figures: how long the cutover took and
+   who ordered it, the time without the machine (only where the source was shut down or disconnected
+   before the final copy: from the start of that copy to the start of the new VM), the data, and how
+   many statements are checked.
+2. **What needs you**: each problem with the exact values to type (the addresses card by card with the
+   new VM's MAC addresses), then the routine follow-ups as a tick list. A follow-up that the record shows
+   as settled is not listed.
+3. **From and to**: source and new VM side by side, the network cards paired with the addresses the new
+   VM reported, the disks, and the ids for a CMDB.
+4. **What was checked**, under three questions: is the copy complete, was it safe to start, did the new
+   system come up. This is the part to read with the owner of the machine.
+5. **The cutover step by step** (times from the stored steps), **what hcimig changed** on the source and
+   in the copied system and whether it is still there, the options chosen and what happened, every copy,
+   and the first and last 15 lines of the record.
+6. Two lines to sign: the team that ran the migration, and the owner of the machine.
+
+A report of several machines starts with the part to sign, the same at any size (one or two A4
+pages): how many machines are checked, not checked yet, need a look or are not finished; what needs a
+person, by kind, with the machines' names; the figures (the cutovers' first and last day when they ran
+on more than one); the four things left to do on the most machines, the others counted in one line.
+Then one line per machine, those that need a person first. After the list, only the machines that are
+not closed get a page of their own (at most 200; the rest are in the list and each has its own report),
+and that page is short: the verdict, what needs a person and what was checked. The figures, where from
+and to, cards, disks, changes, options, copies and the record are in the machine's own report.
+`hcimig ctl report --wave w-finance --full` gives every machine its whole page.
+
+A machine that a person took back to its source after the cutover (8.8) is not "migrated" in the report:
+its page says "Went back to the source", with what was done to the new VM and to the source as the record
+has it, and what the source still needs by hand where hcimig could not bring it back.
+Its statements say what the cutover did to the source and then what going back did, that the cutover
+started the new VM and going back powered it off (with both times), and what the check after the
+cutover had found when the person went back.
+
+Lines that are easy to misread:
+
+- **The source's addresses were free on the new network: "Done, not checked", "rests on the source's
+  word"**: the look before the start found only the source itself answering, and this cutover took the
+  source off the network after it. Nothing looked again once it was off, so that the addresses were free
+  when the new VM started is the source's word, not a look.
+- **"waited 2 min for a person, not counted"** beside the cutover's time: the cutover stopped for a person
+  (an address that answered, a hook); that wait is shown and is not part of the cutover's duration.
+- **"Not copied, as chosen"** in the disks: a disk of the source left out under "Disks to copy". The
+  hand-off record names it too (`disks_left_out`). **"Not copied: added to the source after this machine was
+  set up"**: a disk a copy found added since, which nobody chose to leave out (`added_later` in the hand-off
+  record). After the cutover both lists are the disks as they were when the final copy started (since
+  2026-12-11, after release 141; before, a disk removed from the source later vanished from them).
+- **"Needs a person"** for a machine that is not cut over: the list of machines counts it as a problem
+  (its source or its new VM does not report, for example); it does not move on by itself.
+- **"powered off on its platform (as last listed); not cut over"**: the source VM was off when its
+  platform last listed it.
+- **Roles: "nothing found that decides how it is migrated (looked at)"**: the machine was looked at and is
+  none of the kinds that change how it is migrated; an empty line means it was not looked at.
+
+The verdict of a machine in the report is the one its page and `hcimig ctl job` show (8.7a).
+
+The CSV for a spreadsheet has the same judgement in its last column, `result`: `checked`,
+`not-checked-yet` or `needs-a-look` for a machine that is cut over, `went-back` for one that a person took
+back to its source, and its state for any other.
+
+What the report cannot do:
+
+- It does not test applications. The last line of every machine says so, and the application team
+  confirms.
+- Lines taken from the record are printed as the manager wrote them, in English, also in the Thai report.
+- Some lines rest on the stored steps of the cutover (the look for the source's address, the hooks, the
+  source's free space, whether the source went off before the final copy). When those steps are no longer
+  kept, as for a machine archived long ago, the line says so and is "Not checked", never "Checked".
+- It is a record of what hcimig did and saw, not a guarantee by any vendor. hcimig is a community tool,
+  not a Sangfor product; the report says that at its foot.
 
 ## 9. Upgrading the manager and the collectors
 
@@ -1159,7 +2035,16 @@ Nothing to do at the update. What changes:
   `%ProgramData%\hcimig\node.json`, readable by root / SYSTEM and Administrators only; the install code
   is never written. `--foreground` runs it in the terminal only, as before.
 - **Removing it**: `hcimig agent --uninstall` on the machine (or the removal after the cutover) removes
-  the service, the identity file and the program. The copy on the new VM loses them too.
+  the service, the identity file and the program. The copy on the new VM loses them too. Both take
+  hcimig's log spools wherever the agent or its install run kept them: under the cache folder of the
+  account that ran it (`$XDG_CACHE_HOME/hcimig`, `~/.cache/hcimig`, also root's and, after `sudo`, the
+  user's) and under the temporary folder (`$TMPDIR/hcimig`, `/tmp/hcimig`, `/var/tmp/hcimig`; the
+  service, which runs without a home, writes there), then those folders when they are empty. Only
+  folders named `hcimig`, only `log-spool-*` in them, and in those only the files a spool consists of; a
+  folder with anything else in it is kept and listed as LEFT with what is in it. A removal by hand stops
+  the service first, so that its last lines do not make its spool again. The last line says the result
+  with the numbers: `result: removed (9 removed, nothing of hcimig's left)`, or `result: partial (…, 1
+  LEFT: see the LEFT lines for why)`.
 - **The Hyper-V host agent is a service too (2026-12-07).** Run on the lab on one host (Windows
   Server 2022): install, a restart of the host, a killed service, removal. The command under *Add a machine → Hyper-V VM*, run in PowerShell as
   Administrator, enrols the host, puts the program at `%ProgramFiles%\hcimig\hcimig.exe`, keeps the
@@ -1331,8 +2216,17 @@ failures are often its consequences.
 **Times and time zones**
 
 - Each place says its zone: the job's short log and details ("trying again at 23:15 UTC+07:00") use
-  the zone in *Settings* (UTC without one); `hcimig ctl job` and `ctl trail` print in the zone of the
-  computer they run on and say so in their first line; the console uses the browser's zone.
+  the zone in *Settings* (UTC without one); `hcimig ctl job`, `ctl trail` and `ctl app-group show`
+  print in the zone of the computer they run on, also the times inside the manager's lines ("paused
+  since 04:07 ICT (UTC+07:00)"), and say so in their first line; a report writes every time, also
+  those inside the record's lines, in its own zone; the console uses the browser's zone.
+- One rule since the build after release 142: what the manager stores (record lines, check rows,
+  decisions, the trail) keeps its times in UTC or as an offset from it, as a record; every view
+  (`ctl job`, `ctl wait`, `ctl trail`, `ctl app-group show`, the reports in English and Thai, the
+  console's pages) writes them in its viewer's zone, in every form the manager writes: "00:04 UTC",
+  "00:04:05.7 UTC", "2026-12-11 00:04 UTC", "2026-12-11 00:04:05Z", "2026-12-11T00:04:05Z",
+  "07:04 UTC+07:00". Words quoted from a guest or a platform ("…") and a machine's own error text are
+  left as they were written.
 - The manager's clock is the reference. Each machine measures how far its clock is from the manager's
   and reports it: the machine's page shows *Clock: 3 min behind the manager* when it is 2 seconds or
   more off (API: `clock_off_ms` on the node, positive when it is behind).
@@ -1495,6 +2389,78 @@ side to see which operating systems go through end to end and where the others s
   a stop cuts the copy's connection first, waits up to 10 s for the copy to end, and only then removes
   the snapshot or checkpoint ("this program was told to stop while the copy ran").
 
+**A Windows machine's copy warns about its shadow copies**
+
+- You see, on a copy of a Windows machine with the agent (step `source.vss`): "one shadow copy set ...
+  WITHOUT the applications' writers", or "a shadow copy per volume ... SECONDS APART", or a set "with the
+  applications' writers" that names writers which "did NOT do their part". On a final copy the job
+  repeats it as a warning.
+- Why: the agent asks Windows for one set of all volumes with every application's VSS writer. When a
+  writer fails or the set cannot be made, the copy steps down and says which step it took and why
+  (the reason is Windows' own: a writer in a failed state, another backup running at that moment, a
+  volume without room for shadow copies, a 32-bit agent on 64-bit Windows).
+- What to do: on the source, `vssadmin list writers` shows each writer's state and last error; a writer
+  in a failed state usually needs its service restarted. Run a copy again and read the step. For a
+  final copy that must be complete whatever the writers do, name the services to stop before it
+  (section 8.3), or shut the source down at the cutover. A copy without writers is as after a power
+  cut at one moment: a database recovers from it at its first start, as it would after one.
+- "no set is tried until hcimig is updated": the agent ended twice in the middle of asking Windows
+  for a set. Copies go on with a shadow copy per volume. Please send the diagnostics bundle;
+  deleting `%ProgramData%\hcimig\shadowset-try.txt` on the source allows a new try.
+- "the change record … missed N block(s) … a shadow copy with application writers changes blocks
+  hcimig's change record cannot see": a writer (a database built on ESENT) finished its own recovery
+  inside the shadow copy, where no record of the disk's writes can see it. hcimig reads the files it
+  knows to be rewritten so at every copy (NTFS metadata, Active Directory, DFS Replication, Certificate
+  Services, DHCP server: `docs/changes.md` section 2.3); the warning names the files of the blocks that
+  were missed (NTFS's own files such as `$LogFile` first; "outside every volume read from a shadow
+  copy" for a block past the partitions). Every later copy of this machine compares everything, so its
+  data is right; only the cutover takes longer. Please send the diagnostics bundle so that the files can
+  be added.
+- "The writers at the end of the copy: … waiting for the end of the backup": after each copy the
+  writers that took part show "[5] Waiting for completion" in `vssadmin list writers` until the next
+  backup session on the machine. That is the price of not reporting the copy to them as a completed
+  backup (so that Active Directory does not take it for its own backup). A backup monitor that flags such writers flags them after a migration copy.
+- "its program ended during the copy: its data was not closed for it": a writer's program (for example
+  `sqlwriter.exe`) ended while the set was made; the copy treats that application's data as after a
+  power cut, and tries the set once more first. "could not be confirmed": hcimig could not ask the
+  writers again after the snapshot; the copy went on as the set's session reported them.
+- "read while Windows was running, without a shadow copy: D: (why)": no shadow copy could be made or
+  opened for that volume (the Volume Shadow Copy service is stopped or refuses, the volume has no room
+  for one), or a volume of several pieces could not be laid onto its disks, or (from release 142) the
+  volume is neither NTFS nor ReFS (FAT32, exFAT): hcimig makes shadow copies of NTFS and ReFS volumes
+  only. Such a volume is read in full at every copy. A volume without a drive letter (the EFI system
+  partition) is said in one quiet line and holds nothing. The volume was read while
+  Windows wrote to it: what was being written at that time may not fit together on the new VM. The
+  record, the cutover dialog and the report name the volume and the reason (an agent from 2026-12-11
+  on; an older one only writes its own WARNING line).
+  - When the last ordinary copy read a volume that way, a cutover (also a planned one) is refused with
+    that reason. Put the cause right (`vssadmin list shadowstorage`, the service, free space) and make
+    another copy; or migrate the machine powered off from the boot image (hcimig cannot shut a source
+    with the agent down before its final copy, because the agent reads it from inside); or confirm
+    that you want to go on as it is: tick the line in the Cut over dialog, or
+    `hcimig ctl accept-live <job> yes` (`no` takes it back). Your name and the time are recorded with
+    the machine and in the report; a later copy that reads other volumes live asks again.
+  - When only the final copy read a volume that way, the cutover goes on: the warning names the
+    volume, and the check after the cutover says "needs a look" until a person has checked the
+    applications that keep data there.
+
+**A cutover failed with "the service ... could not be stopped"**
+
+- You see: the final copy of a Windows machine failed at `source.services`, naming a service, with
+  "The final copy is not made, and nothing was switched. Started again: ...".
+- Why: a service named under "Services to stop before the final copy" did not stop in time (all of
+  them together have 15 minutes), or the source has no service of that name. Nothing was copied in
+  that try, and what had been stopped runs again.
+- What to do: look at the service on the source (`sc query <name>`, its own log). Correct the name, or
+  take it off the list, in the cutover dialog; then cut over again.
+- "SERVICES MAY STILL BE STOPPED ON THE SOURCE": the cutover did not happen and the source's agent is
+  not reporting, so hcimig cannot start them. It does as soon as the agent reports; the line gives
+  the `net start` commands for doing it by hand.
+- "THE CHOSEN SERVICES WERE NOT STOPPED, as far as hcimig knows": the source ended its final copy
+  without saying that it stopped them: its hcimig is older than this setting and does not know the
+  order. Update hcimig on the source (section 9.4) and cut over again, or check the applications on
+  the new VM before it takes over.
+
 **Lines on a new VM that look like errors but are not**
 
 - "connection test from ..." and "a connection closed without being used" (debug): the manager or a
@@ -1563,6 +2529,22 @@ side to see which operating systems go through end to end and where the others s
   the record with the time they were written.
 - What to do: wait. If all tries fail, check the link and start the copy again.
 
+**A machine waits for free space on its source datastore**
+
+- You see: "waits: its source datastore is short of free space — trying again at 02:15 (2 of 6). ...
+  datastore "ds-prod-01" has 30.0 GiB free of 1000.0 GiB; hcimig keeps 50.0 GiB free on it (5 % of it,
+  at least 10 GiB) ...". In the trail: step `source.space`, failed, with `store`, `free`, `capacity`,
+  `floor` and, for a copy that was ended on the forecast, `lost_per_min`.
+- Why: the copy of a running VM takes a snapshot (Hyper-V: a checkpoint) that grows on that datastore.
+  hcimig takes none, and gives up the one it holds, before the datastore is full (section 2.2).
+- What to do: nothing at first; it is tried again by itself for most of a day (15 min, 30 min, 1 h, 2 h,
+  4 h, 8 h). If it keeps waiting, free space on that datastore (old snapshots of other machines are the
+  usual cause), move the VM to a datastore with room, or lower the floor in *Settings > Copying and
+  cutover > Ceilings for large sites*. **Copy now** tries at once. A cutover that ended this way did
+  not happen: cut over again when there is room.
+- If the step has `numbers_may_be_old`: the account of the connection may not refresh a datastore's
+  numbers; vCenter's own are up to half an hour old.
+
 **A copy ended because its reader went away**
 
 - You see: "the reader was restarted while the pass ran (it enrolled again from ...)", or "the copy
@@ -1588,8 +2570,65 @@ side to see which operating systems go through end to end and where the others s
   account out, and tries it once every 15 minutes. If the platform takes it again (an identity source that
   was away), the box goes away by itself. Copies already made are kept.
 - What to do: press **Sign in again** on the box and enter the new password, under the same name. Machines
-  go on from where they were. A collector at a VMware site and a reader that is already running keep the
-  sign-in they were given; the new one is used for everything the manager starts from then on.
+  go on from where they were. A reader that is already running keeps the sign-in it was given until it
+  starts again; the new one is sent to a collector's readers at once and is used for everything the manager
+  starts from then on.
+- A collector's readers: when the platform refuses their sign-in, the collector holds every reader of that
+  connection for 15 minutes and then lets one try once, and the connection's card shows the same box. The
+  readers say "the platform refused the sign-in of connection <name>: this VM is not read". After
+  **Sign in again** they start with the new sign-in by themselves.
+
+**A VM read through a Hyper-V host or a collector whose reader is not reporting in**
+
+- You see, for a VM whose host or collector reports in: "the reader of <VM> is started on the Hyper-V host
+  "<host>" again" (or "... on the collector "<name>" again") in the machine's record, when it is set up,
+  when a copy is asked for, or when a batch finds it already added (the batch lists it with that line). A
+  copy asked for then waits: "... : the copy starts when it reports in", and starts by itself once the
+  reader reports in (usually within a minute). If it does not within 15 minutes the machine says so;
+  look at hcimig on that host or collector, then copy again.
+- You see, when the host or collector does not report in either: "the reader of this VM runs on the
+  Hyper-V host "<host>", which is not reporting in: start hcimig there", as a warning when the machine is
+  set up (its new VM can be made all the same, and nothing is copied to it until the reader reports in) and as
+  the answer to a copy. Nothing is to be started on the source: start the host agent service (or the
+  collector VM) again.
+
+**A copy is refused: "the source's disks are not the ones the earlier copies read"**
+
+- You see: the copy fails at once with that sentence, what is gone or new, and the two lists of disks
+  (earlier and now). Nothing was copied, and the copy's snapshot (Hyper-V: checkpoint) is already
+  removed. The job waits with this reason: it is not tried again as after a lost connection. The next
+  scheduled copy, or **Copy now**, tries again and goes through once the disks are as before. A reader
+  through the platform sends the VM's description at once after the refusal and at each of its looks
+  (every 5 minutes) until the next copy; once the disks are as before, the job says "copy again: the
+  disks fit now", also when the disk was added and removed again between two looks.
+- Why: a disk was removed from the source, or added to it, after the first good copy (for a VMware VM also:
+  another disk took a removed one's place; for a Hyper-V VM also: another disk at the same controller place,
+  "another disk in the same place: Hard disk SCSI 0:1 was disk id ..., is disk id ... now", known by the disk
+  identifier of its base VHDX, which stays when the file is moved, else by the base file's path; for a
+  Nutanix VM: another vmdisk in the same place). A storage migration that moves a VHD (not VHDX) file to
+  another path is refused the same way: there the path is all Hyper-V gives. Each disk goes to its place on the new VM by its position, so
+  a copy now would write one disk over another's copy and leave an old copy on the new VM.
+- What to do: if the change was a mistake, put the disk back as it was and copy again. If it is meant,
+  remove this migration and add the machine again, so that the new VM is made for the disks the source has
+  now. The same sentence with "do not cut over from it" means an older agent or boot image made the copy
+  and already wrote to the new VM: update it, and remove and add the machine.
+- "this migration copies the disks ..., but the source no longer has ...": the same for a machine added
+  with only some of its disks ("Disks to copy"), when one of the chosen disks is gone.
+- A disk added to such a machine later is not copied and does not stop the copies: the job's record says
+  once "the source has Hard disk 3 (2.0 GiB), added since this migration was set up: it is not copied"
+  (step `source.disks-left`), and its "Disks to copy" line names every disk left out. To copy it too,
+  remove the migration and add the machine again with that disk chosen.
+  A disk left out that is removed from the source is said once ("... which this migration does not copy,
+  is no longer on the source"); a disk added later under the same name (VMware gives a new disk the free
+  number) is said as added since, not taken for the one left out before. On a migration set up before
+  release 142, a disk a copy found added later is marked so from that record line (it was shown as
+  left out by choice).
+- A disk the source loses before the first good copy keeps its disk on the new VM (made at set-up), and no
+  copy writes it. The first good copy says so once ("the new VM has 1 disk(s) that no copy writes (1.0
+  GiB) ...", step `destination.disks`) and the report lists it as "Disk on the new VM only". hcimig deletes
+  nothing: remove it on the platform if it is not wanted.
+- Setting a machine up with a disk name it does not have is refused with the names asked for and those
+  the source has ("asked for "Hard disk 9"; the source has "Hard disk 1" (60.0 GiB), ...").
 
 **Adding a connection fails with a name**
 
@@ -1670,7 +2709,9 @@ export HCIMIG_MANAGER='https://192.0.2.10:8443#sha256=<fingerprint>'
 | One cause | `hcimig ctl machines --cause connection-locked:vc-north` |
 | A wave as CSV | `hcimig ctl machines --wave w-finance --csv -o w-finance.csv` |
 | Add a cluster | `hcimig ctl batch vc-north --cluster Cluster-A --wave w-finance --auto-start --key w-finance-a` |
-| Add from a list | `hcimig ctl batch vc-north --from vms.csv --destination hci-a` (a `ref` or `name` column) |
+| Add VMs named in a file | `hcimig ctl batch vc-north --from vms.csv --destination hci-a` (a `ref` or `name` column) |
+| Assess a list (2.4) | `hcimig ctl list import estate.xlsx`, `hcimig ctl list csv <list> -o plan.csv` |
+| Apply a planned list (2.4) | `hcimig ctl list preview <list> vc-north`, `hcimig ctl list apply <list> vc-north --yes` |
 | Start many | `hcimig ctl act start --wave w-finance --group to-start --yes` |
 | Pause, resume | `hcimig ctl act pause --wave w-payroll --yes` |
 | Plan cutovers | `hcimig ctl act plan-cutover --wave w-finance --arg "2026-12-12 22:00" --yes` |
@@ -1686,6 +2727,10 @@ export HCIMIG_MANAGER='https://192.0.2.10:8443#sha256=<fingerprint>'
 | Backup, restore | `hcimig ctl backup FILE`, `hcimig ctl restore FILE --yes` |
 | Take over | `hcimig ctl takeover <job> <manager-id> --yes` |
 | Report | `hcimig ctl report -o report.html` |
+| Hand-off files of a wave | `hcimig ctl report --csv --wave w-finance -o machines.csv`, `hcimig ctl report --cards --wave w-finance -o cards.csv` |
+
+| Who is told | `hcimig ctl notify`, `notify add-webhook --name "ops chat" --url-file FILE`, `notify test "ops chat"` |
+| Cutover hooks | `hcimig ctl hooks`, `hooks set before-start --url-file FILE --secret-file FILE`, `hooks test before-start` |
 
 Exit codes: 0 ok, 1 error, 3 timed out, 4 job failed (or a check is blocked), 5 something was refused
 in `act` or `batch`.

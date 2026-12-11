@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/spaceguard"
 	"hcimig/internal/transfer"
 )
 
@@ -53,6 +54,13 @@ type Options struct {
 	// delta takes time).
 	TaskTimeout time.Duration
 	Logf        func(format string, args ...interface{})
+	// Space: the free space kept on the datastores the snapshot grows on
+	// (internal/spaceguard). Set: no snapshot is taken while one of them
+	// is under the floor (a *spaceguard.LowError), and Session.Space reads
+	// them while the snapshot is held. nil: nothing is looked at.
+	Space *spaceguard.Config
+	// Final: this is the final copy of a cutover (the refusal's advice).
+	Final bool
 }
 
 // Session is an opened VM: disks ready to read and, for a running VM, the
@@ -73,13 +81,25 @@ type Session struct {
 
 	closed    int32
 	closeOnce sync.Once
+	// done is closed when the session is closed: reads in flight end at
+	// once, without retrying against the snapshot being removed.
+	done chan struct{}
 	closeErr  error
 	// nfcs: disks open over NFC, closed before the snapshot goes.
 	nfcs []*nfcDisk
+	// info: the VM as Open read it; space, spaceBefore: the free space of
+	// the datastores its snapshot grows on (space.go).
+	info        *vmInfo
+	space       spaceState
+	spaceBefore []spaceguard.Store
 }
 
 // Snapshot is the managed object id of the session snapshot ("" for a cold
 // read of a powered-off VM).
+// cbtMinHW: changed-block tracking exists from virtual hardware version 7
+// (ESX 4.0) on.
+const cbtMinHW = 7
+
 func (s *Session) Snapshot() string { return s.snap.Value }
 
 // SnapshotName is the name of the session snapshot ("" if none).
@@ -105,6 +125,9 @@ func (s *Session) prefix() string {
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
 		atomic.StoreInt32(&s.closed, 1)
+		if s.done != nil {
+			close(s.done)
+		}
 		for _, n := range s.nfcs {
 			n.close()
 		}
@@ -199,7 +222,7 @@ func (c *Client) Open(vm string, o Options) (*Session, error) {
 	if logf == nil {
 		logf = c.logf
 	}
-	s := &Session{c: c, vm: vmRef(vm), timeout: o.TaskTimeout, logf: logf, owner: o.Owner, ownerName: o.OwnerName}
+	s := &Session{c: c, vm: vmRef(vm), timeout: o.TaskTimeout, logf: logf, owner: o.Owner, ownerName: o.OwnerName, done: make(chan struct{})}
 	ok := false
 	defer func() {
 		if !ok {
@@ -275,7 +298,13 @@ func (c *Client) Open(vm string, o Options) (*Session, error) {
 
 	m, vdisks := v.machine()
 	m.Notes = nil
-	if o.EnableCBT && !v.CBT && !v.Template {
+	if o.EnableCBT && !v.CBT && !v.Template && v.HW > 0 && v.HW < cbtMinHW {
+		// Said before anything is tried: VMware refuses the setting on such
+		// a VM, and the refusal alone ("could not enable ...") does not say
+		// why or what it costs.
+		m.Notes = append(m.Notes, fmt.Sprintf("this VM's virtual hardware is version %d: VMware keeps its record of changed blocks only from version %d on, "+
+			"so every copy compares the whole disks and sends what differs (it takes longer, nothing is lost). Nothing was changed on the VM", v.HW, cbtMinHW))
+	} else if o.EnableCBT && !v.CBT && !v.Template {
 		logf("vmware: enabling changed-block tracking on %q", v.Name)
 		if _, err := c.runTask("ReconfigVM_Task", s.vm.xml("_this")+"<spec>"+tag("changeTrackingEnabled", "true")+"</spec>",
 			"enabling changed-block tracking", o.TaskTimeout); err != nil {
@@ -337,6 +366,23 @@ func (c *Client) Open(vm string, o Options) (*Session, error) {
 		} else if !strings.HasPrefix(s.snapName, SnapshotPrefix) {
 			s.snapName = s.prefix() + s.snapName
 		}
+		// The snapshot's delta grows on the datastores of the disks for as
+		// long as the copy runs: none is taken while one of them is short
+		// of free space (internal/spaceguard). Leftovers of an earlier run
+		// were removed above, so what they held is free again.
+		if o.Space != nil {
+			sctx, scancel := ctxTimeout(2 * time.Minute)
+			stores, serr := c.storeSpace(sctx, v, &s.space)
+			scancel()
+			if serr != nil {
+				m.Notes = append(m.Notes, "the free space of the VM's datastores could not be read ("+serr.Error()+"): this copy runs without hcimig's look at it")
+			} else if low := spaceguard.CheckBefore(*o.Space, v.Name, stores); low != nil {
+				low.Final = o.Final
+				return nil, low
+			} else {
+				s.spaceBefore = stores
+			}
+		}
 		quiesce := o.Quiesce
 		if quiesce && v.Tools != "" && v.Tools != "guestToolsRunning" {
 			quiesce = false
@@ -350,7 +396,7 @@ func (c *Client) Open(vm string, o Options) (*Session, error) {
 			if cerr := s.Close(); cerr != nil {
 				return nil, cerr
 			}
-			s.closeOnce, s.closed, s.taken = sync.Once{}, 0, false
+			s.closeOnce, s.closed, s.taken, s.done = sync.Once{}, 0, false, make(chan struct{})
 			err = s.createSnapshot(false)
 		}
 		if err != nil {
@@ -442,6 +488,7 @@ func (c *Client) Open(vm string, o Options) (*Session, error) {
 		m.Notes = append(m.Notes, "changed-block tracking is on: used for what changes between copies; the whole disk is read at the first copy (VMware's list of unused areas is not used unless switched on in Settings)")
 	}
 	s.Machine = m
+	s.info = v
 	ok = true
 	return s, nil
 }
@@ -515,7 +562,7 @@ func (c *Client) openDisk(v *vmInfo, d vdisk, info inventory.Disk) (*Disk, error
 	running := v.Power != "poweredOff"
 	var err1 error
 	if !(running && c.nfcFirst()) {
-		err1 = c.getRange(dd.url, 0, buf, d.Capacity)
+		err1 = c.getRange(dd.url, 0, buf, d.Capacity, nil)
 		if err1 == nil {
 			return dd, nil
 		}

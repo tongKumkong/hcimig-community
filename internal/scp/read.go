@@ -543,6 +543,7 @@ type Server struct {
 	Disks       []Disk
 	Cards       []Card
 	CDs         []CD
+	TagIDs      []string // the VM's tags, by id (tags.go)
 	// ToolsInstalled: vtool_installed is 1. The same flag HCI shows as
 	// "vmTools: Running"; ToolsKnown when the record has the field.
 	ToolsInstalled, ToolsKnown bool
@@ -669,6 +670,10 @@ type serverRow struct {
 		SizeMB num `json:"size_mb"`
 		Tag    str `json:"storage_tag_id"`
 	} `json:"disks"`
+	// Tags: the VM's tags, by id (tags.go; from the document only).
+	Tags []struct {
+		ID str `json:"id"`
+	} `json:"tags"`
 	Networks []struct {
 		VIFID       str `json:"vif_id"`
 		Connect     num `json:"connect"`
@@ -716,6 +721,11 @@ func (r serverRow) server() Server {
 	}
 	for _, d := range r.Disks {
 		s.Disks = append(s.Disks, Disk{ID: string(d.ID), SizeMB: d.SizeMB.Int64(), StorageTagID: string(d.Tag)})
+	}
+	for _, t := range r.Tags {
+		if t.ID != "" {
+			s.TagIDs = append(s.TagIDs, string(t.ID))
+		}
 	}
 	for i, n := range r.Networks {
 		cd := Card{VIFID: string(n.VIFID), Connected: n.Connect != 0, Model: string(n.Model), MAC: string(n.MAC),

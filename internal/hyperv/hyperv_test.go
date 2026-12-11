@@ -21,19 +21,21 @@ import (
 // documented to (Checkpoint-VM gives each disk a new .avhdx whose parent is
 // the old file; Remove-VMSnapshot merges it back after a while).
 type fakeHV struct {
-	mu          sync.Mutex
-	t           *testing.T
-	vm          map[string]interface{} // inventory fields other than disks/checkpoints
-	state       string
-	drives      []map[string]interface{}
-	checkpoints []map[string]interface{}
-	ops         []string
-	removed     []string
-	mergePolls  int // status calls before a removed checkpoint is merged
-	pending     map[string]int
-	parentOf    map[string]string
-	nextID      int
-	fail        map[string]error
+	mu             sync.Mutex
+	reconnects     []string // the reconnect scripts, as sent
+	reconnectFails string   // one adapter the reconnect could not connect
+	t              *testing.T
+	vm             map[string]interface{} // inventory fields other than disks/checkpoints
+	state          string
+	drives         []map[string]interface{}
+	checkpoints    []map[string]interface{}
+	ops            []string
+	removed        []string
+	mergePolls     int // status calls before a removed checkpoint is merged
+	pending        map[string]int
+	parentOf       map[string]string
+	nextID         int
+	fail           map[string]error
 	// leftover: a differencing file a failed merge left (file -> its
 	// parent). The next checkpoint makes Hyper-V merge it, so the new
 	// file's parent is the parent. staleCP: for so many more answers the
@@ -44,6 +46,8 @@ type fakeHV struct {
 	cpWarnings  []string
 	listRaw     string // answer for "list" (raw)
 	staleDrives []interface{}
+	// merged: differencing files Hyper-V merged away (not on the host).
+	merged map[string]bool
 }
 
 const vmID = "6f1c2a1e-0d6b-4d1e-9a51-1f2e3d4c5b6a"
@@ -80,6 +84,7 @@ var (
 	reSnapName = regexp.MustCompile(`-SnapshotName '([^']+)'`)
 	reCpID     = regexp.MustCompile(`\[string\]\$_\.Id -eq '([0-9a-f-]+)'`)
 	reVMID     = regexp.MustCompile(`Get-VM -Id '([0-9a-f-]+)'`)
+	reFilesP   = regexp.MustCompile(`\$p = @\(([^)]*)\)`)
 )
 
 func (f *fakeHV) Run(ctx context.Context, op, script string) ([]byte, error) {
@@ -188,6 +193,16 @@ func (f *fakeHV) Run(ctx context.Context, op, script string) ([]byte, error) {
 			status = "Merging disks (40%)"
 		}
 		out = map[string]interface{}{"state": f.state, "status": status, "drives": f.drives, "checkpoints": f.checkpoints}
+	case "files-exist":
+		var ex []string
+		for _, q := range strings.Split(reFilesP.FindStringSubmatch(script)[1], ",") {
+			if f.merged[strings.Trim(q, "'")] {
+				ex = append(ex, "no")
+			} else {
+				ex = append(ex, "yes")
+			}
+		}
+		out = map[string]interface{}{"exists": ex}
 	case "shutdown":
 		f.state = "Off"
 		out = map[string]interface{}{"state": "Off"}
@@ -198,7 +213,14 @@ func (f *fakeHV) Run(ctx context.Context, op, script string) ([]byte, error) {
 		out = map[string]interface{}{"state": f.state}
 	case "disconnect":
 		// One adapter: ConvertTo-Json gives the list of one as a list (@()).
-		out = map[string]interface{}{"noted": true, "was": []map[string]string{{"name": "Network Adapter", "switch": "Prod vSwitch", "mac": "00155D010203", "vlan": "120"}}}
+		out = map[string]interface{}{"noted": true, "was": []map[string]string{{"id": `Microsoft:` + vmID + `\A1B2`, "name": "Network Adapter", "switch": "Prod vSwitch", "mac": "00155D010203", "vlan": "120"}}}
+	case "reconnect":
+		f.reconnects = append(f.reconnects, script)
+		if f.reconnectFails != "" {
+			out = map[string]interface{}{"done": []string{}, "failed": []string{f.reconnectFails}, "noted": false}
+		} else {
+			out = map[string]interface{}{"done": []string{`Network Adapter on virtual switch "Prod vSwitch"`}, "failed": []string{}, "noted": true}
+		}
 	default:
 		return nil, fmt.Errorf("fake: unknown op %q", op)
 	}
@@ -227,6 +249,32 @@ type opener struct {
 	opened []string
 	disks  []*memDisk
 	fail   error
+	// system: "windows" or "linux" puts one partition with an NTFS or an
+	// ext4 file system on each disk (what ProbeSystem looks at).
+	system string
+}
+
+// withSystem writes an MBR with one partition at sector 64 and the start
+// of the file system of system there.
+func withSystem(b []byte, system string) {
+	const at = 64 * 512
+	if system == "" || len(b) < at+2048 {
+		return
+	}
+	for i := range b[:at+2048] {
+		b[i] = 0
+	}
+	e := b[446:]
+	e[4] = 0x83
+	if system == "windows" {
+		e[4] = 0x07
+		copy(b[at+3:], "NTFS    ")
+	} else {
+		b[at+1024+56], b[at+1024+57] = 0x53, 0xef
+	}
+	e[8] = 64
+	e[12] = 0xff
+	b[510], b[511] = 0x55, 0xaa
 }
 
 func (o *opener) open(p string) (VirtualDisk, error) {
@@ -245,6 +293,7 @@ func (o *opener) open(p string) (VirtualDisk, error) {
 	}
 	b := make([]byte, size)
 	copy(b, p)
+	withSystem(b, o.system)
 	d := &memDisk{Reader: bytes.NewReader(b), path: p}
 	o.disks = append(o.disks, d)
 	return d, nil
@@ -277,6 +326,32 @@ func TestInventoryGeneration1(t *testing.T) {
 	}
 	if f.opList() != "inventory" {
 		t.Fatalf("inventory ran %s", f.opList())
+	}
+}
+
+// The VM's virtual TPM (Get-VMSecurity): 2.0 when on, none when off or for
+// generation 1, not known when the host could not say.
+func TestInventoryTPM(t *testing.T) {
+	for _, c := range []struct {
+		gen  int
+		tpm  interface{}
+		want string
+	}{{2, "on", "2.0"}, {2, "off", "none"}, {2, "", ""}, {2, nil, ""}, {1, "", "none"}} {
+		f := newFake(t, c.gen, "Off")
+		if c.tpm != nil {
+			f.vm["tpm"] = c.tpm
+		}
+		cl, _ := client(f, &opener{})
+		m, err := cl.Inventory(context.Background(), vmID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.TPM != c.want {
+			t.Errorf("generation %d, tpm %v: %q, want %q", c.gen, c.tpm, m.TPM, c.want)
+		}
+	}
+	if s := scriptInventory(vmID); !strings.Contains(s, "Get-VMSecurity -VM $vm -ErrorAction Stop") || !strings.Contains(s, "tpm=$tpm") {
+		t.Fatalf("the inventory script does not ask for the TPM:\n%s", s)
 	}
 }
 
@@ -607,6 +682,45 @@ func TestFindAndScripts(t *testing.T) {
 	if err != nil || !noted || len(was) != 1 || was[0].String() != `Network Adapter was on virtual switch "Prod vSwitch" VLAN 120` {
 		t.Fatalf("%v %v %v", was, noted, err)
 	}
+	// The way back when the cutover did not happen: only the adapters the
+	// disconnect named, each found by its own id, to the switch it was on;
+	// an adapter that is on a switch again is left alone; nothing but
+	// adapters and the notes line is touched. Names go in quoted.
+	if was[0].ID == "" {
+		t.Fatalf("the disconnect does not name the adapter's id: %+v", was[0])
+	}
+	odd := append([]WasConnected{}, was...)
+	odd = append(odd, WasConnected{ID: "x", Name: "n", Switch: "it's; odd"}, WasConnected{Name: "no id", Switch: "s"}, WasConnected{ID: "y", Name: "no switch"})
+	done, err := c.ReconnectNICs(context.Background(), vmID, odd)
+	if err != nil || len(done) != 1 || len(f.reconnects) != 1 {
+		t.Fatalf("reconnect: %v %v, %d call(s)", done, err, len(f.reconnects))
+	}
+	rs := f.reconnects[0]
+	if !strings.Contains(rs, `sw='Prod vSwitch'`) || !strings.Contains(rs, `sw='it''s; odd'`) || strings.Contains(rs, "no id") || strings.Contains(rs, "no switch") ||
+		!strings.Contains(rs, "if($n.SwitchName){ continue }") || strings.Contains(rs, "Remove-") {
+		t.Fatalf("reconnect script:\n%s", rs)
+	}
+	// Connected, disconnected and connected again: the first connect after a
+	// checkpoint taken with the adapter off its switch does not always reach
+	// the guest (lab, 2026-12-10).
+	first, off, last := strings.Index(rs, "Connect-VMNetworkAdapter -VMNetworkAdapter $n"), strings.Index(rs, "Disconnect-VMNetworkAdapter -VMNetworkAdapter $n"), strings.LastIndex(rs, "Connect-VMNetworkAdapter -VMNetworkAdapter $n -SwitchName")
+	if first < 0 || !(first < off && off < last) || strings.Count(rs, "Disconnect-VMNetworkAdapter") != 1 {
+		t.Fatalf("the reconnect must connect, disconnect and connect again:\n%s", rs)
+	}
+	if strings.Count(rs, "{") != strings.Count(rs, "}") || strings.Count(rs, "(") != strings.Count(rs, ")") || !strings.Contains(rs, "Out-Json") {
+		t.Fatalf("unbalanced reconnect script:\n%s", rs)
+	}
+	if got := strings.Join(cmdletsOf(rs), ","); !strings.Contains(got, "Connect-VMNetworkAdapter") || strings.Contains(got, "Stop-VM") || strings.Contains(got, "Start-VM") {
+		t.Fatalf("cmdlets %s", got)
+	}
+	// Nothing to connect: Hyper-V is not asked. A failure names the adapter.
+	if done, err := c.ReconnectNICs(context.Background(), vmID, nil); err != nil || done != nil || len(f.reconnects) != 1 {
+		t.Fatalf("nothing to reconnect: %v %v, %d call(s)", done, err, len(f.reconnects))
+	}
+	f.reconnectFails = `Network Adapter to virtual switch "Prod vSwitch": the switch was not found`
+	if _, err := c.ReconnectNICs(context.Background(), vmID, was); err == nil || !strings.Contains(err.Error(), "not connected again") || !strings.Contains(err.Error(), "the switch was not found") {
+		t.Fatalf("a failed reconnect: %v", err)
+	}
 }
 
 // The pass after a merge that failed (the lab, 2026-12-07): the disk is on
@@ -657,5 +771,28 @@ func TestCheckpointDuringAMergeOfALeftoverFile(t *testing.T) {
 	c2, _ := client(f2, o2)
 	if _, err := c2.Open(context.Background(), vmID, Options{Job: "job8"}); err == nil || !strings.Contains(err.Error(), "not reading either") || len(o2.opened) != 0 {
 		t.Fatalf("err %v, opened %v", err, o2.opened)
+	}
+}
+
+// H3: each disk carries its identity: the disk identifier of the base VHDX
+// of its chain (it moves with the file), else that file's path.
+func TestDiskIdentity(t *testing.T) {
+	f := newFake(t, 2, "Running")
+	f.drives[0]["base"], f.drives[0]["base_id"] = `D:\VMs\erp-hv\data.vhdx`, "{6F1D2A3B-0000-4000-8000-00AABBCCDDEE}"
+	f.drives[1]["base"], f.drives[1]["base_id"] = `D:\VMs\erp-hv\data-boot.vhdx`, "00000000-0000-0000-0000-000000000000"
+	c, _ := client(f, &opener{})
+	m, err := c.Inventory(context.Background(), vmID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, d := range m.Disks {
+		got[d.Name] = d.Ident
+	}
+	if got["Hard disk SCSI 0:0"] != "disk id 6f1d2a3b-0000-4000-8000-00aabbccddee" || got["Hard disk SCSI 0:1"] != `file d:\vms\erp-hv\data-boot.vhdx` {
+		t.Fatalf("identities %v", got)
+	}
+	if !strings.Contains(drivesPS, "$h.base_id=[string]$b.DiskIdentifier") || !strings.Contains(drivesPS, "while($b.ParentPath -and $n -lt 64)") {
+		t.Fatalf("the script does not follow the chain to its base:\n%s", drivesPS)
 	}
 }

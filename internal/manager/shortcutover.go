@@ -75,7 +75,7 @@ func (m *Manager) shortCutover(n *Node, j *Job) *ShortCutover {
 		if j.recordMissOpen() {
 			s.Missed = j.RecordWrong.Missed
 		}
-		s.Why = fmt.Sprintf("the change record of %s missed %d block(s) on %s: repaired; short cutovers are off for this machine, every copy compares the whole disks", orWord(s.How, t.Kind), j.RecordWrong.Missed, j.RecordWrong.At.Format("2006-01-02"))
+		s.Why = fmt.Sprintf("the change record of %s missed %d block(s) on %s: repaired; short cutovers are off for this machine, every copy compares the whole disks%s", orWord(s.How, t.Kind), j.RecordWrong.Missed, j.RecordWrong.At.Format("2006-01-02"), writersMissWords(j.RecordWrong))
 		return s
 	case t.Mode == RecordOff:
 		s.Short = false
@@ -87,6 +87,13 @@ func (m *Manager) shortCutover(n *Node, j *Job) *ShortCutover {
 	if f := forecast(j); f != nil {
 		s.Reads = f.Reads
 		switch {
+		case f.Reads == "all" && j.RecordLost != nil:
+			// Not the source's tracking: the new VM lost its own record (the
+			// lab, 2026-12-11, said "VMware changed-block tracking was not
+			// available" after a reimage).
+			s.Why = recordLostWords(j) + ": the next copy compares the whole disks once while the source keeps running (a cutover started before that copy runs it first), and the cutovers after it are short again"
+		case f.Reads == "all" && m.attemptLeftNoRecord(j):
+			s.Why = attemptNoRecordWords + ": the next copy compares the whole disks once while the source keeps running (a cutover started before that copy runs it first), and the cutovers after it are short again"
 		case f.Reads == "all" && s.Short:
 			s.Short = false
 			s.Why = "the last copy left no record of what was written that the next one can use (" + s.How + " was not available to it; the copy's log says why): the final copy compares the whole disks. The next copy may restore it"
@@ -198,16 +205,33 @@ func (m *Manager) forecastFor(j *Job) *CutoverForecast {
 	if f == nil {
 		return nil
 	}
-	if s := m.shortCutover(m.Nodes[j.SourceNode], j); s != nil {
+	s := m.shortCutover(m.Nodes[j.SourceNode], j)
+	if s != nil {
 		f.Why, f.How = s.Why, s.How
 	}
 	t := m.recordTrust(j)
 	f.Record, f.RecordProven = t.Mode, t.Proven
 	if need, dur := m.compareFirst(j); need {
 		f.CompareFirst, f.CompareSeconds = true, dur.Seconds()
+		shortAfter := f.Reads != "all"
+		if (j.RecordLost != nil || m.attemptLeftNoRecord(j)) && f.Reads == "all" && s != nil && s.Short {
+			// The new VM lost its record: the compare first, with the
+			// source running, leaves one, and the final copy after it
+			// reads only what the source's tracking names (the record says
+			// so: "the cutovers after it are short again"). Its time is a
+			// short copy's, not the last compare's (the lab, release 144:
+			// "the cutover itself then takes about" the compare + 60 s).
+			f.Seconds, f.OverTarget, shortAfter = lastShortSeconds(j), false, true
+			setOverhead(f)
+		}
 		then := "there is no estimate yet for the cutover itself"
-		if f.Seconds > 0 {
+		switch {
+		case f.Seconds > 0 && shortAfter:
+			then = "the cutover itself then takes about " + roundMin(time.Duration(f.Seconds*float64(time.Second))) + ": its final copy reads only what is written during the compare"
+		case f.Seconds > 0:
 			then = "the cutover itself then takes about " + roundMin(time.Duration(f.Seconds*float64(time.Second)))
+		case shortAfter:
+			then += " (its final copy reads only what is written during the compare)"
 		}
 		f.Why = fmt.Sprintf(m.notTrustedWhy(j)+": hcimig compares the whole disk first, about %s, %s; %s",
 			roundMin(dur), m.srcMeanwhile(j), then)

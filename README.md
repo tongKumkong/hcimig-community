@@ -107,6 +107,9 @@ untested platform, use the agent inside the guest: it works on any platform.
 **Cutover**
 
 - One click, or **planned for a date and time**; waves and cutover windows for many machines.
+- **Application groups**: the machines of one service are cut over as one order: sources off in reverse
+  start order, no new VM started until every final copy is good, then the new VMs tier by tier; a failure
+  holds the group and asks (built and tested against test platforms, not yet run on a real service).
 - Final copy with the source quiesced: Linux filesystem freeze with an automatic thaw guard, Windows VSS
   shadow copies, quiesced VMware snapshots, Hyper-V production checkpoints.
 - **What happens to the source is your choice**: keep it running (default), disable its network cards
@@ -128,12 +131,17 @@ untested platform, use the agent inside the guest: it works on any platform.
 - **Sangfor guest tools (vmTools) installed by themselves** at the first start, Linux and Windows.
 - Software RAID (Linux md, Windows dynamic disks) arrives as plain disks by default; "as it is" on request.
 - Encrypted volumes (BitLocker, LUKS) are copied as they are and reported.
+- **Virtual TPM 2.0 on the new VM** when the source has a TPM (or on request): a new, empty TPM, so
+  suspend BitLocker on the source before the final copy.
 - Optional: keep the source's MAC addresses; keep the new VM on an IDE disk; leave the system unadapted.
 
 **Scale and operations**
 
 - Web console and one **manager** for thousands of machines; sizing table in the operations guide.
 - **Batch add** from a platform's VM list, a filter or a CSV file.
+- **Plan from the list you already have** (an RVTools export, a CSV): an assessment before any platform
+  is connected, then the same list matched to the VMs, previewed and applied in waves. Built from
+  public sample exports; not yet run against a real export or a real vCenter.
 - **Mapping rules** decide where each machine goes (destination, datastore, tenant, network), with a dry run.
 - **Waves** and cutover windows; one action on many machines, with what was refused and why.
 - **Limits that adapt**: how many copies run at once per source host, per datastore, per remote site
@@ -283,8 +291,8 @@ hcimig says plainly what has run on real systems and what is only built and test
 | VMware → Sangfor HCI | ESXi 6.5 and vCenter 6.7 to HCI 6.12: Ubuntu and Windows Server end to end, changed-block tracking, the collector | Distributed port groups, other vSphere versions |
 | Agents | Debian 12, Rocky Linux 9.6, CentOS 6.6; Windows Server 2019, 2022, Windows 7 | Windows Server 2008 R2 / 2012, RHEL and SLES themselves |
 | Old systems, switched off | Windows Server 2003 R2, CentOS 3.9 / 4.8 / 5.4 | Windows XP, other distributions of that age |
-| Hyper-V | One Windows Server 2022 host: running Windows Server 2022 guests (generation 2 with two disks, generation 1) migrated whole under steady writes, Linux guests of generation 1 and 2, the host service, change tracking, the source shut down before the final copy | Failover clusters and shared storage, other host versions, older Windows guests read this way |
-| Sangfor SCP | SCP 6.12: tenants, VPC subnets, fixed IP, hand-over, UEFI systems, a running SCP VM as a source | Other SCP versions, a second pool |
+| Hyper-V | One Windows Server 2022 host: running Windows Server 2022 guests (generation 2 with two disks, generation 1) migrated whole under steady writes, Linux guests of generation 1 and 2, the host service, change tracking, the source shut down or taken off the network before the final copy | Failover clusters and shared storage, other host versions, older Windows guests read this way |
+| Sangfor SCP | SCP 6.12: tenants, VPC subnets, fixed IP, hand-over, UEFI systems, a running SCP VM as a source, that source shut down or taken off the network before the final copy | Other SCP versions, a second pool |
 | Remote sites | Through a real address translation on a lab: agents, a Hyper-V host, a VMware collector, new VMs in tenant networks, two tenants as two customers, an outage in the middle of a copy | The internet itself, a proxy device, a VMware site the manager cannot reach |
 | Nutanix AHV | One cluster on AOS 7.3 through Prism Element: a running Windows Server 2022 VM (BIOS, one 200 GiB disk) migrated whole, read by a collector on the cluster, change tracking through a protection domain of hcimig's own | Linux guests, UEFI, several disks or storage containers, a VM that is already in a protection domain, other AOS versions |
 | Sangfor HCI as a powered-off source | – | Never run against a real system |

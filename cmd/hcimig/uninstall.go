@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -108,7 +109,10 @@ func (a *agentFlags) agentFiles(spool string) *inventory.AgentFiles {
 
 // ownFiles: files hcimig itself leaves in its folders that go with them
 // (the write-tracking test file and the marker of internal/wintrack).
-var ownFiles = map[string]bool{"write-tracking-test.bin": true, "kernel-logger-started": true, "loop.pid": true, "agent.pid": true}
+// Also the record of services stopped before a final copy (services.go)
+// and the record of tries to make a shadow copy set (source/shadowset.go).
+var ownFiles = map[string]bool{"write-tracking-test.bin": true, "kernel-logger-started": true, "loop.pid": true, "agent.pid": true,
+	"stopped-services.json": true, "shadowset-try.txt": true, "shadows.txt": true}
 
 // uniqDirs: each folder once (Windows: in any case).
 func uniqDirs(ds []string) []string {
@@ -166,6 +170,10 @@ type uninstaller struct {
 	files *inventory.AgentFiles
 	// extraSpools: spools of children it started (a Hyper-V host's readers).
 	extraSpools []string
+	// sweep: hcimig's folders on this machine wherever an agent or its
+	// installer may have kept spools (hcimigFoldersHere): their log spools
+	// go as well, and the folders when empty. Set by the agent's removals.
+	sweep []string
 	// closeSpool stops this process writing to its own spool first.
 	closeSpool func()
 	// removeProgram deletes the running executable (platform specific).
@@ -250,16 +258,41 @@ func (u *uninstaller) run() *manager.UninstallResult {
 		return res
 	}
 	sp := u.lt.Step(u.step, trace.F{"program": af.Program, "spool": af.Spool, "dirs": af.Dirs, "spools": u.extraSpools})
+	if runtime.GOOS == "windows" {
+		// Services stopped before the final copy stay stopped after a
+		// cutover; the record of them goes with hcimig's files, so it is
+		// said here once more, with the command.
+		if rec, err := (svcFile{svcRecordFile()}).load(); err == nil && rec != nil && len(rec.Stopped) > 0 {
+			sp.Set("services_left_stopped", rec.Stopped)
+			sp.Infof("the services hcimig stopped on this machine before the final copy stay stopped: %s. hcimig's record of them is removed with hcimig. To start them here: %s", strings.Join(rec.Stopped, ", "), netStart(rec.Stopped))
+		}
+	}
 	if u.closeSpool != nil {
 		u.closeSpool()
 	}
 	left := func(p, why string) { res.Left = append(res.Left, p+": "+why) }
+	if u.step == "cleanup.agent" {
+		// The service the install command left (service.go): only what
+		// has its exact name. First: a removal by hand stops the agent the
+		// service runs, and that agent writes its last lines ("interrupted,
+		// cleaning up") into its spool as it ends. Stopped after its spool
+		// was removed, it made the folder again (the lab, release 141:
+		// /tmp/hcimig/log-spool-* left after "result: removed").
+		rm, l := serviceRemover(u.byHand)
+		res.Removed = append(res.Removed, rm...)
+		res.Left = append(res.Left, l...)
+	}
 	spools := append([]string{}, u.extraSpools...)
 	if af.Spool != "" {
 		spools = append([]string{af.Spool}, spools...)
 	}
 	if u.step == "cleanup.host-agent" {
 		spools = append(spools, markedReaderSpools(af.Dirs)...) // its readers' spools, whoever started them
+	}
+	dirs := af.Dirs
+	if len(u.sweep) > 0 {
+		spools = append(spools, sweptSpools(u.sweep)...)
+		dirs = append(append([]string{}, dirs...), u.sweep...)
 	}
 	seen := map[string]bool{}
 	for _, d := range spools {
@@ -269,11 +302,6 @@ func (u *uninstaller) run() *manager.UninstallResult {
 		}
 	}
 	if u.step == "cleanup.agent" {
-		// The service the install command left (service.go): only what
-		// has its exact name.
-		rm, l := removeService(u.byHand)
-		res.Removed = append(res.Removed, rm...)
-		res.Left = append(res.Left, l...)
 		// Write tracking ends here: this process's own, and a kernel trace
 		// session that an agent ended by force left running (Windows). Its
 		// test file and marker are closed and deleted with it. Seen on the
@@ -302,7 +330,7 @@ func (u *uninstaller) run() *manager.UninstallResult {
 	} else {
 		u.removeProgramFile(af.Program, res, left)
 	}
-	for _, d := range uniqDirs(af.Dirs) {
+	for _, d := range uniqDirs(dirs) {
 		u.removeEmptyDir(d, res, left)
 	}
 	res.State = "removed"
@@ -625,7 +653,14 @@ func uninstallStandalone(a *agentFlags) {
 	// The node file names the manager (pinned): it is told what was
 	// removed and left. Read before the removal takes it away.
 	ns, _ := readNodeState(servicePaths().nodeFile)
-	u := &uninstaller{files: af, removeProgram: removeRunningProgram, lt: tl(), step: "cleanup.agent", byHand: true}
+	u := &uninstaller{files: af, removeProgram: removeRunningProgram, lt: tl(), step: "cleanup.agent", byHand: true, sweep: hcimigFoldersHere()}
+	if af.Spool == "" {
+		// Without --log-spool: the spools hcimig keeps in its own folders
+		// (log-spool-*, named by the agent's identity, which this command
+		// does not know). The lab, 2026-12-11: the service's spool stayed in
+		// /root/.cache/hcimig and the removal ended "partial" over it.
+		u.extraSpools = ownSpools(af.Dirs)
+	}
 	res := u.run()
 	printUninstall(res)
 	if ns != nil && strings.Contains(ns.Manager, "#sha256=") {
@@ -656,7 +691,114 @@ func printUninstall(res *manager.UninstallResult) {
 	if res.Detail != "" {
 		fmt.Println(res.Detail)
 	}
-	fmt.Println("result:", res.State)
+	fmt.Println(resultLine(res))
 }
 
+// resultLine: the last line of a removal, with what it did in numbers (the
+// lines above name each path, and each one left with why).
+func resultLine(res *manager.UninstallResult) string {
+	s := "result: " + res.State
+	if res.State == "refused" {
+		return s
+	}
+	s += fmt.Sprintf(" (%d removed", len(res.Removed))
+	if len(res.Left) == 0 {
+		return s + ", nothing of hcimig's left)"
+	}
+	return s + fmt.Sprintf(", %d LEFT: see the LEFT lines for why)", len(res.Left))
+}
+
+// serviceRemover is removeService (replaceable in tests).
+var serviceRemover = removeService
+
 var errBusy = errors.New("a copy is running; hcimig is removed after it has finished (ask again then)")
+
+// ownSpools lists the log spools (log-spool-*) in those of dirs that are
+// hcimig's own folders (named hcimig).
+func ownSpools(dirs []string) []string {
+	var out []string
+	for _, d := range uniqDirs(dirs) {
+		if !hcimigName(filepath.Base(d)) {
+			continue
+		}
+		ms, _ := filepath.Glob(filepath.Join(d, "log-spool-*"))
+		for _, m := range ms {
+			if st, err := os.Lstat(m); err == nil && st.IsDir() {
+				out = append(out, m)
+			}
+		}
+	}
+	return out
+}
+
+// Where an agent and its installer keep spools (the lab, release 141): the
+// spool lies under the user cache folder of whoever runs the program
+// ($XDG_CACHE_HOME, else ~/.cache), and under the temporary folder ($TMPDIR,
+// else /tmp) when there is none. The service (systemd starts it without a
+// home) writes to /tmp/hcimig, the install run (root in a shell) to
+// /root/.cache/hcimig, an install by sudo maybe to the user's own
+// ~/.cache/hcimig. A removal at a cutover took only the service's own
+// folders, a removal by hand only its own user's: the others stayed.
+//
+// hcimigFoldersHere lists every such hcimig folder that exists on this
+// machine. Only log spools in them are removed (log-spool-*, and in those
+// only the files a spool consists of: removeSpool), and the folders only
+// when they are empty then: whatever else is in one is left and said.
+var hcimigFoldersHere = func() []string {
+	var bases []string
+	add := func(b string) {
+		if b != "" && filepath.IsAbs(b) {
+			bases = append(bases, b)
+		}
+	}
+	if b, err := os.UserCacheDir(); err == nil {
+		add(b)
+	}
+	add(os.TempDir())
+	if runtime.GOOS == "windows" {
+		add(systemCacheBase()) // the service runs as SYSTEM
+		add(os.Getenv("LOCALAPPDATA"))
+	} else {
+		add(os.Getenv("XDG_CACHE_HOME"))
+		if h := os.Getenv("HOME"); h != "" {
+			add(filepath.Join(h, ".cache"))
+		}
+		add("/root/.cache")
+		add("/tmp")
+		add("/var/tmp")
+		if su := os.Getenv("SUDO_USER"); su != "" && !strings.ContainsAny(su, "/\\") {
+			if u, err := user.Lookup(su); err == nil && u.HomeDir != "" {
+				add(filepath.Join(u.HomeDir, ".cache"))
+			}
+		}
+	}
+	var out []string
+	for _, b := range uniqDirs(bases) {
+		d := filepath.Join(b, "hcimig")
+		if st, err := os.Lstat(d); err == nil && st.IsDir() {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// sweptSpools: the log spools in the hcimig folders of a sweep, except
+// those a Hyper-V host service's readers keep (marked; the host agent's
+// own removal takes them) and, on a machine where the host service is
+// installed too, every other one (its own spool lies there as well).
+func sweptSpools(folders []string) []string {
+	if runtime.GOOS == "windows" && hostTask.registered() {
+		return nil
+	}
+	marked := map[string]bool{}
+	for _, m := range markedReaderSpools(folders) {
+		marked[filepath.Clean(m)] = true
+	}
+	var out []string
+	for _, m := range ownSpools(folders) {
+		if !marked[filepath.Clean(m)] {
+			out = append(out, m)
+		}
+	}
+	return out
+}

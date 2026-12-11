@@ -15,17 +15,27 @@ type Machine struct {
 	Platform string `json:"platform"` // linux | windows | vmware | image
 	// Host: for a VM read through its platform, the host it runs on (the
 	// ESXi host's name). The manager lets copies from one host take turns.
-	Host      string   `json:"host,omitempty"`
-	OS        string   `json:"os"`
-	Kernel    string   `json:"kernel,omitempty"`
-	Arch      string   `json:"arch,omitempty"`
-	Firmware  string   `json:"firmware"` // bios | uefi
+	Host string `json:"host,omitempty"`
+	OS   string `json:"os"`
+	// PlatformOS: what the source's platform calls the system (its guest
+	// type), when the copied disks named it otherwise; OS is then theirs.
+	PlatformOS string `json:"platform_os,omitempty"`
+	Kernel     string `json:"kernel,omitempty"`
+	Arch       string `json:"arch,omitempty"`
+	Firmware   string `json:"firmware"` // bios | uefi
+	// TPM: whether the machine has a TPM, and which: "2.0", "1.2", or
+	// "none"; "" when its reader cannot say. The new VM gets a TPM 2.0 of
+	// its own when the source has one (dest.SpecFor).
+	TPM       string   `json:"tpm,omitempty"`
 	CPUs      int      `json:"cpus"`
 	MemoryMB  int64    `json:"memory_mb"`
 	Disks     []Disk   `json:"disks"`
 	NICs      []NIC    `json:"nics"`
 	Notes     []string `json:"notes,omitempty"`
 	AgentInfo string   `json:"agent,omitempty"`
+	// NotCopied: disks of the source that this copy leaves out because the
+	// job chose others ("Disks to copy"); set by the reader for one copy.
+	NotCopied []Disk `json:"not_copied,omitempty"`
 	// BootImage: the machine was powered off and read from the hcimig boot
 	// image. Interface names in NICs are then the image's view of the
 	// hardware, not the names the installed system uses.
@@ -57,6 +67,28 @@ type Machine struct {
 	// Hardware: whether this is a physical machine or a VM, and what the
 	// firmware calls it (hardware.go). nil: the reader does not say.
 	Hardware *Hardware `json:"hardware,omitempty"`
+	// Roles: what the system is used for where that decides how it may be
+	// migrated (a domain controller, a database server: roles.go). Filled
+	// in by an agent in the running system and by the boot image on a
+	// powered-off source; a VM read through its platform has none here
+	// (the manager learns them from the copied disks).
+	Roles []Role `json:"roles,omitempty"`
+	// StopCandidates: services of this machine that hold an application's
+	// data and that a person is offered for "Services to stop before the
+	// final copy" (their own names, as "sc query" shows them). Filled by
+	// whatever finds out what runs on the machine; nothing is stopped
+	// because it is listed here.
+	StopCandidates []string `json:"stop_candidates,omitempty"`
+	// MachineID: who this machine is, from the machine itself and not from
+	// its name: the firmware's hardware UUID (SMBIOS) and the system's own
+	// id (/etc/machine-id), "dmi=<uuid>;mid=<id>"; on Windows the hardware
+	// UUID and the MachineGuid Windows made at setup, "dmi=<uuid>;guid=<id>",
+	// or "guid=<id>" when the firmware has no usable UUID
+	// (WindowsMachineID). An agent installed again
+	// on the same machine reports the same value, so the manager takes it as
+	// the same source. Empty where the hardware UUID cannot be read (not
+	// root, no DMI, a machine started from the boot image).
+	MachineID string `json:"machine_id,omitempty"`
 }
 
 // DiskSet is one such set: its name as the pre-check says it ("md RAID set
@@ -124,9 +156,15 @@ type ProtectionDomain struct {
 // Disk is one source disk. Index is the position in the transfer session and
 // the order in which the destination disks are created.
 type Disk struct {
-	Index      int    `json:"index"`
-	Name       string `json:"name"` // sda, PhysicalDrive0, "Hard disk 1"
-	Path       string `json:"path,omitempty"`
+	Index int    `json:"index"`
+	Name  string `json:"name"` // sda, PhysicalDrive0, "Hard disk 1"
+	Path  string `json:"path,omitempty"`
+	// Ident: the platform's own identity of this virtual disk, the same at
+	// every copy while it is that disk and another for a disk put in its
+	// place (Hyper-V: the disk identifier of the chain's base VHDX, else
+	// that file's path; Nutanix: the vmdisk UUID). "" where the platform
+	// gives none (transfer.CheckDiskSet then holds to names and number).
+	Ident      string `json:"ident,omitempty"`
 	Size       int64  `json:"size"`
 	SectorSize int    `json:"sector_size,omitempty"`
 	Model      string `json:"model,omitempty"`
@@ -456,3 +494,6 @@ func GuessFirmware(disks []Disk) string {
 	}
 	return "bios"
 }
+
+// HasTPM: the source has a TPM (of either version).
+func (m *Machine) HasTPM() bool { return m.TPM == "2.0" || m.TPM == "1.2" }

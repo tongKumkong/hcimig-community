@@ -6,7 +6,7 @@
   var HC = root.HC, U = HC.ui, C = HC.core, el = U.el, button = U.button, icon = U.icon;
   var t = function (k, v) { return HC.t(k, v); }, tn = function (k, n, v) { return HC.tn(k, n, v); };
   var doc = root.document;
-  var FLAGS = ['queued', 'paused', 'test', 'unseen'];
+  var FLAGS = ['queued', 'paused', 'test', 'unseen', 'unchecked'];
   // pool, tenant: where a machine goes in SCP; offered only where machines go through SCP (a filter with one value is not shown).
   var DIMS = ['site', 'cluster', 'host', 'destination', 'pool', 'tenant', 'wave', 'rule', 'plan', 'platform', 'connection', 'cause'];
   var GROUPS = ['problem', 'ready', 'to-start', 'moving', 'done'];
@@ -303,7 +303,7 @@
         el('td', { class: 'cell-pick' }, cb),
         el('td', { class: 'cell-name' }, el('a', { class: 'row-name', title: r.name, href: r.kind === 'source' ? '#/setup/' + enc(r.id) : '#/machine/' + enc(r.id) }, r.name),
           el('div', { class: 'cell-sub', 'data-origin': '1' }, r.origin_gone ? el('span', { class: 'warn-text' }, t('fl.gone', { where: r.connection || r.site })) : originLine(r) || r.os)),
-        el('td', null, U.badge(tone, r.paused ? t('status.paused') : r.in_scp ? t('status.done.scp') : K.statusText(r.status)),
+        el('td', null, U.badge(r.check === 'look' ? 'warn' : tone, withCheck(r, r.paused ? t('status.paused') : r.in_scp ? t('status.done.scp') : K.statusText(r.status))),
           r.cause ? el('div', { class: 'cell-sub', title: causeText(r.cause, F.texts) }, causeText(r.cause, F.texts))
             : r.queue_pos ? el('div', { class: 'cell-sub calm-line', 'data-queue-pos': String(r.queue_pos) }, icon('clock'), ' ', t('fl.inLine', { pos: r.queue_pos, len: r.queue_len || r.queue_pos, what: r.queue_for || '' }))
             : C.calmKind(r.detail) ? el('div', { class: 'cell-sub calm-line', 'data-calm': C.calmKind(r.detail), title: r.detail }, icon('clock'), ' ', r.detail) : null,
@@ -552,6 +552,10 @@
         });
       return A.sumLoading;
     }
+    // A row of a machine that is cut over says what the check after it says.
+    function withCheck(r, s) {
+      return r.status === 'done' && r.check ? t('check.status', { status: s, check: t('check.short.' + (r.check === 'look' ? 'look' : r.check === 'checked' ? 'checked' : 'pending')) }) : s;
+    }
     function localGroup(it) {
       if (it.kind === 'source') return it.status === 'setup' ? 'to-start' : 'problem';
       if (it.job && it.job.paused) return 'to-start';
@@ -562,16 +566,18 @@
       return 'to-start';
     }
     function localSummary() {
-      var groups = { problem: 0, ready: 0, 'to-start': 0, moving: 0, done: 0 }, turns = { you: 0, auto: 0, done: 0 }, causes = {};
+      var groups = { problem: 0, ready: 0, 'to-start': 0, moving: 0, done: 0 }, turns = { you: 0, auto: 0, done: 0 }, causes = {}, checks = null;
       A.M.items.forEach(function (it) {
         var g = localGroup(it); groups[g]++; turns[it.turn] = (turns[it.turn] || 0) + 1;
-        if (g !== 'problem') return;
-        var k = it.status === 'failed' ? 'failed:' + ((it.job && it.job.failed_step) || '') : it.status === 'src-offline' ? 'source-offline:' + (it.name) : 'receiver-offline:' + ((it.job && it.job.destination) || '');
+        var ck = it.status === 'done' && it.job && it.job.check ? it.job.check.state : '';
+        if (ck) { checks = checks || { checked: 0, pending: 0, look: 0 }; checks[ck] = (checks[ck] || 0) + 1; }
+        if (g !== 'problem' && ck !== 'look') return;
+        var k = ck === 'look' ? 'check-look' : C.wentBack(it.job) ? 'went-back' : it.status === 'failed' ? 'failed:' + ((it.job && it.job.failed_step) || '') : it.status === 'src-offline' ? 'source-offline:' + (it.name) : 'receiver-offline:' + ((it.job && it.job.destination) || '');
         var c = causes[k] || (causes[k] = { cause: k, text: causeText(k), count: 0, sample: [] }); c.count++; if (c.sample.length < 5) c.sample.push(it.name);
       });
       var locked = ((A.S && A.S.connections) || []).filter(function (c) { return !c.unlocked && c.kind !== 'hyperv'; }).map(function (c) { return c.name; });
       return { total: A.M.items.length, groups: groups, turns: turns, paused: 0, test_vms: A.M.items.filter(function (it) { return !!(it.job && it.job.test); }).length, unseen_vms: A.M.items.filter(function (it) { return C.unseen(it.job, Date.now()); }).length, problems: Object.keys(causes).map(function (k) { return causes[k]; }).sort(function (a, b) { return b.count - a.count; }),
-        connections_signin: { count: locked.length, names: locked }, capacity: [], local: true };
+        connections_signin: { count: locked.length, names: locked }, capacity: [], checks: checks || undefined, local: true };
     }
     // Problems by cause: one row each, its count, the first names, the way
     // to all of them in the list.

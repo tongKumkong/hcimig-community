@@ -28,10 +28,36 @@ type Origin struct {
 	// Reports: for an agent inside a machine, what it can say about where
 	// it is (it does not see its platform's cluster, host or datastores).
 	Reports []string `json:"reports,omitempty"`
+	// What the source platform calls the machine and what people wrote
+	// about it there (handoff.go), read with the listing; all empty for a
+	// platform that does not say. ServerID: the platform's own id (a
+	// vCenter's instance UUID). VMUUID: the VM's id that is unique on that
+	// platform (VMware's instance UUID; elsewhere the reference itself, so
+	// left empty). BIOSUUID: the id the guest system sees as its hardware
+	// (VMware's config.uuid). Notes: the VM's notes or description, at most
+	// 2,000 characters. Attrs: custom attributes by name. Tags: tags as
+	// "category=name", sorted.
+	ServerID string            `json:"server_id,omitempty"`
+	VMUUID   string            `json:"vm_uuid,omitempty"`
+	BIOSUUID string            `json:"bios_uuid,omitempty"`
+	Notes    string            `json:"notes,omitempty"`
+	Attrs    map[string]string `json:"attributes,omitempty"`
+	Tags     []string          `json:"tags,omitempty"`
 	// At: when the platform last listed it. Gone: the last listing of its
 	// connection no longer had it; the fields are as last seen.
 	At   *time.Time `json:"at,omitempty"`
 	Gone bool       `json:"gone,omitempty"`
+}
+
+// lean is a copy without the VM's notes: for answers that carry many
+// machines (a dry run of the rules). Tags and attributes stay: they say
+// why a rule took the machine.
+func (o *Origin) lean() *Origin {
+	c := o.clone()
+	if c != nil {
+		c.Notes = ""
+	}
+	return c
 }
 
 // agentReports is what an agent inside a machine reports about itself.
@@ -45,6 +71,13 @@ func (o *Origin) clone() *Origin {
 	c.Networks = append([]string(nil), o.Networks...)
 	c.Datastores = append([]string(nil), o.Datastores...)
 	c.Reports = append([]string(nil), o.Reports...)
+	c.Tags = append([]string(nil), o.Tags...)
+	if o.Attrs != nil {
+		c.Attrs = make(map[string]string, len(o.Attrs))
+		for k, v := range o.Attrs {
+			c.Attrs[k] = v
+		}
+	}
 	return &c
 }
 
@@ -67,6 +100,10 @@ type vmRow struct {
 	// Added: the job (or, without one yet, the source node) this VM is
 	// already added as.
 	Added string `json:"added,omitempty"`
+	// UUID, BIOSUUID: the ids a list of machines names a VM by (plan.go);
+	// not sent in the list of VMs.
+	UUID     string `json:"-"`
+	BIOSUUID string `json:"-"`
 }
 
 // listing is the last VM list of one connection, kept in memory (not in
@@ -183,6 +220,21 @@ func (m *Manager) listedOrigin(conn, ref string) *Origin {
 		return nil
 	}
 	return l.Rows[i].Origin.clone()
+}
+
+// listedPower: the power of ref in the last listing of conn ("" when it is
+// not there).
+func (m *Manager) listedPower(conn, ref string) string {
+	m.lists.mu.Lock()
+	defer m.lists.mu.Unlock()
+	l := m.lists.m[conn]
+	if l == nil {
+		return ""
+	}
+	if i, ok := l.byRef[ref]; ok {
+		return l.Rows[i].Power
+	}
+	return ""
 }
 
 // refreshOrigins brings the origin of every source node and job of conn up

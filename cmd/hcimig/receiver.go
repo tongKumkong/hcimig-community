@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"time"
 
+	"hcimig/internal/addrlook"
 	"hcimig/internal/proto"
 	"hcimig/internal/receiver"
 	"hcimig/internal/trace"
@@ -17,6 +18,7 @@ type receiverFlags struct {
 	disks                     multi
 	allDisks                  bool
 	finalizeCmd, afterFinal   string
+	lookCmd                   string
 	manager, enroll, name     string
 	configFile                string
 	log                       logOptions
@@ -32,6 +34,7 @@ func receiverMain(args []string) {
 	fs.Var(&r.disks, "disk", "destination disk or image file, repeatable, in source disk order")
 	fs.BoolVar(&r.allDisks, "all-disks", false, "use every fixed disk of this machine as a destination (boot image only: ALL DATA ON THEM IS OVERWRITTEN)")
 	fs.StringVar(&r.finalizeCmd, "finalize-cmd", "", "program that adapts the guest after the final pass (boot image: /usr/lib/hcimig/finalize.sh)")
+	fs.StringVar(&r.lookCmd, "look-cmd", "", "program that reads, without writing, what the copied system is used for when the manager asks (boot image: /usr/lib/hcimig/probe-guest)")
 	fs.StringVar(&r.afterFinal, "after-final", "", "what to do after a successful final pass: poweroff | reboot | nothing")
 	fs.StringVar(&r.manager, "manager", envOr("HCIMIG_MANAGER", ""), "manager URL (managed mode)")
 	fs.StringVar(&r.enroll, "enroll", envOr("HCIMIG_ENROLL", ""), "enrollment secret of the manager")
@@ -77,7 +80,13 @@ func receiverMain(args []string) {
 	sp.Set("disks", opened)
 	sp.EndMsg(nil, fmt.Sprintf("%d destination disk(s) ready", len(rc.Disks)))
 	if r.finalizeCmd != "" {
-		rc.FinalizeT = receiver.FinalizeCommandT(r.finalizeCmd, logf)
+		// With the look whether the source's addresses answer on this
+		// machine's network, made after an adaptation when the job asks
+		// (internal/receiver/addrlook.go).
+		rc.FinalizeT = receiver.WithAddrLook(receiver.FinalizeCommandT(r.finalizeCmd, logf), addrlook.System(), receiver.OwnIPs)
+	}
+	if r.lookCmd != "" {
+		rc.Look = receiver.LookCommand(r.lookCmd, logf)
 	}
 
 	if r.manager != "" {

@@ -40,6 +40,10 @@ type VMSpec struct {
 	OS       string    `json:"os,omitempty"`
 	Storage  string    `json:"storage,omitempty"`
 	ISO      string    `json:"iso,omitempty"` // name of the hcimig boot image on the platform
+	// TPM: the VM gets a TPM 2.0 of its own (HCI "Enable TPM 2.0", SCP
+	// tpm_enabled): the source has one, or the job asks for it. A new,
+	// empty TPM: the keys the source's TPM holds do not move.
+	TPM bool `json:"tpm,omitempty"`
 }
 
 // VM identifies a created VM.
@@ -182,6 +186,15 @@ type TestCloner interface {
 	CloneForTest(vm *VM, name string) (*VM, error)
 }
 
+// CardDisconnecter is a driver whose BootDisk honours
+// BootOptions.Disconnect: every network card of the VM is disconnected at
+// the switch to its own disk, confirmed before the VM is started. Besides
+// a test copy, the manager offers this for a new VM whose source's address
+// answered on its network before the start (a person's choice).
+type CardDisconnecter interface {
+	DisconnectsCards() bool
+}
+
 // MinCopyCoresUEFI: a VM with UEFI firmware has at least this many cores
 // while the boot image runs in it. On Sangfor HCI 6.12 a UEFI VM with ONE
 // core never started the image (lab, 2026-12-06: 6 starts of 6 on three
@@ -244,6 +257,15 @@ type ToolsReporter interface {
 // starts the new VM last: a switch that fails leaves the source running.
 type Starter interface {
 	Start(vm *VM) error
+}
+
+// Stopper is a driver that can power a VM off: the platform's power-off,
+// not a shutdown inside the VM's system. The manager uses it for one thing:
+// a person who goes back after a cutover (the new VM must be off before
+// the source comes back with the same address). The VM and its disks stay
+// as they are. A VM that is off already is no error.
+type Stopper interface {
+	Stop(vm *VM) error
 }
 
 // Reimager is a driver that can restart a VM of ours from the manager's
@@ -364,7 +386,7 @@ func New(driver string, params map[string]string) (Driver, error) {
 // whether it carries the VirtIO drivers (BootOptions.Virtio, NICModel):
 // without them, an IDE disk and e1000 cards.
 func SpecFor(m *inventory.Machine, name string, keepMAC bool) *VMSpec {
-	s := &VMSpec{Name: name, CPUs: m.CPUs, MemoryMB: m.MemoryMB, Firmware: m.Firmware, DiskBus: "virtio", OS: m.OS}
+	s := &VMSpec{Name: name, CPUs: m.CPUs, MemoryMB: m.MemoryMB, Firmware: m.Firmware, DiskBus: "virtio", OS: m.OS, TPM: m.HasTPM()}
 	if s.CPUs < 1 {
 		s.CPUs = 2
 	}
@@ -465,6 +487,9 @@ func Instructions(s *VMSpec) string {
 			mac = "MAC " + n.MAC
 		}
 		fmt.Fprintf(&b, "  NIC %d: model %s, %s\n", i+1, n.Model, mac)
+	}
+	if s.TPM {
+		b.WriteString("  TPM: on (Sangfor HCI: Enable TPM 2.0). It is a new, empty TPM: keys the source's TPM holds do not move\n")
 	}
 	b.WriteString("  CD/DVD: the hcimig boot ISO; boot order: CD first\n")
 	if windowsGuest(s.OS) && s.DiskBus != "ide" {

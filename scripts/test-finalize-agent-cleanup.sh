@@ -275,6 +275,80 @@ OPT=([agent_cleanup]=1 [agent_os]=linux [agent_paths]='task	hcimig-agent')
 agent_cleanup "$S" linux > "$OUT" 2>&1
 has 'WARN: agent cleanup: refused task hcimig-agent: not a Windows system'
 
+# ------------------------------- every hcimig spool of the copy (lab, r142)
+# The agent reports only the spool it writes itself (the service's, in
+# /tmp/hcimig); the install run's spool in /root/.cache/hcimig stayed on the
+# new VM after two cutovers. The sweep takes the same places as the
+# source's own removal, for every home of the copied system.
+L=$T/sweep
+mkdir -p "$L/usr/local/sbin" "$L/etc" "$L/tmp/hcimig/log-spool-5e5e5e5e5e5e" "$L/root/.cache/hcimig/log-spool-b012b5aa838a" \
+  "$L/var/tmp/hcimig/log-spool-111111111111" "$L/var/tmp/hcimig/log-spool-222222222222" "$L/home/anna/.cache/hcimig/log-spool-333333333333" \
+  "$L/srv/bob/.cache/hcimig" "$L/home/carl/.cache/other" "$OUTSIDE/hcimig/log-spool-444444444444"
+echo x > "$L/usr/local/sbin/hcimig"
+for d in tmp/hcimig/log-spool-5e5e5e5e5e5e root/.cache/hcimig/log-spool-b012b5aa838a var/tmp/hcimig/log-spool-111111111111 home/anna/.cache/hcimig/log-spool-333333333333; do
+  echo x > "$L/$d/events.jsonl"; done
+echo host-1 > "$L/var/tmp/hcimig/log-spool-222222222222/reader-of-host"
+echo mine > "$L/srv/bob/.cache/hcimig/notes.txt"
+ln -s "$OUTSIDE/hcimig" "$L/home/carl/.cache/hcimig"
+printf '%s\n' 'root:x:0:0:root:/root:/bin/bash' 'anna:x:1000:1000::/home/anna:/bin/bash' 'bob:x:1001:1001::/srv/bob/:/bin/sh' \
+  'carl:x:1002:1002::/home/carl:/bin/sh' 'daemon:x:2:2::/proc:/sbin/nologin' 'odd:x:3:3::../../etc:/bin/sh' > "$L/etc/passwd"
+AC_REMOVED=0; AC_MISSING=0; AC_REFUSED=0; AC_SKIPPED=0; AGENT_CLEANUP_DONE=0
+OPT=([agent_cleanup]=1 [agent_os]=linux [agent_paths]="$(printf '%s\n' \
+  "program	/usr/local/sbin/hcimig" \
+  "spool	/tmp/hcimig/log-spool-5e5e5e5e5e5e" \
+  "dir	/tmp/hcimig")")
+agent_cleanup "$L" linux > "$OUT" 2>&1
+gone "$L/tmp/hcimig"
+gone "$L/root/.cache/hcimig"
+gone "$L/var/tmp/hcimig/log-spool-111111111111"
+gone "$L/home/anna/.cache/hcimig"
+there "$L/var/tmp/hcimig/log-spool-222222222222"
+there "$L/srv/bob/.cache/hcimig/notes.txt"
+there "$L/home/carl/.cache/other"
+there "$L/home/carl/.cache/hcimig"
+there "$OUTSIDE/hcimig/log-spool-444444444444"
+has "agent cleanup: removed /root/.cache/hcimig/log-spool-b012b5aa838a"
+has "agent cleanup: removed /root/.cache/hcimig"
+has "agent cleanup: removed /var/tmp/hcimig/log-spool-111111111111"
+has "agent cleanup: skipped /var/tmp/hcimig/log-spool-222222222222: the log spool of a reader a Hyper-V host's service started"
+has "agent cleanup: skipped /var/tmp/hcimig: it holds other files than hcimig's log spools; left"
+has "agent cleanup: removed /home/anna/.cache/hcimig/log-spool-333333333333"
+has "agent cleanup: removed /home/anna/.cache/hcimig"
+has "agent cleanup: skipped /srv/bob/.cache/hcimig: it holds other files than hcimig's log spools; left"
+grep -q 'carl' "$OUT" && fail "a link named hcimig was followed or named: $(grep carl "$OUT")" || ok "a home's hcimig that is a link is not touched"
+has "[finalize] RESULT agent-cleanup removed=8 not-found=0 refused=0 skipped=3"
+
+# Windows: the service's spool (reported) and the install run's in the
+# admin's profile and in the Windows temporary folder (not reported).
+V=$T/winsweep
+SP='Windows/System32/config/systemprofile/AppData/Local/hcimig'
+mkdir -p "$V/$SP/log-spool-aaaaaaaaaaaa" "$V/Users/Admin/AppData/Local/hcimig/log-spool-bbbbbbbbbbbb" \
+  "$V/Users/Admin/AppData/Local/Temp/HCIMIG/log-spool-cccccccccccc" "$V/Windows/TEMP/Hcimig/LOG-SPOOL-dddddddddddd" \
+  "$V/Users/Eve/AppData/Local/hcimig" "$V/ProgramData/hcimig" "$V/Program Files/hcimig"
+echo x > "$V/$SP/log-spool-aaaaaaaaaaaa/events.jsonl"; echo x > "$V/Users/Admin/AppData/Local/hcimig/log-spool-bbbbbbbbbbbb/events.jsonl"
+echo x > "$V/ProgramData/hcimig/shadows.txt"; echo x > "$V/Program Files/hcimig/hcimig.exe"
+AC_REMOVED=0; AC_MISSING=0; AC_REFUSED=0; AC_SKIPPED=0; AGENT_CLEANUP_DONE=0
+OPT=([agent_cleanup]=1 [agent_os]=windows [agent_system_drive]=C: [agent_paths]="$(printf '%s\n' \
+  'program	C:\Program Files\hcimig\hcimig.exe' \
+  'spool	C:\Windows\System32\config\systemprofile\AppData\Local\hcimig\log-spool-aaaaaaaaaaaa' \
+  'dir	C:\Windows\System32\config\systemprofile\AppData\Local\hcimig' \
+  'dir	C:\ProgramData\hcimig' \
+  'dir	C:\Program Files\hcimig')")
+agent_cleanup "$V" windows > "$OUT" 2>&1
+gone "$V/$SP"
+gone "$V/ProgramData/hcimig"
+gone "$V/Program Files/hcimig"
+gone "$V/Users/Admin/AppData/Local/hcimig"
+gone "$V/Users/Admin/AppData/Local/Temp/HCIMIG"
+gone "$V/Windows/TEMP/Hcimig"
+gone "$V/Users/Eve/AppData/Local/hcimig"
+has 'agent cleanup: removed C:\Users\Admin\AppData\Local\hcimig\log-spool-bbbbbbbbbbbb'
+has 'agent cleanup: removed C:\Users\Admin\AppData\Local\hcimig'
+has 'agent cleanup: removed C:\Users\Admin\AppData\Local\Temp\HCIMIG\log-spool-cccccccccccc'
+has 'agent cleanup: removed C:\Windows\TEMP\Hcimig\LOG-SPOOL-dddddddddddd'
+has 'agent cleanup: removed C:\Users\Eve\AppData\Local\hcimig'
+has '[finalize] RESULT agent-cleanup removed=12 not-found=0 refused=0 skipped=0'
+
 echo
 if [ "$FAILS" -gt 0 ]; then echo "$FAILS check(s) FAILED"; cat "$OUT"; exit 1; fi
 echo "all agent-cleanup checks passed"

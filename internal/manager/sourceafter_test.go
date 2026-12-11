@@ -81,18 +81,19 @@ func TestSourceAtCutoverIsAChoice(t *testing.T) {
 	if _, err := m.CreateJob(&Job{SourceNode: src.ID, SourceAfter: "disconnect"}); err == nil || !strings.Contains(err.Error(), "Prism") {
 		t.Fatalf("Nutanix cannot be disconnected by this build: %v", err)
 	}
-	// Nor a VM read through SCP: refused when the job is made, when a person
-	// changes it, and not taken from a wave that says so.
-	src.Machine.Platform = "scp"
-	if _, err := m.CreateJob(&Job{SourceNode: src.ID, SourceAfter: "disconnect"}); err == nil || !strings.Contains(err.Error(), "SCP") {
-		t.Fatalf("an SCP source cannot be disconnected by this build: %v", err)
+	// A VM read through SCP can be (since 2026-12-10: SCP's own "connect"
+	// setting of each card).
+	if why := cannotDisconnect(&Node{Machine: &inventory.Machine{Platform: "scp"}}); why != "" {
+		t.Fatalf("an SCP source is refused: %s", why)
 	}
+	// The Nutanix refusal holds when the job is made, when a person changes
+	// it, and a wave that says so is not followed.
 	js, err := m.CreateJob(&Job{SourceNode: src.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Action(js.ID, "source-after", "disconnect"); err == nil || !strings.Contains(err.Error(), "SCP") {
-		t.Fatalf("source-after disconnect on an SCP source: %v", err)
+	if err := m.Action(js.ID, "source-after", "disconnect"); err == nil || !strings.Contains(err.Error(), "Prism") {
+		t.Fatalf("source-after disconnect on a Nutanix source: %v", err)
 	}
 	if err := m.Action(js.ID, "source-after", "shutdown"); err != nil {
 		t.Fatalf("shutdown stays possible: %v", err)
@@ -112,7 +113,7 @@ func TestSourceAtCutoverIsAChoice(t *testing.T) {
 	}
 	m.mu.Unlock()
 	if err != nil || after != "keep" || !said {
-		t.Fatalf("a wave's disconnect on an SCP source: err %v, after %q, said %v", err, after, said)
+		t.Fatalf("a wave's disconnect on a Nutanix source: err %v, after %q, said %v", err, after, said)
 	}
 }
 

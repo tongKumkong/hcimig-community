@@ -17,9 +17,10 @@ import (
 // drivers for the placement keys). targetParams sets storage and networks.
 var jobParamKeys = map[string]bool{
 	"virtio": true, "disk_bus": true, "nic_model": true, "guest_tools": true, "restore_ip": true,
-	"change_record": true, "catch_up": true, "shutdown_order": true,
+	"change_record": true, "catch_up": true, "shutdown_order": true, "pause_hold": true,
 	"storage": true, "storage_policy": true, "network": true, "networks": true, "preallocate": true, "cpu": true,
-	"drop_dead_shadow_storage": true, "adapt": true, "firmware": true, "nutanix_pd": true,
+	"drop_dead_shadow_storage": true, "adapt": true, "firmware": true, "nutanix_pd": true, "address_check": true,
+	"stop_services": true, "shadow_set": true, "answer_look": true, "tpm": true,
 }
 
 // jobFixKeys are the switches of the adaptation a job may turn: each one
@@ -56,8 +57,28 @@ func checkJobParams(p map[string]string) error {
 		if k == "nutanix_pd" && p[k] != "auto" && p[k] != "existing" && p[k] != "off" {
 			return fmt.Errorf("a job's setting %q is auto (the default, a Nutanix VM: changes are tracked through a protection domain hcimig adds on the cluster for a VM in none, and removes when the migration ends; a VM already in one compares the whole disk), existing (as auto, and a VM already in a protection domain gets hcimig's own local snapshots in that domain) or off (no protection domain: every copy compares the whole disk), not %q", k, p[k])
 		}
+		if k == "address_check" && p[k] != "hold" && p[k] != "warn" && p[k] != "off" {
+			return fmt.Errorf("a job's setting %q is hold (the default: when an address of the source answers on the new VM's network before its start, the cutover waits for a person), warn (it is said in the record and the new VM is started all the same) or off (the new VM's boot image does not look), not %q", k, p[k])
+		}
+		if k == "answer_look" && p[k] != "on" && p[k] != "off" {
+			return fmt.Errorf("a job's setting %q is on (after the cutover the manager looks whether the new VM answers on its address: a few TCP connects) or off (it does not look), not %q; without it the setting in Settings counts", k, p[k])
+		}
 		if k == "firmware" && p[k] != "bios" && p[k] != "uefi" {
 			return fmt.Errorf("a job's setting %q is bios or uefi (for a source that is a disk image file, where the firmware is only read off the partition table), not %q", k, p[k])
+		}
+		if k == "pause_hold" && p[k] != "on" && p[k] != "off" {
+			return fmt.Errorf("a job's setting %q is on (an agent on a Linux system whose writes are paused for the final copy keeps them paused until that machine is off the network, when it is to be shut down or disconnected) or off (the default: the pause ends when the new VM has every disk stored), not %q", k, p[k])
+		}
+		if k == "stop_services" {
+			if _, err := parseStopServices(p[k]); err != nil {
+				return fmt.Errorf("a job's setting: %v", err)
+			}
+		}
+		if k == "shadow_set" && p[k] != "on" && p[k] != "off" {
+			return fmt.Errorf("a job's setting %q is on (the default, a Windows machine read by its agent: one shadow copy set of all its volumes, taken at one moment with the applications' writers) or off (a shadow copy per volume, one after the other, as hcimig did before it made sets), not %q", k, p[k])
+		}
+		if k == "tpm" && p[k] != "on" && p[k] != "off" {
+			return fmt.Errorf("a job's setting %q is on (the new VM gets a TPM 2.0 of its own) or off (it gets none), not %q; without it the new VM gets a TPM 2.0 when the source has a TPM", k, p[k])
 		}
 		if k == "nic_model" && p[k] != "virtio" && p[k] != "e1000" && p[k] != "rtl8139" {
 			return fmt.Errorf("a job's setting %q is virtio, e1000 or rtl8139 (the model of the new VM's network cards, while it copies and after the cutover), not %q; without it the cards are VirtIO while the VM copies and, after the cutover, VirtIO when the migrated system carries the driver, else e1000", k, p[k])

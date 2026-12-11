@@ -887,6 +887,16 @@ func (m *Manager) hciSourceEnrolled(n *Node) {
 		return // hciSourceTaken refused it before; never re-pointed here
 	}
 	first := s.NodeID != n.ID
+	// Whether the VM has a TPM: its own setting says it, also when the
+	// boot image could not see one.
+	switch s.Settings["tpm_enabled"] {
+	case "1":
+		n.Machine.TPM = "2.0"
+	case "0":
+		if n.Machine.TPM == "" {
+			n.Machine.TPM = "none"
+		}
+	}
 	s.NodeID, s.State, s.Late = n.ID, hsReported, false
 	n.Conn, n.VMRef = s.Conn, s.VMID
 	m.nodeOrigin(n)

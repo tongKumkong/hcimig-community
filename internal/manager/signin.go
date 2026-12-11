@@ -39,6 +39,59 @@ type SignInRefused struct {
 	Next time.Time `json:"retry_at"` // the manager does not try by itself before
 	N    int       `json:"n"`
 	Text string    `json:"text"` // the platform's words
+	// Via: the collector whose readers met the refusal ("": the manager's
+	// own sign-in did).
+	Via string `json:"via,omitempty"`
+}
+
+// collectorSignIn takes what a collector's readers say of their connections'
+// sign-ins: a refusal there is noted on the connection exactly as one the
+// manager met itself (its card says "sign in again", and the manager's own
+// calls leave the old sign-in alone too); the note goes when that
+// collector's readers of the connection run again. The collector itself
+// holds the sign-in back (collector.Supervisor.RefusedHold). m.mu held.
+func (m *Manager) collectorSignIn(n *Node) {
+	if n == nil || (n.Kind != "collector" && n.Kind != "hyperv-host") {
+		return
+	}
+	refused, running := map[string]string{}, map[string]bool{}
+	for _, v := range collectorStatus(n).VMs {
+		if v.SignInRefused {
+			if _, ok := refused[v.Connection]; !ok {
+				refused[v.Connection] = v.Error
+			}
+		} else if v.Running {
+			running[v.Connection] = true
+		}
+	}
+	now := time.Now().UTC()
+	for name, words := range refused {
+		c := m.Conns[name]
+		if c == nil || c.Collector == nil || c.Collector.NodeID != n.ID {
+			continue
+		}
+		if c.Refused != nil {
+			if c.Refused.Via == n.Name {
+				c.Refused.Last = now
+			}
+			continue
+		}
+		text := trace.Redact(words)
+		if len(text) > 300 {
+			text = text[:300]
+		}
+		c.Refused = &SignInRefused{At: now, Last: now, Next: now.Add(signInRetry), N: 1, Text: text, Via: n.Name}
+		m.tr.Event(trace.Error, "connection", fmt.Sprintf("%s refused the sign-in that collector %s uses for its readers. Sign in again on the connection's card; the collector tries the old one at most once in %s, so that the account is not locked out", name, n.Name, signInRetry),
+			trace.F{"connection": name, "collector": n.Name, "error": text})
+		m.save()
+	}
+	for name := range running {
+		if c := m.Conns[name]; c != nil && c.Refused != nil && c.Refused.Via == n.Name && refused[name] == "" {
+			m.tr.Event(trace.Info, "connection", fmt.Sprintf("%s takes the sign-in of collector %s's readers again", name, n.Name), trace.F{"connection": name, "collector": n.Name})
+			c.Refused = nil
+			m.save()
+		}
+	}
 }
 
 // signInRefused: err is the platform's own refusal of the user name and

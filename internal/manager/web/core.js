@@ -124,7 +124,9 @@
     var base = status;
     // Held: the new VM waits because the source was not confirmed off. A
     // source that stopped reporting is then no news: the hold is the story.
-    if (status !== 'done' && status !== 'handover-failed' && !(j.state === 'failed' && j.source_hold)) {
+    // A person went back after the cutover (job.back): the new VM is off on
+    // purpose, so its silence is no news either.
+    if (status !== 'done' && status !== 'handover-failed' && !(j.state === 'failed' && (j.source_hold || j.hook_hold || wentBack(j)))) {
       if (src && !src.online) status = 'src-offline';
       else if (rcv && !rcv.online && !st.busy) status = 'rcv-offline';
     }
@@ -140,6 +142,10 @@
     var lane = st.at >= 6 ? 5 : Math.max(1, Math.min(4, st.at));
     if (status === 'done' && j.not_adapted && j.not_adapted !== 'asked') tone = 'warn'; // on HCI, but nothing in it was adapted ("asked": left as it is by choice, no fault)
     if (retrying) tone = 'warn';
+    // Cut over, and the check after it found something (job.check): a person
+    // looks. The machine stays done: nothing is undone by itself.
+    if (status === 'done' && j.check && j.check.state === 'look') { tone = 'warn'; turn = 'you'; }
+    if (wentBack(j)) tone = 'warn';
     var claimed = !!(j.claimed && status !== 'done');
     if (claimed) { tone = 'bad'; turn = 'you'; }
     // A pass that stands still and whose source session ended (round 11 O):
@@ -198,6 +204,15 @@
     var d = destOf(S, j.destination);
     return !manual && !!d && d.driver === 'hci' && !!(j.vm && j.vm.id);
   }
+  // wentBack: a person went back after this machine's cutover, and no new
+  // cutover was run since (the manager's job.back with its failed step).
+  function wentBack(j) { return !!(j && j.back && j.state === 'failed' && j.failed_step === 'cutover.go-back'); }
+  // canGoBack: the manager can go back for this machine (its action
+  // go-back): the cutover is done and the source is still known. A manager
+  // from before that action does not name answer_look in its options.
+  function canGoBack(S, j, src) {
+    return !!(j && j.state === 'done' && src && !(j.origin && j.origin.gone) && S && S.options && 'answer_look' in S.options);
+  }
   function actionsFor(S, j, st, manual, src, rcv) {
     // On a destination hcimig operates it can start the new VM from its
     // boot image again: offered when the VM does not report in.
@@ -237,8 +252,36 @@
         if (canTest(S, j, manual) && !j.test) a.push({ id: 'test-start', label: 'act.testStart' });
         break;
       case 'failed':
+        // A person went back after the cutover: the new VM is off. It is
+        // restarted from the boot image first, then cut over again.
+        if (wentBack(j)) {
+          if (rcv && rcv.online) a.push({ id: 'cutover', label: 'act.cutoverAgain', primary: true });
+          else if (restart) a.push({ id: 'reimage', label: 'back.prepare', primary: true });
+          break;
+        }
         // The cutover held the new VM back: the source was not confirmed
         // off. Start it on a person's word, or tell the source again.
+        // The cutover hook before the start did not agree: ask it again,
+        // or start on a person's word.
+        if (j.hook_hold) {
+          a.push({ id: 'boot', label: 'hookhold.ask', primary: true });
+          a.push({ id: 'boot-without-hook', label: 'hookhold.start' });
+          break;
+        }
+        // The cutover waits before the switch: an address of the source
+        // answered on the new VM's network. Look again (the cutover goes
+        // on by itself when nobody answers), or a person's own word.
+        if (j.source_hold && j.source_hold.why === 'address') {
+          var canLook = !!(rcv && rcv.online), looking = !!j.source_hold.looking;
+          if (canLook && !looking) a.push({ id: 'addr-look', label: 'addr.look', primary: true });
+          a.push({ id: 'boot', label: 'addr.start', primary: !canLook });
+          if (j.source_hold.cards_off) a.push({ id: 'addr-cards-off', label: 'addr.cardsOff' });
+          if (canLook && !looking) a.push({ id: 'cutover', label: 'act.cutoverAgain' });
+          // Given up: a source that went off before the final copy stays
+          // off while the cutover waits, and comes back only then.
+          if (j.source_off_first || j.source_net_off_first) a.push({ id: 'stop', label: 'act.giveUpHeld', danger: true });
+          break;
+        }
         if (j.source_hold) {
           a.push({ id: 'boot', label: 'hold.start', primary: true });
           if (j.source_hold.again && src && src.online) a.push({ id: 'source-off', label: 'hold.again' });
@@ -249,7 +292,9 @@
         if (!j.vm && j.half_made_vm) a.push({ id: 'remove-half-made', label: 'act.halfRemove', primary: true });
         else if (!j.vm) a.push({ id: 'provision', label: 'act.provisionRetry', primary: true });
         else if (!j.receiver) { if (restart) a.push(Object.assign({ primary: true }, restart)); picker(); }
-        else if (lp && lp.final && lp.ok && lp.finalized) a.push({ id: 'boot', label: 'act.boot', primary: true });
+        // A cutover its application group gave up: the new VM was put
+        // back to wait for copies, so it is cut over again, not started.
+        else if (lp && lp.final && lp.ok && lp.finalized && !lp.given_up) a.push({ id: 'boot', label: 'act.boot', primary: true });
         else if (lp && lp.final) a.push({ id: 'cutover', label: 'act.cutoverAgain', primary: true });
         else {
           a.push({ id: 'sync', label: 'act.retry', primary: true });
@@ -258,12 +303,14 @@
         break;
     }
     // A new VM that reported in and went silent, before any final copy.
-    if (restart && j.receiver && rcv && !rcv.online && !st.busy && (j.state === 'ready' || j.state === 'synced' || j.state === 'failed') && !j.source_hold && !(lp && lp.final)
+    if (restart && j.receiver && rcv && !rcv.online && !st.busy && (j.state === 'ready' || j.state === 'synced' || j.state === 'failed') && !j.source_hold && !j.hook_hold && !(lp && lp.final)
       && !a.some(function (x) { return x.id === 'reimage'; })) a.push(restart);
     // A running copy can be stopped, except once the cutover's guest
     // adaptation has begun (the manager says "adapting") or while a stop is
     // already on its way.
-    if ((j.state === 'syncing' || j.state === 'cutover') && !j.adapting && !j.stopping) a.push({ id: 'stop', label: 'act.stop', danger: true });
+    // A machine that waits for its application group has no copy to
+    // stop: the group's cutover is given up on the group's page.
+    if ((j.state === 'syncing' || j.state === 'cutover') && !j.adapting && !j.stopping && !j.group_wait) a.push({ id: 'stop', label: 'act.stop', danger: true });
     // A lost connection is retried by the manager; the operator may stop that.
     if (j.state === 'failed' && j.retry_at && !isZeroTime(j.retry_at)) {
       var at = a.length && a[0].primary ? 1 : 0;
@@ -460,6 +507,51 @@
     } catch (e) { /* an old browser: no name */ }
     return '';
   }
+  // localTimes: a line the manager wrote (its record keeps UTC) with each
+  // of its times in this browser's zone, as ctl and the reports do
+  // (manager.LocalTimes, timezone.go: the same forms). Quoted words ("…",
+  // “…”) are a guest's or a platform's and stay as they are; so do times
+  // with milliseconds and zones written by their names.
+  var REC_TIME = /\b(?:(\d{4}-\d{2}-\d{2} )?(\d{2}):(\d{2})(:\d{2}(?:\.\d)?)? UTC(?:([+-])(\d{2}):(\d{2}))?|(\d{4}-\d{2}-\d{2})[ T](\d{2}):(\d{2})(:\d{2})?(?:Z| ?([+-])(\d{2}):?(\d{2})?))\b/g;
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function localTimesIn(s, ref) {
+    return s.replace(REC_TIME, function (m) {
+      var p = Array.prototype.slice.call(arguments, 0, 15);
+      var date = p[1], hh = p[2], mm = p[3], secs = p[4], sign = p[5], oh = p[6], om = p[7];
+      if (p[8]) { date = p[8]; hh = p[9]; mm = p[10]; secs = p[11]; sign = p[12]; oh = p[13]; om = p[14]; }
+      var off = sign ? ((+oh) * 60 + (+om || 0)) * (sign === '-' ? -1 : 1) : 0;
+      var sec = secs ? +secs.slice(1, 3) : 0, tenth = secs && secs.length > 3 ? secs.slice(4) : '';
+      var x;
+      if (date) {
+        var d = date.trim().split('-');
+        x = Date.UTC(+d[0], +d[1] - 1, +d[2], +hh, +mm, sec) - off * 60000;
+        if (isNaN(x)) return m;
+      } else {
+        // The time of day nearest to ref.
+        var r = new Date(ref + off * 60000);
+        x = Date.UTC(r.getUTCFullYear(), r.getUTCMonth(), r.getUTCDate(), +hh, +mm, sec) - off * 60000;
+        if (x - ref > 12 * 3600000) x -= 86400000;
+        else if (ref - x > 12 * 3600000) x += 86400000;
+      }
+      var lt = new Date(x);
+      var out = pad2(lt.getHours()) + ':' + pad2(lt.getMinutes());
+      if (date) out = lt.getFullYear() + '-' + pad2(lt.getMonth() + 1) + '-' + pad2(lt.getDate()) + ' ' + out;
+      if (secs) out += ':' + pad2(lt.getSeconds()) + (tenth ? '.' + tenth : '');
+      var z = zone(x);
+      return out + (z ? ' ' + z : '');
+    });
+  }
+  function localTimes(s, now) {
+    s = s == null ? '' : String(s);
+    if (s.indexOf(':') < 0) return s;
+    var ref = now || Date.now(), out = '', from = 0, q = '';
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charAt(i);
+      if (!q && (c === '"' || c === '“')) { out += localTimesIn(s.slice(from, i), ref); from = i; q = c; }
+      else if ((q === '"' && c === '"') || (q === '“' && c === '”')) { out += s.slice(from, i + 1); from = i + 1; q = ''; }
+    }
+    return out + (q ? s.slice(from) : localTimesIn(s.slice(from), ref));
+  }
   function whenZoned(t, now) {
     var x = typeof t === 'number' ? t : ms(t), z = x ? zone(x) : '';
     return when(t, now) + (z ? ' ' + z : '');
@@ -495,24 +587,69 @@
   // own system, so there is nothing to disconnect.
   function sourceChoices(m) {
     var c = ['keep'];
-    if (m && m.platform && m.platform !== 'nutanix' && m.platform !== 'scp' && !m.boot_image) c.push('disconnect');
+    if (m && m.platform && m.platform !== 'nutanix' && !m.boot_image) c.push('disconnect');
     c.push('shutdown');
     return c;
   }
   function disconnectHint(m) {
     var p = m && m.platform;
-    return 'after.disconnectHint.' + (p === 'vmware' || p === 'hyperv' || p === 'windows' ? p : 'linux');
+    return 'after.disconnectHint.' + (p === 'vmware' || p === 'hyperv' || p === 'scp' || p === 'windows' ? p : 'linux');
   }
-  // shutdownFirst: a VMware VM read through its platform is shut down
-  // BEFORE its final copy when "shut down" is chosen, so that nothing it
-  // writes is missed (manager/shutfirst.go; the job setting
-  // shutdown_order=after keeps the old order).
+  // shutdownFirst: a VMware, Hyper-V or SCP VM read through its platform is
+  // shut down BEFORE its final copy when "shut down" is chosen, so that
+  // nothing it writes is missed (manager/shutfirst.go; the job setting
+  // shutdown_order=after keeps the old order). disconnectFirst: the same
+  // order for "disconnect": the platform takes the cards off first, so
+  // nothing reaches the VM over the network that the final copy misses.
+  function offFirstPlatform(j, src) {
+    var p = src ? srcPlatform(src) : '';
+    return (p === 'vmware' || p === 'hyperv' || p === 'scp') && !hasAgent(src) && (j.params || {}).shutdown_order !== 'after';
+  }
   function shutdownFirst(j, src, after) {
-    return (after || sourceAfter(j)) === 'shutdown' && !!src && srcPlatform(src) === 'vmware' && !hasAgent(src) && (j.params || {}).shutdown_order !== 'after';
+    return (after || sourceAfter(j)) === 'shutdown' && offFirstPlatform(j, src);
+  }
+  function disconnectFirst(j, src, after) {
+    return (after || sourceAfter(j)) === 'disconnect' && offFirstPlatform(j, src);
+  }
+  // holdPause: an agent on a Linux system keeps its pause of writes after
+  // the final copy until the machine is off the network (job setting
+  // pause_hold, manager/pausehold.go).
+  function holdPause(j, src, after) {
+    var m = (src && src.machine) || {};
+    after = after || sourceAfter(j);
+    return !!j.freeze && pauseHoldWanted(j) && (after === 'shutdown' || after === 'disconnect') && m.platform === 'linux' && !m.boot_image;
+  }
+  // pauseHoldWanted: what a person chose for pause_hold, or else what
+  // hcimig preselects (a database found on the machine, or the machine is
+  // in an application group: j.pause_hold.preset, pausehold.go).
+  function pauseHoldWanted(j) {
+    var p = (j.params || {}).pause_hold;
+    if (p === 'on') return true;
+    if (p === 'off') return false;
+    return !!(j.pause_hold && j.pause_hold.preset);
+  }
+  // A Windows machine read by its own agent: nothing pauses its writes;
+  // its final copy reads one shadow copy set of all volumes, and a person
+  // may have chosen services that are stopped before it (job param
+  // stop_services, manager/winsource.go).
+  function winAgent(src) {
+    var m = (src && src.machine) || {};
+    return m.platform === 'windows' && !m.boot_image;
+  }
+  function stopServices(j, src) {
+    if (!winAgent(src)) return [];
+    return String((j && j.params || {}).stop_services || '').split(/[\s,;]+/).filter(Boolean);
+  }
+  // canPause: the kinds of source whose writes hcimig can pause for the
+  // final copy (the manager keeps "freeze" only for these).
+  function canPause(src) {
+    var m = (src && src.machine) || {};
+    return (m.platform === 'linux' && !m.boot_image) || m.platform === 'vmware';
   }
   function cutoverSteps(j, manual, agent, after, src) {
     after = after || sourceAfter(j);
     var s = [];
+    var win = winAgent(src), frozen = !!j.freeze && (!src || !src.machine || !src.machine.platform || canPause(src));
     if (shutdownFirst(j, src, after)) {
       s.push('cut.shutdownFirst');
       s.push('cut.final');
@@ -521,7 +658,17 @@
       s.push('cut.outage');
       return s;
     }
-    s.push(j.freeze ? 'cut.freeze' : 'cut.noFreeze');
+    if (disconnectFirst(j, src, after)) {
+      s.push('cut.disconnectFirst');
+      s.push(frozen ? 'cut.freeze' : 'cut.noFreeze');
+      s.push('cut.final');
+      if (j.keep_mac) s.push(manual ? 'cut.keepMac' : 'cut.keepMacSwitch');
+      s.push(manual ? 'cut.manual' : j.start_destination ? 'cut.start' : 'cut.noStart');
+      s.push('cut.outageNetOff');
+      return s;
+    }
+    if (stopServices(j, src).length) s.push('cut.winStop');
+    s.push(frozen ? (holdPause(j, src, after) ? 'cut.freezeHold' : 'cut.freeze') : win ? 'cut.winShadow' : 'cut.noFreeze');
     s.push('cut.final');
     if (j.keep_mac) s.push(manual ? 'cut.keepMac' : 'cut.keepMacSwitch');
     if (agent) s.push(j.keep_agent ? 'cut.keepAgent' : 'cut.removeAgent');
@@ -539,7 +686,7 @@
   // is known about it. Only what the manager recorded is claimed: a removal
   // the source confirmed, a guest clean-up finalize.sh reported, a boot
   // image the manager detached itself.
-  //   agent    agentless | bootimage | unknown | kept | there | removing | removed | partial | refused | unreachable
+  //   agent    agentless | bootimage | unknown | kept | there | removing | removed | partial | refused | unreachable | after-off
   //   guest    agentless | bootimage | unknown | kept | removed | nothing | partial | not-run
   //   snapshots agentless (one per copy, removed after it) | vss (Windows shadow copies) | none | bootimage
   //   iso      detached | manual
@@ -561,7 +708,7 @@
     else agent = { id: 'agent', state: j.keep_agent ? 'kept' : 'there' };
     if (agent.state === 'kept' && n.online) agent.can = true;
     if (agent.state === 'there' || agent.state === 'refused' || agent.state === 'partial' || agent.state === 'unreachable') agent.can = canRemoveAgent(n);
-    if (!n.online && agent.state !== 'removed' && agent.state !== 'agentless' && agent.state !== 'unknown' && agent.state !== 'removing') agent.command = (r && r.command) || n.uninstall_command || '';
+    if (!n.online && agent.state !== 'removed' && agent.state !== 'agentless' && agent.state !== 'unknown' && agent.state !== 'removing' && agent.state !== 'after-off') agent.command = (r && r.command) || n.uninstall_command || '';
     if (agent.state === 'removing' && !n.online) { agent.state = 'unreachable'; agent.command = (r && r.command) || n.uninstall_command || ''; }
     rows.push(agent);
     var g = j.guest_cleanup || null;
@@ -702,9 +849,9 @@
 
   HC.core = {
     STEPS: STEPS, INTERVALS: INTERVALS, FILTERS: FILTERS, SORTS: SORTS,
-    isZeroTime: isZeroTime, ms: ms, versionOlder: versionOlder, stage: stage, fits: fits, model: model, actionsFor: actionsFor, lateStart: lateStart, unseen: unseen,
-    headline: headline, Rates: Rates, size: size, duration: duration, calmKind: calmKind, ago: ago, clock: clock, when: when, whenZoned: whenZoned, zone: zone,
-    intervalText: intervalText, cutoverSteps: cutoverSteps, shutdownFirst: shutdownFirst, sourceAfter: sourceAfter, sourceChoices: sourceChoices, disconnectHint: disconnectHint, preflight: preflight, filterItems: filterItems, matchesQuery: matchesQuery, causeOf: causeOf, searchWords: searchWords,
+    isZeroTime: isZeroTime, ms: ms, versionOlder: versionOlder, stage: stage, fits: fits, model: model, actionsFor: actionsFor, lateStart: lateStart, unseen: unseen, wentBack: wentBack, canGoBack: canGoBack,
+    headline: headline, Rates: Rates, size: size, duration: duration, calmKind: calmKind, ago: ago, clock: clock, when: when, whenZoned: whenZoned, zone: zone, localTimes: localTimes,
+    intervalText: intervalText, cutoverSteps: cutoverSteps, winAgent: winAgent, pauseHoldWanted: pauseHoldWanted, stopServices: stopServices, canPause: canPause, shutdownFirst: shutdownFirst, disconnectFirst: disconnectFirst, sourceAfter: sourceAfter, sourceChoices: sourceChoices, disconnectHint: disconnectHint, preflight: preflight, filterItems: filterItems, matchesQuery: matchesQuery, causeOf: causeOf, searchWords: searchWords,
     lastPass: lastPass, verifyOf: verifyOf, lastOkCopy: lastOkCopy, forecastKeys: forecastKeys, compareNames: compareNames, isManualDest: isManualDest,
     hasAgent: hasAgent, canRemoveAgent: canRemoveAgent, cleanupRows: cleanupRows, planned: planned, leftToDo: leftToDo
   };

@@ -599,3 +599,53 @@ func TestCertificate(t *testing.T) {
 		t.Fatal("a short fingerprint accepted")
 	}
 }
+
+// A source VM's cards are switched off the network and back by "connect"
+// alone: every card goes back in the edit as SCP returned it, a card that
+// is as asked already is left alone, only the named cards come back, and
+// the result is read back from SCP.
+func TestSetCardsConnected(t *testing.T) {
+	f := newFakeSCP(t)
+	c := f.client(t)
+	cx := context.Background()
+	before, err := c.Server(cx, "srv-mig")
+	if err != nil || len(before.Cards) == 0 || !before.Cards[0].Connected {
+		t.Fatalf("before: %+v %v", before.Cards, err)
+	}
+	was, _, err := c.SetCardsConnected(cx, "srv-mig", false, nil)
+	if err != nil || len(was) != len(before.Cards) || was[0].VIFID != "net0" || !was[0].Connected {
+		t.Fatalf("disconnect: %+v %v", was, err)
+	}
+	var sent map[string]interface{}
+	json.Unmarshal(f.bodies["PUT /janus/20210725/servers/srv-mig"], &sent)
+	n := sent["networks"].([]interface{})[0].(map[string]interface{})
+	if _, has := sent["group_id"]; has || n["connect"] != 0.0 || n["mac_address"] != migMAC || n["device_id"] != before.Cards[0].SwitchID || len(sent["networks"].([]interface{})) != len(before.Cards) {
+		t.Fatalf("edit body %v", sent)
+	}
+	after, _ := c.Server(cx, "srv-mig")
+	if after.Cards[0].Connected || after.Cards[0].MAC != before.Cards[0].MAC || after.Cards[0].SwitchID != before.Cards[0].SwitchID {
+		t.Fatalf("after the disconnect: %+v", after.Cards[0])
+	}
+	if !strings.Contains(was[0].Where(), "switch") {
+		t.Fatalf("where the card was: %q", was[0].Where())
+	}
+	// Already off: nothing is sent.
+	delete(f.bodies, "PUT /janus/20210725/servers/srv-mig")
+	if again, _, err := c.SetCardsConnected(cx, "srv-mig", false, nil); err != nil || again != nil || f.bodies["PUT /janus/20210725/servers/srv-mig"] != nil {
+		t.Fatalf("a second disconnect: %+v %v", again, err)
+	}
+	// Back: a card that is not named stays as it is; the named one comes back.
+	if back, _, err := c.SetCardsConnected(cx, "srv-mig", true, []string{"net7"}); err != nil || back != nil {
+		t.Fatalf("a card the VM does not have: %+v %v", back, err)
+	}
+	back, _, err := c.SetCardsConnected(cx, "srv-mig", true, []string{"net0"})
+	if err != nil || len(back) != 1 {
+		t.Fatalf("reconnect: %+v %v", back, err)
+	}
+	if after, _ = c.Server(cx, "srv-mig"); !after.Cards[0].Connected {
+		t.Fatalf("after the reconnect: %+v", after.Cards[0])
+	}
+	if _, _, err := c.SetCardsConnected(cx, "", false, nil); err == nil {
+		t.Fatal("no VM id taken")
+	}
+}

@@ -13,17 +13,26 @@ package manager
 //	GET /api/migration-report?lang=th         Thai (default: English)
 //	GET /api/migration-report?tz=420          times in the reader's zone (minutes east of UTC; default: the manager's)
 //	GET /api/migration-report?customer=NAME   whose machines these are (default: the name set in Settings)
+//	GET /api/migration-report?wave=W          the machines of one wave; app_group=G: of one application group
+//	GET /api/migration-report?full=1          every machine with its own page (default for several machines: the
+//	                                          first page, the list, and a page for each machine that is not closed)
+//
+// The page itself is reportpage.go (what it states) and reporthtml.go (how
+// it looks).
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/csv"
 	"fmt"
-	"html/template"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 
+	"hcimig/internal/addrlook"
+	"hcimig/internal/inventory"
+	"hcimig/internal/platform"
 	"hcimig/internal/proto"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
@@ -35,11 +44,12 @@ type reportCopy struct {
 	Start    time.Time
 	Seconds  float64
 	Final    bool
-	Result   string // ok | failed | stopped
+	Result   string // ok | failed | stopped (by a person) | paused (by the manager, to wait its turn)
 	Compared int64
 	// NotRead, Written: a copy that read only what was written since the
 	// copy before (Written) and did not read the rest again (NotRead).
 	NotRead, Written, Checked int64
+	Named                     int64 // what the source's record named (Pass.Named); Written: the whole blocks holding it
 	Whole                     int64
 	WholeDisks                int
 	// Why: for a copy after the first that compared every block, why it
@@ -58,7 +68,11 @@ type reportCopy struct {
 type reportMachine struct {
 	ID, Name, State, Detail string
 	Wave                    string
-	Created                 time.Time
+	// AppGroup, AppTier: its application group and its place in the
+	// group's start order (appgroup.go).
+	AppGroup string
+	AppTier  int
+	Created  time.Time
 
 	// Source
 	Source, Platform, OS, Kernel, Firmware, Via string
@@ -86,8 +100,21 @@ type reportMachine struct {
 
 	// Options
 	Freeze, Shutdown, Start, KeepMAC, KeepAgent, HasAgent, VirtioOff bool
-	SourceAfter                                                      string // keep | disconnect | shutdown
-	Schedule                                                         int
+	// FreezeNA: hcimig cannot pause this kind of source (winsource.go).
+	FreezeNA bool
+	// A Windows machine read by its agent: the shadow copies its last copy
+	// was read from, the services chosen to be stopped before the final
+	// copy, and those that are left stopped on the source after the cutover.
+	Shadow *ShadowNote
+	// FinalLive: volumes the final copy read without a shadow copy
+	// (shadowlive.go); Live: the last regular copy did, and whether a
+	// person confirmed going on as it is.
+	FinalLive   []string
+	Live        *ShadowLive
+	StopSvc     []string
+	SvcLeftStop []string
+	SourceAfter string // keep | disconnect | shutdown
+	Schedule    int
 
 	// Numbers
 	Copies      []reportCopy
@@ -96,7 +123,41 @@ type reportMachine struct {
 	Changed     int64
 	FirstCopy   time.Time
 	CutoverAt   time.Time // when the new VM was switched to its own disk
-	CutoverSecs float64
+	// CutoverEnd: when its cutover ended (the new VM started): later than
+	// CutoverAt by the wait for its application group.
+	CutoverEnd time.Time
+	// RanOn: how long the source ran on after its final copy (moments.go).
+	RanOn *RanOn
+	// PausedSecs: how long its writes were paused for the final copy, the
+	// figure the group report shows (pausedSecs; 0: not known).
+	PausedSecs float64
+	// ToolsInstalling: the platform's tools are being installed in the new
+	// VM by itself (scheduled at the cutover, no last word yet).
+	ToolsInstalling bool
+	CutoverSecs     float64
+	HeldSecs        float64 // how long the cutover waited for a person (Pass.Held): not in CutoverSecs
+	// Problem: what holds up a machine that is not cut over, in words, when
+	// the list of machines counts it among the problems (a source or a new
+	// VM that does not report): a person's turn, also in a wave's report.
+	Problem string
+	// SrcPower: the source VM's power as its platform last listed it
+	// ("poweredOff", "stopped", ...; "" = not known).
+	SrcPower string
+	// LeftOut: the source's disks this migration does not copy (Disks to
+	// copy), by name and size. RolesLooked: whether anything looked for
+	// the machine's roles (none found is then said, not left empty).
+	// LeftLater: those of LeftOut that were added to the source after the
+	// migration was set up (not left out by a choice).
+	LeftOut   []string
+	LeftLater map[string]bool
+	// Unused: the new VM's disks no copy writes (Job.UnusedDisks), by size.
+	Unused      []string
+	RolesLooked bool
+	// A cutover that a person took back: when it was, how long it took.
+	// CutoverAt stays empty for it (the machine is not cut over now).
+	BackCutAt   time.Time
+	BackCutSecs float64
+	BackBus     string // the new VM's disk type at that cutover
 	Done        bool
 	// The latest copy that compared every block (a verify): when, how much
 	// it compared and how much differed and was written again.
@@ -106,6 +167,12 @@ type reportMachine struct {
 	// Unreadable: source ranges a copy could not read, and whether the
 	// operator chose to cut over with zeros there (unreadable.go).
 	Unreadable *UnreadableNote `json:"unreadable,omitempty"`
+	// Roles: what the machine was found to be where that decides how it
+	// may be migrated (roles.go), each as "label: evidence". RoleAccepted:
+	// a person chose to cut over a domain controller as it was.
+	Roles        []string
+	RoleNames    string // the labels alone, for the CSV
+	RoleAccepted bool
 
 	Tools      string // running | installed (the guest's own report) | waiting | not-known | vm-gone | missing | unknown (older jobs) | scheduled | ""
 	Adaptation []string
@@ -118,17 +185,109 @@ type reportMachine struct {
 	Record     []string
 	FinalNo    int          // number of the final copy that ended the migration
 	Steps      []reportStep // the cutover's steps (reportSteps)
+	// Handoff: the hand-off record (handoff.go): the source's ids, every
+	// card of both machines, what people wrote about the VM. nil for a
+	// machine archived before the record existed.
+	Handoff *Handoff
+
+	// What the page since 2026-12-10 (reportpage.go) states, each with what
+	// it rests on. All of it is the job's own record; nothing is guessed.
+	Check      *AfterCheck // the check after the cutover (aftercheck.go); nil = none was made
+	Back       *WentBack   // a person went back after the cutover (goback.go) and nothing was started since
+	// RanOutside: the source, off for the final copy, was seen running (or
+	// on the network) after it, started outside hcimig (Job.SrcStarted).
+	RanOutside *SrcStarted
+	FinalOK    bool        // its final copy ended well (also when the cutover then waits for a person)
+	FinalStart time.Time
+	AdaptWarn  []string // the adaptation's own warnings (they are in Warnings too)
+	// The look for the source's address on the new VM's network before the
+	// start (addrcheck.go): how it is set (hold | warn | off), what the look
+	// of the final copy found (addrlook's verdict; "" = no look) and its
+	// result as the boot image wrote it.
+	AddrMode, AddrLook, AddrFound string
+	// Hold: the cutover waits for a person (address | hook | group | source).
+	Hold, HoldText string
+	FailedStep     string
+	RoleOff        []string // roles whose source has to be off before the final copy (a domain controller), by label
+	RoleAsk        []string // roles whose application team has to say that they work, by label
+	SvcHeard       bool     // the source said which services it stopped
+	SvcStopped     []string
+	StartedBy      string // who ordered the cutover (Job.CutoverBy)
+	// The row of the imported list this machine was planned from (plan.go).
+	PlanList, PlanKey, PlanOwner string
+	// RecordLines: the lines of the record in all; Record holds the first
+	// and the last reportRecordEnds of them.
+	RecordLines int
+	// Trail: what the stored steps say after the final copy began
+	// (reportTrail), read when a report is made and not under the manager's
+	// lock; TrailRead: they were read (a machine whose steps are no longer
+	// kept says "not known" where a line rests on them).
+	Trail     []reportFact
+	TrailRead bool
+	mark      string // changes when the job's record does (the trail cache)
 }
+
+// reportRecordEnds: the lines of the record a report prints from each end.
+const reportRecordEnds = 15
 
 // reportData builds the report's content. m.mu held by the caller.
 // reportOf is one job's part of the report. m.mu held.
 func (m *Manager) reportOf(j *Job) *reportMachine {
-	r := &reportMachine{ID: j.ID, Name: j.Name, State: j.State, Detail: j.Detail, Created: j.Created, Wave: j.Wave,
-		Destination: j.Destination, Freeze: j.Freeze, Shutdown: j.after() == "shutdown", SourceAfter: j.after(), Start: j.StartDest, KeepMAC: j.KeepMAC,
+	r := &reportMachine{ID: j.ID, Name: j.Name, State: j.State, Detail: j.Detail, Created: j.Created, Wave: j.Wave, AppGroup: j.AppGroup, AppTier: j.AppTier,
+		Destination: j.Destination, Freeze: j.Freeze, Shutdown: cutAfter(j) == "shutdown", SourceAfter: cutAfter(j), Start: j.StartDest, KeepMAC: j.KeepMAC,
 		KeepAgent: j.KeepAgent, Schedule: j.IntervalMin, VirtioOff: j.Params["virtio"] == "off", Done: j.State == "done",
 		Tools: j.Tools, ListWrong: j.NoAlloc, NotAdapted: j.NotAdapted, IDEHidden: j.IDEHidden}
+	r.Handoff = m.handoffOf(j)
+	r.FailedStep, r.StartedBy, r.AddrMode, r.mark = j.FailedStep, j.CutoverBy, m.addrMode(j), fmt.Sprint(j.PassNo, "/", j.logN, "/", j.State)
+	r.SvcHeard, r.SvcStopped = j.SrcSvcHeard, j.SrcSvcStopped
+	if j.RanOn != nil {
+		ro := *j.RanOn
+		r.RanOn = &ro
+	}
+	if j.Freeze {
+		r.PausedSecs = pausedSecs(j)
+	}
+	if !r.SvcHeard && (j.SvcFinalHeard || len(j.SvcLeftStopped) > 0) {
+		// The cutover is done: what the source said it stopped is kept as
+		// the services left stopped (srcServicesTick). A record from before
+		// SvcFinalHeard has only that list, which the source's word made.
+		r.SvcHeard, r.SvcStopped = true, j.SvcLeftStopped
+	}
+	if s := j.SrcStarted; s != nil && j.SrcOffFinal != "" {
+		// It ran after the final copy, started outside hcimig (srclook.go).
+		ss := *s
+		r.RanOutside = &ss
+	}
+	if b := j.Back; b != nil && j.State == "failed" && j.FailedStep == stepGoBack {
+		bb := *b
+		r.Back = &bb
+	}
+	if c := j.Check; c != nil {
+		// Without the row that carries the report's own verdict
+		// (verdict.go): the report works it out from its statements.
+		r.Check = checkWithoutReport(c)
+		r.Check.Rows = append([]CheckRow(nil), r.Check.Rows...)
+	}
+	if p := j.Plan; p != nil {
+		r.PlanList, r.PlanKey, r.PlanOwner = p.List, p.Key, p.Owner
+	}
+	switch {
+	case j.SourceHold != nil && j.SourceHold.Why == "address":
+		r.Hold = "address"
+	case j.SourceHold != nil:
+		r.Hold = "source"
+	case j.HookHold != nil:
+		r.Hold, r.HoldText = "hook", strings.TrimSpace(j.HookHold.Point+": "+j.HookHold.Why+" "+j.HookHold.Answer)
+	case j.GroupWait != nil:
+		r.Hold = "group"
+	}
 	if j.Spec != nil {
 		r.DiskCount = len(j.Spec.DiskMB)
+	}
+	if n := len(j.Passes); n > 0 && j.Passes[n-1].Tools && j.Tools == "waiting" && toolsInstalling(j) {
+		// Not something to do by hand yet: the install runs, or is about
+		// to (the lab, 2026-12-11: the report asked for it while it ran).
+		r.ToolsInstalling = true
 	}
 	if tr := j.ToolsReport; tr != nil && tr.Event == "ok" && r.Tools != "running" {
 		// The platform has not said (or cannot say) that the tools run,
@@ -136,20 +295,47 @@ func (m *Manager) reportOf(j *Job) *reportMachine {
 		// not something left to do (the lab, 2026-12-05).
 		r.Tools = "installed"
 	}
+	r.Shadow, r.StopSvc, r.SvcLeftStop = j.Shadow, stopServices(j), svcLeftOnSource(j)
+	r.FinalLive = append([]string(nil), finalLive(j)...)
+	if l := j.ShadowLive; l != nil {
+		lc := *l
+		r.Live = &lc
+	}
+	for _, b := range j.UnusedDisks {
+		r.Unused = append(r.Unused, transfer.Human(b))
+	}
 	if n := m.Nodes[j.SourceNode]; n != nil {
 		r.Source, r.Via, r.HasAgent = n.Name, n.Via, n.AgentFiles != nil
+		r.FreezeNA = !j.Freeze && freezeIdle(n)
 		if mc := jobMachine(j, n.Machine); mc != nil {
 			r.SourceKnown, r.OnSangfor = true, onSangfor(mc)
 			r.Platform, r.OS, r.Kernel, r.Firmware, r.CPUs, r.MemoryMB = mc.Platform, mc.OS, mc.Kernel, mc.Firmware, mc.CPUs, mc.MemoryMB
-			for _, d := range mc.Disks {
-				if len(j.Disks) > 0 && !contains(j.Disks, d.Name) {
-					continue
-				}
-				r.Disks = append(r.Disks, d.Name+" "+transfer.Human(d.Size))
-				r.DiskBytes += d.Size
+			if os := adaptedOS(j); os != "" && platform.IsAgentless(mc.Platform) {
+				// What the cutover's adaptation found in the guest names it,
+				// as a look at the copied disks does (guestos.go).
+				r.OS = os
 			}
-			for _, c := range mc.NICs {
-				r.NICs = append(r.NICs, strings.TrimSpace(c.Name+" "+c.MAC+" "+strings.Join(c.Addrs, ", ")))
+			copied, left := diskSplit(j, mc) // as at the cutover, once it started
+			for _, d := range left {
+				t := d.Name + " " + transfer.Human(d.Bytes)
+				r.LeftOut = append(r.LeftOut, t)
+				if d.Later {
+					if r.LeftLater == nil {
+						r.LeftLater = map[string]bool{}
+					}
+					r.LeftLater[t] = true
+				}
+			}
+			for _, d := range copied {
+				r.Disks = append(r.Disks, d.Name+" "+transfer.Human(d.Bytes))
+				r.DiskBytes += d.Bytes
+			}
+			for i, c := range mc.NICs {
+				addrs := c.Addrs
+				if i < len(j.SrcAddrsCut) {
+					addrs = j.SrcAddrsCut[i] // as when the cutover started
+				}
+				r.NICs = append(r.NICs, strings.TrimSpace(c.Name+" "+c.MAC+" "+strings.Join(addrs, ", ")))
 			}
 		}
 	}
@@ -207,6 +393,11 @@ func (m *Manager) reportOf(j *Job) *reportMachine {
 		c := reportCopy{No: j.PassNo - len(j.Passes) + i + 1, Start: p.Start, Seconds: p.Seconds, Final: p.Final, Compared: p.Compared,
 			Changed: p.Changed, Wire: p.Wire, ReadErrs: p.ReadErrs, Retry: p.Retry, Result: "ok"}
 		switch {
+		case p.Stopped && p.Paused:
+			// Ended by the manager to wait its turn (pace.go, a cutover
+			// that goes first), not by a person (the lab, release 143:
+			// the report said "stopped by a person").
+			c.Result = "paused"
 		case p.Stopped:
 			c.Result = "stopped"
 		case !p.OK:
@@ -217,7 +408,7 @@ func (m *Manager) reportOf(j *Job) *reportMachine {
 			// Read only what the source's record said was written: said,
 			// so that "Compared" (the whole disks) is not taken for what
 			// was read (the lab, 2026-12-05).
-			c.NotRead, c.Written, c.Checked = p.NotRead, p.Written, p.Checked
+			c.NotRead, c.Written, c.Checked, c.Named = p.NotRead, p.Written, p.Checked, p.Named
 			c.Whole, c.WholeDisks = p.Whole, p.WholeDisks
 		case p.ReportWrong:
 			c.Why = "record-wrong"
@@ -241,12 +432,27 @@ func (m *Manager) reportOf(j *Job) *reportMachine {
 		if p.Rehash && p.OK && !p.Stopped {
 			r.Verified, r.VerifyCompared, r.VerifyRepaired = p.Start, p.Compared, p.Changed
 		}
+		if p.Final && p.OK && p.GivenUp && r.Back != nil {
+			r.BackCutSecs, r.HeldSecs = p.Cutover, p.Held
+			r.BackBus = "ide"
+			if p.Virtio && !r.VirtioOff {
+				r.BackBus = "virtio"
+			}
+			r.BackCutAt = p.Start.Add(time.Duration(p.Cutover * float64(time.Second)))
+			if p.Cutover == 0 {
+				r.BackCutAt = p.Start.Add(time.Duration(p.Seconds * float64(time.Second)))
+			}
+		}
 		if p.Final && p.OK && r.Done {
 			r.FinalNo = c.No
-			r.CutoverSecs = p.Cutover
+			r.CutoverSecs, r.HeldSecs = p.Cutover, p.Held
 			r.CutoverAt = p.Start.Add(time.Duration(p.Cutover * float64(time.Second)))
 			if j.CutoverAsked != nil && p.Cutover == 0 {
 				r.CutoverAt = p.Start.Add(time.Duration(p.Seconds * float64(time.Second)))
+			}
+			r.CutoverEnd = r.CutoverAt
+			if p.Ended != nil && p.Ended.After(r.CutoverEnd) {
+				r.CutoverEnd = *p.Ended
 			}
 			r.Bus = "ide"
 			if p.Virtio && !r.VirtioOff {
@@ -255,6 +461,12 @@ func (m *Manager) reportOf(j *Job) *reportMachine {
 			if r.Tools == "" && p.Tools {
 				r.Tools = "scheduled"
 			}
+			// What the adaptation said is this final copy's alone: an
+			// earlier cutover that was gone back from or given up adapted
+			// a system that is not the one that runs. The lab, release
+			// 144: four warnings of such cutovers made a clean one end in
+			// "look at the new VM".
+			r.Warnings, r.Adaptation = nil, nil
 			for _, l := range strings.Split(p.Finalize, "\n") {
 				l = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), "[finalize]"))
 				switch {
@@ -266,6 +478,30 @@ func (m *Manager) reportOf(j *Job) *reportMachine {
 			}
 		}
 	}
+	if n := len(j.Passes); n > 0 && j.Passes[n-1].Final && j.Passes[n-1].OK && !j.Passes[n-1].Stopped {
+		p := &j.Passes[n-1]
+		r.FinalOK, r.FinalStart = true, p.Start
+		if r.FinalNo == 0 {
+			r.FinalNo = j.PassNo // also for a cutover that waits for a person: its steps are read
+		}
+		if res, ok := addrlook.LastResult(p.Finalize); ok {
+			r.AddrLook, r.AddrFound = res.Verdict, res.String()
+		}
+		if !r.Done {
+			// A cutover that waits for a person after its final copy: what
+			// the adaptation said is known already.
+			for _, l := range strings.Split(p.Finalize, "\n") {
+				l = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), "[finalize]"))
+				switch {
+				case strings.HasPrefix(l, "WARN:"):
+					r.Warnings = append(r.Warnings, strings.TrimSpace(strings.TrimPrefix(l, "WARN:")))
+				case strings.HasPrefix(l, "RESULT "):
+					r.Adaptation = append(r.Adaptation, strings.TrimPrefix(l, "RESULT "))
+				}
+			}
+		}
+	}
+	r.AdaptWarn = append([]string(nil), r.Warnings...)
 	if g := j.Guest; g != nil {
 		r.AgentCopy = g.State
 	}
@@ -278,24 +514,66 @@ func (m *Manager) reportOf(j *Job) *reportMachine {
 		}
 		r.Warnings = append(r.Warnings, w)
 	}
-	r.Record = append(r.Record, m.fullLog(j)...)
+	for _, ro := range rolesOf(j) {
+		r.Roles = append(r.Roles, inventory.RoleLabel(ro)+": "+ro.Evidence)
+		if ro.Kind == inventory.RoleDC {
+			r.RoleOff = append(r.RoleOff, inventory.RoleLabel(ro))
+		} else if !contains(r.RoleAsk, inventory.RoleLabel(ro)) {
+			r.RoleAsk = append(r.RoleAsk, inventory.RoleLabel(ro))
+		}
+	}
+	r.RoleNames = roleNames(rolesOf(j))
+	if r.RolesLooked = j.GuestRoles != nil; r.RolesLooked && r.RoleNames == "" {
+		r.RoleNames = "none found" // looked, and nothing that decides how it is migrated
+	}
+	if n := m.Nodes[j.SourceNode]; n != nil && n.Conn != "" && n.VMRef != "" {
+		r.SrcPower = m.listedPower(n.Conn, n.VMRef)
+	}
+	if a := j.RoleAck; a != nil {
+		r.RoleAccepted = true
+		r.Warnings = append(r.Warnings, "this machine is a "+strings.ReplaceAll(a.Kind, "-", " ")+" and its source was not shut down or taken off the network before the final copy; a person chose to cut over that way")
+	}
+	full := m.fullLog(j)
+	r.RecordLines = len(full)
+	if len(full) > 2*reportRecordEnds {
+		// The ends only: a report of thousands of machines holds 30 lines
+		// of each, not 200.
+		r.Record = append(append(r.Record, full[:reportRecordEnds]...), full[len(full)-reportRecordEnds:]...)
+	} else {
+		r.Record = append(r.Record, full...)
+	}
 	return r
 }
 
 func (m *Manager) reportData(only string) []*reportMachine {
 	var out []*reportMachine
+	cx := m.rowContext()
+	add := func(j *Job) {
+		r := m.reportOf(j)
+		// What the list of machines counts as a problem is one in the
+		// report too (lab, 2026-12-10: five such machines were "Not
+		// finished: copied" and not in "What needs a person").
+		if row := m.jobRow(j, cx); row.Group == "problem" && row.Cause != "" && !r.Done && r.Back == nil {
+			r.Problem = causeText(row.Cause)
+		}
+		out = append(out, r)
+	}
 	if only != "" {
 		if j := m.Jobs[only]; j != nil {
-			out = append(out, m.reportOf(j))
+			add(j)
 		}
 	} else {
 		for _, j := range m.Jobs {
-			out = append(out, m.reportOf(j))
+			add(j)
 		}
 	}
 	for _, a := range m.archive {
 		if a.Report != nil && (only == "" || only == a.ID) {
-			out = append(out, a.Report)
+			// A copy: the report adds what it reads from the stored steps,
+			// and the archive's own record is not written to outside the lock.
+			cp := *a.Report
+			cp.mark = "archived"
+			out = append(out, &cp)
 		}
 	}
 	sort.Slice(out, func(a, b int) bool {
@@ -325,29 +603,48 @@ var reportWords = map[string]map[string]string{
 		"a.tools": "HCI tools: set to install by themselves at the first start of the new VM.", "a.net.scheduled": "Fixed IP settings: given back by themselves at the first start (%s).",
 		"a.net.dhcp": "IP settings: the system uses DHCP; nothing to give back.", "a.net.not": "Fixed IP settings: NOT given back (%s). Type them on the new VM's console.",
 		"a.net.off": "Fixed IP settings: not given back; this is switched off in Settings.", "a.none": "Nothing was adapted.", "a.enc": "Encrypted system volume: %s.",
-		"a.agent":      "hcimig's own files in the copied system: %s removed, %s not found, %s refused, %s skipped.",
-		"s.pass.start": "Final copy started", "s.source.freeze": "Writes on the source held", "s.source.vss": "Shadow copy taken on the source (VSS)", "s.source.snapshot": "Snapshot of the source taken",
+		"a.agent":           "hcimig's own files in the copied system: %s removed, %s not found, %s refused, %s skipped.",
+		"s.source.services": "Chosen services stopped on the source",
+		"s.pass.start":      "Final copy started", "s.source.freeze": "Writes on the source held", "s.source.vss": "Shadow copy taken on the source (VSS)", "s.source.snapshot": "Snapshot of the source taken",
 		"s.disk.send": "Disk compared and sent", "s.source.snapshot-remove": "Snapshot of the source removed", "s.source.thaw": "Writes on the source released", "s.finalize": "Copied system adapted for HCI",
-		"s.pass.done": "Final copy finished", "s.cleanup.agent": "hcimig removed from the source", "s.boot.switch-to-disk": "New VM switched to its own disk", "s.power.source-off": "Source shut down", "s.power.source-keep": "Source not shut down",
+		"s.pass.done": "Final copy finished", "s.cleanup.agent": "hcimig removed from the source", "s.boot.switch-to-disk": "New VM switched to its own disk", "s.power.source-off": "Source shut down", "s.power.source-keep": "Source not shut down", "s.power.source-on": "Source started again", "s.power.source-wasoff": "Source was off already: nothing was shut down", "s.power.source-leftoff": "Source left off: it was off before the cutover",
 		"s.power.dest-on": "New VM started", "s.tools.load": "HCI's tools image put into the new VM",
 		"title": "Migration report", "made": "Made", "by": "by hcimig build", "machines": "Machines", "none": "No machine has been set up for migration yet.",
+		"groups": "Application groups", "g.group": "Group", "g.tier": "Tier", "g.part": "In the group's cutover", "g.started": "New VM started", "g.up": "Counted as up", "g.how": "How that was decided",
+		"g.none": "No cutover of this group has been started.", "g.asked": "Cutover of the group asked", "g.by": "by", "g.ended": "ended", "g.running": "still running", "g.result": "Result", "g.decisions": "Decided by people while it was held",
+		"g.order": "Machines of one group are cut over together: final copies in reverse start order, no new VM started until every machine was ready, then the new VMs tier by tier from tier 1.",
+		"gp.done": "finished: every tier started and up", "gp.given-up": "given up before any new VM was started", "gp.not-started": "not started; nothing was changed", "gp.held": "held, waits for a person", "gp.run": "running",
+		"gs.left-out": "left out", "gs.waiting": "waiting", "gs.copy-before": "copy before the cutover", "gs.final-copy": "final copy", "gs.ready": "ready, not started", "gs.source-told": "ready, source told",
+		"gs.starting": "starting", "gs.started": "started", "gs.up": "started and up", "gs.failed": "failed", "gs.given-up": "given up", "gs.": "no part", "gs.went-back": "went back after the cutover",
+		"g.holds": "Held for a person", "g.away": "Service away", "g.away.d": "From the first source of the group that went off (or whose writes stayed paused until then) to the last new VM counted as up; per tier the same for its machines.",
+		"g.moment": "Final copy's moment", "g.paused": "writes paused %s", "g.ranon": "ran on %s after it",
+		"gm.writes paused": "writes paused", "gm.shadow copy made": "shadow copy made", "gm.snapshot made": "snapshot made", "gm.source opened": "source opened", "gm.": "—",
 		"summary": "Summary", "machine": "Machine", "from": "From", "to": "New VM", "state": "State", "size": "Disks", "sent": "Sent over the network",
 		"copies": "Copies", "copytime": "Time spent copying", "cutover": "Cutover", "cutoverat": "Cut over at", "cutovertook": "Cutover took", "tools": "HCI tools",
 		"verified": "Compared every block", "verifycompared": "compared", "verifyrepaired": "differences repaired:",
 		"source": "Source", "newvm": "New VM on the destination", "options": "Options chosen", "numbers": "Numbers", "os": "System", "platform": "Read through",
+		"roles":    "Found to be",
 		"firmware": "Firmware", "cpu": "CPU and memory", "disks": "Disks", "nics": "Network cards", "dest": "Destination", "network": "Network", "storage": "Storage",
 		"pool": "SCP resource pool", "tenant": "Tenant", "vmgroup": "VM group", "handover": "Hand-over to SCP", "ho_waiting": "at the cutover", "ho_running": "running now", "ho_done": "done: the VM is in its tenant", "ho_failed": "failed: not yet in its tenant",
 		"vmid": "VM id", "macs": "MAC addresses", "bus": "Disk after the cutover", "nic": "Network cards after the cutover",
 		"nic.driver": "%s: the system carries the VirtIO network driver", "nic.no-driver": "%s: the system was not found to carry the VirtIO network driver",
 		"nic.job": "%s: this machine's setting", "nic.platform": "%s: the platform did not take the model asked for; see the warnings",
 		"a.virtionet.yes": "Network driver: the system has the VirtIO network driver; the new VM's network cards are VirtIO.", "a.virtionet.no": "Network driver: the system has no VirtIO network driver; the new VM's network cards are e1000.",
+		"freeze.na": "No: hcimig cannot pause the writes of this kind of source",
+		"shadow":    "Shadow copies of the last copy (Windows)", "shadow.writers": "One set of %d volume(s), taken at one moment with the applications' writers.",
+		"shadow.set":     "One set of %d volume(s), taken at one moment, without the applications' writers (as after a power cut at that moment).",
+		"shadow.volumes": "A shadow copy per volume, %d volumes one after the other, seconds apart, without the applications' writers.",
+		"shadow.one":     "A plain shadow copy of %d volume, without the applications' writers (as after a power cut at that moment).",
+		"shadow.took":    "%d writer(s) took part.", "shadow.failed": "Did NOT do their part: %s.", "shadow.apart": "Not in the set, with a shadow copy of their own moment: %s.",
+		"stopsvc": "Services stopped on the source before the final copy", "svcleft": "Left stopped on the source after the cutover:",
 		"freeze": "Pause the source for the final copy", "shutdown": "The source at cutover", "after.keep": "left running, on the network", "after.disconnect": "network cards disabled, left running", "after.shutdown": "shut down",
 		"start": "Start the new VM after cutover", "keepmac": "Same MAC addresses as the source", "agent": "Remove the agent from the source", "schedule": "Copy on a schedule",
 		"yes": "Yes", "no": "No", "every": "every %d minutes", "off": "off", "num": "No.", "started": "Started", "took": "Took", "kind": "Kind", "compared": "Compared",
-		"changed": "Changed", "wire": "Sent", "result": "Result", "copy": "copy", "final": "final copy", "ok": "done", "failed": "FAILED", "stopped": "stopped by a person",
+		"changed": "Changed", "wire": "Sent", "result": "Result", "copy": "copy", "final": "final copy", "ok": "done", "failed": "FAILED", "stopped": "stopped by a person", "paused": "paused by hcimig to wait its turn",
 		"unchanged": "the source had not changed; it was checked, not read again", "onlywritten": "read only what was written since the copy before (%s); the other %s were not read again",
 		"onlywritten.checked": "read only what was written since the copy before (%s) and a check sample (%s); the other %s were not read again",
 		"onlywritten.whole":   "%d disk(s) (%s) had no record of what was written and were compared in full",
+		"written.named":       "%s named by the source's record, in %s of whole blocks",
 		"why.record-wrong":    "a check in this copy caught the source's record of what was written being wrong; the copy then compared every block",
 		"why.verify":          "compared every block, and read the new VM's disks again for it",
 		"why.audit":           "compared every block, to check the source's record of what was written",
@@ -360,7 +657,8 @@ var reportWords = map[string]map[string]string{
 		"t.running": "installed: the new VM started its system", "t.waiting": "not reported yet: open the VM's console", "t.not-known": "not known from this platform: open the VM's console", "t.vm-gone": "the VM is no longer on the platform", "t.missing": "NOT running: install them from HCI's console", "t.unknown": "not known (HCI could not be asked)",
 		"t.scheduled": "set to install at the first start", "t.none": "not installed by hcimig", "t.installed": "installed: the install inside the new VM reported success",
 		"do.finish": "The migration is not finished.", "do.tools": "Install the HCI tools (vmTools) in the new VM from HCI's console.",
-		"do.oldtools": "Windows: uninstall the old platform's tools (for example VMware Tools) in the new VM.", "do.ip": "Check the new VM's IP settings; a Windows machine with a fixed address may need it set again.",
+		"do.tools.running": "The HCI tools (vmTools) are being installed in the new VM by hcimig: look again when that has ended (the machine's page says it); install them from HCI's console only if it did not succeed.",
+		"do.oldtools":      "Windows: uninstall the old platform's tools (for example VMware Tools) in the new VM.", "do.ip": "Check the new VM's IP settings; a Windows machine with a fixed address may need it set again.",
 		"do.source":    "The source was left running: shut it down or disconnect it before the new VM is used, then delete it when you are satisfied.",
 		"do.sourceoff": "The source was told to shut down: check that it is off, and delete it when you are satisfied with the new VM.",
 		"do.sourcenet": "The source was taken off the network (its network cards were disabled; it still runs): check that, and enable the cards again only to go back. Delete it when you are satisfied with the new VM.",
@@ -380,29 +678,65 @@ var reportWords = map[string]map[string]string{
 		"a.tools": "เครื่องมือของ HCI: ตั้งให้ติดตั้งเองเมื่อเปิด VM ใหม่ครั้งแรก", "a.net.scheduled": "ค่า IP แบบกำหนดเอง: จะถูกคืนเองเมื่อเปิดเครื่องครั้งแรก (%s)",
 		"a.net.dhcp": "การตั้งค่า IP: ระบบใช้ DHCP ไม่มีอะไรต้องคืน", "a.net.not": "ค่า IP แบบกำหนดเอง: ไม่ได้คืนให้ (%s) ต้องพิมพ์เองที่ console ของ VM ใหม่",
 		"a.net.off": "ค่า IP แบบกำหนดเอง: ไม่ได้คืนให้ เพราะปิดไว้ใน การตั้งค่า", "a.none": "ไม่มีการปรับระบบ", "a.enc": "System volume ถูกเข้ารหัส: %s",
-		"a.agent":      "ไฟล์ของ hcimig ในระบบที่คัดลอกมา: ลบแล้ว %s ไม่พบ %s ถูกปฏิเสธ %s ข้าม %s",
-		"s.pass.start": "เริ่มคัดลอกรอบสุดท้าย", "s.source.freeze": "พักการเขียนบนเครื่องต้นทาง", "s.source.vss": "สร้าง shadow copy บนเครื่องต้นทาง (VSS)", "s.source.snapshot": "สร้าง snapshot ของเครื่องต้นทาง",
+		"a.agent":           "ไฟล์ของ hcimig ในระบบที่คัดลอกมา: ลบแล้ว %s ไม่พบ %s ถูกปฏิเสธ %s ข้าม %s",
+		"s.source.services": "หยุดบริการที่เลือกไว้บนเครื่องต้นทาง",
+		"s.pass.start":      "เริ่มคัดลอกรอบสุดท้าย", "s.source.freeze": "พักการเขียนบนเครื่องต้นทาง", "s.source.vss": "สร้าง shadow copy บนเครื่องต้นทาง (VSS)", "s.source.snapshot": "สร้าง snapshot ของเครื่องต้นทาง",
 		"s.disk.send": "เทียบและส่งดิสก์", "s.source.snapshot-remove": "ลบ snapshot ของเครื่องต้นทาง", "s.source.thaw": "ปล่อยการเขียนบนเครื่องต้นทาง", "s.finalize": "ปรับระบบที่คัดลอกมาให้เข้ากับ HCI",
-		"s.pass.done": "จบการคัดลอกรอบสุดท้าย", "s.cleanup.agent": "ลบ hcimig ออกจากเครื่องต้นทาง", "s.boot.switch-to-disk": "สลับ VM ใหม่ไปบูตจากดิสก์ของตัวเอง", "s.power.source-off": "ปิดเครื่องต้นทาง", "s.power.source-keep": "ไม่ได้ปิดเครื่องต้นทาง",
+		"s.pass.done": "จบการคัดลอกรอบสุดท้าย", "s.cleanup.agent": "ลบ hcimig ออกจากเครื่องต้นทาง", "s.boot.switch-to-disk": "สลับ VM ใหม่ไปบูตจากดิสก์ของตัวเอง", "s.power.source-off": "ปิดเครื่องต้นทาง", "s.power.source-keep": "ไม่ได้ปิดเครื่องต้นทาง", "s.power.source-on": "เปิดเครื่องต้นทางอีกครั้ง", "s.power.source-wasoff": "เครื่องต้นทางปิดอยู่แล้ว: ไม่ได้สั่งปิด", "s.power.source-leftoff": "ปล่อยเครื่องต้นทางปิดไว้: ปิดอยู่ก่อน Cutover แล้ว",
 		"s.power.dest-on": "เปิด VM ใหม่", "s.tools.load": "ใส่ image เครื่องมือของ HCI ใน VM ใหม่",
 		"title": "รายงานการย้ายเครื่อง", "made": "จัดทำเมื่อ", "by": "โดย hcimig build", "machines": "จำนวนเครื่อง", "none": "ยังไม่มีเครื่องที่ตั้งค่าการย้าย",
+		"groups": "กลุ่มแอปพลิเคชัน", "g.group": "กลุ่ม", "g.tier": "ลำดับชั้น", "g.part": "ในการ cutover ของกลุ่ม", "g.started": "เปิด VM ใหม่เมื่อ", "g.up": "นับว่าพร้อมใช้งานเมื่อ", "g.how": "ตัดสินจากอะไร",
+		"g.none": "ยังไม่เคยเริ่ม cutover ของกลุ่มนี้", "g.asked": "สั่ง cutover ทั้งกลุ่มเมื่อ", "g.by": "โดย", "g.who.admin": "ผู้ดูแลระบบ", "g.who.account": "บัญชี ", "g.ended": "จบเมื่อ", "g.running": "ยังทำงานอยู่", "g.result": "ผล", "g.decisions": "สิ่งที่คนตัดสินใจระหว่างที่กลุ่มหยุดรอ",
+		"g.order": "เครื่องในกลุ่มเดียวกันถูก cutover พร้อมกัน: คัดลอกรอบสุดท้ายย้อนลำดับการเปิดเครื่อง ไม่เปิด VM ใหม่จนกว่าทุกเครื่องจะพร้อม แล้วเปิด VM ใหม่ทีละชั้นเริ่มจากชั้น 1",
+		"gp.done": "เสร็จ: ทุกชั้นเปิดและพร้อมใช้งาน", "gp.given-up": "ยกเลิกก่อนเปิด VM ใหม่เครื่องใด", "gp.not-started": "ไม่ได้เริ่ม ไม่มีอะไรถูกเปลี่ยน", "gp.held": "หยุดรอ ให้คนตัดสินใจ", "gp.run": "กำลังทำงาน",
+		"gs.left-out": "ไม่ได้ร่วม", "gs.waiting": "รอ", "gs.copy-before": "คัดลอกก่อน cutover", "gs.final-copy": "คัดลอกรอบสุดท้าย", "gs.ready": "พร้อม ยังไม่เปิด", "gs.source-told": "พร้อม สั่งเครื่องต้นทางแล้ว",
+		"gs.starting": "กำลังเปิด", "gs.started": "เปิดแล้ว", "gs.up": "เปิดแล้วและพร้อมใช้งาน", "gs.failed": "ล้มเหลว", "gs.given-up": "ยกเลิก", "gs.": "ไม่ได้ร่วม", "gs.went-back": "ย้อนกลับหลัง cutover",
+		"g.holds": "หยุดรอให้คนตัดสินใจ", "g.away": "ช่วงที่บริการหยุด", "g.away.d": "ตั้งแต่เครื่องต้นทางเครื่องแรกของกลุ่มปิดหรือออกจากเครือข่าย (หรือพักการเขียนต่อจนถึงตอนนั้น) จนถึง VM ใหม่เครื่องสุดท้ายนับว่าพร้อมใช้งาน แต่ละชั้นนับแบบเดียวกันสำหรับเครื่องในชั้นนั้น",
+		"g.moment": "จุดเวลาของการคัดลอกรอบสุดท้าย", "g.paused": "พักการเขียน %s", "g.ranon": "ทำงานต่อ %s หลังจากนั้น",
+		"gm.writes paused": "พักการเขียน", "gm.shadow copy made": "ทำ shadow copy", "gm.snapshot made": "ทำ snapshot", "gm.source opened": "เปิดอ่านต้นทาง", "gm.": "—",
+		"gup.left off, as chosen": "ไม่เปิด ตามที่เลือกไว้", "gup.its system is up, as the check after its cutover found": "ระบบเปิดขึ้นแล้ว ตามที่การตรวจหลัง cutover พบ",
+		"gup.its system started (the platform's guest tools answer)": "ระบบเปิดขึ้นแล้ว (guest tools ของแพลตฟอร์มตอบ)", "gup.the set wait passed (a person operates this destination)": "ครบเวลารอที่ตั้งไว้ (ปลายทางนี้คนเป็นผู้ดูแล)",
+		"gup.the set wait passed": "ครบเวลารอที่ตั้งไว้", "gup.the set wait passed and the platform says the VM runs": "ครบเวลารอที่ตั้งไว้ และแพลตฟอร์มแจ้งว่า VM ทำงานอยู่",
+		"gd.give up": "ยกเลิก", "gd.try again: ": "ลองใหม่: ", "gd.wait longer": "รอต่อ", "gd.start the ones that are good, without ": "เปิดเครื่องที่พร้อม โดยไม่รอ ",
+		"gd.go on without waiting for ": "ทำต่อโดยไม่รอ ", "gd.go on without ": "ทำต่อโดยไม่มี ", "gd.try again (": "ลองใหม่ (",
+		"gw.its new VM was NOT started: its source is not confirmed off (see the machine's page). It starts by itself when the source's word comes; the tiers after it wait": "ยังไม่ได้เปิด VM ใหม่: ยังไม่ยืนยันว่าเครื่องต้นทางปิดแล้ว (ดูหน้าของเครื่อง) VM ใหม่จะเปิดเองเมื่อเครื่องต้นทางแจ้งมา ชั้นถัดไปรออยู่",
+		"gw.its cutover did not go on: see the machine's record":                  "cutover ของเครื่องนี้ไม่ได้ไปต่อ: ดูบันทึกของเครื่อง",
+		"gw.its copy before the cutover cannot reach the new VM, retrying since ": "การคัดลอกก่อน cutover ติดต่อ VM ใหม่ไม่ได้ กำลังลองใหม่ตั้งแต่ ",
+		"gw.its copy before the cutover could not reach the new VM":               "การคัดลอกก่อน cutover ติดต่อ VM ใหม่ไม่ได้",
+		"gw.(its copy still tries by itself: waited for another ":                 "(การคัดลอกยังลองติดต่อเองอยู่: รอต่ออีก ",
+		"gw.its copy before the cutover failed: ":                                 "การคัดลอกก่อน cutover ล้มเหลว: ", "gw.its copy before the cutover failed": "การคัดลอกก่อน cutover ล้มเหลว",
+		"gw.the machine was removed from hcimig": "เครื่องนี้ถูกลบออกจาก hcimig", "gw.. The tiers after it were not started": " ชั้นถัดไปยังไม่ได้เปิด",
+		"gw. ago and not counted as up: ": " ที่แล้ว และยังไม่นับว่าพร้อมใช้งาน: ", "gw. after the first one was: ": " หลังจากเครื่องแรกพร้อมแล้ว: ",
+		"gw. machine(s) are not ready ": " เครื่องยังไม่พร้อม ", "gw.its new VM could not be started: ": "เปิด VM ใหม่ไม่ได้: ",
+		"gw. (the group's hold time is ": " (เวลารอของกลุ่มคือ ", "gw.; hcimig tries again at ": "; hcimig จะลองใหม่เองเวลา ", "gw.it was not ready (": "ยังไม่พร้อม (",
+		"gw.; no progress for ": "; ไม่มีความคืบหน้ามา ", "gw. (failing for ": " (ล้มเหลวมา ", "gw. by itself)": ")",
+		"gw.^left out by ": "ไม่ได้ร่วม ตัดสินโดย ", "gw.^started ": "เปิดเมื่อ ", "gw.attempt": "ครั้งที่ %1 จาก %2",
 		"summary": "สรุป", "machine": "เครื่อง", "from": "ต้นทาง", "to": "VM ใหม่", "state": "สถานะ", "size": "ดิสก์", "sent": "ส่งผ่านเครือข่าย",
 		"copies": "รอบคัดลอก", "copytime": "เวลาที่ใช้คัดลอก", "cutover": "Cutover", "cutoverat": "Cutover เมื่อ", "cutovertook": "Cutover ใช้เวลา", "tools": "เครื่องมือของ HCI",
 		"verified": "เทียบข้อมูลทุก block", "verifycompared": "ที่เทียบแล้ว", "verifyrepaired": "ส่วนที่ไม่ตรงและเขียนใหม่:",
 		"source": "เครื่องต้นทาง", "newvm": "VM ใหม่บนปลายทาง", "options": "ตัวเลือกที่ใช้", "numbers": "ตัวเลข", "os": "ระบบ", "platform": "อ่านผ่าน",
+		"roles":    "พบว่าเป็น",
 		"firmware": "Firmware", "cpu": "CPU และหน่วยความจำ", "disks": "ดิสก์", "nics": "การ์ดเครือข่าย", "dest": "ปลายทาง", "network": "เครือข่าย", "storage": "Storage",
 		"pool": "Resource pool ของ SCP", "tenant": "Tenant", "vmgroup": "VM group", "handover": "การส่งมอบให้ SCP", "ho_waiting": "ตอน cutover", "ho_running": "กำลังทำ", "ho_done": "เสร็จแล้ว: VM อยู่ใน tenant", "ho_failed": "ล้มเหลว: ยังไม่อยู่ใน tenant",
 		"vmid": "VM id", "macs": "MAC address", "bus": "ดิสก์หลัง Cutover", "nic": "การ์ดเครือข่ายหลัง Cutover",
 		"nic.driver": "%s: ระบบมีไดรเวอร์เครือข่าย VirtIO", "nic.no-driver": "%s: ไม่พบไดรเวอร์เครือข่าย VirtIO ในระบบ",
 		"nic.job": "%s: ตามค่าที่ตั้งไว้ของเครื่องนี้", "nic.platform": "%s: แพลตฟอร์มไม่รับรุ่นที่ขอ ดูคำเตือน",
 		"a.virtionet.yes": "ไดรเวอร์เครือข่าย: ระบบมีไดรเวอร์เครือข่าย VirtIO การ์ดเครือข่ายของ VM ใหม่เป็น VirtIO", "a.virtionet.no": "ไดรเวอร์เครือข่าย: ระบบไม่มีไดรเวอร์เครือข่าย VirtIO การ์ดเครือข่ายของ VM ใหม่เป็น e1000",
+		"freeze.na": "ไม่: hcimig พักการเขียนของต้นทางชนิดนี้ไม่ได้",
+		"shadow":    "Shadow copy ของการคัดลอกรอบล่าสุด (Windows)", "shadow.writers": "ชุดเดียวครอบคลุม %d volume สร้างในขณะเดียวกัน พร้อม writer ของแอปพลิเคชัน",
+		"shadow.set":     "ชุดเดียวครอบคลุม %d volume สร้างในขณะเดียวกัน ไม่มี writer ของแอปพลิเคชัน (เหมือนไฟดับ ณ ขณะนั้น)",
+		"shadow.volumes": "Shadow copy แยกทีละ volume รวม %d volume ห่างกันเป็นวินาที ไม่มี writer ของแอปพลิเคชัน",
+		"shadow.one":     "Shadow copy ธรรมดาของ %d volume ไม่มี writer ของแอปพลิเคชัน (เหมือนไฟดับ ณ ขณะนั้น)",
+		"shadow.took":    "writer เข้าร่วม %d ตัว", "shadow.failed": "ที่ไม่ได้ทำส่วนของตน: %s", "shadow.apart": "ไม่อยู่ในชุด มี shadow copy ของขณะของตนเอง: %s",
+		"stopsvc": "บริการที่หยุดบนเครื่องต้นทางก่อนคัดลอกรอบสุดท้าย", "svcleft": "ยังหยุดอยู่บนเครื่องต้นทางหลัง Cutover:",
 		"freeze": "หยุดเครื่องต้นทางชั่วคราวในรอบสุดท้าย", "shutdown": "เครื่องต้นทางตอน Cutover", "after.keep": "เปิดทำงานต่อ อยู่บนเครือข่าย", "after.disconnect": "ปิดการ์ดเครือข่าย เครื่องยังทำงานต่อ", "after.shutdown": "ปิดเครื่อง",
 		"start": "เปิด VM ใหม่หลัง Cutover", "keepmac": "ใช้ MAC address เดียวกับต้นทาง", "agent": "ลบ agent ออกจากเครื่องต้นทาง", "schedule": "คัดลอกตามรอบเวลา",
 		"yes": "ใช่", "no": "ไม่", "every": "ทุก %d นาที", "off": "ปิด", "num": "รอบที่", "started": "เริ่ม", "took": "ใช้เวลา", "kind": "ชนิด", "compared": "เทียบแล้ว",
-		"changed": "ที่เปลี่ยน", "wire": "ส่ง", "result": "ผล", "copy": "คัดลอก", "final": "รอบสุดท้าย", "ok": "สำเร็จ", "failed": "ล้มเหลว", "stopped": "ผู้ใช้สั่งหยุด",
+		"changed": "ที่เปลี่ยน", "wire": "ส่ง", "result": "ผล", "copy": "คัดลอก", "final": "รอบสุดท้าย", "ok": "สำเร็จ", "failed": "ล้มเหลว", "stopped": "ผู้ใช้สั่งหยุด", "paused": "hcimig พักไว้ให้รอคิว",
 		"unchanged": "ต้นทางไม่เปลี่ยน จึงตรวจเท่านั้น ไม่ได้อ่านซ้ำ", "onlywritten": "อ่านเฉพาะส่วนที่ถูกเขียนหลังรอบก่อน (%s) ส่วนที่เหลือ %s ไม่ได้อ่านซ้ำ",
 		"onlywritten.checked": "อ่านเฉพาะส่วนที่ถูกเขียนหลังรอบก่อน (%s) และสุ่มตรวจอีก %s ส่วนที่เหลือ %s ไม่ได้อ่านซ้ำ",
 		"onlywritten.whole":   "ดิสก์ %d ลูก (%s) ไม่มีบันทึกว่าถูกเขียนตรงไหน จึงเทียบทั้งลูก",
+		"written.named":       "%s ตามบันทึกของต้นทาง อยู่ใน block เต็มรวม %s",
 		"why.record-wrong":    "การตรวจในรอบนี้พบว่าบันทึกการเขียนของต้นทางผิด รอบนี้จึงเทียบทุก block",
 		"why.verify":          "เทียบทุก block และอ่านดิสก์ของ VM ใหม่ซ้ำเพื่อการนี้",
 		"why.audit":           "เทียบทุก block เพื่อตรวจบันทึกการเขียนของต้นทาง",
@@ -415,7 +749,8 @@ var reportWords = map[string]map[string]string{
 		"t.running": "ติดตั้งแล้ว: VM ใหม่เริ่มระบบแล้ว", "t.waiting": "ยังไม่มีรายงาน: เปิด console ของ VM เพื่อดู", "t.not-known": "แพลตฟอร์มนี้ไม่บอก: เปิด console ของ VM เพื่อดู", "t.vm-gone": "VM ไม่อยู่บนแพลตฟอร์มแล้ว", "t.missing": "ไม่ทำงาน: ติดตั้งจาก console ของ HCI", "t.unknown": "ไม่ทราบ (สอบถาม HCI ไม่ได้)",
 		"t.scheduled": "ตั้งให้ติดตั้งเมื่อเปิดเครื่องครั้งแรก", "t.none": "hcimig ไม่ได้ติดตั้งให้", "t.installed": "ติดตั้งแล้ว: การติดตั้งภายใน VM ใหม่รายงานว่าสำเร็จ",
 		"do.finish": "การย้ายยังไม่เสร็จ", "do.tools": "ติดตั้งเครื่องมือของ HCI (vmTools) ใน VM ใหม่จาก console ของ HCI",
-		"do.oldtools": "Windows: ถอนการติดตั้งเครื่องมือของแพลตฟอร์มเดิม (เช่น VMware Tools) ใน VM ใหม่", "do.ip": "ตรวจการตั้งค่า IP ของ VM ใหม่ เครื่อง Windows ที่ใช้ IP แบบกำหนดเองอาจต้องตั้งใหม่",
+		"do.tools.running": "hcimig กำลังติดตั้งเครื่องมือของ HCI (vmTools) ใน VM ใหม่: ดูอีกครั้งเมื่อเสร็จ (หน้าของเครื่องจะแจ้ง) ติดตั้งจาก console ของ HCI เฉพาะเมื่อไม่สำเร็จ",
+		"do.oldtools":      "Windows: ถอนการติดตั้งเครื่องมือของแพลตฟอร์มเดิม (เช่น VMware Tools) ใน VM ใหม่", "do.ip": "ตรวจการตั้งค่า IP ของ VM ใหม่ เครื่อง Windows ที่ใช้ IP แบบกำหนดเองอาจต้องตั้งใหม่",
 		"do.source":    "เครื่องต้นทางยังเปิดอยู่ ปิดหรือถอดออกจากเครือข่ายก่อนใช้ VM ใหม่ แล้วลบเมื่อมั่นใจแล้ว",
 		"do.sourceoff": "สั่งปิดเครื่องต้นทางแล้ว ตรวจว่าปิดจริง และลบเมื่อมั่นใจใน VM ใหม่แล้ว",
 		"do.sourcenet": "เครื่องต้นทางถูกนำออกจากเครือข่ายแล้ว (ปิดการ์ดเครือข่าย เครื่องยังทำงานอยู่) ตรวจสอบให้แน่ใจ และเปิดการ์ดกลับเฉพาะเมื่อต้องการย้อนกลับ ลบเครื่องเมื่อมั่นใจใน VM ใหม่แล้ว",
@@ -455,7 +790,9 @@ func (r *reportMachine) todo(w map[string]string) []string {
 	} else if r.NotAdapted != "" {
 		t = append(t, w["do.encrypted"])
 	}
-	if !asIs && r.Tools != "running" && r.Tools != "installed" {
+	if !asIs && r.ToolsInstalling {
+		t = append(t, w["do.tools.running"])
+	} else if !asIs && r.Tools != "running" && r.Tools != "installed" {
 		t = append(t, w["do.tools"])
 	}
 	windows := strings.Contains(strings.ToLower(r.OS), "windows") || r.Platform == "windows"
@@ -493,15 +830,25 @@ func (r *reportMachine) todo(w map[string]string) []string {
 	return t
 }
 
-func reportDur(s float64) string {
+func reportDur(s float64) string { return durWords(s, nil) }
+
+// durWords: a duration in the units of the report's language (w nil:
+// English). The Thai report said "17 min 59 s" (lab, 2026-12-10).
+func durWords(s float64, w map[string]string) string {
+	u := func(k, en string) string {
+		if v := w[k]; v != "" {
+			return v
+		}
+		return en
+	}
 	d := time.Duration(s * float64(time.Second)).Round(time.Second)
 	if d < time.Minute {
-		return fmt.Sprintf("%d s", int(d.Seconds()))
+		return fmt.Sprintf("%d %s", int(d.Seconds()), u("p.u.s", "s"))
 	}
 	if d < time.Hour {
-		return fmt.Sprintf("%d min %d s", int(d.Minutes()), int(d.Seconds())%60)
+		return fmt.Sprintf("%d %s %d %s", int(d.Minutes()), u("p.u.min", "min"), int(d.Seconds())%60, u("p.u.s", "s"))
 	}
-	return fmt.Sprintf("%d h %d min", int(d.Hours()), int(d.Minutes())%60)
+	return fmt.Sprintf("%d %s %d %s", int(d.Hours()), u("p.u.h", "h"), int(d.Minutes())%60, u("p.u.min", "min"))
 }
 
 func reportTime(t time.Time) string {
@@ -510,115 +857,6 @@ func reportTime(t time.Time) string {
 	}
 	return t.Format("2006-01-02 15:04:05 MST")
 }
-
-var reportTmpl = template.Must(template.New("report").Funcs(template.FuncMap{
-	"size":  func(n int64) string { return transfer.Human(n) },
-	"dur":   reportDur,
-	"when":  reportTime,
-	"clock": func(t time.Time) string { return t.Format("15:04:05") },
-	"rec":   func(line string) string { return line },
-	"join":  func(l []string) string { return strings.Join(l, ", ") },
-}).Parse(`<!DOCTYPE html>
-<html lang="{{.Lang}}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{.W.title}} {{.Stamp}}</title>
-<style>
-body{font:14px/1.5 -apple-system,"Segoe UI",Roboto,"Noto Sans Thai","Leelawadee UI",sans-serif;color:#1b1f24;margin:0;background:#f4f5f7}
-main{max-width:1000px;margin:0 auto;padding:24px;background:#fff}
-h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:32px 0 8px;padding-top:16px;border-top:2px solid #1b1f24}
-h3{font-size:14px;margin:18px 0 6px;text-transform:uppercase;letter-spacing:.04em;color:#57606a}
-p.meta{color:#57606a;margin:0 0 16px}
-table{border-collapse:collapse;width:100%;margin:6px 0 12px}th,td{text-align:left;vertical-align:top;padding:5px 8px;border-bottom:1px solid #d8dee4}
-th{font-weight:600;background:#f6f8fa;white-space:nowrap}td.n,th.n{text-align:right;white-space:nowrap}
-table.kv th{width:240px;background:none;font-weight:500;color:#57606a;white-space:normal}
-.ok{color:#116329;font-weight:600}.bad{color:#b42318;font-weight:700}.muted{color:#57606a}
-ul{margin:4px 0 12px;padding-left:20px}pre{font:12px/1.45 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word;background:#f6f8fa;padding:10px;border-radius:6px;margin:6px 0}
-.wrap{overflow-x:auto}section{break-inside:auto}h2{break-after:avoid}img.logo{max-height:64px;max-width:260px;display:block;margin:0 0 12px}p.for{font-size:16px;margin:0 0 4px}
-@media print{body{background:#fff}main{max-width:none;padding:0}h2{page-break-before:always}h2.first{page-break-before:auto}}
-</style></head><body><main>
-{{if .Logo}}<img class="logo" src="{{.Logo}}" alt="">{{end}}
-<h1>{{.W.title}}</h1>
-{{if .Customer}}<p class="for">{{.W.for}} <b>{{.Customer}}</b></p>{{end}}
-<p class="meta">{{.W.made}} {{when .Now}} {{.W.by}} {{.Version}} · {{.W.machines}}: {{len .Machines}} · {{.W.zone}} {{.ZoneName}}</p>
-{{if not .Machines}}<p>{{.W.none}}</p>{{else}}
-<h3>{{.W.summary}}</h3>
-<div class="wrap"><table>
-<tr><th>{{.W.machine}}</th><th>{{.W.from}}</th><th>{{.W.state}}</th><th class="n">{{.W.size}}</th><th class="n">{{.W.sent}}</th><th class="n">{{.W.copytime}}</th><th>{{.W.cutoverat}}</th><th class="n">{{.W.cutovertook}}</th><th>{{.W.tools}}</th></tr>
-{{range .Machines}}<tr><td><a href="#m-{{.M.ID}}">{{.M.Name}}</a></td><td>{{.M.Source}}{{if .M.Platform}} <span class="muted">({{.M.Platform}})</span>{{end}}</td>
-<td class="{{.StateClass}}">{{.StateText}}</td><td class="n">{{size .M.DiskBytes}}</td><td class="n">{{size .M.Wire}}</td><td class="n">{{dur .M.CopySeconds}}</td>
-<td>{{if .M.Done}}{{when .M.CutoverAt}}{{else}}—{{end}}</td><td class="n">{{if and .M.Done .M.CutoverSecs}}{{dur .M.CutoverSecs}}{{else}}—{{end}}</td><td>{{.ToolsText}}</td></tr>
-{{end}}</table></div>
-{{range $i, $x := .Machines}}{{with $x}}
-<section id="m-{{.M.ID}}">
-<h2{{if eq $i 0}} class="first"{{end}}>{{.M.Name}} <span class="{{.StateClass}}">· {{.StateText}}</span></h2>
-{{if and .M.Detail (not .M.Done)}}<p>{{.M.Detail}}</p>{{end}}
-<h3>{{$.W.source}}</h3>
-<table class="kv">
-<tr><th>{{$.W.machine}}</th><td>{{.M.Source}}{{if not .M.SourceKnown}} <span class="muted">({{$.W.sourcegone}})</span>{{end}}</td></tr>
-<tr><th>{{$.W.os}}</th><td>{{.M.OS}}{{if .M.Kernel}} · {{.M.Kernel}}{{end}}</td></tr>
-{{if .M.Platform}}<tr><th>{{$.W.platform}}</th><td>{{.M.Platform}}{{if .M.Via}} · {{.M.Via}}{{end}}</td></tr>{{end}}
-<tr><th>{{$.W.firmware}}</th><td>{{.M.Firmware}}</td></tr>
-<tr><th>{{$.W.cpu}}</th><td>{{.M.CPUs}} CPU · {{.M.MemoryMB}} MB</td></tr>
-<tr><th>{{$.W.disks}}</th><td>{{range .M.Disks}}{{.}}<br>{{end}}</td></tr>
-{{if .M.NICs}}<tr><th>{{$.W.nics}}</th><td>{{range .M.NICs}}{{.}}<br>{{end}}</td></tr>{{end}}
-</table>
-<h3>{{$.W.newvm}}</h3>
-<table class="kv">
-<tr><th>{{$.W.to}}</th><td>{{if .M.VMName}}{{.M.VMName}}{{else}}—{{end}}</td></tr>
-<tr><th>{{$.W.dest}}</th><td>{{if eq .M.Driver "manual"}}{{$.W.manual}}{{else}}{{.M.Destination}}{{end}}</td></tr>
-{{if .M.VMID}}<tr><th>{{$.W.vmid}}</th><td>{{.M.VMID}}</td></tr>{{end}}
-{{if .M.Pool}}<tr><th>{{$.W.pool}}</th><td>{{.M.Pool}}</td></tr>
-<tr><th>{{$.W.tenant}}</th><td>{{if .M.Tenant}}{{.M.Tenant}}{{else}}—{{end}}</td></tr>
-{{if .M.VMGroup}}<tr><th>{{$.W.vmgroup}}</th><td>{{.M.VMGroup}}</td></tr>{{end}}
-<tr><th>{{$.W.handover}}</th><td>{{index $.W (printf "ho_%s" .M.Handover)}}</td></tr>{{end}}
-{{if .M.Network}}<tr><th>{{$.W.network}}</th><td>{{.M.Network}}</td></tr>{{end}}
-{{if .M.Storage}}<tr><th>{{$.W.storage}}</th><td>{{.M.Storage}}</td></tr>{{end}}
-{{if .M.VMMACs}}<tr><th>{{$.W.macs}}</th><td>{{join .M.VMMACs}}</td></tr>{{end}}
-<tr><th>{{$.W.bus}}</th><td>{{.BusText}}</td></tr>
-{{if .NICText}}<tr><th>{{$.W.nic}}</th><td>{{.NICText}}</td></tr>{{end}}
-<tr><th>{{$.W.tools}}</th><td>{{.ToolsText}}</td></tr>
-</table>
-<h3>{{$.W.options}}</h3>
-<table class="kv">
-<tr><th>{{$.W.schedule}}</th><td>{{.ScheduleText}}</td></tr>
-<tr><th>{{$.W.freeze}}</th><td>{{.YN .M.Freeze}}</td></tr>
-<tr><th>{{$.W.start}}</th><td>{{.YN .M.Start}}</td></tr>
-<tr><th>{{$.W.shutdown}}</th><td>{{index $.W (print "after." .M.SourceAfter)}}</td></tr>
-<tr><th>{{$.W.keepmac}}</th><td>{{.YN .M.KeepMAC}}</td></tr>
-{{if .M.HasAgent}}<tr><th>{{$.W.agent}}</th><td>{{.YN (not .M.KeepAgent)}}</td></tr>{{end}}
-</table>
-<h3>{{$.W.numbers}}</h3>
-<table class="kv">
-<tr><th>{{$.W.firstcopy}}</th><td>{{when .M.FirstCopy}}</td></tr>
-<tr><th>{{$.W.copies}}</th><td>{{len .M.Copies}}</td></tr>
-<tr><th>{{$.W.copytime}}</th><td>{{dur .M.CopySeconds}}</td></tr>
-<tr><th>{{$.W.size}}</th><td>{{size .M.DiskBytes}}</td></tr>
-<tr><th>{{$.W.changed}}</th><td>{{size .M.Changed}}</td></tr>
-<tr><th>{{$.W.sent}}</th><td>{{size .M.Wire}}</td></tr>
-{{if .M.Done}}<tr><th>{{$.W.cutoverat}}</th><td>{{when .M.CutoverAt}}</td></tr>
-{{if .M.CutoverSecs}}<tr><th>{{$.W.cutovertook}}</th><td>{{dur .M.CutoverSecs}}</td></tr>{{end}}{{end}}
-{{if not .M.Verified.IsZero}}<tr><th>{{$.W.verified}}</th><td>{{when .M.Verified}}: {{size .M.VerifyCompared}} {{$.W.verifycompared}}, {{$.W.verifyrepaired}} {{size .M.VerifyRepaired}}</td></tr>{{end}}
-</table>
-{{if .M.Copies}}<h3>{{$.W.copies}}</h3>
-<div class="wrap"><table>
-<tr><th class="n">{{$.W.num}}</th><th>{{$.W.started}}</th><th>{{$.W.kind}}</th><th class="n">{{$.W.took}}</th><th class="n">{{$.W.compared}}</th><th class="n">{{$.W.changed}}</th><th class="n">{{$.W.wire}}</th><th>{{$.W.result}}</th></tr>
-{{range .Copies}}<tr><td class="n">{{.C.No}}</td><td>{{when .C.Start}}</td><td>{{.Kind}}</td><td class="n">{{dur .C.Seconds}}</td><td class="n">{{size .C.Compared}}</td><td class="n">{{size .C.Changed}}</td><td class="n">{{size .C.Wire}}</td>
-<td><span class="{{.Class}}">{{.Result}}</span>{{range .Notes}}<br><span class="muted">{{.}}</span>{{end}}</td></tr>
-{{end}}</table></div>{{end}}
-{{if .Steps}}<h3>{{$.W.steps}}</h3>
-<div class="wrap"><table>
-<tr><th>{{$.W.time}}</th><th>{{$.W.step}}</th><th class="n">{{$.W.took}}</th><th>{{$.W.result}}</th></tr>
-{{range .Steps}}<tr><td>{{clock .S.At}}</td><td>{{.Name}}</td><td class="n">{{if .S.Seconds}}{{dur .S.Seconds}}{{else}}—{{end}}</td><td><span class="{{.Class}}">{{.Result}}</span>{{if .S.Note}}<br><span class="muted">{{.S.Note}}</span>{{end}}</td></tr>
-{{end}}</table></div>{{end}}
-{{if .Adapt}}<h3>{{$.W.adaptation}}</h3><ul>{{range .Adapt}}<li>{{.}}</li>{{end}}</ul>{{end}}
-{{if .M.Warnings}}<h3>{{$.W.warnings}}</h3><ul>{{range .M.Warnings}}<li class="bad">{{.}}</li>{{end}}</ul>{{end}}
-<h3>{{$.W.todo}}</h3><ul>{{range .Todo}}<li>{{.}}</li>{{end}}</ul>
-{{if .M.Record}}<h3>{{$.W.record}} <span class="muted">({{$.W.recordclock}})</span></h3><pre>{{range .M.Record}}{{rec .}}
-{{end}}</pre>{{end}}
-</section>
-{{end}}{{end}}
-<p class="muted">{{.W.foot}}</p>
-{{end}}</main></body></html>
-`))
 
 type reportCopyView struct {
 	C      reportCopy
@@ -656,6 +894,43 @@ func (v reportView) YN(b bool) string {
 	return v.w["no"]
 }
 
+// FreezeText: "no" alone would read as a choice where there is none.
+func (v reportView) FreezeText() string {
+	if v.M.FreezeNA {
+		return v.w["freeze.na"]
+	}
+	return v.YN(v.M.Freeze)
+}
+
+// ShadowText: how a Windows machine's volumes were held for its last copy.
+func (v reportView) ShadowText() string {
+	n := v.M.Shadow
+	if n == nil {
+		return ""
+	}
+	s := v.w["shadow."+n.Mode]
+	if s == "" {
+		return ""
+	}
+	if len(n.Live) > 0 && len(n.Volumes)+len(n.Apart) == 0 {
+		return "" // not one volume had a shadow copy: said by its own row
+	}
+	if n.Mode == "volumes" && len(n.Volumes) < 2 {
+		s = v.w["shadow.one"]
+	}
+	s = fmt.Sprintf(s, len(n.Volumes))
+	if n.Mode == "writers" {
+		s += " " + fmt.Sprintf(v.w["shadow.took"], len(n.Writers))
+		if len(n.Failed) > 0 {
+			s += " " + fmt.Sprintf(v.w["shadow.failed"], strings.Join(n.Failed, "; "))
+		}
+	}
+	if len(n.Apart) > 0 {
+		s += " " + fmt.Sprintf(v.w["shadow.apart"], strings.Join(n.Apart, ", "))
+	}
+	return s
+}
+
 func (v reportView) ScheduleText() string {
 	if v.M.Schedule > 0 {
 		return fmt.Sprintf(v.w["every"], v.M.Schedule)
@@ -663,13 +938,23 @@ func (v reportView) ScheduleText() string {
 	return v.w["off"]
 }
 
-func reportViews(ms []*reportMachine, w map[string]string) []reportView {
-	var out []reportView
-	for _, r := range ms {
-		v := reportView{M: r, w: w, StateText: w["st."+r.State], Todo: r.todo(w)}
-		if v.StateText == "" {
-			v.StateText = r.State
-		}
+// stateText: the machine's state in the report's language.
+func stateText(r *reportMachine, w map[string]string) string {
+	if r.Back != nil && w["p.res.back"] != "" {
+		// "FAILED" would be wrong for it: nothing failed, a person decided.
+		return w["p.res.back"]
+	}
+	if s := w["st."+r.State]; s != "" {
+		return s
+	}
+	return r.State
+}
+
+// reportViewOf: one machine's texts. One at a time: a report of thousands
+// of machines does not hold every machine's copies as text at once.
+func reportViewOf(r *reportMachine, w map[string]string) reportView {
+	{
+		v := reportView{M: r, w: w, StateText: stateText(r, w), Todo: r.todo(w)}
 		switch r.State {
 		case "done":
 			v.StateClass = "ok"
@@ -684,6 +969,9 @@ func reportViews(ms []*reportMachine, w map[string]string) []reportView {
 			}
 		}
 		v.BusText = w["notyet"]
+		if r.Bus == "" && r.BackBus != "" {
+			v.BusText = w[r.BackBus] // cut over and taken back: the VM is there, with this
+		}
 		if r.Bus != "" {
 			v.BusText = w[r.Bus]
 		}
@@ -707,10 +995,14 @@ func reportViews(ms []*reportMachine, w map[string]string) []reportView {
 			case c.Note != "":
 				cv.Notes = append(cv.Notes, c.Note)
 			}
+			wr := transfer.Human(c.Written)
+			if c.Named > 0 && c.Named != c.Written {
+				wr = fmt.Sprintf(w["written.named"], transfer.Human(c.Named), transfer.Human(c.Written))
+			}
 			if c.NotRead > 0 && c.Checked > 0 {
-				cv.Notes = append(cv.Notes, fmt.Sprintf(w["onlywritten.checked"], transfer.Human(c.Written), transfer.Human(c.Checked), transfer.Human(c.NotRead)))
+				cv.Notes = append(cv.Notes, fmt.Sprintf(w["onlywritten.checked"], wr, transfer.Human(c.Checked), transfer.Human(c.NotRead)))
 			} else if c.NotRead > 0 {
-				cv.Notes = append(cv.Notes, fmt.Sprintf(w["onlywritten"], transfer.Human(c.Written), transfer.Human(c.NotRead)))
+				cv.Notes = append(cv.Notes, fmt.Sprintf(w["onlywritten"], wr, transfer.Human(c.NotRead)))
 			}
 			if c.NotRead > 0 && c.WholeDisks > 0 {
 				cv.Notes = append(cv.Notes, fmt.Sprintf(w["onlywritten.whole"], c.WholeDisks, transfer.Human(c.Whole)))
@@ -726,7 +1018,7 @@ func reportViews(ms []*reportMachine, w map[string]string) []reportView {
 			}
 			v.Copies = append(v.Copies, cv)
 		}
-		for _, l := range r.Adaptation {
+		for _, l := range adaptLines(r) {
 			v.Adapt = append(v.Adapt, adaptText(l, w))
 		}
 		for _, s := range r.Steps {
@@ -742,33 +1034,18 @@ func reportViews(ms []*reportMachine, w map[string]string) []reportView {
 			}
 			v.Steps = append(v.Steps, sv)
 		}
-		out = append(out, v)
+		return v
 	}
-	return out
 }
 
-// renderReport makes the HTML page.
-func renderReport(ms []*reportMachine, lang, version string, now time.Time, opt reportOptions) ([]byte, error) {
-	lang = reportLang(lang)
-	w := reportWords[lang]
-	z := opt.zone()
-	// Every time on the page is written in the reader's zone.
-	tmpl, err := reportTmpl.Clone()
-	if err != nil {
-		return nil, err
+func tierText(r *reportMachine) string {
+	if r.AppGroup == "" {
+		return ""
 	}
-	tmpl.Funcs(template.FuncMap{
-		"when":  func(t time.Time) string { return reportTime(t.In(z)) },
-		"clock": func(t time.Time) string { return t.In(z).Format("15:04:05") },
-		"rec":   func(line string) string { return recordLineIn(line, z) },
-	})
-	now = now.In(z)
-	var b bytes.Buffer
-	err = tmpl.Execute(&b, map[string]interface{}{
-		"Lang": lang, "W": w, "Now": now, "Stamp": now.Format("2006-01-02"), "Version": version, "Machines": reportViews(ms, w),
-		"Customer": opt.Customer, "Logo": logoURL(opt.Logo), "ZoneName": zoneName(now),
-	})
-	return b.Bytes(), err
+	if r.AppTier < 1 {
+		return "1"
+	}
+	return fmt.Sprint(r.AppTier)
 }
 
 func verifyNum(r *reportMachine, n int64) string {
@@ -784,11 +1061,15 @@ func renderReportCSV(ms []*reportMachine) ([]byte, error) {
 	var b bytes.Buffer
 	b.WriteString("\xef\xbb\xbf") // so that a spreadsheet reads the file as UTF-8
 	cw := csv.NewWriter(&b)
-	cw.Write([]string{"machine", "source", "platform", "system", "state", "new_vm", "vm_id", "destination", "disk_bytes", "copies", "copy_seconds",
+	cw.Write(append([]string{"machine", "source", "platform", "system", "state", "new_vm", "vm_id", "destination", "disk_bytes", "copies", "copy_seconds",
 		"changed_bytes", "sent_bytes", "first_copy", "cutover_at", "cutover_seconds", "disk_after_cutover", "hci_tools", "warnings",
 		"verified_at", "verify_compared_bytes", "verify_repaired_bytes", "unreadable_bytes", "unreadable_accepted",
 		// Added at the end, so that a sheet built on the columns before keeps working.
-		"scp_pool", "scp_tenant", "scp_group", "scp_handover", "scp_handover_at", "network", "datastore", "nic_after_cutover"})
+		"scp_pool", "scp_tenant", "scp_group", "scp_handover", "scp_handover_at", "network", "datastore", "nic_after_cutover",
+		"roles", "role_accepted", "app_group", "app_tier"},
+		// The hand-off record (handoff.go), again at the end; and after it
+		// "result": what stands behind the state (reportResult).
+		append(append([]string(nil), handoffCols...), "result")...))
 	ts := func(t time.Time) string {
 		if t.IsZero() {
 			return ""
@@ -801,10 +1082,11 @@ func renderReportCSV(ms []*reportMachine) ([]byte, error) {
 			unread, accepted = fmt.Sprint(r.Unreadable.Bytes), fmt.Sprint(r.Unreadable.Accepted)
 		}
 		// Every cell made safe: names come from the platforms.
-		cw.Write(proto.CSVRow([]string{r.Name, r.Source, r.Platform, r.OS, r.State, r.VMName, r.VMID, r.Destination, fmt.Sprint(r.DiskBytes), fmt.Sprint(len(r.Copies)),
+		cw.Write(proto.CSVRow(append([]string{r.Name, r.Source, r.Platform, r.OS, r.State, r.VMName, r.VMID, r.Destination, fmt.Sprint(r.DiskBytes), fmt.Sprint(len(r.Copies)),
 			fmt.Sprint(int64(r.CopySeconds)), fmt.Sprint(r.Changed), fmt.Sprint(r.Wire), ts(r.FirstCopy), ts(r.CutoverAt), fmt.Sprint(int64(r.CutoverSecs)),
 			r.Bus, r.Tools, fmt.Sprint(len(r.Warnings)), ts(r.Verified), verifyNum(r, r.VerifyCompared), verifyNum(r, r.VerifyRepaired), unread, accepted,
-			r.Pool, r.Tenant, r.VMGroup, r.Handover, ts(r.HandoverAt), r.Network, r.Storage, r.NIC}))
+			r.Pool, r.Tenant, r.VMGroup, r.Handover, ts(r.HandoverAt), r.Network, r.Storage, r.NIC,
+			r.RoleNames, map[bool]string{true: "true"}[r.RoleAccepted], r.AppGroup, tierText(r)}, append(handoffCells(r.Handoff), reportResult(r))...)))
 	}
 	cw.Flush()
 	return b.Bytes(), cw.Error()
@@ -833,18 +1115,36 @@ func (m *Manager) hMigrationReport(w http.ResponseWriter, r *http.Request) {
 		}
 		ms = keep
 	}
+	if ag := q.Get("app_group"); ag != "" {
+		var keep []*reportMachine
+		for _, r := range ms {
+			if r.AppGroup == ag {
+				keep = append(keep, r)
+			}
+		}
+		ms = keep
+	}
 	version := m.cfg.Version
-	opt := reportOptions{Zone: reportZone(q.Get("tz")), Customer: m.Options.ReportCustomer, Logo: m.Options.ReportLogo}
+	opt := reportOptions{Zone: reportZone(q.Get("tz")), Customer: m.Options.ReportCustomer, Logo: m.Options.ReportLogo,
+		Solo: only != "", Brief: q.Get("full") != "1", Kind: "all"}
+	switch {
+	case q.Get("app_group") != "":
+		opt.Kind, opt.Name = "group", q.Get("app_group")
+	case q.Get("wave") != "":
+		opt.Kind, opt.Name = "wave", q.Get("wave")
+	}
+	if !opt.Solo {
+		opt.Groups = m.reportGroups(ms)
+	}
 	m.mu.Unlock()
 	if c := strings.TrimSpace(q.Get("customer")); c != "" {
 		opt.Customer = clip(c, 120)
 	}
-	if q.Get("format") != "csv" {
-		for _, r := range ms {
-			if r.Done {
-				r.Steps = m.reportSteps(r.ID, r.FinalNo)
-			}
-		}
+	if q.Get("rows") != "cards" {
+		// The steps of each cutover: the page's lines and the CSV's
+		// "result" rest on them. Read once per machine and kept until its
+		// record changes (reportTrails).
+		m.reportTrails(ms)
 	}
 	now := time.Now()
 	name := "hcimig-report-" + now.Format("2006-01-02-1504")
@@ -853,14 +1153,24 @@ func (m *Manager) hMigrationReport(w http.ResponseWriter, r *http.Request) {
 	}
 	var body []byte
 	var err error
-	if q.Get("format") == "csv" {
+	html := false
+	if q.Get("format") == "csv" && q.Get("rows") == "cards" {
+		// One line per network card (handoff.go).
+		body, err = renderCardsCSV(ms)
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		name = strings.Replace(name, "hcimig-report-", "hcimig-cards-", 1) + ".csv"
+	} else if q.Get("format") == "csv" {
 		body, err = renderReportCSV(ms)
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 		name += ".csv"
 	} else {
-		body, err = renderReport(ms, q.Get("lang"), version, now, opt)
+		html = true
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		name += ".html"
+		if opt.Brief || opt.Solo || len(ms) <= reportFullMax {
+			body, err = renderReport(ms, q.Get("lang"), version, now, opt)
+			html = false
+		}
 	}
 	if err != nil {
 		fail(w, 500, err)
@@ -873,6 +1183,17 @@ func (m *Manager) hMigrationReport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", disp+`; filename="`+name+`"`)
 	w.Header().Set("Cache-Control", "no-store")
 	m.tr.Event(trace.Info, "api", "migration report downloaded by "+r.RemoteAddr, trace.F{"remote": r.RemoteAddr, "machines": len(ms), "job": only, "format": q.Get("format")})
+	if html {
+		// Many machines, every one in full: written page by page as it is
+		// made, not held whole in memory.
+		bw := bufio.NewWriterSize(w, 64<<10)
+		if err := renderReportTo(bw, ms, q.Get("lang"), version, now, opt); err != nil {
+			m.tr.Event(trace.Warn, "api", "the migration report could not be written to its end: "+err.Error(), nil)
+			return
+		}
+		bw.Flush()
+		return
+	}
 	w.Write(body)
 }
 
@@ -891,4 +1212,14 @@ func safeFileName(s string) string {
 		return "machine"
 	}
 	return b.String()
+}
+
+// toolsInstalling: the tools install set up at the cutover may still be at
+// work in the new VM: it said it started and has not said its last word, or
+// it has said nothing yet and the new VM started less than toolsWait ago.
+func toolsInstalling(j *Job) bool {
+	if rp := j.ToolsReport; rp != nil {
+		return rp.Event == "start" || rp.Event == "try"
+	}
+	return j.ToolsSince != nil && time.Since(*j.ToolsSince) < toolsWait
 }

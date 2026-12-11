@@ -85,17 +85,16 @@ func forecast(j *Job) *CutoverForecast {
 	// The time of the final copy is taken from a copy of the same kind:
 	// a short one for a source that is not read again, a repeat copy (not
 	// the first, which also sent everything) for one that is.
+	// A short final copy takes as long as the last short copy, also when a
+	// compare of everything ran after it (the compare before a cutover).
 	short := last.Unchanged || last.NotRead > 0
 	switch {
 	case f.Reads == "all" && copies >= 2 && !short:
 		f.Seconds = last.Seconds
-	case f.Reads != "all" && short:
-		f.Seconds = last.Seconds
+	case f.Reads != "all":
+		f.Seconds = lastShortSeconds(j)
 	}
-	if f.Seconds > 0 {
-		f.Seconds += cutoverOverhead.Seconds()
-		f.OverTarget = f.Seconds > CutoverTarget.Seconds()
-	}
+	setOverhead(f)
 	if at, ok := lastCopyEnd(j); ok {
 		f.LastCopyAt = &at
 		if age := time.Since(at); age > 0 {
@@ -103,6 +102,26 @@ func forecast(j *Job) *CutoverForecast {
 		}
 	}
 	return f
+}
+
+// lastShortSeconds: how long the last good copy that read only what was
+// written (or nothing, the source unchanged) took; 0: none did.
+func lastShortSeconds(j *Job) float64 {
+	for i := len(j.Passes) - 1; i >= 0; i-- {
+		if p := &j.Passes[i]; p.OK && !p.Final && (p.Unchanged || p.NotRead > 0) {
+			return p.Seconds
+		}
+	}
+	return 0
+}
+
+// setOverhead adds what a cutover takes besides its final copy to an
+// estimate of that copy (Seconds 0: no estimate).
+func setOverhead(f *CutoverForecast) {
+	if f.Seconds > 0 {
+		f.Seconds += cutoverOverhead.Seconds()
+		f.OverTarget = f.Seconds > CutoverTarget.Seconds()
+	}
 }
 
 // catchUpAfter: a cutover of a source that names what it wrote starts with
@@ -161,4 +180,31 @@ func attemptSince(j *Job) bool {
 		}
 	}
 	return seen
+}
+
+// attemptNoRecordWords: why the new VM has no record after a cutover that
+// did not happen (attemptLeftNoRecord).
+const attemptNoRecordWords = "a cutover tried since the last good copy wrote to the new VM's disks (its final copy, and the adaptation if it got that far) and left no record of what is on them"
+
+// attemptLeftNoRecord: a cutover tried since the last good copy got through
+// its final copy, which leaves the new VM no record of its disks (a final
+// copy leaves none: the adaptation changes them; FinalLeftNoRecord says
+// that there was one before it), so the next copy compares
+// everything, also for a source whose tracking names what was written. The
+// lab, release 144: a group's final copy (adapted) was given up, and a
+// single cutover three seconds later went straight to the final copy: it
+// compared 24 GiB with the Linux source's writes paused for 1 min 46 s,
+// because the catch-up copy is only for a forecast that reads "written".
+// Not for a source that keeps no record at all (every copy compares
+// everything there, and a compare first would only read it twice). m.mu
+// held.
+func (m *Manager) attemptLeftNoRecord(j *Job) bool {
+	if !j.FinalLeftNoRecord || j.Memo != nil || j.NoMemo || !attemptSince(j) || !hadGoodCopy(j) {
+		return false
+	}
+	if m.recordTrust(j).Mode == RecordOff {
+		return false
+	}
+	s := m.shortCutover(m.Nodes[j.SourceNode], nil)
+	return s != nil && s.Short
 }

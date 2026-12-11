@@ -32,7 +32,13 @@ type Wave struct {
 	Target *Target `json:"target,omitempty"`
 	// SourceAfter: what is done to the sources at cutover; "keep" (leave
 	// them as they are) unless a person chose otherwise.
-	SourceAfter string    `json:"source_after,omitempty"`
+	SourceAfter string `json:"source_after,omitempty"`
+	// NoCheckHold: the wave's planned cutovers do NOT wait when one of its
+	// machines needs a look after its cutover (they do unless this is
+	// set). Hold: they wait now, and why (goback.go); set by the manager
+	// only.
+	NoCheckHold bool      `json:"no_check_hold,omitempty"`
+	Hold        *WaveHold `json:"hold,omitempty"`
 	Created     time.Time `json:"created"`
 }
 
@@ -324,8 +330,12 @@ func (m *Manager) hWaves(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		in.Created = time.Now().UTC()
+		in.Hold = nil // the manager's own
 		if old != nil {
 			in.Created = old.Created
+			if !in.NoCheckHold {
+				in.Hold = old.Hold
+			}
 		}
 		if m.Waves == nil {
 			m.Waves = map[string]*Wave{}
@@ -390,6 +400,7 @@ func (m *Manager) hWaves(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		delete(m.Waves, parts[0])
+		m.hookWaveRemoved(parts[0])
 		m.save()
 		m.mu.Unlock()
 		m.audit(r, "wave.remove", parts[0], nil)
@@ -402,6 +413,7 @@ func (m *Manager) hWaves(w http.ResponseWriter, r *http.Request) {
 		m.mu.Lock()
 		n, err := m.renameWave(parts[0], in.To)
 		if err == nil {
+			m.hookWaveRenamed(parts[0], strings.TrimSpace(in.To)) // its cutover hooks follow (hooks.go)
 			m.save()
 		}
 		m.mu.Unlock()
@@ -438,6 +450,20 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 	if wv == nil {
 		m.mu.Unlock()
 		fail(w, 404, errors.New("no such wave"))
+		return
+	}
+	if action == "release-hold" {
+		// A person lets the wave's planned cutovers go on although one of
+		// its machines needs a look after its cutover (goback.go).
+		err := m.waveRelease(wv, whoOf(r))
+		m.save()
+		m.mu.Unlock()
+		if err != nil {
+			fail(w, 409, err)
+			return
+		}
+		m.audit(r, "wave.release-hold", name, nil)
+		writeJSON(w, 200, map[string]interface{}{"ok": true})
 		return
 	}
 	var ids []string
@@ -502,15 +528,29 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 		case "plan-cutover":
 			m.mu.Lock()
 			skip := m.Jobs[id] != nil && m.Jobs[id].State == "done"
+			// A machine of an application group is not planned alone: its
+			// group's cutover is planned for that time (once), when all of
+			// the group's machines that are still to cut over are in this
+			// wave (appgroup.go).
+			grouped := false
+			if j := m.Jobs[id]; j != nil && !skip && j.AppGroup != "" && m.AppGroups[j.AppGroup] != nil {
+				grouped = true
+				err = m.wavePlansGroup(name, m.AppGroups[j.AppGroup], at)
+			}
 			m.mu.Unlock()
 			if skip {
 				continue
 			}
-			err = m.Action(id, "cutover-at", at.Format(time.RFC3339))
+			if grouped {
+				break
+			}
+			if err = m.Action(id, "cutover-at", at.Format(time.RFC3339)); err == nil {
+				m.noteCutoverBy(id, "cutover-at", at.Format(time.RFC3339), whoOf(r)) // for the hand-off record
+			}
 		case "pause", "resume":
 			err = m.Action(id, action, "")
 		default:
-			fail(w, 400, errors.New("actions: add, remove, start-copies, plan-cutover, pause, resume"))
+			fail(w, 400, errors.New("actions: add, remove, start-copies, plan-cutover, pause, resume, release-hold"))
 			return
 		}
 		if err != nil {

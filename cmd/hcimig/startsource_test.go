@@ -93,24 +93,97 @@ func TestShutFirstLeavesASourceThatWasOff(t *testing.T) {
 	lt := tl().With("j1", 3)
 	shut := 0
 	src := &passSource{shutdown: func() error { shut++; return nil }, isOff: func() (bool, error) { return true, nil }}
-	if shutFirst(lt, src) || shut != 0 {
+	if did, wasOff := shutFirst(lt, src); did || !wasOff || shut != 0 {
 		t.Fatalf("a source that was off: counted as shut down by this program, shutdown called %d time(s)", shut)
 	}
 	src.isOff = func() (bool, error) { return false, nil }
-	if !shutFirst(lt, src) || shut != 1 {
+	if did, wasOff := shutFirst(lt, src); !did || wasOff || shut != 1 {
 		t.Fatalf("a running source: not shut down (calls: %d)", shut)
 	}
 	// The platform cannot say: as before, it is shut down and counted.
 	src.isOff = func() (bool, error) { return false, errors.New("no answer") }
-	if !shutFirst(lt, src) || shut != 2 {
+	if did, _ := shutFirst(lt, src); !did || shut != 2 {
 		t.Fatalf("power state not known: calls %d", shut)
 	}
 	src.isOff = nil
-	if !shutFirst(lt, src) || shut != 3 {
+	if did, _ := shutFirst(lt, src); !did || shut != 3 {
 		t.Fatalf("a platform without the question: calls %d", shut)
 	}
 	src.shutdown = func() error { return errors.New("refused") }
-	if shutFirst(lt, src) {
+	if did, wasOff := shutFirst(lt, src); did || wasOff {
 		t.Fatal("a shutdown that failed is counted as done")
+	}
+}
+
+// Taking the source off the network before the final copy: the cards the
+// platform call changed go to the manager; a failure is not counted, and
+// the copy goes on with the source as it is.
+func TestDisconnectFirst(t *testing.T) {
+	trace.SetDefault(trace.New(trace.Options{Node: "t", Role: "source", Stderr: io.Discard}))
+	lt := tl().With("j1", 3)
+	src := &passSource{name: "vm", platform: "hyperv", disconnect: func() (string, []manager.NetCard, error) {
+		return `disconnected: a was on virtual switch "s"`, []manager.NetCard{{ID: "nic-1", Name: "a", Net: "s"}}, nil
+	}}
+	cards, ok := disconnectFirst(lt, src)
+	if !ok || len(cards) != 1 || cards[0].Net != "s" {
+		t.Fatalf("disconnected: ok %v, cards %+v", ok, cards)
+	}
+	src.disconnect = func() (string, []manager.NetCard, error) { return "", nil, errors.New("hyperv: access denied") }
+	if cards, ok := disconnectFirst(lt, src); ok || cards != nil {
+		t.Fatalf("a failed disconnect is counted: ok %v, cards %+v", ok, cards)
+	}
+}
+
+// The way back: exactly the cards the manager names are connected again;
+// never while a final copy that cannot be stopped any more runs here; a
+// failure is said in capitals.
+func TestReconnectSource(t *testing.T) {
+	trace.SetDefault(trace.New(trace.Options{Node: "t", Role: "source", Stderr: io.Discard}))
+	old := abortGrace
+	abortGrace = 200 * time.Millisecond
+	defer func() { abortGrace = old }()
+	cards := []manager.NetCard{{ID: "4000", Name: "Network adapter 1 (VM Network)", Was: "start=true conn=true"}}
+	cmd := manager.Command{Cmd: "reconnect-source", Job: "j1", Pass: 3, Cards: cards}
+	var got []manager.NetCard
+	src := &passSource{name: "vm", platform: "vmware", reconnect: func(c []manager.NetCard) (string, error) {
+		got = c
+		return "connected again as before: Network adapter 1 (VM Network)", nil
+	}}
+	if err := reconnectSource(&agentBusy{}, src, cmd); err != nil || len(got) != 1 || got[0].ID != "4000" {
+		t.Fatalf("idle: err %v, cards handed on %+v", err, got)
+	}
+	// Nothing was disconnected for the cutover: nothing is asked of the platform.
+	got = nil
+	if err := reconnectSource(&agentBusy{}, src, manager.Command{Cmd: "reconnect-source", Job: "j1", Pass: 3}); err != nil || got != nil {
+		t.Fatalf("no card: err %v, asked %+v", err, got)
+	}
+	// At the guest adaptation: the cutover is happening, the cards stay off.
+	st := &agentBusy{}
+	fin := newPassCtl("j1", 3)
+	fin.markFinalizing()
+	st.running, st.ctl = true, fin
+	if err := reconnectSource(st, src, cmd); err == nil || !strings.Contains(err.Error(), "NOT connected again") || got != nil {
+		t.Fatalf("at the adaptation: err %v, asked %+v", err, got)
+	}
+	// A copy the manager gave up still runs: ended first.
+	st = &agentBusy{}
+	ctl := newPassCtl("j1", 3)
+	st.running, st.ctl = true, ctl
+	go func() {
+		for !ctl.stopped() {
+			time.Sleep(5 * time.Millisecond)
+		}
+		close(ctl.done)
+	}()
+	if err := reconnectSource(st, src, cmd); err != nil || !ctl.stopped() || len(got) != 1 {
+		t.Fatalf("with a running copy: err %v, copy stopped %v, asked %+v", err, ctl.stopped(), got)
+	}
+	// It fails, or the platform has no call.
+	src.reconnect = func([]manager.NetCard) (string, error) { return "", errors.New("vmware: no permission") }
+	if err := reconnectSource(&agentBusy{}, src, cmd); err == nil || !strings.Contains(err.Error(), "STILL OFF THE NETWORK") {
+		t.Fatalf("a failed reconnect: %v", err)
+	}
+	if err := reconnectSource(&agentBusy{}, &passSource{name: "vm", platform: "nutanix"}, cmd); err == nil || !strings.Contains(err.Error(), "by hand") {
+		t.Fatalf("a platform without the call: %v", err)
 	}
 }

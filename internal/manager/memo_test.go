@@ -13,7 +13,7 @@ import (
 // source's state and change ids) is kept with the job and sent with the
 // next pass, so that a restart of the source's process or of the manager
 // does not cost a full comparison, which is what makes a cutover long. A
-// pass that failed leaves nothing to rely on.
+// pass that failed keeps the memo of the last good one (the seal decides).
 func TestMemoTravelsWithTheJob(t *testing.T) {
 	m, _ := collectorManager(t, t.TempDir())
 	m.mu.Lock()
@@ -73,9 +73,22 @@ func TestMemoTravelsWithTheJob(t *testing.T) {
 		t.Fatalf("the next pass was not given the memo: %+v", c.Last)
 	}
 	// That pass fails: nothing to rely on next time.
+	// That pass fails (here: refused before it sent anything, the lab's
+	// case of 2026-12-10). The memo of the last good pass stays and goes
+	// with the next one: the new VM's seal decides whether it still holds
+	// (it is dropped at the first block written, transfer's
+	// TestFailedPassLeavesTheSealOnlyWhenNothingWasWritten).
+	m.passDone(j, nil, transfer.DiskSetChanged+" (new: Hard disk 2)")
+	if j.Memo == nil || j.Memo.Seal != "seal-1" {
+		t.Fatalf("a failed pass dropped the memo of the last good one: %+v", j.Memo)
+	}
+	j.State = "ready"
+	if c := syncCmd(); c.Last == nil || c.Last.Seal != "seal-1" {
+		t.Fatalf("the pass after a failed one was not given the memo: %+v", c.Last)
+	}
 	m.passDone(j, nil, "connection lost")
-	if j.Memo != nil {
-		t.Fatalf("a failed pass kept the memo: %+v", j.Memo)
+	if j.Memo == nil {
+		t.Fatal("a failed pass dropped the memo of the last good one")
 	}
 	// A pass that caught the source's report being wrong: complete, but
 	// no pass of this job is given a memo again, whatever the source sends.

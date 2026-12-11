@@ -69,6 +69,15 @@ type BatchReq struct {
 	Setup      *BatchSetup   `json:"setup,omitempty"`
 	UseMapping bool          `json:"use_mapping,omitempty"`
 	Wave       string        `json:"wave,omitempty"`
+	// own: each VM's own wave, destination, target and plan, by ref, for a
+	// batch started from a list of machines (plan.go). Where a VM goes is
+	// then decided per VM when its job is made (the list, the rules, its
+	// wave's target, the one destination), not once for the batch.
+	own map[string]*batchOwn
+	// AppGroup, AppTier: the application group every VM of this batch goes
+	// into, and its place in the group's start order (appgroup.go).
+	AppGroup string `json:"app_group,omitempty"`
+	AppTier  int    `json:"app_tier,omitempty"`
 }
 
 // BatchItem is one VM of a batch.
@@ -81,6 +90,16 @@ type BatchItem struct {
 	Node   string `json:"node,omitempty"`
 	Reason string `json:"reason,omitempty"`
 	since  time.Time
+	// own: this VM's own wave, destination, target and plan, for a batch
+	// started from a list of machines (plan.go); nil: the batch's set-up.
+	own *batchOwn
+}
+
+// batchOwn is what a list says for one VM of a batch.
+type batchOwn struct {
+	wave, destination string
+	target            *Target
+	plan              *JobPlan
 }
 
 // Batch is one POST /api/jobs/batch, running or finished.
@@ -89,6 +108,8 @@ type Batch struct {
 	Key        string `json:"key,omitempty"`
 	Connection string `json:"connection"`
 	Wave       string `json:"wave,omitempty"`
+	AppGroup   string `json:"app_group,omitempty"`
+	AppTier    int    `json:"app_tier,omitempty"`
 	Account    string `json:"account,omitempty"` // the named account that started it
 	acct       *Account
 	zone       *time.Location
@@ -204,6 +225,9 @@ func (m *Manager) startBatch(req BatchReq) (*Batch, bool, error) {
 		case req.Setup != nil && trustedAdminOnly(a, req.Setup.Params["change_record"]) != nil:
 			return nil, false, trustedAdminOnly(a, req.Setup.Params["change_record"])
 		}
+		if err := m.groupArgAllowed(a, req.AppGroup); err != nil {
+			return nil, false, err
+		}
 	}
 	if req.Key != "" {
 		m.bt.mu.Lock()
@@ -257,7 +281,7 @@ func (m *Manager) startBatch(req BatchReq) (*Batch, bool, error) {
 	// rule takes is refused with the reason); without rules, the one real
 	// destination, said now.
 	waveHasTarget := req.Wave != "" && m.Waves[req.Wave] != nil && !m.Waves[req.Wave].Target.empty()
-	if setup.Destination == "" && setup.Target.empty() && !req.UseMapping && !m.Mappings.any() && !waveHasTarget {
+	if setup.Destination == "" && setup.Target.empty() && !req.UseMapping && !m.Mappings.any() && !waveHasTarget && req.own == nil {
 		d, err := m.defaultDestination()
 		if err != nil {
 			m.mu.Unlock()
@@ -277,6 +301,12 @@ func (m *Manager) startBatch(req BatchReq) (*Batch, bool, error) {
 		m.mu.Unlock()
 		return nil, false, err
 	}
+	if req.AppGroup = strings.TrimSpace(req.AppGroup); req.AppGroup != "" {
+		if err := m.appGroupCheck(req.AppGroup, req.AppTier); err != nil {
+			m.mu.Unlock()
+			return nil, false, err
+		}
+	}
 	m.mu.Unlock()
 	if err := (&Job{}).setAfter(setup.SourceAfter); err != nil {
 		return nil, false, err
@@ -285,7 +315,7 @@ func (m *Manager) startBatch(req BatchReq) (*Batch, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	b := &Batch{ID: proto.NewToken()[:10], Key: req.Key, Connection: c.Name, Wave: req.Wave, Created: time.Now().UTC(), State: "running", acct: req.acct, Account: accountName(req.acct), zone: req.zone,
+	b := &Batch{ID: proto.NewToken()[:10], Key: req.Key, Connection: c.Name, Wave: req.Wave, AppGroup: req.AppGroup, AppTier: req.AppTier, Created: time.Now().UTC(), State: "running", acct: req.acct, Account: accountName(req.acct), zone: req.zone,
 		setup: setup, cancel: make(chan struct{})}
 	seen := map[string]bool{}
 	addRow := func(v *vmRow) {
@@ -293,7 +323,7 @@ func (m *Manager) startBatch(req BatchReq) (*Batch, bool, error) {
 			return
 		}
 		seen[v.Ref] = true
-		b.Items = append(b.Items, BatchItem{Ref: v.Ref, Name: v.Name, State: "waiting"})
+		b.Items = append(b.Items, BatchItem{Ref: v.Ref, Name: v.Name, State: "waiting", own: req.own[v.Ref]})
 	}
 	for _, ref := range req.Refs {
 		if i, ok := l.byRef[ref]; ok {
@@ -332,6 +362,19 @@ func (m *Manager) startBatch(req BatchReq) (*Batch, bool, error) {
 		if id := added[it.Ref]; id != "" {
 			if j := m.Jobs[id]; j != nil {
 				it.State, it.Job, it.Reason = "skipped", id, "already added"
+				// Already there, with a reader that does not report in: it
+				// is started again where it runs, or that place is named
+				// (readerback.go; the lab, 2026-12-11: "1 already there"
+				// and nothing else, for a VM that could not be copied).
+				if src := m.Nodes[j.SourceNode]; src != nil && j.State != "done" && !src.online() {
+					started, off := m.readerBack(src)
+					if started != "" {
+						it.Reason += "; " + started
+						j.logStep(trace.Info, "source.reader", "", started+" (a batch found this VM already added, with its reader not reporting in)", trace.F{"reader": src.ID, "via": src.Via})
+					} else if off != "" {
+						it.Reason += "; " + off
+					}
+				}
 			} else {
 				it.Node = id // a source without its job yet: the job is made
 			}
@@ -468,10 +511,14 @@ func (m *Manager) runBatch(b *Batch, c *Connection) {
 			}
 			m.mu.Unlock()
 			if n != nil {
-				j, err = m.CreateJob(&Job{Name: "", SourceNode: n.ID, Destination: b.setup.Destination, Params: copyParams(b.setup.Params),
+				nj := &Job{Name: "", SourceNode: n.ID, Destination: b.setup.Destination, Params: copyParams(b.setup.Params),
 					Path: b.setup.Path, IntervalMin: b.setup.IntervalMin, KeepMAC: b.setup.KeepMAC, Freeze: b.setup.Freeze,
 					SourceAfter: b.setup.SourceAfter, StartDest: b.setup.StartDest, LimitMbps: b.setup.LimitMbps,
-					NoCompress: b.setup.NoCompress, AutoStart: b.setup.AutoStart, Wave: b.Wave, Target: b.setup.Target.clone(), acct: b.acct, Account: b.Account, zone: b.zone})
+					NoCompress: b.setup.NoCompress, AutoStart: b.setup.AutoStart, Wave: b.Wave, AppGroup: b.AppGroup, AppTier: b.AppTier, Target: b.setup.Target.clone(), acct: b.acct, Account: b.Account, zone: b.zone}
+				if o := it.own; o != nil {
+					nj.Wave, nj.Destination, nj.Target, nj.Plan = o.wave, o.destination, o.target.clone(), o.plan.clone()
+				}
+				j, err = m.CreateJob(nj)
 			}
 			if n == nil && err == nil {
 				continue

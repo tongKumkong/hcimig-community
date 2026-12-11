@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -326,5 +327,72 @@ func TestFailedNetworkReadStopsThePass(t *testing.T) {
 	var sre *SourceReadError
 	if !errors.As(err, &sre) || sre.Offset != 20*bs {
 		t.Fatalf("the error does not carry the place: %v (%+v)", err, sre)
+	}
+}
+
+// H4, the lab 2026-12-11: after a copy that copied nothing the next one
+// compared the whole of every disk and no line said why. Every copy that
+// compares in full now says why, once, before it reads.
+func TestCompareAllSaysWhy(t *testing.T) {
+	dir := t.TempDir()
+	const bs = 64 << 10
+	const size = 4 << 20
+	src := mkImage(t, dir, "s.img", size, 5)
+	td, err := OpenImageTarget(filepath.Join(dir, "t.img"), size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { td.Close() })
+	r := &Receiver{Disks: []TargetDisk{td}, Finalize: func(*inventory.Machine, []TargetInfo, map[string]string) (string, error) { return "adapted", nil }}
+	open := func(token string, written map[string][]Extent) SourceDisk {
+		fd, err := OpenImage(src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { fd.Close() })
+		if token == "-" {
+			return fd // no record of writes at all
+		}
+		return &trackDisk{FileDisk: fd, token: token, written: written}
+	}
+	run := func(d SourceDisk, o SendOptions) (string, *SendResult) {
+		var mu sync.Mutex
+		var lines []string
+		o.BlockSize, o.Workers = bs, 2
+		o.Logf = func(f string, a ...interface{}) { mu.Lock(); lines = append(lines, fmt.Sprintf(f, a...)); mu.Unlock() }
+		res, _ := passDisks(t, r, []SourceDisk{d}, o)
+		return strings.Join(lines, "\n"), res
+	}
+	l, res := run(open("c1", nil), SendOptions{})
+	if !strings.Contains(l, "comparing every disk in full: no earlier good copy onto this new VM is on record") {
+		t.Fatalf("first copy:\n%s", l)
+	}
+	memo := res.Memo
+	// Narrowed by the record: no such line.
+	l, res = run(open("c2", map[string][]Extent{"c1": {{Offset: 0, Length: 512}}}), SendOptions{Last: memo})
+	if strings.Contains(l, "in full") {
+		t.Fatalf("a narrowed copy says it compares in full:\n%s", l)
+	}
+	memo = res.Memo
+	// A verify.
+	if l, res = run(open("c3", map[string][]Extent{"c2": nil}), SendOptions{Last: memo, Rehash: true}); !strings.Contains(l, "comparing every disk in full: the new VM's disks are read again") {
+		t.Fatalf("verify:\n%s", l)
+	}
+	memo = res.Memo
+	// The last copy left no point to ask from.
+	m2 := *memo
+	m2.Changes = []string{""}
+	if l, res = run(open("c4", nil), SendOptions{Last: &m2}); !strings.Contains(l, "the last copy left no point") {
+		t.Fatalf("no point:\n%s", l)
+	}
+	// A source without a record of writes.
+	if l, res = run(open("-", nil), SendOptions{Last: res.Memo}); !strings.Contains(l, "without a record of what was written") {
+		t.Fatalf("untracked:\n%s", l)
+	}
+	// Another seal: something wrote to the new VM since the last good copy.
+	m3 := *res.Memo
+	m3.Seal = "other"
+	if l, _ = run(open("c5", nil), SendOptions{Last: &m3}); !strings.Contains(l, "not sealed as the last good copy left them") {
+		t.Fatalf("seal:\n%s", l)
 	}
 }

@@ -21,7 +21,7 @@ if [ -n "$(jq -r '.manager // empty' "$cfg" 2>/dev/null)" ]; then
     *) exec sleep infinity ;;
   esac
 fi
-args=(receiver --all-disks --finalize-cmd /usr/lib/hcimig/finalize.sh --config "$cfg")
+args=(receiver --all-disks --finalize-cmd /usr/lib/hcimig/finalize.sh --look-cmd /usr/lib/hcimig/probe-guest --config "$cfg")
 listen=$(jq -r '.listen // empty' "$cfg" 2>/dev/null)
 [ -n "$listen" ] && args+=(--listen "$listen")
 # Give the disks a moment to appear on slow controllers.

@@ -1,0 +1,211 @@
+package manager
+
+// A cutover's final copy comes first.
+//
+// The final copy runs while the source is shut down, off the network or
+// paused: every minute it takes is a minute the machine is not there.
+// Other copies that share something with it slow it down: on the lab
+// (2026-12-11) a final copy read 2-7 MB/s for ten minutes beside another
+// machine's first copy at 55 MB/s from the same ESXi host, and the cutover
+// took 30 minutes. A cutover never waited for its turn, but nothing gave
+// way to it either.
+//
+// While a final copy reads its source (until the new VM adapts the copied
+// system), the other copies that share the source's host or its site (the
+// collector, the link between the sites) with it give way:
+//
+//   - one that runs is paused, at a block boundary (the source ends the pass
+//     and releases its snapshot or checkpoint, the new VM keeps what was
+//     written), and goes back in the line at the place it had;
+//   - one that is due waits, by the same rule: the same host, the same
+//     site;
+//   - when the final copy is over they go on by themselves: the next pass
+//     reads what was written since the last good copy (or compares
+//     everything where the source keeps no record) and sends only what the
+//     new VM does not have yet.
+//
+// Each machine's record says it: "gives way to the cutover of <name>", and
+// when it goes on. The copy before a cutover (it runs with the source on)
+// and other final copies never give way.
+//
+// Not the destination's datastore (until release 143 a copy that was due
+// waited while any final copy wrote to the same datastore). One HCI usually
+// has one datastore for all its machines: on the lab every due copy of the
+// VMware lane waited 45 s to 4.5 min for the cutovers of unrelated Linux and
+// Windows machines while its ESXi host was idle, and in a cutover wave at a
+// large site no scheduled copy would have started at all. Nothing measured
+// says the datastore is where a final copy is slowed: the lab's final copy
+// starved on its source host's reads, and the datastore's own pace
+// (pace.go: what it compares against how long it takes to answer) already
+// limits how many copies write there at once, for final copies too.
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"hcimig/internal/trace"
+)
+
+// cutoverFirst: j's final copy runs and reads its source now. m.mu held.
+func (m *Manager) cutoverFirst(j *Job) bool {
+	return j != nil && running(j) && j.State == "cutover" && j.final && j.Stopping == nil && !m.adapting(j)
+}
+
+// givesWay: a copy that gives way to a final copy (not a cutover's own
+// copy).
+func givesWay(j *Job) bool {
+	return !j.final && !j.ThenCutover && j.State != "cutover"
+}
+
+// cutoverAhead: the final copy that j gives way to and the gate they share
+// ("" and nil when none): the same source host, or the same site (the
+// collector, the link between the sites). Never the datastore (above).
+// m.mu held.
+func (m *Manager) cutoverAhead(j *Job, src *Node) (*Job, string) {
+	idx := m.idx
+	if idx == nil {
+		idx = m.buildRunIdx()
+	}
+	var best *Job
+	key := ""
+	for _, k := range m.gatesOf(j, src) {
+		if gk := gateKind(k); gk != gateHost && gk != gateSite {
+			continue
+		}
+		for _, o := range idx[k] {
+			if o != j && m.cutoverFirst(o) && (best == nil || o.Name < best.Name) {
+				best, key = o, k
+			}
+		}
+		if best != nil {
+			return best, key
+		}
+	}
+	return nil, ""
+}
+
+// cutoverWaitWords: the record's words for a copy that gives way.
+func cutoverWaitWords(c *Job, key string) string {
+	where := gateLabel(key)
+	if gateKind(key) == gateHost {
+		where = "the same host (" + paceHost(key) + ")"
+	}
+	return fmt.Sprintf("gives way to the cutover of %s: its final copy reads %s with the source off or paused, and comes first", c.Name, where)
+}
+
+// yieldTurn makes a copy that is due wait while a final copy it shares a
+// host or a site with runs. It reports whether j waits; when the final copy
+// it gave way to is over, yieldOver says so. m.mu held.
+func (m *Manager) yieldTurn(j *Job, src *Node) bool {
+	c, key := m.cutoverAhead(j, src)
+	if c == nil {
+		return false
+	}
+	if j.QueuedAt == nil {
+		now := m.now()
+		j.QueuedAt, j.WaitFrom = &now, nil
+	}
+	j.QueuedBehind, j.queueKey, j.QueueFor = c.Name, key, "the cutover of "+c.Name
+	if j.yieldTo != c.Name {
+		j.yieldTo = c.Name
+		j.Detail = cutoverWaitWords(c, key) + ". This copy starts by itself when that final copy is over"
+		j.logStep(trace.Info, "copy.wait-turn", trace.PhStart, "this copy "+j.Detail, trace.F{"cutover": c.Name, "waits_for": gateLabel(key)})
+		m.save()
+	}
+	return true
+}
+
+// yieldOver says, once, that the final copy j gave way to is over: "goes
+// on" only when it does; when the copy still waits for its turn at a gate
+// (queueIfBusy: waits), that it takes its place in the line again and for
+// what. The lab, release 143: "this copy goes on" was followed by 18
+// minutes in the host's one-at-a-time line, with no word of it. m.mu held.
+func (m *Manager) yieldOver(j *Job, waits bool) {
+	if j.yieldTo == "" {
+		return
+	}
+	over := "the cutover of " + j.yieldTo + " is over (its final copy has read its source): "
+	f := trace.F{"cutover": j.yieldTo}
+	if waits {
+		what := j.QueueFor
+		if j.queueKey != "" {
+			what = fmt.Sprintf("%s, which takes %d at once", gateLabel(j.queueKey), m.gateLimit(j.queueKey))
+		}
+		if j.QueuedBehind != "" {
+			what += fmt.Sprintf("; behind %q", j.QueuedBehind)
+		}
+		f["waits_for"] = j.QueueFor
+		j.logStep(trace.Info, "copy.wait-turn", trace.PhStart, over+"this copy takes its place in the line again (waits for "+what+"). It starts by itself", f)
+		if strings.HasPrefix(j.Detail, "gives way to the cutover") {
+			j.Detail = "waits its turn: " + what
+		}
+	} else {
+		j.logStep(trace.Info, "copy.wait-turn", trace.PhOK, over+"this copy goes on", f)
+		if strings.HasPrefix(j.Detail, "gives way to the cutover") {
+			j.Detail = ""
+		}
+	}
+	j.yieldTo = ""
+}
+
+// cutoverFirstTick pauses the copies that share a host or a site with a
+// final copy that runs. m.mu held.
+func (m *Manager) cutoverFirstTick() {
+	idx := m.idx
+	if idx == nil {
+		idx = m.buildRunIdx()
+	}
+	var finals []*Job
+	for _, js := range idx {
+		for _, j := range js {
+			if m.cutoverFirst(j) {
+				finals = append(finals, j)
+			}
+		}
+	}
+	if len(finals) == 0 {
+		return
+	}
+	seen := map[string]bool{}
+	var cand []*Job
+	for _, c := range finals {
+		for _, k := range m.gatesOf(c, m.Nodes[c.SourceNode]) {
+			if gk := gateKind(k); gk != gateHost && gk != gateSite {
+				continue
+			}
+			for _, o := range idx[k] {
+				if !seen[o.ID] && o.State == "syncing" && running(o) && o.Stopping == nil && givesWay(o) {
+					seen[o.ID] = true
+					cand = append(cand, o)
+				}
+			}
+		}
+	}
+	sort.Slice(cand, func(a, b int) bool { return cand[a].ID < cand[b].ID })
+	for _, o := range cand {
+		c, key := m.cutoverAhead(o, m.Nodes[o.SourceNode])
+		if c == nil {
+			continue
+		}
+		m.yieldPause(o, c, key)
+	}
+}
+
+// yieldPause pauses a running copy for the final copy c (gate key).
+// m.mu held.
+func (m *Manager) yieldPause(j, c *Job, key string) bool {
+	if j.State != "syncing" || !givesWay(j) || j.Stopping != nil {
+		return false
+	}
+	if len(j.Passes) > 0 {
+		j.paceQueued = j.Passes[len(j.Passes)-1].Start // its place in the line: when this copy started
+	}
+	j.pacePaused, j.yieldTo, j.yieldKey = cutoverWaitWords(c, key), c.Name, key
+	if err := m.stopPass(j, false); err != nil {
+		j.pacePaused, j.yieldTo, j.yieldKey = "", "", ""
+		return false
+	}
+	m.save()
+	return true
+}

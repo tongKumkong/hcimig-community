@@ -17,6 +17,7 @@ import (
 	"hcimig/internal/compat"
 	"hcimig/internal/platform"
 	"hcimig/internal/trace"
+	"hcimig/internal/vmware"
 )
 
 // connKind is one kind of source connection.
@@ -75,15 +76,24 @@ func (vsphereKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]inter
 		return nil, nil, err
 	}
 	out := []vmRow{}
+	server := cl.About().InstanceUUID
 	for _, v := range vms {
 		if v.Template {
 			continue
 		}
 		out = append(out, vmRow{Ref: v.Ref, Name: v.Name, Power: v.PowerState, Guest: v.GuestFullName,
 			CPUs: v.CPUs, MemoryMB: v.MemoryMB, DiskBytes: v.DiskBytes, Disks: v.Disks, Snapshots: v.HasSnapshots,
-			Origin: &Origin{Datacenter: v.Datacenter, Cluster: v.Cluster, Host: v.Host, Folder: v.Folder, Networks: v.Networks, Datastores: v.Datastores}})
+			UUID: v.InstanceUUID, BIOSUUID: v.UUID,
+			Origin: &Origin{Datacenter: v.Datacenter, Cluster: v.Cluster, Host: v.Host, Folder: v.Folder, Networks: v.Networks, Datastores: v.Datastores,
+				ServerID: server, VMUUID: v.InstanceUUID, BIOSUUID: v.UUID, Notes: v.Notes, Attrs: v.Attrs, Tags: vmware.TagStrings(v.Tags)}})
 	}
-	return out, nil, nil
+	// How the reading of the tags went, for the listing's answer; nothing
+	// on a standalone host (it has no tags).
+	var extra map[string]interface{}
+	if n := cl.TagsNote(); n != "" {
+		extra = map[string]interface{}{"tags": n}
+	}
+	return out, extra, nil
 }
 
 func (vsphereKind) agentArgs(m *Manager, c *Connection, ref, name string) ([]string, string, error) {
@@ -99,6 +109,15 @@ func (vsphereKind) agentArgs(m *Manager, c *Connection, ref, name string) ([]str
 		if m.Options.SkipUnused {
 			args = append(args, "--skip-unused")
 		}
+	}
+	// A floor from Settings, for the pre-check line a machine gets when it
+	// is added: a reader has no order yet then (every copy gets the floor
+	// again with its order, spacefloor.go).
+	if m.Options.SourceFreePct > 0 {
+		args = append(args, "--source-free-pct", fmt.Sprint(m.Options.SourceFreePct))
+	}
+	if m.Options.SourceFreeGiB > 0 {
+		args = append(args, "--source-free-gib", fmt.Sprint(m.Options.SourceFreeGiB))
 	}
 	return args, c.User + "\n" + c.password + "\n", nil
 }
@@ -244,8 +263,8 @@ func (m *Manager) hypervView(c *Connection, cv map[string]interface{}) {
 // internal/nutanix does the work; this is the glue, the same shape as
 // vsphereKind. Readers are started as
 // "hcimig agent --nutanix <url> --vm <uuid> --nutanix-cred-stdin"
-// (cmd/hcimig/nutanix.go). The route is labelled Untested
-// (platform.Routes): it has never run against a real Nutanix cluster.
+// (cmd/hcimig/nutanix.go). The route's level is in platform.Routes,
+// the versions really run in platform.TestedVersions.
 // ===========================================================================
 
 type nutanixKind struct{}
@@ -321,7 +340,7 @@ func (nutanixKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]inter
 		}
 		out = append(out, vmRow{Ref: v.UUID, Name: v.Name, Power: power, Guest: guest,
 			CPUs: v.CPUs, MemoryMB: v.MemoryMB, DiskBytes: v.DiskBytes, Disks: v.Disks,
-			Origin: &Origin{Cluster: v.Cluster, Host: v.Host, Networks: v.Networks, Datastores: v.Datastores}})
+			Origin: &Origin{Cluster: v.Cluster, Host: v.Host, Networks: v.Networks, Datastores: v.Datastores, Notes: clipRunes(v.Description, notesMax)}})
 	}
 	return out, nil, nil
 }

@@ -376,6 +376,34 @@ func TestInventoryUEFI(t *testing.T) {
 	}
 }
 
+// Whether the VM has a virtual TPM: the v3 VM description's vtpm_config;
+// not known when the cluster has no such call or does not say.
+func TestInventoryTPM(t *testing.T) {
+	f := newFake(t)
+	f.addVM(uefiVM())
+	c := connectT(t, f, nil)
+	for _, k := range []struct{ body, want string }{
+		{"", ""}, // no v3 call for VMs: 404
+		{`{"spec":{"resources":{"num_sockets":4}}}`, ""},
+		{`{"spec":{"resources":{"vtpm_config":{"vtpm_enabled":true}}}}`, "2.0"},
+		{`{"spec":{"resources":{"vtpm_config":{"vtpm_enabled":false}}}}`, "none"},
+	} {
+		f.mu.Lock()
+		f.v3VMs = map[string]string{}
+		if k.body != "" {
+			f.v3VMs[uefiUUID] = k.body
+		}
+		f.mu.Unlock()
+		m, err := c.Inventory(uefiUUID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.TPM != k.want {
+			t.Errorf("%s: TPM %q, want %q", k.body, m.TPM, k.want)
+		}
+	}
+}
+
 func Test5xxRetried(t *testing.T) {
 	f := newFake(t)
 	f.addVM(legacyVM())

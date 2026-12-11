@@ -75,6 +75,13 @@ type Fake struct {
 	// StopsAnyway: such a refused power-off still powers the VM off.
 	FailStops   int
 	StopsAnyway bool
+	// VM tags (the client's tags.go; the fake follows the document, no
+	// real SCP was seen doing this). TagsBare: the tag list is answered
+	// as a bare list, as the document's sample, not paged. NoTagAPI: the
+	// tag calls answer 404. RefuseTags: an edit that sets tags is refused
+	// with this text.
+	TagsBare, NoTagAPI bool
+	RefuseTags         string
 
 	t   TB
 	srv *httptest.Server
@@ -92,6 +99,7 @@ type Fake struct {
 	failAlloc                                                           int
 	failText                                                            string
 	failPlace                                                           int
+	tags                                                                []map[string]interface{}
 
 	// the SCP route (route.go)
 	images  []map[string]interface{}
@@ -203,6 +211,13 @@ func (f *Fake) SetQuota(project, resource, az string, limit, inUse int64, name s
 	f.quota[project][resource][az] = &fq{limit: limit, inUse: inUse, name: name}
 }
 
+// AddSwitch adds a classic switch of a project in a pool.
+func (f *Fake) AddSwitch(id, name, project, pool string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.switches = append(f.switches, map[string]interface{}{"id": id, "name": name, "project_id": project, "az_id": pool})
+}
+
 // AddServer makes a VM appear as one made on the HCI of a pool does: under
 // the admin project, no group, its card on the admin's classic switch,
 // stopped. Its disks are on TagFast. Returns SCP's id for it.
@@ -274,6 +289,37 @@ func (f *Fake) Server(name string) ServerState {
 		return st
 	}
 	return ServerState{}
+}
+
+// AddTag makes a VM tag that belongs to project and returns its id.
+func (f *Fake) AddTag(name, project string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextID++
+	id := fmt.Sprintf("tag-%04d", f.nextID)
+	f.tags = append(f.tags, map[string]interface{}{"id": id, "name": name, "project_id": project})
+	return id
+}
+
+// TagsOf are the names of the tags the VM called name has, in order.
+func (f *Fake) TagsOf(name string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, s := range f.servers {
+		if s["name"] != name {
+			continue
+		}
+		set, _ := s["tags"].([]interface{})
+		for _, x := range set {
+			for _, t := range f.tags {
+				if t["id"] == x.(map[string]interface{})["id"] {
+					out = append(out, fmt.Sprint(t["name"]))
+				}
+			}
+		}
+	}
+	return out
 }
 
 // Calls are the requests seen ("METHOD path?query") that start with prefix.
@@ -703,6 +749,31 @@ func (f *Fake) edit(w http.ResponseWriter, id string, in map[string]interface{})
 			}
 			changes = append(changes, fmt.Sprintf("Network adapter %v changed", nm["vif_id"]))
 		}
+	}
+	if tl, ok := in["tags"].([]interface{}); ok {
+		// The list replaces the VM's tags. A tag has to exist and to be
+		// the VM's tenant's or the admin project's.
+		if f.RefuseTags != "" {
+			f.reply(w, 400, 400, f.RefuseTags, nil)
+			return
+		}
+		var set []interface{}
+		for _, x := range tl {
+			id, _ := x.(map[string]interface{})["id"].(string)
+			var tag map[string]interface{}
+			for _, t := range f.tags {
+				if t["id"] == id {
+					tag = t
+				}
+			}
+			if tag == nil || (tag["project_id"] != s["project_id"] && tag["project_id"] != AdminID) {
+				f.reply(w, 400, 400, "标签不存在", nil)
+				return
+			}
+			set = append(set, map[string]interface{}{"id": id})
+		}
+		s["tags"] = set
+		changes = append(changes, fmt.Sprintf("Tags: %d", len(set)))
 	}
 	if s["_made"] == "config" {
 		// What SwitchToDisk sends: each listed CD drive by id alone is

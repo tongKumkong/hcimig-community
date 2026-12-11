@@ -16,6 +16,9 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"hcimig/internal/proto"
+	"hcimig/internal/transfer"
 )
 
 // errStopped is the error of a pass the operator stopped.
@@ -43,6 +46,9 @@ type passCtl struct {
 	finalizing bool
 	detached   bool // the pass hung after an abort; it was released and reported without it
 	conn       net.Conn
+	pc         *proto.Conn // the session on conn, once it is authenticated: told why it ends (transfer.SayStop)
+	paused     bool        // the stop is the manager's pause (Command.Paused): goes on later, not a person's stop
+	holdPause  bool        // a final copy ordered to keep the pause after it (hold.go)
 	release    func()
 	wake       chan struct{} // closed on abort: interrupts waits
 	done       chan struct{} // closed when the pass goroutine ended
@@ -51,6 +57,8 @@ type passCtl struct {
 func newPassCtl(job string, pass int) *passCtl {
 	return &passCtl{job: job, pass: pass, wake: make(chan struct{}), done: make(chan struct{})}
 }
+
+func (p *passCtl) holdsPause() bool { return p != nil && p.holdPause }
 
 func (p *passCtl) stopped() bool {
 	if p == nil {
@@ -73,8 +81,46 @@ func (p *passCtl) setConn(c net.Conn) bool {
 		return false
 	}
 	p.conn = c
+	if c == nil {
+		p.pc = nil
+	}
 	return true
 }
+
+// setProto remembers the authenticated session on the data connection.
+func (p *passCtl) setProto(pc *proto.Conn) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.pc = pc
+	p.mu.Unlock()
+}
+
+// pausedStop: the stop is the manager's pause, not a person's.
+func (p *passCtl) pausedStop() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.paused
+}
+
+// stopEndLine: the source's line for a pass that ended on the manager's
+// stop. The lab, release 144: a copy the manager paused (a planned pause, a
+// pace probe, a cutover's turn) ended "pass stopped by the operator" on the
+// source while the manager said it was paused and goes on later.
+func stopEndLine(p *passCtl) string {
+	if p.pausedStop() {
+		return "pass paused by the manager; the source was released, and the copy goes on later"
+	}
+	return "pass stopped by the operator; the source was released"
+}
+
+// sayStopWait: how long telling the new VM why the session ends may take
+// before the connection is closed anyway.
+const sayStopWait = 2 * time.Second
 
 // setRelease remembers how to release the opened source. False: the pass
 // was stopped while the source was being opened (release it now).
@@ -105,7 +151,13 @@ func (p *passCtl) markFinalizing() bool {
 }
 
 // abort stops the pass: no new connection, the current one closed.
-func (p *passCtl) abort() (bool, string) {
+func (p *passCtl) abort() (bool, string) { return p.abortWhy(false) }
+
+// abortWhy is abort; paused: the manager pauses the copy to go on later.
+// The new VM is told which before the connection closes (transfer.SayStop),
+// so that it records a stop or a pause and not a broken connection (the
+// lab, release 144: "disk.write FAILED after 20m24s" for a planned pause).
+func (p *passCtl) abortWhy(paused bool) (bool, string) {
 	p.mu.Lock()
 	if p.finalizing {
 		p.mu.Unlock()
@@ -113,11 +165,16 @@ func (p *passCtl) abort() (bool, string) {
 	}
 	if !p.aborted {
 		p.aborted = true
+		p.paused = paused
 		close(p.wake)
 	}
-	c := p.conn
+	c, pc := p.conn, p.pc
 	p.mu.Unlock()
 	if c != nil {
+		if pc != nil {
+			c.SetWriteDeadline(time.Now().Add(sayStopWait))
+			transfer.SayStop(pc, paused)
+		}
 		c.Close()
 	}
 	return true, ""

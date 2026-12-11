@@ -158,6 +158,25 @@ func (f *Fake) SetTools(id string, v int) {
 
 func (f *Fake) route(w http.ResponseWriter, r *http.Request, p string, parts []string, in map[string]interface{}, q map[string][]string, body []byte) bool {
 	switch {
+	case p == "/janus/20180725/servers/tags" && f.NoTagAPI:
+		f.reply(w, 404, 404, "no such API", nil)
+	case r.Method == "GET" && p == "/janus/20180725/servers/tags":
+		if f.TagsBare {
+			f.reply(w, 200, 0, "", f.tags)
+		} else {
+			f.page(w, q, f.tags)
+		}
+	case r.Method == "POST" && p == "/janus/20180725/servers/tags":
+		tg, _ := in["tag"].(map[string]interface{})
+		name, _ := tg["name"].(string)
+		if name == "" {
+			f.reply(w, 400, 400, "标签名称不能为空", nil)
+			return true
+		}
+		f.nextID++
+		t := map[string]interface{}{"id": fmt.Sprintf("tag-%04d", f.nextID), "name": name, "project_id": AdminID}
+		f.tags = append(f.tags, t)
+		f.reply(w, 201, 0, "", map[string]interface{}{"id": t["id"]})
 	case r.Method == "GET" && p == "/janus/20180725/storages":
 		f.page(w, q, filterRows(f.datastores(), q, "az_id"))
 	case r.Method == "GET" && len(parts) == 5 && parts[1] == "20180725" && parts[2] == "azs" && parts[4] == "storage-policies":
@@ -442,7 +461,7 @@ func (f *Fake) createFromConfig(w http.ResponseWriter, in map[string]interface{}
 		"id": id, "name": in["name"], "description": in["description"], "az_id": in["az_id"], "project_id": AdminID, "project_name": "admin", "group_id": group, "group_name": "",
 		"status": "stopped", "power_state": "off", "host_name": "<自动选择>", "cores": cpu["cores"], "memory_mb": num(mem["size_gb"]) * 1024,
 		"os_type": osType(osv), "os_name": osv["distribution_name"], "_kernel": osv["kernel_name"], "vtool_installed": 0,
-		"disks": rec, "networks": nets, "cdroms": cds, "_made": "config", "storage_policy_id": policy,
+		"disks": rec, "networks": nets, "cdroms": cds, "_made": "config", "storage_policy_id": policy, "_tpm": adv["tpm_enabled"],
 		"advance_param": map[string]interface{}{"boot_order": bios["boot_order"], "boot_disk": bios["boot_disk"], "use_vblk": vblk,
 			"bios": map[string]interface{}{"bios_type": bios["bios_type"], "path": "", "boot_delay_seconds": 0}},
 	})

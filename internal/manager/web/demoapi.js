@@ -34,6 +34,9 @@
       return 'source-offline:' + (o.site || 'local');
     }
     if (it.status === 'rcv-offline') return 'receiver-offline:' + j.destination;
+    // As the manager: cut over, and the check after it found something.
+    if (it.status === 'done' && j.check && j.check.state === 'look') return 'check-look';
+    if (C.wentBack(j)) return 'went-back';
     if (it.status === 'failed') {
       if (blocked[j.destination]) return 'destination-blocked:' + j.destination;
       return (it.retrying ? 'retrying:' : 'failed:') + (j.failed_step || 'unknown');
@@ -41,6 +44,8 @@
     return '';
   };
   W.causeText = function (k) {
+    if (k === 'check-look') return 'Migrated, needs a look';
+    if (k === 'went-back') return 'Went back after the cutover: decide what is next';
     var i = k.indexOf(':'), kind = k.slice(0, i), v = k.slice(i + 1);
     return ({
       'other-manager': 'Another manager (' + v + ') is copying these VMs',
@@ -56,6 +61,7 @@
   };
   // causeWords: a cause as a text key and its parameters (round 7).
   W.causeWords = function (k) {
+    if (k === 'check-look' || k === 'went-back') return { key: 'cause.' + k };
     var i = k.indexOf(':'), kind = k.slice(0, i), v = k.slice(i + 1);
     var arg = { 'other-manager': 'manager', 'collector-offline': 'collector', 'source-offline': 'where', 'receiver-offline': 'destination', 'connection-locked': 'connection',
       'destination-blocked': 'destination', 'destination-full': 'destination', handover: 'tenant', retrying: 'step', failed: 'step' }[kind];
@@ -96,7 +102,7 @@
         site: o.site || '', platform: o.platform || '', connection: o.connection || '', datacenter: o.datacenter || '', cluster: o.cluster || '', host: o.host || '', folder: o.folder || '',
         destination: j ? j.destination : '', wave: '', os: it.os || '', ips: n.ips || [], disk_bytes: ((n.machine && n.machine.disks) || []).reduce(function (a, d) { return a + (d.size || 0); }, 0),
         percent: p && p.total_size ? Math.floor(p.total_done * 100 / p.total_size) : 0, source_online: !!n.online, created: j ? j.created : '',
-        test: j && j.test ? j.test.state : undefined, unseen: C.unseen(j, self.now) || undefined, cutover_plan: j && j.cutover_plan || null, plan: j ? self.planState(j) || undefined : undefined, retry_at: j && j.retry_at || null, last_pass: lp ? lp.start : null, paused: !!(j && j.paused), short_cutover: j ? self.shortCutover(j) || undefined : undefined };
+        test: j && j.test ? j.test.state : undefined, unseen: C.unseen(j, self.now) || undefined, check: j && j.state === 'done' && j.check ? j.check.state : undefined, cutover_plan: j && j.cutover_plan || null, plan: j ? self.planState(j) || undefined : undefined, retry_at: j && j.retry_at || null, last_pass: lp ? lp.start : null, paused: !!(j && j.paused), short_cutover: j ? self.shortCutover(j) || undefined : undefined };
       if (o.gone) row.origin_gone = true;
       return row;
     });
@@ -115,6 +121,8 @@
     // As the manager's yes/no filter "test": machines with a test VM.
     if (q.test === 'yes' || q.test === 'no') rows = rows.filter(function (r) { return !!r.test === (q.test === 'yes'); });
     if (q.unseen === 'yes' || q.unseen === 'no') rows = rows.filter(function (r) { return !!r.unseen === (q.unseen === 'yes'); });
+    // As the manager's "unchecked": cut over, and the check after it is not done.
+    if (q.unchecked === 'yes' || q.unchecked === 'no') rows = rows.filter(function (r) { return (r.check === 'pending') === (q.unchecked === 'yes'); });
     FACETS.forEach(function (f) { if (q[f] != null) want[f] = arr(q[f]); });
     var facets = {};
     FACETS.forEach(function (f) { facets[f] = {}; });
@@ -158,12 +166,13 @@
   };
   W.summary = function () {
     var rows = this.machineRows(), self = this, plans = { planned: 0, waiting: 0, missed: 0 };
-    var groups = { problem: 0, ready: 0, 'to-start': 0, moving: 0, done: 0 }, turns = { you: 0, auto: 0, done: 0 }, causes = {}, paused = 0, tests = 0, unseenN = 0;
+    var groups = { problem: 0, ready: 0, 'to-start': 0, moving: 0, done: 0 }, turns = { you: 0, auto: 0, done: 0 }, causes = {}, paused = 0, tests = 0, unseenN = 0, checks = null;
     rows.forEach(function (r) {
       groups[r.group]++; turns[r.turn] = (turns[r.turn] || 0) + 1;
       if (r.paused) paused++;
       if (r.test) tests++;
       if (r.unseen) unseenN++;
+      if (r.check) { checks = checks || { checked: 0, pending: 0, look: 0 }; checks[r.check] = (checks[r.check] || 0) + 1; }
       if (r.plan) plans[r.plan]++;
       if (r.cause) { var c = causes[r.cause] || (causes[r.cause] = { cause: r.cause, text: self.causeText(r.cause), words: self.causeWords(r.cause) || undefined, count: 0, sample: [] }); c.count++; if (c.sample.length < 5) c.sample.push(r.name); }
     });
@@ -173,7 +182,7 @@
       var d = self.dests[k];
       if (d.capacity_demo) cap.push({ destination: k, waiting: d.capacity_demo.waiting, fits: d.capacity_demo.fits, note: d.capacity_demo.note, checked: iso(Date.now() - 600000) });
     });
-    return { total: rows.length, groups: groups, turns: turns, paused: paused, test_vms: tests, unseen_vms: unseenN, notices: this.notices || undefined,
+    return { total: rows.length, groups: groups, turns: turns, paused: paused, test_vms: tests, unseen_vms: unseenN, checks: checks || undefined, notices: this.notices || undefined,
       problems: Object.keys(causes).map(function (k) { return causes[k]; }).sort(function (a, b) { return b.count - a.count; }),
       connections_signin: { count: locked.length, names: locked }, capacity: cap, plans: plans, waves: [], built_at: iso(this._rowsAt), took_ms: 1, record_missed: this.recordMissed(), version: W.VERSION };
   };
@@ -192,6 +201,17 @@
     list.forEach(function (v) {
       if (!v.origin) v.origin = { site: 'local', connection: conn.name, platform: conn.kind, datacenter: conn.kind === 'vsphere' ? 'Datacenter' : undefined, cluster: conn.kind === 'vsphere' && /vcenter/.test(conn.name) ? 'Cluster-A' : '', host: conn.kind === 'hyperv' ? conn.name : conn.kind === 'vsphere' && !/vcenter/.test(conn.name) ? conn.name : 'esx-01', folder: conn.kind === 'vsphere' ? 'Production' : undefined };
       if (v.snapshots == null) v.snapshots = false;
+      // What a vCenter says about its VM beyond where it is: its ids, and
+      // what people wrote about it (the hand-off record). Not at scale.
+      if (conn.kind === 'vsphere' && /vcenter/.test(conn.name) && !conn.scale && !v.origin.vm_uuid) {
+        var hx = ('00000000' + (String(v.ref || v.name).split('').reduce(function (a, c) { return (a * 31 + c.charCodeAt(0)) >>> 0; }, 7)).toString(16)).slice(-8);
+        v.origin.server_id = '0d5b7a2c-1111-4222-8333-444455556666';
+        v.origin.vm_uuid = '5031' + hx.slice(0, 4) + '-' + hx.slice(4) + '-4c1d-9e2f-0050569a' + hx.slice(0, 4);
+        v.origin.bios_uuid = '4231' + hx.slice(0, 4) + '-' + hx.slice(4) + '-4c1d-9e2f-0050569a' + hx.slice(0, 4);
+        v.origin.tags = ['environment=production', /db|sql/i.test(v.name) ? 'tier=database' : 'tier=application'];
+        v.origin.attributes = { owner: 'infrastructure team' };
+        v.origin.notes = 'Owner: infrastructure team. Change window: Sunday 02:00.';
+      }
     });
     conn._vmsCache = list; conn._listedAt = conn._listedAt || Date.now() - 42000;
     return list;

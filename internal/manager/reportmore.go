@@ -9,9 +9,11 @@ import (
 	"html/template"
 	"io"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -26,6 +28,186 @@ type reportOptions struct {
 	// Customer: whose machines these are, for the first page. Logo: a
 	// picture for the first page (a data URL, PNG or JPEG), "" for none.
 	Customer, Logo string
+	// Groups: the application groups of the machines in the report, with
+	// what their cutover did (reportGroups).
+	Groups []reportGroup
+	// Solo: the report of one machine alone (job=). Kind, Name: what a
+	// report of several is of (wave | group | all, and the wave's or
+	// group's name). Brief: only the machines that are not closed get a page
+	// of their own after the list (what the manager serves unless full=1 is
+	// asked); otherwise every machine does.
+	Solo       bool
+	Kind, Name string
+	Brief      bool
+}
+
+// reportGroup is one application group in the report: its machines by
+// tier, and its cutover (the one that runs, or the last).
+type reportGroup struct {
+	Name, Note string
+	Asked      time.Time
+	By         string
+	Ended      time.Time
+	// Result: done | given-up | not-started | held | run.
+	Result, Why string
+	Decisions   []string
+	Machines    []reportGroupMachine
+	// Holds: when it was held for a person, and for how long.
+	Holds []GroupHoldSpan
+	// Away: how long the service was away, tier by tier and for the whole
+	// stack: from the first source of it that went off (or whose writes
+	// stayed paused until then) to the last new VM counted as up.
+	Tiers []reportGroupTier
+	Away  reportSpan
+}
+
+// reportSpan: from, to and how long (zero: not known).
+type reportSpan struct {
+	From, To time.Time
+	Secs     float64
+}
+
+func (s *reportSpan) widen(from, to time.Time) {
+	if from.IsZero() || to.IsZero() || to.Before(from) {
+		return
+	}
+	if s.From.IsZero() || from.Before(s.From) {
+		s.From = from
+	}
+	if to.After(s.To) {
+		s.To = to
+	}
+	s.Secs = s.To.Sub(s.From).Seconds()
+}
+
+type reportGroupTier struct {
+	Tier int
+	Away reportSpan
+}
+
+type reportGroupMachine struct {
+	ID, Name, State string
+	Tier            int
+	// Status: memberStatus, "" when it had no part in the cutover.
+	Status, Note, UpHow string
+	Started, Up         time.Time
+	// Moment: when its final copy's view of the source was taken, and how
+	// (moments.go); PausedSecs: how long its writes were paused for that
+	// copy (until it was off, where the pause was kept); RanOnSecs: how
+	// long it ran on after the copy before it went off (-1: not known).
+	Moment     time.Time
+	MomentHow  string
+	PausedSecs float64
+	RanOn      *RanOn
+}
+
+// awayFrom: when a member's source stopped serving: its writes paused
+// until it was off (the pause kept), or it went off. Zero: not known, or
+// it stays on.
+func awayFrom(j *Job, mem *GroupMember) time.Time {
+	switch {
+	case j.RanOn != nil && j.RanOn.Kept:
+		return j.RanOn.From
+	case j.RanOn != nil && !j.RanOn.To.IsZero():
+		return j.RanOn.To
+	case (j.OffBeforeFinal != "" || j.SrcOffFirst || j.SrcNetOffFirst) && mem.FinalAsked != nil:
+		return *mem.FinalAsked
+	}
+	return time.Time{}
+}
+
+// reportGroups: the groups that the machines of a report are in, by name.
+// A machine that was archived is listed from the report's own record.
+// m.mu held.
+func (m *Manager) reportGroups(ms []*reportMachine) []reportGroup {
+	by := map[string]*reportGroup{}
+	var names []string
+	for _, r := range ms {
+		if r.AppGroup == "" {
+			continue
+		}
+		g := by[r.AppGroup]
+		if g == nil {
+			g = &reportGroup{Name: r.AppGroup}
+			by[r.AppGroup] = g
+			names = append(names, r.AppGroup)
+			if ag := m.AppGroups[r.AppGroup]; ag != nil {
+				g.Note = ag.Note
+				if c := ag.Cut; c != nil {
+					g.Asked, g.By, g.Why, g.Decisions, g.Holds = c.Asked, c.By, c.Why, c.Decisions, c.Holds
+					g.Result = "run"
+					switch {
+					case c.Ended != nil:
+						g.Ended, g.Result = *c.Ended, c.Phase
+					case c.Hold != nil:
+						g.Result, g.Why = "held", c.Hold.Text
+						if c.Hold.Name != "" {
+							g.Why = c.Hold.Name + ": " + c.Hold.Text
+						}
+					}
+				}
+			}
+		}
+		rm := reportGroupMachine{ID: r.ID, Name: r.Name, State: r.State, Tier: r.AppTier}
+		if rm.Tier < 1 {
+			rm.Tier = 1
+		}
+		if ag := m.AppGroups[r.AppGroup]; ag != nil && ag.Cut != nil {
+			if mem, j := ag.Cut.Members[r.ID], m.Jobs[r.ID]; mem != nil && j != nil {
+				rm.Status, rm.Note, rm.UpHow = memberStatus(ag.Cut, mem, j), mem.Out, mem.UpHow
+				if mem.Err != "" {
+					rm.Note = mem.Err
+				}
+				if mem.Started != nil {
+					rm.Started = *mem.Started
+				}
+				if mem.Up != nil {
+					rm.Up = *mem.Up
+				}
+				if mem.Moment != nil {
+					rm.Moment, rm.MomentHow = *mem.Moment, mem.MomentHow
+				}
+				if j.RanOn != nil {
+					ro := *j.RanOn
+					rm.RanOn = &ro
+				}
+				if mem.Moment != nil && mem.MomentHow == momentSteps["source.freeze"] || j.RanOn != nil && j.RanOn.Kept {
+					rm.PausedSecs = pausedSecs(j)
+				}
+				if from := awayFrom(j, mem); !from.IsZero() && mem.Up != nil && memberStatus(ag.Cut, mem, j) == "up" {
+					g.Away.widen(from, *mem.Up)
+					t := g.tier(mem.Tier)
+					t.Away.widen(from, *mem.Up)
+				}
+			}
+		}
+		g.Machines = append(g.Machines, rm)
+	}
+	sort.Strings(names)
+	out := make([]reportGroup, 0, len(names))
+	for _, n := range names {
+		g := by[n]
+		sort.Slice(g.Tiers, func(a, b int) bool { return g.Tiers[a].Tier < g.Tiers[b].Tier })
+		sort.Slice(g.Machines, func(a, b int) bool {
+			if g.Machines[a].Tier != g.Machines[b].Tier {
+				return g.Machines[a].Tier < g.Machines[b].Tier
+			}
+			return g.Machines[a].Name < g.Machines[b].Name
+		})
+		out = append(out, *g)
+	}
+	return out
+}
+
+// tier: the group's line for one tier (made when first asked).
+func (g *reportGroup) tier(n int) *reportGroupTier {
+	for i := range g.Tiers {
+		if g.Tiers[i].Tier == n {
+			return &g.Tiers[i]
+		}
+	}
+	g.Tiers = append(g.Tiers, reportGroupTier{Tier: n})
+	return &g.Tiers[len(g.Tiers)-1]
 }
 
 func (o reportOptions) zone() *time.Location {
@@ -67,7 +249,7 @@ func recordLineIn(line string, z *time.Location) string {
 	if err != nil {
 		return line
 	}
-	return t.In(z).Format("2006-01-02 15:04:05") + line[len(form):]
+	return t.In(z).Format("2006-01-02 15:04:05") + LocalTimes(line[len(form):], z, t)
 }
 
 // zoneName names the zone a report's times are in: its name, and its offset
@@ -87,6 +269,125 @@ type reportStep struct {
 	Result  string // ok | failed | skipped
 	Seconds float64
 	Note    string
+	// Msg: what the step said when it ended well (clipped). The page reads
+	// from it whether the source went off before the final copy (offFirstMark).
+	Msg string
+	// Released: the line of a look at the source made when a cutover held
+	// by its hook was released (srcLookedAtRelease): kept beside the
+	// source's own line of the same step.
+	Released bool
+}
+
+// fieldTrue: the event's field k is true (a stored event's fields come
+// back from JSON as plain values).
+func fieldTrue(f map[string]interface{}, k string) bool {
+	v, _ := f[k].(bool)
+	return v
+}
+
+// offFirstMark is in the line of "power.source-off" for a source that was
+// shut down or taken off the network before its final copy (manager.go).
+const offFirstMark = "before the final copy"
+
+// reportFact is one notable step of the record after the final copy began:
+// the look for the source's address, a hook, the source's free space, the
+// group's order. The page's lines rest on them (reportpage.go).
+type reportFact struct {
+	At   time.Time
+	Step string
+	Ph   string // ok | fail | skip | "" (a plain line)
+	Warn bool   // written as a warning or an error
+	Msg  string
+}
+
+var reportFactSteps = map[string]bool{
+	"address.look": true, "source.space": true, "hook.before-cutover": true, "hook.before-start": true, "hook.after-cutover": true,
+	"group.wait": true, "group.hold": true, "group.start": true, "group.up": true, "group.give-up": true,
+	"power.source-on": true, // a source put back after its final copy (reportMachine.ranAgain)
+}
+
+// reportFactsMax: the facts kept of one machine (the latest).
+const reportFactsMax = 40
+
+// trailFacts picks the facts of a cutover from the job's stored events:
+// those of its final copy (number pass) and those written after it began.
+func trailFacts(evs []trace.Event, pass int, since time.Time) []reportFact {
+	var out []reportFact
+	for i := range evs {
+		e := &evs[i]
+		if !reportFactSteps[e.Step] || (e.Ph != trace.PhOK && e.Ph != trace.PhFail && e.Ph != trace.PhSkip && e.Ph != "" && !(e.Ph == trace.PhStart && e.Step == "power.source-on")) {
+			continue
+		}
+		at := e.RT
+		if at.IsZero() {
+			at = e.T
+		}
+		if e.Pass != pass && (since.IsZero() || at.Before(since)) {
+			continue
+		}
+		msg := e.Msg
+		if e.Ph == trace.PhFail && e.Err != "" && msg == "" {
+			msg = e.Err
+		}
+		step := e.Step
+		if step == "power.source-on" && fieldTrue(e.F, "was_off") {
+			// Going back left it off, as it was before the cutover:
+			// "Source started again" was false (the lab, release 145).
+			step = "power.source-leftoff"
+		}
+		out = append(out, reportFact{At: at, Step: step, Ph: e.Ph, Warn: trace.LevelRank(e.Level) >= trace.LevelRank(trace.Warn), Msg: clip(trace.Redact(msg), 400)})
+	}
+	sort.SliceStable(out, func(a, b int) bool { return out[a].At.Before(out[b].At) })
+	if len(out) > reportFactsMax {
+		out = out[len(out)-reportFactsMax:]
+	}
+	return out
+}
+
+// reportTrailCache keeps what was read from the stored steps of a machine
+// until its record changes: a report of thousands of machines reads each
+// machine's steps once, not at every download.
+type reportTrailCache struct {
+	mu sync.Mutex
+	m  map[string]reportTrailEntry
+}
+
+type reportTrailEntry struct {
+	mark  string
+	steps []reportStep
+	facts []reportFact
+}
+
+// reportTrails reads, for every machine whose final copy ended well, the
+// steps of its cutover and the facts after them. Not under m.mu: it reads
+// files. The machines are the report's own copies.
+func (m *Manager) reportTrails(ms []*reportMachine) {
+	if m.store == nil {
+		return
+	}
+	c := &m.trails
+	for _, r := range ms {
+		if r.FinalNo <= 0 || (!r.Done && !r.FinalOK) {
+			continue
+		}
+		c.mu.Lock()
+		e, ok := c.m[r.ID]
+		c.mu.Unlock()
+		if !ok || e.mark != r.mark || r.mark == "" {
+			evs, _ := m.store.trail(r.ID, trailQuery{Level: trace.NormLevel("info"), Limit: 20000})
+			if len(evs) == 0 {
+				continue // the steps are no longer kept: the page says "not known"
+			}
+			e = reportTrailEntry{mark: r.mark, steps: cutoverSteps(evs, r.FinalNo), facts: trailFacts(evs, r.FinalNo, r.FinalStart)}
+			c.mu.Lock()
+			if c.m == nil || len(c.m) > 50000 {
+				c.m = map[string]reportTrailEntry{}
+			}
+			c.m[r.ID] = e
+			c.mu.Unlock()
+		}
+		r.Steps, r.Trail, r.TrailRead = e.steps, e.facts, true
+	}
 }
 
 // reportStepOrder: the steps of a cutover a report names, in no order (the
@@ -96,6 +397,7 @@ var reportStepNames = map[string]bool{
 	"pass.start": true, "source.freeze": true, "source.vss": true, "source.snapshot": true, "disk.send": true,
 	"source.snapshot-remove": true, "source.thaw": true, "finalize": true, "pass.done": true, "cleanup.agent": true,
 	"boot.switch-to-disk": true, "power.source-off": true, "power.dest-on": true, "tools.load": true,
+	"source.services": true, // the services stopped on a Windows source before the final copy (winsource.go)
 }
 
 // reportSteps reads the steps of the job's cutover (its final copy, number
@@ -143,6 +445,15 @@ func cutoverSteps(evs []trace.Event, pass int) []reportStep {
 			s.Result = "ok"
 		}
 		s.Note = clip(trace.Redact(s.Note), 300)
+		if s.Result == "ok" {
+			s.Msg = clip(trace.Redact(e.Msg), 300)
+		}
+		s.Released = fieldTrue(e.F, "released")
+		if s.Step == "power.source-off" && s.Result == "ok" && fieldTrue(e.F, "was_off") {
+			// Off already, not shut down by hcimig: "Source shut down" was
+			// false (the lab, release 145).
+			s.Step = "power.source-wasoff"
+		}
 		if e.Role != "manager" {
 			fromSource[e.Step] = true
 		}
@@ -154,12 +465,30 @@ func cutoverSteps(evs []trace.Event, pass int) []reportStep {
 	// did it; a failure the manager noted is kept.
 	kept := out[:0]
 	for i, s := range out {
-		if roles[i] == "manager" && fromSource[s.Step] && s.Result == "ok" && (s.Step == "power.source-off" || s.Step == "cleanup.agent") {
+		if roles[i] == "manager" && fromSource[s.Step] && s.Result == "ok" && !s.Released && (s.Step == "power.source-off" || s.Step == "cleanup.agent") {
 			continue
 		}
 		kept = append(kept, s)
 	}
 	sort.SliceStable(kept, func(a, b int) bool { return kept[a].At.Before(kept[b].At) })
+	// "Writes on the source held": from the start of the freeze to the end
+	// of its release, not the time the freeze step itself took (lab,
+	// 2026-12-10: 2 s said, about 14.5 s held; empty when the step took
+	// under a second).
+	for i := range kept {
+		if kept[i].Step != "source.freeze" || kept[i].Result != "ok" {
+			continue
+		}
+		from := kept[i].At.Add(-time.Duration(kept[i].Seconds * float64(time.Second)))
+		for k := i + 1; k < len(kept); k++ {
+			if kept[k].Step == "source.thaw" && kept[k].Result == "ok" {
+				if held := kept[k].At.Sub(from).Seconds(); held > kept[i].Seconds {
+					kept[i].Seconds = held
+				}
+				break
+			}
+		}
+	}
 	if len(kept) > 60 {
 		kept = kept[len(kept)-60:]
 	}
@@ -308,4 +637,130 @@ func logoURL(s string) template.URL {
 		return ""
 	}
 	return template.URL(s)
+}
+
+// decisionText writes a decision of a held group cutover (GroupCut.decided:
+// "2006-01-02 15:04:05Z <who>: <what>") in the report's zone and, where the
+// report's language has them, its words (the Thai report kept them in
+// English: lab, 2026-12-11). Names of machines and people stay as they are.
+func decisionText(d string, w map[string]string, z *time.Location) string {
+	const form = "2006-01-02 15:04:05Z"
+	if len(d) > len(form) {
+		if t, err := time.Parse(form, d[:len(form)]); err == nil && z != nil {
+			d = t.In(z).Format("2006-01-02 15:04:05") + d[len(form):]
+		}
+	}
+	i := strings.Index(d, ": ")
+	if i < 0 {
+		return d
+	}
+	head, what := whoText(d[:i+2], w), d[i+2:]
+	// The longest known beginning wins ("go on without waiting for" before
+	// "go on without").
+	best := ""
+	for k := range w {
+		if p := strings.TrimPrefix(k, "gd."); p != k && strings.HasPrefix(what, p) && len(p) > len(best) {
+			best = p
+		}
+	}
+	if best == "" {
+		return d
+	}
+	return head + w["gd."+best] + groupWords(what[len(best):], w)
+}
+
+// pausedSecs: how long the source's writes were paused for its last final
+// copy: until it was off where the pause was kept, else until they were let
+// go (0: not known, or still paused). The group report and the machine's
+// own page show this same figure (the lab, release 141: only the group's
+// did).
+func pausedSecs(j *Job) float64 {
+	switch {
+	case j.RanOn != nil && j.RanOn.Kept:
+		return j.RanOn.Seconds
+	case j.FinalMoment != nil && j.FinalLetGo != nil && j.WritesPaused == nil:
+		return j.FinalLetGo.Sub(*j.FinalMoment).Seconds()
+	}
+	return 0
+}
+
+// whoText: who asked or decided, in the report's words where the record
+// names no person ("an admin": the console's admin; "account noi"). The
+// Thai report said "by an admin" in English (the lab, release 141).
+func whoText(s string, w map[string]string) string {
+	if t := w["g.who.admin"]; t != "" {
+		s = strings.Replace(s, "an admin", t, 1)
+	}
+	if t := w["g.who.account"]; t != "" {
+		s = strings.Replace(s, "account ", t, 1)
+	}
+	return s
+}
+
+// groupPhrases: the fixed words of what a group's record says of a member
+// (why it was left out, why the group was held), longest first; the
+// report's word table has each under "gw.<phrase>" ("^" first: only at the
+// start). What comes from elsewhere (a copy's own error, a machine's
+// detail) stays as it was written. The Thai report said them in English
+// (the lab, release 142).
+var groupPhrases = []string{
+	"its new VM was NOT started: its source is not confirmed off (see the machine's page). It starts by itself when the source's word comes; the tiers after it wait",
+	"its cutover did not go on: see the machine's record",
+	"its copy before the cutover cannot reach the new VM, retrying since ",
+	"its copy before the cutover could not reach the new VM",
+	"(its copy still tries by itself: waited for another ",
+	"its copy before the cutover failed: ",
+	"its copy before the cutover failed",
+	"the machine was removed from hcimig",
+	". The tiers after it were not started",
+	" ago and not counted as up: ",
+	" after the first one was: ",
+	" machine(s) are not ready ",
+	"its new VM could not be started: ",
+	" (the group's hold time is ",
+	"; hcimig tries again at ",
+	"it was not ready (",
+	"; no progress for ",
+	" (failing for ",
+	" by itself)",
+	"^left out by ",
+	"^started ",
+}
+
+var attemptOf = regexp.MustCompile(`\battempt (\d+) of (\d+)\b`)
+
+// groupWords: s in the report's words where they are known (see
+// groupPhrases), with who did it (whoText).
+func groupWords(s string, w map[string]string) string {
+	for _, p := range groupPhrases {
+		t := w["gw."+p]
+		if t == "" {
+			continue
+		}
+		if strings.HasPrefix(p, "^") {
+			if strings.HasPrefix(s, p[1:]) {
+				s = t + s[len(p)-1:]
+			}
+			continue
+		}
+		s = strings.ReplaceAll(s, p, t)
+	}
+	if f := w["gw.attempt"]; f != "" {
+		s = attemptOf.ReplaceAllString(s, strings.NewReplacer("%1", "${1}", "%2", "${2}").Replace(f))
+	}
+	return whoText(s, w)
+}
+
+// upHowText: why a machine of a group counted as up (memberUp), in the
+// report's words where they are known; what a check row added after ": "
+// stays as the check wrote it.
+func upHowText(u string, w map[string]string) string {
+	head, rest := u, ""
+	if i := strings.Index(u, ": "); i >= 0 {
+		head, rest = u[:i], u[i:]
+	}
+	if t := w["gup."+head]; t != "" {
+		return t + rest
+	}
+	return u
 }

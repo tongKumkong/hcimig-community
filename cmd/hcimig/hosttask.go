@@ -48,6 +48,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"hcimig/internal/collector"
@@ -326,11 +327,21 @@ func finishHostInstall(o installOutcome) {
 	os.Exit(code)
 }
 
+// hostEnding is 1 from the moment this host's service stops its readers to
+// end (a new install, or a removal): a reader the manager sends again in
+// that time is not started. The lab, release 144's deploy: the manager saw
+// the service report no VM, sent all four again 12 s later ("it did not
+// report it"), the stopping service started them, and it then waited five
+// minutes for readers that were never going to end; the installer ended it.
+// The service that starts next is sent the VMs as usual.
+var hostEnding int32
+
 // hostStop carries out a "stop" request: the readers stop (each removes its
 // checkpoint first) and the service ends. The task was switched off by
 // whoever asked, so it is not started again until that one has finished.
 func hostStop(c *mgrClient, sup *collector.Supervisor) {
 	logf("asked to stop on this host (a new install of hcimig): stopping the readers first")
+	atomic.StoreInt32(&hostEnding, 1)
 	sup.Detach("", "")
 	deadline := time.Now().Add(hostStopWait)
 	for sup.Running() > 0 && time.Now().Before(deadline) {

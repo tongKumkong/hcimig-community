@@ -177,6 +177,7 @@ func (w *auditWorld) routes() []auditRoute {
 	add(true, `{"accept":"00"}`, "/api/connections/vc-bravo/certificate", "POST")
 	add(false, `{"accept":"00"}`, "/api/connections/vc-alpha/certificate", "POST")
 	add(true, "", "/api/jobs/"+B+"/accept-unreadable?arg=yes", "POST")
+	add(true, "", "/api/jobs/"+B+"/accept-role?arg=domain-controller", "POST")
 	add(true, "", "/api/connections/vc-bravo/attach?vm=ref-nB", "POST")
 	add(true, "", "/api/connections/vc-bravo/detach?vm=ref-nB", "POST")
 	add(true, "{}", "/api/waves/wave-bravo", all...)
@@ -330,7 +331,7 @@ func TestAuditNamesDestinationConnectionAndSettingsChanges(t *testing.T) {
 		Ceilings []ceilingView `json:"ceilings"`
 	}
 	_, ob := apiDo(t, m, "GET", srv.URL+"/api/options", "")
-	if err := json.Unmarshal(ob, &opts); err != nil || len(opts.Ceilings) != 7 {
+	if err := json.Unmarshal(ob, &opts); err != nil || len(opts.Ceilings) != 9 {
 		t.Fatalf("ceilings: %v %s", err, ob)
 	}
 	for _, c := range opts.Ceilings {

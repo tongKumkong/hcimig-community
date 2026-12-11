@@ -870,6 +870,10 @@ func TestNetworkFailureClassification(t *testing.T) {
 		"waiting for the destination to accept the disks: receiver: no destination disk is large enough for source disk 0 (sda, 100 bytes)",
 		"source disk 0 is 107374182400 bytes, destination /dev/sda is only 1073741824",
 		"vSphere: creating the snapshot failed: InvalidPowerState",
+		// The lab, 2026-12-10: a refused disk set, wrapped by an older
+		// reader's 21 attempts, was scheduled as "connection lost (1 of 5)".
+		"giving up after 21 attempts in a row that brought nothing new: " + transfer.DiskSetChanged + " (new: Hard disk 2). Earlier: Hard disk 1 (60.0 GiB). Now: Hard disk 1 (60.0 GiB), Hard disk 2 (1.0 GiB). Nothing was copied this time",
+		"giving up after 3 attempts: receiver: sender speaks protocol 9, receiver speaks protocol 10",
 		"",
 	}
 	for _, s := range network {

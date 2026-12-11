@@ -75,12 +75,27 @@ const (
 // withRetry runs one HTTP attempt function, logging in again on 401/403
 // and retrying transient failures with exponential backoff.
 func (c *Client) withRetry(what string, f func(ctx context.Context) (class, error)) error {
+	return c.withRetryStop(what, nil, f)
+}
+
+// withRetryStop is withRetry for the reads of a pass: when stop is closed
+// (the pass was stopped or paused and its session closed, the snapshot
+// going away) the attempt in flight is cancelled and no retry follows; it
+// ends at once and quietly with ErrClosed. The lab, release 145: reads
+// kept retrying against the removed snapshot for 20 s after the pause
+// ("HTTP 500 (retry 1..5)", then warnings that they gave up).
+func (c *Client) withRetryStop(what string, stop <-chan struct{}, f func(ctx context.Context) (class, error)) error {
 	reauthed := false
 	for attempt := 0; ; attempt++ {
 		gen := c.generation()
-		ctx, cancel := ctxTimeout(c.readTimeout)
+		base, bcancel := ctxTimeout(c.readTimeout)
+		ctx, cancel := stopCtx(base, stop)
 		cls, err := f(ctx)
 		cancel()
+		bcancel()
+		if cls != clsOK && stopped(stop) {
+			return ErrClosed
+		}
 		switch cls {
 		case clsOK:
 			return nil
@@ -100,14 +115,48 @@ func (c *Client) withRetry(what string, f func(ctx context.Context) (class, erro
 		case clsTransient:
 			if attempt < c.retries {
 				c.logf("vmware: %s: %v (retry %d)", what, err, attempt+1)
-				if sleepCtx(context.Background(), c.backoff<<uint(attempt)) {
+				sctx, scancel := stopCtx(context.Background(), stop)
+				slept := sleepCtx(sctx, c.backoff<<uint(attempt))
+				scancel()
+				if slept {
 					continue
+				}
+				if stopped(stop) {
+					return ErrClosed
 				}
 			}
 			return fmt.Errorf("%s: giving up after %d attempts: %w", what, attempt+1, err)
 		default:
 			return fmt.Errorf("%s: %w", what, err)
 		}
+	}
+}
+
+// stopCtx: parent, also cancelled when stop is closed (nil: never).
+func stopCtx(parent context.Context, stop <-chan struct{}) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	if stop != nil {
+		go func() {
+			select {
+			case <-stop:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	return ctx, cancel
+}
+
+// stopped: stop is closed.
+func stopped(stop <-chan struct{}) bool {
+	if stop == nil {
+		return false
+	}
+	select {
+	case <-stop:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -163,11 +212,12 @@ var ErrRangeIgnored = errors.New("the server ignored the HTTP Range header (answ
 
 // getRange reads exactly len(buf) bytes at off of the file at u, whose total
 // size must be total (if total > 0).
-func (c *Client) getRange(u string, off int64, buf []byte, total int64) error {
+// stop: the reads end at once when it is closed (the session's, nil: none).
+func (c *Client) getRange(u string, off int64, buf []byte, total int64, stop <-chan struct{}) error {
 	end := off + int64(len(buf)) - 1
 	what := fmt.Sprintf("reading bytes %d-%d", off, end)
 	start := time.Now()
-	err := c.withRetry(what, func(ctx context.Context) (class, error) {
+	err := c.withRetryStop(what, stop, func(ctx context.Context) (class, error) {
 		resp, cls, err := c.get(ctx, u, fmt.Sprintf("bytes=%d-%d", off, end))
 		if err != nil {
 			return cls, err
@@ -879,6 +929,8 @@ var _ transfer.SourceDisk = (*Disk)(nil)
 var _ transfer.AllocHinter = (*Disk)(nil)
 var _ transfer.Stater = (*Disk)(nil)
 var _ transfer.ChangeTracker = (*Disk)(nil)
+var _ transfer.LateChangeTracker = (*Disk)(nil)
+var _ transfer.ChangeAsker = (*Disk)(nil)
 var _ transfer.StrictReader = (*Disk)(nil)
 
 // StateToken names the state of this disk's content when that can be
@@ -908,6 +960,16 @@ func (d *Disk) ChangeToken() string {
 	return d.changeID
 }
 
+// AnswersWithoutToken (transfer.LateChangeTracker): a powered-off VM is read
+// without a snapshot, and its own configuration carries no change id for
+// its disks (read on a real ESXi 6.5, 2026-12-11: absent on every VM, on or
+// off; only a snapshot's configuration has one). VMware still answers
+// QueryChangedDiskAreas without a snapshot for a powered-off VM: what was
+// written since an earlier change id, up to the disk as it stands.
+func (d *Disk) AnswersWithoutToken() bool {
+	return d.useCBT && d.changeID == "" && d.snapshot.Value == ""
+}
+
 // ReadErrorsFatal: this disk is read over HTTPS. A request that fails after
 // its retries is a broken connection or a busy server, never a damaged
 // sector, so the pass stops instead of sending zeros (transfer.StrictReader).
@@ -926,7 +988,11 @@ func (d *Disk) fetch(off int64, buf []byte) error {
 	if d.nfc != nil {
 		return d.nfc.read(off, buf)
 	}
-	return d.c.getRange(d.url, off, buf, d.size)
+	var stop <-chan struct{}
+	if d.s != nil {
+		stop = d.s.done
+	}
+	return d.c.getRange(d.url, off, buf, d.size, stop)
 }
 
 // ReadAt reads from the flat file with one ranged GET. It is safe for
@@ -1072,11 +1138,30 @@ func (d *Disk) ChangedSince(changeID string) ([]transfer.Extent, error) {
 	if !d.useCBT {
 		return nil, errors.New("vmware: changed-block tracking is not in use for this disk")
 	}
-	ext, err := d.c.changedAreas(d.s.vm, d.snapshot, d.dev.Key, d.size, changeID)
+	ext, err := d.AskChangedSince(changeID)
 	if err == nil {
 		d.plan.Store(append([]transfer.Extent{}, ext...))
 	}
 	return ext, err
+}
+
+// AskChangedSince answers as ChangedSince does and changes nothing in how
+// this pass reads (transfer.ChangeAsker). ChangedSince makes its answer the
+// pass's plan: a read outside it is a check block and is fetched alone.
+// The lab, release 144: the question a pass asks to go on from a stopped
+// one (a few MiB written since) became the plan of a pass that compared the
+// whole disk, and it read at 8.5 MB/s instead of 60 to 100.
+func (d *Disk) AskChangedSince(changeID string) ([]transfer.Extent, error) {
+	if changeID == "" {
+		return nil, errors.New("vmware: no change id")
+	}
+	if d.s != nil && atomic.LoadInt32(&d.s.closed) != 0 {
+		return nil, ErrClosed
+	}
+	if !d.useCBT {
+		return nil, errors.New("vmware: changed-block tracking is not in use for this disk")
+	}
+	return d.c.changedAreas(d.s.vm, d.snapshot, d.dev.Key, d.size, changeID)
 }
 
 // ChangedSince asks CBT what changed on a disk of a Session since changeID.

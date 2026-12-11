@@ -195,8 +195,16 @@ func TestNICModelInTheReport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines := strings.Split(strings.TrimSpace(string(csv)), "\n")
-	if !strings.HasSuffix(strings.TrimSpace(lines[0]), ",nic_after_cutover") || !strings.HasSuffix(strings.TrimSpace(lines[1]), ",e1000") {
-		t.Errorf("sheet: %s / %s", lines[0], lines[1])
+	// By the column's name: columns are added at the end of the sheet (the
+	// hand-off record came after this one), never moved.
+	rows := csvRows(t, csv)
+	col := -1
+	for i, k := range rows[0] {
+		if k == "nic_after_cutover" {
+			col = i
+		}
+	}
+	if col != 31 || rows[1][col] != "e1000" {
+		t.Errorf("sheet: column %d: %q / %q", col, rows[0], rows[1])
 	}
 }

@@ -482,17 +482,39 @@ func ownerClusters(off, bs, start, length, cs int64, free []transfer.Extent, par
 // then the file name (UTF-16, ending in a zero). need: the buffer size the
 // answer wants when it did not fit.
 func parseStreamLookup(buf []byte) (names []string, need int, err error) {
+	hits, need, complete, err := parseStreamHits(buf)
+	for _, h := range hits {
+		names = append(names, h.Name)
+	}
+	if err == nil && len(hits) == 0 && !complete && need > len(buf) {
+		return nil, need, nil
+	}
+	return names, need, err
+}
+
+// streamHit is one entry of a LOOKUP_STREAM_FROM_CLUSTER_OUTPUT: the cluster
+// asked about and the stream that holds it.
+type streamHit struct {
+	Cluster int64
+	Name    string
+}
+
+// parseStreamHits reads every entry with its cluster (at offset 16 of an
+// entry). complete: every entry the answer counts (NumberOfMatches) was in
+// the buffer; when not, need is the size the answer wants
+// (BufferSizeRequired). Until release 143 only a buffer with no entry at
+// all was asked again, so a 4096-byte answer for 255 clusters named the
+// first file of a block alone (the lab: 1 of 9 files of the missed block).
+func parseStreamHits(buf []byte) (hits []streamHit, need int, complete bool, err error) {
 	if len(buf) < 12 {
-		return nil, 0, fmt.Errorf("the answer came back short (%d bytes)", len(buf))
+		return nil, 0, false, fmt.Errorf("the answer came back short (%d bytes)", len(buf))
 	}
 	off := int(le32b(buf))
 	n := int(le32b(buf[4:]))
 	need = int(le32b(buf[8:]))
+	got := 0
 	for i := 0; i < n; i++ {
 		if off < 12 || off+24 > len(buf) {
-			if i == 0 && need > len(buf) {
-				return nil, need, nil
-			}
 			break
 		}
 		e := buf[off:]
@@ -509,15 +531,33 @@ func parseStreamLookup(buf []byte) (names []string, need int, err error) {
 			}
 			u = append(u, c)
 		}
+		got++
 		if s := utf16String(u); s != "" {
-			names = append(names, s)
+			hits = append(hits, streamHit{Cluster: leInt64(e[16:]), Name: s})
 		}
 		if next <= 0 {
 			break
 		}
 		off += next
 	}
-	return names, need, nil
+	return hits, need, got >= n, nil
+}
+
+// ownerByCluster: the stream named for each cluster asked about (the first
+// one named for it; several streams can share a cluster only for NTFS's
+// own small files), "" when none was.
+func ownerByCluster(lcns []int64, hits []streamHit) []string {
+	by := map[int64]string{}
+	for _, h := range hits {
+		if _, ok := by[h.Cluster]; !ok {
+			by[h.Cluster] = h.Name
+		}
+	}
+	out := make([]string, len(lcns))
+	for i, c := range lcns {
+		out[i] = by[c]
+	}
+	return out
 }
 
 func le32b(b []byte) uint32 {

@@ -197,6 +197,100 @@ func (c *Client) Place(ctx context.Context, serverID, groupID string, cards []Ca
 	return c.run(ctx, http.MethodPut, "/janus/20210725/servers/"+url.PathEscape(serverID), body)
 }
 
+// SetCardsConnected switches network cards of a VM off the network
+// (on=false) or back on it (on=true) by each card's own "connect" setting,
+// with the same edit Place sends: every card goes back as SCP returned it
+// (network, MAC address, model, address), only "connect" differs, so going
+// back is the same setting and nobody has to know where a card was. only
+// names the cards to touch by their vif id ("net0"); empty means every
+// card. A card that is already as asked is left alone. It returns the cards
+// it changed and SCP's own description of the edit (the finished task's
+// text, which lists every change SCP made), and reads the VM back: a card
+// SCP did not change is an error.
+//
+// Seen on SCP 6.12 over HCI 6.12 (2026-12-10, a running VM that was made on
+// the HCI side): the card went down inside the guest within seconds, the CD
+// images stayed loaded, and HCI's settings of the VM gained aio=native on
+// its disk, which SCP writes with any edit of such a VM. That is a change
+// beyond the cards, so the text goes to the caller for the record.
+//
+// For a source VM that is to go off the network at its cutover, and to come
+// back when the cutover did not happen. A card that is on no network at all
+// cannot be sent back in an edit (cardBody): then nothing is changed and the
+// error says so, because an edit that left a card out could take it away.
+func (c *Client) SetCardsConnected(ctx context.Context, serverID string, on bool, only []string) ([]Card, string, error) {
+	if serverID == "" {
+		return nil, "", errors.New("scp: SetCardsConnected needs the VM id")
+	}
+	s, err := c.Server(ctx, serverID)
+	if err != nil {
+		return nil, "", err
+	}
+	pick := map[string]bool{}
+	for _, v := range only {
+		pick[v] = true
+	}
+	cards := append([]Card(nil), s.Cards...)
+	var changed []Card
+	for i := range cards {
+		if (len(pick) == 0 || pick[cards[i].VIFID]) && cards[i].Connected != on {
+			changed = append(changed, cards[i])
+			cards[i].Connected = on
+		}
+	}
+	if len(changed) == 0 {
+		return nil, "", nil
+	}
+	said, err := c.Place(ctx, serverID, "", cards)
+	if err != nil {
+		return nil, "", err
+	}
+	after, err := c.Server(ctx, serverID)
+	if err != nil {
+		return changed, said, fmt.Errorf("scp: the edit was taken, but the VM could not be read back to check its cards: %w", err)
+	}
+	var not []string
+	for _, ch := range changed {
+		for _, a := range after.Cards {
+			if a.VIFID == ch.VIFID && a.Connected != on {
+				not = append(not, ch.VIFID)
+			}
+		}
+	}
+	if len(not) > 0 {
+		return changed, said, fmt.Errorf("scp: SCP took the edit but left %s as it was", strings.Join(not, ", "))
+	}
+	return changed, said, nil
+}
+
+// Where says where a card is connected, in words for a record.
+func (cd Card) Where() string {
+	name := func(keys ...string) string {
+		for _, k := range keys {
+			if v, _ := cd.Extra[k].(string); v != "" {
+				return v
+			}
+		}
+		return ""
+	}
+	switch {
+	case cd.VPCID != "" || cd.SubnetID != "":
+		v, sn := name("vpc_name"), name("subnet_name")
+		if v == "" {
+			v = cd.VPCID
+		}
+		if sn == "" {
+			sn = cd.SubnetID
+		}
+		return "VPC " + v + ", subnet " + sn
+	case cd.SwitchName != "":
+		return "switch " + cd.SwitchName
+	case cd.SwitchID != "":
+		return "switch " + cd.SwitchID
+	}
+	return "no network"
+}
+
 // cardNetKeys: fields of a card that say its network (or are set from
 // Card): not copied from Extra into an edit.
 var cardNetKeys = map[string]bool{"vif_id": true, "connect": true, "mac_address": true, "model": true, "vpc_id": true, "subnet_id": true,
