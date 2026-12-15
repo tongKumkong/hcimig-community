@@ -29,6 +29,7 @@ log()  { echo "[finalize] $*" >> "$T/log"; }
 warn() { echo "[finalize] WARN: $*" >> "$T/log"; }
 fact() { :; }
 eval "$(sed -n '/^ci() {/,/^}/p' "$FIN")"
+eval "$(sed -n '/^win_os_line() {/,/^}/p' "$FIN")"
 declare -A OPT
 opt()  { local v=${OPT[$1]:-}; echo "${v:-$2}"; }
 label_like() { :; }
@@ -86,7 +87,8 @@ echo '#!/bin/bash' > "$TOOLS/install.sh"; echo tgz > "$TOOLS/VMOptimizationTools
 echo big > "$TOOLS/ModulesUpdate/mod/a.ko"; echo bb > "$TOOLS/busybox_x64"; echo readme > "$TOOLS/README-EN"
 
 winroot() { # name system-seed software-seed [64]
-  R=$T/$1; rm -rf "$R"; mkdir -p "$R/Windows/System32/config" "$R/Windows/System32/drivers"
+  R=$T/$1; rm -rf "$R"; mkdir -p "$R/Windows/System32/config" "$R/Windows/System32/drivers" "$R/Windows/System32/WindowsPowerShell/v1.0"
+  : > "$R/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
   [ "${4:-}" = 64 ] && mkdir -p "$R/Windows/SysWOW64"
   mkhive "$R/Windows/System32/config/SYSTEM" 'HKEY_LOCAL_MACHINE\SYSTEM' "$2" || fail "$1: SYSTEM hive not made"
   mkhive "$R/Windows/System32/config/SOFTWARE" 'HKEY_LOCAL_MACHINE\SOFTWARE' "$3" || fail "$1: SOFTWARE hive not made"
@@ -155,6 +157,7 @@ grep -q 'VMOptimizationTools.exe /quiet >>' "$FBD/hcimig-run.cmd" && ! grep -q '
 RUN=$(tr -d '\r' < "$FBD/hcimig-run.cmd")
 lno() { printf '%s\n' "$RUN" | grep -n -F -- "$1" | head -1 | cut -d: -f1; }
 [ "$(lno 'pnputil /add-driver "%VIOSER%" /install')" -lt "$(lno 'VMOptimizationTools.exe /quiet >>')" ] && [ "$(lno 'pnputil -i -a "%VIOSER%"')" -lt "$(lno 'VMOptimizationTools.exe /quiet >>')" ] && [ "$(lno 'set VIOSER=%SystemRoot%\Drivers\hcimig-virtio\vioserial\vioser.inf')" -lt "$(lno 'pnputil /add-driver')" ] && ok "the driver of HCI's communication device is offered to Windows before the installer runs" || fail "no driver install before the installer"
+[ "$(lno 'if "%WLH%"=="1" for %%d in (viostor vioscsi netkvm balloon)')" -lt "$(lno 'VMOptimizationTools.exe /quiet >>')" ] && [ "$(lno 'ver | find "Version 6.0."')" -lt "$(lno 'if "%WLH%"=="1" for')" ] && ok "Vista / Server 2008: Windows is given the drivers before the installer, which cannot add them there" || fail "no drivers before the installer for Vista / Server 2008"
 [ "$(lno 'ping -n 61')" -lt "$(lno 'VMOptimizationTools.exe /quiet >>')" ] && ok "it waits until Windows has finished starting before the installer runs" || fail "no wait before the installer"
 printf '%s\n' "$RUN" | grep -q 'if not exist "%RES%" goto installed' && printf '%s\n' "$RUN" | grep -q 'type "%RES%" >> "%LOG%"' && printf '%s\n' "$RUN" | grep -q 'if %TRY% GEQ 5 goto failed' && ok "the installer's failure file decides, its text goes to the log, and it is tried again" || fail "failure file not handled: $RUN"
 [ "$(lno 'if exist hcimig-started.flag goto interrupted')" -lt "$(lno 'echo x> hcimig-started.flag')" ] && [ "$(lno 'echo x> hcimig-started.flag')" -lt "$(lno ':again')" ] && ok "an installer that Windows restarted under is never started again" || fail "no guard against a second run after a restart"
@@ -216,6 +219,8 @@ FBD="$R/Windows/Temp/hcimig-firstboot"
 [ -s "$FBD/hcimig-report.ps1" ] && [ "$(grep -c $'\r$' "$FBD/hcimig-report.ps1")" = "$(wc -l < "$FBD/hcimig-report.ps1")" ] && ok "Windows: the reporter is placed, with Windows line ends" || fail "hcimig-report.ps1 missing or Unix line ends"
 PS1=$(tr -d '\r' < "$FBD/hcimig-report.ps1")
 printf '%s\n' "$PS1" | grep -q 'SecurityProtocol = 3072' && printf '%s\n' "$PS1" | grep -q 'ServerCertificateValidationCallback' && printf '%s\n' "$PS1" | grep -q 'Timeout = 10000' && ! printf '%s\n' "$PS1" | grep -qE 'Invoke-RestMethod|ConvertTo-Json|\[ordered\]|-Tail ' && ok "Windows: the reporter forces TLS 1.2, checks the certificate's fingerprint, ends every send after 10 s, and uses nothing newer than PowerShell 2.0" || fail "reporter content"
+OWN=$(printf '%s\n' "$PS1" | grep -n 'hcimig-report.exe' | head -1 | cut -d: -f1); NET=$(printf '%s\n' "$PS1" | grep -n 'HttpWebRequest' | head -1 | cut -d: -f1)
+[ -n "$OWN" ] && [ "$OWN" -lt "$NET" ] && printf '%s\n' "$PS1" | grep -q 'if ((0, 3) -contains \$st) { exit 0 }' && printf '%s\n' "$PS1" | grep -A3 '(0, 3, 4) -contains \$st' | grep -q '^      continue$' && ok "Windows: hcimig's own program is asked first, and its word is final (not sent: only the program again, after the wait)" || fail "Windows: the own program is not asked first"
 RUN=$(tr -d '\r' < "$FBD/hcimig-run.cmd")
 lno() { printf '%s\n' "$RUN" | grep -n -F -- "$1" | head -1 | cut -d: -f1; }
 [ "$(lno 'icacls "%FB%\report.conf" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F')" -lt "$(lno '%REP% start')" ] && printf '%s\n' "$RUN" | grep -q 'S-1-5-32-544:F >nul 2>&1 || del /f /q "%FB%\\report.conf"' && ok "Windows: the code is made readable by SYSTEM and Administrators only (by SID) before any report, and removed where that fails" || fail "ACL line: $RUN"
@@ -317,6 +322,20 @@ grep -q UNIT-STILL-THERE "$RUNR/var/log/hcimig-vmtools.log" && ok "Linux: run fo
 grep -q 'args: -scmtinstall' "$RUNR/var/log/hcimig-vmtools.log" && ! grep -q ASKED "$RUNR/var/log/hcimig-vmtools.log" && grep -q 'status 0' "$RUNR/var/log/hcimig-vmtools.log" && ok "Linux: run for real, the installer gets its switch, cannot ask, and the result is logged" || fail "run log: $(cat "$RUNR/var/log/hcimig-vmtools.log" 2>/dev/null)"
 [ ! -e "$RUNR/var/lib/hcimig-tools" ] && [ ! -e "$RUNR/etc/systemd/system/hcimig-vmtools.service" ] && ok "Linux: after a good install the copies and the unit are gone" || fail "leftovers after a good install"
 # a failing installer: tried again at the next two starts, then left for a run by hand
+# The tools came along with the copy: the platform is told; a fresh install
+# has told it already.
+grep -q "already installed, skip" "$L/var/lib/hcimig-tools/run-once.sh" && ok "Linux: tools that came along are announced to the platform" || fail "copied tools are not announced"
+(
+  cp "$L/var/lib/hcimig-tools/run-once.sh" "$T/skip.sh"; mkdir -p "$T/sk/bin" "$T/sk/tools/x64" "$T/sk/d"
+  printf '#!/bin/sh\necho "$@" >> %s/told\n' "$T/sk" > "$T/sk/tools/x64/vtp-sangfor-vmstools-install"; chmod +x "$T/sk/tools/x64/vtp-sangfor-vmstools-install"
+  printf '#!/bin/sh\necho x86_64\n' > "$T/sk/bin/uname"; chmod +x "$T/sk/bin/uname"
+  for c in 'find vmtools already installed, skip install' 'finished installation'; do
+    mkdir -p "$T/sk/d"; printf '#!/bin/bash\nexit 0\n' > "$T/sk/d/install.sh"; echo "$c" > "$T/sk/vendor.log"; rm -f "$T/sk/told"
+    sed -e "s#/var/log/sangfor_vmtools_install.log#$T/sk/vendor.log#; s#/usr/local/VMOptimizationTools/#$T/sk/tools/#; s#^D=.*#D=$T/sk/d#; s#^U=.*#U=$T/sk/unit#; s#^LOG=.*#LOG=$T/sk/log#" "$T/skip.sh" > "$T/sk/run.sh"
+    PATH="$T/sk/bin:$PATH" sh "$T/sk/run.sh"; cat "$T/sk/told" 2>/dev/null || echo none
+  done
+) > "$T/sk.out" 2>&1
+is "$(tr '\n' ' ' < "$T/sk.out")" "InstallSuccess none " "Linux: told once for copied tools, not after a fresh install"
 mkdir -p "$RUNR/var/lib/hcimig-tools"; printf '#!/bin/bash\nexit 3\n' > "$RUNR/var/lib/hcimig-tools/install.sh"; : > "$RUNR/etc/systemd/system/hcimig-vmtools.service"; : > "$RUNR/var/log/hcimig-vmtools.log"
 sh "$RUNR/run.sh"
 [ -e "$RUNR/etc/systemd/system/hcimig-vmtools.service" ] && grep -q 'status 3' "$RUNR/var/log/hcimig-vmtools.log" && grep -q 'tried again at the next start' "$RUNR/var/log/hcimig-vmtools.log" && ok "Linux: a failed install keeps the unit, to try again at the next start" || fail "failed install: no second try"
@@ -329,7 +348,7 @@ sh "$RUNR/run.sh"
 #     the manager answers, not when curl fails, hangs, or is not there.
 TOK=0123456789abcdef0123456789abcdef01234567
 ROPT() { OPT=([tools_report_token]=$TOK [tools_report_job]=job-7 [tools_report_url]='https://192.0.2.10:8443 https://203.0.113.5:9443' \
-  [tools_report_pin]='sha256//QUJD=;sha256//REVG=' [tools_report_fp]='ab12 cd34' [tools_report_limit]=2); }
+  [tools_report_pin]='sha256//QUJD=;sha256//REVG=' [tools_report_fp]='ab12 cd34' [tools_report_limit]=2 [tools_report_retry]="${RETRY_OPT:- }"); }
 FAKE=$T/fakebin; mkdir -p "$FAKE"
 cat > "$FAKE/curl" <<'CURL'
 #!/bin/sh
@@ -403,6 +422,16 @@ sleep 3; for p in /proc/[0-9]*; do tr '\0' ' ' < $p/cmdline 2>/dev/null; echo; d
 rsetup; rinst 0; rrun fail
 [ ! -e "$RR/var/lib/hcimig-tools" ] && [ "$(grep -c "report 'ok': not sent to" "$RR/var/log/hcimig-vmtools.log")" = 2 ] && ok "Linux: a failing send is tried at the two addresses once each; the install is the same" || fail "fail: $(cat "$RR/var/log/hcimig-vmtools.log")"
 [ -z "$(ls "$RR"/out/wget.* 2>/dev/null)" ] && ok "Linux: a manager that is not reached is not tried again with wget" || fail "wget was used after a plain failure"
+# d1: with retries set (the default is "10 30"), a report that reached
+#     nobody is sent again after each wait; one that was sent is not.
+SAVEL=$L; lroot linr4; OPT=([tools_report_token]=$TOK [tools_report_job]=job-7 [tools_report_url]=https://192.0.2.10:8443); : > "$T/log"; HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"; OPT=(); L4=$L; L=$SAVEL
+grep -qx 'retry=10 30' "$L4/var/lib/hcimig-tools/report.conf" && ok "Linux: by default a report that reached nobody is tried again after 10 s and 30 s" || fail "default retry: $(cat "$L4/var/lib/hcimig-tools/report.conf")"
+sed -i 's/^retry=.*/retry=0 0/' "$LD/report.conf"
+rsetup; rinst 0; rrun fail
+[ "$(grep -c "report 'ok': not sent to" "$RR/var/log/hcimig-vmtools.log")" = 6 ] && [ "$(grep -c "report 'ok': nobody reached; trying again" "$RR/var/log/hcimig-vmtools.log")" = 2 ] && ok "Linux: a report that reached nobody is tried again at each wait (both addresses each time)" || fail "retry: $(cat "$RR/var/log/hcimig-vmtools.log")"
+rsetup; rinst 0; rrun ok
+[ "$(ls "$RR"/out/req.*.args | wc -l)" = 2 ] && ! grep -q "trying again" "$RR/var/log/hcimig-vmtools.log" && ok "Linux: a report that was sent is not sent again" || fail "sent twice: $(ls "$RR/out")"
+sed -i 's/^retry=.*/retry= /' "$LD/report.conf"
 # d2: a curl too old for TLS 1.2 and for the key check (Red Hat / CentOS 6;
 #     seen on the lab: every report ended with curl status 35): wget sends it.
 rsetup; rinst 0; rrun oldtls
@@ -424,9 +453,29 @@ done
 rsetup; rinst 0; FAKE_OUT=$RR/out PATH="$NOCURL" "$SH" "$RR/run.sh"; sleep 1
 [ ! -e "$RR/var/lib/hcimig-tools" ] && grep -q 'neither curl nor wget' "$RR/var/log/hcimig-vmtools.log" && grep -q 'status 0' "$RR/var/log/hcimig-vmtools.log" && [ -s "$RR/out/inst-start" ] && ok "Linux: without curl or wget nothing is sent, the log says so, the install is the same" || fail "no tool: $(cat "$RR/var/log/hcimig-vmtools.log")"
 
+# f: hcimig's own program beside the reporter: it sends; curl is not asked.
+#    When it says "not sent" that is final; only when it cannot run here
+#    does the system's curl send.
+own() { printf '#!/bin/sh\necho "$@" >> %s/out/own.args\ngrep -q "\\"tool\\":\\"hcimig\\"" "$2" && grep -q "\\"tls\\":\\"pinned\\"" "$2" && echo body-ok >> %s/out/own.args\n%s\n' "$RR" "$RR" "$1" > "$RR/var/lib/hcimig-tools/hcimig-report"; chmod 700 "$RR/var/lib/hcimig-tools/hcimig-report"; }
+rsetup; rinst 0; own 'echo "sent to https://192.0.2.10:8443 (HTTP 200)"; exit 0'; rrun ok
+[ "$(grep -c body-ok "$RR/out/own.args")" = 2 ] && [ -z "$(ls "$RR"/out/req.* 2>/dev/null)" ] && grep -q "report 'ok': sent to https://192.0.2.10:8443 (HTTP 200)" "$RR/var/log/hcimig-vmtools.log" && [ ! -e "$RR/var/lib/hcimig-tools" ] && ok "Linux: hcimig's own program sends both reports, curl is not used, the program goes with the copies" || fail "own program: $(ls "$RR/out"; cat "$RR/var/log/hcimig-vmtools.log")"
+grep -q "$TOK" "$RR/out/own.args" && fail "the code is on the program's command line" || ok "Linux: the code is not on the program's command line"
+rsetup; rinst 0; own 'echo "not sent to https://192.0.2.10:8443: this is not the certificate of the manager"; exit 4'; rrun ok
+[ -z "$(ls "$RR"/out/req.* 2>/dev/null)" ] && grep -q "not the certificate" "$RR/var/log/hcimig-vmtools.log" && ok "Linux: what the program did not send is not sent in another way" || fail "curl was used after the program's no"
+rsetup; rinst 0; own 'exit 126'; rrun ok
+[ "$(ls "$RR"/out/req.*.args | wc -l)" = 2 ] && grep -q "cannot run here (status 126)" "$RR/var/log/hcimig-vmtools.log" && ok "Linux: where the program cannot run, curl sends" || fail "no fallback: $(cat "$RR/var/log/hcimig-vmtools.log")"
+rsetup; rinst 3; own 'exit 4'; rrun ok; rrun ok; rrun ok
+[ ! -e "$RR/var/lib/hcimig-tools/hcimig-report" ] && [ -e "$RR/var/lib/hcimig-tools/install.sh" ] && ok "Linux: after giving up the program is removed too" || fail "the program stayed"
+# Which build is placed: by the system's own loader / SysWOW64.
+TOOLS_REPORT_PROGS=$T/progs; mkdir -p "$TOOLS_REPORT_PROGS"; for p in linux-386 linux-amd64 windows-386 windows-amd64; do echo $p > "$TOOLS_REPORT_PROGS/$p"; done
+placed() { local root=$T/pr; rm -rf "$root"; mkdir -p "$root/d" "$root/lib64" "$root/Windows"; [ -z "$2" ] || mkdir -p "$(dirname "$root/$2")"; [ -z "$2" ] || ln -sf /nowhere "$root/$2"; tools_report_prog "$root/d" "$1"; cat "$root"/d/* 2>/dev/null; }
+is "$(placed linux lib64/ld-linux-x86-64.so.2) $(placed linux lib/ld-linux.so.2)" "linux-amd64 linux-386" "the Linux program fits the system (64-bit, 32-bit)"
+is "$(placed windows Windows/SysWOW64) $(placed windows '')" "windows-amd64 windows-386" "the Windows program fits the system (64-bit, 32-bit)"
+TOOLS_REPORT_PROGS=$T/none; is "$(placed linux lib64/ld-linux-x86-64.so.2)" "" "an image without the program: none is placed"
+
 # 9. Linux: already installed, no systemd, no dpkg, no image, switched off.
 lroot lin2; mkdir -p "$L/etc/systemd/system/multi-user.target.wants"; : > "$L/etc/systemd/system/multi-user.target.wants/SangforVMSTool.service"
-HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"; is "$TOOLS_SCHEDULED" "" "Linux: tools already installed: nothing scheduled"
+HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"; is "$TOOLS_SCHEDULED" linux "Linux: tools already installed: the step is placed, to tell the platform"; rm -f "$L/usr/local/VMOptimizationTools"
 lroot lin3; rm -f "$L/usr/lib/systemd/systemd"
 HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"; is "$TOOLS_SCHEDULED" "" "Linux without systemd: not scheduled (and said so)"
 [ ! -e "$L/var/lib/hcimig-tools" ] && ok "Linux without systemd: nothing copied" || fail "copied although it cannot be run"
@@ -454,6 +503,9 @@ HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"
 oldroot suse; : > "$L/etc/SuSE-release"
 HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"
 [ "$TOOLS_SCHEDULED" = linux ] && [ -x "$L/etc/init.d/after.local" ] && [ "$(head -1 "$L/etc/init.d/after.local")" = '#!/bin/sh' ] && [ "$(grep -c "$MARK" "$L/etc/init.d/after.local")" = 2 ] && ok "SUSE style: /etc/init.d/after.local is made, runnable" || fail "after.local wrong"
+oldroot suse2; : > "$L/etc/SuSE-release"; printf '#!/bin/sh\n' > "$L/etc/rc.local"; chmod 755 "$L/etc/rc.local"; printf '#!/bin/sh\necho mine\n' > "$L/etc/init.d/after.local"; chmod 644 "$L/etc/init.d/after.local"
+HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"
+[ "$TOOLS_SCHEDULED" = linux ] && ! grep -q "$MARK" "$L/etc/rc.local" && [ "$(grep -c "$MARK" "$L/etc/init.d/after.local")" = 2 ] && grep -q 'echo mine' "$L/etc/init.d/after.local" && ok "SUSE with an rc.local nobody runs: the lines go into after.local, whatever its mode" || fail "SUSE: the lines are not where they run"
 oldroot rhnew; mkdir -p "$L/etc/rc.d/init.d"
 HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"
 [ "$TOOLS_SCHEDULED" = linux ] && [ -x "$L/etc/rc.d/rc.local" ] && ok "Red Hat style without an rc.local: one is made" || fail "rc.local not made"
@@ -537,14 +589,32 @@ is "$NETKVM_SCHEDULED" "" "present: nothing to install at the first start"
 winroot n4 "$SYS10" "$SW10" 64; echo x > "$R/Windows/System32/drivers/netkvm.sys"
 applynet ""
 is "$WIN_NETKVM" staged "netkvm.sys without its service: not counted as installed, staged instead"
+# NM. The name the manager sets the guest type from: the build decides the
+# year, ProductName does not (Windows 11 still says "Windows 10" there).
+osname() { # PRODUCT BUILD INSTALLTYPE
+  winroot nm "$SYS10" "$(NT 6.3 "\"ProductName\"=\"$1\"\r\n\"CurrentBuildNumber\"=\"$2\"\r\n\"EditionID\"=\"Ed\"\r\n\"InstallationType\"=\"$3\"\r\n")$CV"
+  win_os_line "$R/Windows/System32/config/SOFTWARE"
+}
+is "$(osname 'Windows 10 Pro' 26100 Client)" 'Windows 11 Pro|26100|Ed' "Windows 11 is named Windows 11"
+is "$(osname 'Windows 10 Pro' 19045 Client)" 'Windows 10 Pro|19045|Ed' "Windows 10 stays Windows 10"
+is "$(osname 'Windows Server 2022 Datacenter' 26100 Server)" 'Windows Server 2025 Datacenter|26100|Ed' "Server 2025 that calls itself 2022"
+is "$(osname 'Windows Server 2012 R2 Standard' 9600 'Server Core')" 'Windows Server 2012 R2 Standard|9600|Ed' "Server 2012 R2 keeps its name"
+is "$(osname 'Windows 7 Professional' 7601 Client)" 'Windows 7 Professional|7601|Ed' "Windows 7 keeps its name"
 # N5. Windows Server 2003 (5.2): no, whatever the image has.
 SYS52="$SEL$(K "$S" ControlSet001 Control CriticalDeviceDatabase)"
 SW52="$(NT 5.2 '"CurrentBuildNumber"="3790"\r\n')$CV"
 winroot n5 "$SYS52" "$SW52"
 applynet ""
 is "$WIN_NETKVM" "" "Windows Server 2003: no VirtIO network card"
-case "$WIN_NETKVM_WHY" in *"older than Vista"*) ok "the reason names the Windows version" ;; *) fail "why: $WIN_NETKVM_WHY" ;; esac
+case "$WIN_NETKVM_WHY" in *"older than Vista"*"Microsoft's own signature"*) ok "the reason names the Windows version and the signature" ;; *) fail "why: $WIN_NETKVM_WHY" ;; esac
 [ ! -d "$R/Windows/Drivers/hcimig-virtio/netkvm" ] || ! grep -q NETKVM "$R/Windows/Temp/hcimig-firstboot/hcimig-run.cmd" 2>/dev/null && ok "Server 2003: nothing scheduled for netkvm" || fail "netkvm scheduled on Server 2003"
+# The card such a Windows gets: e1000 when it knows it, RTL8139 when that is
+# the one it knows (Windows XP), also in a UTF-16 file; else e1000.
+mkdir -p "$R/Windows/inf"; is "$(win_own_card "$R")" e1000 "no driver description at all: e1000"
+printf '%%RTL8139.DeviceDesc%% = RTL8139.ndi, PCI\\VEN_10EC&DEV_8139\r\n' > "$R/Windows/inf/netrtsnt.inf"
+is "$(win_own_card "$R")" rtl8139 "Windows XP: knows the RTL8139 and not the e1000"
+printf '%%x%% = y, PCI\\VEN_8086&DEV_100F\r\n' > "$R/Windows/inf/oem1.inf"; is "$(win_own_card "$R")" rtl8139 "another Intel card does not count"
+printf '%%E%% = e, PCI\\ven_8086&dev_100e\r\n' | sed 's/./&\x00/g' > "$R/Windows/inf/OEM2.INF"; is "$(win_own_card "$R")" e1000 "an e1000 driver a vendor added, in UTF-16: e1000"
 # N6. The disk driver was installed before, netkvm was not: taken from the image.
 SYSV="$SYS10$(K "$S" ControlSet001 Services viostor)[$S\\\\ControlSet001\\\\Services\\\\viostor]\r\n\"Start\"=dword:00000000\r\n\r\n"
 winroot n6 "$SYSV" "$SW10" 64; echo x > "$R/Windows/System32/drivers/viostor.sys"

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"hcimig/internal/compat"
 	"hcimig/internal/scp"
 	"hcimig/internal/scp/scptest"
 )
@@ -59,5 +60,26 @@ func TestSCPSourceList(t *testing.T) {
 	f.NoBackupAPI()
 	if _, _, err := (scpKind{}).listVMs(m, c); err == nil || !strings.Contains(err.Error(), scp.MinSourceVersion) {
 		t.Fatalf("an SCP without the backup interface: %v", err)
+	}
+}
+
+// The check of an SCP asks about a VM that can be read from outside: not
+// about the first of its list, which on the lab was VMware's (the answer,
+// 404, was told as "this SCP is older than 6.11.3" on a 6.12.0, 2026-12-14).
+func TestSCPLiveReadCheckAsksAnHCIVM(t *testing.T) {
+	m, f := scpSetup(t, t.TempDir())
+	c := m.Conns["scp"]
+	first := f.AddServer("aa-first", scptest.PoolV, "00:50:56:00:00:21", 2, 4096, 20480)
+	if ck := m.scpLiveReadCheck(c); ck.Status == compat.OK || strings.Contains(ck.Detail, "older") {
+		t.Fatalf("only a VM on VMware: %+v", ck)
+	}
+	f.AddServer("web01", scptest.PoolA, "fe:fc:fe:00:00:22", 2, 4096, 20480)
+	ck := m.scpLiveReadCheck(c)
+	if ck.Status != compat.OK {
+		t.Fatalf("first VM %s is VMware's, the second can be read: %+v", first, ck)
+	}
+	f.NoBackupAPI()
+	if ck = m.scpLiveReadCheck(c); ck.Status != compat.Warn || !strings.Contains(ck.Detail, "older than "+scp.MinSourceVersion) {
+		t.Fatalf("an SCP without the interface: %+v", ck)
 	}
 }

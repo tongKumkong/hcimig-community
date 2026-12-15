@@ -1,0 +1,88 @@
+# Sourced, not run: the rules for where the settings of this image come from
+# and what a manager address may be. Read by the first stage (busybox sh,
+# stage1/init), by load-config and by the console menu, so all three apply
+# the same rules. Plain POSIX sh.
+#
+# The settings are read only from the boot medium itself: the device the
+# first stage found and checked (its archive has this build's checksum), or,
+# after a compatibility start or a network boot, one ISO 9660 volume
+# labelled HCIMIG on a CD drive or on a USB or card-reader device. A volume
+# labelled HCIMIG on any other disk (for example on a disk copied from a
+# source, which a new VM carries) is never read.
+#
+# HCIMIG_SYSBLOCK: the directory that lists block devices (tests).
+
+# medium_class NAME: "cd" (a CD or DVD drive), "removable" (a device on a USB
+# bus, or an SD or MMC card), or "disk" (everything else: the disks of a VM,
+# a server's internal disks).
+medium_class() {
+  case "$1" in
+    sr[0-9]*) echo cd; return ;;
+    mmcblk*) echo removable; return ;;
+  esac
+  case "$(readlink -f "${HCIMIG_SYSBLOCK:-/sys/class/block}/$1" 2>/dev/null)" in
+    */usb[0-9]*) echo removable ;;
+    *) echo disk ;;
+  esac
+}
+
+# medium_disk NAME: the whole device NAME is on (NAME itself when it is not a
+# partition).
+medium_disk() {
+  local p
+  if [ -e "${HCIMIG_SYSBLOCK:-/sys/class/block}/$1/partition" ]; then
+    p=$(readlink -f "${HCIMIG_SYSBLOCK:-/sys/class/block}/$1" 2>/dev/null)
+    p=${p%/*}; echo "${p##*/}"
+  else
+    echo "$1"
+  fi
+}
+
+# medium_pick: device names on standard input, one per line, of volumes that
+# may be the boot medium. Prints the one to read: a whole device rather than
+# a partition of it (a stick written with the ISO shows both). Status 1 when
+# there is none; status 2, and the devices printed, when they are on more
+# than one device: then nobody can tell which one this machine started from.
+medium_pick() {
+  local n d disks="" names=""
+  while read -r n; do
+    [ -n "$n" ] || continue
+    d=$(medium_disk "$n")
+    case " $disks " in *" $d "*) ;; *) disks="${disks:+$disks }$d" ;; esac
+    names="$names $n "
+  done
+  case "$disks" in
+    "") return 1 ;;
+    *" "*) echo "$disks"; return 2 ;;
+  esac
+  case "$names" in
+    *" $disks "*) echo "$disks" ;;
+    *) set -- $names; echo "$1" ;;
+  esac
+}
+
+# manager_addr URL: prints "HOST PORT" of a manager address such as
+# https://10.0.0.5:8443#sha256=..., https://mgr.example.com/ or
+# https://[fd00::5]:8443 (port 8443 when none is given). HOST is a name of
+# letters, digits, dots, hyphens and underscores, an IPv4 address, or an
+# IPv6 address in brackets; PORT is a number from 1 to 65535. For anything
+# else nothing is printed and the status is 1: such a value is never used.
+manager_addr() {
+  local a h p i
+  a=${1#http://}; a=${a#https://}; a=${a%%[/#?]*}
+  case "$a" in
+    \[*\]:*) h=${a%%\]*}\]; p=${a#*\]:} ;;
+    \[*\])   h=$a; p=8443 ;;
+    *:*)     h=${a%:*}; p=${a##*:} ;;
+    *)       h=$a; p=8443 ;;
+  esac
+  case "$h" in
+    \[*\])
+      i=${h#\[}; i=${i%\]}
+      case "$i" in ''|*[!0-9A-Fa-f:.]*) return 1 ;; *:*) ;; *) return 1 ;; esac ;;
+    ''|-*|*[!A-Za-z0-9._-]*) return 1 ;;
+  esac
+  case "$p" in ''|*[!0-9]*) return 1 ;; esac
+  [ ${#p} -le 5 ] && [ "$p" -ge 1 ] && [ "$p" -le 65535 ] || return 1
+  printf '%s %s\n' "$h" "$p"
+}

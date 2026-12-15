@@ -87,7 +87,7 @@ var planFirst = []string{
 	// Found by its instance UUID although the list still has an old name.
 	"web-01-old-name," + pu1 + ",,DC,A,,Windows Server 2019,,W1,shop,2,hci-a,,,2027-01-16T15:00:00Z,2027-01-16T19:00:00Z,A. Person,front end",
 	// Found by its BIOS UUID; a datastore and a network map.
-	"db-01,," + pb2 + ",DC,A,,Red Hat Enterprise Linux 8,,W1,shop,1,hci-a,ds-9,VM Network=prod-10,2027-01-16T15:00:00Z,2027-01-16T19:00:00Z,,",
+	"db-01,," + pb2 + ",DC,A,,Amazon Linux 2,,W1,shop,1,hci-a,ds-9,VM Network=prod-10,2027-01-16T15:00:00Z,2027-01-16T19:00:00Z,,",
 	// Two VMs are called app-01: the one in cluster B is meant.
 	"app-01,,,DC,B,,Ubuntu Linux,,W2,,,hci-b,,,,,,",
 	// The same name with no place: two candidates, none taken.

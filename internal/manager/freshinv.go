@@ -33,7 +33,7 @@ func (m *Manager) noteMachine(id, secret string, mc *inventory.Machine) {
 	// A reader started by a collector (Via) is taken too: it reads a VM
 	// through its platform, and a disk added to that VM must be known when
 	// the job is made (the lab, 2026-12-10: the new VM got one disk of two).
-	if n == nil || !eq(secret, n.Secret) || n.Kind != "agent" || n.Machine == nil || mc == nil {
+	if n == nil || !m.secretOK(n, secret) || n.Kind != "agent" || n.Machine == nil || mc == nil {
 		return
 	}
 	old := n.Machine

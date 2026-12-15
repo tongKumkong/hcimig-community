@@ -55,6 +55,11 @@ const (
 	// MaxFrame bounds a single frame so a corrupt length cannot exhaust memory.
 	MaxFrame = 80 << 20
 
+	// MaxHandshakeFrame bounds a frame read before the other end proved the
+	// job token: the handshake messages are a few hundred bytes, so a peer
+	// without the token cannot make either end set aside more than this.
+	MaxHandshakeFrame = 4 << 10
+
 	// Data frame flags.
 	FlagRaw     = 0
 	FlagDeflate = 1
@@ -231,6 +236,12 @@ func (c *Conn) Flush() error {
 // must return a buffer of at least that size (it lets the caller pool
 // buffers); nil means allocate.
 func (c *Conn) ReadFrame(get func(n int) []byte) (typ byte, payload []byte, err error) {
+	return c.readFrameMax(get, MaxFrame)
+}
+
+// readFrameMax is ReadFrame with its own bound on the payload length. The
+// length is checked before anything is allocated for it.
+func (c *Conn) readFrameMax(get func(n int) []byte, max int) (typ byte, payload []byte, err error) {
 	var n int
 	for {
 		if _, err = io.ReadFull(c.br, c.hdr[:]); err != nil {
@@ -242,7 +253,7 @@ func (c *Conn) ReadFrame(get func(n int) []byte) (typ byte, payload []byte, err 
 			break
 		}
 	}
-	if n > MaxFrame {
+	if n > max {
 		return 0, nil, fmt.Errorf("frame too large: %d", n)
 	}
 	if get != nil {
@@ -258,7 +269,17 @@ func (c *Conn) ReadFrame(get func(n int) []byte) (typ byte, payload []byte, err 
 
 // ReadJSON reads a frame that must be a JSON control message.
 func (c *Conn) ReadJSON(v interface{}) error {
-	typ, p, err := c.ReadFrame(nil)
+	return c.readJSONMax(v, MaxFrame)
+}
+
+// readHandshake reads a handshake message: a JSON frame of at most
+// MaxHandshakeFrame bytes.
+func (c *Conn) readHandshake(v interface{}) error {
+	return c.readJSONMax(v, MaxHandshakeFrame)
+}
+
+func (c *Conn) readJSONMax(v interface{}, max int) error {
+	typ, p, err := c.readFrameMax(nil, max)
 	if err != nil {
 		return err
 	}
@@ -387,7 +408,7 @@ func ClientHandshake(c *Conn, role, job, token, fp string) error {
 		return err
 	}
 	var r authReply
-	if err := c.ReadJSON(&r); err != nil {
+	if err := c.readHandshake(&r); err != nil {
 		return fmt.Errorf("handshake: %v", err)
 	}
 	if r.Error != "" {
@@ -401,7 +422,7 @@ func ClientHandshake(c *Conn, role, job, token, fp string) error {
 		return err
 	}
 	var ok authReply
-	if err := c.ReadJSON(&ok); err != nil {
+	if err := c.readHandshake(&ok); err != nil {
 		return fmt.Errorf("handshake: %v", err)
 	}
 	if !ok.OK {
@@ -426,7 +447,7 @@ func ServerHandshakeWithin(c *Conn, fp string, lookup func(role, job string) (st
 	c.c.SetDeadline(time.Now().Add(d))
 	defer c.c.SetDeadline(time.Time{})
 	var h authHello
-	if err = c.ReadJSON(&h); err != nil {
+	if err = c.readHandshake(&h); err != nil {
 		return "", "", err
 	}
 	if h.V != Version {
@@ -443,7 +464,7 @@ func ServerHandshakeWithin(c *Conn, fp string, lookup func(role, job string) (st
 		return "", "", err
 	}
 	var r authReply
-	if err = c.ReadJSON(&r); err != nil {
+	if err = c.readHandshake(&r); err != nil {
 		return "", "", err
 	}
 	want := authMAC(token, "client", h.Nonce, sn, fp, h.Job, h.Role)

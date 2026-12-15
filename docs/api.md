@@ -130,7 +130,10 @@ Short recipes. Each step is one call; the answers are real answers of a manager,
 ### Get a token and make a first call
 
 **With the admin token.** The manager writes it to `<data>/admin-token` (mode 600; `hcimig-data/admin-token`
-by default, key 7 on the boot console shows it). It does not expire. Read it into `$T`:
+by default, key 7 on the boot console shows it). It does not expire; an admin replaces it with
+`hcimig ctl manager rotate-admin-token --yes` (or `POST /api/manager {"rotate_admin_token": true}`, or
+Settings > Sign-in and security in the console),
+and the old one stops at once. Read it into `$T`:
 
 ```sh
 M=https://192.0.2.5:8443
@@ -313,7 +316,7 @@ node id `smail010000`); the destination is `hci-a`.
    ```json
    {"id": "jmail01dddd",
     "log": ["… job created for source \"mail01\": 1 disk(s), firmware bios",
-            "… preflight: Windows: after the first start on HCI, uninstall the old platform's tools if it has any (for example VMware Tools). …"]}
+            "… preflight: Windows: the Sangfor tools (vmTools) install themselves at the first start on HCI. The old platform's tools: VMware Tools, where the system has them, are then uninstalled from the new VM by hcimig (never from the source); …"]}
    ```
    The same with `hcimig ctl create --source mail01 --destination hci-a --source-after shutdown`.
 
@@ -397,7 +400,8 @@ node id `smail010000`); the destination is `hci-a`.
     "unmatched": 0}
    ```
 
-2. Start the batch, with a key of your own so that sending it again never starts it twice:
+2. Start the batch, with a key of your own so that sending it again never starts it twice (a key belongs
+   to the account that sends it: another account's same key starts its own batch):
 
    ```sh
    curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/batch" \
@@ -697,7 +701,7 @@ fill in the plan columns, download `GET /api/plans/k3v9x2m1qa/csv`, edit it, and
 ### Backup and restore
 
 1. Download the backup and keep it like a password (it holds every job's token, and the kept sign-ins
-   and the admin token when the manager keeps sign-ins):
+   when the manager keeps them; never the admin token):
    ```sh
    curl -sk -H "Authorization: Bearer $T" -o mgr-2026-12-11.json "$M/api/backup" && chmod 600 mgr-2026-12-11.json
    ```
@@ -716,7 +720,8 @@ fill in the plan columns, download `GET /api/plans/k3v9x2m1qa/csv`, edit it, and
    ```
 3. Restart the manager. At the start the backup is put in place; the files it replaces are kept as
    `*.before-restore-<time>`. The restored manager has the backup's id, so it finds its own snapshots on
-   the platforms. A backup without the admin token keeps this manager's token.
+   the platforms. The manager keeps its own admin token. A backup whose job or machine ids are not
+   plain names is refused as a whole when it is staged (400).
 
 The same with `hcimig ctl backup mgr-2026-12-11.json` (written mode 600) and
 `hcimig ctl restore mgr-2026-12-11.json --yes`.
@@ -777,7 +782,7 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | POST | /api/me/password | a named account changes its own password | any (named accounts) | [→](api-reference.md#post-apimepassword) |
 | GET | /api/capabilities | release, API level and feature names of this manager | any | [→](api-reference.md#get-apicapabilities) |
 | GET | /api/manager | this manager's id, name, uploaded boot images, new VMs' key | admin | [→](api-reference.md#get-apimanager) |
-| POST | /api/manager | set the manager's display name | admin | [→](api-reference.md#post-apimanager) |
+| POST | /api/manager | set the manager's display name, or replace the admin token | admin | [→](api-reference.md#post-apimanager) |
 | GET | /api/manager/network | the manager machine's address, gateway, DNS | admin | [→](api-reference.md#get-apimanagernetwork) |
 | PUT | /api/manager/network | change them (rolled back unless confirmed in 60 s; boot image only) | admin | [→](api-reference.md#put-apimanagernetwork) |
 | POST | /api/manager/network/confirm | keep the waiting network change | admin | [→](api-reference.md#post-apimanagernetworkconfirm) |
@@ -798,7 +803,7 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | GET | /api/connections/{name}/tree?by=folder | datacenter > VM folders with counts | any (scope) | [→](api-reference.md#get-apiconnectionsnametreebyfolder) |
 | GET | /api/connections/{name}/check | the connection's last check | admin | [→](api-reference.md#get-apiconnectionsnamecheck) |
 | POST | /api/connections/{name}/check | check the connection again now | admin | [→](api-reference.md#post-apiconnectionsnamecheck) |
-| POST | /api/connections/{name}/certificate | trust the server's new certificate | admin | [→](api-reference.md#post-apiconnectionsnamecertificate) |
+| POST | /api/connections/{name}/certificate | trust the server's new certificate, or the first one of a connection with none pinned | admin | [→](api-reference.md#post-apiconnectionsnamecertificate) |
 | POST | /api/connections/{name}/attach | start reading one VM as a source | admin | [→](api-reference.md#post-apiconnectionsnameattach) |
 | POST | /api/connections/{name}/detach | stop reading one VM | admin | [→](api-reference.md#post-apiconnectionsnamedetach) |
 | GET | /api/connections/{name}/places | where a collector can go | admin | [→](api-reference.md#get-apiconnectionsnameplaces) |

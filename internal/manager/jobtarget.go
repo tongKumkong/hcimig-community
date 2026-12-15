@@ -74,7 +74,7 @@ func (m *Manager) setTarget(id string, given *Target, a *Account, remake bool) (
 	if w := m.Waves[j.Wave]; w != nil {
 		waveT = w.Target
 	}
-	t, d, err := m.resolveTarget(m.Mappings, given, "", j.Origin, name, nics, waveT)
+	t, d, err := m.resolveTarget(m.Mappings, given, "", j.Origin, name, nics, waveT, a)
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +193,7 @@ func (m *Manager) ApplyRules(id string, a *Account) (bool, error) {
 	if w := m.Waves[j.Wave]; w != nil {
 		waveT = w.Target
 	}
-	t, d, err := m.resolveTarget(m.Mappings, nil, "", j.Origin, name, nics, waveT)
+	t, d, err := m.resolveTarget(m.Mappings, nil, "", j.Origin, name, nics, waveT, a)
 	if err != nil {
 		return false, err
 	}

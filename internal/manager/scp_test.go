@@ -73,7 +73,7 @@ func scpSetup(t *testing.T, dir string) (*Manager, *scptest.Fake) {
 	m := scpManager(t, dir, f)
 	m.mu.Lock()
 	m.Conns["scp"] = &Connection{Name: "scp", Kind: "scp", URL: f.URL(), User: scptest.AccessKey, password: scptest.SecretKey, Thumbprint: f.Fingerprint(), Auth: "keys"}
-	m.Conns["hci-a"] = &Connection{Name: "hci-a", Kind: "hci", URL: "https://" + scptest.ClusterAIP, User: "admin", password: "x"}
+	m.Conns["hci-a"] = &Connection{Name: "hci-a", Kind: "hci", URL: "https://" + scptest.ClusterAIP, User: "admin", password: "x", Thumbprint: f.Fingerprint()}
 	m.Dests["hci-itg"] = &Destination{Name: "hci-itg", Driver: "scp-test", Params: map[string]string{"connection": "hci-a", "storage": "DS1", "network": "Edge"}}
 	m.mu.Unlock()
 	return m, f

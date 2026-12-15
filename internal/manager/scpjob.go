@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -98,20 +99,52 @@ func (m *Manager) scpConnFor(name string) (*Connection, error) {
 	return nil, fmt.Errorf("there are %d SCP connections (%s): say which one (scp)", len(all), strings.Join(sortedStrings(names), ", "))
 }
 
-// findTenant by id or name in the cached list.
-func findTenant(inv *scpInv, want string) (scp.Tenant, bool) {
+// findTenant by id, or by exact name, in the cached list. A name is
+// matched with its letter case, and a name more than one tenant has
+// chooses none: the order SCP lists its tenants in never decides which
+// project a machine goes to. The error is a *tenantLookupError, worded to
+// follow "SCP <connection> ".
+func findTenant(inv *scpInv, want string) (scp.Tenant, error) {
 	for _, t := range inv.Tenants {
 		if t.ID == want {
-			return t, true
+			return t, nil
 		}
 	}
+	var hits []scp.Tenant
+	var like []string
 	for _, t := range inv.Tenants {
-		if strings.EqualFold(t.Name, want) {
-			return t, true
+		switch {
+		case t.Name == want:
+			hits = append(hits, t)
+		case strings.EqualFold(t.Name, want):
+			like = append(like, fmt.Sprintf("%q", t.Name))
 		}
 	}
-	return scp.Tenant{}, false
+	switch {
+	case len(hits) == 1:
+		return hits[0], nil
+	case len(hits) > 1:
+		ids := make([]string, 0, len(hits))
+		for _, t := range hits {
+			ids = append(ids, t.ID)
+		}
+		sort.Strings(ids)
+		return scp.Tenant{}, &tenantLookupError{text: fmt.Sprintf("has %d tenants named %q (ids %s): name the tenant by its id", len(hits), want, strings.Join(ids, ", "))}
+	case len(like) > 0:
+		return scp.Tenant{}, &tenantLookupError{text: fmt.Sprintf("has no tenant named exactly %q (tenant names are matched with their letter case; SCP has %s): write the name as SCP shows it, or the tenant's id",
+			want, strings.Join(like, ", "))}
+	}
+	return scp.Tenant{}, &tenantLookupError{text: fmt.Sprintf("has no tenant %q", want), none: true}
 }
+
+// tenantLookupError: why findTenant chose no tenant. none: SCP has no
+// tenant of that name in any letter case.
+type tenantLookupError struct {
+	text string
+	none bool
+}
+
+func (e *tenantLookupError) Error() string { return e.text }
 
 func findPool(inv *scpInv, want string) (scp.Pool, bool) {
 	for _, p := range inv.Pools {
@@ -206,6 +239,42 @@ func netLabels(nets []scp.Network) string {
 	return strings.Join(s, "; ")
 }
 
+// scpTargetInScope: an account with a scope names only an SCP tenant in its
+// scope (by the tenant's id or its name, as Scope.Tenants may list either).
+// Asked before anything SCP says about the target is looked at, so that a
+// pool, tenant, group, network or destination outside the scope gets one
+// answer, whether it exists or not. Only the list of tenants is read (a
+// *needSCP error asks for it first), to match an id with a name. m.mu held.
+func (m *Manager) scpTargetInScope(a *Account, t *Target) error {
+	if a == nil || a.Role == RoleAdmin || t == nil || t.Pool == "" {
+		return nil
+	}
+	refuse := scopeErr{fmt.Errorf("your account %s may not migrate into that SCP resource pool and tenant: it is not in your account's scope", a.Name)}
+	c, err := m.scpConnFor(t.SCP)
+	if err != nil {
+		return refuse
+	}
+	id, name := t.Tenant, t.TenantName
+	if t.Tenant != "" {
+		inv := m.scpc.inventory(c.Name)
+		if inv == nil {
+			return &needSCP{conn: c.Name}
+		}
+		if tn, err := findTenant(inv, t.Tenant); err == nil {
+			id, name = tn.ID, tn.Name
+		}
+	}
+	if !tenantKeyIn(a, c.Name+"/"+id+"/"+name, m.tenantShared) {
+		if hint := m.tenantScopeHint(a, c.Name, name); hint != "" {
+			// About the account's own scope entries: it says nothing of a
+			// tenant the account may not see.
+			return scopeErr{fmt.Errorf("%v%s", refuse.error, hint)}
+		}
+		return refuse
+	}
+	return nil
+}
+
 // scpComplete checks an SCP target against SCP's cached figures and fills
 // in what it implies: the destination on the pool's HCI, the tenant's and
 // group's ids, one network per card. m.mu held; a *needSCP error when the
@@ -257,9 +326,9 @@ func (m *Manager) scpComplete(t *Target, nics []dest.NICSpec) error {
 	}
 	tenantName := "admin"
 	if t.Tenant != "" {
-		tn, ok := findTenant(inv, t.Tenant)
-		if !ok {
-			return fmt.Errorf("SCP %s has no tenant %q", c.Name, t.Tenant)
+		tn, err := findTenant(inv, t.Tenant)
+		if err != nil {
+			return fmt.Errorf("SCP %s %v", c.Name, err)
 		}
 		if !tn.HasPool(pool.ID) {
 			return fmt.Errorf("tenant %s is not linked to resource pool %s: link it in SCP (Tenants, resource pools) or choose another tenant", tn.Name, pool.Name)
@@ -556,21 +625,58 @@ func (m *Manager) handOver(j *Job) error {
 		m.locked(func() {
 			sp = lt.Step("scp.find", trace.F{"pool": pool, "name": name, "macs": macs})
 		})
+		// The new VM is only ever one the manager made: in the admin
+		// project, where a VM made on HCI appears, or already in the target
+		// tenant. A VM of that name and MAC in any other project is not it,
+		// and is never allocated.
+		owners := []string{tenant}
+		if madeID == "" {
+			adm, err := cl.AdminTenant(ctx)
+			if err != nil {
+				m.locked(func() { sp.End(err) })
+				return err
+			}
+			owners = append(owners, adm.ID)
+		}
+		// A hand-over done before found the VM already: that one, by its
+		// SCP id, while SCP still has it.
+		recorded := ""
+		m.locked(func() { recorded = h.ServerID })
+		if madeID == "" && recorded != "" {
+			srv, err = cl.Server(ctx, recorded)
+			switch {
+			case err == nil && !inProjects(srv, owners):
+				err = &scp.ElsewhereError{Name: srv.Name, Pool: orText(t.PoolName, pool), Servers: []scp.Server{srv}}
+				m.locked(func() { sp.End(err) })
+				return err
+			case err == nil:
+				madeID = recorded
+			case !scp.IsNotFound(err):
+				m.locked(func() { sp.End(err) })
+				return err
+			}
+		}
 		wait := scpPollFirst
 		for {
 			if madeID != "" {
 				srv, err = cl.Server(ctx, madeID)
 			} else {
-				srv, err = cl.FindServer(ctx, pool, name, macs)
+				srv, err = cl.FindServer(ctx, pool, name, macs, owners...)
 			}
 			if err == nil {
 				break
 			}
-			if !strings.Contains(err.Error(), "has no VM named") || time.Since(t0) > findWait {
+			var elsewhere *scp.ElsewhereError
+			notYet := strings.Contains(err.Error(), "has no VM named") || errors.As(err, &elsewhere)
+			if !notYet || time.Since(t0) > findWait {
 				m.locked(func() { sp.End(err) })
 				return err
 			}
 			m.locked(func() {
+				if elsewhere != nil {
+					j.logStep(trace.Info, "scp.find", trace.PhStart, fmt.Sprintf("SCP lists a VM named %q with the new VM's MAC address only in another project (%s): it is left alone; asking again in %s for the VM made on HCI", name, elsewhere.Servers[0].ID, wait.Round(time.Second)), nil)
+					return
+				}
 				j.logStep(trace.Info, "scp.find", trace.PhStart, fmt.Sprintf("SCP does not list the new VM %q yet (SCP takes a moment to see a VM made on HCI); asking again in %s", name, wait.Round(time.Second)), nil)
 			})
 			select {
@@ -726,6 +832,16 @@ func (m *Manager) handOver(j *Job) error {
 		m.afterHandOver(j, c.Name, cfg, srv)
 	}
 	return m.handOverEnd(j, err)
+}
+
+// inProjects: the VM is in one of these projects ("" is none).
+func inProjects(s scp.Server, projects []string) bool {
+	for _, p := range projects {
+		if p != "" && s.TenantID == p {
+			return true
+		}
+	}
+	return false
 }
 
 // cardDiff says how a card as SCP shows it (have) differs from where the

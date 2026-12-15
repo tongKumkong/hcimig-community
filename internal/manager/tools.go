@@ -169,6 +169,14 @@ func (m *Manager) toolsTick() {
 	}
 }
 
+// toolsNeedRestart: Windows Vista and Server 2008 (6.0; not 2008 R2) need
+// one restart after the platform's tools were installed (the lab,
+// 2026-12-15, Server 2008 SP2, twice).
+func toolsNeedRestart(osName string) bool {
+	s := strings.ToLower(osName)
+	return strings.Contains(s, "vista") || strings.Contains(s, "2008") && !strings.Contains(s, "r2")
+}
+
 // toolsAnswer records one answer of the platform. m.mu held.
 func (m *Manager) toolsAnswer(j *Job, running bool, err error) {
 	if j.Tools != "waiting" || j.ToolsSince == nil {
@@ -199,11 +207,14 @@ func (m *Manager) toolsAnswer(j *Job, running bool, err error) {
 		m.checkRow(j, rowStarted, rowLook, fmt.Sprintf("the platform no longer has the new VM %q (asked %s): it was deleted or moved there", j.VM.Name, now.UTC().Format(checkTime)))
 	case err == nil && running:
 		j.Tools, j.ToolsSeen = "running", &now
-		if j.ToolsKey != nil && j.ToolsReport != nil && (j.ToolsReport.Event == "ok" || j.ToolsReport.Event == "gave-up") {
-			j.ToolsKey = nil // installed, and the install has said its last word
-		}
+		j.endToolsKey()
 		msg := fmt.Sprintf("the new VM started its system: the platform reports its guest tools from inside VM %q (seen %s after its start)", j.VM.Name, after.Round(time.Second))
-		set("installed, seen at " + now.UTC().Format("2006-01-02 15:04") + " UTC")
+		said := "installed, seen at " + now.UTC().Format("2006-01-02 15:04") + " UTC"
+		if j.ToolsRestart = toolsNeedRestart(adaptedOS(j)); j.ToolsRestart {
+			said += " (restart this Windows once: the tools' own devices start working then)"
+			msg += ". Restart this Windows once when it suits: on Windows Vista and Server 2008 the tools' devices (memory, serial port) and their service start working only then, and the installer may not end before"
+		}
+		set(said)
 		lt.Event(trace.Info, "tools.running", msg, trace.F{"vmid": j.VM.ID, "after_s": int64(after.Seconds())})
 		j.addLog(msg)
 		m.checkUp(j, fmt.Sprintf("the platform reports its guest tools from inside the VM (seen %s, %s after its start)", now.UTC().Format(checkTime), after.Round(time.Second)))

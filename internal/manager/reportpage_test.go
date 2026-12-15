@@ -480,12 +480,15 @@ func TestReportCSVResult(t *testing.T) {
 	w := httptest.NewRecorder()
 	m.hMigrationReport(w, httptest.NewRequest("GET", "/api/migration-report?format=csv", nil))
 	rows := csvRows(t, w.Body.Bytes())
-	if len(rows) != 12 || rows[0][len(rows[0])-1] != "result" || rows[0][4] != "state" {
-		t.Fatalf("%d rows, header ends %q", len(rows), rows[0][len(rows[0])-1])
+	// "result" stays where it was: the column after it ("old_tools", the
+	// old platform's guest tools) was added behind it.
+	last := len(rows[0]) - 1
+	if len(rows) != 12 || rows[0][last-1] != "result" || rows[0][last] != "old_tools" || rows[0][4] != "state" {
+		t.Fatalf("%d rows, header ends %q %q", len(rows), rows[0][last-1], rows[0][last])
 	}
 	got := map[string]string{}
 	for _, r := range rows[1:] {
-		got[r[0]] = r[4] + "/" + r[len(r)-1]
+		got[r[0]] = r[4] + "/" + r[last-1]
 	}
 	for name, want := range map[string]string{"fin-sql01": "done/needs-a-look", "fin-app01": "done/checked", "fin-rpt02": "done/not-checked-yet", "fin-old01": "done/not-checked-yet",
 		"fin-ad01": "done/needs-a-look", "fin-gw01": "failed/failed", "fin-web01": "cutover/cutover", "fin-test01": "synced/synced", "fin-arch01": "done/not-checked-yet"} {
@@ -534,8 +537,8 @@ func TestReportOfAMachineThatWentBack(t *testing.T) {
 	w := httptest.NewRecorder()
 	m.hMigrationReport(w, httptest.NewRequest("GET", "/api/migration-report?format=csv", nil))
 	for _, r := range csvRows(t, w.Body.Bytes())[1:] {
-		if r[0] == "fin-app01" && r[len(r)-1] != "went-back" {
-			t.Errorf("CSV result of a machine that went back: %q", r[len(r)-1])
+		if r[0] == "fin-app01" && r[len(r)-2] != "went-back" { // "result": the column before the last
+			t.Errorf("CSV result of a machine that went back: %q", r[len(r)-2])
 		}
 	}
 }

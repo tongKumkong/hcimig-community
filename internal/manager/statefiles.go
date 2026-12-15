@@ -423,6 +423,7 @@ func (m *Manager) loadState() (old bool, err error) {
 		if err := json.Unmarshal(sb, m); err != nil {
 			return false, fmt.Errorf("state.json: %v", err)
 		}
+		m.dropUnusableIDs()
 		return true, nil
 	}
 	var head struct {
@@ -525,6 +526,30 @@ func (m *Manager) loadState() (old bool, err error) {
 			id, filepath.Join(stateDir, "nodes", id+".json"), e, kept), trace.F{"node": id})
 	}
 	return false, nil
+}
+
+// dropUnusableIDs, after a single-file state.json is read (a restore, an
+// older release, or a hand edit): a job or node whose id is not a plain
+// file name (validJobID), or is not the id its record holds, is left out,
+// as an unreadable record of the split layout is: its id would become a
+// file name under the data directory.
+func (m *Manager) dropUnusableIDs() {
+	for id, j := range m.Jobs {
+		if validJobID(id) && j != nil && j.ID == id {
+			continue
+		}
+		delete(m.Jobs, id)
+		m.unreadable = append(m.unreadable, fmt.Sprintf("job %q", clip(id, 80)))
+		m.tr.Event(trace.Error, "state.unreadable", fmt.Sprintf("state.json names a job %q whose id is not usable (only letters, digits, - and _, as hcimig makes them). The manager started without it; the other jobs are as they were. The file as it was is kept as %s until the next start.", clip(id, 80), splitBackup), trace.F{"job": clip(id, 80)})
+	}
+	for id, n := range m.Nodes {
+		if validJobID(id) && n != nil && n.ID == id {
+			continue
+		}
+		delete(m.Nodes, id)
+		m.unreadable = append(m.unreadable, fmt.Sprintf("node %q", clip(id, 80)))
+		m.tr.Event(trace.Error, "state.unreadable", fmt.Sprintf("state.json names a machine record %q whose id is not usable (only letters, digits, - and _, as hcimig makes them). The manager started without it; it is added again when that machine reports in. The file as it was is kept as %s until the next start.", clip(id, 80), splitBackup), trace.F{"node": clip(id, 80)})
+	}
 }
 
 // putAside keeps an unreadable file under another name; it returns a

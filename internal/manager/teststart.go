@@ -55,7 +55,8 @@ type TestRun struct {
 	Virtio  bool               `json:"virtio,omitempty"`
 	// VirtioNet: the adaptation found the VirtIO network driver.
 	VirtioNet bool   `json:"virtio_net,omitempty"`
-	Log       string `json:"log,omitempty"` // the adaptation's own log
+	OwnNIC    string `json:"own_nic,omitempty"` // as Pass.OwnNIC
+	Log       string `json:"log,omitempty"`     // the adaptation's own log
 	late      bool   // "has not reported in" was said
 	busy      bool   // a platform call for the test VM is running
 }
@@ -261,7 +262,7 @@ func (m *Manager) testStatus(n *Node) {
 	case "finalized":
 		t.Log = st.Log
 		t.Virtio = strings.Contains(st.Log, "RESULT virtio=yes")
-		t.VirtioNet = strings.Contains(st.Log, "RESULT virtio_net=yes")
+		t.VirtioNet, t.OwnNIC = strings.Contains(st.Log, "RESULT virtio_net=yes"), ownNIC(st.Log)
 		t.State, t.Detail = "adapted", "adapted; the test VM is switched to its own disk"
 		j.logStep(trace.Info, "test.adapt", trace.PhOK, "the test VM's system is adapted", trace.F{"virtio": t.Virtio})
 		m.save()
@@ -313,7 +314,7 @@ func (m *Manager) testBoot(j *Job) {
 	bo := dest.BootOptions{Start: true, Virtio: j.Params["virtio"] != "off" && t.Virtio, OS: j.Spec.OS, Disconnect: true}
 	// The cards' model as a cutover sets it: the test shows whether the
 	// system comes up with them (its cards stay disconnected).
-	bo.NICModel, _ = dest.CutoverNICModel(j.Params["nic_model"], t.VirtioNet)
+	bo.NICModel, _ = dest.CutoverNICModel(j.Params["nic_model"], t.VirtioNet, t.OwnNIC)
 	if dest.CopyCores(j.Spec) != j.Spec.CPUs {
 		bo.CPUs = j.Spec.CPUs
 	}

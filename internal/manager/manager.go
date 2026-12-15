@@ -37,7 +37,9 @@ import (
 
 // Command is sent to a node in answer to its poll.
 type Command struct {
-	Cmd       string   `json:"cmd"` // serve | sync | abort (source) | drop | finished (destination VM) | poweroff | shutdown-source | uninstall | attach | detach (collector)
+	Cmd string `json:"cmd"` // serve | sync | abort (source) | drop | finished (destination VM) | poweroff | shutdown-source | uninstall | rekey | attach | detach (collector)
+	// Secret (rekey): the node's new secret (rekeySource).
+	Secret    string   `json:"secret,omitempty"`
 	Job       string   `json:"job,omitempty"`
 	Token     string   `json:"token,omitempty"`
 	Targets   []string `json:"targets,omitempty"` // receiver addresses to try directly
@@ -170,19 +172,28 @@ type Command struct {
 
 // Node is an enrolled agent (source) or receiver (destination VM).
 type Node struct {
+	// askedAt: when the node last began to ask for work. claimAt: when a
+	// machine at its address first enrolled anew while it still counted as
+	// reporting (maybeRestarted).
+	askedAt, claimAt time.Time
 	// Account: the account whose install code enrolled this agent; it is
 	// in that account's source scope (credentials.go).
-	Account string             `json:"account,omitempty"`
-	ID      string             `json:"id"`
-	Kind    string             `json:"kind"` // agent | receiver | collector | hyperv-host
-	Name    string             `json:"name"`
-	Via     string             `json:"via,omitempty"` // agent: started by the collector of this name
-	Secret  string             `json:"secret,omitempty"`
-	Remote  string             `json:"remote"`
-	Version string             `json:"version"`
-	Machine *inventory.Machine `json:"machine,omitempty"`
-	MACs    []string           `json:"macs,omitempty"`
-	IPs     []string           `json:"ips,omitempty"`
+	Account string `json:"account,omitempty"`
+	ID      string `json:"id"`
+	Kind    string `json:"kind"` // agent | receiver | collector | hyperv-host
+	Name    string `json:"name"`
+	Via     string `json:"via,omitempty"` // agent: started by the collector of this name
+	Secret  string `json:"secret,omitempty"`
+	// NextSecret: the secret the manager handed this node last (a source
+	// agent inside its machine, after each copy: rekeySource). The present
+	// one stays good until the node uses this one; from then on only this
+	// one is accepted (secretOK).
+	NextSecret string             `json:"next_secret,omitempty"`
+	Remote     string             `json:"remote"`
+	Version    string             `json:"version"`
+	Machine    *inventory.Machine `json:"machine,omitempty"`
+	MACs       []string           `json:"macs,omitempty"`
+	IPs        []string           `json:"ips,omitempty"`
 	// TestOf: receiver: this machine is the test copy of that job's new VM
 	// (teststart.go). It adapts its own disks and never takes a copy.
 	TestOf string `json:"test_of,omitempty"`
@@ -335,6 +346,9 @@ type Pass struct {
 	// the system (Linux: virtio_net for every kernel; Windows: netkvm
 	// installed, or put in to be installed at the first start).
 	VirtioNet bool `json:"virtio_net,omitempty"`
+	// OwnNIC: without it, the card model the system has a driver of its own
+	// for when that is not the e1000 (ownNIC).
+	OwnNIC string `json:"own_nic,omitempty"`
 	// Tools: the guest adaptation scheduled the platform's guest tools to
 	// install themselves at the first start.
 	Tools bool `json:"tools,omitempty"`
@@ -343,6 +357,10 @@ type Pass struct {
 	// 192.0.2.10/24 gw 192.0.2.1)", "dhcp (...)", "not-restored (why)",
 	// "off (...)"); empty for other systems.
 	Network string `json:"network,omitempty"`
+	// OldTools: what the guest adaptation said of the OLD platform's guest
+	// tools in the copied system (oldtools.go): "none", or one line per
+	// product "state|product|version|why"; empty when it said nothing.
+	OldTools string `json:"old_tools,omitempty"`
 	// Audit: a compare-everything copy that also asked the source's record
 	// (trust.go); RecordMissed: blocks the record did not report that
 	// differed, found by this pass.
@@ -867,6 +885,9 @@ type Job struct {
 	Tools      string     `json:"tools,omitempty"`
 	ToolsSince *time.Time `json:"tools_since,omitempty"`
 	ToolsSeen  *time.Time `json:"tools_seen,omitempty"`
+	// ToolsRestart: this Windows (Vista, Server 2008) needs one restart
+	// after the install before the tools' own devices work.
+	ToolsRestart bool `json:"tools_restart,omitempty"`
 	// ToolsReport: the last report from the install inside the new VM
 	// (toolsreport.go); nil while none came. ToolsLog: where the install
 	// writes its own log in the guest (read it there when no report came).
@@ -874,6 +895,12 @@ type Job struct {
 	ToolsReport *ToolsReport `json:"tools_report,omitempty"`
 	ToolsLog    string       `json:"tools_log,omitempty"`
 	ToolsKey    *ToolsKey    `json:"tools_key,omitempty"`
+	// OldTools: the old platform's guest tools found in the copied system
+	// at the cutover, and what became of each (oldtools.go).
+	// OldToolsSince: when the new VM was started with an uninstall
+	// scheduled for its first start; nil once every product has its word.
+	OldTools      []OldTool  `json:"old_tools,omitempty"`
+	OldToolsSince *time.Time `json:"old_tools_since,omitempty"`
 	// Heard: a running pass that stands still says what was last heard
 	// (passwatch.go); nil while it moves.
 	Heard *PassHeard `json:"heard,omitempty"`
@@ -1143,8 +1170,11 @@ type Manager struct {
 	Password *PasswordHash `json:"console_password,omitempty"`
 	// Sign-in (auth.go): sessions, the setup code of a manager without a
 	// password, wrong setup codes since it was made. Guarded by authMu.
-	authMu     sync.Mutex
-	sessions   map[string]time.Time
+	authMu   sync.Mutex
+	sessions map[string]time.Time
+	// tokenSess: the sessions opened with the admin token (not with the
+	// password): they end when the token is renewed.
+	tokenSess  map[string]bool
 	setupCode  string
 	setupFails int
 	// OnSetupCode is called with each new setup code (the command prints
@@ -1173,6 +1203,7 @@ type Manager struct {
 	guard            *guard
 	wanRefused       int64
 	imgPublic        atomic.Value // string: see imagePublicURL (wan.go)
+	adminTok         atomic.Value // string: the admin token once rotated (identity.go)
 	now              func() time.Time
 	// Scheduler tick, automatic retry pauses, how long a silent source may
 	// keep a pass "running", how long a receiver may wait at the relay.
@@ -1188,9 +1219,11 @@ type Manager struct {
 	// Collector deployment: how long to wait for a new collector to report
 	// in, and for its readers to stop before it is deleted (tests shorten).
 	collectorWait, detachWait time.Duration
-	// hvCode: the join code in the Hyper-V host command of Add a machine
-	// (one host, kept in memory only; a new one once it is used).
-	hvCode struct{ code, id string }
+	// hvCodes: the join code in the Hyper-V host command of Add a machine,
+	// per account ("" admins; one host, kept in memory only; a new one once
+	// it is used). An account's code binds only a Hyper-V connection in its
+	// scope (hypervScopeAdmits).
+	hvCodes map[string]installCode
 	// How long a VM list request waits for a Hyper-V host's fresh list.
 	hostListWait time.Duration
 	// SCP (scpconn.go): clients and figures per connection; the longest
@@ -1663,6 +1696,50 @@ func (n *Node) online() bool {
 	return time.Since(n.LastSeen) < 90*time.Second
 }
 
+// secretOK: secret proves node n: it is n's present secret, or the one the
+// manager handed it last (NextSecret), which it now uses for the first
+// time; that one is then the only one accepted. m.mu held.
+func (m *Manager) secretOK(n *Node, secret string) bool {
+	if eq(secret, n.Secret) {
+		return true
+	}
+	if n.NextSecret == "" || !eq(secret, n.NextSecret) {
+		return false
+	}
+	n.Secret, n.NextSecret = n.NextSecret, ""
+	m.auditNode("", "node.rekeyed", n.ID, "", trace.F{"kind": n.Kind, "name": n.Name})
+	m.tr.Event(trace.Info, "enroll.rekeyed", fmt.Sprintf("%s %q uses its new node secret: the one before it (also in the copies of its disks) is no longer accepted", n.Kind, n.Name), trace.F{"node_id": n.ID})
+	m.save()
+	return true
+}
+
+// CmdRekey (Command.Secret) hands a source agent a new node secret;
+// KnowsRekey is how an agent says it keeps it (RegisterReq.Knows).
+const (
+	CmdRekey   = "rekey"
+	KnowsRekey = "rekey"
+)
+
+// rekeySource gives a source agent that runs inside its machine a new node
+// secret after a copy of that machine ended. Its node file (id and secret)
+// is on the disks that were copied, so the new VM, a test VM made from
+// them, or anyone who reads them holds the secret of the copy. Once the
+// agent uses the new one (secretOK), what is on the copies proves nothing:
+// it can neither poll, report nor enrol as the source. Readers through a
+// platform and machines started from the boot image keep no secret on
+// those disks. An agent too old to keep a new secret is left as it is.
+// m.mu held.
+func (m *Manager) rekeySource(n *Node) {
+	if n == nil || n.Kind != "agent" || n.AgentFiles == nil || !n.AgentFiles.InGuest || !contains(n.Knows, KnowsRekey) {
+		return
+	}
+	s := proto.NewToken()
+	trace.Secret(s)
+	n.NextSecret = s
+	m.enqueue(n, Command{Cmd: CmdRekey, Secret: s})
+	m.save()
+}
+
 // switchedOff notes that the manager itself switched this machine off now.
 func (n *Node) switchedOff() { n.offAt = time.Now() }
 
@@ -1836,7 +1913,7 @@ func (m *Manager) registerScoped(r *RegisterReq, remote, cred string, public boo
 	defer m.mu.Unlock()
 	var n *Node
 	if r.ID != "" {
-		if e := m.Nodes[r.ID]; e != nil && eq(r.Secret, e.Secret) {
+		if e := m.Nodes[r.ID]; e != nil && m.secretOK(e, r.Secret) {
 			n = e
 		}
 	}
@@ -1850,6 +1927,9 @@ func (m *Manager) registerScoped(r *RegisterReq, remote, cred string, public boo
 			why := fmt.Sprintf("this is the migrated copy of %s (the new VM of job %s): an agent on it is not taken as a second source with what it showed (the agent that came over with the disks, or an install command from before that cutover). "+
 				"If the agent came over with the disks, remove it there with: hcimig agent --uninstall. "+
 				"To migrate this VM onward as a source of its own, open Add a machine in the console now and run the install command it shows on this VM: a command made after that cutover is accepted", j.Name, j.ID)
+			if j.State != "done" && j.State != "cutover" {
+				why = fmt.Sprintf("this is the migrated copy of %s (the test VM of job %s): the agent that came over with the disks is not taken as the source, nor as a second one. The migration goes on without it", j.Name, j.ID)
+			}
 			m.identityRefused(r, remote, "", why)
 			return nil, errEnrol{"migrated-copy", why}
 		}
@@ -1859,11 +1939,11 @@ func (m *Manager) registerScoped(r *RegisterReq, remote, cred string, public boo
 	if n == nil && pre != nil {
 		scope = pre
 		if n = m.findNode(r, scope.match); n != nil {
-			n.Secret = proto.NewToken()
+			n.Secret, n.NextSecret = proto.NewToken(), ""
 		}
 	} else if n == nil {
 		var err error
-		if scope, err = m.enrolCredential(cred, r, public); err != nil {
+		if scope, err = m.enrolCredential(cred, r, remote, public); err != nil {
 			m.identityRefused(r, remote, "", err.Error())
 			var ce errClaimed
 			if errors.As(err, &ce) {
@@ -1886,7 +1966,7 @@ func (m *Manager) registerScoped(r *RegisterReq, remote, cred string, public boo
 			if err := m.mayReclaim(n, r, remote, scope); err != nil {
 				return nil, err
 			}
-			n.Secret = proto.NewToken()
+			n.Secret, n.NextSecret = proto.NewToken(), ""
 			if again {
 				m.sourceAgain(n, r)
 			}
@@ -1916,13 +1996,14 @@ func (m *Manager) registerScoped(r *RegisterReq, remote, cred string, public boo
 			trace.F{"node": r.Name, "node_id": n.ID, "remote": remote, "earlier_job": onward.ID})
 	}
 	n.Version, n.Remote, n.LastSeen = r.Version, remote, time.Now()
+	n.claimAt = time.Time{}
 	if n.Kind != "receiver" || n.JobID == "" || len(n.MACs) == 0 {
 		// A bound new VM keeps the addresses it was bound by.
 		n.MACs = r.MACs
 	}
 	n.IPs, n.DiskMB, n.Via = r.IPs, r.DiskMB, r.Via
 	if r.VMRef != "" {
-		if c := m.sourceConn(r.SourceURL, r.Via); c != nil {
+		if c := m.readerConn(r.SourceURL, r.Via, r.VMRef, n.Conn); c != nil && m.mayBindPlatform(n, c, scope) {
 			n.Conn, n.VMRef = c.Name, r.VMRef
 		}
 	}
@@ -1945,6 +2026,11 @@ func (m *Manager) registerScoped(r *RegisterReq, remote, cred string, public boo
 		n.Removal = nil
 	}
 	n.queue = nil
+	if n.NextSecret != "" {
+		// Enrolled again with its present secret before it took its new
+		// one (an agent that updated itself): it is handed again.
+		m.enqueue(n, Command{Cmd: CmdRekey, Secret: n.NextSecret})
+	}
 	n.wasOn = true
 	n.WAN = public
 	if scope != nil {
@@ -1991,6 +2077,44 @@ func (m *Manager) registerScoped(r *RegisterReq, remote, cred string, public boo
 	m.readerEnrolled(n, remote)
 	m.save()
 	return n, nil
+}
+
+// mayBindPlatform: whether a reader that says it reads VM ref of connection
+// c (RegisterReq.SourceURL, Via, VMRef: its own word) is taken as that VM.
+// The node then counts as that VM of that connection (its scope, its
+// listing, a batch's source), so the credential it enrolled with decides:
+//   - the manager's own readers (its agent key), the old enrollment secret,
+//     and an install code an admin made: any connection;
+//   - a reader code a collector or Hyper-V host asked for (child): only the
+//     connection that collector or host serves;
+//   - an install code made for an account: only a connection in that
+//     account's scope;
+//   - its own id and secret (scope nil): only the connection it is bound
+//     to already.
+//
+// Otherwise it stays an agent of its own, in its account's scope. m.mu
+// held.
+func (m *Manager) mayBindPlatform(n *Node, c *Connection, scope *enrolScope) bool {
+	if scope == nil {
+		return n.Conn == c.Name
+	}
+	switch scope.how {
+	case "agent-key", "legacy", "test":
+		return true
+	case "child":
+		p := ""
+		if scope.code != nil {
+			p = scope.code.ParentName
+		}
+		return p != "" && (c.Collector != nil && c.Collector.Name == p || c.Kind == "hyperv" && c.Name == m.hypervConnName(p))
+	case "code":
+		if scope.account == "" {
+			return true
+		}
+		a := m.Accounts[scope.account]
+		return a != nil && !a.Disabled && (a.Role == RoleAdmin || m.connIn(a, c.Name))
+	}
+	return false
 }
 
 // SourceBusy is what a source answers to "start a pass" while its earlier
@@ -2151,7 +2275,9 @@ func (m *Manager) matchReceiver(n *Node) {
 		return // the test copy of a new VM: it adapts, it never takes a copy
 	}
 	if n.JobID != "" {
-		if j := m.Jobs[n.JobID]; j != nil {
+		// Served only while it is the job's new VM: one another machine
+		// replaced gets no token (jobtoken.go).
+		if j := m.Jobs[n.JobID]; j != nil && j.Receiver == n.ID {
 			m.serve(j, n)
 			if j.State == "done" {
 				// The migration is over and the VM came up from the boot image
@@ -2249,6 +2375,12 @@ func (m *Manager) receiverOwner(n *Node) *Job {
 }
 
 func (m *Manager) bind(j *Job, n *Node) {
+	if j.Receiver != "" && j.Receiver != n.ID {
+		if old := m.Nodes[j.Receiver]; old != nil && old.JobID == j.ID {
+			old.JobID = ""
+		}
+		m.newJobToken(j, "another machine is bound as its new VM")
+	}
 	j.Receiver, n.JobID = n.ID, j.ID
 	j.State, j.Detail = "ready", ""
 	took := ""
@@ -2299,11 +2431,12 @@ func (m *Manager) poll(id, secret string, status json.RawMessage, wait time.Dura
 func (m *Manager) pollCtx(ctx context.Context, id, secret string, status json.RawMessage, wait time.Duration) ([]Command, error) {
 	m.mu.Lock()
 	n := m.Nodes[id]
-	if n == nil || !eq(secret, n.Secret) {
+	if n == nil || !m.secretOK(n, secret) {
 		m.mu.Unlock()
 		return nil, errors.New("unknown node: enroll again")
 	}
 	n.LastSeen = time.Now()
+	n.askedAt = n.LastSeen
 	m.backSourceSeen(n) // a source that went back is on again (goback.go)
 	if len(status) > 0 {
 		n.Status = status
@@ -2336,7 +2469,7 @@ func (m *Manager) pollCtx(ctx context.Context, id, secret string, status json.Ra
 		case <-ctx.Done():
 		}
 		m.mu.Lock()
-		if m.Nodes[id] != n || !eq(secret, n.Secret) {
+		if m.Nodes[id] != n || !m.secretOK(n, secret) {
 			// Enrolled again meanwhile: what is queued (attach carries a
 			// platform password) goes only to a poll with the new secret.
 			m.mu.Unlock()
@@ -2453,7 +2586,7 @@ func (m *Manager) report(id, secret string, r *Report) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n := m.Nodes[id]
-	if n == nil || !eq(secret, n.Secret) {
+	if n == nil || !m.secretOK(n, secret) {
 		return errors.New("unknown node")
 	}
 	n.LastSeen = time.Now()
@@ -2466,6 +2599,19 @@ func (m *Manager) report(id, secret string, r *Report) error {
 	if j == nil || j.SourceNode != id {
 		m.tr.Event(trace.Warn, "report", fmt.Sprintf("report from %s %q for a job it does not own (%s) refused", n.Kind, n.Name, r.Job), trace.F{"node_id": id})
 		return errors.New("unknown job")
+	}
+	if r.Done {
+		// A copy of this machine ended: its node file on the copied disks
+		// stops proving anything (rekeySource).
+		defer m.rekeySource(n)
+	}
+	if n.AgentFiles != nil && n.AgentFiles.InGuest && (r.SourceOff || r.SourceWasOff || r.SourceNetOff != nil) {
+		// Only a reader through the platform shuts its VM down or takes it
+		// off the network before a final copy (shutdownFirst,
+		// disconnectFirst): an agent inside the machine cannot outlive
+		// that, so such a word from it is not taken.
+		m.tr.Event(trace.Warn, "report", fmt.Sprintf("%s %q, an agent inside its machine, said its machine is off or off the network: not taken (only a reader through the platform says that)", n.Kind, n.Name), trace.F{"node_id": id, "job": j.ID})
+		r.SourceOff, r.SourceWasOff, r.SourceNetOff = false, false, nil
 	}
 	if r.Log != "" {
 		j.logf("source: %s", r.Log)
@@ -2723,6 +2869,18 @@ func (m *Manager) CreateJob(j *Job) (*Job, error) {
 	}
 }
 
+// otherProcessor: why this machine cannot become a new VM because of its
+// processor ("" when it can). The new VM is made with an x86 processor and
+// the boot image that adapts the copy is x86: an ARM system copied there
+// never starts. A copy that is left as it is (adapt off) may have another
+// purpose and is let through.
+func otherProcessor(mc *inventory.Machine, asIs bool) string {
+	if asIs || mc.Platform != "linux" || mc.Arch != "arm64" {
+		return ""
+	}
+	return "this machine has an ARM processor (aarch64) and the new VM would have an x86 one: its system cannot start there. hcimig moves x86 machines only; install the application new on an x86 system, or keep the machine on ARM hardware"
+}
+
 func (m *Manager) createJob(j *Job) (*Job, error) {
 	if err := checkJobParams(j.Params); err != nil {
 		return nil, err
@@ -2740,6 +2898,9 @@ func (m *Manager) createJob(j *Job) (*Job, error) {
 		if e.SourceNode == j.SourceNode && e.State != "done" {
 			return nil, existsErr{fmt.Errorf("source %q already has job %q", n.Name, e.Name)}
 		}
+	}
+	if why := otherProcessor(n.Machine, j.Params["adapt"] == "off"); why != "" {
+		return nil, errors.New(why)
 	}
 	// "Pause writes for the final copy" is kept only where hcimig can do it
 	// (winsource.go): the command line and a batch send it for every
@@ -2857,7 +3018,7 @@ func (m *Manager) createJob(j *Job) (*Job, error) {
 		}
 		waveT = w.Target
 	}
-	t, d, err := m.resolveTarget(m.Mappings, j.Target, j.Destination, n.Origin, n.Name, j.Spec.NICs, waveT)
+	t, d, err := m.resolveTarget(m.Mappings, j.Target, j.Destination, n.Origin, n.Name, j.Spec.NICs, waveT, j.acct)
 	if err != nil {
 		return nil, err
 	}
@@ -2883,7 +3044,7 @@ func (m *Manager) createJob(j *Job) (*Job, error) {
 	// kept, joined once the job has its id.
 	appGroup, appTier := strings.TrimSpace(j.AppGroup), j.AppTier
 	j.AppGroup, j.AppTier, j.GroupWait = "", 0, nil
-	byRule := ""
+	byRule, ruleSkip := "", ""
 	fromList := j.Plan != nil && strings.TrimSpace(j.Plan.Group) != "" // an imported list names one: joined below (planGroup)
 	if appGroup == "" && fromList {
 		// The list comes before a mapping rule, after a group named for
@@ -2892,8 +3053,14 @@ func (m *Manager) createJob(j *Job) (*Job, error) {
 		// None named: the first mapping rule that matches the machine may
 		// name one. A group that cannot take it now (it is cutting over)
 		// does not refuse the machine: it is added without a group.
+		// For an account, only a group it may use: one more machine from
+		// another scope would hide the group from its own operator.
 		if g, t, rule := m.Mappings.groupOf(n.Origin, n.Name); g != "" && m.appGroupCheck(g, t) == nil {
-			appGroup, appTier, byRule = g, t, rule
+			if err := m.groupMayJoin(j.acct, g); err != nil {
+				ruleSkip = fmt.Sprintf("not put into application group %s, which mapping rule %s names: %v", g, rule, err)
+			} else {
+				appGroup, appTier, byRule = g, t, rule
+			}
 		}
 	} else if err := m.appGroupCheck(appGroup, appTier); err != nil {
 		return nil, err
@@ -2909,7 +3076,10 @@ func (m *Manager) createJob(j *Job) (*Job, error) {
 			j.logStep(trace.Info, "job.option", trace.PhOK, "its application group was given by mapping rule "+byRule, trace.F{"app_group": appGroup, "rule": byRule})
 		}
 	} else if fromList {
-		m.planGroup(j)
+		m.planGroup(j, j.acct)
+	}
+	if ruleSkip != "" {
+		j.logStep(trace.Warn, "job.option", trace.PhFail, ruleSkip, nil)
 	}
 	j.logStep(trace.Info, "job.create", trace.PhOK, fmt.Sprintf("job created for source %q: %d disk(s), firmware %s", n.Name, len(j.Spec.DiskMB), j.Spec.Firmware),
 		trace.F{"source": n.Name, "source_id": n.ID, "destination": j.Destination, "target": j.Target, "path": j.Path, "interval_min": j.IntervalMin, "keep_mac": j.KeepMAC,
@@ -3172,7 +3342,10 @@ func Preflight(mach *inventory.Machine) []string {
 	// Windows 7 VM on HCI was told about VMware Tools) has no other
 	// platform's tools to take out.
 	if strings.Contains(strings.ToLower(mach.OS), "windows") && !onSangfor(mach) {
-		w = append(w, "Windows: after the first start on HCI, uninstall the old platform's tools if it has any (for example VMware Tools). The Sangfor tools (vmTools) install themselves at the first start; the machine's page says whether HCI sees them")
+		w = append(w, "Windows: the Sangfor tools (vmTools) install themselves at the first start on HCI. The old platform's tools: VMware Tools, where the system has them, are then uninstalled from the new VM by hcimig (never from the source); another platform's tools are named on the machine's page for you to uninstall")
+	}
+	if k := mach.Kernel; !mach.BootImage && len(k) > 4 && strings.HasSuffix(k, "xen") && strings.Contains("-0123456789", k[len(k)-4:len(k)-3]) {
+		w = append(w, "this system runs a kernel ("+k+") that starts only on a Xen host. At the cutover the new VM's boot menu is set to the system's ordinary kernel: make sure one is installed before that (SUSE: kernel-default; Red Hat: kernel), or the new VM does not start")
 	}
 	// What the machine is used for, where that decides how it may be
 	// migrated (roles.go): before the source's own notes.
@@ -3861,6 +4034,7 @@ func (m *Manager) removeNewVM(j *Job, remake bool) (kept string, err error) {
 	}
 	// What the last copy left belongs to the deleted disks.
 	j.VM, j.Receiver, j.Made, j.Memo, j.SrcDisks = nil, "", nil, nil, nil
+	m.newJobToken(j, "its new VM was deleted")
 	return kept, nil
 }
 
@@ -4370,11 +4544,22 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 		p.Finalize, p.Finalized = res.FinalizeLog, res.FinalizeOK
 		p.Virtio = res.FinalizeOK && strings.Contains(res.FinalizeLog, "RESULT virtio=yes")
 		p.VirtioNet = res.FinalizeOK && strings.Contains(res.FinalizeLog, "RESULT virtio_net=yes")
+		if p.OwnNIC = ""; res.FinalizeOK {
+			p.OwnNIC = ownNIC(res.FinalizeLog)
+		}
 		p.Tools = res.FinalizeOK && toolsScheduled(res.FinalizeLog)
-		if p.Final && !p.Tools {
-			j.ToolsKey = nil // nothing in the new VM will report: the code goes
+		if p.Final && !p.Tools && !reporterPlaced(res.FinalizeLog) {
+			// Nothing in the new VM will report: the code goes. Where the
+			// adaptation placed a reporter without a tools install (the
+			// first-start script's "up", the old tools' uninstall), the
+			// code stays good for it: before, that "up" was refused.
+			j.ToolsKey = nil
 		}
 		p.Network = networkResult(res.FinalizeLog)
+		p.OldTools = oldToolsResult(res.FinalizeLog)
+		if p.Final {
+			j.OldTools, j.OldToolsSince = oldToolsOf(p.OldTools, time.Now()), nil
+		}
 	}
 	j.Progress = nil
 	if p.Rehash && errText == "" && res != nil {
@@ -5396,6 +5581,26 @@ func (m *Manager) startDestination(j *Job, st dest.Starter, told bool) error {
 	return nil
 }
 
+// cutoverNIC: the model for the network cards of the job's new VM, from
+// the job's setting and its last pass, and why (dest.CutoverNICModel).
+func (j *Job) cutoverNIC() (model, why string) {
+	var p Pass
+	if n := len(j.Passes); n > 0 {
+		p = j.Passes[n-1]
+	}
+	return dest.CutoverNICModel(j.Params["nic_model"], p.VirtioNet, p.OwnNIC)
+}
+
+// ownNIC: the card the adaptation's record names for a system that has a
+// driver for neither the VirtIO card nor the e1000 (finalize.sh,
+// win_own_card). Only the model it can name is taken.
+func ownNIC(log string) string {
+	if strings.Contains(log, "RESULT nic_model=rtl8139") {
+		return "rtl8139"
+	}
+	return ""
+}
+
 // recordNICModel keeps on the job what its new VM's network cards became
 // at the switch to its own disk, and says it in the record. m.mu held.
 func (m *Manager) recordNICModel(j *Job, asked, why string) {
@@ -5422,6 +5627,8 @@ func nicModelText(model, why string) string {
 		return "network cards: " + model + " (the migrated system carries the VirtIO network driver)"
 	case "job":
 		return "network cards: " + model + " (this machine's setting nic_model)"
+	case "own-driver":
+		return "network cards: " + model + " (the migrated system has a driver of its own for this card, and none for the VirtIO card or the e1000)"
 	}
 	return "network cards: " + model + " (the migrated system was not found to carry the VirtIO network driver; e1000 is one every system knows)"
 }
@@ -5448,6 +5655,7 @@ func (m *Manager) cutoverDone(j *Job, drv dest.Driver, started bool) {
 	m.agentGoesNow(j)
 	m.hookAfterCutover(j, started)
 	m.networkNote(j) // before the tools note: that one is rewritten as answers come
+	m.oldToolsNote(j, started)
 	m.toolsExpect(j, drv)
 	m.checkBegin(j, drv, started) // the check after the cutover (aftercheckrun.go)
 	// A Hyper-V host agent keeps up to two reference points on the source
@@ -5819,7 +6027,7 @@ func (m *Manager) switchDestination(j *Job, start, finish bool) error {
 	}
 	m.traceDriver(drv, j)
 	if drv.Manual() {
-		nm, _ := dest.CutoverNICModel(j.Params["nic_model"], len(j.Passes) > 0 && j.Passes[len(j.Passes)-1].VirtioNet)
+		nm, _ := j.cutoverNIC()
 		j.State, j.Detail = "done", dest.AfterCutover(j.Spec, len(j.Passes) > 0 && j.Passes[len(j.Passes)-1].Virtio, nm)
 		m.networkNote(j)
 		lt.Skipped("boot.switch-to-disk", "manual destination: "+j.Detail, nil)
@@ -5862,11 +6070,11 @@ func (m *Manager) switchDestination(j *Job, start, finish bool) error {
 		bo.Disconnect = true
 		sp.Set("cards", "disconnected")
 	}
-	// The network cards: VirtIO when the adaptation found the driver,
-	// e1000 otherwise; the job's nic_model wins. Separate from the disk:
+	// The network cards: VirtIO when the adaptation found the driver, else
+	// e1000, or the RTL8139 where the system knows only that one; the job's nic_model wins. Separate from the disk:
 	// virtio=off keeps the disk on IDE and says nothing about the cards.
 	nicWhy := ""
-	bo.NICModel, nicWhy = dest.CutoverNICModel(j.Params["nic_model"], len(j.Passes) > 0 && j.Passes[len(j.Passes)-1].VirtioNet)
+	bo.NICModel, nicWhy = j.cutoverNIC()
 	if dest.CopyCores(j.Spec) != j.Spec.CPUs {
 		// The VM copied with more cores than its system gets
 		// (dest.MinCopyCoresUEFI): the system's own number from here on.
@@ -5953,6 +6161,11 @@ func (m *Manager) adaptOptions(j *Job, src, rcv *Node, o map[string]string, test
 	if m.Options.NoGuestTools || j.Params["guest_tools"] == "off" {
 		o["guest_tools"] = "0"
 	}
+	if m.Options.NoRemoveOldTools || j.Params["remove_old_tools"] == "off" {
+		// The old platform's guest tools stay in the copied system
+		// (finalize.sh, block oldtools): found and said, not removed.
+		o["remove_old_tools"] = "0"
+	}
 	if asIs, line := leaveAsIs(j, rcv); asIs {
 		o["adapt"], o["guest_tools"], o["restore_ip"] = "0", "0", "0"
 		if !test {
@@ -5982,6 +6195,9 @@ func (m *Manager) adaptOptions(j *Job, src, rcv *Node, o map[string]string, test
 		// Settings" (said so for a test VM on the lab, 2026-12-06).
 		o["restore_ip"], o["restore_ip_why"] = "0", "test"
 		return
+	}
+	if v := m.cardAddrs(j); v != "" {
+		o["card_addrs"] = v
 	}
 	m.toolsReportOptions(j, o)
 	if m.addrMode(j) != "off" {
@@ -6025,6 +6241,7 @@ func (m *Manager) schedulerTick() {
 	m.reapParked()
 	m.checkRemovals()
 	m.toolsTick()
+	m.oldToolsTick()
 	m.checkTick()
 	m.verdictTick()
 	m.noToolsTick()
@@ -6138,8 +6355,9 @@ func (m *Manager) view(o stateOpts) json.RawMessage {
 	defer m.mu.Unlock()
 	type nodeView struct {
 		*Node
-		Secret string `json:"secret,omitempty"`
-		Online bool   `json:"online"`
+		Secret     string `json:"secret,omitempty"`
+		NextSecret string `json:"next_secret,omitempty"`
+		Online     bool   `json:"online"`
 		// UninstallCommand removes hcimig from that machine by hand.
 		UninstallCommand string `json:"uninstall_command,omitempty"`
 	}

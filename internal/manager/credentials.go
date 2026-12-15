@@ -19,8 +19,14 @@ package manager
 //     key renews by itself every
 //     receiverKeyLife (and on demand: POST /api/enroll/renew). An older
 //     generation stays valid only for new VMs created with it that have not
-//     reported yet; when none is left it is dropped and its images are
-//     removed (images.go). Destinations get the new image lazily, at their
+//     reported yet; when none is left the key is dropped. Its images are not
+//     removed with it: on an HCI datastore an older image is listed as
+//     removable in GET /api/manager once no destination uses it and no
+//     unfinished job's new VM boots from it (identity.go managerView; the
+//     HCI driver has no call to delete one), and on SCP the driver deletes
+//     this manager's older images in the pool after it uploads a new one,
+//     except one still in a CD drive of a VM in the pool (scpdest
+//     removeOldImages). Destinations get the new image lazily, at their
 //     next new VM: the image's name carries a hash of its key.
 //   - Agent install codes (JoinCode For "agent"): the install command a
 //     person copies carries a code that expires (24 h by default, 7 or 30
@@ -155,21 +161,54 @@ func (m *Manager) receiverJob(cred string, macs []string) *Job {
 
 // restartedReceiverJob: a new VM restarted (it runs from RAM and lost its
 // node secret): the same MACs as the job's bound receiver, the key of the
-// image generation the manager booted it with, and the bound receiver
-// silent. Never by name and address alone. m.mu held.
-func (m *Manager) restartedReceiverJob(cred string, macs []string) *Job {
+// image generation the manager booted it with, the bound receiver silent,
+// AND the claim comes from the very address the bound receiver reported
+// from (remote). The new VM keeps its address over a restart: its MAC
+// addresses are the ones the manager gave it, so the platform's DHCP or
+// the image's fixed address gives it the same one. The key is in every
+// boot image and the MACs can be seen on the network, so neither tells a
+// stranger from the new VM; another machine would have to hold that very
+// address. A claim from any other address is a second machine: the job
+// pauses until a person chooses (receiverScope, claimProblem). Never by
+// name and address alone. m.mu held.
+func (m *Manager) restartedReceiverJob(cred string, macs []string, remote string) *Job {
 	for _, j := range m.Jobs {
 		if j.VM == nil || j.Receiver == "" || j.State == "done" || !overlap(j.VM.MACs, lowerAll(macs)) {
 			continue
 		}
-		if rcv := m.Nodes[j.Receiver]; rcv != nil && rcv.online() {
+		rcv := m.Nodes[j.Receiver]
+		if rcv != nil && rcv.online() {
 			continue // the bound one still reports: a second claim (claimedBound)
+		}
+		if rcv != nil && (rcv.Remote == "" || !strings.EqualFold(hostOf(rcv.Remote), hostOf(remote))) {
+			continue // not where the bound new VM was: a second claim
 		}
 		if m.keyFitsJob(cred, j) {
 			return j
 		}
 	}
 	return nil
+}
+
+// maybeRestarted: a claim on a new VM whose receiver still counts as
+// reporting (it did within the last 90 seconds), from that receiver's own
+// address and with the job's key: most likely the new VM itself, back from
+// a quick restart. On the lab (2026-12-15) one was back after 43 seconds,
+// was taken for a second machine, and its running copy was stopped until a
+// person chose. The claim is refused and waits; nothing is stopped. It is
+// a second machine after all (behind one NAT address, say) when the bound
+// receiver asks for work again after the claim came. m.mu held.
+func (m *Manager) maybeRestarted(cred string, j *Job, remote string) bool {
+	rcv := m.Nodes[j.Receiver]
+	if rcv == nil || !rcv.online() || rcv.Remote == "" || !strings.EqualFold(hostOf(rcv.Remote), hostOf(remote)) || !m.keyFitsJob(cred, j) {
+		return false
+	}
+	if rcv.claimAt.IsZero() || time.Since(rcv.claimAt) > 10*time.Minute {
+		rcv.claimAt = time.Now()
+		j.logStep(trace.Info, "bind.restarting", trace.PhOK, "a machine at the new VM's address reports in anew: the new VM was probably restarted. It is taken back when its earlier report is 90 seconds old; the copy goes on then", trace.F{"remote": remote})
+		return true
+	}
+	return !rcv.askedAt.After(rcv.claimAt)
 }
 
 // testReceiverJob: the job whose test VM (teststart.go) a receiver with
@@ -305,12 +344,14 @@ type errClaimed struct {
 func (e errClaimed) Unwrap() error { return e.errEnrol }
 
 // receiverScope admits a receiver that holds a new VM key: only as the new
-// VM of a job (rule in receiverJob). m.mu held.
-func (m *Manager) receiverScope(cred string, r *RegisterReq) (*enrolScope, error) {
+// VM of a job (rule in receiverJob), or as its bound new VM started again
+// (restartedReceiverJob). remote: the address the claim comes from. m.mu
+// held.
+func (m *Manager) receiverScope(cred string, r *RegisterReq, remote string) (*enrolScope, error) {
 	if j := m.receiverJob(cred, r.MACs); j != nil {
 		return &enrolScope{how: "receiver-key", job: j, match: func(*Node) bool { return false }}, nil
 	}
-	if j := m.restartedReceiverJob(cred, r.MACs); j != nil {
+	if j := m.restartedReceiverJob(cred, r.MACs, remote); j != nil {
 		id := j.Receiver
 		return &enrolScope{how: "receiver-key", job: j, match: func(e *Node) bool { return e.ID == id }}, nil
 	}
@@ -322,6 +363,9 @@ func (m *Manager) receiverScope(cred string, r *RegisterReq) (*enrolScope, error
 	}
 	for _, j := range m.Jobs {
 		if j.VM != nil && j.Receiver != "" && j.State != "done" && overlap(j.VM.MACs, lowerAll(r.MACs)) {
+			if m.maybeRestarted(cred, j, remote) {
+				return nil, errEnrol{"vm-restarting", "the new VM of " + j.Name + " reported from this address a moment ago: if it was restarted, it is taken back once that report is 90 seconds old. Trying again by itself"}
+			}
 			return nil, errClaimed{errEnrol{"vm-claimed", "another machine already reports as the new VM of " + j.Name}, j}
 		}
 	}
@@ -447,7 +491,16 @@ func (m *Manager) migratedCopy(r *RegisterReq) *Job {
 		}
 	}
 	for _, j := range m.Jobs {
-		if j.VM == nil || (j.State != "done" && j.State != "cutover") {
+		var macs []string
+		if j.VM != nil && (j.State == "done" || j.State == "cutover") {
+			macs = append(macs, j.VM.MACs...)
+		}
+		if j.Test != nil && j.Test.VM != nil {
+			// The test copy of the new VM (teststart.go) starts the system
+			// of the copied disks, with whatever agent came over with them.
+			macs = append(macs, j.Test.VM.MACs...)
+		}
+		if len(macs) == 0 {
 			continue
 		}
 		src := map[string]bool{}
@@ -456,7 +509,7 @@ func (m *Manager) migratedCopy(r *RegisterReq) *Job {
 				src[strings.ToLower(n.MAC)] = true
 			}
 		}
-		for _, mac := range j.VM.MACs {
+		for _, mac := range macs {
 			if mac = strings.ToLower(mac); mine[mac] && !src[mac] {
 				return j
 			}

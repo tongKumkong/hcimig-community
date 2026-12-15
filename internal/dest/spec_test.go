@@ -84,9 +84,11 @@ func TestNICModels(t *testing.T) {
 	for _, c := range []struct {
 		job        string
 		net        bool
+		own        string
 		model, why string
-	}{{"", true, "virtio", "driver"}, {"", false, "e1000", "no-driver"}, {"e1000", true, "e1000", "job"}, {"rtl8139", false, "rtl8139", "job"}} {
-		if m, w := CutoverNICModel(c.job, c.net); m != c.model || w != c.why {
+	}{{"", true, "", "virtio", "driver"}, {"", false, "", "e1000", "no-driver"}, {"", false, "rtl8139", "rtl8139", "own-driver"},
+		{"e1000", true, "", "e1000", "job"}, {"e1000", false, "rtl8139", "e1000", "job"}, {"rtl8139", false, "", "rtl8139", "job"}} {
+		if m, w := CutoverNICModel(c.job, c.net, c.own); m != c.model || w != c.why {
 			t.Errorf("job %q driver %v: %s (%s), want %s (%s)", c.job, c.net, m, w, c.model, c.why)
 		}
 	}

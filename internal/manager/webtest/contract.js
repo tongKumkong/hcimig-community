@@ -232,9 +232,11 @@ const BUDGETS = [
   // clusters) about 155 KB of it are the connections and destinations, the
   // same at 20 machines as at 20,000; the rest are settings, which grew by
   // a few hundred bytes with the functions of 2026-12-10 (address look,
-  // free-space floor, roles, hand-off). 210 KB leaves that room and still
-  // fails when anything per machine comes back into it.
-  [/^sign-in/, 210e3], [/Today$/, 100e3], [/All machines: paging/, 220e3], [/All machines/, 200e3], [/^Machine/, 150e3],
+  // free-space floor, roles, hand-off). Since 2026-12-14 every connection also
+  // has the certificate it is held to (fingerprint and dates, about 180 bytes
+  // each, 72 KB for the 402 connections here), which its page shows. 300 KB
+  // leaves room for that and still fails when anything per machine comes back.
+  [/^sign-in/, 300e3], [/Today$/, 100e3], [/All machines: paging/, 220e3], [/All machines/, 200e3], [/^Machine/, 150e3],
   [/^Add/, 600e3], [/[Ww]ave/, 200e3], [/^Destinations/, 300e3], [/.*/, 300e3]
 ];
 const CALL_MAX = 1e6;

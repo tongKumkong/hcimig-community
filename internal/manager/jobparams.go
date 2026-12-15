@@ -16,7 +16,7 @@ import (
 // params (manager.go, forecast.go, trust.go, jobsettings.go; hci and scp
 // drivers for the placement keys). targetParams sets storage and networks.
 var jobParamKeys = map[string]bool{
-	"virtio": true, "disk_bus": true, "nic_model": true, "guest_tools": true, "restore_ip": true,
+	"virtio": true, "disk_bus": true, "nic_model": true, "guest_tools": true, "restore_ip": true, "remove_old_tools": true,
 	"change_record": true, "catch_up": true, "shutdown_order": true, "pause_hold": true,
 	"storage": true, "storage_policy": true, "network": true, "networks": true, "preallocate": true, "cpu": true,
 	"drop_dead_shadow_storage": true, "adapt": true, "firmware": true, "nutanix_pd": true, "address_check": true,
@@ -50,6 +50,9 @@ func checkJobParams(p map[string]string) error {
 		}
 		if k == "drop_dead_shadow_storage" && p[k] != "off" && p[k] != "on" {
 			return fmt.Errorf("a job's setting %q is off (the unread stores of the source's shadow copies stay on the new VM as files of zeros) or on (the default: they are deleted at the first start when Windows lists no shadow copy), not %q", k, p[k])
+		}
+		if k == "remove_old_tools" && p[k] != "off" && p[k] != "on" {
+			return fmt.Errorf("a job's setting %q is off (the old platform's guest tools, such as VMware Tools, stay in the new VM as they were copied) or on (the default: they are taken out of the copy, never of the source), not %q", k, p[k])
 		}
 		if k == "adapt" && p[k] != "off" && p[k] != "on" {
 			return fmt.Errorf("a job's setting %q is off (the copied system is left as it is on the destination: no driver, ramdisk, name, network or tools change) or on (it is adapted, also on a destination that is a physical machine), not %q; without it the system is adapted, except on a destination that is a physical machine", k, p[k])

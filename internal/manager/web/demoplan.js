@@ -22,13 +22,16 @@
   var STATES = ['add', 'update', 'same', 'not-planned', 'skip', 'ambiguous', 'unmatched', 'refused'];
   var RANK = { refused: 0, ambiguous: 1, unmatched: 2, add: 3, update: 4, 'not-planned': 5, same: 6, skip: 7 };
 
+  var W2012 = 'run for Windows Server 2012 R2 sent as a disk image file; the agent inside 2012 R2 and Server 2012 without R2 are not run';
+
   function systemOf(guest) {
     var g = String(guest || '');
-    if (/Windows Server (2019|2022)/.test(g)) return ['Windows Server ' + /2019|2022/.exec(g)[0], 'tested', ''];
+    if (/Windows Server (2016|2019|2022|2025)/.test(g)) return ['Windows Server ' + /2016|2019|2022|2025/.exec(g)[0], 'tested', ''];
+    if (/Windows Server 2012/.test(g)) return ['Windows Server 2012 / 2012 R2', 'tested', W2012];
     if (/Windows Server/.test(g)) return ['Windows Server ' + (/\d{4}/.exec(g) || [''])[0], 'untested', 'not run in the lab yet: try one machine first'];
     if (/Ubuntu/.test(g)) return ['Ubuntu', 'tested', ''];
-    if (/Red Hat/.test(g)) return ['Red Hat Enterprise Linux', 'untested', 'not run in the lab yet (Rocky Linux and AlmaLinux of the same family were): try one machine first'];
-    if (/CentOS 7/.test(g)) return ['CentOS 7 and later', 'untested', 'not run in the lab yet: try one machine first'];
+    if (/Red Hat/.test(g)) return ['Red Hat Enterprise Linux', 'tested', ''];
+    if (/CentOS 7/.test(g)) return ['CentOS 7', 'tested', ''];
     return [g || 'Not named', g ? 'untested' : 'not-known', ''];
   }
   W.planSource = function () {
@@ -62,7 +65,7 @@
     var rows = vms.filter(function (v) { return v.added; }).slice(0, 3).map(function (v, i) { return row(v, i === 0 ? 'w-list-1' : '', true, 99); })
       .concat(vms.filter(function (v) { return !v.added; }).slice(0, 9).map(function (v, i) { return row(v, i < 5 ? 'w-list-1' : i < 7 ? 'w-list-2' : '', i < 7, i); }));
     rows.push({ key: 'n:///old-fileserver', name: 'old-fileserver', power: 'on', os: 'Microsoft Windows Server 2012 (64-bit)', cpus: 4, memory_mb: 16384, disks: 3, nics: 1, provisioned_mb: 2048000, used_mb: 1536000, guest_used_mb: -1, platform: 'vmware',
-      flags: ['rdm'], wave: 'w-list-2', destination: dest, system: 'Windows Server 2012', verdict: 'untested', route: 'agent', why: [FLAG_TEXT.rdm + '; use the hcimig agent inside it'] });
+      flags: ['rdm'], wave: 'w-list-2', destination: dest, system: 'Windows Server 2012 / 2012 R2', verdict: 'tested', route: 'agent', why: [FLAG_TEXT.rdm + '; use the hcimig agent inside it', W2012] });
     rows.push({ key: 'n:///tpl-ubuntu-2204', name: 'tpl-ubuntu-2204', power: 'off', os: 'Ubuntu Linux (64-bit)', template: true, cpus: 2, memory_mb: 2048, disks: 1, nics: 1, provisioned_mb: 20480, used_mb: 4096, guest_used_mb: -1, platform: 'vmware',
       flags: ['template'], system: 'Ubuntu', verdict: '', route: 'skip', why: [FLAG_TEXT.template] });
     return { rows: rows, changed: [], added: [] };

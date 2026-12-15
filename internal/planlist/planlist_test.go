@@ -138,7 +138,7 @@ func rowNamed(t *testing.T, l *List, name string) *Row {
 func TestRVToolsWorkbook(t *testing.T) {
 	info := sheetData{"vInfo", [][]string{vInfoHead,
 		vInfoRow("web-01", "poweredOn", "Microsoft Windows Server 2019 (64-bit)", "vm-101", "5001aaaa-0000-0000-0000-000000000101", nil),
-		vInfoRow("db-01", "poweredOn", "Red Hat Enterprise Linux 8 (64-bit)", "vm-102", "5001aaaa-0000-0000-0000-000000000102", func(m map[string]string) {
+		vInfoRow("db-01", "poweredOn", "Amazon Linux 2 (64-bit)", "vm-102", "5001aaaa-0000-0000-0000-000000000102", func(m map[string]string) {
 			m["Annotation"], m["CostCenter"] = "=cmd|' /C calc'!A0", "CC-7"
 		}),
 		vInfoRow("old-01", "poweredOff", "Microsoft Windows Server 2003 (32-bit)", "vm-103", "5001aaaa-0000-0000-0000-000000000103", func(m map[string]string) {
@@ -471,27 +471,37 @@ func TestRefusals(t *testing.T) {
 func TestSystemOf(t *testing.T) {
 	for os, want := range map[string]string{
 		"Microsoft Windows Server 2022 (64-bit)":          "Windows Server 2022|tested|agent",
-		"Microsoft Windows Server 2016 or later (64-bit)": "Windows Server 2016 or later|untested|agent",
-		"Microsoft Windows Server 2016 (64-bit)":          "Windows Server 2016|untested|agent",
-		"Microsoft Windows 10 or later (64-bit)":          "Windows 10 or later|untested|agent",
-		"Microsoft Windows Server 2012 (64-bit)":          "Windows Server 2012 / 2012 R2|untested|agent",
-		"Microsoft Windows Server 2008 R2 (64-bit)":       "Windows Server 2008 R2|untested|agent",
-		"Microsoft Windows Server 2008 (32-bit)":          "Windows Server 2008|untested|",
+		"Microsoft Windows Server 2016 or later (64-bit)": "Windows Server 2016 or later|tested|agent",
+		"Microsoft Windows Server 2016 (64-bit)":          "Windows Server 2016|tested|agent",
+		"Microsoft Windows 10 or later (64-bit)":          "Windows 10 or later|tested|agent",
+		"Microsoft Windows Server 2012 (64-bit)":          "Windows Server 2012 / 2012 R2|tested|agent",
+		"Microsoft Windows Server 2008 R2 (64-bit)":       "Windows Server 2008 R2|tested|agent",
+		"Microsoft Windows Server 2008 (32-bit)":          "Windows Server 2008|tested|",
 		"Microsoft Windows Server 2003 Standard (32-bit)": "Windows Server 2003|tested|",
 		"Microsoft Windows 7 (64-bit)":                    "Windows 7|tested|agent",
-		"Microsoft Windows 10 (64-bit)":                   "Windows 10|untested|agent",
-		"Microsoft Windows XP Professional (32-bit)":      "Windows XP|untested|",
+		"Microsoft Windows 10 (64-bit)":                   "Windows 10|tested|agent",
+		"Microsoft Windows XP Professional (32-bit)":      "Windows XP|tested|",
+		"Microsoft Windows Server 2025 Datacenter":        "Windows Server 2025|tested|agent",
+		"Microsoft Windows 8.1 (64-bit)":                  "Windows 8 / 8.1|tested|agent",
 		"Ubuntu Linux (64-bit)":                           "Ubuntu|tested|agent",
 		"Debian GNU/Linux 12 (64-bit)":                    "Debian|tested|agent",
-		"Debian GNU/Linux 13 (64-bit)":                    "Debian 13|untested|agent",
+		"Debian GNU/Linux 13 (64-bit)":                    "Debian|tested|agent",
+		"CentOS 8 (64-bit)":                               "CentOS 8|tested|agent",
+		"openEuler 22.03":                                 "openEuler|tested|agent",
+		"Anolis OS 8.9":                                   "Anolis OS|tested|agent",
+		"AlmaLinux 10.0":                                  "AlmaLinux|tested|agent",
+		"TencentOS Server 3.1":                            "TencentOS Server 3.1|untested|agent",
+		"Kylin Linux Advanced Server V10":                 "Kylin Linux Advanced Server V10|untested|agent",
+		"UnionTech OS Server 20":                          "UnionTech OS Server 20|untested|agent",
 		"Rocky Linux (64-bit)":                            "Rocky Linux|tested|agent",
 		"CentOS 4/5 or later (64-bit)":                    "CentOS 3 to 5|tested|",
 		"CentOS 6 (64-bit)":                               "CentOS 6|tested|agent",
-		"CentOS 7 (64-bit)":                               "CentOS 7|untested|agent",
-		"Red Hat Enterprise Linux 8 (64-bit)":             "Red Hat Enterprise Linux|untested|agent",
+		"CentOS 7 (64-bit)":                               "CentOS 7|tested|agent",
+		"Red Hat Enterprise Linux 8 (64-bit)":             "Red Hat Enterprise Linux|tested|agent",
 		"Red Hat Enterprise Linux 5 (64-bit)":             "Red Hat Enterprise Linux 5 or older|untested|",
-		"SUSE Linux Enterprise 15 (64-bit)":               "SUSE Linux Enterprise|untested|agent",
-		"Oracle Linux 8 (64-bit)":                         "Oracle Linux|untested|agent",
+		"SUSE Linux Enterprise 15 (64-bit)":               "SUSE Linux Enterprise|tested|agent",
+		"SUSE Linux Enterprise 11 (64-bit)":               "SUSE Linux Enterprise 11 or older|tested|agent",
+		"Oracle Linux 8 (64-bit)":                         "Oracle Linux|tested|agent",
 		"Other 3.x or later Linux (64-bit)":               "Linux (the list does not say which)|untested|agent",
 		"Other 2.4.x Linux (32-bit)":                      "Linux (the list does not say which)|untested|",
 		"FreeBSD 13 (64-bit)":                             "FreeBSD 13 (64-bit)|as-is|",
@@ -518,7 +528,7 @@ func TestTwentyThousandRows(t *testing.T) {
 	const n = 20000
 	info := [][]string{vInfoHead}
 	disk := [][]string{{"VM", "Disk", "Capacity MiB", "Raw", "Disk Mode", "Sharing mode", "Shared Bus", "Path", "VM ID"}}
-	oses := []string{"Microsoft Windows Server 2019 (64-bit)", "Red Hat Enterprise Linux 8 (64-bit)", "Ubuntu Linux (64-bit)", "Microsoft Windows Server 2012 (64-bit)", "Other (64-bit)"}
+	oses := []string{"Microsoft Windows Server 2019 (64-bit)", "Amazon Linux 2 (64-bit)", "Ubuntu Linux (64-bit)", "Microsoft Windows 2000 Server", "Other (64-bit)"}
 	for i := 0; i < n; i++ {
 		name, id := fmt.Sprintf("vm-%05d.example.test", i), fmt.Sprintf("vm-%d", 1000+i)
 		info = append(info, vInfoRow(name, "poweredOn", oses[i%len(oses)], id, fmt.Sprintf("5001aaaa-0000-0000-0000-%012d", i), func(m map[string]string) {

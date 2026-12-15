@@ -254,6 +254,29 @@ func copiedAddrs(j *Job) []string {
 	return nil
 }
 
+// givenIP: the platform hands the new VM this address itself (a fixed IP
+// chosen for one of its cards, SCP).
+func givenIP(j *Job, addr string) bool {
+	if j.Target == nil {
+		return false
+	}
+	for _, c := range j.Target.Cards {
+		if c.IP == addr {
+			return true
+		}
+	}
+	return false
+}
+
+// leaseEnds: the copied system has no fixed IPv4 address (the adaptation
+// read its settings), its new card has a MAC address of its own, and the
+// platform does not hand it addr: the new VM will not hold the address the
+// source had from DHCP.
+func leaseEnds(j *Job, addr string) bool {
+	what, _ := lastNetwork(j)
+	return what == "dhcp" && !j.KeepMAC && !givenIP(j, addr)
+}
+
 // answerTargetFrom is answerTarget, and says whether the address is one
 // set in the copied system's settings (the source reported none).
 func (m *Manager) answerTargetFrom(j *Job) (addr, why string, fromCopy bool) {
@@ -277,6 +300,12 @@ func (m *Manager) answerTargetFrom(j *Job) (addr, why string, fromCopy bool) {
 	}
 	if srcAddr == "" {
 		return "", "hcimig knows no address of this machine to look at: the source reported none, the copied system's settings fix none (an address from DHCP cannot be known before the new system reports), and the new system has not reported its own", false
+	}
+	if len(rep) == 0 && leaseEnds(j, srcAddr) {
+		// New card, new lease: the source's old address may already be
+		// another machine's (the lab, 2026-12-15: it was, and its answer
+		// was taken for the new VM's).
+		return "", "the source had " + srcAddr + " from DHCP, and the new VM's card, which has a MAC address of its own, gets another one: hcimig knows it when the new system reports it", false
 	}
 	if len(rep) == 0 && j.after() == "keep" && src != nil && src.Machine != nil && !src.Machine.BootImage && src.online() {
 		return "", "the source was left on the network with the address " + srcAddr + ": an answer would not say which of the two machines gave it", false
@@ -590,6 +619,8 @@ func (m *Manager) cardsRowBegin(j *Job, now time.Time) {
 		c.set(rowCards, rowDone, "the adaptation scheduled the fixed IP settings for the first start ("+rest+"); the new system has not said yet what it set", now)
 	case "dhcp":
 		c.set(rowCards, rowDone, "the source had no fixed IP settings (DHCP): there was nothing to give back", now)
+	case "platform":
+		c.set(rowCards, rowUnknown, rest+"; what its cards have is known when the new system reports its addresses", now)
 	case "not-restored":
 		c.set(rowCards, rowLook, "its fixed IP settings were NOT given back ("+rest+"): type them on the new VM's console, the record lists them", now)
 	case "off":

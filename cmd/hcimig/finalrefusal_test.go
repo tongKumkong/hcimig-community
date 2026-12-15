@@ -21,7 +21,7 @@ import (
 // "connection lost — trying again (1 of 5)".
 func TestRefusedDiskSetEndsThePassAtOnce(t *testing.T) {
 	defer func(d time.Duration) { retryStep = d }(retryStep)
-	retryStep = 50 * time.Millisecond
+	retryStep = 5 * time.Second // far more than one attempt takes, also on a busy machine: a second one shows
 	tl := trace.New(trace.Options{Node: "t", Role: "source", Stderr: io.Discard})
 	trace.SetDefault(tl)
 	dir := t.TempDir()
@@ -44,7 +44,7 @@ func TestRefusedDiskSetEndsThePassAtOnce(t *testing.T) {
 	// The earlier copies read two disks; the source has one now.
 	o.Expect = []transfer.DiskRef{{Name: "src.img", Size: 4 << 20}, {Name: "Hard disk 2", Size: 1 << 30}}
 	t0 := time.Now()
-	_, err := runPassCtl(tl.With("job1", 1), src, addr, "job1", tok, false, nil, o, 20, nil, newPassCtl("job1", 1))
+	_, err := runPassCtl(tl.With("job1", 1), src, addr, "job1", tok, false, nil, o, 2, nil, newPassCtl("job1", 1))
 	if err == nil {
 		t.Fatal("the pass ended well although the disk set differs")
 	}
@@ -54,7 +54,7 @@ func TestRefusedDiskSetEndsThePassAtOnce(t *testing.T) {
 	if !transfer.IsFinal(err) {
 		t.Fatalf("the refusal is not marked final: %v", err)
 	}
-	if took := time.Since(t0); took > 2*retryStep {
+	if took := time.Since(t0); took >= retryStep {
 		t.Fatalf("the pass took %s: it was tried again", took)
 	}
 	if o, c := atomic.LoadInt32(&opens), atomic.LoadInt32(&closes); o != 1 || c != 1 {

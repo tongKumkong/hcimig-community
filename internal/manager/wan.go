@@ -285,7 +285,9 @@ func (m *Manager) applyWAN() {
 	m.pub = &publicServer{srv: srv, ln: pl, addr: listen}
 	atomic.StoreInt32(&m.pubOn, 1)
 	m.pubErr = ""
-	go srv.Serve(tls.NewListener(pl, srv.TLSConfig))
+	tlsSide, plainSide := splitPort(pl, m.pubHeaderTimeout)
+	go srv.Serve(tls.NewListener(tlsSide, srv.TLSConfig))
+	go m.plainServer(m.pubHeaderTimeout, srv.ErrorLog).Serve(plainSide)
 	m.tr.Event(trace.Info, "wan.listener", fmt.Sprintf("public listener on %s for machines at other sites (they use %s)", listen, w.PublicAddress),
 		trace.F{"listen": listen, "public_address": w.PublicAddress, "allow": w.Allow})
 }
@@ -343,6 +345,7 @@ func (m *Manager) PublicHandler() http.Handler {
 	mux.HandleFunc("/dl/", m.hPublicDownload)
 	notFound := http.NotFoundHandler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pubStrangerLimits(w, r)
 		if _, pattern := mux.Handler(r); pattern == "" || pattern == "/" {
 			notFound.ServeHTTP(w, r)
 			return
@@ -357,7 +360,7 @@ func (m *Manager) nodeOK(id, secret string) *Node {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n := m.Nodes[id]
-	if n == nil || !eq(secret, n.Secret) {
+	if n == nil || !m.secretOK(n, secret) {
 		return nil
 	}
 	return n
@@ -432,7 +435,14 @@ func (m *Manager) hPublicDownload(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	m.tr.Event(trace.Debug, "wan.download", "public listener: download of "+name+" by "+r.RemoteAddr, trace.F{"file": name, "remote": r.RemoteAddr})
+	if log, supp := m.guard.shouldLog("dl-file", hostOf(r.RemoteAddr)); log {
+		f := trace.F{"file": name, "remote": r.RemoteAddr}
+		if supp > 0 {
+			f["suppressed_before"] = supp
+		}
+		m.tr.Event(trace.Debug, "wan.download", "public listener: download of "+name+" by "+r.RemoteAddr, f)
+	}
+	pubDownloadDeadline(w, r, filepath.Join(m.cfg.DistDir, name))
 	http.ServeFile(w, r, filepath.Join(m.cfg.DistDir, name))
 }
 
@@ -525,13 +535,13 @@ type enrolScope struct {
 	account string             // an agent: in this account's source scope
 }
 
-func (m *Manager) enrolCredential(cred string, r *RegisterReq, public bool) (*enrolScope, error) {
+func (m *Manager) enrolCredential(cred string, r *RegisterReq, remote string, public bool) (*enrolScope, error) {
 	cred = strings.TrimSpace(cred)
 	if r.Kind == "receiver" && m.isReceiverKey(cred) {
 		if public && !m.WAN.NewVMs {
 			return nil, errEnrol{"new-vm-on-public", errNewVMsOff}
 		}
-		return m.receiverScope(cred, r)
+		return m.receiverScope(cred, r, remote)
 	}
 	if eqSecret(cred, m.AgentKey) && !public {
 		if r.Kind != "agent" {
@@ -562,6 +572,13 @@ func (m *Manager) enrolCredential(cred string, r *RegisterReq, public bool) (*en
 		if r.Kind != "agent" {
 			return nil, errEnrol{"code-misuse", "this install command adds sources only"}
 		}
+		// A code made by a named account enrols only while that account may
+		// add machines (a code an older release left behind included).
+		if c.Account != "" {
+			if a := m.Accounts[c.Account]; a == nil || a.Disabled || a.Role == RoleReadOnly {
+				return nil, errEnrol{"code-revoked", "the account that made this install command may no longer add machines: sign in with an active account and open Add a machine for a new command"}
+			}
+		}
 		return &enrolScope{how: "code", code: c, account: c.Account, match: func(e *Node) bool { return c.has(e.ID) }}, nil
 	case "receiver":
 		j := m.Jobs[c.Job]
@@ -578,6 +595,11 @@ func (m *Manager) enrolCredential(cred string, r *RegisterReq, public bool) (*en
 			return nil, err
 		}
 	}
+	if c.For == "hyperv" {
+		if err := m.hypervScopeAdmits(c, r); err != nil {
+			return nil, err
+		}
+	}
 	if c.For == "child" {
 		if r.Kind != "agent" || r.Via == "" || r.Via != c.ParentName {
 			return nil, errEnrol{"child-code-misuse", "this join code is for a reader of " + c.ParentName + " only"}
@@ -585,7 +607,7 @@ func (m *Manager) enrolCredential(cred string, r *RegisterReq, public bool) (*en
 		parent := c.ParentName
 		return &enrolScope{how: "child", code: c, match: func(e *Node) bool { return e.Kind == "agent" && e.Via == parent }}, nil
 	}
-	return &enrolScope{how: "code", code: c, match: func(e *Node) bool { return c.has(e.ID) }}, nil
+	return &enrolScope{how: "code", code: c, account: c.Account, match: func(e *Node) bool { return c.has(e.ID) }}, nil
 }
 
 // admit checks a join code once the node it would enrol is known. m.mu held.
@@ -731,10 +753,10 @@ func (m *Manager) enrolRefused(w http.ResponseWriter, r *http.Request, e errEnro
 // isPublicReq: the request came in on the public listener.
 func isPublicReq(r *http.Request) bool {
 	c, _ := r.Context().Value(connKey{}).(net.Conn)
-	if tc, ok := c.(*tls.Conn); ok {
-		c = tc.NetConn()
+	if c == nil {
+		return false
 	}
-	_, ok := c.(*pubConn)
+	_, ok := bareConn(c).(*pubConn)
 	return ok
 }
 
@@ -1093,13 +1115,18 @@ func (m *Manager) hWANCodes(w http.ResponseWriter, r *http.Request) {
 
 // enrollCommands are the commands shown under Add a machine, one line each
 // that nobody edits: the manager picks the build (/dl/auto) from what the
-// machine reports. remote: for a machine at another site (public address, a
+// machine reports. Two of each (the owner, 2026-12-15: the one line for
+// every system had become far too long): "linux", "windows" and "hyperv"
+// are short, for Linux whose curl can check the manager's key (7.39 or
+// newer) and for 64-bit Windows 10 / Server 2016 and newer; "linux_old", "windows_old" and "hyperv_old" are for older ones
+// and carry the ways round what those cannot do. remote: for a machine at another site (public address, a
 // join code, and downloads whose TLS certificate is pinned because they
 // cross the internet). "run_linux"/"run_windows" are the second halves, for
 // a file downloaded by hand. m.mu held.
 func (m *Manager) enrollCommands(remote bool, cred string) map[string]string {
 	base := fmt.Sprintf("https://%s:%d", m.advertise(), m.cfg.HTTPPort)
 	u := m.ManagerURL()
+	plain := strings.Replace(base, "https://", "http://", 1)
 	var linuxGet, psCheck string
 	// A system too old for the agent is told so before anything is
 	// downloaded (its curl would only say "SSL connect error": seen on
@@ -1115,15 +1142,19 @@ func (m *Manager) enrollCommands(remote bool, cred string) map[string]string {
 	// curl 7.19.7 with NSS ends with "(35) SSL connect error") leaves it
 	// to wget, which on those systems can (proven on CentOS 6.6). wget
 	// checks no certificate here; the SHA-256 check is again what refuses
-	// anything that is not a build of this manager. Before 2026-12-05 the
+	// anything that is not a build of this manager. Where neither has TLS
+	// 1.2 (SUSE 11, Ubuntu 12.04 and their like) the file comes over plain HTTP from the same port
+	// (plainport.go), under the same check. Before 2026-12-05 the
 	// command for a remote source had neither: it named --pinnedpubkey
 	// outright and so could not run on those systems at all.
 	var spkis, fps []string
 	if remote {
 		base, u = m.publicBase(), m.publicURL()
+		plain = strings.Replace(base, "https://", "http://", 1)
 		if m.spki != "" {
 			spkis = []string{m.spki}
 		}
+		fps = []string{strings.ToUpper(m.fp)}
 		psCheck = "{param($s,$c,$h,$e) [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($c.GetRawCertData())).Replace('-','') -eq '" + strings.ToUpper(m.fp) + "'}"
 	} else {
 		// The admin port may show the console certificate (to curl, which
@@ -1135,21 +1166,38 @@ func (m *Manager) enrollCommands(remote bool, cred string) map[string]string {
 	if len(spkis) > 0 {
 		pin = fmt.Sprintf("{ curl --help all; curl --help; } 2>&1 | grep -q -- --pinnedpubkey && p='sha256//%s'; ", strings.Join(spkis, ";sha256//"))
 	}
-	sums := linuxBuildSums(m.cfg.DistDir)
+	sums := buildSumsFor(m.cfg.DistDir, "linux")
 	if len(sums) == 0 {
 		sums = []string{"none"} // no build to serve: the check fails closed
 	}
 	linuxGet = linuxAge + fmt.Sprintf("{ p=; %su=\"%s/dl/auto?os=linux&arch=$(uname -m)&kernel=$(uname -r)\"; "+
-		"{ curl -fkL ${p:+--pinnedpubkey \"$p\"} -o hcimig \"$u\" || { echo 'hcimig: curl could not fetch it (too old for TLS 1.2?); trying wget'; wget -q --no-check-certificate -O hcimig \"$u\"; }; } && "+
+		"{ curl -fkL ${p:+--pinnedpubkey \"$p\"} -o hcimig \"$u\" || { echo 'hcimig: curl could not fetch it (too old for TLS 1.2?); trying wget'; wget -q --no-check-certificate -O hcimig \"$u\"; } || "+
+		"{ echo 'hcimig: nor could wget; trying plain HTTP (the file is checked before it is run)'; h=\"http://${u#https://}\"; curl -fL -o hcimig \"$h\" || wget -q -O hcimig \"$h\"; }; } && "+
 		"{ sha256sum hcimig | grep -Eq '^(%s) ' || { echo 'hcimig: the download is not a build of this manager; it was deleted and not run'; rm -f hcimig; false; }; }; } && ",
 		pin, base, strings.Join(sums, "|"))
+	// A Windows 7 / 2008 R2 with only its own .NET 3.5.1 and no updates
+	// refuses the number (a Windows 7 and a 2008 R2 on the lab, 2026-12-14):
+	// the file then comes over plain HTTP from the same port
+	// (plainport.go). Either way it is run only when its SHA-256 is that of
+	// a Windows build of this manager. Where the plain way is blocked too:
+	// one sentence, with the way that is left.
+	winSums := buildSumsFor(m.cfg.DistDir, "windows")
+	if len(winSums) == 0 {
+		winSums = []string{"none"} // no build to serve: the check fails closed
+	}
+	const psNoGet = "hcimig: this Windows could not fetch the agent, neither over HTTPS (it may have no TLS 1.2) nor over plain HTTP. Fetch the Windows program (the older-Windows one) on another computer from the downloads beside this command, copy it here as hcimig.exe, and run it with the short command shown there."
 	// PowerShell 2.0 (Windows 7 / 2008 R2) and newer: TLS 1.2 by number
 	// (3072; the name Tls12 does not exist in .NET 4.0), the real processor
 	// architecture also from a 32-bit shell, the Windows version.
 	psGet := func(file string) string {
-		return "[Net.ServicePointManager]::SecurityProtocol=3072; [Net.ServicePointManager]::ServerCertificateValidationCallback=" + psCheck + "; " +
+		return "[Net.ServicePointManager]::ServerCertificateValidationCallback=" + psCheck + "; " +
 			"$a=$env:PROCESSOR_ARCHITEW6432; if(!$a){$a=$env:PROCESSOR_ARCHITECTURE}; " +
-			"(New-Object Net.WebClient).DownloadFile(\"" + base + "/dl/auto?os=windows&arch=$a&ver=$([Environment]::OSVersion.Version)\",\"$PWD\\" + file + "\"); "
+			"$q=\"/dl/auto?os=windows&arch=$a&ver=$([Environment]::OSVersion.Version)\"; $f=\"$PWD\\" + file + "\"; $w=New-Object Net.WebClient; " +
+			"try{[Net.ServicePointManager]::SecurityProtocol=3072; $w.DownloadFile(\"" + base + "$q\",$f)}" +
+			"catch{Write-Host 'hcimig: HTTPS did not work here (a Windows without TLS 1.2?); trying plain HTTP (the file is checked before it is run)'; " +
+			"try{$w.DownloadFile(\"" + plain + "$q\",$f)}catch{throw '" + psNoGet + "'}}; " +
+			"$s=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($f))).Replace('-',''); " +
+			"if(@('" + strings.ToUpper(strings.Join(winSums, "','")) + "') -notcontains $s){Remove-Item $f; throw 'hcimig: the download is not a build of this manager; it was deleted and not run'}; "
 	}
 	// Already root (a minimal system may have no sudo at all, and sudo
 	// may refuse a session without a terminal): no sudo then.
@@ -1164,13 +1212,53 @@ func (m *Manager) enrollCommands(remote bool, cred string) map[string]string {
 	// result stays the install's.
 	tidyLinux := "; r=$?; [ \"$(pwd -P)\" = /usr/local/sbin ] || [ ! -x /usr/local/sbin/hcimig ] || rm -f hcimig; (exit $r)"
 	tidyWin := "; $d=$env:ProgramW6432; if(!$d){$d=$env:ProgramFiles}; if((Test-Path \"$d\\hcimig\\hcimig.exe\") -and ((Get-Location).Path -ne \"$d\\hcimig\")){Remove-Item .\\hcimig.exe -ErrorAction SilentlyContinue}"
+	// The short ones. Linux, and a Windows at another site: the connection
+	// is pinned to the manager's key, so the file needs no check of its own.
+	// Windows on the manager's own network: pinning a certificate takes half
+	// the line in PowerShell, so the file comes over plain HTTP
+	// (plainport.go) and Get-FileHash decides whether it is run. No script is fetched and run blind:
+	// the line shows all it does, and security programs block that form.
+	// The file has another name than the installed program, so that it can
+	// be deleted afterwards wherever the line is run. "command -v sudo" is
+	// empty on a minimal system without sudo (run as root there).
+	old := map[string]string{
+		"linux":   linuxGet + runLinux + tidyLinux,
+		"windows": psGet("hcimig.exe") + runWin + tidyWin,
+		"hyperv":  psGet("hcimig.exe") + fmt.Sprintf("$env:HCIMIG_ENROLL='%s'; .\\hcimig.exe hyperv-host --manager '%s'", cred, u),
+	}
+	now := old
+	winSum := strings.ToUpper(buildSumOf(filepath.Join(m.cfg.DistDir, "hcimig-windows-amd64.exe")))
+	if len(spkis) > 0 && len(fps) > 0 {
+		win := func(args string) string {
+			const file, q = "hcimig-agent.exe", "/dl/auto?os=windows&arch=amd64&ver=10.0"
+			run := "$env:HCIMIG_ENROLL='" + cred + "'; .\\" + file + " " + args + " --manager '" + u + "'"
+			if !remote {
+				return "(New-Object Net.WebClient).DownloadFile('" + plain + q + "',\"$PWD\\" + file + "\"); " +
+					"if((Get-FileHash " + file + ").Hash -eq '" + winSum + "'){" + run + "}else{'hcimig: not the program of this manager, so it was not run. Copy the command again'}; del " + file
+			}
+			return "$m=[Net.ServicePointManager]; $m::SecurityProtocol=3072; $m::ServerCertificateValidationCallback={'" + strings.Join(fps, "','") + "' -contains ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($args[1].GetRawCertData())) -replace '-')}; " +
+				"(New-Object Net.WebClient).DownloadFile('" + base + q + "',\"$PWD\\" + file + "\"); " + run + "; del " + file
+		}
+		now = map[string]string{
+			"linux": fmt.Sprintf("curl -fk --pinnedpubkey 'sha256//%s' -o hcimig-agent \"%s/dl/auto?os=linux&arch=$(uname -m)&kernel=$(uname -r)\" && chmod +x hcimig-agent && "+
+				"$(command -v sudo) env HCIMIG_ENROLL=%s ./hcimig-agent agent --manager '%s'; rm -f hcimig-agent", strings.Join(spkis, ";sha256//"), base, cred, u),
+			"windows": win("agent"),
+			"hyperv":  win("hyperv-host"),
+		}
+		if !remote && winSum == "" { // no such build to serve
+			now["windows"], now["hyperv"] = old["windows"], old["hyperv"]
+		}
+	}
 	return map[string]string{
-		"linux":       linuxGet + runLinux + tidyLinux,
-		"windows":     psGet("hcimig.exe") + runWin + tidyWin,
+		"linux":       now["linux"],
+		"windows":     now["windows"],
+		"hyperv":      now["hyperv"],
+		"linux_old":   old["linux"],
+		"windows_old": old["windows"],
+		"hyperv_old":  old["hyperv"],
 		"run_linux":   runLinux,
 		"run_windows": runWin,
 		"vmware":      fmt.Sprintf("export VSPHERE_USER='administrator@vsphere.local' VSPHERE_PASS='...' HCIMIG_ENROLL=%s\n./hcimig agent --vsphere https://VCENTER-OR-ESXI --vm NAME --manager '%s'", cred, u),
-		"hyperv":      psGet("hcimig.exe") + fmt.Sprintf("$env:HCIMIG_ENROLL='%s'; .\\hcimig.exe hyperv-host --manager '%s'", cred, u),
 		"nutanix":     fmt.Sprintf("export NUTANIX_USER='admin' NUTANIX_PASS='...' HCIMIG_ENROLL=%s\n./hcimig agent --nutanix https://PRISM:9440 --vm NAME --manager '%s'", cred, u),
 	}
 }

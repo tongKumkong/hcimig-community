@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -169,6 +170,72 @@ func (m *Manager) sourceConn(url, via string) *Connection {
 		}
 	}
 	return nil
+}
+
+// readerConn finds the connection a reader that enrolled reads through.
+// When several connections have its address, the address alone does not
+// decide: the connection whose collector started it (via), or that started
+// that VM's reader itself (ref), is taken; then the one the reader was
+// bound to before (prev); then the admin's. Between connections of
+// different accounts with nothing to tell them apart, none is taken: a
+// connection someone else added with the same address never gains a
+// reader it did not start. m.mu held.
+func (m *Manager) readerConn(url, via, ref, prev string) *Connection {
+	if url == "" {
+		return m.sourceConn("", via)
+	}
+	u := strings.ToLower(strings.TrimRight(url, "/"))
+	var cands []*Connection
+	for _, c := range m.Conns {
+		if strings.ToLower(strings.TrimRight(c.URL, "/")) == u && c.Kind != "hci" {
+			cands = append(cands, c)
+		}
+	}
+	switch len(cands) {
+	case 0:
+		return m.sourceConn("", via)
+	case 1:
+		return cands[0]
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].Name < cands[j].Name })
+	// one: the only candidate for which ok holds (nil: none, or several).
+	one := func(ok func(*Connection) bool) *Connection {
+		var hit *Connection
+		for _, c := range cands {
+			if ok(c) {
+				if hit != nil {
+					return nil
+				}
+				hit = c
+			}
+		}
+		return hit
+	}
+	if via != "" {
+		if c := one(func(c *Connection) bool { return c.Collector != nil && c.Collector.Name == via }); c != nil {
+			return c
+		}
+	}
+	if ref != "" {
+		conns.mu.Lock()
+		c := one(func(c *Connection) bool { return conns.children[c.Name+"/"+ref] != nil })
+		conns.mu.Unlock()
+		if c != nil {
+			return c
+		}
+	}
+	if c := one(func(c *Connection) bool { return c.Name == prev }); c != nil {
+		return c
+	}
+	if c := one(func(c *Connection) bool { return c.Account == "" }); c != nil {
+		return c
+	}
+	for _, c := range cands[1:] {
+		if c.Account != cands[0].Account {
+			return nil
+		}
+	}
+	return cands[0] // all added by one account: the same scope either way
 }
 
 // nodeOrigin sets n.Origin: from the last listing of its connection when it

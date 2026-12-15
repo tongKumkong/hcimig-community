@@ -177,7 +177,8 @@ func serviceItems(t *testing.T) []string {
 		items = append(items, s)
 		return true
 	})
-	if len(items) < 7 {
+	items = append(items, "/"+suseRC) // servicePaths asks rcFile
+	if len(items) < 8 {
 		t.Fatalf("service.go servicePaths: found only %v", items)
 	}
 	return items

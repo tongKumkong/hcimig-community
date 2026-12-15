@@ -827,14 +827,20 @@ func (c *Client) pickNetwork(want string) (*network, error) {
 }
 
 // findISO returns the CD drive value for an ISO in the library that the VM's
-// datastore may use.
-func (c *Client) findISO(storageID, name string) (string, error) {
+// datastore may use. A name a person typed (an image named in the
+// destination) is matched in any letter case. The manager's own boot
+// image (own) only by the exact file name it is uploaded under, and, when
+// HCI's list gives a size for that file, only with the image's size: a
+// file of that name and another size is someone else's, and no new VM
+// boots from it (errNotOwnISO).
+func (c *Client) findISO(storageID, name string, own bool, size int64) (string, error) {
 	var stores []struct {
 		Access looseInt `json:"access"`
 		Store  string   `json:"store_name"`
 		ISOs   []struct {
-			Name string `json:"name"`
-			Path string `json:"path"`
+			Name string          `json:"name"`
+			Path string          `json:"path"`
+			Size json.RawMessage `json:"size"`
 		} `json:"isos"`
 	}
 	if err := c.call("GET", "/vapi/json/vtpstorage/isolist", url.Values{"vm_storeid": {storageID}}, &stores); err != nil {
@@ -843,8 +849,13 @@ func (c *Client) findISO(storageID, name string) (string, error) {
 	elsewhere := ""
 	for _, s := range stores {
 		for _, iso := range s.ISOs {
-			if !strings.EqualFold(iso.Name, name) {
+			if own && iso.Name != name || !own && !strings.EqualFold(iso.Name, name) {
 				continue
+			}
+			if own {
+				if listed, ok := listedSize(iso.Size); ok && !sameSize(listed, size) {
+					return "", &errNotOwnISO{name: iso.Name, store: s.Store, listed: listed, size: size}
+				}
 			}
 			if i := strings.Index(iso.Path, "/"); i > 0 && s.Access == 1 {
 				return iso.Path[:i] + ":" + iso.Path[i+1:] + ",media=cdrom", nil
@@ -856,6 +867,49 @@ func (c *Client) findISO(storageID, name string) (string, error) {
 		return "", fmt.Errorf("the ISO %q is on %s, which VMs on the chosen datastore cannot use; upload it to the VM's datastore", name, elsewhere)
 	}
 	return "", errNoISO
+}
+
+// errNotOwnISO: a file with the boot image's name and another size.
+type errNotOwnISO struct {
+	name, store  string
+	listed, size int64
+}
+
+func (e *errNotOwnISO) Error() string {
+	where := "the new VM's datastore"
+	if e.store != "" {
+		where = "datastore " + e.store
+	}
+	return fmt.Sprintf("the iso folder of %s holds a file named %s whose size HCI lists as %d, which is not the manager's boot image (%d bytes): no new VM boots from it. Delete or rename that file in HCI, then try again: the manager uploads its own",
+		where, e.name, e.listed, e.size)
+}
+
+// listedSize reads the size HCI's image list gives for a file, a number or
+// a number in a string; ok is false when it gives none that can be read.
+func listedSize(raw json.RawMessage) (int64, bool) {
+	t := strings.TrimSpace(strings.Trim(strings.TrimSpace(string(raw)), `"`))
+	if t == "" || t == "null" {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(t, 64)
+	if err != nil || f <= 0 {
+		return 0, false
+	}
+	return int64(f), true
+}
+
+// sameSize: a size HCI lists is size in bytes, or in whole KB or MB
+// (rounded either way): the units its pages give files in.
+func sameSize(listed, size int64) bool {
+	if listed == size {
+		return true
+	}
+	for _, unit := range []int64{1 << 10, 1 << 20} {
+		if listed == size/unit || listed == (size+unit-1)/unit {
+			return true
+		}
+	}
+	return false
 }
 
 var errNoISO = errors.New("not in the HCI image list")
@@ -1048,7 +1102,14 @@ func (d *driver) ensureImage(c *Client, st *storage, upload bool, progress func(
 	name := img.Name
 	res := &ImageResult{Name: name, Datastore: st.Name}
 	byPath := st.ID + ":iso/" + name + ",media=cdrom"
-	ref, err := c.findISO(st.ID, name)
+	var size int64
+	if auto {
+		size = img.Size
+	}
+	ref, err := c.findISO(st.ID, name, auto, size)
+	if _, other := err.(*errNotOwnISO); other {
+		return "", res, err
+	}
 	if err != errNoISO {
 		res.State = "listed"
 		if !auto {
@@ -1451,6 +1512,9 @@ func ostype(os string) string {
 		return "win764"
 	case has("windows", "xp"):
 		return "wxp"
+	case has("vista"):
+		// HCI has no type of that name: the one of the same Windows (6.0).
+		return "ws0864"
 	case has("windows"):
 		return "ws1964"
 	}

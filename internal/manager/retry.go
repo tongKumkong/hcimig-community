@@ -21,7 +21,7 @@ var defaultRetryBackoff = []time.Duration{time.Minute, 2 * time.Minute, 5 * time
 // Phrases of errors that are not the network's fault: they win over any
 // network phrase in the same message.
 var hardFailures = []string{
-	"handshake refused", "does not know the token", "wrong token", "bad token", "unknown job",
+	"handshake refused", "does not know the token", "wrong token", "bad token",
 	"write errors", "too small", "not enough", "is only", "no destination disk is large enough", "but the destination only has",
 	"finaliz", "adapting the guest", "no space", "permission denied", "access is denied", "mounted", "in use",
 	"protocol version", "speaks protocol", "unsupported block size", "no source disks", "none of the selected disks",
@@ -52,6 +52,13 @@ func networkFailure(errText string) bool {
 	l := strings.ToLower(errText)
 	if l == "" {
 		return false
+	}
+	if strings.Contains(l, "handshake refused: unknown job") {
+		// The new VM answers and has no orders for this job: it was
+		// restarted and the manager has not taken it back yet (up to 90
+		// seconds, maybeRestarted). The lab, 2026-12-15: the source called
+		// in that minute and the copy ended for good.
+		return true
 	}
 	if transfer.IsPausedLost(errText) {
 		// The connection was lost while the source's writes were paused,

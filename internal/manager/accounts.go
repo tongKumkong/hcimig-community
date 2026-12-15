@@ -30,7 +30,7 @@ const (
 type Scope struct {
 	Connections  []string `json:"connections"`
 	Destinations []string `json:"destinations"`
-	Tenants      []string `json:"tenants"` // "<scp connection>/<tenant id or name>", "<scp>/admin", "<scp>/*"
+	Tenants      []string `json:"tenants"` // "<scp connection>/<tenant id or exact name>", "<scp>/admin", "<scp>/*"
 	Waves        []string `json:"waves"`
 	AddSources   bool     `json:"add_sources,omitempty"`
 }
@@ -87,21 +87,109 @@ func (m *Manager) tenantIn(a *Account, t *Target) bool {
 	if t == nil || t.Pool == "" {
 		return false
 	}
+	return tenantKeyIn(a, t.SCP+"/"+t.Tenant+"/"+t.TenantName, m.tenantShared)
+}
+
+// scopeTenant: whether a scope entry's tenant part (ten) grants the tenant
+// with this id and name of an SCP: "*" every tenant; "admin", in any
+// letter case, the admin project only (no tenant, id ""), never a tenant
+// whose name is admin; anything else the tenant with exactly that id, or
+// with exactly that name, letter case included, when no other tenant of
+// that SCP has the name too (shared). A project is never reached through
+// a name that is like its own but not the same.
+func scopeTenant(ten, id, name string, shared bool) bool {
+	switch {
+	case ten == "*":
+		return true
+	case strings.EqualFold(ten, "admin"):
+		return id == ""
+	case id == "":
+		return false
+	}
+	return ten == id || (ten == name && !shared)
+}
+
+// tenantShared: more than one tenant of SCP conn, as last read, has this
+// exact name. Neither lock needed (the SCP cache has its own).
+func (m *Manager) tenantShared(conn, name string) bool {
+	inv := m.scpc.inventory(conn)
+	if inv == nil || name == "" {
+		return false
+	}
+	n := 0
+	for _, t := range inv.Tenants {
+		if t.Name == name {
+			n++
+		}
+	}
+	return n > 1
+}
+
+// tenantScopeHint says why an account's scope entries that look like they
+// name this tenant do not: an entry in another letter case, or a name
+// that more than one tenant has. "" when there is none. Said only to an
+// account about its own scope.
+func (m *Manager) tenantScopeHint(a *Account, conn, name string) string {
+	if a == nil || name == "" {
+		return ""
+	}
 	for _, s := range a.Scope.Tenants {
-		conn, ten, ok := strings.Cut(s, "/")
-		if !ok || (conn != "*" && !strings.EqualFold(conn, t.SCP)) {
+		c, ten, ok := strings.Cut(s, "/")
+		if !ok || (c != "*" && !strings.EqualFold(c, conn)) || strings.EqualFold(ten, "admin") {
 			continue
 		}
 		switch {
-		case ten == "*":
-			return true
-		case t.Tenant == "" && strings.EqualFold(ten, "admin"):
-			return true
-		case t.Tenant != "" && (ten == t.Tenant || strings.EqualFold(ten, t.TenantName)):
-			return true
+		case ten == name && m.tenantShared(conn, name):
+			return fmt.Sprintf(" (the entry %q of your account's scope names more than one SCP tenant: an admin writes the tenant's id into the scope instead)", s)
+		case ten != name && strings.EqualFold(ten, name):
+			return fmt.Sprintf(" (the entry %q of your account's scope is not this tenant's exact name, %q: tenant names in a scope are matched with their letter case. An admin writes the exact name or the tenant's id into the scope)", s, name)
 		}
 	}
-	return false
+	return ""
+}
+
+// scopeTenantsCheck refuses a scope entry for an SCP tenant, new against
+// the account's earlier entries, that the last-read list of that SCP's
+// tenants shows to be unclear: a name only another letter case matches, or
+// a name more than one tenant has. A name SCP has no tenant of in any case
+// is kept (the tenant may be made later), and so are entries the account
+// had already: they are judged where they are used. m.mu held.
+func (m *Manager) scopeTenantsCheck(had, entries []string) error {
+	old := map[string]bool{}
+	for _, s := range had {
+		old[s] = true
+	}
+	for _, s := range entries {
+		conn, ten, ok := strings.Cut(s, "/")
+		if old[s] || !ok || ten == "*" || strings.EqualFold(ten, "admin") {
+			continue
+		}
+		for _, cn := range sortedConnNames(m.Conns) {
+			if c := m.Conns[cn]; c.Kind != "scp" || (conn != "*" && !strings.EqualFold(conn, cn)) {
+				continue
+			}
+			inv := m.scpc.inventory(cn)
+			if inv == nil {
+				continue
+			}
+			if _, err := findTenant(inv, ten); err != nil {
+				if le, ok := err.(*tenantLookupError); ok && le.none {
+					continue
+				}
+				return fmt.Errorf("scope entry %q: SCP %s %v", s, cn, err)
+			}
+		}
+	}
+	return nil
+}
+
+func sortedConnNames(conns map[string]*Connection) []string {
+	var out []string
+	for n := range conns {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // connIn: a source connection in the scope, or one the account added. m.mu held.
@@ -123,6 +211,8 @@ type scopeKeys struct {
 	dest      string // the destination ("" while none is chosen)
 	scpTenant string // "<scp>/<tenant id>/<tenant name>" of an SCP target
 	wave      string
+	// shared: more than one tenant of that SCP has the name (tenantShared).
+	shared func(conn, name string) bool
 }
 
 // inScope is THE scope rule (round 10), for seeing as for acting:
@@ -154,7 +244,7 @@ func inScope(a *Account, k scopeKeys, owned func(string) bool) bool {
 	}
 	switch {
 	case k.scpTenant != "":
-		if !tenantKeyIn(a, k.scpTenant) {
+		if !tenantKeyIn(a, k.scpTenant, k.shared) {
 			return false
 		}
 	case k.dest != "":
@@ -182,28 +272,35 @@ func jobKeys(j *Job) scopeKeys {
 
 // seesJob: the scope rule for a job. m.mu held.
 func (m *Manager) seesJob(a *Account, j *Job) bool {
-	return inScope(a, jobKeys(j), func(c string) bool { cc := m.Conns[c]; return cc != nil && a != nil && cc.Account == a.Name })
+	k := jobKeys(j)
+	k.shared = m.tenantShared
+	return inScope(a, k, func(c string) bool { cc := m.Conns[c]; return cc != nil && a != nil && cc.Account == a.Name })
 }
 
 // seesRow: the scope rule for a row of /api/machines (built with the job's
 // scope keys). m.mu not needed.
-func seesRow(a *Account, r *machineRow, owned map[string]bool) bool {
-	return inScope(a, scopeKeys{owner: r.owner, conn: r.Connection, dest: r.Destination, scpTenant: r.scpTenant, wave: r.Wave},
+func seesRow(a *Account, r *machineRow, owned map[string]bool, shared func(conn, name string) bool) bool {
+	return inScope(a, scopeKeys{owner: r.owner, conn: r.Connection, dest: r.Destination, scpTenant: r.scpTenant, wave: r.Wave, shared: shared},
 		func(c string) bool { return owned[c] })
 }
 
-// tenantKeyIn: "<scp>/<tenant id>/<tenant name>" against the scope.
-func tenantKeyIn(a *Account, key string) bool {
+// tenantKeyIn: "<scp>/<tenant id>/<tenant name>" against the scope
+// (scopeTenant). shared may be nil: no name is then taken as shared.
+func tenantKeyIn(a *Account, key string, shared func(conn, name string) bool) bool {
 	p := strings.SplitN(key, "/", 3)
 	if len(p) != 3 {
 		return false
+	}
+	isShared := false
+	if shared != nil && p[1] != "" {
+		isShared = shared(p[0], p[2])
 	}
 	for _, s := range a.Scope.Tenants {
 		conn, ten, ok := strings.Cut(s, "/")
 		if !ok || (conn != "*" && !strings.EqualFold(conn, p[0])) {
 			continue
 		}
-		if ten == "*" || (p[1] == "" && strings.EqualFold(ten, "admin")) || (p[1] != "" && (ten == p[1] || strings.EqualFold(ten, p[2]))) {
+		if scopeTenant(ten, p[1], p[2], isShared) {
 			return true
 		}
 	}
@@ -225,7 +322,7 @@ func (m *Manager) scopedSet(set *machineSet, a *Account) *machineSet {
 	m.mu.Unlock()
 	out := &machineSet{gen: set.gen, at: set.at, build: set.build}
 	for _, r := range set.rows {
-		if seesRow(a, r, owned) {
+		if seesRow(a, r, owned, m.tenantShared) {
 			out.rows = append(out.rows, r)
 		}
 	}
@@ -234,7 +331,14 @@ func (m *Manager) scopedSet(set *machineSet, a *Account) *machineSet {
 
 // mayUse: an account may create this job (its source, where it goes, its
 // wave). A refusal is a scopeErr: the API answers it 403. m.mu held.
+//
+// The account must still be the active one of its name: work started in
+// the background (a batch, an operation) keeps the account it was started
+// with, and makes nothing more once that account is disabled or removed.
 func (m *Manager) mayUse(a *Account, j *Job, src *Node) error {
+	if a != nil && (m.Accounts[a.Name] != a || a.Disabled) {
+		return scopeErr{fmt.Errorf("your account %s is no longer active", a.Name)}
+	}
 	if err := m.mayUseWhy(a, j, src); err != nil {
 		return scopeErr{err}
 	}
@@ -263,7 +367,8 @@ func (m *Manager) mayUseWhy(a *Account, j *Job, src *Node) error {
 	}
 	if j.Target != nil && j.Target.Pool != "" {
 		if !m.tenantIn(a, j.Target) {
-			return fmt.Errorf("your account %s may not migrate into SCP tenant %s", a.Name, orText(j.Target.TenantName, "admin"))
+			return fmt.Errorf("your account %s may not migrate into SCP tenant %s%s", a.Name, orText(j.Target.TenantName, "admin"),
+				m.tenantScopeHint(a, j.Target.SCP, j.Target.TenantName))
 		}
 	} else if !listHas(a.Scope.Destinations, j.Destination) {
 		return fmt.Errorf("your account %s may not migrate to destination %s", a.Name, j.Destination)
@@ -334,6 +439,13 @@ func (m *Manager) allowed(ri *reqInfo, r *http.Request) error {
 	}
 	p, get := r.URL.Path, r.Method == http.MethodGet
 	no := fmt.Errorf("your account %s (%s) may not %s %s", a.Name, a.Role, r.Method, p)
+	if strings.HasSuffix(p, "/") || strings.Contains(p, "//") {
+		// The handlers drop a slash at the end and read empty parts away,
+		// so such a path can name something other than what this policy
+		// decides on (a wave itself instead of one of its actions). One
+		// spelling only for named accounts: the path without them.
+		return fmt.Errorf("your account %s (%s) may not %s %s: write the path without a slash at its end and without empty parts", a.Name, a.Role, r.Method, p)
+	}
 	switch {
 	case get && (p == "/api/machines" || p == "/api/summary" || p == "/api/me" || p == "/api/waves" || p == "/api/connections" || p == "/api/capabilities" || p == "/api/plans"):
 		return nil // /api/plans: the lists the account imported (plan.go)
@@ -383,16 +495,15 @@ func (m *Manager) allowed(ri *reqInfo, r *http.Request) error {
 		return m.jobVisible(a, strings.SplitN(strings.TrimPrefix(p, "/api/jobs/"), "/", 2)[0])
 	case strings.HasPrefix(p, "/api/waves/") && strings.Count(strings.TrimPrefix(p, "/api/waves/"), "/") == 1:
 		wp := strings.SplitN(strings.TrimPrefix(p, "/api/waves/"), "/", 2)
-		w := wp[0]
-		if listHas(a.Scope.Waves, w) && wp[1] == "rename" {
-			// A new name is a change of the wave itself, as its settings
-			// are: an admin decides that.
+		if !listHas(a.Scope.Waves, wp[0]) {
+			return errNotFound
+		}
+		if r.Method != http.MethodPost || !listHas(waveActions, wp[1]) {
+			// Only the wave's actions. A new name, the settings and the
+			// removal are changes of the wave itself: an admin decides those.
 			return no
 		}
-		if listHas(a.Scope.Waves, w) {
-			return nil
-		}
-		return errNotFound
+		return nil
 	case p == "/api/connections" && r.Method == http.MethodPost && a.Scope.AddSources:
 		return nil
 	}
@@ -706,12 +817,22 @@ func (m *Manager) hAccounts(w http.ResponseWriter, r *http.Request) {
 			fail(w, 409, fmt.Errorf("there is already an account called %q", a.Name))
 			return
 		}
+		if err := m.scopeTenantsCheck(nil, a.Scope.Tenants); err != nil {
+			m.mu.Unlock()
+			fail(w, 400, err)
+			return
+		}
 		if m.Accounts == nil {
 			m.Accounts = map[string]*Account{}
 		}
+		// What still names this account was left by an earlier account of
+		// the same name (removed, possibly under an older release): the new
+		// one does not take it over.
+		m.releaseAccount(a.Name)
 		m.Accounts[a.Name] = a
 		m.save()
 		m.mu.Unlock()
+		m.releaseAccountWork(a.Name, true)
 		m.audit(r, "account.create", a.Name, trace.F{"role": a.Role, "scope": a.Scope})
 		writeJSON(w, 200, viewOf(a))
 	case name != "" && r.Method == http.MethodPut:
@@ -734,6 +855,13 @@ func (m *Manager) hAccounts(w http.ResponseWriter, r *http.Request) {
 			fail(w, 404, errors.New("no such account"))
 			return
 		}
+		if in.Scope != nil {
+			if err := m.scopeTenantsCheck(a.Scope.Tenants, in.Scope.Tenants); err != nil {
+				m.mu.Unlock()
+				fail(w, 400, err)
+				return
+			}
+		}
 		if in.Role != "" {
 			if in.Role != RoleAdmin && in.Role != RoleOperator && in.Role != RoleReadOnly {
 				m.mu.Unlock()
@@ -754,9 +882,19 @@ func (m *Manager) hAccounts(w http.ResponseWriter, r *http.Request) {
 		if a.Disabled || h != nil {
 			m.endAccountSessions(a.Name)
 		}
+		// A disabled or read-only account adds no machines: its install
+		// codes and its running batches end (enabled again, it is shown a
+		// new install code).
+		stop := a.Disabled || a.Role == RoleReadOnly
+		if stop {
+			m.endAccountCodes(a.Name)
+		}
 		m.save()
 		v := viewOf(a)
 		m.mu.Unlock()
+		if stop {
+			m.releaseAccountWork(name, false)
+		}
 		m.audit(r, "account.change", name, trace.F{"role": v.Role, "scope": v.Scope, "disabled": v.Disabled, "password": h != nil})
 		writeJSON(w, 200, v)
 	case strings.HasSuffix(name, "/signout") && r.Method == http.MethodPost:
@@ -786,8 +924,10 @@ func (m *Manager) hAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 		delete(m.Accounts, name)
 		m.endAccountSessions(name)
+		m.releaseAccount(name)
 		m.save()
 		m.mu.Unlock()
+		m.releaseAccountWork(name, true)
 		m.audit(r, "account.remove", name, nil)
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	case name == "":
@@ -810,6 +950,106 @@ func (m *Manager) endAccountSessions(name string) {
 	}
 }
 
+// removedOwner is what records made by a removed account name as their
+// owner: the name with " (removed)" after it. An account name has no
+// spaces, so no account, not even a new one of the same name, owns them;
+// an admin still sees them, and who made them.
+func removedOwner(name string) string { return name + " (removed)" }
+
+// endAccountCodes makes the install and source-image codes an account
+// made unusable, and forgets the ones shown to it. m.mu held.
+func (m *Manager) endAccountCodes(name string) {
+	for _, c := range m.Codes {
+		if c.Account == name && !c.Revoked {
+			c.Revoked = true
+			m.tr.Event(trace.Info, "wan.code", "join code "+c.ID+" revoked: the account "+name+" that made it may no longer add machines", trace.F{"code_id": c.ID, "for": c.For, "account": name})
+		}
+	}
+	for k := range m.installCodes {
+		if strings.HasPrefix(k, name+"|") {
+			delete(m.installCodes, k)
+		}
+	}
+}
+
+// releaseAccount: the connections, machines, jobs and application groups
+// an account name owns are marked as made by a removed account, and its
+// codes end. Called when the account is removed, and before a new account
+// takes the name (for what an older release left). m.mu held.
+func (m *Manager) releaseAccount(name string) {
+	gone := removedOwner(name)
+	m.endAccountCodes(name)
+	for _, c := range m.Conns {
+		if c.Account == name {
+			c.Account = gone
+		}
+	}
+	for _, n := range m.Nodes {
+		if n.Account == name {
+			n.Account = gone
+		}
+	}
+	for _, j := range m.Jobs {
+		if j.Account == name {
+			j.Account = gone
+		}
+	}
+	for _, g := range m.AppGroups {
+		if g.Account == name {
+			g.Account = gone
+		}
+	}
+}
+
+// releaseAccountWork ends an account's running batches; gone (the account
+// was removed, or a new one takes the name): its batches, imported lists
+// and operations are marked as made by a removed account as well. m.mu not
+// held (the batches, lists and operations have locks of their own).
+func (m *Manager) releaseAccountWork(name string, gone bool) {
+	owner := removedOwner(name)
+	m.bt.mu.Lock()
+	for _, b := range m.bt.byID {
+		if b.Account != name {
+			continue
+		}
+		if b.State == "running" && b.cancel != nil {
+			select {
+			case <-b.cancel:
+			default:
+				close(b.cancel)
+			}
+		}
+		if gone {
+			b.Account = owner
+		}
+	}
+	m.bt.mu.Unlock()
+	if !gone {
+		return
+	}
+	m.ops.mu.Lock()
+	for _, o := range m.ops.byID {
+		if o.Account == name {
+			o.Account = owner
+		}
+	}
+	m.ops.mu.Unlock()
+	m.plans.mu.Lock()
+	m.planLoad()
+	changed := false
+	for _, p := range m.plans.lists {
+		if p.Account == name {
+			p.Account, changed = owner, true
+		}
+	}
+	if changed {
+		if err := m.planSaveIndex(); err != nil {
+			m.tr.Event(trace.Warn, "api", "the lists of machines could not be saved after account "+name+" was removed: "+err.Error(), nil)
+		}
+	}
+	m.plans.mu.Unlock()
+}
+
 // acctOf: the named account of a request (nil: break-glass admin).
 func acctOf(r *http.Request) *Account {
 	if ri := reqOf(r); ri != nil {
@@ -826,19 +1066,37 @@ func actorAccount(r *http.Request) string {
 	return ""
 }
 
-// batchFilter: which batches an account sees (it started them, or may see
-// their connection). Built before bt.mu is taken (m.mu is not held with it).
+// batchFilter: which batches an account sees: those it started, and those
+// inside its scope by the scope rule (inScope) as a machine of the batch
+// would be: its connection, its destination or SCP tenant, its wave. A
+// batch whose machines' place is decided per VM (mapping rules, a list)
+// says nothing for the whole batch: only its starter and admins see it.
+// Built before bt.mu is taken (m.mu is not held with it).
 func (m *Manager) batchFilter(a *Account) func(*Batch) bool {
 	if a == nil || a.Role == RoleAdmin {
 		return func(*Batch) bool { return true }
 	}
 	m.mu.Lock()
-	conns := map[string]bool{}
-	for n := range m.Conns {
-		conns[n] = m.connIn(a, n)
+	owned := map[string]bool{}
+	for n, c := range m.Conns {
+		owned[n] = c.Account == a.Name
 	}
 	m.mu.Unlock()
-	return func(b *Batch) bool { return b.Account == a.Name || conns[b.Connection] }
+	return func(b *Batch) bool {
+		if b.Account == a.Name {
+			return true
+		}
+		k := scopeKeys{owner: b.Account, conn: b.Connection, dest: b.setup.Destination, wave: b.Wave, shared: m.tenantShared}
+		if t := b.setup.Target; t != nil && t.Pool != "" {
+			k.scpTenant = t.SCP + "/" + t.Tenant + "/" + t.TenantName
+		} else if t != nil && t.Destination != "" {
+			k.dest = t.Destination
+		}
+		if k.conn == "" || k.dest == "" && k.scpTenant == "" {
+			return false
+		}
+		return inScope(a, k, func(c string) bool { return owned[c] })
+	}
 }
 
 func accountName(a *Account) string {

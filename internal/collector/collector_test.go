@@ -26,7 +26,10 @@ func (p *fakeProc) Stop() {
 	p.once.Do(func() {
 		close(p.stopped)
 		if !p.hold {
-			p.exit <- errors.New("signal: interrupt")
+			select {
+			case p.exit <- errors.New("signal: interrupt"):
+			default: // it had ended by itself already
+			}
 		}
 	})
 }

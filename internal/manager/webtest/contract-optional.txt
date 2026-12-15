@@ -8,4 +8,3 @@ GET /api/auth → token_only
 # Where to get help with hcimig (community-supported): a sentence or address
 # the manager may supply later; the console shows nothing while it is absent.
 GET /api/auth → help
-GET /api/state → help

@@ -34,7 +34,7 @@ func (m *Manager) noteClock(id, secret string, off time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n := m.Nodes[id]
-	if n == nil || !eq(secret, n.Secret) {
+	if n == nil || !m.secretOK(n, secret) {
 		return
 	}
 	now := time.Now()

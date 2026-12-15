@@ -135,3 +135,14 @@ func TestToolsWatchAfterCutover(t *testing.T) {
 		t.Fatalf("scheduler round: %q", j.Tools)
 	}
 }
+
+// Vista and Server 2008 need one restart after the tools; nobody else is
+// asked for one.
+func TestToolsNeedRestart(t *testing.T) {
+	for name, want := range map[string]bool{"Windows Server (R) 2008 Standard": true, "Windows Vista Business": true,
+		"Windows Server 2008 R2 Standard": false, "Windows Server 2012 R2 Standard": false, "Windows 7 Professional": false, "SUSE Linux Enterprise Server 12": false, "": false} {
+		if toolsNeedRestart(name) != want {
+			t.Errorf("%q: %v", name, !want)
+		}
+	}
+}

@@ -61,7 +61,7 @@ func (f *linkFix) notes() (s string) {
 // that it retries is named at once, and holds the group after the group's
 // hold time without waiting for the copy to give up.
 func TestGroupCopyBeforeRetryNamedAndHeld(t *testing.T) {
-	f := newLinkFix(t, 150*time.Millisecond)
+	f := newLinkFix(t, time.Second)
 	if got := f.phase("shop"); got != "copies-before" {
 		t.Fatalf("before any word: %s", got)
 	}
@@ -77,7 +77,7 @@ func TestGroupCopyBeforeRetryNamedAndHeld(t *testing.T) {
 	if n := f.notes(); !strings.Contains(n, "attempt 2 of 20") {
 		t.Fatalf("the attempt is not followed: %q", n)
 	}
-	time.Sleep(170 * time.Millisecond)
+	time.Sleep(1100 * time.Millisecond)
 	f.tick()
 	if got := f.phase("shop"); got != "copies-before held:copy-stuck" {
 		t.Fatalf("after the hold time with no progress: %s", got)
@@ -109,7 +109,7 @@ func TestGroupCopyBeforeRetryNamedAndHeld(t *testing.T) {
 	if n := f.notes(); strings.Contains(n, "cannot reach") {
 		t.Fatalf("still named after it reconnected: %q", n)
 	}
-	time.Sleep(170 * time.Millisecond)
+	time.Sleep(1100 * time.Millisecond)
 	f.tick()
 	if got := f.phase("shop"); got != "copies-before" {
 		t.Fatalf("held although it got through again: %s", got)

@@ -21,6 +21,7 @@ type trackDisk struct {
 	written map[string][]Extent // since token -> areas
 	fail    bool
 	asked   []string
+	_       [0]atomic.Int64 // align32
 	reads   int64
 	mu      sync.Mutex
 	offs    []int64

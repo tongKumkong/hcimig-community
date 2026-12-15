@@ -392,7 +392,7 @@ state เก็บอยู่บนดิสก์ข้อมูล (data disk
 |---|---|
 | `connections` | connection ต้นทางที่บัญชีนี้เห็นและเพิ่ม VM ได้ |
 | `destinations` | ปลายทางที่เครื่องของบัญชีนี้ไปได้ |
-| `tenants` | tenant ของ SCP เขียนเป็น `"<scp connection>/<tenant id หรือชื่อ>"`; `"scp-one/admin"` คือกรณีไม่มี tenant; `"scp-one/*"` คือทุก tenant ของ SCP นั้น job ที่ไป SCP ได้รับอนุญาตตาม tenant (ไม่ต้องใส่ปลายทาง HCI ด้วย) |
+| `tenants` | tenant ของ SCP เขียนเป็น `"<scp connection>/<tenant id หรือชื่อที่ตรงพอดี>"`: ชื่อต้องตรงกับที่ SCP แสดง รวมทั้งตัวพิมพ์เล็กพิมพ์ใหญ่ (ชื่อที่หลาย tenant ใช้ร่วมกันไม่ให้สิทธิ์ tenant ใดเลย: ให้เขียน id); `"scp-one/admin"` คือกรณีไม่มี tenant และไม่ใช่ tenant ที่ชื่อ Admin; `"scp-one/*"` คือทุก tenant ของ SCP นั้น job ที่ไป SCP ได้รับอนุญาตตาม tenant (ไม่ต้องใส่ปลายทาง HCI ด้วย) |
 | `waves` | wave ที่เห็น เพิ่มเครื่อง และสั่งงานได้ |
 | `add_sources` | เพิ่ม connection ต้นทางของตัวเองได้ และ connection นั้นจะอยู่ใน scope ต่อไป |
 
@@ -404,7 +404,11 @@ state เก็บอยู่บนดิสก์ข้อมูล (data disk
 
 **operator** สร้าง job และ batch จากต้นทางใน scope ไปปลายทางหรือ tenant ใน scope ได้ สั่งงานกับเครื่องที่เห็นได้
 สั่งงาน wave ใน scope ได้ และใช้ dry run ของ mapping ได้ ส่วน Settings, ปลายทาง, mapping rules, การสร้าง
-wave, connection อื่น, บัญชี, backup และ restore เป็นของ admin เท่านั้น
+wave, connection อื่น, บัญชี, backup และ restore เป็นของ admin เท่านั้น ใน wave ที่มีเครื่องนอก scope ของ operator
+อยู่ด้วย operator จะเห็นและนับเฉพาะเครื่องของตัวเอง ปลด hold ของ wave นั้นไม่ได้ (admin เป็นคนปลด) และวางแผน cutover
+ของ application group ที่มีเครื่องนอก scope ไม่ได้ เครื่องที่ operator เพิ่มผ่านรายการเครื่องหรือ mapping rule จะเข้า
+application group ได้เฉพาะ group ที่ operator ใช้ได้ ไม่เช่นนั้นจะถูกเพิ่มโดยไม่เข้า group และบันทึกของเครื่องบอกเหตุผล
+`key` ของ batch เป็นของบัญชีที่ส่งมา
 
 ตัวอย่าง: ทีมที่ย้าย cluster การเงินของ site เหนือเข้า tenant เดียว
 
@@ -422,6 +426,11 @@ wave, connection อื่น, บัญชี, backup และ restore เป�
 - ผู้ใช้เปลี่ยนรหัสของตัวเองได้ใน console admin สั่งจบทุก session ของบัญชีหนึ่งได้
   (`POST /api/accounts/{name}/signout`) หน้า *Accounts* บอกว่าบัญชีมี session เปิดอยู่กี่ session และมีปุ่ม
   **Sign out ทุกที่** บัญชีและรหัสผ่านยังคงเดิม
+- **การปิดใช้บัญชี เปลี่ยนเป็น read-only หรือลบบัญชี** จะยกเลิกคำสั่งติดตั้งที่บัญชีนั้นสร้างด้วย (เครื่องที่เพิ่มไปแล้วยังทำงาน
+  ต่อ) ยกเลิก batch ที่กำลังรัน และหยุดงานหลายเครื่องที่กำลังรัน เมื่อเปิดใช้อีกครั้งจะได้คำสั่งติดตั้งใหม่
+- connection, เครื่อง, job, batch, group และรายการเครื่อง **ของบัญชีที่ถูกลบ** ยังอยู่ โดยถูกทำเครื่องหมายเป็น
+  `<name> (removed)` ("set up by op-finance (removed)") admin ยังเห็น บัญชีใหม่ที่ได้ชื่อเดิมจะเริ่มว่างเปล่าและไม่ได้
+  อะไรของบัญชีเดิมไป
 
 ถ้า operator ทำสิ่งที่ไม่มีสิทธิ์ จะได้ `403` พร้อมประโยคแบบ "your account op-finance (operator) may not ..."
 ตามด้วยสิ่งที่พยายามทำ ประโยคอื่นที่อาจเจอ:
@@ -432,7 +441,12 @@ wave, connection อื่น, บัญชี, backup และ restore เป�
 | "your account op-finance may not add machines of vc-south" | connection นั้นไม่อยู่ใน scope |
 | "your account op-finance may not migrate to destination hci-b" | ปลายทางนั้นไม่อยู่ใน scope |
 | "your account op-finance may not migrate into SCP tenant tenant-two" | tenant นั้นไม่อยู่ใน scope |
+| "your account op-finance may not migrate into SCP tenant tenant-one (the entry "scp-one/TENANT-ONE" of your account's scope is not this tenant's exact name, "tenant-one": …)" | scope เขียนชื่อ tenant ด้วยตัวพิมพ์เล็กใหญ่ต่างไป ให้ admin เขียนชื่อที่ตรงพอดีหรือ id ของ tenant ใน scope ถ้าเป็น "names more than one SCP tenant" แปลว่ามีหลาย tenant ใช้ชื่อนั้น scope ต้องใช้ id |
 | "your account op-finance may not use wave w-payroll" | wave นั้นไม่อยู่ใน scope |
+| "your account op-finance may not migrate into that SCP resource pool and tenant: it is not in your account's scope" | target ของ SCP (ที่ระบุมา หรือที่ rule, wave หรือค่าเริ่มต้นเลือก) อยู่นอก tenant ของบัญชี ประโยคเดียวกันไม่ว่าที่นั่นจะมีอะไร |
+| "wave w-finance has machines outside the scope of your account op-finance: an admin releases its hold" | wave นั้นมีเครื่องที่บัญชีนี้มองไม่เห็นอยู่ด้วย |
+| "the name "vc-old" is still used by machines of a removed connection: choose another name (an admin can add that connection again under it)" | ชื่อนั้นเคยเป็นของ connection ที่ admin ลบไป เครื่องของมันจะติดมาด้วย |
+| "your account op-finance is no longer active" | งานที่บัญชีเริ่มไว้ (batch) หลังบัญชีถูกปิดใช้หรือถูกลบ |
 
 ---
 
@@ -885,6 +899,13 @@ hcimig ctl batch vc-north --folder Finance --pool Pool-A --tenant tenant-one --v
 ของ edge ใส่เป็น `edge / port group` การใส่ `=address` ต่อท้ายชื่อคือกำหนด address คงที่ให้ card บน
 VPC subnet ฟอร์มตั้งค่าในคอนโซลยังไม่มีช่องนี้ (ทำได้ผ่าน command line และ API เท่านั้น)
 
+**address ภายในระบบ** Windows ที่ใช้ address แบบ fixed จะได้ address ที่เลือกไว้ตรงนี้ตอนเปิดเครื่องครั้งแรก
+พร้อม mask และ gateway ของ subnet และ DNS server ของต้นทาง ถ้าไม่ได้เลือก address ไว้ จะได้ address เดิมของต้นทางคืนเมื่ออยู่ใน
+subnet นั้น ไม่เช่นนั้นจะใช้ DHCP และรับ address จาก subnet ส่วน Linux ที่ใช้ DHCP จะรับ address จาก subnet และ Linux
+ที่กำหนด address แบบ fixed ไว้ในไฟล์ของตัวเอง hcimig ไม่แก้ไฟล์เหล่านั้น guest tools ของ Sangfor จะตั้ง address ของ subnet ให้
+หลังติดตั้งเสร็จ ไม่กี่นาทีหลังเปิดเครื่องครั้งแรก (เห็นจริงบน CentOS 7 และ Windows 7) ถ้าปิดการติดตั้ง tools ไว้ hcimig จะเตือน
+และต้องตั้ง address เองที่ console ของ VM ใหม่
+
 ต้องใส่ `--storage-class` เฉพาะเมื่อ tenant มี quota มากกว่าหนึ่ง storage class ใน pool นั้น
 
 ### 7.3 Quota
@@ -894,6 +915,10 @@ VPC subnet ฟอร์มตั้งค่าในคอนโซลยัง
 
 ก่อนเริ่ม wave ใหญ่เข้า tenant ให้รัน dry run (หัวข้อ 5.4) แล้วดู `totals[].quota` ตัวเลือก tenant ใน console
 ก็แสดง quota ที่เหลือต่อ pool ถ้า manager เพิ่งอ่านมาในช่วง 10 นาที
+
+quota ของ image ส่วนตัวของ tenant (ใน SCP ชื่อ *Private Image Repository*) ไม่ถูกใช้โดยการ migrate เพราะ manager
+อัปโหลด boot image ไว้ใน admin project จะนับก็ต่อเมื่อมีคนอัปโหลด ISO ของ hcimig เข้า tenant เอง เช่นเพื่อรัน manager
+ใน tenant นั้น: ประมาณ 210 MB ต่อหนึ่งเวอร์ชัน จึงควรลบเวอร์ชันเก่าที่ไม่มี VM ใดใช้แล้ว
 
 ### 7.4 การตรวจก่อนเริ่มคัดลอก
 
@@ -913,6 +938,8 @@ VPC subnet ฟอร์มตั้งค่าในคอนโซลยัง
 | "tenant tenant-one has quota for 2 storage classes in pool Pool-A: say which one the disks go on (storage_class): ..." | มีหลาย storage class | ใส่ `--storage-class` รายการบอกว่าแต่ละ class เหลือเท่าไร |
 | "tenant tenant-one has no quota for storage class "Gold" in pool Pool-A: choose one of ..." | class นั้นไม่อยู่ใน quota ของ tenant | เลือกจากรายการ |
 | "SCP scp-one has no resource pool "az-9"" / "SCP scp-one has no tenant "tenant-x"" | id หรือชื่อผิด | ตรวจจากตัวเลือกใน console |
+| "SCP scp-one has no tenant named exactly "TENANT-ONE" (tenant names are matched with their letter case; SCP has "tenant-one"): write the name as SCP shows it, or the tenant's id" | ชื่อ tenant ต่างกันที่ตัวพิมพ์เล็กใหญ่ | เขียนตามที่ SCP แสดง หรือใช้ id (ตัวเลือกใน console ส่ง id ให้อยู่แล้ว) |
+| "SCP scp-one has 2 tenants named "finance" (ids ...): name the tenant by its id" | หลาย tenant ใช้ชื่อเดียวกัน | ใช้ id ของ tenant |
 | "resource pool Pool-A is HCI 192.0.2.11, which has 2 destinations (hci-a, hci-a2): say which one (destination)" | HCI ของ pool มีหลายปลายทาง | ระบุ `destination` |
 | "destination hci-b does not make VMs on HCI 192.0.2.11, the cluster of resource pool Pool-A (that HCI's: hci-a)" | ปลายทางกับ pool ไม่ตรงกัน | ใช้ปลายทางของ HCI ของ pool นั้น |
 | "there are 2 SCP connections (scp-one, scp-two): say which one (scp)" | ไม่รู้ว่า SCP ตัวไหน | ใส่ `--scp` |
@@ -941,7 +968,7 @@ SCP เก็บ VM ที่ลบไว้ใน recycle bin จนกว่�
 | Sign in to SCP | การเชื่อมต่อ SCP และ key | "sign in to scp-one again ...": ใช้ เปลี่ยนการเข้าสู่ระบบ บน card ของ SCP |
 | Datastore in the resource pool | datastore ที่ปลายทางระบุ หรือ virtual datastore ที่ว่างมากที่สุด | "the resource pool has no datastore "gold-1" (it has: ...)": เปลี่ยนการตั้งค่าปลายทาง |
 | Network of the new VMs while they copy | เครือข่ายแต่ละตัวที่ปลายทางระบุ ในบรรดา classic network และ edge port group ของ admin project ใน pool | "the admin project has no classic network or edge port group "copy-net" in this resource pool (it has: ...)": เปลี่ยนการตั้งค่า |
-| Boot image in SCP | boot image ของ hcimig อยู่ใน SCP สำหรับ pool นี้หรือยัง ถ้ายัง จะอัปโหลดพร้อม VM ใหม่เครื่องแรก | เป็นคำเตือน ไม่ block: "SCP did not list its images ..." (บัญชีต้องมีสิทธิ์ดูและอัปโหลด image) |
+| Boot image in SCP | boot image ของ hcimig อยู่ใน SCP สำหรับ pool นี้หรือยัง ถ้ายัง จะอัปโหลดพร้อม VM ใหม่เครื่องแรก ใช้เฉพาะ image ที่ manager อัปโหลดเอง (อยู่ใน admin project มีคำอธิบายของ manager และขนาดเท่า boot image) image ชื่อเดียวกันที่คนอื่นสร้างจะไม่ถูกแตะ และระบุไว้ในบรรทัดนี้ ("SCP has 1 image(s) named ... of another owner or not made by this manager, left alone: no new VM starts from them (...)") | เป็นคำเตือน ไม่ block: "SCP did not list its images ..." (บัญชีต้องมีสิทธิ์ดูและอัปโหลด image) |
 | Boot image in SCP (image ที่คุณระบุ) | ISO image ที่ปลายทางระบุมีอยู่ใน SCP พร้อมใช้ และอยู่ใน pool นี้ | block เพราะจะไม่มีการอัปโหลดแทน: "SCP has no image "..."": อัปโหลด boot ISO ใน SCP หรือให้ manager อัปโหลดเอง |
 | Storage policy of the new VMs' disks | เฉพาะเมื่อปลายทางระบุ: datastore มี policy นั้น | "datastore ... has no storage policy "..." (it has: ...)": เปลี่ยนการตั้งค่า |
 
@@ -968,7 +995,9 @@ check the CD/DVD configuration of the VM and try again."; 6.11.3: "The image fil
 
 แต่ละขั้นตอนอยู่ใน log ของ job ตามชื่อ:
 
-1. `scp.find`: หา VM ใหม่ใน pool ด้วยชื่อที่ตรงพอดี และยืนยันด้วย MAC address ถามซ้ำจนกว่า SCP จะเห็น
+1. `scp.find`: หา VM ใหม่ใน pool ด้วยชื่อที่ตรงพอดี และยืนยันด้วย MAC address เฉพาะใน admin project
+   (ที่ VM ที่สร้างบน HCI จะปรากฏ) หรือใน tenant ปลายทาง VM ชื่อเดียวกันใน project อื่นจะไม่ถูกแตะ
+   การส่งมอบซ้ำใช้ VM ที่พบครั้งแรกตาม id ของ SCP ถามซ้ำจนกว่า SCP จะเห็น
    (ครั้งแรกรอ 3 นาที ต่อไปปรับตามเวลาที่ SCP เคยใช้)
 2. `scp.allocate` (เฉพาะเมื่อมี tenant): ประมาณ 45 วินาที SCP จะถอดการ์ดออก ซึ่งเป็นเรื่องปกติ
 3. `scp.place`: แก้ครั้งเดียวสำหรับ group และการ์ด MAC และค่าอื่นของการ์ดคงเดิม เปลี่ยนแค่เครือข่าย
@@ -1000,6 +1029,7 @@ source was not touched: hand over again, or start it under the admin project (St
 | "SCP has no VM named "fin-db01-hci" in pool Pool-A: check that the VM exists on the HCI cluster of this pool and that SCP has picked it up (it can take a few minutes after the VM is made)" | SCP ยังไม่เห็น VM | รอสักครู่ แล้ว Hand over again |
 | "SCP has 2 VMs named "fin-db01-hci" in pool Pool-A that match (ids ...): rename the extra ones in HCI or SCP so the VM to hand over is unique, then try again" | ชื่อซ้ำ | เปลี่ยนชื่อ VM อีกตัว แล้ว Hand over again |
 | "SCP has a VM named "fin-db01-hci" in pool Pool-A, but none of its network cards (...) has the MAC address of the migrated VM (...): it may be another VM with the same name" | เป็น VM อื่นที่ชื่อเหมือนกัน | หาแล้วเปลี่ยนชื่อ |
+| "SCP lists a VM named "fin-db01-hci" in pool Pool-A with the new VM's MAC address only in another project (...), neither the admin project, where a VM made on HCI appears, nor the target tenant: it is not taken as the new VM and nothing is handed over ..." | VM ใน project อื่นมีชื่อและ MAC address ของ VM ใหม่ และ SCP ยังไม่แสดง VM ใหม่ตัวจริงภายในเวลาที่รอ | ดูใน SCP ว่าใครสร้าง VM นั้น ถ้า VM ใหม่ยังไม่ขึ้น ให้ Hand over again ภายหลัง |
 | "SCP task ... still running after ...: it may still finish; look it up in SCP's operation log" | SCP ช้า | ดู operation log ของ SCP สั่ง Hand over again ได้อย่างปลอดภัย |
 | "SCP task ... failed without saying why: look it up in SCP's operation log" | SCP ล้มเหลว | อ่าน log ของ SCP แก้ แล้ว Hand over again |
 | "the manager restarted during the hand-over" | manager restart ระหว่างส่งมอบ | Hand over again |
@@ -1329,6 +1359,9 @@ the network") และหน้าของเครื่องบอกเห
 cutover เดินต่อ มีเครื่องตอบ: **VM ใหม่ยังไม่ถูกสลับไปใช้ดิสก์ของตัวเองและยังไม่ถูกเปิด** ต้นทางไม่ถูกแตะ และเครื่องจะอยู่ใน
 กลุ่ม Problems ("Not started: the source's address is in use") หน้าของเครื่องบอกที่อยู่และ MAC address ที่ตอบ และบอกว่า
 เป็นต้นทางเองหรือเครื่องอื่น
+
+คำตอบสองแบบไม่หยุดอะไร และบันทึกบอกเหตุผล: ที่อยู่ที่ต้นทางได้จาก DHCP ซึ่ง VM ใหม่จะไม่ถือไว้ และสำหรับ VM ใหม่ใน tenant ของ SCP
+ที่อยู่ที่อยู่นอก subnet ของ tenant (การตรวจทำบนเครือข่ายที่ใช้คัดลอก ไม่ใช่บน subnet ของ tenant)
 
 นี่คือสิ่งที่เกิดขึ้นกับตัวเลือกเริ่มต้น "ปล่อยไว้ตามเดิม" เมื่อต้นทางและ VM ใหม่อยู่บนเครือข่ายเดียวกัน: cutover จบโดยรอคุณ
 แทนที่จะเปิดเครื่องที่สองด้วยที่อยู่เดียวกัน เมื่อเลือก "ปิดเครื่องต้นทาง" หรือ "ตัดออกจากเครือข่าย" คำตอบจากต้นทางเองเป็นไป
@@ -1879,6 +1912,7 @@ CSV สำหรับ spreadsheet มีผลตัดสินเดียว
    connection ใหม่ ระหว่างนั้นเครื่องจะแสดง "The connection <name> needs its sign-in"
 5. collector อัปเดตตัวเอง (9.2)
 6. VM ใหม่ที่ยังรัน boot image รุ่นเก่า: ดู 9.3
+7. ครั้งเดียวหลังอัปเกรดเป็น release นี้: หัวข้อ 9.6
 
 ครั้งแรกที่เปิด release ที่เก็บ state แบบ job ละไฟล์ manager จะแปลง `state.json` เดิมครั้งเดียว (ที่ 20,000 เครื่อง
 ช้ากว่าการเปิดปกติราว 10 วินาที) และเก็บไฟล์เดิมไว้เป็น `state.json.before-split` จนถึงการเปิดครั้งถัดไป หลังจากนั้น
@@ -1946,8 +1980,8 @@ restart ให้เองโดยไม่ถาม VM ที่มีกา�
 - **การถอนออก**: `hcimig agent --uninstall` บนเครื่องนั้น (หรือการถอนหลัง cutover) ลบ service, ไฟล์ตัวตน
   และตัวโปรแกรม สำเนาบน VM ใหม่ก็ถูกลบด้วย ทั้งสองแบบลบ log spool ของ hcimig ทุกที่ที่ agent หรือการรันติดตั้งเก็บไว้:
   ใต้โฟลเดอร์ cache ของบัญชีที่รัน (`$XDG_CACHE_HOME/hcimig`, `~/.cache/hcimig` รวมของ root และของผู้ใช้หลัง
-  `sudo`) และใต้โฟลเดอร์ชั่วคราว (`$TMPDIR/hcimig`, `/tmp/hcimig`, `/var/tmp/hcimig` ซึ่ง service ที่รันโดยไม่มี
-  home เขียนไว้) แล้วลบโฟลเดอร์เหล่านั้นเมื่อว่าง เฉพาะโฟลเดอร์ชื่อ `hcimig` เฉพาะ `log-spool-*` ในนั้น และเฉพาะไฟล์ที่
+  `sudo`) ใต้โฟลเดอร์ชั่วคราว (`$TMPDIR/hcimig`, `/tmp/hcimig`, `/var/tmp/hcimig` ซึ่ง service ของเวอร์ชันก่อนหน้า
+  เขียนไว้) และข้างไฟล์ node ของ service (`/var/lib/hcimig`) แล้วลบโฟลเดอร์เหล่านั้นเมื่อว่าง เฉพาะโฟลเดอร์ชื่อ `hcimig` เฉพาะ `log-spool-*` ในนั้น และเฉพาะไฟล์ที่
   เป็นของ spool โฟลเดอร์ที่มีอย่างอื่นอยู่จะถูกเก็บไว้และแสดงเป็น LEFT พร้อมสิ่งที่อยู่ในนั้น การถอนด้วยมือหยุด service
   ก่อน เพื่อไม่ให้บรรทัดสุดท้ายของมันสร้าง spool ขึ้นใหม่ บรรทัดสุดท้ายบอกผลพร้อมตัวเลข:
   `result: removed (9 removed, nothing of hcimig's left)` หรือ `result: partial (…, 1 LEFT: see the LEFT lines for why)`
@@ -2020,6 +2054,75 @@ console ถาม `GET /api/capabilities` manager รุ่นก่อนที
 manager เก่ากว่า แล้วซ่อนสิ่งที่ไม่มี script ก็ควรทำแบบเดียวกัน: ตรวจ `features` ด้วยการ "contains" ก่อนใช้ API
 กลุ่มนั้น
 
+### 9.6 หลังอัปเกรดเป็น release นี้
+
+ทำครั้งเดียว หลังเปิด release นี้ครั้งแรกบน manager ที่เคยรัน release ก่อนหน้า:
+
+- **เปลี่ยน admin token** ไฟล์ backup ที่ release ก่อนหน้าทำไว้มี token อยู่ทุกครั้งที่ manager เก็บรหัสผ่านไว้ (ค่าเริ่มต้น)
+  สำเนาของ backup เหล่านั้นจึงมี token ที่ใช้ได้ บนเครื่อง manager: `hcimig ctl manager rotate-admin-token --yes`
+  หรือใน console ในฐานะ admin: *Settings > Sign-in and security > Console password > Renew the admin token*
+  token เดิมหยุดใช้ได้ทันที พร้อมกับ session ของเบราว์เซอร์ที่เปิดด้วย token นั้น รหัสผ่านของ console ไม่เปลี่ยน token
+  ใหม่อยู่เฉพาะใน `<data>/admin-token` บนเครื่อง manager: `hcimig ctl` บนเครื่องนั้นอ่านเอง ส่วน script บนเครื่องอื่น
+  ต้องคัดลอก token ใหม่ไปให้ token ที่ตั้งด้วย `admin_token` ในการตั้งค่าของ boot image (`HCIMIG_ADMIN_TOKEN`) ต้องเปลี่ยน
+  ที่นั่นแล้ว restart แทน backup ที่ทำต่อจากนี้ไม่มี token อีก ทำลาย backup เก่าที่ไม่ต้องใช้แล้ว
+- **connection ที่ยังไม่มี certificate ที่ยอมรับ** connection ที่ release ก่อนหน้าเพิ่มไว้โดยไม่ได้ pin certificate และ
+  เซิร์ฟเวอร์ไม่ตอบตอนเปิดครั้งนี้ จะไม่ถูก log in อีกต่อไป การ์ดของมันบอกว่า "No certificate is trusted yet: nothing is sent
+  to this server" และเครื่องของมันอ่านหรือคัดลอกไม่ได้ ให้ตรวจ connection เมื่อเซิร์ฟเวอร์ตอบ เทียบ SHA-256 ที่การ์ดแสดง
+  กับ certificate ของเซิร์ฟเวอร์เอง แล้วกด **Trust this certificate** (admin) หรือ log in connection นั้นใหม่ ซึ่งจะ pin
+  certificate ที่เซิร์ฟเวอร์แสดงตอนนั้น ถ้าไม่ใช้ console: `POST /api/connections/{name}/certificate`
+  (`hcimig ctl check <connection>` แสดงประโยคเดียวกัน แต่ไม่มีคำสั่งยอมรับ)
+- **collector และ Hyper-V host ผูกกับเครือข่ายของมัน** collector หรือ Hyper-V host ที่กลับมาด้วย join code อย่างเดียว
+  จะถูกรับคืนเฉพาะเมื่อมันเงียบอยู่ (90 วินาทีหลังรายงานครั้งสุดท้าย) และมาจากเครือข่ายเดียวกับที่รายงานครั้งสุดท้ายเท่านั้น
+  ตัวที่ถูกย้ายไปเครือข่ายอื่นจะถูกปฏิเสธ: อัปเดตหรือติดตั้ง collector ใหม่จาก connection ของมัน (ได้ image และ code ใหม่)
+  หรือรันคำสั่ง Hyper-V host ของ *Add a machine* บน host อีกครั้ง collector VM ที่ restart ภายใน 90 วินาทีหลังรายงาน
+  ครั้งสุดท้ายจะรอจนครบ 90 วินาที
+- **wave ที่หลาย scope ใช้ร่วมกัน** operator ที่ wave ของตนมีเครื่องนอก scope อยู่ด้วย จะเห็นเฉพาะเครื่องของตนในหน้า
+  wave และปลด hold ของ wave ไม่ได้: admin เป็นคนปลด การวางแผน cutover ของ application group ที่ข้าม scope ให้ทำในฐานะ
+  admin
+- **`key` ของ batch แยกตามบัญชี** script ที่ส่ง `key` เดียวกันจากสองบัญชีเพื่อให้ได้ batch เดียว ตอนนี้จะได้ batch
+  ของแต่ละบัญชี ให้ใช้บัญชีเดียวสำหรับ script แบบนั้น
+- **VM ใหม่ที่ restart แล้วกลับมาจาก address อื่น** (DHCP lease หาย หรือ reservation เปลี่ยน) จะพัก job ด้วยปัญหาว่ามีสอง
+  เครื่องอ้างเป็น VM นั้น แทนที่จะถูกรับคืน ให้เลือก **Recreate**
+- **agent ของต้นทางได้ secret ใหม่หลังการคัดลอกแต่ละครั้ง** ตั้งแต่อัปเดตครั้งถัดไป (agent ที่ติดตั้งเป็น service อัปเดตตัวเอง
+  ระหว่างการคัดลอก) ก่อนอัปเดต agent ยังใช้ secret เดิม และสำเนาไฟล์ node บน VM ใหม่ก็เช่นกัน
+- **เครื่องมือของแพลตฟอร์มเดิมถูกถอนออกจาก VM ใหม่ เป็นค่าเริ่มต้น** ตั้งแต่ release นี้ การ cutover (และการทดสอบเปิดเครื่อง)
+  ถอน VMware Tools / open-vm-tools ออกจาก VM ใหม่: บน Linux ระหว่างการปรับระบบ บน Windows ตอนเปิดเครื่องครั้งแรก โดยไม่
+  restart เครื่องต้นทางไม่ถูกแตะ ถ้าต้องการแบบเดิม (เครื่องมือยังอยู่ คนถอนเอง) ให้ปิดก่อน cutover ครั้งถัดไป: *Settings >
+  Remove the old platform's tools after migration* หรือเฉพาะการย้ายหนึ่งด้วยค่า `remove_old_tools=off` ดู
+  [after-migration.th.md](after-migration.th.md) หัวข้อ 5.5
+- **log spool ของ agent บน Linux ย้ายที่** ตอน service เริ่มครั้งแรกใน release นี้ จาก `/tmp/hcimig`
+  (หรือ `/root/.cache/hcimig`) ไปที่ `/var/lib/hcimig` พร้อม event ที่ยังไม่ได้ส่ง ดู [changes.th.md](changes.th.md)
+  หัวข้อ 1.2
+- **tenant ของ SCP ต้องตรงตาม id หรือชื่อที่ตรงพอดี** scope ของบัญชี, target หรือ mapping rule ที่เขียนชื่อ tenant
+  ด้วยตัวพิมพ์เล็กใหญ่ต่างจากที่ SCP แสดง จะไม่ไปถึง tenant นั้นอีก rule และ job ที่บันทึกไว้แล้วยังใช้ได้
+  (เก็บด้วย id ของ tenant ยกเว้น rule ที่บันทึกตอนอ่าน SCP ไม่ได้ ซึ่งเก็บชื่อตามที่พิมพ์ และถูกจับคู่แบบเดียวกัน)
+  บัญชีที่ scope มีรายการแบบนั้นจะมองไม่เห็นและสั่งงานเครื่องของ tenant นั้นไม่ได้ และข้อความปฏิเสธบอกว่ารายการไหน:
+  ให้ admin เขียนชื่อให้ตรงกับที่ SCP แสดง หรือใช้ id ของ tenant ใน scope ของบัญชี (*Accounts*) script ที่ส่ง `--tenant`
+  ด้วยตัวพิมพ์ต่างไปจะได้ "has no tenant named exactly ..." และต้องใช้ชื่อตาม SCP หรือ id ชื่อที่หลาย tenant ใช้ร่วมกัน
+  ก็ถูกปฏิเสธเช่นกัน: ให้ใช้ id
+- **boot image บน SCP และ HCI** boot image ของ release นี้ถูกอัปโหลดหนึ่งครั้งไปยังแต่ละ SCP pool และแต่ละ datastore
+  ของ HCI ที่ใช้งาน เหมือนหลังอัปเดตทุกครั้ง ใน SCP image ชื่อเดียวกันที่ manager ไม่ได้อัปโหลดเองจะไม่ถูกแตะ:
+  ระบุไว้ในบรรทัดการตรวจของปลายทาง และ manager อัปโหลดของตัวเองไว้ข้างกัน บน HCI ไฟล์ที่ชื่อต่างกันแค่ตัวพิมพ์เล็กใหญ่จะไม่ถูกใช้ และไฟล์ชื่อตรงพอดีที่ขนาดที่แสดง
+  ไม่ใช่ขนาดของ boot image จะทำให้สร้าง VM ใหม่ไม่ได้ พร้อมข้อความที่บอก datastore และชื่อไฟล์ (ให้ลบหรือเปลี่ยน
+  ชื่อไฟล์นั้นใน HCI) boot image รุ่นเก่าใน SCP ถูกลบเฉพาะตัวที่เป็นของ manager เอง (อยู่ใน admin project และมีคำอธิบายของมัน)
+- **Windows agent และ Hyper-V host service แก้โฟลเดอร์ของตัวเองให้ถูกต้อง** ตอนเริ่มครั้งแรกหลังอัปเดต (service อัปเดต
+  ตัวเองระหว่างการคัดลอก) service จะทำให้ `%ProgramData%\hcimig` ปลอดภัย: owner เป็น Administrators สิทธิ์เฉพาะ SYSTEM
+  และ Administrators ไม่รับสิทธิ์ที่สืบทอดมา เครื่องยังมีตัวตนเดิม (ไฟล์ node ที่สิทธิ์เป็น SYSTEM และ Administrators
+  อยู่แล้วจะถูกเก็บไว้) สิ่งที่อยู่ในโฟลเดอร์แต่ hcimig ไม่ได้สร้างจะถูกลบ อย่างละหนึ่งบรรทัดใน log ("... was not made
+  by hcimig ...: it was removed and nothing in it was used") บน Windows รุ่น client อาจเป็นบันทึก shadow copy หรือจำนวนครั้ง
+  ที่ลองซึ่ง build ก่อนหน้าทิ้งไว้หลังรันด้วยมือ ดังนั้น shadow copy ที่บันทึกนั้นระบุไว้จะยังอยู่บนเครื่อง
+  (`vssadmin list shadows` ถ้าเป็นของ hcimig ให้ลบที่นั่น) จากนั้น log บอก `state folder check: ...: owner Administrators
+  ..., protected yes, as it must be yes` ถ้าทำให้โฟลเดอร์ปลอดภัยไม่ได้ service จะจบพร้อมข้อความ "the folder ... could
+  not be made safe (...)" และ task เริ่มมันใหม่ทุกนาที เครื่องจึงแสดงว่าไม่รายงาน: ข้อความบอกว่าอะไรขวางอยู่ เช่นไฟล์
+  ในนั้นที่โปรแกรมอื่นเปิดค้างไว้ (ให้ปิดโปรแกรมนั้น)
+- **เครื่องที่เปิดจาก boot image อาจหยุดที่ SETTINGS NOT USED** ตอนนี้ image อ่านการตั้งค่าเฉพาะจาก medium ที่ใช้เปิดมัน
+  และปฏิเสธ address ของ manager ที่ไม่ใช่ `https://host:port` (ชื่อ host, IPv4 หรือ IPv6 ในวงเล็บเหลี่ยม) หรือค่าที่ไม่ใช่
+  ข้อความธรรมดา console จะแสดง "THE SETTINGS OF THIS START ARE NOT USED." พร้อมเหตุผล เมนูแสดง **SETTINGS NOT USED**
+  สีแดง และไม่มีอะไรทำงาน ให้ใช้ image ที่ manager นี้สร้าง (**Start it from the boot image again** สำหรับ VM ใหม่
+  หรือดาวน์โหลดหรือสร้าง image ใหม่สำหรับต้นทางหรือ collector) และตรวจ address ของ manager ถ้าเหตุผลกล่าวถึง
+  ISO ของ hcimig ที่เสียบเป็นดิสก์ธรรมดาจะถูกใช้เฉพาะเมื่อไม่พบใน CD ไดรฟ์หรืออุปกรณ์ USB ภายใน 10 วินาที และไม่ใช้เลย
+  หลัง compatibility start: ให้เสียบเป็น CD ไดรฟ์หรืออุปกรณ์ USB
+
 ---
 
 ## 10. Backup, restore และ manager ตัวที่สอง
@@ -2031,8 +2134,8 @@ hcimig ctl backup /secure/place/mgr-2026-12-12.json      # เขียนด้
 ```
 
 ได้ไฟล์ JSON ไฟล์เดียว มี id ของ manager, job, wave, archive และ log ของ job มี token ของทุก job เสมอ
-(ถ้าไม่มี ต้นทางจะต่อกลับไม่ได้) ถ้า manager เก็บรหัสผ่านไว้ ไฟล์จะมีรหัสผ่านของแพลตฟอร์มที่เก็บไว้และ admin
-token ด้วย **เก็บไฟล์นี้เหมือนรหัสผ่าน** admin เท่านั้นที่ดาวน์โหลดได้
+(ถ้าไม่มี ต้นทางจะต่อกลับไม่ได้) ถ้า manager เก็บรหัสผ่านไว้ ไฟล์จะมีรหัสผ่านของแพลตฟอร์มที่เก็บไว้ด้วย ไฟล์ไม่มี
+admin token เลย (backup ของ release ก่อนหน้านี้มี: ดู 9.6) **เก็บไฟล์นี้เหมือนรหัสผ่าน** admin เท่านั้นที่ดาวน์โหลดได้
 
 ### 10.2 Restore
 
@@ -2042,9 +2145,12 @@ hcimig ctl restore /secure/place/mgr-2026-12-12.json --yes
 
 ไฟล์จะถูกตรวจ (รูปแบบ และ state ตรงกับ id ของ manager) แล้วเตรียมไว้ จะมีผล **ตอน manager เปิดครั้งถัดไป**:
 ต้อง restart manager ไฟล์ `state.json`, โฟลเดอร์ `state/`, `archive.json` และ log ของ job ตัวเดิมจะถูกเก็บไว้เป็น
-`*.before-restore-<time>` ไฟล์ที่ไม่มี admin token จะใช้ token ของ manager ที่ restore ลงไป ข้อความปฏิเสธ:
-"this is not an hcimig backup file" (ไม่ใช่ไฟล์ backup), "the backup's state does not belong to its manager
-id" (state ไม่ตรงกับ id)
+`*.before-restore-<time>` manager ใช้ admin token ของตัวเองเสมอ token ใน backup ของ release ก่อนหน้าจะไม่กลับมา
+ข้อความปฏิเสธ: "this is not an hcimig backup file" (ไม่ใช่ไฟล์ backup), "the backup's state does not belong to its manager
+id" (state ไม่ตรงกับ id) และสำหรับไฟล์ที่ id ของ job หรือเครื่องไม่ใช่ชื่อธรรมดา "the backup names a job "…" whose id
+is not usable (only letters, digits, - and _, as hcimig makes them): the file was changed or damaged and is refused
+as a whole" (ไฟล์ถูกแก้หรือเสีย จึงถูกปฏิเสธทั้งไฟล์) restore ที่ release ก่อนหน้าเตรียมไว้โดยมี id แบบนั้นจะไม่ถูกใช้ตอนเปิด
+แต่ถูกเก็บไว้เป็น `restore-refused-<time>.json` และบันทึกของ manager บอกเหตุผล
 
 id ของ manager ติดไปกับ backup ดังนั้น manager ที่ restore แล้วคือ manager ตัวเดิมในสายตาของแพลตฟอร์ม
 (มันหาและลบ snapshot ของตัวเองได้)
@@ -2216,6 +2322,12 @@ bundle ทั้งสองแบบมี `os-results.jsonl`: หนึ่ง�
 - สาเหตุ: boot image ติดต่อ manager ไม่ได้: ไม่มีการ์ดเครือข่ายในเครือข่ายที่ถูก, ไม่ได้ address (DHCP), firewall
   หรือ VM ไม่ได้ boot จาก image เวลาที่ยอมให้คือสองเท่าของเวลานานที่สุดที่ VM ใหม่เคยใช้บน manager นี้ อย่างน้อย 5 นาที
 - ทำอย่างไร: เปิดหน้าจอ console ของ VM บน HCI หน้าจอของ boot image บอกว่าขาดอะไร
+- เมนูแสดง **SETTINGS NOT USED** สีแดง (บน console: "THE SETTINGS OF THIS START ARE NOT USED." พร้อมเหตุผล):
+  image ปฏิเสธการตั้งค่าของตัวเองและไม่ทำงานอะไร (address ของ manager ที่ไม่ใช่ `https://host:port`, ค่าที่ไม่ใช่
+  ข้อความธรรมดา, boot medium ที่อ่านไม่ได้ หรือมี CD หรือ USB stick ของ hcimig สองชิ้นหลัง compatibility start)
+  กด **Start it from the boot image again** ในหน้าของเครื่อง เพื่อให้เปิดจาก image ปัจจุบันของ manager และตรวจ
+  address ของ manager ในการตั้งค่าถ้าเหตุผลกล่าวถึง การพิมพ์ address ในเมนู (ข้อ 3) ไม่ทำให้เครื่องทำงานต่อ:
+  เครื่องยังอยู่ใน rescue mode และการเปิดใหม่จาก image เดิมจะอ่านการตั้งค่าเดิมอีก
 - **จอดำมีแค่ cursor** บน VM ที่เป็น **UEFI และมี core เดียว**: boot image เปิดไม่ขึ้นบน VM แบบนี้บน HCI
   เมื่อ display adapter เป็น **Cirrus** (firmware UEFI ของ HCI จะไม่เหลือหน่วยความจำต่ำกว่า 1 MB ให้ kernel
   และ kernel หยุดก่อนที่จอจะแสดงผล) hcimig สร้าง VM แบบ UEFI ด้วย Standard VGA

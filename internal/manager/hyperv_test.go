@@ -166,7 +166,14 @@ func TestHypervHostListAttachRestart(t *testing.T) {
 	if c2 == nil || c2.Kind != "hyperv" || c2.Collector == nil || len(c2.Collector.VMs) != 1 {
 		t.Fatalf("after restart: %+v", c2)
 	}
-	n2, _ := m2.register(&RegisterReq{Kind: "hyperv-host", Name: "HV01"}, "10.1.1.5")
+	// The host agent's service proves itself with its node file.
+	m2.mu.Lock()
+	secret := m2.Nodes[n.ID].Secret
+	m2.mu.Unlock()
+	n2, err := m2.register(&RegisterReq{ID: n.ID, Secret: secret, Kind: "hyperv-host", Name: "HV01"}, "10.1.1.5")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if n2.ID != n.ID {
 		t.Fatalf("host got a new identity %s != %s", n2.ID, n.ID)
 	}
@@ -287,11 +294,13 @@ func TestHypervHostInstalledAgainGivesMigrationsTheirReaderBack(t *testing.T) {
 	if len(cmds) != 1 || cmds[0].Cmd != "attach" || cmds[0].Attach.VM != vm {
 		t.Fatalf("the new host service was sent %+v, want the attach of the open migration's VM", cmds)
 	}
-	// A restart of the service (the host is known): nothing is added.
+	// A restart of the service (the host is known; it proves itself with
+	// its node file): nothing is added.
 	m.mu.Lock()
 	c.Collector.VMs = nil
+	id3, secret3 := n2.ID, n2.Secret
 	m.mu.Unlock()
-	if _, err := m.register(&RegisterReq{Kind: "hyperv-host", Name: "HV01", Version: "test"}, "10.1.1.5"); err != nil {
+	if _, err := m.register(&RegisterReq{ID: id3, Secret: secret3, Kind: "hyperv-host", Name: "HV01", Version: "test"}, "10.1.1.5"); err != nil {
 		t.Fatal(err)
 	}
 	m.mu.Lock()

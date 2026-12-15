@@ -347,10 +347,10 @@ func (d *Driver) Checkup() []Finding {
 	out = append(out, d.room(ctx))
 
 	f = Finding{ID: "scp-image", Title: "Boot image in SCP"}
-	name := ""
+	name, size := "", int64(0)
 	if site := dest.SiteImage(); site != nil {
 		if img, err := site(); err == nil {
-			name = imageName(img.Name)
+			name, size = imageName(img.Name), img.Size
 		}
 	}
 	ims, err := d.c.Images(ctx, "")
@@ -369,11 +369,17 @@ func (d *Driver) Checkup() []Finding {
 	case name == "":
 		f.Detail = "the manager's boot image is not built yet; it is uploaded when the first new VM is made"
 	default:
+		own, others, err := d.ownImage(ctx, ims, name, size)
+		if err != nil {
+			f.Err = err
+			break
+		}
 		f.Detail = fmt.Sprintf("%s is not in SCP yet: it is uploaded when the first new VM is made (about a minute)", name)
-		for _, im := range ims {
-			if im.Name == name && im.Status == "active" && im.InPool(d.pool()) {
-				f.Detail = fmt.Sprintf("%s is in SCP for this pool", name)
-			}
+		if own != nil {
+			f.Detail = fmt.Sprintf("%s is in SCP for this pool", name)
+		}
+		if len(others) > 0 {
+			f.Detail += "; " + othersText(others)
 		}
 	}
 	return append(out, f)
@@ -500,15 +506,23 @@ func (d *Driver) bootImage(ctx context.Context) (scp.Image, error) {
 	if err != nil {
 		return scp.Image{}, fmt.Errorf("the manager's boot image is not available: %v", err)
 	}
-	spec := scp.ImageSpec{Name: imageName(img.Name), PoolIDs: []string{d.pool()}, Description: imageDesc(d.p["_manager"])}
+	spec := d.imageSpec(imageName(img.Name))
 	unlock := uploadLock(d.key + "|" + d.pool() + "|" + spec.Name)
 	defer unlock()
-	// Already there? EnsureImage finds it without reading the file.
+	// Already there? Only the manager's own image is (ownImage); one of
+	// that name that someone else made is left alone, and said.
+	others := ""
 	if ims, err := d.c.Images(ctx, ""); err == nil {
-		for _, im := range ims {
-			if im.Name == spec.Name && im.Status == "active" && im.InPool(d.pool()) {
-				return im, nil
-			}
+		own, oth, err := d.ownImage(ctx, ims, spec.Name, img.Size)
+		if err != nil {
+			return scp.Image{}, err
+		}
+		if own != nil {
+			return *own, nil
+		}
+		if len(oth) > 0 {
+			others = othersText(oth)
+			d.tl.Infof("%s", others)
 		}
 	}
 	// SCP's upload is signed over the file's hash, then sent: it needs a
@@ -527,7 +541,11 @@ func (d *Driver) bootImage(ctx context.Context) (scp.Image, error) {
 	if err != nil {
 		return scp.Image{}, sp.End(fmt.Errorf("uploading the boot image to SCP: %v", err))
 	}
-	sp.EndMsg(nil, fmt.Sprintf("boot image %s uploaded to SCP and distributed to the resource pool", spec.Name))
+	msg := fmt.Sprintf("boot image %s uploaded to SCP and distributed to the resource pool", spec.Name)
+	if others != "" {
+		msg += "; " + others
+	}
+	sp.EndMsg(nil, msg)
 	d.removeOldImages(ctx, im)
 	return im, nil
 }
@@ -541,13 +559,11 @@ func (d *Driver) PrepareBootImage() (name, where, state string, err error) {
 	state = "uploaded"
 	ctx, cancel := ctxFor(createTimeout)
 	defer cancel()
-	if site := dest.SiteImage(); site != nil {
+	if site := dest.SiteImage(); site != nil && strings.TrimSpace(d.p["image"]) == "" {
 		if img, e := site(); e == nil {
 			if ims, e := d.c.Images(ctx, ""); e == nil {
-				for _, im := range ims {
-					if im.Name == imageName(img.Name) && im.Status == "active" && im.InPool(d.pool()) {
-						state = "listed"
-					}
+				if own, _, e := d.ownImage(ctx, ims, imageName(img.Name), img.Size); e == nil && own != nil {
+					state = "listed"
 				}
 			}
 		}
@@ -568,6 +584,50 @@ func imageDesc(manager string) string {
 	return "hcimig boot image of manager " + manager + ": new VMs start from it while they copy."
 }
 
+// imageSpec: the SCP image this manager makes of its boot image name, in
+// the admin project.
+func (d *Driver) imageSpec(name string) scp.ImageSpec {
+	return scp.ImageSpec{Name: name, PoolIDs: []string{d.pool()}, Description: imageDesc(d.p["_manager"])}
+}
+
+// ownImage finds the manager's own boot image among ims: the one
+// EnsureImage made (scp.Image.Made: the name, owned by the admin project
+// the manager's sign-in uploads into, with this manager's description and
+// the boot image's size), active and bound to the pool. others: the images
+// of that name in the pool that are not the manager's, which no new VM
+// starts from.
+func (d *Driver) ownImage(ctx context.Context, ims []scp.Image, name string, size int64) (own *scp.Image, others []scp.Image, err error) {
+	adm, err := d.c.AdminTenant(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("the owner of the boot image is not known: %v", err)
+	}
+	spec := d.imageSpec(name)
+	for i := range ims {
+		im := ims[i]
+		switch {
+		case im.Name != name:
+		case !im.Made(spec, adm.ID, size):
+			if im.InPool(d.pool()) {
+				others = append(others, im)
+			}
+		case own == nil && im.Status == "active" && im.InPool(d.pool()):
+			own = &im
+		}
+	}
+	return own, others, nil
+}
+
+// othersText: the one line that says which images of the boot image's
+// name were left alone.
+func othersText(others []scp.Image) string {
+	var parts []string
+	for _, im := range others {
+		parts = append(parts, fmt.Sprintf("%s (owner %s, %s)", im.ID, orText(im.OwnerID, "not given"), orText(im.Description, "no description")))
+	}
+	return fmt.Sprintf("SCP has %d image(s) named %s of another owner or not made by this manager, left alone: no new VM starts from them (%s)",
+		len(others), others[0].Name, strings.Join(parts, "; "))
+}
+
 // removeOldImages deletes this manager's older boot images in the pool once
 // a new one is up (one per release, about 190 MB each): only images whose
 // description names this manager, never another manager's, and never one
@@ -584,9 +644,14 @@ func (d *Driver) removeOldImages(ctx context.Context, cur scp.Image) {
 		d.tl.Infof("older boot images not checked: %v", err)
 		return
 	}
+	adm, err := d.c.AdminTenant(ctx)
+	if err != nil {
+		d.tl.Infof("older boot images not checked: %v", err)
+		return
+	}
 	var old []scp.Image
 	for _, im := range ims {
-		if im.ID != cur.ID && strings.HasPrefix(im.Name, "hcimig-site-") && im.InPool(d.pool()) && im.Description == imageDesc(mgr) {
+		if im.ID != cur.ID && strings.HasPrefix(im.Name, "hcimig-site-") && im.InPool(d.pool()) && im.OwnerID == adm.ID && im.Description == d.imageSpec(im.Name).Description {
 			old = append(old, im)
 		}
 	}

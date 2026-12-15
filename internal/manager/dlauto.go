@@ -127,13 +127,28 @@ func (m *Manager) hAutoDownload(w http.ResponseWriter, r *http.Request) {
 		return s
 	}
 	f := trace.F{"remote": r.RemoteAddr, "os": clip(osName), "arch": clip(arch), "version": clip(ver), "public": isPublicReq(r)}
+	// Nobody signs in for this route: one event per address and outcome a
+	// minute, the requests in between counted, so a flood of requests
+	// cannot push the manager's own record out of its log files.
+	event := func(lvl, outcome, msg string) {
+		log, supp := m.guard.shouldLog("dl-auto-"+outcome, hostOf(r.RemoteAddr))
+		if !log {
+			return
+		}
+		if supp > 0 {
+			f["suppressed_before"] = supp
+			msg += fmt.Sprintf(" (and %d more such requests from this address in the last minute)", supp)
+		}
+		m.tr.Event(lvl, "download", msg, f)
+	}
 	name, row, err := pickBuild(osName, arch, ver)
 	if err == nil {
 		if _, serr := os.Stat(filepath.Join(m.cfg.DistDir, name)); serr != nil {
 			if row.Legacy != "" && row.Legacy != name {
 				if _, lerr := os.Stat(filepath.Join(m.cfg.DistDir, row.Legacy)); lerr == nil {
 					f["wanted"], f["fallback"] = name, true
-					m.tr.Event(trace.Warn, "download", fmt.Sprintf("%s is not in the dist folder; serving %s (it runs there too)", name, row.Legacy), f)
+					event(trace.Warn, "fallback", fmt.Sprintf("%s is not in the dist folder; serving %s (it runs there too)", name, row.Legacy))
+					delete(f, "suppressed_before")
 					name = row.Legacy
 				} else {
 					err = fmt.Errorf("%s (and %s) are not in the manager's dist folder", name, row.Legacy)
@@ -145,14 +160,14 @@ func (m *Manager) hAutoDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		f["error"] = err.Error()
-		m.tr.Event(trace.Warn, "download", "automatic download refused: "+err.Error(), f)
+		event(trace.Warn, "refused", "automatic download refused: "+err.Error())
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprintln(w, "hcimig: "+err.Error())
 		return
 	}
 	f["served"] = name
-	m.tr.Event(trace.Info, "download", fmt.Sprintf("%s downloaded %s (asked os=%s arch=%s version=%s)", r.RemoteAddr, name, clip(osName), clip(arch), clip(ver)), f)
+	event(trace.Info, "served", fmt.Sprintf("%s downloaded %s (asked os=%s arch=%s version=%s)", r.RemoteAddr, name, clip(osName), clip(arch), clip(ver)))
 	w.Header().Set("X-Hcimig-File", name)
 	// The program's checksum: a self-update (an agent, the Hyper-V host
 	// service) checks its download against it before it puts it in place.
@@ -160,11 +175,12 @@ func (m *Manager) hAutoDownload(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(BuildSumHeader, sum)
 	}
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	pubDownloadDeadline(w, r, filepath.Join(m.cfg.DistDir, name))
 	http.ServeFile(w, r, filepath.Join(m.cfg.DistDir, name))
 }
 
 // downloadsView lists every build for a manual download (the fallback for
-// systems whose curl or PowerShell cannot do TLS 1.2). base is the URL root.
+// a system that cannot fetch the program itself). base is the URL root.
 func downloadsView(base string) []map[string]string {
 	out := []map[string]string{}
 	seen := map[string]bool{}
@@ -210,9 +226,10 @@ type buildSum struct {
 	sum  string
 }
 
-// linuxBuildSums: the SHA-256 of every Linux build /dl/auto can serve from
-// dir (the LAN install command checks the download against them).
-func linuxBuildSums(dir string) []string {
+// buildSumsFor: the SHA-256 of every build for osName ("linux", "windows")
+// /dl/auto can serve from dir (the install commands check the download
+// against them).
+func buildSumsFor(dir, osName string) []string {
 	buildSums.Lock()
 	defer buildSums.Unlock()
 	if buildSums.m == nil {
@@ -222,7 +239,7 @@ func linuxBuildSums(dir string) []string {
 	seen := map[string]bool{}
 	for _, r := range buildTable {
 		for _, name := range []string{r.File, r.Legacy} {
-			if r.OS != "linux" || name == "" || seen[name] {
+			if r.OS != osName || name == "" || seen[name] {
 				continue
 			}
 			seen[name] = true

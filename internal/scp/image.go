@@ -86,6 +86,23 @@ func (c *Client) Images(ctx context.Context, tenantID string) ([]Image, error) {
 	return out, err
 }
 
+// Made reports whether im is the image EnsureImage makes from spec for
+// owner and a file of size bytes: spec's name, owned by owner, with
+// spec's description as SCP keeps it and, once it is active, the file's
+// size (SCP lists it in megabytes: within one). An image that fails any
+// of these is not the caller's, whatever its name: another project, or
+// another person, made it.
+func (im Image) Made(spec ImageSpec, owner string, size int64) bool {
+	if im.Name != spec.Name || owner == "" || im.OwnerID != owner || im.Description != clip(spec.Description, 100) {
+		return false
+	}
+	if im.Status != "active" {
+		return true
+	}
+	d := im.SizeMB*(1<<20) - float64(size)
+	return size > 0 && d > -(1<<20) && d < 1<<20
+}
+
 // DefaultImageOSType is the os_type hcimig gives its boot ISO: SCP accepts
 // only values from its own list ("linux-other" was refused on SCP 6.12;
 // "l2664", 64-bit Linux 2.6 and later, was accepted).
@@ -239,10 +256,13 @@ func (c *Client) UploadImage(ctx context.Context, id string, file io.ReadSeeker,
 	return string(r.TaskID), nil
 }
 
-// EnsureImage returns the active image with spec.Name owned by spec's
-// tenant (or the admin project) and bound to all of spec's pools; when
-// there is none it creates it, uploads file and waits until SCP has
-// distributed it. Calling it again finds the same image.
+// EnsureImage returns the active image it made before from spec and a
+// file of this size (Image.Made: spec's name and description, owned by
+// spec's tenant or the admin project, the file's size) bound to all of
+// spec's pools; when there is none it creates it, uploads file and waits
+// until SCP has distributed it. Calling it again finds the same image. An
+// image of that name that another project or person made is never
+// returned: SCP keeps both, and each is told apart by its id.
 func (c *Client) EnsureImage(ctx context.Context, spec ImageSpec, file io.ReadSeeker, size int64) (Image, error) {
 	if err := spec.check(); err != nil {
 		return Image{}, err
@@ -262,7 +282,7 @@ func (c *Client) EnsureImage(ctx context.Context, spec ImageSpec, file io.ReadSe
 		}
 		for i := range all {
 			im := all[i]
-			if im.Name != spec.Name || (im.OwnerID != "" && im.OwnerID != owner) {
+			if !im.Made(spec, owner, size) {
 				continue
 			}
 			all := true

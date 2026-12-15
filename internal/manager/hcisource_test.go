@@ -258,10 +258,33 @@ func askRole(t *testing.T, srv *httptest.Server, cred string, macs ...string) (i
 	return r.StatusCode, a
 }
 
+// bootSource: a machine started from the boot image enrols as a source.
+// The VM of an HCI source record enrols with the code the manager gave it
+// (sourceCode; the test makes that code here, so it does not depend on
+// whether it asked /api/node/role before); any other machine as before.
 func bootSource(t *testing.T, m *Manager, name string, macs ...string) *Node {
 	t.Helper()
-	n, err := m.register(&RegisterReq{Kind: "agent", Name: name, Version: "test", MACs: macs,
-		Machine: &inventory.Machine{Hostname: name, BootImage: true, Disks: []inventory.Disk{{Name: "sda", Size: 40 << 30}}}}, "10.0.0.5:1")
+	cred := ""
+	m.mu.Lock()
+	if s := m.hciSourceByMAC(lowerAll(macs)); s != nil {
+		code, jc, err := m.makeCodeLocked("hci-source", "HCI source "+s.Name, 24, 1, true)
+		if err != nil {
+			m.mu.Unlock()
+			t.Fatal(err)
+		}
+		now := time.Now().UTC()
+		s.CodeAt, s.CodeID, cred = &now, jc.ID, code
+	}
+	m.mu.Unlock()
+	req := &RegisterReq{Kind: "agent", Name: name, Version: "test", MACs: macs,
+		Machine: &inventory.Machine{Hostname: name, BootImage: true, Disks: []inventory.Disk{{Name: "sda", Size: 40 << 30}}}}
+	var n *Node
+	var err error
+	if cred != "" {
+		n, err = m.registerWith(req, "10.0.0.5:1", cred, false)
+	} else {
+		n, err = m.register(req, "10.0.0.5:1")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +366,7 @@ func TestHCISourceWholePath(t *testing.T) {
 	if cfg["keyboard"] != "en-us" || cfg["splash_time"] != "5" || !strings.Contains(cfg["ide0"], "hci_detail") {
 		t.Fatalf("other settings changed: %v", cfg)
 	}
-	if s.Orig != (HCIVMState{Power: "stopped", CDSlot: "ide2", CD: "none,media=cdrom", Boot: "cd"}) || len(s.Changes) != 3 || len(s.Notes) != 0 {
+	if s.Orig != (HCIVMState{Power: "stopped", CDSlot: "ide2", CD: "none,media=cdrom", Boot: "cd", MemoryMB: 4096}) || len(s.Changes) != 3 || len(s.Notes) != 0 {
 		t.Fatalf("record: %+v", s)
 	}
 	for _, c := range s.Changes {
@@ -643,6 +666,16 @@ func TestHCISourceRoleRefusesUnknown(t *testing.T) {
 		t.Fatalf("%d %v", code, out)
 	}
 	waitFor(t, "started", func() bool { s := hsRecordNewest(m, "101"); return s.State == hsStarting && !s.busy })
+	// A machine that names no network card while web01 is waited for may be
+	// web01 (an image that asked before its card's driver was loaded, seen on
+	// a real HCI): it is held, never called a new VM. One that names a card
+	// of its own is answered as before.
+	if _, a := askRole(t, srv, rkey(m)); a.Role != "hold" || a.Enroll != "" || !strings.Contains(a.Reason, "named no network card") {
+		t.Fatalf("no card named while web01 is waited for: %+v", a)
+	}
+	if _, a := askRole(t, srv, rkey(m), "fe:fc:fe:aa:bb:cc"); a.Role != "receiver" {
+		t.Fatalf("another machine meanwhile: %+v", a)
+	}
 	bootSource(t, m, "other", "fe:fc:fe:aa:bb:cc")
 	if s := hsRecordNewest(m, "101"); s.State != hsStarting || s.NodeID != "" {
 		t.Fatalf("%+v", s)
@@ -655,4 +688,71 @@ func TestHCISourceRoleRefusesUnknown(t *testing.T) {
 		t.Fatalf("%+v", a)
 	}
 	_ = f
+}
+
+// A VM with less memory than the boot image needs (Windows XP, the lab,
+// 2026-12-15) gets more while the image runs in it, and its own size back;
+// one with enough keeps it. What cannot be put back is said and repeated.
+func TestHCISourceLittleMemory(t *testing.T) {
+	m, srv, f := hciSourceSetup(t)
+	mem := func() float64 {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.vms["101"]["memory"].(float64)
+	}
+	set := func(mb float64) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.vms["101"]["memory"] = mb
+	}
+	add := func() {
+		t.Helper()
+		if code, out := api(t, m, srv, "POST", "/api/connections/hci1/attach?vm=101", nil); code != 200 {
+			t.Fatalf("%d %v", code, out)
+		}
+		waitFor(t, "started", func() bool { s := hsRecordNewest(m, "101"); return s.State == hsStarting && !s.busy })
+	}
+	back := func(want string) {
+		t.Helper()
+		if code, out := api(t, m, srv, "POST", "/api/connections/hci1/detach?vm=101", nil); code != 200 {
+			t.Fatalf("%d %v", code, out)
+		}
+		waitFor(t, want, func() bool { s := hsRecordNewest(m, "101"); return s.State == want && !s.busy })
+	}
+	add() // 4096 MB
+	if s := hsRecordNewest(m, "101"); mem() != 4096 || s.gaveMemory() {
+		t.Fatalf("a VM with enough memory was changed: %v %+v", mem(), s.Changes)
+	}
+	back(hsRestored)
+
+	set(800)
+	add()
+	s := hsRecordNewest(m, "101")
+	var c HCIChange
+	for _, x := range s.Changes {
+		if x.What == "memory" {
+			c = x
+		}
+	}
+	if mem() != 2048 || c.From != "800 MB" || c.To != "2048 MB" || c.State != "done" || len(s.Notes) != 0 {
+		t.Fatalf("%v %+v notes %v", mem(), c, s.Notes)
+	}
+	f.mu.Lock()
+	n := f.edits
+	f.failEdit = func(k int) bool { return k == n+1 }
+	f.mu.Unlock()
+	back(hsFailed)
+	if s = hsRecordNewest(m, "101"); !strings.Contains(s.Detail, "the memory") || mem() != 2048 {
+		t.Fatalf("%q %v", s.Detail, mem())
+	}
+	back(hsRestored)
+	s = hsRecordNewest(m, "101")
+	if mem() != 800 || !strings.Contains(s.Detail, "memory back to 800 MB") || len(s.Notes) != 0 {
+		t.Fatalf("%v %q %v", mem(), s.Detail, s.Notes)
+	}
+	for _, x := range s.Changes {
+		if x.State != "restored" {
+			t.Fatalf("%+v", x)
+		}
+	}
 }

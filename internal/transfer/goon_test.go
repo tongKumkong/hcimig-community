@@ -22,6 +22,7 @@ type goDisk struct {
 	token   string
 	change  string
 	written map[string][]Extent
+	_       [0]atomic.Int64 // align32
 	reads   int64
 	cutAt   int64
 	cut     func()

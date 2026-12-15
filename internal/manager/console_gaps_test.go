@@ -27,7 +27,7 @@ func TestConsoleGaps(t *testing.T) {
 	t.Cleanup(func() { delete(connKinds, "gaps-test") })
 	m.mu.Lock()
 	m.Dests["hci-a"] = &Destination{Name: "hci-a", Driver: "auto-test"}
-	m.Conns["vc-own"] = &Connection{Name: "vc-own", Kind: "gaps-test", URL: "https://vc-own.example", password: "x", Account: "noi"}
+	m.Conns["vc-own"] = &Connection{Name: "vc-own", Kind: "gaps-test", URL: "https://vc-own.example", password: "x"}
 	m.Conns["vc-other"] = &Connection{Name: "vc-other", Kind: "gaps-test", URL: "https://vc-other.example", password: "x"}
 	mapNode(m, "n1", "app-1", &Origin{Site: "local", Connection: "vc-own"})
 	m.mu.Unlock()
@@ -36,6 +36,11 @@ func TestConsoleGaps(t *testing.T) {
 	if code, b := apiPost(t, m, srv.URL+"/api/accounts", `{"name":"noi","role":"operator","password":"`+pw+`","scope":{"add_sources":true}}`); code != 200 {
 		t.Fatalf("create: %d %s", code, b)
 	}
+	// The account added vc-own (after it was created: a record that names
+	// an account before it exists was left by a removed one).
+	m.mu.Lock()
+	m.Conns["vc-own"].Account = "noi"
+	m.mu.Unlock()
 	if _, b := get(t, srv.URL+"/api/auth", nil); !strings.Contains(b, `"accounts":true`) {
 		t.Fatalf("auth: %s", b)
 	}

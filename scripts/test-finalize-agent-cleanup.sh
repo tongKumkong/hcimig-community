@@ -146,6 +146,16 @@ grep -q 'echo mine' "$S/etc/rc.local" && ok "the rest of rc.local stays" || fail
 has "WARN: agent cleanup: refused /lib/systemd/system/sshd.service: not hcimig-agent.service"
 has "[finalize] RESULT agent-cleanup removed=5 not-found=0 refused=1 skipped=0"
 
+# SUSE 11: the line is in /etc/init.d/after.local; no other file of that
+# name is touched.
+U=$T/suse; mkdir -p "$U/etc/init.d" "$U/home/x"
+for f in "$U/etc/init.d/after.local" "$U/home/x/after.local"; do printf '#!/bin/sh\necho mine\n/bin/sh -c x \& # hcimig-agent\n' > "$f"; done
+AC_REMOVED=0; AC_MISSING=0; AC_REFUSED=0; AC_SKIPPED=0; AGENT_CLEANUP_DONE=0
+OPT=([agent_cleanup]=1 [agent_os]=linux [agent_paths]="$(printf 'rcline\t/etc/init.d/after.local\nrcline\t/home/x/after.local\n')")
+agent_cleanup "$U" linux > "$OUT" 2>&1
+grep -q hcimig-agent "$U/etc/init.d/after.local" && fail "SUSE: the after.local line stays" || ok "SUSE: the after.local line is gone"
+grep -q 'echo mine' "$U/etc/init.d/after.local" && grep -q hcimig-agent "$U/home/x/after.local" && [ "$AC_REFUSED" = 1 ] && ok "SUSE: the rest of after.local stays, and a file of that name elsewhere is refused" || fail "SUSE: more was changed than the line"
+
 # Red Hat / CentOS 5 and 6: /etc/rc.local is a link to rc.d/rc.local (seen
 # on a real CentOS 6.6: the line stayed in the new VM). A link is followed
 # one step, inside the guest only, to a file named rc.local.
@@ -283,8 +293,12 @@ has 'WARN: agent cleanup: refused task hcimig-agent: not a Windows system'
 L=$T/sweep
 mkdir -p "$L/usr/local/sbin" "$L/etc" "$L/tmp/hcimig/log-spool-5e5e5e5e5e5e" "$L/root/.cache/hcimig/log-spool-b012b5aa838a" \
   "$L/var/tmp/hcimig/log-spool-111111111111" "$L/var/tmp/hcimig/log-spool-222222222222" "$L/home/anna/.cache/hcimig/log-spool-333333333333" \
-  "$L/srv/bob/.cache/hcimig" "$L/home/carl/.cache/other" "$OUTSIDE/hcimig/log-spool-444444444444"
+  "$L/srv/bob/.cache/hcimig" "$L/home/carl/.cache/other" "$OUTSIDE/hcimig/log-spool-444444444444" \
+  "$L/var/lib/hcimig/log-spool-666666666666" "$L/var/lib/hcimig-tools"
 echo x > "$L/usr/local/sbin/hcimig"
+# The service's place since the build after release 153: here a spool the
+# agent did not report (an earlier service's), beside nothing else.
+echo x > "$L/var/lib/hcimig/log-spool-666666666666/events.jsonl"; echo x > "$L/var/lib/hcimig-tools/install.sh"
 for d in tmp/hcimig/log-spool-5e5e5e5e5e5e root/.cache/hcimig/log-spool-b012b5aa838a var/tmp/hcimig/log-spool-111111111111 home/anna/.cache/hcimig/log-spool-333333333333; do
   echo x > "$L/$d/events.jsonl"; done
 echo host-1 > "$L/var/tmp/hcimig/log-spool-222222222222/reader-of-host"
@@ -302,6 +316,8 @@ gone "$L/tmp/hcimig"
 gone "$L/root/.cache/hcimig"
 gone "$L/var/tmp/hcimig/log-spool-111111111111"
 gone "$L/home/anna/.cache/hcimig"
+gone "$L/var/lib/hcimig"
+there "$L/var/lib/hcimig-tools/install.sh"
 there "$L/var/tmp/hcimig/log-spool-222222222222"
 there "$L/srv/bob/.cache/hcimig/notes.txt"
 there "$L/home/carl/.cache/other"
@@ -312,11 +328,13 @@ has "agent cleanup: removed /root/.cache/hcimig"
 has "agent cleanup: removed /var/tmp/hcimig/log-spool-111111111111"
 has "agent cleanup: skipped /var/tmp/hcimig/log-spool-222222222222: the log spool of a reader a Hyper-V host's service started"
 has "agent cleanup: skipped /var/tmp/hcimig: it holds other files than hcimig's log spools; left"
+has "agent cleanup: removed /var/lib/hcimig/log-spool-666666666666"
+has "agent cleanup: removed /var/lib/hcimig"
 has "agent cleanup: removed /home/anna/.cache/hcimig/log-spool-333333333333"
 has "agent cleanup: removed /home/anna/.cache/hcimig"
 has "agent cleanup: skipped /srv/bob/.cache/hcimig: it holds other files than hcimig's log spools; left"
 grep -q 'carl' "$OUT" && fail "a link named hcimig was followed or named: $(grep carl "$OUT")" || ok "a home's hcimig that is a link is not touched"
-has "[finalize] RESULT agent-cleanup removed=8 not-found=0 refused=0 skipped=3"
+has "[finalize] RESULT agent-cleanup removed=10 not-found=0 refused=0 skipped=3"
 
 # Windows: the service's spool (reported) and the install run's in the
 # admin's profile and in the Windows temporary folder (not reported).

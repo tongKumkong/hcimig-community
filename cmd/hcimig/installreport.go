@@ -261,7 +261,7 @@ func serviceLogTail(n int) string {
 			bases = append(bases, filepath.Join(sr, "System32", "config", "systemprofile", "AppData", "Local"))
 		}
 	} else {
-		bases = append(bases, "/root/.cache")
+		bases = append(bases, filepath.Dir(filepath.Dir(servicePaths().nodeFile)), "/root/.cache")
 	}
 	var newest string
 	var at time.Time

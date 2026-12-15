@@ -80,6 +80,7 @@ RUN rm -f /var/lib/dpkg/info/*python3*.prerm /var/lib/dpkg/info/*python3*.postrm
 COPY rootfs/ /
 COPY hcimig /usr/bin/hcimig
 COPY agents/ /usr/share/hcimig/dist/
+COPY report/ /usr/lib/hcimig/report/
 RUN chmod 0755 /usr/bin/hcimig /usr/bin/hcimig-menu /usr/lib/hcimig/* && chmod 0644 /usr/share/hcimig/dist/* \
  && systemctl enable systemd-networkd.service hcimig-config.service hcimig-receiver.service hcimig-manager.service hcimig-collector.service hcimig-source.service \
  && systemctl enable serial-getty@ttyS0.service lldpd.service \
@@ -102,6 +103,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=rootfs / /rootfs
 COPY --from=stage1 /stage1 /stage1
 COPY stage1/init /stage1/hcimig-stage1/init
+COPY rootfs/usr/lib/hcimig/config-rules /stage1/hcimig-stage1/config-rules
 COPY grub.cfg /iso/boot/grub/grub.cfg
 COPY licences/mknotice.sh /tmp/mknotice.sh
 ARG VERSION=dev

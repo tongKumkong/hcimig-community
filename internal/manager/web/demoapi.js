@@ -379,6 +379,11 @@
       }) };
     }
     if (p === '/api/manager') {
+      if (method === 'POST' && body.rotate_admin_token) {
+        // The demo has no token to renew: the answer has the manager's shape.
+        return { ok: true, admin_token_file: '/var/lib/hcimig/admin-token', signed_out: false,
+          note: 'the old admin token no longer works and the console sign-ins made with it have ended; the new token is only in this file on the manager machine' };
+      }
       if (method === 'POST') {
         var nm = String(body.name || '').trim();
         if (nm.length > 64 || /["\\\n\r]/.test(nm)) throw fail('a name has at most 64 characters, without quotes, backslashes or line breaks');

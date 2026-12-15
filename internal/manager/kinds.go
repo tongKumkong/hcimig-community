@@ -186,19 +186,49 @@ func (hypervKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interf
 	return out, map[string]interface{}{"listed_at": h.ListedAt, "list_error": h.ListError}, nil
 }
 
-// hypervEnrolled makes (or finds) the connection of a Hyper-V host and binds
-// it to the node, so the attached VMs are sent again. m.mu held.
-func (m *Manager) hypervEnrolled(n *Node) {
-	c := m.Conns[n.Name]
-	if c != nil && c.Kind != "hyperv" {
-		name := n.Name + " (Hyper-V)"
-		c = m.Conns[name]
-		if c == nil {
-			c = &Connection{Name: name, Kind: "hyperv"}
-		}
+// hypervConnName: the name of the Hyper-V connection of the host called
+// host (a connection of another kind may have that name already). m.mu
+// held.
+func (m *Manager) hypervConnName(host string) string {
+	if c := m.Conns[host]; c != nil && c.Kind != "hyperv" {
+		return host + " (Hyper-V)"
 	}
+	return host
+}
+
+// hypervScopeAdmits: a Hyper-V host join code made for an account (Add a
+// machine, opened by that account) binds only a Hyper-V connection that
+// is in that account's scope: one granted to it or one it added. A host
+// whose connection does not exist yet is admitted; its connection is then
+// the account's own (hypervEnrolled). An admin's code binds any. m.mu
+// held.
+func (m *Manager) hypervScopeAdmits(c *JoinCode, r *RegisterReq) error {
+	if c.Account == "" || r.Kind != "hyperv-host" {
+		return nil
+	}
+	a := m.Accounts[c.Account]
+	if a == nil || a.Disabled {
+		return errEnrol{"code-account", "the account that made this join code no longer exists or is disabled: copy the Hyper-V host command again from Add a machine"}
+	}
+	if a.Role == RoleAdmin {
+		return nil
+	}
+	name := m.hypervConnName(r.Name)
+	if m.Conns[name] != nil && !m.connIn(a, name) {
+		return errEnrol{"code-scope", fmt.Sprintf("the Hyper-V host %q belongs to a connection outside the scope of the account %s, whose join code this is: an administrator, or an account with that connection in its scope, gives the command for it", r.Name, a.Name)}
+	}
+	return nil
+}
+
+// hypervEnrolled makes (or finds) the connection of a Hyper-V host and binds
+// it to the node, so the attached VMs are sent again. A connection it makes
+// belongs to the account whose join code enrolled the host (Node.Account;
+// "" an admin's). m.mu held.
+func (m *Manager) hypervEnrolled(n *Node) {
+	name := m.hypervConnName(n.Name)
+	c := m.Conns[name]
 	if c == nil {
-		c = &Connection{Name: n.Name, Kind: "hyperv"}
+		c = &Connection{Name: name, Kind: "hyperv", Account: n.Account}
 	}
 	fresh := c.Collector == nil
 	if fresh {
@@ -273,8 +303,8 @@ func (m *Manager) hypervView(c *Connection, cv map[string]interface{}) {
 type nutanixKind struct{}
 
 // nutanixClient signs in to Prism Element with the login the connection
-// holds in memory. An empty fingerprint accepts the certificate as the
-// VMware connection does; a fingerprint pins it.
+// holds in memory. The fingerprint pins the certificate; a connection
+// without one is not signed in to (needsPin).
 func (m *Manager) nutanixClient(c *Connection) (*nutanix.Client, error) {
 	if c.password == "" {
 		return nil, errors.New(noPasswordText)
@@ -284,7 +314,7 @@ func (m *Manager) nutanixClient(c *Connection) (*nutanix.Client, error) {
 	}
 	pw := c.password
 	cl, err := nutanix.Connect(nutanix.Config{URL: c.URL, User: c.User, Password: pw, Thumbprint: c.Thumbprint,
-		Insecure: c.Thumbprint == "", Logf: m.logf, Trace: m.tr})
+		Logf: m.logf, Trace: m.tr})
 	m.signInResult(c.Name, pw, err)
 	return cl, err
 }

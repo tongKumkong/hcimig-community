@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -49,12 +50,18 @@ func (m *Manager) Run() error {
 		return fmt.Errorf("relay port: %v", err)
 	}
 	go func() {
+		g := newPendingGate(relayPendingMax, relayPendingPerAddr)
 		for {
 			c, err := rl.Accept()
 			if err != nil {
 				return
 			}
-			go m.relayConn(c, "raw", m.authTimeout)
+			addr := hostOf(c.RemoteAddr().String())
+			if !g.enter(addr) {
+				c.Close() // too many unfinished handshakes: the peer tries again
+				continue
+			}
+			go m.relayConnThen(c, "raw", m.authTimeout, func() { g.leave(addr) })
 		}
 	}()
 	go m.Scheduler()
@@ -68,7 +75,13 @@ func (m *Manager) Run() error {
 		ErrorLog: log.New(&adminErrLog{m: m}, "", 0)}
 	m.logf("console  https://%s:%d   (certificate sha256 %s)", m.advertise(), m.cfg.HTTPPort, fp)
 	m.logf("relay    %s", m.relayAddr())
-	return srv.ListenAndServeTLS("", "")
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return err
+	}
+	tlsSide, plainSide := splitPort(ln, srv.ReadHeaderTimeout)
+	go m.plainServer(srv.ReadHeaderTimeout, srv.ErrorLog).Serve(plainSide)
+	return srv.ServeTLS(tlsSide, "", "")
 }
 
 // setCert remembers the certificate (for the public listener and the pinned
@@ -162,19 +175,36 @@ func (m *Manager) Handler() http.Handler {
 
 // ---------------------------------------------------------------------------
 // Relay: a receiver parks a connection here; a sender for the same job is
-// spliced onto it. Both authenticate to the manager with the job token.
+// spliced onto it. Both authenticate to the manager with the job token,
+// which joins only the new VM bound to the job and the job's source while
+// the job is not finished (jobtoken.go).
 
 func (m *Manager) relayConn(c net.Conn, via string, hsTimeout time.Duration) {
+	m.relayConnThen(c, via, hsTimeout, nil)
+}
+
+// relayConnThen is relayConn; handshaken (when set) is called as soon as
+// the token handshake has ended, well or not.
+func (m *Manager) relayConnThen(c net.Conn, via string, hsTimeout time.Duration, handshaken func()) {
 	pc := proto.NewConn(c)
+	var tok string
 	role, job, err := proto.ServerHandshakeWithin(pc, m.fp, func(role, job string) (string, bool) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		j := m.Jobs[job]
-		if j == nil {
-			return "", false
-		}
-		return j.Token, true
+		t, ok := m.relayToken(job, role)
+		tok = t
+		return t, ok
 	}, hsTimeout)
+	if handshaken != nil {
+		handshaken()
+	}
+	// still: the token proved is still the job's (it is renewed when the
+	// new VM is replaced, perhaps while this connection was handshaking or
+	// waiting). m.mu held.
+	still := func() bool {
+		t, ok := m.relayToken(job, role)
+		return ok && t == tok
+	}
 	if err != nil {
 		f := trace.F{"remote": c.RemoteAddr().String(), "via": via}
 		if via == "public" {
@@ -188,6 +218,12 @@ func (m *Manager) relayConn(c net.Conn, via string, hsTimeout time.Duration) {
 	lt := m.tr.With(job, m.passOf(job))
 	if role == proto.RoleReceiver {
 		m.mu.Lock()
+		if !still() {
+			m.mu.Unlock()
+			lt.Event(trace.Warn, "relay", fmt.Sprintf("relay: refused a destination VM at %s: the job's token was renewed while it connected", c.RemoteAddr()), trace.F{"receiver_addr": c.RemoteAddr().String(), "via": via})
+			c.Close()
+			return
+		}
 		if old := m.parked[job]; old != nil {
 			old.pc.Close()
 		}
@@ -199,6 +235,12 @@ func (m *Manager) relayConn(c net.Conn, via string, hsTimeout time.Duration) {
 	var r *parked
 	for i := 0; i < 40 && r == nil; i++ {
 		m.mu.Lock()
+		if !still() {
+			m.mu.Unlock()
+			lt.Event(trace.Warn, "relay", fmt.Sprintf("relay: refused a sender at %s: the job's token was renewed or the job ended while it waited", c.RemoteAddr()), trace.F{"sender_addr": c.RemoteAddr().String(), "via": via})
+			c.Close()
+			return
+		}
 		if r = m.parked[job]; r != nil {
 			delete(m.parked, job)
 		}
@@ -220,6 +262,45 @@ func (m *Manager) relayConn(c net.Conn, via string, hsTimeout time.Duration) {
 	sp.Set("bytes_to_sender", back)
 	sp.Set("ended_by", why)
 	sp.EndMsg(nil, fmt.Sprintf("relay session closed after %s (%s): %s to the destination VM, %s back", sp.Elapsed().Round(time.Second), why, humanBytes(fwd), humanBytes(back)))
+}
+
+// relayPendingMax, relayPendingPerAddr: how many connections to the relay
+// port may be in their token handshake at once, in all and from one
+// address. A handshake takes milliseconds, so these are reached only by a
+// flood of connections that never prove a token; a peer turned away tries
+// again (the new VM after 5 s, the source with its retries).
+var relayPendingMax, relayPendingPerAddr = 1024, 128
+
+// pendingGate counts unfinished handshakes, in all and per address.
+type pendingGate struct {
+	mu        sync.Mutex
+	max, each int
+	all       int
+	by        map[string]int
+}
+
+func newPendingGate(max, each int) *pendingGate {
+	return &pendingGate{max: max, each: each, by: map[string]int{}}
+}
+
+func (g *pendingGate) enter(addr string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.all >= g.max || g.by[addr] >= g.each {
+		return false
+	}
+	g.all++
+	g.by[addr]++
+	return true
+}
+
+func (g *pendingGate) leave(addr string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.all--
+	if g.by[addr]--; g.by[addr] <= 0 {
+		delete(g.by, addr)
+	}
 }
 
 // relayIdle: a relay pair with no byte in either direction for this long is
@@ -393,7 +474,7 @@ func (m *Manager) isAdmin(r *http.Request) bool {
 		return true
 	}
 	a := r.Header.Get("Authorization")
-	return strings.HasPrefix(a, "Bearer ") && eq(strings.TrimPrefix(a, "Bearer "), m.Admin)
+	return strings.HasPrefix(a, "Bearer ") && eq(strings.TrimPrefix(a, "Bearer "), m.adminToken())
 }
 
 // statusWriter remembers the status code for the access log.
@@ -883,7 +964,7 @@ func (m *Manager) hNodeDelete(w http.ResponseWriter, r *http.Request) {
 		// machine: system, size, disks, cards), for a page that shows one
 		// machine when the list it came from was the short one.
 		c := *n
-		c.Secret = ""
+		c.Secret, c.NextSecret = "", ""
 		writeJSON(w, 200, struct {
 			*Node
 			Online           bool   `json:"online"`
@@ -961,16 +1042,32 @@ func (m *Manager) hEnrollInfo(w http.ResponseWriter, r *http.Request) {
 			"uses": jc.Uses, "account": jc.Account}}
 	m.commandsOut(out, false, code)
 	// A Hyper-V host enrolls only with a code made for one (nodeidentity.go).
-	if c := m.Codes[m.hvCode.id]; c == nil || c.state(m.now()) != "active" {
-		if code, jc, err := m.makeCodeLocked("hyperv", "Hyper-V host (Add a machine)", 24, 1, true); err == nil {
-			m.hvCode.code, m.hvCode.id = code, jc.ID
+	// Like the install code it is the caller's: an account's code enrols a
+	// host whose connection is in that account's scope, or a new one that
+	// is then the account's own (hypervScopeAdmits, hypervEnrolled).
+	if m.hvCodes == nil {
+		m.hvCodes = map[string]installCode{}
+	}
+	hv := m.hvCodes[acct]
+	if c := m.Codes[hv.id]; c == nil || c.state(m.now()) != "active" {
+		note := "Hyper-V host (Add a machine)"
+		if acct != "" {
+			note += " for " + acct
+		}
+		if code, jc, err := m.makeCodeLocked("hyperv", note, 24, 1, true); err == nil {
+			jc.Account = acct
+			m.save()
+			hv = installCode{code: code, id: jc.ID}
+			m.hvCodes[acct] = hv
 		}
 	}
-	if c := m.Codes[m.hvCode.id]; c != nil {
-		out["hyperv"] = m.enrollCommands(false, m.hvCode.code)["hyperv"]
-		out["hyperv_code"] = map[string]interface{}{"id": c.ID, "expires": c.Expires}
+	if c := m.Codes[hv.id]; c != nil {
+		cmds := m.enrollCommands(false, hv.code)
+		out["hyperv"], out["hyperv_old"] = cmds["hyperv"], cmds["hyperv_old"]
+		out["hyperv_code"] = map[string]interface{}{"id": c.ID, "expires": c.Expires, "account": c.Account}
 	} else {
 		delete(out, "hyperv")
+		delete(out, "hyperv_old")
 	}
 	m.mu.Unlock()
 	writeJSON(w, 200, out)
@@ -1195,7 +1292,7 @@ func (m *Manager) hReport(w http.ResponseWriter, r *http.Request) {
 }
 
 // AdminToken is printed once at start-up by the command.
-func (m *Manager) AdminToken() string { return m.Admin }
+func (m *Manager) AdminToken() string { return m.adminToken() }
 
 // InstallCode: an admin's install code for this life (24h, 7d, 30d), as
 // the Add a machine dialog shows it, and when it expires.

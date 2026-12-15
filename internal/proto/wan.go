@@ -222,9 +222,9 @@ func (c *Conn) StartKeepalive(every, idle time.Duration) {
 		return
 	}
 	atomic.StoreInt64(&c.dl.idle, int64(idle))
-	tick := every
-	if TightPingEvery > 0 && TightPingEvery < tick {
-		tick = TightPingEvery
+	tick, tight := every, TightPingEvery
+	if tight > 0 && tight < tick {
+		tick = tight
 	}
 	c.kaOnce.Do(func() {
 		go func() {
@@ -233,8 +233,8 @@ func (c *Conn) StartKeepalive(every, idle time.Duration) {
 			last := time.Now()
 			for now := range t.C {
 				gap := every
-				if atomic.LoadInt64(&c.dl.tight) > 0 && TightPingEvery > 0 {
-					gap = TightPingEvery
+				if atomic.LoadInt64(&c.dl.tight) > 0 && tight > 0 {
+					gap = tight
 				}
 				if now.Sub(last) < gap-tick/2 {
 					continue

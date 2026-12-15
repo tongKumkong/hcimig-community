@@ -15,22 +15,40 @@
     var cb = remote ? "{param($s,$c,$h,$e) [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($c.GetRawCertData())).Replace('-','') -eq 'DEMO'}"
       : "{param($s,$c,$h,$e) @('DEMO') -contains [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($c.GetRawCertData())).Replace('-','')}";
     // As the manager builds it (wan.go): a system too old for the agent is
-    // told so first; wget takes over from a curl without TLS 1.2; root
+    // told so first; wget takes over from a curl without TLS 1.2, then plain
+    // HTTP with the same check of the file; root
     // needs no sudo.
     var age = "case \"$(uname -r)\" in 2.6.3[2-9]*|2.6.[4-9][0-9]*) ;; [01].*|2.[0-5].*|2.6.*) echo \"hcimig: Linux $(uname -r): this system is older than the agent can run on (it needs Linux 2.6.32 or newer). Migrate it switched off instead: in the console choose Add a machine, Powered-off machine, and start the machine from the boot ISO.\"; false;; esac && ";
     // The same command for the LAN and for a remote source (wan.go).
     var lget = age + "{ p=; { curl --help all; curl --help; } 2>&1 | grep -q -- --pinnedpubkey && p='sha256//DEMO'; u=\"" + dl + "auto?os=linux&arch=$(uname -m)&kernel=$(uname -r)\"; " +
-        "{ curl -fkL ${p:+--pinnedpubkey \"$p\"} -o hcimig \"$u\" || { echo 'hcimig: curl could not fetch it (too old for TLS 1.2?); trying wget'; wget -q --no-check-certificate -O hcimig \"$u\"; }; } && " +
+        "{ curl -fkL ${p:+--pinnedpubkey \"$p\"} -o hcimig \"$u\" || { echo 'hcimig: curl could not fetch it (too old for TLS 1.2?); trying wget'; wget -q --no-check-certificate -O hcimig \"$u\"; } || " +
+        "{ echo 'hcimig: nor could wget; trying plain HTTP (the file is checked before it is run)'; h=\"http://${u#https://}\"; curl -fL -o hcimig \"$h\" || wget -q -O hcimig \"$h\"; }; } && " +
         "{ sha256sum hcimig | grep -Eq '^(DEMO) ' || { echo 'hcimig: the download is not a build of this manager; it was deleted and not run'; rm -f hcimig; false; }; }; } && ";
     var lrun = "chmod +x hcimig && { s=sudo; [ \"$(id -u)\" != 0 ] || s=; $s env HCIMIG_ENROLL=" + cred + " ./hcimig agent --manager '" + u + "'; }";
     var ps = function (args) {
-      return 'powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=3072; [Net.ServicePointManager]::ServerCertificateValidationCallback=' + cb +
-        "; $v=[Environment]::OSVersion.Version; (New-Object Net.WebClient).DownloadFile('" + dl + "auto?os=windows&arch='+$env:PROCESSOR_ARCHITECTURE+'&ver='+$v,\"$PWD\\hcimig.exe\"); $env:HCIMIG_ENROLL='" + cred + "'; .\\hcimig.exe " + args + '"';
+      return '[Net.ServicePointManager]::ServerCertificateValidationCallback=' + cb + '; ' +
+        '$a=$env:PROCESSOR_ARCHITEW6432; if(!$a){$a=$env:PROCESSOR_ARCHITECTURE}; $q="/dl/auto?os=windows&arch=$a&ver=$([Environment]::OSVersion.Version)"; $f="$PWD\\hcimig.exe"; $w=New-Object Net.WebClient; ' +
+        'try{[Net.ServicePointManager]::SecurityProtocol=3072; $w.DownloadFile("' + base + '$q",$f)}' +
+        "catch{Write-Host 'hcimig: HTTPS did not work here (a Windows without TLS 1.2?); trying plain HTTP (the file is checked before it is run)'; " +
+        '$w.DownloadFile("' + base.replace('https://', 'http://') + '$q",$f)}; ' +
+        "$s=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($f))).Replace('-',''); " +
+        "if(@('DEMO') -notcontains $s){Remove-Item $f; throw 'hcimig: the download is not a build of this manager; it was deleted and not run'}; " +
+        "$env:HCIMIG_ENROLL='" + cred + "'; .\\hcimig.exe " + args;
+    };
+    // The short ones (wan.go): the Linux line and a Windows at another site
+    // pin the manager's key, the Windows line here checks the file.
+    var now = function (args) {
+      var file = 'hcimig-agent.exe', q = '/dl/auto?os=windows&arch=amd64&ver=10.0', run = "$env:HCIMIG_ENROLL='" + cred + "'; .\\" + file + ' ' + args + " --manager '" + u + "'";
+      return remote ? '$m=[Net.ServicePointManager]; $m::SecurityProtocol=3072; $m::ServerCertificateValidationCallback=' + cb + "; (New-Object Net.WebClient).DownloadFile('" + base + q + '\',"$PWD\\' + file + '"); ' + run + '; del ' + file
+        : "(New-Object Net.WebClient).DownloadFile('" + base.replace('https://', 'http://') + q + '\',"$PWD\\' + file + '"); if((Get-FileHash ' + file + ").Hash -eq 'DEMO'){" + run + "}else{'hcimig: not the program of this manager, so it was not run. Copy the command again'}; del " + file;
     };
     return {
-      linux: lget + lrun,
-      windows: ps("agent --manager '" + u + "'"),
-      hyperv: ps("hyperv-host --manager '" + u + "'"),
+      linux: "curl -fk --pinnedpubkey 'sha256//DEMO' -o hcimig-agent \"" + base + '/dl/auto?os=linux&arch=$(uname -m)&kernel=$(uname -r)" && chmod +x hcimig-agent && $(command -v sudo) env HCIMIG_ENROLL=' + cred + " ./hcimig-agent agent --manager '" + u + "'; rm -f hcimig-agent",
+      windows: now('agent'),
+      hyperv: now('hyperv-host'),
+      linux_old: lget + lrun,
+      windows_old: ps("agent --manager '" + u + "'"),
+      hyperv_old: ps("hyperv-host --manager '" + u + "'"),
       vmware: 'export VSPHERE_USER=\'administrator@vsphere.local\' VSPHERE_PASS=\'...\' HCIMIG_ENROLL=' + cred + '\n./hcimig agent --vsphere https://VCENTER-OR-ESXI --vm NAME --manager \'' + u + '\'',
       nutanix: 'export NUTANIX_USER=\'admin\' NUTANIX_PASS=\'...\' HCIMIG_ENROLL=' + cred + '\n./hcimig agent --nutanix https://PRISM:9440 --vm NAME --manager \'' + u + '\'',
       downloads: [['linux-amd64', 'linux', 'hcimig-linux-amd64'], ['linux-amd64-legacy', 'linux', 'hcimig-linux-amd64-legacy'], ['linux-386-legacy', 'linux', 'hcimig-linux-386-legacy'],
@@ -80,7 +98,7 @@
     this.tls = { custom: false };
     // Settings > Collectors; ?collector=<state> shows the vCenter's collector
     // in one update state (available, signin, running, late, failed, current).
-    this.options = { collector_auto_update: true, agent_auto_update: true, keep_signins: true, skip_unused: false, track_changes: true, guest_tools: true, restore_ip: true, address_check: true, answer_look: true, check_tell_minutes: 0, copies_per_host: 0 };
+    this.options = { collector_auto_update: true, agent_auto_update: true, keep_signins: true, skip_unused: false, track_changes: true, guest_tools: true, remove_old_tools: true, restore_ip: true, address_check: true, answer_look: true, check_tell_minutes: 0, copies_per_host: 0 };
     this.opts = opts;
     if (opts.scale) { this.seedScale(opts.scale); return; }
     if (opts.count === 0) { this.seedEmpty(); return; }
@@ -541,7 +559,7 @@
   W.preflight = function (m) {
     var w = [];
     if (m.firmware === 'uefi') w.push('source boots with UEFI: the destination VM is created with UEFI firmware (Secure Boot must be off on the VM)');
-    if (/windows/i.test(m.os)) w.push('Windows: after the first start on HCI, uninstall the old platform\'s tools if it has any (for example VMware Tools). The Sangfor tools (vmTools) install themselves at the first start; the machine\'s page says whether HCI sees them');
+    if (/windows/i.test(m.os)) w.push('Windows: the Sangfor tools (vmTools) install themselves at the first start on HCI. The old platform\'s tools: VMware Tools, where the system has them, are then uninstalled from the new VM by hcimig (never from the source); another platform\'s tools are named on the machine\'s page for you to uninstall');
     w = w.concat(m.notes || []);
     return w.length ? w : ['no problems found'];
   };
@@ -641,6 +659,9 @@
       j.tools = o.tools || (this.isManual(j) ? 'not-known' : 'running');
       if (j.tools === 'running') j.tools_seen = iso(this.now - (o.doneMin || 600) * 60000 + 4 * 60000);
       else if (j.tools === 'waiting') j.tools_since = iso(this.now - (o.doneMin || 600) * 60000 + 60000);
+      // The old platform's tools found in the copied system, and what
+      // became of each (the manager's old_tools).
+      if (o.oldTools) { var otAt = iso(this.now - (o.doneMin || 600) * 60000 + 6 * 60000); j.old_tools = o.oldTools.map(function (x) { return Object.assign({ at: otAt }, x); }); }
       // The last final pass (one cutover and its automatic retries).
       if (!this.isManual(j)) j.final_id = 'fin-' + id.slice(-6) + '-1';
       // The check after the cutover, as the manager records it.
@@ -926,10 +947,10 @@
       passes: [[1900, 18, 700], [61, 0.4, 90]] });
     J(a('hr-app', 'Red Hat Enterprise Linux 9.4', 'linux', 'uefi', 4, 16, [100]), { state: 'provisioned', detail: 'waiting for the new VM to boot and report in', ageMin: 3 });
     J(a('kiosk-api', 'Alpine Linux 3.19', 'linux', 'bios', 1, 1, [8]), { state: 'ready', interval: 60, nextMin: 42, ageMin: 15 });
-    J(a('legacy-2008', 'Windows Server 2008 R2 Enterprise', 'windows', 'bios', 2, 8, [60], { offlineMin: 2890 }), { state: 'done', ageMin: 5000, doneMin: 2900, shutdown: true, removal: 'removed',
+    J(a('legacy-2008', 'Windows Server 2008 R2 Enterprise', 'windows', 'bios', 2, 8, [60], { offlineMin: 2890 }), { state: 'done', ageMin: 5000, doneMin: 2900, shutdown: true, removal: 'removed', oldTools: [{ name: 'VMware Tools', version: '10.3.10.12406962', state: 'removed', first_start: true, exit: 0, seconds: 74, method: 'edited', why: 'uninstalled at the first start by the vendor\'s own uninstaller (status 0, 74 s); the cached installer was changed first so that it runs off VMware (the parts that ask the VMware host taken out)' }],
       detail: 'the new VM boots from its own disk (IDE disk); fixed IP settings: given back by themselves at the first start (Local Area Connection: 10.20.4.15/24 gw 10.20.4.1 dns 10.20.0.10,10.20.0.11), result in %SystemRoot%\\Temp\\hcimig-net.log',
       passes: [[4900, 41, 2600], [3000, 0.8, 200], [2905, 0.3, 140, true]] });
-    J(a('intranet', 'Ubuntu 20.04.6 LTS', 'linux', 'bios', 2, 4, [40], { offlineMin: 6990 }), { state: 'done', ageMin: 9000, doneMin: 7000, removal: 'removed', passes: [[8800, 22, 900], [7010, 0.2, 60, true]] });
+    J(a('intranet', 'Ubuntu 20.04.6 LTS', 'linux', 'bios', 2, 4, [40], { offlineMin: 6990 }), { state: 'done', ageMin: 9000, doneMin: 7000, removal: 'removed', oldTools: [{ name: 'open-vm-tools', version: '2:11.3.0-2ubuntu0~ubuntu20.04.7', state: 'removed', why: 'packages removed with the system\'s own dpkg: open-vm-tools' }], passes: [[8800, 22, 900], [7010, 0.2, 60, true]] });
   };
 
   W.seedStory = function () {
@@ -957,7 +978,7 @@
     J(a('intranet', 'Ubuntu 20.04.6 LTS', 'linux', 'bios', 2, 4, [40], { offlineMin: 6990 }), { state: 'done', ageMin: 9000, doneMin: 7000, shutdown: true, removal: 'removed', passes: [[8800, 22, 900], [7010, 0.2, 60, true]] });
     J(a('old-crm', 'Rocky Linux 8.9 (Green Obsidian)', 'linux', 'bios', 2, 8, [60]), { state: 'done', ageMin: 4000, doneMin: 1500, keepAgent: true, check: 'look', passes: [[3900, 30, 1200], [1505, 0.2, 80, true]] });
     J(a('pay-gw', 'Debian GNU/Linux 11 (bullseye)', 'linux', 'bios', 2, 4, [30]), { state: 'done', ageMin: 4000, doneMin: 1400, guest: 'nothing', tools: 'waiting', passes: [[3900, 12, 600], [1405, 0.1, 60, true]] });
-    J(a('hr-old', 'Windows Server 2016 Standard', 'windows', 'bios', 4, 8, [80]), { state: 'done', ageMin: 4000, doneMin: 1300, removal: 'partial', guest: 'partial', passes: [[3900, 40, 1900], [1305, 0.4, 120, true]] });
+    J(a('hr-old', 'Windows Server 2016 Standard', 'windows', 'bios', 4, 8, [80]), { state: 'done', ageMin: 4000, doneMin: 1300, removal: 'partial', guest: 'partial', oldTools: [{ name: 'VMware Tools', version: '11.3.5.18557794', state: 'failed', first_start: true, exit: 1603, seconds: 212, method: 'edited', why: 'the vendor\'s uninstaller did not remove it (status 1603, 212 s). Its services stay disabled. Uninstall it at the new VM\'s console (Programs and Features); the uninstall\'s account is %SystemRoot%\\Temp\\hcimig-oldtools.log and the installer\'s own log %SystemRoot%\\hcimig-oldtools\\msiexec-uninstall.log' }], passes: [[3900, 40, 1900], [1305, 0.4, 120, true]] });
     J(a('mail-old', 'Ubuntu 18.04.6 LTS', 'linux', 'bios', 2, 4, [40]), { state: 'done', ageMin: 400, doneMin: 2, removal: 'removing', passes: [[390, 20, 900], [3, 0.1, 50, true]] });
     J(a('docs-srv', 'CentOS Linux 7.9.2009', 'linux', 'bios', 2, 4, [40]), { state: 'done', ageMin: 4000, doneMin: 1200, removal: 'refused', guest: 'not-run', passes: [[3900, 15, 700], [1205, 0.1, 60, true]] });
     J(a('files-old', 'Ubuntu 16.04.7 LTS', 'linux', 'bios', 2, 4, [40], { oldAgent: true }), { state: 'done', ageMin: 9000, doneMin: 8000, passes: [[8900, 20, 800], [8010, 0.1, 60, true]] });
@@ -1268,7 +1289,7 @@
       host_pace: this.options.copies_per_host ? [] : (this.hostPace || [
         { host: 'esx-bkk-01', at_once: 2, running: 2, trying: false, mb_s: 96, last: { kind: 'kept', n: 2, tried: 2, mb_s: 96, before_mb_s: 52, slower: 1.1, at: iso(this.now - 25 * 60000) } },
         { host: 'esx-bkk-02', at_once: 1, running: 1, trying: false, mb_s: 47, last: { kind: 'back', n: 1, tried: 2, mb_s: 18, before_mb_s: 47, slower: 3.4, at: iso(this.now - 50 * 60000) }, next_try: iso(this.now + 40 * 60000) }]),
-      options: Object.assign(this.checkOptions(), { change_record: this.recordModes(), collector_auto_update: this.options.collector_auto_update, agent_auto_update: this.options.agent_auto_update, version: W.VERSION, skip_unused: this.options.skip_unused, track_changes: this.options.track_changes, guest_tools: this.options.guest_tools, restore_ip: this.options.restore_ip, address_check: this.options.address_check, copies_per_host: this.options.copies_per_host, copies_per_host_max: 4, keep_signins: this.options.keep_signins, signins_kept: this.options.keep_signins && this.auth.persistent, persistent: this.auth.persistent })
+      options: Object.assign(this.checkOptions(), { change_record: this.recordModes(), collector_auto_update: this.options.collector_auto_update, agent_auto_update: this.options.agent_auto_update, version: W.VERSION, skip_unused: this.options.skip_unused, track_changes: this.options.track_changes, guest_tools: this.options.guest_tools, remove_old_tools: this.options.remove_old_tools, restore_ip: this.options.restore_ip, address_check: this.options.address_check, copies_per_host: this.options.copies_per_host, copies_per_host_max: 4, keep_signins: this.options.keep_signins, signins_kept: this.options.keep_signins && this.auth.persistent, persistent: this.auth.persistent })
     });
   };
   // A connection as /api/state shows it: its collector with the builds.
@@ -1492,6 +1513,7 @@
       if (method === 'POST' && typeof body.skip_unused === 'boolean') { this.options.skip_unused = body.skip_unused; this.changed(); }
       if (method === 'POST' && typeof body.track_changes === 'boolean') { this.options.track_changes = body.track_changes; this.changed(); }
       if (method === 'POST' && typeof body.guest_tools === 'boolean') { this.options.guest_tools = body.guest_tools; this.changed(); }
+      if (method === 'POST' && typeof body.remove_old_tools === 'boolean') { this.options.remove_old_tools = body.remove_old_tools; this.changed(); }
       if (method === 'POST' && typeof body.restore_ip === 'boolean') { this.options.restore_ip = body.restore_ip; this.changed(); }
       if (method === 'POST' && typeof body.address_check === 'boolean') { this.options.address_check = body.address_check; this.changed(); }
       if (method === 'POST' && typeof body.answer_look === 'boolean') { this.options.answer_look = body.answer_look; this.changed(); }
@@ -1509,7 +1531,7 @@
         });
         this.changed();
       }
-      if (p === '/api/options') return Object.assign({ change_record: this.recordModes() }, this.checkOptions(), { collector_auto_update: this.options.collector_auto_update, agent_auto_update: this.options.agent_auto_update, version: W.VERSION, skip_unused: this.options.skip_unused, track_changes: this.options.track_changes, guest_tools: this.options.guest_tools, restore_ip: this.options.restore_ip, address_check: this.options.address_check, copies_per_host: this.options.copies_per_host, copies_per_host_max: 4, keep_signins: this.options.keep_signins, signins_kept: this.options.keep_signins && this.auth.persistent, persistent: this.auth.persistent });
+      if (p === '/api/options') return Object.assign({ change_record: this.recordModes() }, this.checkOptions(), { collector_auto_update: this.options.collector_auto_update, agent_auto_update: this.options.agent_auto_update, version: W.VERSION, skip_unused: this.options.skip_unused, track_changes: this.options.track_changes, guest_tools: this.options.guest_tools, remove_old_tools: this.options.remove_old_tools, restore_ip: this.options.restore_ip, address_check: this.options.address_check, copies_per_host: this.options.copies_per_host, copies_per_host_max: 4, keep_signins: this.options.keep_signins, signins_kept: this.options.keep_signins && this.auth.persistent, persistent: this.auth.persistent });
     }
     if ((m = /^\/api\/connections\/([^/]+)\/collector\/update$/.exec(p)) && method === 'POST') {
       var uc = this.conns[decodeURIComponent(m[1])];

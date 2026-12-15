@@ -63,15 +63,15 @@ English: [README.md](README.md) · เริ่มใช้งาน: [docs/quic
 
 | ต้นทาง | วิธีอ่าน | สิ่งที่อยู่ในเครื่องต้นทาง | ผ่านการใช้งานจริงแล้ว |
 |---|---|---|---|
-| **Linux server** (kernel 2.6.32 ขึ้นไป ทั้ง VM และ physical) | hcimig agent คำสั่งเดียว | ไฟล์โปรแกรมหนึ่งไฟล์ ลบออกหลัง cutover ไม่มี driver ไม่ต้อง restart | Debian 12, Ubuntu 24.04, Rocky Linux 9.6, CentOS 6.6 |
-| **Windows server หรือ PC** (Windows 7 / Server 2008 R2 ขึ้นไป) | hcimig agent ใช้ VSS shadow copy คำสั่ง PowerShell บรรทัดเดียว | ไฟล์โปรแกรมหนึ่งไฟล์ ลบออกหลัง cutover ไม่มี driver ไม่ต้อง restart | Windows Server 2019, 2022 และ Windows 7 SP1 |
-| **เครื่องใดก็ได้ที่ปิดอยู่** (Windows และ Linux รุ่นเก่า, appliance, เครื่อง physical) | boot จาก ISO ในโหมด SOURCE หรือส่งไฟล์ disk image | ไม่มี | Windows Server 2003 R2, CentOS 3.9 / 4.8 / 5.4, Ubuntu, Fedora, openSUSE |
+| **Linux server** (kernel 2.6.32 ขึ้นไป ทั้ง VM และ physical) | hcimig agent คำสั่งเดียว | ไฟล์โปรแกรมหนึ่งไฟล์ ลบออกหลัง cutover ไม่มี driver ไม่ต้อง restart | Debian 12, Ubuntu 16.04 / 18.04 / 20.04 / 22.04 / 24.04 / 26.04, Red Hat Enterprise Linux 9.4, Rocky Linux 9.6, AlmaLinux 9.5, CentOS 6.6 / 7, Oracle Linux 9.4, Anolis OS 8.9, openEuler 24.03 |
+| **Windows server หรือ PC** (Windows 7 / Server 2008 R2 ขึ้นไป) | hcimig agent ใช้ VSS shadow copy คำสั่ง PowerShell บรรทัดเดียว | ไฟล์โปรแกรมหนึ่งไฟล์ ลบออกหลัง cutover ไม่มี driver ไม่ต้อง restart | Windows Server 2008 R2, 2016, 2019, 2022, 2025, Windows 7 SP1, Windows 10 22H2 และ Windows 11 24H2 |
+| **เครื่องใดก็ได้ที่ปิดอยู่** (Windows และ Linux รุ่นเก่า, appliance, เครื่อง physical) | boot จาก ISO ในโหมด SOURCE หรือส่งไฟล์ disk image | ไม่มี | Windows Server 2003 R2 และ 2008 SP2, Windows Server 2012 R2 (ไฟล์ disk image), CentOS 3.9 / 4.8 / 5.4, Ubuntu, Fedora, openSUSE |
 | **VM บน VMware vSphere** (vCenter หรือ ESXi) | agentless: snapshot, อ่านผ่าน HTTPS, changed-block tracking | ไม่มี | ESXi 6.5 และ vCenter 6.7 |
 | **VMware site ที่ link ช้าหรืออยู่ไกล** | collector VM ขนาดเล็กที่ site นั้นเป็นผู้อ่าน VM | ไม่มี | ผ่าน vCenter 6.7 |
 | **VM บน Microsoft Hyper-V** | agentless: service บน Hyper-V host, checkpoint, ตัวอ่าน VHDX/VHD ในตัว | ไม่มี | host Windows Server 2022 หนึ่งเครื่อง: guest Windows Server 2022 และ Linux ที่เปิดอยู่ ทั้ง generation 1 และ 2 พร้อม change tracking |
 | **VM บน Nutanix AHV** | agentless ผ่าน Prism Element | ไม่มี | cluster จริง 1 แห่ง (AOS 7.3): VM Windows Server 2022 ที่เปิดอยู่ พร้อม change tracking |
 | **VM บน Sangfor HCI / SCP ที่กำลังทำงาน** (SCP และ HCI 6.11.3 ขึ้นไป) | agentless ผ่าน backup interface ของ platform | ไม่มี | SCP 6.12 |
-| **VM บน Sangfor HCI ที่ปิดอยู่** (HCI อย่างเดียว) | manager start VM จาก boot image แล้วคืนค่าเดิมให้ | ไม่มี | *Untested* บน HCI จริง |
+| **VM บน Sangfor HCI ที่ปิดอยู่** (HCI อย่างเดียว) | manager start VM จาก boot image แล้วคืนค่าเดิมให้ | ไม่มี | รันแล้วบน HCI 6.12: Windows XP SP3, Vista SP2 และ Server 2008 เครื่องละหนึ่ง disk |
 
 console ติดป้าย **Untested** ให้ทุกเส้นทางที่ยังไม่ได้ทดสอบ เครื่องสำคัญบน platform ที่ยังไม่ได้ทดสอบ
 ให้ใช้ agent ในเครื่องแทน ซึ่งใช้ได้กับทุก platform
@@ -153,6 +153,9 @@ manager รันเป็นโปรแกรมบน Linux, macOS หรื�
 - UEFI: ติดตั้ง fallback loader เมื่อไม่มี, ตั้ง display adapter ให้ระบบ UEFI start บน Sangfor HCI และ SCP ได้,
   ย้าย GPT backup header เมื่อ disk ใหม่ใหญ่กว่า
 - **ติดตั้ง Sangfor guest tools (vmTools) เอง** ตอน start ครั้งแรก ทั้ง Linux และ Windows
+- ถอน tools ของ platform เดิม (VMware Tools, open-vm-tools) ออกจาก VM ใหม่ ด้วย uninstaller ของผู้ผลิตเองและไม่ต้อง
+  restart ต้นทางยังมีครบ รันแล้วในแล็บทั้ง Linux (Red Hat Enterprise Linux 9.4, Ubuntu 20.04 ถึง 26.04, CentOS 7) และ
+  Windows (Server 2016, Windows 7)
 - Software RAID (Linux md, Windows dynamic disk) กลายเป็น disk ธรรมดาโดยค่าเริ่มต้น เลือกคงแบบเดิมได้
 - volume ที่เข้ารหัส (BitLocker, LUKS) ที่อ่านผ่าน platform หรือ boot image ถูกคัดลอกตามสภาพและระบุไว้ในบันทึก
   แยก BitLocker ที่ล็อกอยู่กับที่ suspend ไว้ได้ system volume ที่เปิด BitLocker จะถาม recovery key ตอน VM ใหม่
@@ -285,16 +288,16 @@ hcimig บอกตรง ๆ ว่าส่วนใดรันบนระ�
 | ส่วน | รันบนระบบจริงแล้ว | ยังไม่ได้ |
 |---|---|---|
 | VMware → Sangfor HCI | ESXi 6.5 และ vCenter 6.7 ไป HCI 6.12: Ubuntu และ Windows Server ครบทุกขั้น, changed-block tracking, collector | distributed port group, vSphere version อื่น |
-| Agent | Debian 12, Ubuntu 24.04, Rocky Linux 9.6, CentOS 6.6; Windows Server 2019, 2022 (domain controller ที่มี SQL Server ทำงานหนัก: VSS writer, หยุด service ก่อนการคัดลอกครั้งสุดท้าย), Windows 7 | Windows Server 2008 R2 / 2012, RHEL และ SLES เอง |
+| Agent | Debian 12, Ubuntu 16.04 / 18.04 / 20.04 / 22.04 / 24.04 / 26.04, Red Hat Enterprise Linux 9.4, Rocky Linux 9.6, AlmaLinux 9.5, CentOS 6.6 / 7, Oracle Linux 9.4, Anolis OS 8.9, openEuler 24.03, SUSE Linux Enterprise 11 / 12 / 15 / 16.1, Ubuntu 14.04 (32-bit); Windows Server 2008 R2, 2016, 2019, 2025, Windows 7, 8, 8.1, 10 และ 11, Windows Server 2022 (domain controller ที่มี SQL Server ทำงานหนัก: VSS writer, หยุด service ก่อนการคัดลอกครั้งสุดท้าย) | Windows Server 2012 / 2012 R2 |
 | Application group | Rocky Linux 9.6 สามเครื่องที่ใช้ agent (database, application, web): ลำดับ, เริ่มทีละ tier, ยกเลิก, ลองใหม่, เริ่มเฉพาะเครื่องที่พร้อม; ไม่มี request ที่ยืนยันแล้วหายไป | เครื่องที่อ่านโดยไม่มี agent, สมาชิกที่อยู่บน SCP |
-| ระบบเก่าที่ปิดเครื่อง | Windows Server 2003 R2, CentOS 3.9 / 4.8 / 5.4 | Windows XP, distribution อื่นในยุคเดียวกัน |
+| ระบบเก่าที่ปิดเครื่อง | Windows XP SP3, Vista SP2, Server 2003 R2 และ 2008 SP2, CentOS 3.9 / 4.8 / 5.4 | distribution อื่นในยุคเดียวกัน |
 | Hyper-V | host Windows Server 2022 หนึ่งเครื่อง: guest Windows Server 2022 ที่เปิดอยู่ (generation 2 สอง disk และ generation 1) ย้ายครบระหว่างมีการเขียนต่อเนื่อง, guest Linux generation 1 และ 2, service บน host (อัปเดตตัวเองตาม manager), change tracking, การคัดลอกที่ถูก pause หรือ stop ทำต่อจากจุดเดิม, reference point ที่ค้างอยู่ถูกแสดงและลบออก, การปิดต้นทางหรือนำออกจากเครือข่ายก่อนการคัดลอกครั้งสุดท้าย | failover cluster และ shared storage, host version อื่น, guest Windows รุ่นเก่าที่อ่านด้วยวิธีนี้ |
 | Sangfor SCP | SCP 6.12: tenant, VPC subnet, IP แบบ fixed, การส่งมอบ, ระบบ UEFI, VM บน SCP ที่เปิดอยู่เป็นต้นทาง, การปิดต้นทางนั้นหรือนำออกจากเครือข่ายก่อนการคัดลอกครั้งสุดท้าย | SCP version อื่น, pool ที่สอง |
 | Site ระยะไกล | ผ่าน address translation จริงในแล็บ: agent, Hyper-V host, VMware collector, VM ใหม่ใน network ของ tenant, สอง tenant เป็นลูกค้าสองราย, link ขาดกลางการคัดลอก | internet จริง, อุปกรณ์ proxy, VMware site ที่ manager เข้าไม่ถึง |
 | Nutanix AHV | cluster หนึ่งแห่ง AOS 7.3 ผ่าน Prism Element: VM Windows Server 2022 ที่เปิดอยู่ (BIOS, disk 200 GiB หนึ่งลูก) ย้ายครบ อ่านโดย collector บน cluster, change tracking ผ่าน protection domain ของ hcimig เอง | guest Linux, UEFI, หลาย disk หรือหลาย storage container, VM ที่อยู่ใน protection domain อยู่แล้ว, AOS version อื่น |
 | BitLocker และ TPM | Windows Server ที่ C: และ D: เปิด BitLocker: ผ่าน agent volume มาถึงแบบถอดรหัสแล้ว; ผ่าน Hyper-V ขึ้นหน้า recovery ตอน start ครั้งแรก และถ้า suspend บนต้นทางแล้ว resume บน VM ใหม่ จะ start ได้โดยไม่ถามกุญแจ; แยกสถานะล็อกกับ suspend ได้ TPM 2.0 เสมือนถูกสร้างบน VM ใหม่ทั้งบน HCI และผ่าน SCP 6.12 | การสร้าง TPM เพราะต้นทางมี TPM แบบครบทุกขั้น, ขั้นหลังพิมพ์ recovery key, การอ่าน TPM บน VMware, Nutanix, SCP และ agent |
-| Sangfor HCI ที่ปิดอยู่เป็นต้นทาง | – | ยังไม่เคยรันกับระบบจริง |
-| การปรับ Linux | Debian, Ubuntu, Rocky, AlmaLinux, CentOS 3 ถึง 6, Fedora, openSUSE (BIOS และ UEFI, Btrfs) | Arch, SLES, Secure Boot, unified kernel image |
+| Sangfor HCI ที่ปิดอยู่เป็นต้นทาง | HCI 6.12: VM Windows Server 2008 ถูกแสดงในรายการ, start จาก boot image, ย้าย และคืนสภาพเดิม (ปิดอยู่, CD และลำดับ boot เดิม) | HCI version อื่น, VM ที่มีหลาย disk |
+| การปรับ Linux | Debian, Ubuntu, Red Hat Enterprise Linux 9.4, Rocky, AlmaLinux, Oracle Linux, CentOS 3 ถึง 7, Fedora, openSUSE และ SUSE Linux Enterprise 11 ถึง 16.1 (BIOS และ UEFI, Btrfs) | Arch, Secure Boot, unified kernel image |
 
 ทั้งหมดนี้รันในแล็บเดียว version ของ platform ที่ไม่อยู่ในรายการให้ถือว่ายังไม่ได้ทดสอบ ใช้การตรวจ connection
 ที่มีในตัว และลองกับเครื่องทดสอบก่อนเสมอ
@@ -332,7 +335,7 @@ collector ที่ VMware site หรือ Hyper-V host) เป็นผู้
 
 ได้ โดยปิดเครื่องแล้ว boot จาก ISO ในโหมด SOURCE หรือส่งไฟล์ disk image ระบบที่คัดลอกมาถูกปรับเหมือนเครื่องอื่น
 รวมถึง VirtIO driver สำหรับ Windows Server 2003 รันในแล็บแล้วกับ Windows Server 2003 R2 และ CentOS 3 ถึง 5
-ส่วน Windows XP ยังไม่ได้รัน
+รวมทั้ง Windows XP และ Vista
 
 ### ย้ายเครื่อง physical (P2V) ได้หรือไม่
 

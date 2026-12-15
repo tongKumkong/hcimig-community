@@ -349,6 +349,12 @@ func (c *Client) SetCDAndBoot(vmid, slot, cd, boot string) error {
 	return c.setCDAndBoot(vmid, slot, cd, boot, nil)
 }
 
+// SetCDBootMemory is SetCDAndBoot, and gives the VM memMB of memory in the
+// same edit.
+func (c *Client) SetCDBootMemory(vmid, slot, cd, boot string, memMB int64) error {
+	return c.setCDAndBoot(vmid, slot, cd, boot, map[string]string{"memory": strconv.FormatInt(memMB, 10)})
+}
+
 // setCDAndBoot is SetCDAndBoot with more settings named in the same edit.
 func (c *Client) setCDAndBoot(vmid, slot, cd, boot string, more map[string]string) error {
 	if slot == "" {

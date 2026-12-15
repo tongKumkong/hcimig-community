@@ -138,7 +138,8 @@ func (wb *workbook) each(f *zip.File, fn func(*xml.Decoder, xml.StartElement) er
 		return fmt.Errorf("the workbook cannot be read (%s): %v", f.Name, err)
 	}
 	defer rc.Close()
-	d := xml.NewDecoder(wb.b.reader(rc))
+	lim := &rowLimit{r: wb.b.reader(rc), left: maxRowBytes}
+	d := xml.NewDecoder(lim)
 	d.Strict = false
 	for {
 		tok, err := d.Token()
@@ -149,6 +150,7 @@ func (wb *workbook) each(f *zip.File, fn func(*xml.Decoder, xml.StartElement) er
 			return partErr(f.Name, err)
 		}
 		if se, ok := tok.(xml.StartElement); ok {
+			lim.left = maxRowBytes
 			if err := fn(d, se); err != nil {
 				return err
 			}
@@ -159,6 +161,9 @@ func (wb *workbook) each(f *zip.File, fn func(*xml.Decoder, xml.StartElement) er
 func partErr(name string, err error) error {
 	if errors.Is(err, errTooBig) {
 		return errTooBig
+	}
+	if errors.Is(err, errRowTooLong) || errors.Is(err, errKept) {
+		return err
 	}
 	return fmt.Errorf("the workbook cannot be read (%s): %v", name, err)
 }
@@ -171,7 +176,8 @@ func (wb *workbook) readShared(f *zip.File) error {
 		return fmt.Errorf("the workbook cannot be read (%s): %v", f.Name, err)
 	}
 	defer rc.Close()
-	d := xml.NewDecoder(wb.b.reader(rc))
+	lim := &rowLimit{r: wb.b.reader(rc), left: maxRowBytes}
+	d := xml.NewDecoder(lim)
 	d.Strict = false
 	var cur strings.Builder
 	var total int64
@@ -199,6 +205,7 @@ func (wb *workbook) readShared(f *zip.File) error {
 			switch t.Name.Local {
 			case "si":
 				inSI = false
+				lim.left = maxRowBytes
 				s := cur.String()
 				total += int64(len(s)) + 16
 				if total > maxSharedBytes {
@@ -245,7 +252,8 @@ func (wb *workbook) rows(s *wbSheet, fn func(cells []string) error) error {
 		return fmt.Errorf("the workbook cannot be read (%s): %v", f.Name, err)
 	}
 	defer rc.Close()
-	d := xml.NewDecoder(wb.b.reader(rc))
+	lim := &rowLimit{r: wb.b.reader(rc), left: maxRowBytes}
+	d := xml.NewDecoder(lim)
 	d.Strict = false
 	var cells []string
 	var val strings.Builder
@@ -262,6 +270,9 @@ func (wb *workbook) rows(s *wbSheet, fn func(cells []string) error) error {
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
+			if !inRow {
+				lim.left = maxRowBytes // what lies between rows is bounded element by element
+			}
 			switch t.Name.Local {
 			case "row":
 				inRow = true
@@ -296,6 +307,7 @@ func (wb *workbook) rows(s *wbSheet, fn func(cells []string) error) error {
 					}
 				}
 				inRow = false
+				lim.left = maxRowBytes
 			case "c":
 				if col >= 0 && col < maxCols {
 					s := val.String()

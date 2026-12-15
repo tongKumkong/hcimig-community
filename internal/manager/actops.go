@@ -45,6 +45,9 @@ type ActOp struct {
 	Done     []actItem  `json:"done"`
 	Refused  []actItem  `json:"refused"`
 	Progress string     `json:"progress"`
+	// Stopped: why the operation started no more machines before its end
+	// (its account was disabled, made read-only or removed).
+	Stopped string `json:"stopped,omitempty"`
 	// DoneCount, RefusedCount: the lengths of the whole lists; Cursor
 	// ("<done>.<refused>"): with GET ...?since=<cursor>, done and refused
 	// carry only what was added after it (ChangedOnly). Running is whole.
@@ -65,6 +68,31 @@ func (o *ActOp) progress() {
 	if o.State == "done" {
 		o.Progress = fmt.Sprintf("%d of %d done, %d refused", len(o.Done), o.Matched, len(o.Refused))
 	}
+	if o.Stopped != "" {
+		o.Progress += " (stopped: " + o.Stopped + ")"
+	}
+}
+
+// opAccountStopped: why an operation started by a named account may start
+// no more machines, or "" when it may (the break-glass admin's always may).
+// The same rule as for a batch: the account was disabled, made read-only,
+// or removed (a new account of the same name is another account).
+func (m *Manager) opAccountStopped(ar *http.Request) string {
+	a := acctOf(ar)
+	if a == nil {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch {
+	case m.Accounts[a.Name] != a:
+		return "the account " + a.Name + " that started the operation was removed"
+	case a.Disabled:
+		return "the account " + a.Name + " that started the operation was disabled"
+	case a.Role == RoleReadOnly:
+		return "the account " + a.Name + " that started the operation was made read-only"
+	}
+	return ""
 }
 
 func (o *ActOp) view() ActOp {
@@ -149,6 +177,21 @@ func (m *Manager) runOp(op *ActOp, action, arg string, todo []*machineRow, ar *h
 	par := opStart
 	for next < len(todo) || inFlight > 0 {
 		for next < len(todo) && inFlight < par {
+			if why := m.opAccountStopped(ar); why != "" {
+				// The account was disabled, made read-only or removed: no
+				// machine is started any more; those under way finish.
+				m.ops.mu.Lock()
+				for _, row := range todo[next:] {
+					op.Refused = append(op.Refused, actItem{ID: row.ID, Name: row.Name, Reason: why})
+				}
+				op.Waiting = 0
+				op.Stopped = why
+				op.progress()
+				m.ops.mu.Unlock()
+				m.auditResult(ar, "machines."+action+".stop", op.ID, why, trace.F{"not_started": len(todo) - next})
+				next = len(todo)
+				break
+			}
 			row := todo[next]
 			next++
 			inFlight++
@@ -167,6 +210,9 @@ func (m *Manager) runOp(op *ActOp, action, arg string, todo []*machineRow, ar *h
 				}
 				results <- opResult{it, err, time.Since(t0)}
 			}()
+		}
+		if inFlight == 0 {
+			continue // stopped with nothing under way
 		}
 		res := <-results
 		inFlight--

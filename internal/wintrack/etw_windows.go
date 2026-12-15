@@ -22,6 +22,7 @@ import (
 	"unicode/utf16"
 	"unsafe"
 
+	"hcimig/internal/statedir"
 	"hcimig/internal/transfer"
 )
 
@@ -184,14 +185,14 @@ type etw struct {
 	gone     atomic.Bool // the session ended without this program stopping it
 }
 
-func stateDir() string {
-	dir := os.Getenv("ProgramData")
-	if dir == "" {
-		dir = os.TempDir()
-	}
-	dir = filepath.Join(dir, "hcimig")
-	os.MkdirAll(dir, 0o700)
-	return dir
+// stateDir is hcimig's state folder, made safe first (only SYSTEM and
+// Administrators can write there): the marker that this program started
+// the NT Kernel Logger and the write-tracking test file are kept in it.
+func stateDir() (string, error) { return statedir.Ensure() }
+
+func dirExists(p string) bool {
+	st, err := os.Lstat(p)
+	return err == nil && st.IsDir()
 }
 
 // StopLeftover stops a kernel trace session that an hcimig left running on
@@ -201,13 +202,17 @@ func stateDir() string {
 // it. For the removal of hcimig: nothing of it keeps tracing the disks.
 // Not for a process whose own tracker still runs (Tracker.Close first).
 func StopLeftover() {
-	dir := os.Getenv("ProgramData")
-	if dir == "" {
-		dir = os.TempDir()
-	}
-	dir = filepath.Join(dir, "hcimig") // as stateDir, without making it
 	if privatePossible(windowsVersion()) {
 		control(0, privateName, controlStop)
+	}
+	// The marker is believed only in a folder that is safe; nothing is
+	// made when the folder is not there.
+	dir := statedir.Path()
+	if dir == "" || !dirExists(dir) {
+		return
+	}
+	if _, err := statedir.Ensure(); err != nil {
+		return
 	}
 	owned := filepath.Join(dir, "kernel-logger-started")
 	if _, err := os.Stat(owned); err == nil {
@@ -331,7 +336,11 @@ func (e *etw) startSession() error {
 		private = r
 	}
 	// Windows 7 / 2008 R2: only the one NT Kernel Logger session exists.
-	e.owned = filepath.Join(stateDir(), "kernel-logger-started")
+	dir, err := stateDir()
+	if err != nil {
+		return fmt.Errorf("the NT Kernel Logger session is not used: %v", err)
+	}
+	e.owned = filepath.Join(dir, "kernel-logger-started")
 	h, r := startTrace(kernelLoggerName, SystemTraceControlGUID, eventTraceRealTimeMode)
 	if r == errAccessDenied {
 		return errors.New("starting a kernel trace session needs Administrator rights")
@@ -352,7 +361,7 @@ func (e *etw) startSession() error {
 	if r != 0 {
 		return fmt.Errorf("neither a private kernel session (%v) nor the NT Kernel Logger (%v) could be started", private, r)
 	}
-	os.WriteFile(e.owned, []byte("started by hcimig; it stops the session when it ends\n"), 0o600)
+	statedir.CreateNew(e.owned, []byte("started by hcimig; it stops the session when it ends\n"))
 	e.handle, e.name = h, kernelLoggerName
 	return nil
 }
@@ -524,7 +533,11 @@ type probeFile struct {
 }
 
 func openProbe() (*probeFile, error) {
-	path := filepath.Join(stateDir(), "write-tracking-test.bin")
+	dir, err := stateDir()
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, "write-tracking-test.bin")
 	pp, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
@@ -535,6 +548,10 @@ func openProbe() (*probeFile, error) {
 		return nil, err
 	}
 	f := &probeFile{path: path, h: h, buf: transfer.AlignedBuf(probeSize), vol: syscall.InvalidHandle}
+	if err := statedir.Own(path); err != nil {
+		f.close()
+		return nil, err
+	}
 	fail := func(err error) (*probeFile, error) {
 		f.close()
 		return nil, err

@@ -67,9 +67,14 @@ type waveCounts struct {
 
 // waveState: planned / copying / ready / cutting-over / done. m.mu held.
 func (m *Manager) waveState(name string) (string, waveCounts) {
+	return m.waveStateFor(name, nil)
+}
+
+// waveStateFor: waveState over the machines sees keeps (nil: all). m.mu held.
+func (m *Manager) waveStateFor(name string, sees func(*Job) bool) (string, waveCounts) {
 	var c waveCounts
 	for _, j := range m.Jobs {
-		if j.Wave == name {
+		if j.Wave == name && (sees == nil || sees(j)) {
 			c.add(j, m.manualDest(j))
 		}
 	}
@@ -77,17 +82,47 @@ func (m *Manager) waveState(name string) (string, waveCounts) {
 }
 
 // waveCountsAll: the counts of every wave in one walk over the jobs (the
-// summary shows 50 waves: not 50 walks). m.mu held.
-func (m *Manager) waveCountsAll() map[string]waveCounts {
+// summary shows 50 waves: not 50 walks). sees: only the machines it keeps
+// (one argument at most; none or nil: all). m.mu held.
+func (m *Manager) waveCountsAll(sees ...func(*Job) bool) map[string]waveCounts {
+	var keep func(*Job) bool
+	if len(sees) > 0 {
+		keep = sees[0]
+	}
 	out := map[string]waveCounts{}
 	for _, j := range m.Jobs {
-		if j.Wave != "" {
+		if j.Wave != "" && (keep == nil || keep(j)) {
 			c := out[j.Wave]
 			c.add(j, m.manualDest(j))
 			out[j.Wave] = c
 		}
 	}
 	return out
+}
+
+// waveSees: the machines of a wave an account is told about: those in its
+// scope (a wave in its scope only narrows, it never grants). nil for an
+// admin: all of them. m.mu held when the result is called.
+func (m *Manager) waveSees(a *Account) func(*Job) bool {
+	if a == nil || a.Role == RoleAdmin {
+		return nil
+	}
+	return func(j *Job) bool { return m.seesJob(a, j) }
+}
+
+// waveFor: the wave as an account is shown it. A hold raised by a machine
+// outside its scope says only that the wave is held, and since when; not
+// which machine or why. The stored wave is not changed. m.mu held.
+func (m *Manager) waveFor(w *Wave, sees func(*Job) bool) *Wave {
+	if sees == nil || w.Hold == nil {
+		return w
+	}
+	if h := m.Jobs[w.Hold.Job]; h != nil && sees(h) {
+		return w
+	}
+	c := *w
+	c.Hold = &WaveHold{At: w.Hold.At}
+	return &c
 }
 
 func (c *waveCounts) add(j *Job, manual bool) {
@@ -179,7 +214,7 @@ func (m *Manager) waveWindows(a *Account) []interface{} {
 		}
 	}
 	sort.Slice(ws, func(a, b int) bool { return ws[a].WindowStart.Before(*ws[b].WindowStart) })
-	all := m.waveCountsAll()
+	all := m.waveCountsAll(m.waveSees(a))
 	for _, w := range ws {
 		c := all[w.Name]
 		st := waveStateOf(c)
@@ -276,18 +311,26 @@ func (m *Manager) waveWindowOver(j *Job, now time.Time) bool {
 func (m *Manager) hWaves(w http.ResponseWriter, r *http.Request) {
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/waves"), "/")
 	parts := strings.SplitN(rest, "/", 2)
+	if a := acctOf(r); a != nil && a.Role != RoleAdmin && r.Method != http.MethodGet &&
+		!(len(parts) == 2 && r.Method == http.MethodPost && listHas(waveActions, parts[1])) {
+		// Making, changing, renaming or removing a wave is an admin's,
+		// whatever the route policy let through.
+		fail(w, http.StatusForbidden, fmt.Errorf("your account %s (%s) may not change waves: an admin does", a.Name, a.Role))
+		return
+	}
 	switch {
 	case rest == "" && r.Method == http.MethodGet:
 		m.mu.Lock()
 		out := []waveView{}
 		a := acctOf(r)
-		all := m.waveCountsAll()
+		sees := m.waveSees(a)
+		all := m.waveCountsAll(sees)
 		for _, wv := range m.Waves {
 			if a != nil && a.Role != RoleAdmin && !listHas(a.Scope.Waves, wv.Name) {
 				continue
 			}
 			c := all[wv.Name]
-			out = append(out, waveView{Wave: wv, State: waveStateOf(c), Counts: c})
+			out = append(out, waveView{Wave: m.waveFor(wv, sees), State: waveStateOf(c), Counts: c})
 		}
 		m.mu.Unlock()
 		sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
@@ -367,17 +410,19 @@ func (m *Manager) hWaves(w http.ResponseWriter, r *http.Request) {
 		wv := m.Waves[parts[0]]
 		var out interface{}
 		if wv != nil {
-			st, c := m.waveState(wv.Name)
+			// An account is told only of the wave's machines in its scope.
+			sees := m.waveSees(acctOf(r))
+			st, c := m.waveStateFor(wv.Name, sees)
 			var ids []string
 			for _, j := range m.Jobs {
-				if j.Wave == wv.Name {
+				if j.Wave == wv.Name && (sees == nil || sees(j)) {
 					ids = append(ids, j.ID)
 				}
 			}
 			sort.Strings(ids)
 			// own: machines that keep a choice of their own that differs
 			// from the wave's (wavegave.go).
-			out = map[string]interface{}{"wave": wv, "state": st, "counts": c, "jobs": ids, "own": m.waveOwn(wv), "sources": m.waveSources(wv)}
+			out = map[string]interface{}{"wave": m.waveFor(wv, sees), "state": st, "counts": c, "jobs": ids, "own": m.waveOwn(wv, sees), "sources": m.waveSources(wv, sees)}
 		}
 		m.mu.Unlock()
 		if out == nil {
@@ -467,9 +512,28 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 		noSuchCall(w, r, "a wave's actions are rename, "+andList(waveActions))
 		return
 	}
+	acct := acctOf(r)
+	sees := func(j *Job) bool { return j != nil && m.seesJob(acct, j) }
 	if action == "release-hold" {
 		// A person lets the wave's planned cutovers go on although one of
-		// its machines needs a look after its cutover (goback.go).
+		// its machines needs a look after its cutover (goback.go). An
+		// account with a scope does so only when it sees the machine that
+		// holds the wave and every machine whose cutover the release lets
+		// go on; otherwise an admin releases it.
+		if acct != nil && acct.Role != RoleAdmin {
+			out := wv.Hold != nil && !sees(m.Jobs[wv.Hold.Job])
+			for _, j := range m.Jobs {
+				if out {
+					break
+				}
+				out = j.Wave == name && j.State != "done" && !sees(j)
+			}
+			if out {
+				m.mu.Unlock()
+				fail(w, http.StatusForbidden, fmt.Errorf("wave %s has machines outside the scope of your account %s: an admin releases its hold", name, acct.Name))
+				return
+			}
+		}
 		err := m.waveRelease(wv, whoOf(r))
 		m.save()
 		m.mu.Unlock()
@@ -484,8 +548,6 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 	// An account with a scope acts only on machines it sees: one named
 	// outside its scope is refused as if it did not exist, and the wave's
 	// own machines outside its scope are left alone (as /api/machines/act).
-	acct := acctOf(r)
-	sees := func(j *Job) bool { return j != nil && m.seesJob(acct, j) }
 	var ids []string
 	if action == "add" || action == "remove" {
 		ids = in.IDs
@@ -551,11 +613,17 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 			// A machine of an application group is not planned alone: its
 			// group's cutover is planned for that time (once), when all of
 			// the group's machines that are still to cut over are in this
-			// wave (appgroup.go).
+			// wave (appgroup.go). Only by an account that sees every
+			// machine of the group, as the group's own plan.
 			grouped := false
 			if j := m.Jobs[id]; j != nil && !skip && j.AppGroup != "" && m.AppGroups[j.AppGroup] != nil {
 				grouped = true
-				err = m.wavePlansGroup(name, m.AppGroups[j.AppGroup], at)
+				g := m.AppGroups[j.AppGroup]
+				if !m.groupSees(acct, g, m.groupJobs(g.Name)) {
+					err = fmt.Errorf("it is in application group %s, which has machines outside your scope: an admin plans that group's cutover", g.Name)
+				} else {
+					err = m.wavePlansGroup(name, g, at)
+				}
 			}
 			m.mu.Unlock()
 			if skip {

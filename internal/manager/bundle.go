@@ -128,8 +128,9 @@ func (m *Manager) snapshotFor(id string, a *Account) (*bundleSnap, error) {
 	}
 	type nodeView struct {
 		*Node
-		Secret string `json:"secret,omitempty"`
-		Online bool   `json:"online"`
+		Secret     string `json:"secret,omitempty"`
+		NextSecret string `json:"next_secret,omitempty"`
+		Online     bool   `json:"online"`
 	}
 	var nodes []nodeView
 	var vb strings.Builder

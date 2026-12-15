@@ -161,6 +161,16 @@ func TestPreflightNamesEncryptedVolumes(t *testing.T) {
 	}
 }
 
+// SUSE 11 and Red Hat 5 have a kernel for Xen alone; later ones do not.
+func TestPreflightNamesAXenKernel(t *testing.T) {
+	for k, want := range map[string]bool{"3.0.76-0.11-xen": true, "2.6.18-194.el5xen": true, "3.0.76-0.11-default": false, "5.10.0-xen.1.el9": false, "": false} {
+		w := strings.Join(Preflight(&inventory.Machine{Platform: "linux", OS: "SUSE", Kernel: k}), "\n")
+		if got := strings.Contains(w, "only on a Xen host"); got != want {
+			t.Errorf("%q: %v", k, got)
+		}
+	}
+}
+
 // Seen on the lab: a Windows 7 VM that already ran on HCI was told to take
 // out VMware Tools. A machine whose disks are Sangfor's has none.
 // A machine started from the boot image: the pre-check names the system
@@ -196,7 +206,7 @@ func TestPreflightOldToolsOnlyWhereThereCanBeSome(t *testing.T) {
 	if l := line(&inventory.Machine{Platform: "scp", OS: "Windows Server 2019", Firmware: "bios", Disks: disk("")}); l != "" {
 		t.Fatalf("an SCP source was told about another platform's tools: %q", l)
 	}
-	if l := line(&inventory.Machine{Platform: "windows", OS: "Windows Server 2019", Firmware: "bios", Disks: disk("VMware Virtual disk")}); !strings.Contains(l, "if it has any") {
+	if l := line(&inventory.Machine{Platform: "windows", OS: "Windows Server 2019", Firmware: "bios", Disks: disk("VMware Virtual disk")}); !strings.Contains(l, "where the system has them") || !strings.Contains(l, "never from the source") {
 		t.Fatalf("a Windows machine on another platform: %q", l)
 	}
 	if l := line(&inventory.Machine{Platform: "linux", OS: "Ubuntu 22.04", Firmware: "bios", Disks: disk("VMware Virtual disk")}); l != "" {

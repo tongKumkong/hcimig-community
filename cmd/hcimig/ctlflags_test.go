@@ -85,7 +85,8 @@ func TestCtlCreateSet(t *testing.T) {
 	base := []string{"--manager", srv.URL, "--token-file", tok, "--json"}
 	ctlMain(append(base, "create", "--source", "web01", "--set", "guest_tools=off,fix_names=0", "--set", "drop_dead_shadow_storage=off"))
 	ctlMain(append(base, "create", "--source", "web01"))
-	if len(bodies) != 2 {
+	ctlMain(append(base, "create", "--source", "web01", "--auto-start", "--wave", "w1"))
+	if len(bodies) != 3 {
 		t.Fatalf("create sent %d requests", len(bodies))
 	}
 	p, _ := bodies[0]["params"].(map[string]interface{})
@@ -94,6 +95,14 @@ func TestCtlCreateSet(t *testing.T) {
 	}
 	if _, has := bodies[1]["params"]; has {
 		t.Errorf("a create without --set sent params: %v", bodies[1]["params"])
+	}
+	// --auto-start and --wave were taken and dropped without a word (the
+	// lab, 2026-12-14: the machine stayed "new").
+	if _, has := bodies[1]["wave"]; has || bodies[1]["auto_start"] != false {
+		t.Errorf("a create without --auto-start and --wave sent: %v, %v", bodies[1]["auto_start"], bodies[1]["wave"])
+	}
+	if bodies[2]["auto_start"] != true || bodies[2]["wave"] != "w1" {
+		t.Errorf("--auto-start --wave w1 sent: %v, %v", bodies[2]["auto_start"], bodies[2]["wave"])
 	}
 	if _, err := setFlags([]string{"guest_tools"}); err == nil {
 		t.Error("--set without a value was accepted")

@@ -30,7 +30,7 @@ func TestExampleListInDocs(t *testing.T) {
 		db.WindowStart == nil || db.WindowEnd == nil || db.Verdict != Tested || db.Route != RouteAgentless || db.Owner != "B. Person" {
 		t.Fatalf("shop-db-01: %+v", db)
 	}
-	if files == nil || files.Route != RouteAgent || files.Verdict != Untested || files.BIOSUUID == "" || len(files.Flags) != 1 {
+	if files == nil || files.Route != RouteAgent || files.Verdict != Tested || files.BIOSUUID == "" || len(files.Flags) != 1 {
 		t.Fatalf("files-01: %+v", files)
 	}
 	if build == nil || build.Wave != "" || build.Destination != "" || build.Note != "not planned yet" || build.Verdict != Untested {

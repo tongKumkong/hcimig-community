@@ -14,9 +14,11 @@ else
   export HCIMIG_DATA_IN_MEMORY=1
 fi
 # What the manager hands out: the agents shipped in this image, and this very
-# boot image (read back from the boot medium) to make site ISOs from.
+# boot image (read back from the boot medium) to make site ISOs from: the
+# device load-config read the settings from (/run/hcimig/medium), never
+# another volume that happens to carry the label.
 ln -sf /usr/share/hcimig/dist/* /run/hcimig/dist/ 2>/dev/null
-if [ ! -s /run/hcimig/dist/hcimig-boot.iso ] && cd=$(blkid -L HCIMIG 2>/dev/null); then
+if [ ! -s /run/hcimig/dist/hcimig-boot.iso ] && cd=$(cat /run/hcimig/medium 2>/dev/null) && [ -b "$cd" ]; then
   cat "$cd" > /run/hcimig/dist/hcimig-boot.iso 2>/dev/null || rm -f /run/hcimig/dist/hcimig-boot.iso
 fi
 # The manager follows this machine's address by itself ("auto"), so it does

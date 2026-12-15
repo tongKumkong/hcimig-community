@@ -91,7 +91,9 @@ type TargetInfo struct {
 
 // DiskStats summarizes one disk of one pass.
 type DiskStats struct {
-	Disk        int   `json:"disk"`
+	// The 64-bit counters come first, together: some are changed with
+	// sync/atomic, which a 32-bit program can do only on an 8-byte boundary
+	// (align32).
 	Size        int64 `json:"size"`
 	Blocks      int64 `json:"blocks"`
 	Unchanged   int64 `json:"unchanged"`   // blocks identical on both sides
@@ -133,34 +135,15 @@ type DiskStats struct {
 	// Sampled: blocks outside what the source's record reported that were
 	// compared to test it (fixed check blocks and SendOptions.Sample).
 	Sampled int64 `json:"sampled,omitempty"`
-	// Audited: every block was compared while the record was asked
-	// (SendOptions.Audit).
-	Audited bool `json:"audited,omitempty"`
 	// RecordMissed: blocks that differed although the source's record did
 	// not report them as written (or said nothing changed): the record is
-	// wrong. They were sent, so the copy is complete. MissedAt: the byte
-	// offsets of the first of them (at most 16), RecordAreas: how many
-	// areas the record reported (-1: it said nothing changed).
-	RecordMissed int64   `json:"record_missed,omitempty"`
-	MissedAt     []int64 `json:"missed_at,omitempty"`
-	// MissedDiffs (filled in by a receiver from release 143 when the
-	// sender asked it to, DiskBegin.Diffs): for each block of MissedAt
-	// whose old content it read before the repair overwrote it, which 4 KiB
-	// pieces of it differed. An older receiver leaves it out.
-	MissedDiffs []BlockDiff `json:"missed_diffs,omitempty"`
-	// MissedWhere: the same in words, with the owner of each differing
-	// piece as the source names it (PlaceOwnerNamer): for the record
-	// (source.record-missed). Set by the sender.
-	MissedWhere []string `json:"missed_where,omitempty"`
+	// wrong. They were sent, so the copy is complete.
+	RecordMissed int64 `json:"record_missed,omitempty"`
 	// WrittenDuring: blocks of a running source that differed outside the
 	// old record but were written while this copy ran, as the record says
 	// when asked again after the disk was read (DuringTracker). Sent; not a
 	// fault of the record.
 	WrittenDuring int64 `json:"written_during,omitempty"`
-	// CheckPending: check blocks that differed outside the record on a
-	// running source, decided at the next pass (PassMemo.Pending).
-	CheckPending []int64 `json:"check_pending,omitempty"`
-	RecordAreas  int     `json:"record_areas,omitempty"`
 	// AllocWrong: blocks the source platform's list called unused that held
 	// data, counted once the list had been caught (SendOptions.AuditAlloc).
 	AllocWrong   int64 `json:"alloc_wrong,omitempty"`
@@ -175,6 +158,29 @@ type DiskStats struct {
 	RecvIdleMS   int64 `json:"recv_idle_ms,omitempty"`
 	WriteQueueMS int64 `json:"write_queue_ms,omitempty"`
 	WriteMS      int64 `json:"write_ms,omitempty"`
+
+	Disk int `json:"disk"`
+	// Audited: every block was compared while the record was asked
+	// (SendOptions.Audit).
+	Audited bool `json:"audited,omitempty"`
+	// MissedAt: the byte offsets of the first of the blocks of RecordMissed
+	// (at most 16).
+	MissedAt []int64 `json:"missed_at,omitempty"`
+	// MissedDiffs (filled in by a receiver from release 143 when the
+	// sender asked it to, DiskBegin.Diffs): for each block of MissedAt
+	// whose old content it read before the repair overwrote it, which 4 KiB
+	// pieces of it differed. An older receiver leaves it out.
+	MissedDiffs []BlockDiff `json:"missed_diffs,omitempty"`
+	// MissedWhere: the same in words, with the owner of each differing
+	// piece as the source names it (PlaceOwnerNamer): for the record
+	// (source.record-missed). Set by the sender.
+	MissedWhere []string `json:"missed_where,omitempty"`
+	// CheckPending: check blocks that differed outside the record on a
+	// running source, decided at the next pass (PassMemo.Pending).
+	CheckPending []int64 `json:"check_pending,omitempty"`
+	// RecordAreas: how many areas the record reported (-1: it said nothing
+	// changed).
+	RecordAreas int `json:"record_areas,omitempty"`
 }
 
 // Progress is reported periodically by both ends.

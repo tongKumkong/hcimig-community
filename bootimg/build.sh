@@ -16,6 +16,17 @@ cp bootimg/hcimig bootimg/agents/hcimig-linux-amd64
 for f in hcimig-windows-amd64.exe hcimig-linux-amd64-legacy hcimig-linux-386-legacy hcimig-windows-amd64-legacy.exe hcimig-windows-386-legacy.exe; do
   [ -f "$dist/$f" ] && cp "$dist/$f" bootimg/agents/
 done
+# The small program a migrated system sends its first-start report with, for
+# systems back to Windows 7 / Server 2008 R2 and Linux 2.6.32.
+rm -rf bootimg/report; mkdir -p bootimg/report
+for p in windows/amd64 windows/386 linux/amd64 linux/386; do
+  GOOS=${p%/*} GOARCH=${p#*/} CGO_ENABLED=0 scripts/go.sh -legacy build -trimpath -ldflags "-s -w" -o "bootimg/report/${p%/*}-${p#*/}" ./cmd/hcimig-report
+done
+# Windows Vista and Server 2008 run nothing built with a newer Go than 1.10.
+for a in amd64 386; do
+  docker run --rm -v "$root":/src -w /src -e GOOS=windows -e GOARCH=$a -e CGO_ENABLED=0 golang:1.10-alpine \
+    go build -ldflags "-s -w" -o "bootimg/report/windows60-$a" ./cmd/hcimig-report
+done
 docker build --platform linux/amd64 --build-arg VERSION="$version" --target pack -t hcimig-bootimg:build bootimg
 mkdir -p "$dist"
 id=$(docker create --platform linux/amd64 hcimig-bootimg:build true)
@@ -39,5 +50,5 @@ docker run --rm --platform linux/amd64 -v "$distabs":/d -v "$root/bootimg/hcimig
 cp docs/quick-start.md "$dist/README.md"; cp docs/quick-start.th.md "$dist/README.th.md"
 cp LICENSE NOTICE "$dist/"
 sed -i.bak -e 's|(quick-start.th.md)|(README.th.md)|' "$dist/README.md" && sed -i.bak -e 's|(quick-start.md)|(README.md)|' "$dist/README.th.md" && rm -f "$dist/README.md.bak" "$dist/README.th.md.bak"
-rm -rf bootimg/hcimig bootimg/agents
+rm -rf bootimg/hcimig bootimg/agents bootimg/report
 ls -la "$dist/hcimig-boot.iso" "$dist/hcimig-manager.iso" "$dist/vmlinuz" "$dist/initrd.img" "$dist/hardware.img"

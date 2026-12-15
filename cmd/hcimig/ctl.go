@@ -91,6 +91,9 @@ Commands:
   create --source S [--name N] [--destination D] [--disks sda,sdb] [--interval MIN]
          [--pool P --tenant T --vm-group G --network REF[=IP],... --storage-class C]  (SCP target; also for batch)
          [--keep-mac] [--no-quiesce] [--no-start] [--path auto|direct|relay] [--limit-mbps N]
+         [--auto-start]         create the new VM now and start the first copy by itself (without it the
+                                machine is added and waits)
+         [--wave W]             put the machine into this wave
          [--raid plain|as-is]   software RAID of the source (an md RAID set of Linux). Default plain:
                                 a set the source's reader can turn arrives as ONE plain disk with the
                                 same data, and its members are not copied (--disks then names disks
@@ -98,6 +101,7 @@ Commands:
                                 the set is copied with its disks and stays software RAID.
          [--set KEY=VALUE,...]  a setting of this migration that has no flag of its own (also for
                                 batch), as docs/api.md lists them: guest_tools=off, restore_ip=off,
+                                remove_old_tools=off (the old platform's tools stay in the new VM),
                                 drop_dead_shadow_storage=off, fix_names=0, ... The manager refuses a
                                 key it does not know. adapt=off leaves the copied system as it is
                                 (no driver, network setting or platform tool is added): for a
@@ -193,7 +197,7 @@ Commands:
          [--storage-class C] [--scp CONN]
                                  change where a job goes, until its cutover starts (checked as at create)
   backup <file>                  the whole manager as one file (its id, jobs, waves, archive; passwords
-                                 and the admin token only when the manager keeps sign-ins)
+                                 only when the manager keeps sign-ins; never the admin token)
   restore <file> --yes           check a backup and put it in place at the manager's next start
   network [--ip A/P] [--gw G] [--dns "D1 D2"] [--dhcp]
                                  the manager machine's own address, gateway and DNS server (boot image);
@@ -236,6 +240,9 @@ Commands:
                                  manager remove that manager's snapshots of this machine (only this one)
   manager [--name NAME]          this manager's id and name (another manager names it in its messages);
                                  --name sets the name
+  manager rotate-admin-token --yes
+                                 a new admin token: the old one stops at once, as do console sign-ins made with it; the
+                                 new one is written only to <data>/admin-token on the manager machine
   delete <job> --yes [--with-vm] remove the machine from hcimig; --with-vm also deletes the new VM hcimig
                                  made for it (never a finished migration's); without it the VM stays
   enroll [24h|7d|30d]            the install commands for sources (their code works that long, default 24h)
@@ -1064,7 +1071,10 @@ func ctlMain(args []string) {
 		}
 		body := map[string]interface{}{"source_node": str(n, "id"), "name": *name, "destination": *destn, "interval_min": *interval,
 			"keep_mac": *keepMAC, "freeze": !*noQ, "source_after": after, "shutdown_source": after == "shutdown", "start_destination": !*noStart, "path": *path, "limit_mbps": *limit,
-			"keep_agent": *keepAgent}
+			"keep_agent": *keepAgent, "auto_start": *autoStart}
+		if mf.wave != "" {
+			body["wave"] = mf.wave
+		}
 		switch *raid {
 		case "", "plain":
 		case "as-is":
@@ -1250,17 +1260,16 @@ func ctlMain(args []string) {
 				bases = append([]string{nb}, bases...)
 			}
 		}
-		var cerr error
-		for i := 0; i < 10; i++ {
-			for _, b := range bases {
-				cc := *c
-				cc.base = b
-				if _, cerr = cc.call("POST", "/api/manager/network/confirm", map[string]string{}); cerr == nil {
-					c.emit(out, func() { fmt.Println("network changed and confirmed through", b) })
-					return
-				}
-			}
-			time.Sleep(3 * time.Second)
+		b, cerr := confirmNetwork(bases, 55*time.Second, 3*time.Second, func(base string, limit time.Duration) error {
+			cc, hc := *c, *c.hc
+			hc.Timeout = limit
+			cc.base, cc.hc = base, &hc
+			_, err := cc.call("POST", "/api/manager/network/confirm", map[string]string{})
+			return err
+		})
+		if cerr == nil {
+			c.emit(out, func() { fmt.Println("network changed and confirmed through", b) })
+			return
 		}
 		fatal("the change could not be confirmed (%v): it rolls back by itself at %v", cerr, out["rolls_back_at"])
 	case "target":
@@ -1364,6 +1373,19 @@ func ctlMain(args []string) {
 			fmt.Println(str(j, "name"), "taken over from manager", from+": its next copy removes that manager's snapshots of it")
 		})
 	case "manager":
+		if len(pos) > 0 && pos[0] == "rotate-admin-token" {
+			if !*yes {
+				fatal("manager rotate-admin-token: the current admin token stops at once (scripts and other machines that hold it too), as do console sign-ins made with it: repeat with --yes")
+			}
+			out, err := c.call("POST", "/api/manager", map[string]bool{"rotate_admin_token": true})
+			if err != nil {
+				fatal("%v", err)
+			}
+			c.emit(out, func() {
+				fmt.Printf("the admin token was replaced; the new one is in %v on the manager machine (hcimig ctl there reads it from that file)\n", out["admin_token_file"])
+			})
+			break
+		}
 		var body interface{}
 		if *name != "" {
 			body = map[string]string{"name": *name}
@@ -1489,6 +1511,9 @@ func ctlMain(args []string) {
 		}
 		c.emit(out, func() {
 			ic, _ := out["install_code"].(map[string]interface{})
+			if a, b := str(out, "linux_old"), str(out, "windows_old"); a != "" && b != "" {
+				defer fmt.Printf("\nOlder Linux (RHEL/CentOS 6 and 7, SLES 11 and 12, Ubuntu 14.04, Debian 8):\n  %v\n\nOlder Windows (Windows 7 to 8.1, Server 2008 R2 to 2012 R2, 32-bit):\n  %v\n", a, b)
+			}
 			fmt.Printf("Linux source:\n  %v\n\nWindows source:\n  %v\n\nThese commands work until %v.\nPowered-off source: boot from the ISO at %v\n", out["linux"], out["windows"], ic["expires"], out["iso"])
 		})
 	default:
@@ -1646,6 +1671,9 @@ func (c *ctl) trail(id, level, step string, follow bool) {
 
 // bundle saves the diagnostics bundle of a job.
 func (c *ctl) bundle(id, out string) {
+	// The manager reads every record before it sends the first byte: 59.5 s
+	// for 131 machines on the lab (2026-12-15), and more with more of them.
+	c.hc.Timeout = 30 * time.Minute
 	p := "/api/jobs/" + url.PathEscape(id) + "/bundle"
 	if id == "" {
 		p, id = "/api/bundle", "manager"
@@ -1674,13 +1702,18 @@ func (c *ctl) bundle(id, out string) {
 		fatal("writing %s: %v", out, err)
 	}
 	c.emit(map[string]interface{}{"file": out, "bytes": n}, func() {
-		fmt.Printf("wrote %s (%d KiB). Read steps.txt in it first.\n", out, (n+1023)/1024)
+		first := "steps.txt"
+		if id == "manager" {
+			first = "README.txt"
+		}
+		fmt.Printf("wrote %s (%d KiB). Read %s in it first.\n", out, (n+1023)/1024, first)
 	})
 }
 
 // report downloads the migration report: for one job or for all of them,
 // as a page (HTML, prints well) or as CSV with one line per machine.
 func (c *ctl) report(id, out string, asCSV, cards bool, wave, group, lang string, full bool) {
+	c.hc.Timeout = 30 * time.Minute // as bundle: made whole before it is sent
 	q := url.Values{}
 	if id != "" {
 		q.Set("job", id)
@@ -1823,6 +1856,14 @@ func (c *ctl) wan(action string, pos []string, address, listen, allow, newVMs, f
 		}
 		c.emit(v, func() {
 			fmt.Printf("Join code %v (works %v time(s), expires %v). Run this on the remote machine:\n\n  %v\n", v["id"], v["max_uses"], v["expires"], v[forW])
+			old := map[string]string{
+				"linux":   "Older Linux (RHEL/CentOS 6 and 7, SLES 11 and 12, Ubuntu 14.04, Debian 8)",
+				"windows": "Older Windows (Windows 7 to 8.1, Server 2008 R2 to 2012 R2, 32-bit)",
+				"hyperv":  "Older Hyper-V host (Server 2012 R2)",
+			}[forW]
+			if o := str(v, forW+"_old"); old != "" && o != "" {
+				fmt.Printf("\n%s:\n\n  %s\n", old, o)
+			}
 		})
 	case "revoke":
 		if len(pos) < 2 {

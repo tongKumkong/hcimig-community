@@ -419,6 +419,7 @@ type sender struct {
 	// planTotal: the bytes this pass compares on all disks (Progress
 	// TotalSize): whole disks, or only the written areas and the check
 	// blocks when the source platform says what changed.
+	_         [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
 	planTotal int64
 }
 
@@ -530,7 +531,9 @@ type sendDisk struct {
 	dst   []proto.Hash
 	avail int64 // hashes received so far
 	fail  error
+	_     [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
 	stats DiskStats
+	_     [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
 	scan  int64
 	// plan: the bytes of this disk the pass compares (scan goes from 0 to
 	// plan). Estimated before the pass, exact once the disk starts.
@@ -568,15 +571,18 @@ type sendDisk struct {
 	// lastGood: offset+1 of a block that was read in full during this
 	// pass (0: none yet); atomic. Asked again when a read fails, to tell a
 	// bad place on the disk from a disk that is gone (sourceGone).
+	_        [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
 	lastGood int64
 	// free: the ranges the source's file systems call free
 	// (FreeSpaceHinter), sorted and merged; nil when it says nothing.
 	free      []Extent
-	freeBytes int64 // free-space bytes of the blocks not read for it (stats.FSFree, FSFiles)
+	_         [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
+	freeBytes int64           // free-space bytes of the blocks not read for it (stats.FSFree, FSFiles)
 	// files: the part of free that is files whose content does not matter
 	// (FreeFileHinter), for the figures only; filesBytes: their bytes in
 	// the blocks not read (stats.FSFiles).
 	files      []Extent
+	_          [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
 	filesBytes int64
 	// live: ranges read as they lie on a running machine (LiveAreaHinter):
 	// a block touching them is never evidence against the record.

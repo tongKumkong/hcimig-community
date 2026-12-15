@@ -60,6 +60,26 @@ func TestRCLocalLine(t *testing.T) {
 	}
 }
 
+// SUSE 11 and before run after.local, never rc.local.
+func TestRCFileOfASystem(t *testing.T) {
+	root := t.TempDir()
+	os.MkdirAll(filepath.Join(root, "etc/init.d"), 0o755)
+	if f := rcFile(root); f != filepath.Join(root, "etc/rc.local") {
+		t.Fatal(f)
+	}
+	os.WriteFile(filepath.Join(root, "etc/SuSE-release"), nil, 0o644)
+	f := rcFile(root)
+	if f != filepath.Join(root, "etc/init.d/after.local") {
+		t.Fatal(f)
+	}
+	if l := (svcPaths{rcLocal: f}).rcFiles(); len(l) != 2 || l[1] != "/etc/rc.local" {
+		t.Fatalf("a line of an earlier build is not found: %v", l)
+	}
+	if l := (svcPaths{rcLocal: "/etc/rc.local"}).rcFiles(); len(l) != 1 {
+		t.Fatal(l)
+	}
+}
+
 // What leaves a service: a managed agent on the machine it reads, by
 // default. Not --foreground, not a reader of VMs or images, not the boot
 // image, not the service itself.
@@ -118,5 +138,15 @@ func TestReplaceProgram(t *testing.T) {
 	}
 	if !sameFile(prog, prog) || sameFile(prog, filepath.Join(d, "other")) {
 		t.Fatal("sameFile")
+	}
+}
+
+// The service file's ExecStart: the program's path bare (systemd before 218
+// drops a line whose path is quoted), and no character systemd would replace.
+func TestUnitExecForOldSystemd(t *testing.T) {
+	got := unitExec([]string{"/usr/local/sbin/hcimig", "agent", "--manager", "https://192.0.2.1:8443#sha256=ab", "--name", "db 1; 50% of \"$A\" \\"})
+	want := `/usr/local/sbin/hcimig agent --manager https://192.0.2.1:8443#sha256=ab --name "db 1; 50%% of \"$$A\" \\"`
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 }

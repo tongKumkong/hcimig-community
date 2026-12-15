@@ -299,9 +299,39 @@ func (c *mgrClient) loop(reg func() *manager.RegisterReq, status func() interfac
 		b.reset()
 		managerAnswered()
 		for _, cmd := range out.Commands {
+			if cmd.Cmd == manager.CmdRekey {
+				c.rekey(cmd.Secret)
+				continue
+			}
 			handle(cmd)
 		}
 	}
+}
+
+// rekey takes the new node secret the manager handed this node (after a
+// copy of its machine: the old one is on the copied disks). It is written
+// to the node file first: a node that cannot keep it goes on with the old
+// one, which the manager accepts until the new one is used.
+func (c *mgrClient) rekey(secret string) {
+	if secret == "" {
+		return
+	}
+	trace.Secret(secret)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.nodeFile != "" {
+		ns := &nodeState{Manager: firstNonEmpty(c.pinned, c.base)}
+		if old, err := readNodeState(c.nodeFile); err == nil {
+			ns = old
+		}
+		ns.ID, ns.Secret = c.id, secret
+		if err := writeNodeState(c.nodeFile, ns); err != nil {
+			logf("keeping this machine's new node secret in %s: %v (the present one stays in use)", c.nodeFile, err)
+			return
+		}
+	}
+	c.secret = secret
+	tl().Event(trace.Info, "enroll.rekeyed", "this machine's node secret was renewed after a copy: the one on the copied disks no longer works", nil)
 }
 
 func nodeName(name string) string {
@@ -335,10 +365,13 @@ func managedAgent(a *agentFlags, src *passSource) {
 		// ask about.
 		enroll = nodeFileEnroll
 		// One service agent on a machine (Windows; see serviceLock).
-		if !serviceLock() {
+		if ok, err := serviceLock(); err != nil {
+			fatal("%v", err)
+		} else if !ok {
 			logf("another hcimig agent already runs as this machine's service: this one ends")
 			os.Exit(0)
 		}
+		logStateCheck()
 		go refreshTask()
 	}
 	c := newMgrClient(a.manager, enroll)
@@ -398,6 +431,9 @@ func managedAgent(a *agentFlags, src *passSource) {
 					// a cutover that waited with the source off goes on).
 					req.Knows = append(req.Knows, manager.KnowsSourceLook)
 				}
+				// It takes a new node secret after each copy of its
+				// machine (Command rekey).
+				req.Knows = append(req.Knows, manager.KnowsRekey)
 				// A reader of a VM says which, so the manager knows the
 				// VM's place on its platform.
 				switch {

@@ -97,6 +97,11 @@ type Options struct {
 	// settings back at its first start (default: it does, when the cards
 	// can be told apart; finalize.sh, block winnet).
 	NoRestoreIP bool `json:"no_restore_ip,omitempty"`
+	// NoRemoveOldTools: the OLD platform's guest tools (VMware Tools,
+	// open-vm-tools ...) stay in the migrated system (default: they are
+	// taken out of the copy, never of the source; finalize.sh, block
+	// oldtools).
+	NoRemoveOldTools bool `json:"no_remove_old_tools,omitempty"`
 	// NoAddressCheck: the boot image in a new VM does not look, before the
 	// VM's start, whether the source's addresses answer on its network
 	// (default: it looks, and a cutover waits for a person when one does;
@@ -885,6 +890,7 @@ func (m *Manager) hOptions(w http.ResponseWriter, r *http.Request) {
 			ChangeRecord     map[string]string `json:"change_record"`
 			GuestTools       *bool             `json:"guest_tools"`
 			RestoreIP        *bool             `json:"restore_ip"`
+			RemoveOldTools   *bool             `json:"remove_old_tools"`
 			AddressCheck     *bool             `json:"address_check"`
 			AnswerLook       *bool             `json:"answer_look"`
 			CheckTellMinutes *int              `json:"check_tell_minutes"`
@@ -1038,6 +1044,14 @@ func (m *Manager) hOptions(w http.ResponseWriter, r *http.Request) {
 			m.mu.Unlock()
 			m.tr.Event(trace.Info, "api", fmt.Sprintf("the %s set to %d (0 = the default); it applies from the next copy that starts", c.what, *c.v), trace.F{"what": c.what, "value": *c.v})
 		}
+		if in.RemoveOldTools != nil {
+			m.mu.Lock()
+			m.Options.NoRemoveOldTools = !*in.RemoveOldTools
+			m.save()
+			m.mu.Unlock()
+			m.tr.Event(trace.Info, "api", fmt.Sprintf("taking the old platform's guest tools out of a migrated system switched %s (applies to cutovers from now on)", map[bool]string{true: "on", false: "off"}[*in.RemoveOldTools]),
+				trace.F{"remove_old_tools": *in.RemoveOldTools})
+		}
 		if in.RestoreIP != nil {
 			m.mu.Lock()
 			m.Options.NoRestoreIP = !*in.RestoreIP
@@ -1129,7 +1143,7 @@ func (m *Manager) optionsView0() map[string]interface{} {
 		// keep_signins: the switch; signins_kept: they really are on a disk
 		// (the switch is on AND this manager's data survives a restart).
 		"skip_unused": m.Options.SkipUnused, "track_changes": !m.Options.NoChangeTracking, "guest_tools": !m.Options.NoGuestTools,
-		"restore_ip": !m.Options.NoRestoreIP, "address_check": !m.Options.NoAddressCheck, "answer_look": !m.Options.NoAnswerLook, "check_tell_minutes": m.Options.CheckTellMinutes, "copies_per_host": m.Options.CopiesPerHost, "copies_per_host_max": m.paceCeil(),
+		"restore_ip": !m.Options.NoRestoreIP, "remove_old_tools": !m.Options.NoRemoveOldTools, "address_check": !m.Options.NoAddressCheck, "answer_look": !m.Options.NoAnswerLook, "check_tell_minutes": m.Options.CheckTellMinutes, "copies_per_host": m.Options.CopiesPerHost, "copies_per_host_max": m.paceCeil(),
 		"copies_per_datastore_max": orDefault(m.Options.CopiesPerDatastoreMax, storeCeil), "copies_per_site_max": orDefault(m.Options.CopiesPerSiteMax, siteCeil),
 		"copies_total_max": orDefault(m.Options.CopiesTotalMax, totalCeil), "creates_per_destination_max": m.createCeil(),
 		"archive_after_days": orDefault(m.Options.ArchiveAfterDays, defaultArchiveDays), "time_zone": m.Options.TimeZone,

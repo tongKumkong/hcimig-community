@@ -30,9 +30,11 @@ func startDetached(name string, args ...string) error {
 // otherRuns is only asked on Windows.
 func otherRuns(string) bool { return false }
 
-func serviceLock() bool { return true }
+// serviceLock and serviceLockNamed: one service per machine is kept by
+// systemd or the restart loop elsewhere.
+func serviceLock() (bool, error) { return true, nil }
 
-func serviceLockNamed(string) bool { return true }
+func serviceLockNamed(winTask) (bool, error) { return true, nil }
 
 // serviceLockHeld is only asked on Windows.
-func serviceLockHeld(string) bool { return false }
+func serviceLockHeld(winTask) bool { return false }

@@ -153,6 +153,7 @@ func (m *Manager) reimage(j *Job, why string) error {
 	if rcv != nil {
 		rcv.switchedOff() // what reported in until now no longer runs
 	}
+	m.newJobToken(j, "its new VM was restarted from the current boot image")
 	if td, ok := drv.(dest.ToolsDropper); ok && td.ReimageDropsTools() && j.VM != nil {
 		j.VM.NoTools = true // said on the machine's page before the cutover
 	}

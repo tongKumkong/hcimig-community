@@ -280,6 +280,9 @@ func startTrace(role, node string, o *logOptions, spool string) {
 		sp, err := trace.OpenSpool(spool, int64(o.spoolMB)<<20)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s log spool %s cannot be used (%v); unshipped events are kept in memory only\n", time.Now().Format("15:04:05"), spool, err)
+			if o.textFile == "" {
+				opt.Text = "" // its readable log would lie in that folder too
+			}
 		} else {
 			opt.Spool = sp
 		}

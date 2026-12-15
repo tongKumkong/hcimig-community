@@ -440,7 +440,9 @@ func hypervHostMain(args []string) {
 		// the lock is held is read.
 		os.Remove(svc.requestFile())
 		// One host service on a machine.
-		if !serviceLockNamed(hostTask.lock) {
+		if ok, err := serviceLockNamed(hostTask); err != nil {
+			fatal("%v", err)
+		} else if !ok {
 			fmt.Fprintln(os.Stderr, "another hcimig host agent already runs as this host's service: this one ends")
 			os.Exit(0)
 		}
@@ -450,6 +452,9 @@ func hypervHostMain(args []string) {
 		spool = svc.spool // no window to read: its log stays on the host
 	}
 	startTrace("collector", host, &lo, spool)
+	if svc != nil {
+		logStateCheck()
+	}
 	hypervHostStarts()
 	c := newMgrClient(*mgr, cred)
 	if ns != nil {

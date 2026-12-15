@@ -15,6 +15,7 @@ import (
 type stateDisk struct {
 	*FileDisk
 	token string
+	_     [0]atomic.Int64 // align32
 	reads int64
 }
 

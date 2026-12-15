@@ -86,7 +86,7 @@ func (m *Manager) hNodeLogs(w http.ResponseWriter, r *http.Request) {
 func (m *Manager) ingest(id, secret string, b *trace.Batch, size int) (uint64, error) {
 	m.mu.Lock()
 	n := m.Nodes[id]
-	if n == nil || !eq(secret, n.Secret) {
+	if n == nil || !m.secretOK(n, secret) {
 		m.mu.Unlock()
 		return 0, errNodeAuth
 	}

@@ -50,7 +50,7 @@ Press **Add a machine** (top right) and choose what the machine is.
 | A VM on VMware | **VMware VM** | Sign in to vCenter or ESXi. Press **Migrate** on the VM. Nothing is installed in it. |
 | A VM on Nutanix AHV | **Nutanix AHV VM** | Sign in to Prism (Prism Element, not Prism Central). Press **Migrate** on the VM. Nothing is installed in it. |
 | A running VM on Sangfor HCI managed by SCP (6.11.3 or newer) | **Sangfor HCI VM**, then **HCI with SCP** | Sign in to SCP. Press **Migrate** on the VM. Nothing is installed in it. |
-| A powered-off VM on Sangfor HCI without SCP (untested) | **Sangfor HCI VM**, then **HCI only** | Sign in to HCI. Press **Migrate** on the VM. A running VM has to be shut down first. |
+| A powered-off VM on Sangfor HCI without SCP | **Sangfor HCI VM**, then **HCI only** | Sign in to HCI. Press **Migrate** on the VM. A running VM has to be shut down first. |
 | Any Linux machine | **Linux** | Copy the one line shown. Run it on the machine as root. |
 | Any Windows machine | **Windows** | Copy the one line shown. Run it in PowerShell as Administrator. |
 | A VM on Hyper-V | **Hyper-V VM** | Copy the one line shown. Run it on the Hyper-V host in PowerShell as Administrator. It installs a service on the host (nothing in the VMs), and the window can then be closed. Tested on one host version so far (Windows Server 2022); the check on the host says so on another. With `--foreground` added, it runs in the window instead and stops when the window is closed. |
@@ -124,7 +124,7 @@ All of this was run on one lab (VMware ESXi 6.5 with vCenter 6.7, Sangfor HCI 6.
 | Powered-off machine (boot ISO) | Yes: Windows Server 2003 R2, CentOS 3 to 5 and newer Linux |
 | Nutanix AHV VM (running) | Yes: Windows Server 2022, one disk, on one cluster (AOS 7.3) |
 | Hyper-V VM (running) | Yes: Windows Server 2022 guests of generation 1 and 2, and Linux guests, on one host (Windows Server 2022) |
-| Sangfor HCI VM through HCI only | **Not yet.** Built from the vendor's documentation. Do not use it for a real migration yet. |
+| Sangfor HCI VM through HCI only | Yes, on HCI 6.12: Windows XP SP3, Vista SP2 and Server 2008, one disk each |
 
 ## 8. Good to know
 

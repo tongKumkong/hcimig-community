@@ -23,6 +23,7 @@ type fakeHCI struct {
 	uploaded map[string][]byte // "path|name" -> content
 	field    string
 	isos     []string
+	isoSize  map[string]int64 // a size HCI lists for an ISO, when set
 
 	// For sign-in and the probe (probe_test.go).
 	key        *rsa.PrivateKey
@@ -101,9 +102,13 @@ func (f *fakeHCI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			{"name": "lab__bbbbbbbbbb", "id": "sw-lab-b", "type": "dvs"},
 		}})
 	case "/vapi/json/vtpstorage/isolist":
-		var list []map[string]string
+		var list []map[string]interface{}
 		for _, n := range f.isos {
-			list = append(list, map[string]string{"name": n, "path": "store-1/iso/" + n})
+			e := map[string]interface{}{"name": n, "path": "store-1/iso/" + n}
+			if sz, ok := f.isoSize[n]; ok {
+				e["size"] = sz
+			}
+			list = append(list, e)
 		}
 		f.ok(w, []map[string]interface{}{{"access": 1, "store_name": "DS1", "isos": list}})
 	case "/vapi/extjs/cluster/restore/upload_init":
@@ -289,5 +294,15 @@ func TestToolsRunning(t *testing.T) {
 	}
 	if _, err := d.ToolsRunning(&dest.VM{ID: "44"}); err == nil || errors.Is(err, dest.ErrVMGone) {
 		t.Fatal("a failed call must be an error")
+	}
+}
+
+// Vista has no type of its own on HCI: it is the Windows of Server 2008,
+// not the newest one a name nobody knows gets.
+func TestOstypeVista(t *testing.T) {
+	for os, want := range map[string]string{"Windows Vista (TM) Business": "ws0864", "Microsoft Windows XP": "wxp", "Windows Server 2008 R2": "ws0864", "Windows 8.1 Pro": "win864"} {
+		if got := ostype(os); got != want {
+			t.Errorf("%s: %s, want %s", os, got, want)
+		}
 	}
 }

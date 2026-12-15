@@ -3189,10 +3189,15 @@ function stateWith(jobs, extraNodes) {
         assert.strictEqual(outside.length, 1, kind + ': exactly one command');
         assert.ok(/\/dl\/auto\?os=/.test(outside[0].textContent) && !/legacy/.test(outside[0].textContent), kind + ': build picked by the server');
         const old = main.querySelector('[data-old-system]');
-        if (kind === 'hyperv') { assert.ok(!old, 'no fallback for the Hyper-V host'); continue; }
-        assert.ok(old && old.textContent.indexOf(T('old.title')) >= 0, kind + ': fallback present');
+        // The everyday command is short and says which systems it is for; the
+        // long one for older systems is in the fold, closed.
+        assert.ok(outside[0].textContent.length < 700, kind + ': short, ' + outside[0].textContent.length + ' characters');
+        assert.ok(main.textContent.indexOf(T('cmd.for.' + kind)) >= 0, kind + ': says which systems');
+        assert.ok(old && old.textContent.indexOf(T('old.title.' + kind)) >= 0, kind + ': older systems present');
         assert.ok(old.querySelector('.advanced').hidden, 'closed by default');
+        assert.ok(old.querySelector('[data-old-command]').querySelector('pre').textContent.length > outside[0].textContent.length, kind + ': the long command');
         old.querySelector('button').click(); await win.timers.advance(50);
+        if (kind === 'hyperv') { assert.ok(!main.querySelector('[data-old-link]'), 'no two steps for the Hyper-V host'); continue; }
         const o2 = main.querySelector('[data-old-system]');
         const pick = o2.querySelector('select');
         const ids = pick.querySelectorAll('option').map((x) => x.value);
@@ -3568,6 +3573,51 @@ function stateWith(jobs, extraNodes) {
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
     });
 
+    await test('settings: renew the admin token, folded under the password; a browser signed in with the old token signs in again (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&day=1', lang);
+      const T = (k, v) => win.HC.t(k, v), A = win.HC.app;
+      await visit(win, '#/settings?g=security');
+      const main = win.document.getElementById('main');
+      const fold = main.querySelectorAll('details').filter((d) => d.getAttribute('data-fold') === 'admin-token')[0];
+      assert.ok(fold && main.querySelector('[data-pwchange]').contains(fold), 'inside the password card, folded');
+      assert.ok(!fold.hasAttribute('open'), 'closed until opened');
+      const sent = [];
+      const orig = A.demo.api;
+      A.demo.api = (p, o) => { if (p === '/api/manager' && o && o.method === 'POST') sent.push(typeof o.body === 'string' ? JSON.parse(o.body) : o.body); return orig(p, o); };
+      // Cancelled: nothing is sent.
+      keyed(win, 'tok-renew').click(); await win.timers.advance(10);
+      let d = win.document.body.querySelector('dialog');
+      assert.ok(d && /is-danger/.test(d.getAttribute('class')), 'a confirmation that warns');
+      assert.ok(d.textContent.indexOf(T('tok.askStops')) >= 0 && d.textContent.indexOf(T('tok.askFile')) >= 0, 'says what stops and where the new token is');
+      d.querySelectorAll('button').filter((b) => b.textContent.indexOf(T('common.cancel')) >= 0)[0].click(); await win.timers.advance(300);
+      assert.strictEqual(sent.length, 0, 'cancel sends nothing');
+      // Confirmed: renewed, the file is named with a copy button, still signed in.
+      keyed(win, 'tok-renew').click(); await win.timers.advance(10);
+      d = win.document.body.querySelector('dialog');
+      d.querySelectorAll('button').filter((b) => b.textContent.indexOf(T('tok.renewIt')) >= 0)[0].click(); await win.timers.advance(600);
+      assert.deepStrictEqual(plain(sent), [{ rotate_admin_token: true }]);
+      const shown = main.querySelector('[data-admin-token-file]');
+      assert.ok(shown && shown.textContent.indexOf('/var/lib/hcimig/admin-token') >= 0 && shown.querySelector('.copy-btn'), 'the file, with a copy button');
+      assert.ok(toastText(win).indexOf(T('tok.done')) >= 0, 'said');
+      assert.strictEqual(A.signedIn, true, 'a password sign-in goes on');
+      // A browser signed in with the old token: back to the sign-in, told why.
+      A.demo.api = (p, o) => {
+        const r = orig(p, o);
+        if (!(p === '/api/manager' && o && o.method === 'POST')) return r;
+        const f = (x) => Object.assign({}, x, { signed_out: true });
+        return r && r.then ? r.then(f) : f(r);
+      };
+      keyed(win, 'tok-renew').click(); await win.timers.advance(10);
+      d = win.document.body.querySelector('dialog');
+      d.querySelectorAll('button').filter((b) => b.textContent.indexOf(T('tok.renewIt')) >= 0)[0].click(); await win.timers.advance(600);
+      assert.strictEqual(A.signedIn, false, 'signed out');
+      await win.timers.advance(2000);
+      const told = win.document.getElementById('main').querySelector('[data-token-renewed]');
+      assert.ok(told && told.textContent.indexOf('/var/lib/hcimig/admin-token') >= 0, 'told to sign in again, and where the new token is');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
     await test('settings: change the password, install a certificate, go back to the built-in one (' + lang + ')', async () => {
       const win = await bootDemo('?demo=1&day=1', lang);
       const T = (k, v) => win.HC.t(k, v), A = win.HC.app;
@@ -3776,7 +3826,7 @@ function stateWith(jobs, extraNodes) {
     const box = (k) => main.querySelectorAll('input').filter((x) => x.getAttribute('data-key') === k)[0];
     assert.ok(box('set-ip') && box('set-ip').checked === true, 'on by default');
     assert.ok(main.textContent.indexOf(T('set.ip.label')) >= 0 && main.textContent.indexOf(T('set.ip.hint')) >= 0, 'label and hint shown');
-    assert.ok(/nothing is changed/.test(T('set.ip.hint')) && /lists what to type/.test(T('set.ip.hint')) && /Not yet tested on real Windows/.test(T('set.ip.hint')), 'the hint says when nothing is done, what then, and that it is not proven');
+    assert.ok(/nothing is changed/.test(T('set.ip.hint')) && /lists what to type/.test(T('set.ip.hint')) && !/Not yet tested/.test(T('set.ip.hint')), 'the hint says when nothing is done and what then; it is proven, so it does not say otherwise');
     const { th } = win.HC.i18n.dicts;
     ['set.ip.label', 'set.ip.hint', 'set.ip.on', 'set.ip.off'].forEach((k) => assert.ok(th[k] && /[฀-๿]/.test(th[k]), 'Thai text for ' + k));
     assert.ok(/static/.test(th['set.ip.label']) && /DHCP/.test(th['set.ip.hint']) && /VLAN ID/.test(th['set.ip.hint']), 'technical terms stay in Latin letters in Thai');

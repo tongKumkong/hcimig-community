@@ -403,9 +403,9 @@ func (m *Manager) scpRuleTargets(mp *Mappings) error {
 		t.Pool, t.PoolName = pool.ID, pool.Name
 		tenantName := "admin"
 		if t.Tenant != "" {
-			tn, ok := findTenant(inv, t.Tenant)
-			if !ok {
-				return fmt.Errorf("%s: SCP %s has no tenant %q", what, c.Name, t.Tenant)
+			tn, err := findTenant(inv, t.Tenant)
+			if err != nil {
+				return fmt.Errorf("%s: SCP %s %v", what, c.Name, err)
 			}
 			t.Tenant, t.TenantName, tenantName = tn.ID, tn.Name, tn.Name
 		}
@@ -469,8 +469,10 @@ func orDash(s string) string {
 // (their Network is the source's network), o its origin. Returns nil
 // target only for a plain destination with nothing else to say (dst).
 // m.mu held; SCP figures come from the cache (a *needSCP error asks the
-// caller to read them first).
-func (m *Manager) resolveTarget(mp *Mappings, given *Target, destination string, o *Origin, name string, nics []dest.NICSpec, waveT *Target) (t *Target, dst string, err error) {
+// caller to read them first). a: the account asking (nil: an admin); an
+// SCP target must name a tenant in its scope before anything SCP says
+// about the target is looked at (scpTargetInScope).
+func (m *Manager) resolveTarget(mp *Mappings, given *Target, destination string, o *Origin, name string, nics []dest.NICSpec, waveT *Target, a *Account) (t *Target, dst string, err error) {
 	if given != nil && given.Pool == "" && (given.Tenant != "" || given.Group != "" || given.CreateGroup) {
 		return nil, "", errNeedsPool
 	}
@@ -513,6 +515,9 @@ func (m *Manager) resolveTarget(mp *Mappings, given *Target, destination string,
 		return nil, d, nil
 	}
 	if t.Pool != "" {
+		if err := m.scpTargetInScope(a, t); err != nil {
+			return nil, "", err
+		}
 		if err := m.scpComplete(t, nics); err != nil {
 			return nil, "", err
 		}
@@ -950,7 +955,7 @@ func (m *Manager) hResolve(w http.ResponseWriter, r *http.Request) {
 			if it.Name == "" && it.Origin == nil {
 				continue
 			}
-			_, _, err := m.resolveTarget(mp, req.Target, "", it.Origin, it.Name, it.nics, waveT)
+			_, _, err := m.resolveTarget(mp, req.Target, "", it.Origin, it.Name, it.nics, waveT, a)
 			if ns := (*needSCP)(nil); errors.As(err, &ns) {
 				need = ns
 				break
@@ -979,7 +984,7 @@ func (m *Manager) hResolve(w http.ResponseWriter, r *http.Request) {
 			unmatched++
 			continue
 		}
-		t, d, err := m.resolveTarget(mp, req.Target, "", it.Origin, it.Name, it.nics, waveT)
+		t, d, err := m.resolveTarget(mp, req.Target, "", it.Origin, it.Name, it.nics, waveT, a)
 		if err != nil {
 			it.Networks, it.Unmapped = cardViews(rawTarget(mp, req.Target, it.Origin, it.Name, waveT).clone(), it.nics, it.Origin)
 			it.Problems = append(it.Problems, err.Error())

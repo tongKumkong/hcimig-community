@@ -140,7 +140,7 @@ func TestOldNumbersAreRefreshed(t *testing.T) {
 // renewed are not refreshed again; numbers that did not move are.
 func TestLooksWhileTheSnapshotIsHeld(t *testing.T) {
 	old := spaceFresh
-	spaceFresh = 50 * time.Millisecond
+	spaceFresh = 500 * time.Millisecond
 	defer func() { spaceFresh = old }()
 	f := newFake(t)
 	f.webVM("vm-1", "poweredOn")
@@ -166,13 +166,13 @@ func TestLooksWhileTheSnapshotIsHeld(t *testing.T) {
 	f.mu.Lock()
 	real = 60
 	f.mu.Unlock()
-	time.Sleep(80 * time.Millisecond)
+	time.Sleep(600 * time.Millisecond)
 	st, err := s.Space()
 	if err != nil || len(st) != 1 || st[0].Free != 60*gib || st[0].Stale || len(f.refreshed) != 1 {
 		t.Fatalf("a look at old numbers refreshes them: %+v %v %v", st, err, f.refreshed)
 	}
 	// Somebody else refreshed in between (the stamp moved): not again.
-	time.Sleep(80 * time.Millisecond)
+	time.Sleep(600 * time.Millisecond)
 	f.mu.Lock()
 	f.setSpace("datastore-11", 1000, 55, time.Now())
 	f.mu.Unlock()

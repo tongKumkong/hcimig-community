@@ -463,12 +463,12 @@ func (c *Conn) read(p []byte, off int64) error {
 				if _, err := io.ReadFull(c.c, c.hdr[:8]); err != nil {
 					return c.fail(err)
 				}
-				at := int64(binary.BigEndian.Uint64(c.hdr[:8])) - off
 				n -= 8
-				if at < 0 || at+n > int64(len(p)) {
+				at, ok := inRequest(binary.BigEndian.Uint64(c.hdr[:8]), uint64(n), off, len(p))
+				if !ok {
 					return c.fail(errors.New("nbd: data outside the request"))
 				}
-				if _, err := io.ReadFull(c.c, p[at:at+n]); err != nil {
+				if _, err := io.ReadFull(c.c, p[at:at+int(n)]); err != nil {
 					return c.fail(err)
 				}
 			case typ == chunkOffsetHole || typ == chunkReadZero:
@@ -478,9 +478,7 @@ func (c *Conn) read(p []byte, off int64) error {
 				if _, err := io.ReadFull(c.c, c.hdr[:12]); err != nil {
 					return c.fail(err)
 				}
-				at := int64(binary.BigEndian.Uint64(c.hdr[:8])) - off
-				ln := int64(binary.BigEndian.Uint32(c.hdr[8:]))
-				if at < 0 || at+ln > int64(len(p)) {
+				if _, ok := inRequest(binary.BigEndian.Uint64(c.hdr[:8]), uint64(binary.BigEndian.Uint32(c.hdr[8:])), off, len(p)); !ok {
 					return c.fail(errors.New("nbd: hole outside the request"))
 				}
 				// p is zeros there already
@@ -509,6 +507,22 @@ func (c *Conn) read(p []byte, off int64) error {
 			return c.fail(errors.New("nbd: not a reply"))
 		}
 	}
+}
+
+// inRequest checks that a chunk of ln bytes at the export offset at lies
+// inside the request of plen bytes at off, and gives its place in the
+// request's buffer. The numbers come from the server: the check is done in
+// unsigned arithmetic that cannot wrap, so no offset or length makes the
+// caller slice outside the buffer.
+func inRequest(at, ln uint64, off int64, plen int) (int, bool) {
+	if off < 0 || plen < 0 || at < uint64(off) {
+		return 0, false
+	}
+	rel := at - uint64(off)
+	if rel > uint64(plen) || ln > uint64(plen)-rel {
+		return 0, false
+	}
+	return int(rel), true
 }
 
 // Close tells the server the reader is done and closes the connection.

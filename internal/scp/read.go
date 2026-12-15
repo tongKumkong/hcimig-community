@@ -822,7 +822,12 @@ func normMAC(m string) string {
 // SCP's id is its own, so the match is the exact name inside the pool,
 // confirmed by the MAC address of one of its cards (any case). With no MACs
 // given the name alone must be unique.
-func (c *Client) FindServer(ctx context.Context, poolID, name string, macs []string) (Server, error) {
+//
+// owners, when given, are the projects the VM may be in (the admin
+// project, where a VM made on HCI appears, and the tenant it is handed
+// to): a match in any other project is never the VM. When only such
+// matches are found the error is an *ElsewhereError, which names them.
+func (c *Client) FindServer(ctx context.Context, poolID, name string, macs []string, owners ...string) (Server, error) {
 	if poolID == "" || name == "" {
 		return Server{}, errors.New("scp: FindServer needs the pool and the VM name")
 	}
@@ -836,7 +841,18 @@ func (c *Client) FindServer(ctx context.Context, poolID, name string, macs []str
 			want[m] = true
 		}
 	}
-	var named, hits []Server
+	mayBe := func(s Server) bool {
+		if len(owners) == 0 {
+			return true
+		}
+		for _, o := range owners {
+			if o != "" && s.TenantID == o {
+				return true
+			}
+		}
+		return false
+	}
+	var named, hits, elsewhere []Server
 	for _, s := range all {
 		if s.Name != name {
 			continue
@@ -851,18 +867,21 @@ func (c *Client) FindServer(ctx context.Context, poolID, name string, macs []str
 			}
 		}
 		named = append(named, s)
-		if len(want) == 0 {
-			hits = append(hits, s)
-			continue
-		}
+		hit := len(want) == 0
 		for _, cd := range s.Cards {
-			if want[normMAC(cd.MAC)] {
-				hits = append(hits, s)
-				break
-			}
+			hit = hit || want[normMAC(cd.MAC)]
+		}
+		switch {
+		case !hit:
+		case mayBe(s):
+			hits = append(hits, s)
+		default:
+			elsewhere = append(elsewhere, s)
 		}
 	}
 	switch {
+	case len(hits) == 0 && len(elsewhere) > 0:
+		return Server{}, &ElsewhereError{Name: name, Pool: poolID, Servers: elsewhere}
 	case len(hits) == 1:
 		return hits[0], nil
 	case len(hits) > 1:
@@ -887,6 +906,22 @@ func (c *Client) FindServer(ctx context.Context, poolID, name string, macs []str
 		return Server{}, fmt.Errorf("SCP has a VM named %q in pool %s, but none of its network cards (%s) has the MAC address of the migrated VM (%s): it may be another VM with the same name",
 			name, poolID, orText(strings.Join(seen, ", "), "no MAC"), strings.Join(macs, ", "))
 	}
+}
+
+// ElsewhereError: FindServer found VMs of that name and MAC only in
+// projects the VM may not be in. None of them is the VM looked for.
+type ElsewhereError struct {
+	Name, Pool string
+	Servers    []Server
+}
+
+func (e *ElsewhereError) Error() string {
+	var at []string
+	for _, s := range e.Servers {
+		at = append(at, fmt.Sprintf("%s in project %s", s.ID, orText(s.TenantName, orText(s.TenantID, "not given"))))
+	}
+	return fmt.Sprintf("SCP lists a VM named %q in pool %s with the new VM's MAC address only in another project (%s), neither the admin project, where a VM made on HCI appears, nor the target tenant: it is not taken as the new VM and nothing is handed over. If the new VM is still to appear in SCP, hand over again later; otherwise look in SCP at who made that VM",
+		e.Name, e.Pool, strings.Join(at, "; "))
 }
 
 // OnVMware: the VM lives on a VMware pool that SCP only manages. Its disks

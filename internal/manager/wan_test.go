@@ -261,6 +261,7 @@ func TestJoinCodeOnceExpiredRevoked(t *testing.T) {
 		t.Fatal("collector first enrolment")
 	}
 	w.clock.add(48 * time.Hour)
+	nodeSilentNamed(w.m, "collector", "hcimig-collector-ab12") // it restarted
 	if col("hcimig-collector-ab12") != 200 {
 		t.Fatal("collector rejoin after restart refused")
 	}
@@ -601,10 +602,13 @@ func TestWANSecretsNowhere(t *testing.T) {
 		t.Fatalf("create code: %d %v", code, out)
 	}
 	jc := out["code"].(string)
-	if !strings.Contains(out["linux"].(string), jc) || !strings.Contains(out["linux"].(string), "--pinnedpubkey && p='sha256//") ||
-		!strings.Contains(out["linux"].(string), "wget -q --no-check-certificate") || !strings.Contains(out["linux"].(string), "sha256sum hcimig | grep -Eq") ||
-		!strings.Contains(out["linux"].(string), "https://mgr.example.com:443/dl/auto?os=linux") {
-		t.Fatalf("remote linux command: %v", out["linux"])
+	if lin := out["linux"].(string); !strings.Contains(lin, jc) || !strings.Contains(lin, "--pinnedpubkey 'sha256//") || !strings.Contains(lin, "https://mgr.example.com:443/dl/auto?os=linux") {
+		t.Fatalf("remote linux command: %s", lin)
+	}
+	if lin := out["linux_old"].(string); !strings.Contains(lin, jc) || !strings.Contains(lin, "--pinnedpubkey && p='sha256//") ||
+		!strings.Contains(lin, "wget -q --no-check-certificate") || !strings.Contains(lin, "sha256sum hcimig | grep -Eq") ||
+		!strings.Contains(lin, "https://mgr.example.com:443/dl/auto?os=linux") {
+		t.Fatalf("remote linux command for older systems: %s", lin)
 	}
 	if !strings.Contains(out["hyperv"].(string), strings.ToUpper(w.m.fp)) {
 		t.Fatalf("hyperv command does not pin the certificate: %v", out["hyperv"])
@@ -840,18 +844,23 @@ func TestAutoDownloadBothListeners(t *testing.T) {
 	if code != 200 {
 		t.Fatal(code)
 	}
-	for _, k := range []string{"linux", "windows", "hyperv"} {
+	for _, k := range []string{"linux", "windows", "hyperv", "linux_old", "windows_old", "hyperv_old"} {
 		c := out[k].(string)
 		if strings.Contains(c, "legacy") || strings.Contains(c, "\n") || !strings.Contains(c, "/dl/auto?os=") {
 			t.Errorf("%s command: %s", k, c)
 		}
 	}
-	if !strings.HasSuffix(out["linux"].(string), "|| rm -f hcimig; (exit $r)") || !strings.Contains(out["windows"].(string), `Remove-Item .\hcimig.exe`) ||
+	if !strings.HasSuffix(out["linux"].(string), "; rm -f hcimig-agent") || out["windows"] != out["windows_old"] || // no current Windows build in this dist
+		!strings.HasSuffix(out["linux_old"].(string), "|| rm -f hcimig; (exit $r)") || !strings.Contains(out["windows_old"].(string), `Remove-Item .\hcimig.exe`) ||
 		strings.Contains(fmt.Sprint(out["run_linux"]), "rm -f") || strings.Contains(fmt.Sprint(out["run_windows"]), "Remove-Item") {
 		t.Errorf("the downloaded file is removed after an install, and only by the whole command: %v / %v", out["linux"], out["windows"])
 	}
 	if !strings.Contains(out["linux"].(string), "$(uname -m)") || !strings.Contains(out["windows"].(string), "SecurityProtocol=3072") {
 		t.Errorf("commands: %v / %v", out["linux"], out["windows"])
+	}
+	// The everyday ones stay short (the owner, 2026-12-15).
+	if n := len(out["linux"].(string)); n > 700 {
+		t.Errorf("linux: %d characters: %s", n, out["linux"])
 	}
 	if dl, _ := out["downloads"].([]interface{}); len(dl) != 7 {
 		t.Errorf("downloads: %v", out["downloads"])
@@ -868,6 +877,8 @@ func TestNetworkFailureClassification(t *testing.T) {
 		"giving up after 3 attempts: proxy http://proxy:3128: dial tcp: connection refused",
 		"waiting for the destination to accept the disks: unexpected EOF",
 		"the source or destination VM is not reporting (connection lost): the source agent is not reporting in; start it again on the source",
+		// The new VM was restarted and is not taken back yet (the lab, 2026-12-15).
+		"handshake with 10.0.0.4:7443: handshake refused: unknown job",
 	}
 	hard := []string{
 		"handshake with mgr:443: handshake: the other end does not know the token (wrong token, wrong job, or the connection is being intercepted)",

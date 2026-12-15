@@ -13,14 +13,15 @@ func TestStopWhileTheSourceIsBeingOpened(t *testing.T) {
 	p := newPassCtl("j", 1)
 	p.abort()
 	said, released := 0, 0
+	waiting := make(chan struct{})
 	go func() {
-		time.Sleep(60 * time.Millisecond) // the shadow copy is made
+		<-waiting // the shadow copy is made while the stop waits for it
 		if !p.setRelease(func() { released++ }) {
 			released++ // runPass releases at once (closeOnce)
 		}
 		close(p.done)
 	}()
-	if got := stopOutcome(p, 20*time.Millisecond, 2*time.Second, func() { said++ }); got != "ended" || said != 1 || released != 1 || p.isDetached() {
+	if got := stopOutcome(p, 20*time.Millisecond, time.Minute, func() { said++; close(waiting) }); got != "ended" || said != 1 || released != 1 || p.isDetached() {
 		t.Fatalf("opening that returns: %q, said %d, released %d, detached %v", got, said, released, p.isDetached())
 	}
 	// 2. A read that hangs after the source was opened: released here, at

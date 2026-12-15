@@ -293,6 +293,7 @@ type recvDisk struct {
 	hashWG  sync.WaitGroup
 	writeWG sync.WaitGroup
 	stop    int32
+	_       [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
 	werrs   int64
 	written int64
 	errMu   sync.Mutex
@@ -301,6 +302,7 @@ type recvDisk struct {
 	span    *trace.Span
 	// Where this side's time went while the disk was open, in nanoseconds
 	// (see DiskStats.RecvIdleMS and the two after it).
+	_                        [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
 	idleNS, queueNS, writeNS int64
 	lastProg                 time.Time
 	// diffs (Msg.Diffs): before a block is written, what it held is read

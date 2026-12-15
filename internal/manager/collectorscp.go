@@ -213,8 +213,14 @@ func (s *scpSite) image(ctx context.Context, name, poolID string) (scp.Image, er
 	if err != nil {
 		return scp.Image{}, fmt.Errorf("SCP did not list its images: %v", err)
 	}
+	adm, err := s.cl.AdminTenant(ctx)
+	if err != nil {
+		return scp.Image{}, err
+	}
+	// Only the image upload made: the admin project's, with the collector's
+	// description. One of that name that someone else made is not booted.
 	for _, im := range ims {
-		if im.Name == name && im.Status == "active" && (poolID == "" || im.InPool(poolID)) {
+		if im.Name == name && im.OwnerID == adm.ID && im.Description == scpCollectorNote && im.Status == "active" && (poolID == "" || im.InPool(poolID)) {
 			return im, nil
 		}
 	}
@@ -377,7 +383,8 @@ func (s *scpSite) removeVM(ref string) error {
 }
 
 // deleteISO deletes the collector's image (only one named
-// hcimig-collector-...).
+// hcimig-collector-... that hcimig uploaded: the admin project's, with the
+// collector's description).
 func (s *scpSite) deleteISO(col *Collector, iso string) (vmware.ISORemoval, error) {
 	if !strings.HasPrefix(iso, "hcimig-collector-") {
 		return vmware.ISORemoval{}, fmt.Errorf("refusing to delete SCP image %q: not a collector image hcimig made", iso)
@@ -388,10 +395,14 @@ func (s *scpSite) deleteISO(col *Collector, iso string) (vmware.ISORemoval, erro
 	if err != nil {
 		return vmware.ISORemoval{}, err
 	}
+	adm, err := s.cl.AdminTenant(ctx)
+	if err != nil {
+		return vmware.ISORemoval{}, err
+	}
 	n := 0
 	for _, im := range ims {
-		if im.Name != iso {
-			continue
+		if im.Name != iso || im.OwnerID != adm.ID || im.Description != scpCollectorNote {
+			continue // not one upload made
 		}
 		if err := s.cl.DeleteImage(ctx, im.ID); err != nil && !scp.IsNotFound(err) {
 			return vmware.ISORemoval{}, err

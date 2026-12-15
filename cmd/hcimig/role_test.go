@@ -29,12 +29,18 @@ func TestDecideRoleWaitsUntilTheManagerSays(t *testing.T) {
 		a, err := answers[i]()
 		i++
 		return a, err
-	}, []string{"fe:fc:fe:00:00:01"}, func(s string) { said = append(said, s) }, func(time.Duration) { slept++ })
-	if got != "source" || slept != 5 {
+	}, func() []string {
+		// The card's driver is loaded a moment after this program started.
+		if slept < 2 {
+			return nil
+		}
+		return []string{"fe:fc:fe:00:00:01"}
+	}, func(s string) { said = append(said, s) }, func(time.Duration) { slept++ })
+	if got != "source" || slept != 7 {
 		t.Fatalf("%s after %d waits", got, slept)
 	}
 	all := strings.Join(said, "\n")
-	for _, want := range []string{"Nothing is written", "cannot be reached", "older than this image", "refused the question", "\"copy-everything\"", "still preparing", "SOURCE VM web01"} {
+	for _, want := range []string{"Nothing is written", "no network card", "cannot be reached", "older than this image", "refused the question", "\"copy-everything\"", "still preparing", "SOURCE VM web01"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("not said: %s\n%s", want, all)
 		}

@@ -165,17 +165,17 @@ func (m *Manager) waveReapply(old, now *Wave) waveApplied {
 			}
 		}
 	}
-	own := m.waveOwn(now)
+	own := m.waveOwn(now, nil)
 	out.OwnSourceAfter, out.OwnInterval = own.OwnSourceAfter, own.OwnInterval
 	return out
 }
 
 // waveOwn counts the machines of w, not cut over, whose own choice differs
-// from the wave's. m.mu held.
-func (m *Manager) waveOwn(w *Wave) waveApplied {
+// from the wave's; only those sees keeps (nil: all). m.mu held.
+func (m *Manager) waveOwn(w *Wave, sees func(*Job) bool) waveApplied {
 	var out waveApplied
 	for _, j := range m.Jobs {
-		if j.Wave != w.Name || j.State == "done" {
+		if j.Wave != w.Name || j.State == "done" || sees != nil && !sees(j) {
 			continue
 		}
 		if !j.gave("source_after") && j.SourceAfter != "" && j.SourceAfter != orText(w.SourceAfter, "keep") {
@@ -191,11 +191,12 @@ func (m *Manager) waveOwn(w *Wave) waveApplied {
 // waveSources: what will be done to the sources of w's machines that are
 // not cut over, by choice ("keep" also where nothing is chosen), so that a
 // person planning the wave's cutover sees how many sources stay on the
-// network beside their new VMs. m.mu held.
-func (m *Manager) waveSources(w *Wave) map[string]int {
+// network beside their new VMs. Only the machines sees keeps (nil: all).
+// m.mu held.
+func (m *Manager) waveSources(w *Wave, sees func(*Job) bool) map[string]int {
 	out := map[string]int{"keep": 0, "disconnect": 0, "shutdown": 0}
 	for _, j := range m.Jobs {
-		if j.Wave == w.Name && j.State != "done" {
+		if j.Wave == w.Name && j.State != "done" && (sees == nil || sees(j)) {
 			out[orText(j.SourceAfter, "keep")]++
 		}
 	}

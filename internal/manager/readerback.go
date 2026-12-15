@@ -66,6 +66,9 @@ func (m *Manager) readerBack(src *Node) (started, hostOff string) {
 	if c == nil || col == nil || hn == nil || !hn.online() || col.State != "ready" {
 		return "", fmt.Sprintf("the reader of this VM runs on %s, which is not reporting in: start hcimig there", what)
 	}
+	if c.needsPin() {
+		return "", c.pinText()
+	}
 	if !col.wants(src.VMRef) {
 		col.VMs = append(col.VMs, CollectorVM{VM: src.VMRef, Name: src.Name})
 	}

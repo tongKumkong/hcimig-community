@@ -96,7 +96,7 @@ func TestHandoffRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows := csvRows(t, c)
-	if len(rows) != 3 || !reflect.DeepEqual(rows[0][:len(csvColsBefore)], csvColsBefore) || !reflect.DeepEqual(rows[0][len(csvColsBefore):], append(append([]string(nil), handoffCols...), "result")) {
+	if len(rows) != 3 || !reflect.DeepEqual(rows[0][:len(csvColsBefore)], csvColsBefore) || !reflect.DeepEqual(rows[0][len(csvColsBefore):], append(append([]string(nil), handoffCols...), "result", "old_tools")) {
 		t.Fatalf("header: %q", rows[0])
 	}
 	cell := func(row []string, col string) string {

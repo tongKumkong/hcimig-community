@@ -24,6 +24,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -111,6 +112,9 @@ func contractFixtures(m *Manager) {
 			continue
 		}
 		c.URL = "https://127.0.0.1:9"
+		// Their certificates were accepted, as on a site in use: a
+		// connection without one (hci-a here) also says so on its card.
+		c.Thumbprint = strings.Repeat("ab", 32)
 	}
 	var done []*Job
 	for _, j := range m.Jobs {

@@ -216,7 +216,11 @@
       K.planNotes({ missed: c.plan_missed, waiting: c.plan_waiting }, w.name).forEach(function (n) { page.appendChild(n); });
       // Held: one of its machines needs a look after its cutover, so the
       // planned cutovers that are left wait until a person releases them.
-      if (w.hold) page.appendChild(el('div', { class: 'banner', 'data-wave-hold': w.hold.job }, U.callout('warn', t('wv.hold.title', { name: w.hold.name }),
+      // A hold raised by a machine outside the account's scope says only
+      // that the wave is held: an admin releases it.
+      if (w.hold && !w.hold.job) page.appendChild(el('div', { class: 'banner', 'data-wave-hold': '' }, U.callout('warn', t('wv.hold.titleOther'),
+        el('p', null, t('wv.hold.textOther')))));
+      else if (w.hold) page.appendChild(el('div', { class: 'banner', 'data-wave-hold': w.hold.job }, U.callout('warn', t('wv.hold.title', { name: w.hold.name }),
         el('div', null, el('p', null, t('wv.hold.text')), el('p', { class: 'server-text small' }, w.hold.why),
           el('div', { class: 'row' }, U.linkButton(t('wv.hold.open', { name: w.hold.name }), '#/machine/' + enc(w.hold.job), { variant: 'secondary', size: 'sm' }),
             act ? button(t('wv.hold.release'), { variant: 'secondary', size: 'sm', key: 'wv-release', onClick: function () {

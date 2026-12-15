@@ -243,7 +243,7 @@ func (f *prismFake) vm(name string) (string, *prismVM) {
 }
 
 func signInNutanix(m *Manager, f *prismFake) *Connection {
-	c := &Connection{Name: "esx", Kind: "nutanix", URL: f.srv.URL, User: "admin", password: prismPW}
+	c := &Connection{Name: "esx", Kind: "nutanix", URL: f.srv.URL, User: "admin", password: prismPW, Thumbprint: certOf(f.srv)}
 	m.addConnection(c)
 	return c
 }
@@ -320,7 +320,7 @@ func TestNutanixCollectorDeployAttachRemove(t *testing.T) {
 		t.Fatalf("attach %+v", a)
 	}
 	m.mu.Lock()
-	c.Thumbprint = "" // (the fake's certificate is not pinned)
+	c.Thumbprint = certOf(f.srv) // the fake's own certificate is pinned again
 	m.mu.Unlock()
 	conns.mu.Lock()
 	local := len(conns.children)
@@ -457,8 +457,10 @@ func TestNutanixCollectorUpdate(t *testing.T) {
 	f := newPrism(t)
 	m, srv := collectorManager(t, t.TempDir())
 	signInNutanix(m, f)
+	m.mu.Lock()
 	m.cfg.Version = newBuild
 	m.Options.NoCollectorAutoUpdate = true
+	m.mu.Unlock()
 	code, out := api(t, m, srv, "POST", "/api/connections/esx/collector", nil)
 	if code != 200 {
 		t.Fatalf("deploy %d %v", code, out)

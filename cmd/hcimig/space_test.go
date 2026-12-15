@@ -71,7 +71,10 @@ func fastLooks(t *testing.T) {
 	t.Helper()
 	f, i, mi := spaceFirstLook, spaceguard.Interval, spaceguard.MinInterval
 	spaceFirstLook, spaceguard.Interval, spaceguard.MinInterval = 20*time.Millisecond, 20*time.Millisecond, 10*time.Millisecond
-	t.Cleanup(func() { spaceFirstLook, spaceguard.Interval, spaceguard.MinInterval = f, i, mi })
+	t.Cleanup(func() {
+		spaceWatches.Wait()
+		spaceFirstLook, spaceguard.Interval, spaceguard.MinInterval = f, i, mi
+	})
 }
 
 type eventLog struct {

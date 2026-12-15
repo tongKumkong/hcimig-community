@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -74,9 +75,10 @@ type core struct {
 	// by hand). Lines wait in textq; when it is full they are counted and
 	// the log says how many are missing.
 	textq    chan []byte
-	textIn   uint64 // atomic: lines put into textq
-	textOut  uint64 // atomic: lines the writer has finished with
-	textLost uint64 // atomic: lines dropped because textq was full
+	_        [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
+	textIn   uint64          // atomic: lines put into textq
+	textOut  uint64          // atomic: lines the writer has finished with
+	textLost uint64          // atomic: lines dropped because textq was full
 
 	mu       sync.Mutex
 	seq      uint64
@@ -164,6 +166,8 @@ func New(o Options) *Logger {
 			max = 4 << 20
 		}
 		c.text = &RotFile{Path: o.Text, MaxBytes: max, Keep: 2}
+		// The readable log in the spool's folder: never through a link.
+		c.text.NoFollow = o.Spool != nil && filepath.Clean(filepath.Dir(o.Text)) == filepath.Clean(o.Spool.Dir())
 		c.textq = make(chan []byte, textQueueLen)
 		go c.textWriter()
 	}

@@ -51,7 +51,7 @@ English: [quick-start.md](quick-start.md)
 | VM บน VMware | **VM บน VMware** | เข้าสู่ระบบ vCenter หรือ ESXi แล้วกด **ย้าย** ที่ VM ไม่ต้องติดตั้งอะไรใน VM |
 | VM บน Nutanix AHV | **VM บน Nutanix AHV** | เข้าสู่ระบบ Prism (Prism Element ไม่ใช่ Prism Central) แล้วกด **ย้าย** ที่ VM ไม่ต้องติดตั้งอะไรใน VM |
 | VM ที่เปิดอยู่บน Sangfor HCI ที่มี SCP ดูแล (6.11.3 ขึ้นไป) | **VM บน Sangfor HCI** แล้วเลือก **HCI ที่มี SCP** | เข้าสู่ระบบ SCP แล้วกด **ย้าย** ที่ VM ไม่ต้องติดตั้งอะไรใน VM |
-| VM ที่ปิดอยู่บน Sangfor HCI ที่ไม่มี SCP (ยังไม่ได้ทดสอบ) | **VM บน Sangfor HCI** แล้วเลือก **มีแค่ HCI** | เข้าสู่ระบบ HCI แล้วกด **ย้าย** ที่ VM ถ้า VM เปิดอยู่ต้องปิดก่อน |
+| VM ที่ปิดอยู่บน Sangfor HCI ที่ไม่มี SCP | **VM บน Sangfor HCI** แล้วเลือก **มีแค่ HCI** | เข้าสู่ระบบ HCI แล้วกด **ย้าย** ที่ VM ถ้า VM เปิดอยู่ต้องปิดก่อน |
 | เครื่อง Linux ใดก็ได้ | **Linux** | คัดลอกคำสั่งบรรทัดเดียวที่แสดง แล้วรันบนเครื่องด้วยสิทธิ์ root |
 | เครื่อง Windows ใดก็ได้ | **Windows** | คัดลอกคำสั่งบรรทัดเดียวที่แสดง แล้วรันใน PowerShell ด้วยสิทธิ์ Administrator |
 | VM บน Hyper-V | **VM บน Hyper-V** | คัดลอกคำสั่งบรรทัดเดียวที่แสดง แล้วรันบน Hyper-V host ใน PowerShell ด้วยสิทธิ์ Administrator คำสั่งจะติดตั้ง service บน host (ไม่ติดตั้งอะไรใน VM) จากนั้นปิดหน้าต่างได้ ทดสอบแล้วกับ host version เดียว (Windows Server 2022) บน version อื่นการตรวจบน host จะบอกไว้ ถ้าเติม `--foreground` จะรันในหน้าต่างแทน และหยุดเมื่อปิดหน้าต่าง |
@@ -120,7 +120,7 @@ Hyper-V บน Windows Server 2022, Nutanix AOS 7.3) ให้เริ่มจ
 | เครื่องที่ปิดอยู่ (boot ISO) | แล้ว: Windows Server 2003 R2, CentOS 3 ถึง 5 และ Linux รุ่นใหม่กว่า |
 | VM บน Nutanix AHV (เปิดอยู่) | แล้ว: Windows Server 2022 1 ดิสก์ บน cluster 1 แห่ง (AOS 7.3) |
 | VM บน Hyper-V (เปิดอยู่) | แล้ว: guest Windows Server 2022 ทั้ง generation 1 และ 2 และ guest Linux บน host หนึ่งเครื่อง (Windows Server 2022) |
-| VM บน Sangfor HCI แบบมีแค่ HCI | **ยัง** สร้างจากเอกสารของผู้ผลิต ยังไม่ควรใช้กับการย้ายจริง |
+| VM บน Sangfor HCI แบบมีแค่ HCI | ได้ บน HCI 6.12: Windows XP SP3, Vista SP2 และ Server 2008 เครื่องละหนึ่งดิสก์ |
 
 ## 8. ควรรู้
 

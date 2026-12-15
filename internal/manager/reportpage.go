@@ -1090,6 +1090,7 @@ func (c reportCtx) fromTo(p *reportPage) {
 	kv(&p.Dst, w["bus"], p.BusText)
 	kv(&p.Dst, w["nic"], p.NICText)
 	kv(&p.Dst, w["tools"], p.ToolsText)
+	kv(&p.Dst, w["oldtools"], p.OldToolsText)
 
 	kv(&p.Tags, w["state"], p.StateText)
 	for _, ro := range r.Roles {

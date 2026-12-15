@@ -37,7 +37,7 @@ label_like() { :; }
 declare -A OPT
 opt()  { local v=${OPT[$1]:-}; echo "${v:-$2}"; }
 eval "$(sed -n '/^ci() {/,/^}/p' "$FIN")"
-for b in nics winvirtio guesttools winnet; do
+for b in nics winvirtio guesttools cardaddrs winnet; do
   eval "$(sed -n "/^# BEGIN $b/,/^# END $b/p" "$FIN")"
 done
 type win_network >/dev/null 2>&1 && type firstboot_windows >/dev/null 2>&1 && ok "the winnet block loads on its own" || { fail "block not found"; exit 1; }
@@ -68,7 +68,7 @@ G1='{11111111-1111-1111-1111-111111111111}'; G2='{22222222-2222-2222-2222-222222
 
 # win NAME: a Windows volume with the seeded SYSTEM hive; JOB with $2.
 win() {
-  R=$T/$1; rm -rf "$R"; mkdir -p "$R/Windows/System32/config" "$R/Windows/Temp"
+  R=$T/$1; rm -rf "$R"; mkdir -p "$R/Windows/System32/config" "$R/Windows/Temp" "$R/Windows/System32/WindowsPowerShell/v1.0"; : > "$R/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
   python3 "$T/mkhive.py" "$R/Windows/System32/config/SYSTEM" && hivexregedit --merge --prefix "$S" "$R/Windows/System32/config/SYSTEM" "$REGF" 2>"$T/seed.err" || fail "$1: hive not made: $(cat "$T/seed.err")"
   H=$R/Windows/System32/config/SYSTEM
   JOB=$T/$1.json; printf '%s' "$2" > "$JOB"
@@ -136,8 +136,16 @@ printf '%s\n' "$NET" | grep -qxF 'netsh interface ipv4 show addresses name="%NIC
 printf '%s\n' "$NET" | grep -q 'RESULT set: %NOK% of 1 card' && printf '%s\n' "$NET" | grep -q 'RESULT not all set' && printf '%s\n' "$NET" | grep -qxF 'set NLOG=%SystemRoot%\Temp\hcimig-net.log' && ok "its log is %SystemRoot%\\Temp\\hcimig-net.log and ends with a RESULT line" || fail "no RESULT line"
 # The order in the one-time script: network first, then the tools, then the removal.
 RN() { printf '%s\n' "$RUNS" | grep -n -F -x -- "$1" | head -1 | cut -d: -f1; }
-CALLN='if exist "%FB%\hcimig-net.cmd" call "%FB%\hcimig-net.cmd"'
+CALLN='if defined PARTS if exist "%FB%\hcimig-net.cmd" call "%FB%\hcimig-net.cmd"'
 [ -n "$(RN "$CALLN")" ] && [ "$(RN "$CALLN")" -lt "$(RN 'if exist "%FB%\hcimig-net.cmd" del /f /q "%FB%\hcimig-net.cmd"')" ] && [ "$(RN 'if exist "%FB%\hcimig-net.cmd" del /f /q "%FB%\hcimig-net.cmd"')" -lt "$(RN 'cd /d "%SystemRoot%\Temp\hcimig-vmtools"')" ] && [ "$(RN 'cd /d "%SystemRoot%\Temp\hcimig-vmtools"')" -lt "$(RN 'VMOptimizationTools.exe /quiet >> "%LOG%" 2>&1')" ] && ok "one script: the network settings first, then the tools" || fail "order: $RUNS"
+# A second go after the platform's installer, for a card that had no driver at the first (the
+# lab, 2026-12-15, Windows 7): the script is kept only when a card went without its settings.
+KEEPN='if defined NBAD if not "%NBAD%"=="0" if exist "%FB%\hcimig-net.cmd" copy /y "%FB%\hcimig-net.cmd" "%FB%\hcimig-net-again.cmd" >nul'
+AGAIN='if defined PARTS if exist "%FB%\hcimig-net-again.cmd" call "%FB%\hcimig-net-again.cmd"'
+[ "$(RN "$CALLN")" -lt "$(RN "$KEEPN")" ] && [ "$(RN "$KEEPN")" -lt "$(RN 'if exist "%FB%\hcimig-net.cmd" del /f /q "%FB%\hcimig-net.cmd"')" ] && ok "the network part is kept when a card went without its settings" || fail "not kept for a second go"
+[ "$(RN ':installed')" -lt "$(RN "$AGAIN")" ] && [ "$(RN "$AGAIN")" -lt "$(RN '%REP% ok %TRY% %RC% na <nul >> "%LOG%" 2>&1')" ] && [ "$(printf '%s\n' "$RUNS" | grep -cxF "$AGAIN")" = 2 ] && ok "it runs again after the platform's installer, before the report that needs the network" || fail "no second go after the tools"
+printf '%s\n' "$RUNS" | grep -B2 -xF "$AGAIN" | grep -qxF 'if defined PARTS if exist "%FB%\hcimig-net-again.cmd" setlocal' && [ "$(printf '%s\n' "$RUNS" | grep -cxF 'if defined NAGAIN endlocal')" = 2 ] && ok "with counters of its own" || fail "the second go shares its counters with the tools part"
+printf '%s\n' "$NET" | grep -qxF 'if defined NAGAIN if %TRY% GEQ 12 exit /b 1' && ok "the second go waits two minutes for the card, not ten" || fail "no shorter wait"
 [ "$(printf '%s\n' "$RUNS" | tail -1)" = 'rd /s /q "%FB%" >nul 2>&1' ] && printf '%s\n' "$RUNS" | grep -qx 'sc delete hcimig-vmtools >> "%LOG%" 2>&1' && ok "it removes its service and, last, its own folder" || fail "removal: $(printf '%s\n' "$RUNS" | tail -3)"
 is "$(svc Start)" 2 "one one-time service, started at boot"
 is "$(svc ObjectName)" LocalSystem "under the system account"
@@ -380,7 +388,20 @@ rem the fixed network settings first, then the platform guest tools; then it rem
 setlocal
 set LOG=%SystemRoot%\Temp\hcimig-net.log
 set FB=%SystemRoot%\Temp\hcimig-firstboot
-if exist "%FB%\hcimig-net.cmd" call "%FB%\hcimig-net.cmd"
+set OWN=ok
+set OFF=no
+set PARTS=1
+ver | find "Version 5." >nul && set OWN=none
+if not exist "%SystemRoot%\System32\icacls.exe" set OWN=none
+if "%OWN%"=="ok" icacls "%FB%" /setowner *S-1-5-32-544 /T /Q >> "%LOG%" 2>&1 || set OWN=failed
+if "%OWN%"=="ok" icacls "%FB%" /reset /T /Q >> "%LOG%" 2>&1 || set OWN=failed
+if "%OWN%"=="ok" icacls "%FB%" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /Q >> "%LOG%" 2>&1 || set OWN=failed
+if "%OWN%"=="ok" icacls "%FB%\*" /reset /T /Q >> "%LOG%" 2>&1 || set OWN=failed
+if "%OWN%"=="none" echo %DATE% %TIME% hcimig: first start: this Windows is older than Vista or has no icacls: the rights of %FB% stay as the adaptation left them (set offline: %OFF%) >> "%LOG%"
+if "%OWN%"=="failed" echo %DATE% %TIME% hcimig: first start: the rights of %FB% could not be limited to the system account and the Administrators (icacls, see above; set offline: %OFF%). No guest tools install, no report to the manager, no uninstall of the old platform tools. Install the tools by hand >> "%LOG%"
+if "%OWN%"=="failed" if "%OFF%"=="no" set PARTS=
+if not defined PARTS echo %DATE% %TIME% hcimig: first start: the rights were not set offline either, so nothing at all is run from %FB%: the fixed network settings, the disk policy, the shadow storage and the device settings are NOT done. Do them by hand >> "%LOG%"
+if defined PARTS if exist "%FB%\hcimig-net.cmd" call "%FB%\hcimig-net.cmd"
 if exist "%FB%\hcimig-net.cmd" del /f /q "%FB%\hcimig-net.cmd"
 :remove
 cd /d "%SystemRoot%\Temp"
@@ -446,5 +467,46 @@ if [ "$TOOLS_SCHEDULED" = windows ]; then
 else
   ok "with a tools install: not scheduled in this test's Windows (nothing to compare)"
 fi
+
+# The new VM's network gives its card an address of its own (a subnet of an SCP tenant). The
+# lab, 2026-12-14: a Windows 7 got the source's address back there and nothing reached it.
+SUBN='"cidr":"198.51.100.0/24","gw":"198.51.100.1","dhcp":true'
+seed; iface "$G1" 0 "192.0.2.10 192.0.2.11" "255.255.255.0 255.255.255.0" "192.0.2.1" "192.0.2.53" "Ethernet0"
+win cardip "$NOJOB"
+OPT=([card_addrs]="[{\"ip\":\"198.51.100.23\",$SUBN}]"); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+is "$NET_RESULT" "scheduled (Ethernet0: 198.51.100.23/24 gw 198.51.100.1 dns 192.0.2.53)" "an address chosen for the card: that one is scheduled, with the source's DNS servers"
+printf '%s\n' "$NET" | grep -qF 'source=static address=198.51.100.23 mask=255.255.255.0 gateway=198.51.100.1 ' && printf '%s\n' "$NET" | grep -qx 'set IP1=198.51.100.23' && ok "and set by the script, with the subnet's gateway" || fail "chosen address: $(printf '%s\n' "$NET" | grep 'address=')"
+! printf '%s\n' "$NET" | grep -q '192\.0\.2\.1[01]\|192\.0\.2\.1 ' && ok "nothing of the source's addresses or gateway is left in the script" || fail "old address in the script"
+has 'also had the address(es) 192.0.2.11 on the source: not set on the new VM' "$T/log" "a further address of the source is named"
+win cardsame "$NOJOB"
+OPT=([card_addrs]='[{"ip":"192.0.2.10","cidr":"192.0.2.0/24","gw":"192.0.2.1"}]'); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+is "$NET_RESULT" "scheduled (Ethernet0: 192.0.2.10/24 192.0.2.11/24 gw 192.0.2.1 dns 192.0.2.53)" "the source's own address chosen: everything as it was"
+is "$WARNINGS" 0 "and no warning"
+win cardin "$NOJOB"
+OPT=([card_addrs]='[{"cidr":"192.0.2.0/24","gw":"192.0.2.1","dhcp":true}]'); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+is "$NET_RESULT" "scheduled (Ethernet0: 192.0.2.10/24 192.0.2.11/24 gw 192.0.2.1 dns 192.0.2.53)" "no address chosen and the source's is in the subnet: given back"
+win cardout "$NOJOB"
+OPT=([card_addrs]="[{$SUBN}]"); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+case "$NET_RESULT" in "platform ("*) ok "no address chosen and the source's does not fit: the card keeps DHCP" ;; *) fail "result: $NET_RESULT" ;; esac
+[ ! -e "$NETC_F" ] && ok "and no network script is placed" || fail "a network script is there"
+has 'DNS 192.0.2.53. Set by hand what it still needs' "$T/log" "what is not set is named"
+win cardnodhcp "$NOJOB"
+OPT=([card_addrs]='[{"cidr":"198.51.100.0/24","gw":"198.51.100.1"}]'); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+has 'which is not in the new network 198.51.100.0/24: the new VM is not reachable' "$T/log" "a subnet without DHCP and no address chosen: said"
+win cardbad "$NOJOB"
+OPT=([card_addrs]='[{"ip":"1.2.3.4 & calc","cidr":"198.51.100.0/24"}]'); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+! printf '%s\n' "$NET" | grep -q calc && ok "an address that is none never reaches the script" || fail "calc in the script"
+is "$(ca_mask 25) $(ca_mask 8) $(ca_mask 32)" "255.255.255.128 255.0.0.0 255.255.255.255" "masks"
+ca_in 10.1.2.3 10.0.0.0/8 && ! ca_in 11.0.0.1 10.0.0.0/8 && ca_in 198.51.100.129 198.51.100.128/25 && ! ca_in 198.51.100.127 198.51.100.128/25 && ok "an address in a network or not" || fail "ca_in"
+# A Linux keeps its own files: told, not changed.
+: > "$T/log"; WARNINGS=0; GUEST_ADDRS="192.0.2.10"; OPT=([card_addrs]="[{\"ip\":\"198.51.100.23\",$SUBN}]"); ca_linux
+is "$WARNINGS" 0 "a Linux with a fixed address that does not fit: no warning while the platform's tools will set it"
+has 'the platform'"'"'s tools set the network'"'"'s address once they are installed' "$T/log" "the record says who sets it"
+OPT+=([guest_tools]=0); ca_linux
+is "$WARNINGS" 1 "without the tools install: a warning"
+has 'fixed address(es) 192.0.2.10 in its own network settings' "$T/log" "which names the address"
+WARNINGS=0; GUEST_ADDRS="198.51.100.23"; ca_linux; GUEST_ADDRS="198.51.100.40"; OPT=([card_addrs]="[{$SUBN}]"); ca_linux; GUEST_ADDRS=""; ca_linux; GUEST_ADDRS=192.0.2.10; OPT=([card_addrs]="[{$SUBN},{}]"); ca_linux; OPT=(); ca_linux
+is "$WARNINGS" 0 "none when it fits, when it uses DHCP, when a card's network is not known, or with no such networks"
+GUEST_ADDRS=""
 
 [ "$FAILS" = 0 ] && echo "PASS" || { echo "$FAILS check(s) failed"; exit 1; }

@@ -26,6 +26,7 @@ func collectorMain(args []string) {
 	enroll := fs.String("enroll", "", "enrollment secret of the manager (better: env HCIMIG_ENROLL)")
 	name := fs.String("name", "", "name shown in the manager (default: from --config, else the host name)")
 	cfgFile := fs.String("config", "", "JSON file with manager/enroll/name (the boot image passes /run/hcimig/config.json)")
+	nodeFile := fs.String("node-file", "", "file that keeps this collector's id and secret while its machine runs (the boot image passes one in memory)")
 	proxy := proxyFlag(fs)
 	var lo logOptions
 	lo.flags(fs, false)
@@ -60,6 +61,18 @@ func collectorMain(args []string) {
 		fatal("%v", err)
 	}
 	c := newMgrClient(*mgr, *enroll)
+	if *nodeFile != "" {
+		// The program started again on the same machine (it ended, or was
+		// restarted) proves itself with the secret it was given: once
+		// enrolled, the manager takes the collector back by its join code
+		// alone only when it was silent (its VM restarted from its image,
+		// which also empties this file).
+		if ns, err := readNodeState(*nodeFile); err == nil && ns.Name == nodeName(*name) {
+			c.id, c.secret = ns.ID, ns.Secret
+			trace.Secret(ns.Secret)
+		}
+		c.nodeFile = *nodeFile
+	}
 	sup := &collector.Supervisor{Exe: self, Manager: *mgr, Enroll: *enroll, Self: nodeName(*name), Trace: tl()}
 	readerCodes(c, sup, *enroll)
 	// Stopping the collector stops its readers first: each removes its

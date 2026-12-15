@@ -9,6 +9,12 @@ package manager
 // already enforces on every call. It is kept when the password is entered
 // again under the same name and address (after a manager restart).
 //
+// A connection without a pin (an older release added it and its server did
+// not answer while the manager started) signs in nowhere: its sign-in is
+// refused with a sentence that says how to accept the certificate, and its
+// check shows the certificate the server shows now, for an admin to accept
+// on the card (or the connection is signed in to again, which pins).
+//
 // A different certificate later is refused with a plain sentence and kept
 // as certificate_changed; an admin accepts it (POST
 // /api/connections/{name}/certificate, audited). Only when the pinned
@@ -37,6 +43,7 @@ import (
 	"strings"
 	"time"
 
+	"hcimig/internal/compat"
 	"hcimig/internal/trace"
 )
 
@@ -139,6 +146,54 @@ func (m *Manager) pinOnAdd(c *Connection, old *Connection) error {
 	return nil
 }
 
+// needsPin: the connection signs in over TLS to a platform whose client
+// would accept any certificate without a pin, and none is pinned for it.
+// Its sign-in is sent nowhere until a certificate is pinned.
+func (c *Connection) needsPin() bool {
+	switch c.Kind {
+	case "vsphere", "nutanix", "hci", "scp":
+	default:
+		return false
+	}
+	return c.Thumbprint == "" && strings.HasPrefix(strings.ToLower(c.URL), "https://")
+}
+
+// pinText: why a connection without a pin is not signed in to, and what
+// to do.
+func (c *Connection) pinText() string {
+	return fmt.Sprintf("no certificate is trusted for %s yet, so its sign-in is not sent to it: an admin accepts the certificate the server shows on the connection's card, or signs in to the connection again", c.Name)
+}
+
+// pinWanted: the check of a connection without a pin. It reads the
+// certificate the server shows (no sign-in) and keeps it as the one to
+// accept on the card; the report says that nothing is sent until then.
+// Not under m.mu.
+func (m *Manager) pinWanted(c *Connection) *compat.Report {
+	m.mu.Lock()
+	url, sn, name, kind, text := c.URL, c.ServerName, c.Name, c.Kind, c.pinText()
+	m.mu.Unlock()
+	ck := compat.Check{ID: "certificate", Title: "A certificate is trusted for this server", Core: true, Status: compat.Fail,
+		Detail: text, Blocks: "nothing is sent to this server",
+		Fix: "an admin compares the certificate the card shows with the server's own and accepts it, or signs in to the connection again"}
+	seen, err := peekCert(url, sn)
+	if err != nil {
+		ck.Detail += ". Its certificate could not be read now: " + err.Error()
+		ck.Fix = "make sure the server is reachable, then check the connection again to see its certificate; or sign in to the connection again"
+	} else {
+		m.mu.Lock()
+		if cur := m.Conns[name]; cur != nil && cur.needsPin() && (cur.CertChanged == nil || cur.CertChanged.SHA256 != seen.SHA256) {
+			cur.CertChanged = seen
+			m.save()
+		}
+		m.mu.Unlock()
+		ck.Detail += fmt.Sprintf(". It shows SHA-256 %s (%s, issued by %s)", seen.SHA256, seen.Subject, seen.Issuer)
+	}
+	m.tr.Event(trace.Warn, "connection", text, trace.F{"connection": name})
+	r := &compat.Report{Kind: kind, Target: name, When: time.Now().UTC(), Checks: []compat.Check{ck}}
+	r.Finish()
+	return r
+}
+
 // peekTimeout: how long reading a server's certificate may wait to
 // connect; pinStartWait: how long the start waits for the pins of
 // connections an older release added.
@@ -153,7 +208,9 @@ var (
 // lock when a platform client is made, so a pin must not change under
 // them): the servers are asked in parallel and the start waits at most
 // pinStartWait; one that has not answered by then is pinned at the next
-// start. It reports whether a pin was added. No other goroutine runs yet.
+// start; until then it is not signed in to (needsPin) and its card asks
+// for its certificate to be accepted. It reports whether a pin was added.
+// No other goroutine runs yet.
 func (m *Manager) pinMissing() bool {
 	var todo []*Connection
 	for _, c := range m.Conns {
@@ -176,7 +233,7 @@ func (m *Manager) pinMissing() bool {
 			defer func() { <-sem }()
 			seen, err := peekCert(url, sn)
 			if err != nil {
-				seen = nil // tried again at the next start; the clients still work
+				seen = nil // tried again at the next start; until then it signs in nowhere (needsPin)
 			}
 			ch <- found{c, seen}
 		}(c, c.URL, c.ServerName)
@@ -260,9 +317,15 @@ func (m *Manager) certCheck(c *Connection) (retry bool, err error) {
 func certView(c *Connection, cv map[string]interface{}) {
 	if c.Cert != nil {
 		cv["certificate"] = c.Cert
+	} else if c.Thumbprint != "" {
+		// Pinned by a release that kept the fingerprint only.
+		cv["certificate"] = &CertPin{SHA256: normFP(c.Thumbprint), By: "given"}
 	}
 	if c.CertChanged != nil {
 		cv["certificate_changed"] = c.CertChanged
+	}
+	if c.needsPin() {
+		cv["certificate_unpinned"] = true
 	}
 	if c.Refused != nil {
 		cv["sign_in_refused"] = c.Refused // signin.go
@@ -301,6 +364,11 @@ func (m *Manager) hCertificate(w http.ResponseWriter, r *http.Request, c *Connec
 	c.Thumbprint = seen.SHA256
 	c.Cert = &CertPin{SHA256: seen.SHA256, By: "accepted", At: seen.At, CA: seen.CA, Subject: seen.Subject, Issuer: seen.Issuer, NotAfter: seen.NotAfter}
 	c.CertChanged = nil
+	if from == "" {
+		// Readers a collector started without a pin take this one at
+		// their next start.
+		m.resendAttach(c, "the accepted certificate")
+	}
 	m.save()
 	m.mu.Unlock()
 	m.auditResult(r, "connection.certificate-accepted", c.Name, "", trace.F{"from": from, "to": seen.SHA256, "subject": seen.Subject, "issuer": seen.Issuer})

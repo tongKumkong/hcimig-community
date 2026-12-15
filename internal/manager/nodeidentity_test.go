@@ -36,7 +36,9 @@ func TestHypervHostEnrollsOnlyWithItsCode(t *testing.T) {
 	if _, err := m.registerWith(&RegisterReq{Kind: "hyperv-host", Name: "HV-B"}, "192.0.2.21", code[1], false); err == nil {
 		t.Fatal("one code made two Hyper-V hosts")
 	}
-	// The same host after a restart (it forgot its secret): the same node.
+	// The same host after a restart (it forgot its secret, and was silent
+	// meanwhile): the same node.
+	nodeSilent(m, n.ID)
 	if again, err := m.registerWith(&RegisterReq{Kind: "hyperv-host", Name: "HV-A"}, "192.0.2.20", code[1], false); err != nil || again.ID != n.ID {
 		t.Fatalf("rejoin: %v", err)
 	}
@@ -136,6 +138,8 @@ func TestPollAfterReEnrolGetsNothing(t *testing.T) {
 		got <- err
 	}()
 	time.Sleep(100 * time.Millisecond)
+	// It was restarted (silent meanwhile) while its old poll still waits.
+	nodeSilent(m, col.ID)
 	if _, err := m.register(&RegisterReq{Kind: "collector", Name: "hcimig-collector-p1"}, "192.0.2.6"); err != nil {
 		t.Fatal(err)
 	}

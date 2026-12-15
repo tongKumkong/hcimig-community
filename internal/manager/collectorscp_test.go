@@ -228,8 +228,10 @@ func TestSCPCollectorUpdate(t *testing.T) {
 	f := scptest.New(t)
 	m, srv := collectorManager(t, t.TempDir())
 	signInSCP(t, m, f)
+	m.mu.Lock()
 	m.cfg.Version = newBuild
 	m.Options.NoCollectorAutoUpdate = true
+	m.mu.Unlock()
 	code, out := api(t, m, srv, "POST", "/api/connections/esx/collector", nil)
 	if code != 200 {
 		t.Fatalf("deploy %d %v", code, out)

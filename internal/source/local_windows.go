@@ -16,7 +16,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +27,7 @@ import (
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/platform"
+	"hcimig/internal/statedir"
 	"hcimig/internal/transfer"
 	"hcimig/internal/wintrack"
 )
@@ -1903,20 +1903,31 @@ $s=Get-WmiObject Win32_ShadowCopy | Where-Object { $_.ID -eq $r.ShadowID }
 	return "", "", fmt.Errorf("creating a shadow copy failed: %v: %s", err, clip(out, 300))
 }
 
+// deleteShadow deletes shadow copy id; an id not of the shape Windows
+// gives is not put into a command.
 func deleteShadow(id string) {
-	powershell(`Get-WmiObject Win32_ShadowCopy | Where-Object { $_.ID -eq '` + id + `' } | ForEach-Object { $_.Delete() }`)
+	if script, ok := shadowDeleteScript(id); ok {
+		powershell(script)
+	}
 }
 
 // shadowTryFile is the record of shadow copy sets begun and not ended
-// (shadowset.go, shadowTryBegin).
-func shadowTryFile() string { return filepath.Join(filepath.Dir(stateFile()), "shadowset-try.txt") }
+// (shadowset.go, shadowTryBegin); "" when the state folder cannot be made
+// safe (nothing is then written or read).
+func shadowTryFile() string {
+	f, err := statedir.File("shadowset-try.txt")
+	if err != nil {
+		return ""
+	}
+	return f
+}
 
 // guardShadowTry runs f, which talks to the shadow copy service, with the
 // try written down before and struck out after.
 func guardShadowTry(o *Options, f func()) {
 	b, _ := os.ReadFile(shadowTryFile())
 	n := shadowTryState(string(b), o.Build)
-	os.WriteFile(shadowTryFile(), []byte(fmt.Sprintf("%s %d", tryBuild(o.Build), n+1)), 0o600)
+	writeState(shadowTryFile(), []byte(fmt.Sprintf("%s %d", tryBuild(o.Build), n+1)))
 	f()
 	os.Remove(shadowTryFile())
 }
@@ -1935,7 +1946,7 @@ func takeShadowSet(o *Options, want []shadowVol) *shadowSet {
 		if why != "" {
 			off = why
 		} else {
-			os.WriteFile(shadowTryFile(), []byte(write), 0o600)
+			writeState(shadowTryFile(), []byte(write))
 			set = makeShadowSet(openVSS, want, "")
 			os.Remove(shadowTryFile())
 		}
@@ -1955,27 +1966,42 @@ func takeShadowSet(o *Options, want []shadowVol) *shadowSet {
 	return set
 }
 
-func stateFile() string {
-	dir := os.Getenv("ProgramData")
-	if dir == "" {
-		dir = os.TempDir()
+// writeState writes a record file in the state folder, made new and owned
+// by Administrators ("" : the folder could not be made safe; nothing is
+// written).
+func writeState(f string, b []byte) {
+	if f != "" {
+		statedir.CreateNew(f, b)
 	}
-	dir = filepath.Join(dir, "hcimig")
-	os.MkdirAll(dir, 0o700)
-	return filepath.Join(dir, "shadows.txt")
+}
+
+// stateFile is the record of the shadow copies a pass made, in hcimig's
+// state folder (made safe first: only SYSTEM and Administrators can write
+// there); "" when the folder cannot be made safe.
+func stateFile() string {
+	f, err := statedir.File("shadows.txt")
+	if err != nil {
+		return ""
+	}
+	return f
 }
 
 // cleanStaleShadows removes shadow copies left by a run that was killed.
 func cleanStaleShadows(o *Options) {
-	b, err := os.ReadFile(stateFile())
+	f, err := statedir.File("shadows.txt")
+	if err != nil {
+		o.logf("shadow copies left by an earlier run are not looked for: %v", err)
+		return
+	}
+	b, err := os.ReadFile(f)
 	if err != nil {
 		return
 	}
-	for _, id := range strings.Fields(string(b)) {
+	for _, id := range staleShadowIDs(string(b), o.logf) {
 		o.logf("removing a shadow copy left by an earlier run: %s", id)
 		deleteShadow(id)
 	}
-	os.Remove(stateFile())
+	os.Remove(f)
 }
 
 func openLocal(s *Session, o *Options) error {
@@ -2151,7 +2177,7 @@ func openLocal(s *Session, o *Options) error {
 	mu.Lock()
 	set = takeShadowSet(o, want)
 	if sid := set.ids(); len(sid) > 0 {
-		os.WriteFile(stateFile(), []byte(strings.Join(sid, "\n")), 0o600)
+		writeState(stateFile(), []byte(strings.Join(sid, "\n")))
 	}
 	mu.Unlock()
 	s.Shadow = &set.note
@@ -2188,7 +2214,7 @@ func openLocal(s *Session, o *Options) error {
 		}
 		mu.Lock()
 		ids = append(ids, id)
-		os.WriteFile(stateFile(), []byte(strings.Join(append(set.ids(), ids...), "\n")), 0o600)
+		writeState(stateFile(), []byte(strings.Join(append(set.ids(), ids...), "\n")))
 		mu.Unlock()
 		return dev, nil
 	}

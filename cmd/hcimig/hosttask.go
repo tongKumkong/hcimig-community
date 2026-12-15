@@ -55,11 +55,12 @@ import (
 	"hcimig/internal/inventory"
 	"hcimig/internal/manager"
 	"hcimig/internal/proto"
+	"hcimig/internal/statedir"
 )
 
 // hostTask is the Hyper-V host agent's startup task.
 var hostTask = winTask{name: manager.HostAgentTask, desc: "hcimig Hyper-V host agent (remove: hcimig.exe hyperv-host --uninstall)",
-	what: "host agent", lock: `Global\hcimig-hyperv-host-service`}
+	what: "host agent", lock: "hyperv-host.lock", mutex: `Global\hcimig-hyperv-host-service`}
 
 // hostNodeFile is where the host service keeps its identity: beside the
 // agent's node file, under another name.
@@ -153,8 +154,19 @@ func (s *hostSvc) remove() (removed, left []string) {
 
 // takeRequest reads and deletes a request left for the service: "stop",
 // "remove" or "" (none, or not readable).
+// The state folder is made safe before a request is read: one that another
+// account put there is removed then, and none is read from a folder that
+// cannot be made safe.
 func (s *hostSvc) takeRequest() string {
 	f := s.requestFile()
+	if !fileExists(f) {
+		return ""
+	}
+	if err := statedir.Guard(f); err != nil {
+		os.Remove(f)
+		logf("a request left for this service is not carried out: %v", err)
+		return ""
+	}
 	b, err := os.ReadFile(f)
 	if err != nil {
 		return ""
@@ -165,6 +177,14 @@ func (s *hostSvc) takeRequest() string {
 		return w
 	}
 	return ""
+}
+
+// writeRequest leaves request what in file f, in the safe state folder.
+func writeRequest(f, what string) error {
+	if statedir.Holds(f) {
+		return statedir.CreateNew(f, []byte(what))
+	}
+	return os.WriteFile(f, []byte(what), 0o600)
 }
 
 // userCacheBase is where this account keeps hcimig's spools and records.
@@ -220,6 +240,9 @@ func installHostService(mgr, name string) error {
 	if self == "" {
 		return errors.New("cannot tell which file this program was started from")
 	}
+	if err := nodeFileKept(hostNodeFile()); err != nil {
+		return err
+	}
 	if stopHostService("stop", hostStopForNew, os.Stdout) {
 		fmt.Printf("the earlier host service did not stop within %s: it is ended now. A reader ended with it may leave the checkpoint of the copy it was making on its VM (named hcimig-...); the next copy of that migration removes it\n", hostStopForNew)
 		hostTask.end(filepath.Base(p.program))
@@ -257,11 +280,11 @@ func putProgram(from, to string) error {
 // it again. Reports whether it still runs.
 func stopHostService(what string, wait time.Duration, out io.Writer) bool {
 	hostTask.off()
-	if !serviceLockHeld(hostTask.lock) {
+	if !serviceLockHeld(hostTask) {
 		return false
 	}
 	s := &hostSvc{nodeFile: hostNodeFile()}
-	if err := os.WriteFile(s.requestFile(), []byte(what), 0o600); err != nil {
+	if err := writeRequest(s.requestFile(), what); err != nil {
 		fmt.Fprintf(out, "the running host service could not be asked to %s (%v)\n", what, err)
 		return true
 	}
@@ -269,7 +292,7 @@ func stopHostService(what string, wait time.Duration, out io.Writer) bool {
 		". Its readers stop first; each removes the checkpoint of the copy it was making (a merge can take a while)...")
 	t0 := time.Now()
 	said := t0
-	for serviceLockHeld(hostTask.lock) {
+	for serviceLockHeld(hostTask) {
 		if time.Since(t0) >= wait {
 			return true
 		}
@@ -370,7 +393,7 @@ func hostUninstallByHand() {
 	p := servicePaths()
 	svc := &hostSvc{nodeFile: hostNodeFile()}
 	ns, _ := readNodeState(svc.nodeFile) // read before the removal takes it away
-	byService := serviceLockHeld(hostTask.lock)
+	byService := serviceLockHeld(hostTask)
 	if byService {
 		if stopHostService("remove", hostStopWait+2*time.Minute, os.Stdout) {
 			fmt.Println("the host service has not finished removing hcimig yet (a reader is still stopping). It goes on by itself: this window can be closed. Run this command again later to see what is left.")

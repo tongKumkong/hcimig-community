@@ -29,6 +29,7 @@ import (
 	"hcimig/internal/inventory"
 	"hcimig/internal/manager"
 	"hcimig/internal/source"
+	"hcimig/internal/statedir"
 	"hcimig/internal/trace"
 	"hcimig/internal/wintrack"
 )
@@ -75,8 +76,8 @@ func (a *agentFlags) agentFiles(spool string) *inventory.AgentFiles {
 	}
 	if runtime.GOOS == "windows" {
 		af.SystemDrive = strings.ToUpper(os.Getenv("SystemDrive"))
-		if pd := os.Getenv("ProgramData"); pd != "" {
-			af.Dirs = append(af.Dirs, filepath.Join(pd, "hcimig")) // shadow copy bookkeeping (internal/source)
+		if d := statedir.Path(); d != "" {
+			af.Dirs = append(af.Dirs, d) // shadow copy bookkeeping (internal/source)
 		}
 	}
 	af.Dirs = append(af.Dirs, serviceDirs()...)
@@ -86,14 +87,19 @@ func (a *agentFlags) agentFiles(spool string) *inventory.AgentFiles {
 				af.Units = append(af.Units, u)
 			}
 		}
-		if b, err := os.ReadFile(p.rcLocal); err == nil && strings.Contains(string(b), "# "+serviceName) {
-			af.RCLocal = p.rcLocal
+		for _, f := range p.rcFiles() {
+			b, err := os.ReadFile(f)
+			if err != nil || !strings.Contains(string(b), "# "+serviceName) {
+				continue
+			}
+			af.RCLocal = f
 			// Red Hat 5 and 6: /etc/rc.local is a link to rc.d/rc.local.
 			// The file itself is named, because the clean-up on the new VM
 			// follows no links (seen on CentOS 6.6: the line stayed there).
-			if rp, err := filepath.EvalSymlinks(p.rcLocal); err == nil && filepath.Base(rp) == "rc.local" {
+			if rp, err := filepath.EvalSymlinks(f); err == nil && filepath.Base(rp) == "rc.local" {
 				af.RCLocal = rp
 			}
+			break
 		}
 	}
 	if runtime.GOOS == "windows" {
@@ -111,8 +117,17 @@ func (a *agentFlags) agentFiles(spool string) *inventory.AgentFiles {
 // (the write-tracking test file and the marker of internal/wintrack).
 // Also the record of services stopped before a final copy (services.go)
 // and the record of tries to make a shadow copy set (source/shadowset.go).
+// Also the services' single-instance locks and the startup tasks'
+// definitions, should one be left (service.go).
 var ownFiles = map[string]bool{"write-tracking-test.bin": true, "kernel-logger-started": true, "loop.pid": true, "agent.pid": true,
-	"stopped-services.json": true, "shadowset-try.txt": true, "shadows.txt": true}
+	"stopped-services.json": true, "shadowset-try.txt": true, "shadows.txt": true,
+	"agent.lock": true, "hyperv-host.lock": true, "task.xml": true, serviceName + ".xml": true, manager.HostAgentTask + ".xml": true,
+	removeTaskFileName: true}
+
+// afterExitFiles go only once this process has ended: the single-instance
+// lock it holds (Windows deletes it when its holder ends) and the removal
+// task's script, which deletes itself and then the state folder.
+var afterExitFiles = map[string]bool{"agent.lock": true, "hyperv-host.lock": true, removeScriptName: true}
 
 // uniqDirs: each folder once (Windows: in any case).
 func uniqDirs(ds []string) []string {
@@ -458,9 +473,19 @@ func (u *uninstaller) removeEmptyDir(d string, res *manager.UninstallResult, lef
 	// process has ended, and what deletes it takes the folder with it when
 	// nothing else is in it. Seen on the lab: it was reported as "not
 	// empty, kept (hcimig.exe)" and the whole removal as incomplete.
-	if len(ents) == 1 && (res.Program == "after-exit" || res.Program == "at-restart") && u.files != nil &&
-		strings.EqualFold(filepath.Clean(filepath.Join(d, ents[0].Name())), filepath.Clean(u.files.Program)) {
-		return
+	// So is the state folder that holds only what goes after this process
+	// (afterExitFiles).
+	if len(ents) > 0 && (res.Program == "after-exit" || res.Program == "at-restart") && u.files != nil {
+		later := 0
+		for _, e := range ents {
+			if strings.EqualFold(filepath.Clean(filepath.Join(d, e.Name())), filepath.Clean(u.files.Program)) ||
+				(afterExitFiles[strings.ToLower(e.Name())] && e.Type().IsRegular()) {
+				later++
+			}
+		}
+		if later == len(ents) {
+			return
+		}
 	}
 	if len(ents) > 0 {
 		var names []string
@@ -504,12 +529,52 @@ var removeRunningProgram = func(p string) (string, error) {
 // of Windows until the file is gone; then it deletes itself and its script.
 const removeTaskName = "hcimig-remove"
 
-// windowsRemoveScriptPath is where that task's script is kept.
-func windowsRemoveScriptPath(systemRoot string) string {
+// The removal task's script and the definition schtasks registers it from
+// are kept in the state folder (internal/statedir), where only SYSTEM and
+// Administrators can make or change a file, and are made new there, never
+// opened as they are: the task runs the script as SYSTEM. The definition
+// is deleted once registered; the script deletes itself at its end, and
+// then the state folder when nothing else is in it.
+const (
+	removeScriptName   = "hcimig-remove.ps1"
+	removeTaskFileName = "hcimig-remove.xml"
+)
+
+// removeScriptPath is where the removal task's script is kept ("" on a
+// system without the state folder).
+func removeScriptPath() string {
+	d := statedir.Path()
+	if d == "" {
+		return ""
+	}
+	return strings.TrimRight(d, `\`) + `\` + removeScriptName
+}
+
+// legacyRemoveScriptPath is where builds before 2026-12-14 kept the
+// script: an install deletes one an earlier removal left there.
+func legacyRemoveScriptPath(systemRoot string) string {
 	if systemRoot == "" {
 		systemRoot = `C:\Windows`
 	}
 	return systemRoot + `\Temp\hcimig-remove.ps1`
+}
+
+// writeRemoveFiles makes the removal task's script (for program exe) and
+// its definition, new, in the state folder made safe first.
+func writeRemoveFiles(exe, systemRoot string) (script, def string, err error) {
+	dir, err := statedir.Ensure()
+	if err != nil {
+		return "", "", err
+	}
+	script, def = filepath.Join(dir, removeScriptName), filepath.Join(dir, removeTaskFileName)
+	if err := statedir.CreateNew(script, append([]byte{0xef, 0xbb, 0xbf}, windowsRemoveScript(exe)...)); err != nil {
+		return "", "", err
+	}
+	if err := statedir.CreateNew(def, utf16File(windowsRemoveTaskXML(systemRoot))); err != nil {
+		os.Remove(script)
+		return "", "", err
+	}
+	return script, def, nil
 }
 
 // windowsRemoveScript is the script of the removal task (PowerShell 2.0 and
@@ -522,10 +587,15 @@ func windowsRemoveScript(exe string) string {
 	if d := windowsDir(exe); hcimigName(windowsBase(d)) {
 		dir = d
 	}
-	return "# hcimig: deletes its program file once the agent has ended, then this script and its task (" + removeTaskName + ").\r\n" +
+	state := ""
+	if d := statedir.Path(); hcimigName(windowsBase(d)) {
+		state = d
+	}
+	return "# hcimig: deletes its program file once the agent has ended, then this script and its task (" + removeTaskName + "), and hcimig's state folder when nothing else is in it.\r\n" +
 		"$ErrorActionPreference = 'SilentlyContinue'\r\n" +
 		"$exe = " + quote(exe) + "\r\n" +
 		"$dir = " + quote(dir) + "\r\n" +
+		"$state = " + quote(state) + "\r\n" +
 		"schtasks /Query /TN " + serviceName + " 2>&1 | Out-Null\r\n" +
 		"$again = ($LASTEXITCODE -eq 0)\r\n" +
 		"if (-not $again) {\r\n" +
@@ -541,6 +611,7 @@ func windowsRemoveScript(exe string) string {
 		"if ($again -or -not (Test-Path -LiteralPath $exe)) {\r\n" +
 		"  schtasks /Delete /TN " + removeTaskName + " /F 2>&1 | Out-Null\r\n" +
 		"  Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force\r\n" +
+		"  if ($state) { try { [System.IO.Directory]::Delete($state) } catch {} }\r\n" +
 		"}\r\n"
 }
 
@@ -554,7 +625,7 @@ func windowsRemoveTaskXML(systemRoot string) string {
 	if systemRoot != "" {
 		ps = systemRoot + `\System32\WindowsPowerShell\v1.0\powershell.exe`
 	}
-	args := `-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "` + windowsRemoveScriptPath(systemRoot) + `"`
+	args := `-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "` + removeScriptPath() + `"`
 	return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>hcimig: deletes the program file of the agent that removed itself, then this task</Description></RegistrationInfo>
@@ -591,7 +662,9 @@ func windowsBase(p string) string {
 // folder of hcimig's own (named hcimig*), the folder goes too if nothing
 // else is in it (Directory.Delete refuses a folder that is not empty). The
 // script goes as -EncodedCommand so no quoting of the path can break it.
-func windowsDeleteHelper(pid int, path, systemRoot string) (string, []string) {
+// Folders in also go after that, each only when nothing is in it (the
+// state folder, which held this process's single-instance lock).
+func windowsDeleteHelper(pid int, path, systemRoot string, also ...string) (string, []string) {
 	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 	q := quote(path)
 	script := fmt.Sprintf("Wait-Process -Id %d -Timeout 300 -ErrorAction SilentlyContinue; "+
@@ -599,6 +672,11 @@ func windowsDeleteHelper(pid int, path, systemRoot string) (string, []string) {
 		"if (-not (Test-Path -LiteralPath %s)) { break }; Start-Sleep -Seconds 2 }", pid, q, q)
 	if dir := windowsDir(path); hcimigName(windowsBase(dir)) {
 		script += fmt.Sprintf("; if (-not (Test-Path -LiteralPath %s)) { try { [System.IO.Directory]::Delete(%s) } catch {} }", q, quote(dir))
+	}
+	for _, d := range also {
+		if hcimigName(windowsBase(d)) {
+			script += fmt.Sprintf("; try { [System.IO.Directory]::Delete(%s) } catch {}", quote(d))
+		}
 	}
 	u := utf16.Encode([]rune(script))
 	b := make([]byte, 2*len(u))
@@ -645,8 +723,8 @@ func uninstallStandalone(a *agentFlags) {
 		af.Dirs = append(af.Dirs, filepath.Join(base, "hcimig"))
 	}
 	if runtime.GOOS == "windows" {
-		if pd := os.Getenv("ProgramData"); pd != "" {
-			af.Dirs = append(af.Dirs, filepath.Join(pd, "hcimig"))
+		if d := statedir.Path(); d != "" {
+			af.Dirs = append(af.Dirs, d)
 		}
 	}
 	af.Dirs = append(af.Dirs, serviceDirs()...)
@@ -734,11 +812,13 @@ func ownSpools(dirs []string) []string {
 // Where an agent and its installer keep spools (the lab, release 141): the
 // spool lies under the user cache folder of whoever runs the program
 // ($XDG_CACHE_HOME, else ~/.cache), and under the temporary folder ($TMPDIR,
-// else /tmp) when there is none. The service (systemd starts it without a
-// home) writes to /tmp/hcimig, the install run (root in a shell) to
-// /root/.cache/hcimig, an install by sudo maybe to the user's own
-// ~/.cache/hcimig. A removal at a cutover took only the service's own
-// folders, a removal by hand only its own user's: the others stayed.
+// else /tmp) when there is none. The service on Linux keeps it beside its
+// node file in /var/lib/hcimig (a service of an earlier version, which
+// systemd starts without a home, wrote to /tmp/hcimig), the install run
+// (root in a shell) to /root/.cache/hcimig, an install by sudo maybe to the
+// user's own ~/.cache/hcimig. A removal at a cutover took only the
+// service's own folders, a removal by hand only its own user's: the others
+// stayed.
 //
 // hcimigFoldersHere lists every such hcimig folder that exists on this
 // machine. Only log spools in them are removed (log-spool-*, and in those
@@ -764,6 +844,7 @@ var hcimigFoldersHere = func() []string {
 			add(filepath.Join(h, ".cache"))
 		}
 		add("/root/.cache")
+		add(filepath.Dir(filepath.Dir(servicePaths().nodeFile))) // /var/lib: the service's own
 		add("/tmp")
 		add("/var/tmp")
 		if su := os.Getenv("SUDO_USER"); su != "" && !strings.ContainsAny(su, "/\\") {

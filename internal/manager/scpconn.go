@@ -181,7 +181,10 @@ func (s *scpCache) once(key string, read func()) {
 
 // scpConfig is the client configuration of a connection. m.mu held.
 func (m *Manager) scpConfig(c *Connection) scp.Config {
-	cfg := scp.Config{URL: c.URL, Fingerprint: c.Thumbprint, Insecure: c.Thumbprint == "", ServerName: c.ServerName, Trace: m.tr}
+	// Without a pin the client verifies the certificate under the system's
+	// authorities; such a connection is refused before it gets here
+	// (needsPin, scpConnSnapshot).
+	cfg := scp.Config{URL: c.URL, Fingerprint: c.Thumbprint, ServerName: c.ServerName, Trace: m.tr}
 	if c.Auth == "password" {
 		cfg.User, cfg.Password = c.User, c.password
 	} else {
@@ -355,7 +358,7 @@ func (m *Manager) scpFetch(n *needSCP) error {
 	}
 	tenant := n.tenant
 	if tenant != "" {
-		if t, ok := findTenant(inv, tenant); ok {
+		if t, err := findTenant(inv, tenant); err == nil {
 			tenant = t.ID
 		}
 	}
@@ -612,35 +615,16 @@ func (scpKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interface
 	if err != nil {
 		return nil, nil, err
 	}
-	// A resource pool is a cluster of its own, with its own release: one
-	// SCP can hold clusters that can be read from outside, older ones that
-	// cannot, and VMware it only manages. Each VM says which it is.
-	// (The list of VMs does not always say that a VM is VMware's; its
-	// pool does: seen on SCP 6.12.0.)
-	old, vmware := map[string]string{}, map[string]bool{}
-	if pools, perr := cl.Pools(ctx); perr == nil {
-		for _, p := range pools {
-			if strings.EqualFold(p.Type, "vmware") {
-				vmware[p.ID] = true
-			} else if scp.VersionBefore(p.Version, scp.MinSourceVersion) {
-				old[p.ID] = p.Version
-			}
-		}
-	}
+	blockedBy := scpPoolRule(ctx, cl)
 	out := []vmRow{}
-	probe := ""
+	var probes []string
 	for _, v := range vms {
 		if v.Kind != "" && v.Kind != "vm" {
 			continue
 		}
-		blocked, why := "", ""
-		switch {
-		case v.OnVMware() || vmware[v.PoolID]:
-			blocked, why = "ss.blk.vmware", scp.ErrOnVMware.Error()
-		case old[v.PoolID] != "":
-			blocked, why = "ss.blk.old", "its cluster runs HCI "+old[v.PoolID]+": a running VM can be read from outside from "+scp.MinSourceVersion+" on. Use the agent inside the VM instead"
-		case probe == "":
-			probe = v.ID
+		blocked, why := blockedBy(v)
+		if blocked == "" && len(probes) < scpProbes {
+			probes = append(probes, v.ID)
 		}
 		power := "poweredOff"
 		if v.Running() {
@@ -670,18 +654,58 @@ func (scpKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interface
 		out = append(out, row)
 	}
 	extra := map[string]interface{}{}
-	if probe != "" {
-		if why := scpLiveRead(ctx, cl, probe); why != "" {
+	if len(probes) > 0 {
+		if why := scpLiveRead(ctx, cl, probes); why != "" {
 			return nil, nil, errors.New(why)
 		}
 	}
 	return out, extra, nil
 }
 
+// scpProbes: how many VMs are asked about before an SCP that knows none of
+// them is called too old: one VM may have been deleted since the list.
+const scpProbes = 3
+
+// scpPoolRule: which of SCP's VMs cannot be read from outside because of
+// the resource pool they are in, as the interface's key and the reason in
+// words ("" = nothing speaks against it). A resource pool is a cluster of
+// its own, with its own release: one SCP can hold clusters that can be read
+// from outside, older ones that cannot, and VMware it only manages. Each VM
+// says which it is. (The list of VMs does not always say that a VM is
+// VMware's; its pool does: seen on SCP 6.12.0.)
+func scpPoolRule(ctx context.Context, cl *scp.Client) func(scp.Server) (string, string) {
+	old, vmware := map[string]string{}, map[string]bool{}
+	if pools, err := cl.Pools(ctx); err == nil {
+		for _, p := range pools {
+			if strings.EqualFold(p.Type, "vmware") {
+				vmware[p.ID] = true
+			} else if scp.VersionBefore(p.Version, scp.MinSourceVersion) {
+				old[p.ID] = p.Version
+			}
+		}
+	}
+	return func(v scp.Server) (string, string) {
+		switch {
+		case v.OnVMware() || vmware[v.PoolID]:
+			return "ss.blk.vmware", scp.ErrOnVMware.Error()
+		case old[v.PoolID] != "":
+			return "ss.blk.old", "its cluster runs HCI " + old[v.PoolID] + ": a running VM can be read from outside from " + scp.MinSourceVersion + " on. Use the agent inside the VM instead"
+		}
+		return "", ""
+	}
+}
+
 // scpLiveRead asks SCP, read-only, whether a VM can be read from outside
-// while it runs. "" = yes; otherwise the reason in words.
-func scpLiveRead(ctx context.Context, cl *scp.Client, serverID string) string {
-	sup, err := cl.BackupSupport(ctx, serverID)
+// while it runs, about the first of these VMs it knows. "" = yes; otherwise
+// the reason in words.
+func scpLiveRead(ctx context.Context, cl *scp.Client, serverIDs []string) string {
+	var sup scp.BackupSupport
+	var err error
+	for _, id := range serverIDs {
+		if sup, err = cl.BackupSupport(ctx, id); !scp.IsNotFound(err) {
+			break
+		}
+	}
 	switch {
 	case scp.IsNotFound(err):
 		return "this SCP is older than " + scp.MinSourceVersion + ": it cannot hand a running VM's disks to a reader. Its VMs can still be migrated with the agent inside the guest (Add a machine > Linux or Windows), or powered off from the hcimig boot image"
@@ -751,20 +775,32 @@ func (m *Manager) scpLiveReadCheck(c *Connection) compat.Check {
 	if err == nil {
 		vms, err = cl.Servers(ctx, "", "")
 	}
-	probe := ""
-	for _, v := range vms {
-		if v.Kind == "" || v.Kind == "vm" {
-			probe = v.ID
-			break
+	var probes []string
+	why := ""
+	if err == nil {
+		blockedBy := scpPoolRule(ctx, cl)
+		for _, v := range vms {
+			if v.Kind != "" && v.Kind != "vm" {
+				continue
+			}
+			if key, reason := blockedBy(v); key == "" {
+				if probes = append(probes, v.ID); len(probes) == scpProbes {
+					break
+				}
+			} else if key == "ss.blk.old" && why == "" {
+				why = reason
+			}
 		}
 	}
 	switch {
 	case err != nil:
 		ck.Status, ck.Detail = compat.Warn, err.Error()
-	case probe == "":
-		ck.Status, ck.Detail = compat.Skip, "this SCP lists no VM to ask about"
+	case len(probes) == 0 && why != "":
+		ck.Status, ck.Detail, ck.Blocks = compat.Warn, "no VM of this SCP can be: "+why, "picking this SCP's VMs as sources without an agent"
+	case len(probes) == 0:
+		ck.Status, ck.Detail = compat.Skip, "this SCP lists no VM of a Sangfor cluster to ask about"
 	default:
-		if why := scpLiveRead(ctx, cl, probe); why != "" {
+		if why := scpLiveRead(ctx, cl, probes); why != "" {
 			ck.Status, ck.Detail, ck.Blocks = compat.Warn, why, "picking this SCP's VMs as sources without an agent"
 		} else {
 			ck.Status, ck.Detail = compat.OK, "SCP answered that it can (it has the backup interface of "+scp.MinSourceVersion+" and newer)"
@@ -971,9 +1007,9 @@ func (m *Manager) hSCPPlace(w http.ResponseWriter, r *http.Request, c *Connectio
 	}
 	out := map[string]interface{}{"pool": p.ID, "pool_name": p.Name, "tenant": "", "tenant_name": "", "linked": true, "error": ""}
 	if tenant != "" {
-		t, ok := findTenant(inv, tenant)
-		if !ok {
-			fail(w, 404, fmt.Errorf("SCP %s has no tenant %q", c.Name, tenant))
+		t, err := findTenant(inv, tenant)
+		if err != nil {
+			fail(w, 404, fmt.Errorf("SCP %s %v", c.Name, err))
 			return
 		}
 		tenant = t.ID

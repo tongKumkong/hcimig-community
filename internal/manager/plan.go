@@ -740,6 +740,11 @@ func (m *Manager) planOutcomeOf(p *PlanList, rows []planlist.Row, req planReq, a
 			it.Notes = append(it.Notes, "in the list: "+strings.Join(r.Problems, "; "))
 		}
 		wantPlan := &JobPlan{List: p.ID, Key: r.Key, Group: r.Group, Order: r.Order, Owner: r.Owner, Note: r.Note}
+		if g := strings.TrimSpace(r.Group); limited && g != "" {
+			if err := m.groupMayJoin(a, g); err != nil {
+				it.Notes = append(it.Notes, fmt.Sprintf("the list says application group %s, but %v: the machine is not put into it", g, err))
+			}
+		}
 		planSays := r.Group != "" || r.Order != 0 || r.Owner != "" || r.Note != ""
 
 		// Already a machine here: only its wave and its plan can change.
@@ -1069,7 +1074,7 @@ func (m *Manager) planApply(r *http.Request, p *PlanList, rows []planlist.Row, r
 			}
 			if it.jobPlan != nil {
 				j.Plan = it.jobPlan.clone()
-				if note := m.planGroup(j); note != "" {
+				if note := m.planGroup(j, a); note != "" {
 					it.Notes = append(it.Notes, note)
 				}
 			}
@@ -1109,6 +1114,11 @@ func (m *Manager) planApply(r *http.Request, p *PlanList, rows []planlist.Row, r
 // planUploadMax: the body of an import (the file itself).
 var planUploadMax = planlist.DefaultLimits.MaxBytes
 
+// planImports: imports read at once. Each holds its file and what is kept
+// of its rows (bounded by planlist.Limits); a further import waits for its
+// turn, so many at once cannot take the memory the copies run in.
+var planImports = make(chan struct{}, 2)
+
 // hPlans: /api/plans and below.
 func (m *Manager) hPlans(w http.ResponseWriter, r *http.Request) {
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/plans"), "/")
@@ -1132,6 +1142,12 @@ func (m *Manager) hPlans(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, map[string]interface{}{"plans": out, "max": planListsMax, "max_bytes": planUploadMax})
 		case http.MethodPost:
 			name, replace := r.URL.Query().Get("name"), r.URL.Query().Get("replace")
+			select {
+			case planImports <- struct{}{}:
+				defer func() { <-planImports }()
+			case <-r.Context().Done():
+				return
+			}
 			data, err := io.ReadAll(io.LimitReader(r.Body, planUploadMax+1))
 			if err == nil && int64(len(data)) > planUploadMax {
 				err = fmt.Errorf("the file is larger than %d MiB: a list may be %d MiB at most. Split it by datacenter or cluster, or save only the vInfo, vDisk, vNetwork and vPartition sheets", planUploadMax>>20, planUploadMax>>20)

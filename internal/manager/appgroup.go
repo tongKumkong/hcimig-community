@@ -104,8 +104,10 @@ func (m *Manager) AssignAppGroup(jobID, group string, tier int) error {
 // 1 first). A list never takes a machine out of a group, and a group it
 // cannot join (a name that is not a group's name, an order that is not a
 // tier, a group that is cutting over) does not refuse the machine: the
-// reason is one line in its record and the returned note. m.mu held.
-func (m *Manager) planGroup(j *Job) string {
+// reason is one line in its record and the returned note. a: the account
+// whose list it is (nil: an admin); it joins only a group it may use
+// (groupMayJoin). m.mu held.
+func (m *Manager) planGroup(j *Job, a *Account) string {
 	if j.Plan == nil {
 		return ""
 	}
@@ -121,7 +123,11 @@ func (m *Manager) planGroup(j *Job) string {
 	if j.AppGroup == name && (tier == 0 || tier == j.AppTier) {
 		return ""
 	}
-	if err := m.assignAppGroup(j, name, tier, true); err != nil {
+	err := m.groupMayJoin(a, name)
+	if err == nil {
+		err = m.assignAppGroup(j, name, tier, true)
+	}
+	if err != nil {
 		note := fmt.Sprintf("not put into application group %q as the list says: %v", name, err)
 		j.logStep(trace.Warn, "job.option", trace.PhFail, note, trace.F{"app_group": name, "list": j.Plan.List})
 		return note
@@ -271,6 +277,22 @@ func (m *Manager) groupArgAllowed(a *Account, arg string) error {
 	defer m.mu.Unlock()
 	if g := m.AppGroups[name]; g == nil || !m.groupSees(a, g, m.groupJobs(name)) {
 		return fmt.Errorf("your account %s may not use application group %s", a.Name, name)
+	}
+	return nil
+}
+
+// groupMayJoin: may a machine of this account be put into the group called
+// name, where the group is not named by the account in a request of its
+// own (an imported list, a mapping rule)? An admin: any group. Otherwise a
+// group it sees, or one that does not exist yet (it is made as the
+// account's own). A group with machines outside the account's scope would
+// be hidden from its own operator by one more machine. m.mu held.
+func (m *Manager) groupMayJoin(a *Account, name string) error {
+	if a == nil || a.Role == RoleAdmin {
+		return nil
+	}
+	if g := m.AppGroups[strings.TrimSpace(name)]; g != nil && !m.groupSees(a, g, m.groupJobs(g.Name)) {
+		return fmt.Errorf("your account %s may not use application group %s", a.Name, g.Name)
 	}
 	return nil
 }

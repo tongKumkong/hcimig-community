@@ -17,6 +17,7 @@ import (
 	"hcimig/internal/inventory"
 	"hcimig/internal/manager"
 	"hcimig/internal/proto"
+	"hcimig/internal/statedir"
 	"hcimig/internal/trace"
 )
 
@@ -444,13 +445,16 @@ func TestWindowsRemoveTaskScript(t *testing.T) {
 	if !strings.Contains(s, `$exe = 'C:\Users\O''Brien\Downloads\hcimig.exe'`) || !strings.Contains(s, "$dir = ''\r\n") {
 		t.Errorf("a program outside hcimig's own folder:\n%s", s)
 	}
+	op := statedir.Path
+	statedir.Path = func() string { return `C:\ProgramData\hcimig` }
+	defer func() { statedir.Path = op }()
 	x := windowsRemoveTaskXML(`C:\Windows`)
 	for _, want := range []string{
 		"<BootTrigger><Enabled>true</Enabled></BootTrigger>", // again at the next start, until the file is gone
 		"<UserId>S-1-5-18</UserId>",
 		"<ExecutionTimeLimit>PT10M</ExecutionTimeLimit>",
 		`<Command>C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe</Command>`,
-		`-File &quot;C:\Windows\Temp\hcimig-remove.ps1&quot;`,
+		`-File &quot;C:\ProgramData\hcimig\hcimig-remove.ps1&quot;`, // in the state folder, not in %SystemRoot%\Temp
 	} {
 		if !strings.Contains(x, want) {
 			t.Errorf("task lacks %q:\n%s", want, x)

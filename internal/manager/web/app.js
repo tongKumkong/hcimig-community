@@ -368,7 +368,7 @@
       out.push(j.id, j.name, j.state, j.detail, j.destination, j.receiver, j.interval_min, j.next_sync, j.retry_at, j.retry_no, j.failed_step, j.queued_at, j.queued_behind,
         j.start_destination, j.not_adapted, j.keep_agent, j.auto_start, j.then_cutover, j.stopping, j.source_after, j.adapting, j.provisioned_at, j.limit_mbps, j.keep_mac, j.freeze, j.path,
         jsig(j.cutover_plan), j.plan_wait || '', jsig(j.plan_missed), jsig(j.cutover_forecast), jsig(j.target), jsig(j.scp), j.paused, j.wave, jsig(j.guest_cleanup), jsig(j.params), jsig(j.disks), jsig(j.disks_left), j.vm ? j.vm.id : '', ps.length, jsig(lp), j.progress ? j.progress.phase || '+' : '-', (j.log || []).length,
-        jsig(j.heard), jsig(j.claimed), jsig(j.unreadable), jsig(j.record_wrong), j.tools, j.tools_seen);
+        jsig(j.heard), jsig(j.claimed), jsig(j.unreadable), jsig(j.record_wrong), j.tools, j.tools_seen, jsig(j.old_tools));
     });
     (S.nodes || []).forEach(function (n) {
       out.push(n.id, n.name, n.kind, n.online, n.job_id, n.via, n.version, n.remote, n.wan, jsig(n.removal), jsig(n.ips), jsig(n.disk_mb), jsig(n.disk_data), jsig(n.status), n.machine ? n.machine.os : '', n.service, jsig(n.updating));
@@ -3187,7 +3187,26 @@
     var since = waiting && j.tools_since && !C.isZeroTime(j.tools_since) ? C.whenZoned(j.tools_since, Date.now()) : '';
     return [t('tools.label'), el('span', { 'data-tools': j.tools }, U.badge(k[0], t(k[1])), seen ? el('span', { class: 'muted small', 'data-tools-seen': '1' }, ' ' + t('tools.seen', { when: seen })) : null,
       since ? el('span', { class: 'muted small', 'data-tools-since': '1' }, ' ' + t('tools.since', { when: since })) : null,
+      j.tools === 'running' && j.tools_restart ? el('span', { class: 'muted small', 'data-tools-restart': '1' }, ' ' + t('tools.restart')) : null,
       waiting ? el('span', { class: 'muted small' }, ' ' + t('tools.waitingHint')) : null)];
+  }
+  // The OLD platform's guest tools found in the copied system at the
+  // cutover (VMware Tools, open-vm-tools ...) and what became of each: one
+  // line per product. No row when none were found, or the adaptation did
+  // not say. The reason is the manager's own sentence, shown only where
+  // something is left to do or was left on purpose.
+  var OLDTOOLS = { scheduled: ['neutral', 'oldtools.scheduled'], removing: ['neutral', 'oldtools.removing'], removed: ['ok', 'oldtools.removed'], kept: ['neutral', 'oldtools.kept'],
+    manual: ['warn', 'oldtools.manual'], failed: ['bad', 'oldtools.failed'], off: ['neutral', 'oldtools.off'], 'not-reported': ['warn', 'oldtools.notReported'] };
+  function oldToolsRow(j) {
+    var list = (j && j.old_tools) || [];
+    if (!list.length) return null;
+    return [t('oldtools.label'), el('ul', { class: 'dl-list', 'data-old-tools': '1' }, list.map(function (o) {
+      var k = OLDTOOLS[o.state] || ['neutral', 'oldtools.other'];
+      var net = o.state === 'removed' && o.net_changed, why = o.state !== 'removed' && o.state !== 'scheduled' && o.state !== 'removing' || net ? o.why : '';
+      return el('li', { 'data-old-tool': o.state }, o.name + (o.version ? ' ' + o.version : '') + ' ', U.badge(net ? 'warn' : k[0], t(net ? 'oldtools.removedNet' : k[1])),
+        o.state === 'removed' && o.restart ? el('span', { class: 'muted small' }, ' ' + t('oldtools.restart')) : null,
+        why ? el('span', { class: 'muted small', 'data-old-tool-why': '1' }, ' ' + why) : null);
+    }))];
   }
   // placedOn: this machine's network and datastore. What its new VM was
   // made with when it exists (a destination edited since does not change
@@ -3233,6 +3252,7 @@
       !it.manual ? [t('vm.iso'), p.iso || p.image_name || t('vm.isoAuto')] : null,
       j.vm ? [t('vm.onPlatform'), j.vm.name + (j.vm.id ? ' (' + j.vm.id + ')' : '')] : null,
       toolsRow(j),
+      oldToolsRow(j),
       vmAddrsRow(j),
       (j.carried || []).length ? [t('vm.carried'), j.carried.join('; ')] : null,
       j.final_id ? [t('vm.finalId'), el('span', { class: 'small', 'data-final-id': j.final_id }, el('span', { class: 'mono' }, j.final_id), el('span', { class: 'muted' }, ' ' + t('vm.finalIdHint')))] : null,
@@ -3953,44 +3973,53 @@
   // public address and a fresh join code, and when that code expires.
   function commandBox(kind, label) {
     var R = A.forms.remote || {};
-    if (!R[kind]) return el('div', { class: 'stack', 'data-command': kind }, U.copyBox(A.enroll[kind] || '', { label: label }), codeLine(kind), oldSystem(kind, A.enroll));
+    if (!R[kind]) return el('div', { class: 'stack', 'data-command': kind }, U.copyBox(A.enroll[kind] || '', { label: label }), forWhich(kind), codeLine(kind), oldSystem(kind, A.enroll));
     var E = (A.wanCodeErr || {})[kind];
     if (!wanReady() || (E && E.code === 'wan_off')) return wanOffNote(kind);
     if (E) return U.problem(t('remote.codeErr'), E.message, null, [button(t('act.retry'), { variant: 'secondary', size: 'sm', onClick: function () { return fetchCode(kind); } }), diagLink({ where: 'code' })]);
     var c = (A.wanCodes || {})[kind];
     if (!c) { fetchCode(kind); return U.skeleton(1, t('load.code')); }
     if (c.loading) return U.skeleton(1, t('load.code'));
-    return el('div', { class: 'stack', 'data-remote-command': kind }, U.copyBox(c[kind] || '', { label: label }),
+    return el('div', { class: 'stack', 'data-remote-command': kind }, U.copyBox(c[kind] || '', { label: label }), forWhich(kind),
       el('p', { class: 'small', 'data-remote-expires': kind }, t('remote.expires', { time: C.when(c.expires, Date.now()) }), ' ',
         button(t('remote.newCode'), { variant: 'quiet', size: 'sm', key: 'remote-new-' + kind, onClick: function () { return fetchCode(kind); } })),
       oldSystem(kind, c));
   }
-  // "The command fails on a very old system?": a system whose curl or
-  // PowerShell cannot speak TLS 1.2 cannot download at all. Two steps
+  // The command shown is the short one, for current systems: which ones.
+  function forWhich(kind) { return el('p', { class: 'small muted', 'data-for-which': kind }, t('cmd.for.' + kind)); }
+  // "Older system": the long command, which works round what an old curl or
+  // PowerShell cannot do (no TLS 1.2, no pinning), and below it, for a
+  // system that cannot fetch the program that way either, two steps
   // instead: fetch the file for the chosen system type with a browser on
   // another computer, copy it over, run the second half of the command.
   // This pick-list is the only place a person chooses a build.
   function oldSystem(kind, src) {
     var dl = ((src && src.downloads) || []).filter(function (d) { return d.os === kind; });
     var run = src && src.run && src.run[kind];
-    if (!dl.length || !run) return null;
+    var long = src && src[kind + '_old'];
+    if (!long && (!dl.length || !run)) return null;
     var O = A.forms.old || (A.forms.old = {});
     var st = O[kind] || (O[kind] = { open: false, pick: '' });
+    var id = 'old-' + kind;
+    var fold = function (body) {
+      return el('div', { class: 'old-system', 'data-old-system': kind },
+        el('button', { type: 'button', class: 'disclosure', 'aria-expanded': st.open ? 'true' : 'false', 'aria-controls': id, key: 'old-btn-' + kind,
+          on: { click: function () { st.open = !st.open; render(); } } }, icon('next', 'disclosure-icon'), t('old.title.' + kind)),
+        el('div', { id: id, hidden: !st.open, class: 'advanced' },
+          long ? el('div', { 'data-old-command': kind }, U.copyBox(long, { label: t('old.cmd') })) : null, body));
+    };
+    if (!dl.length || !run) return fold(null);
     if (!dl.some(function (d) { return d.id === st.pick; })) st.pick = dl[0].id;
     var cur = dl.filter(function (d) { return d.id === st.pick; })[0];
     var file = String(cur.url).split('/').pop();
     var link = el('a', { class: 'btn btn-secondary btn-sm', href: cur.url, download: file, 'data-old-link': kind }, icon('download'), el('span', { class: 'btn-label' }, file));
-    var id = 'old-' + kind;
-    return el('div', { class: 'old-system', 'data-old-system': kind },
-      el('button', { type: 'button', class: 'disclosure', 'aria-expanded': st.open ? 'true' : 'false', 'aria-controls': id, key: 'old-btn-' + kind,
-        on: { click: function () { st.open = !st.open; render(); } } }, icon('next', 'disclosure-icon'), t('old.title')),
-      el('div', { id: id, hidden: !st.open, class: 'advanced' },
+    return fold([
         el('p', { class: 'field-hint' }, t('old.intro')),
         el('ol', { class: 'howto howto-compact' },
           el('li', null, U.field(t('old.type'), U.select(st, 'pick', dl.map(function (d) { return [d.id, t('dl.' + d.id)]; }), { key: 'old-pick-' + kind, onChange: function () { render(); } })),
             el('div', { class: 'row' }, link), el('span', { class: 'muted small' }, t('old.s1'))),
           el('li', null, t(kind === 'windows' ? 'old.s2win' : 'old.s2')),
-          el('li', null, t('old.s3'), el('div', { 'data-old-run': kind }, U.copyBox(run, { label: t('old.runLabel') }))))));
+          el('li', null, t('old.s3'), el('div', { 'data-old-run': kind }, U.copyBox(run, { label: t('old.runLabel') }))))]);
   }
 
   // ------------------------------------------- small drawings (no text)
@@ -4157,6 +4186,7 @@
         vmwareTrackCheckbox(),
         vmwareSkipCheckbox(),
         guestToolsCheckbox(),
+        oldToolsCheckbox(),
         restoreIPCheckbox(),
         addressCheckCheckbox(),
         answerLookCheckbox()),
@@ -4260,6 +4290,23 @@
         if (A.S) A.S.options = r;
         U.toast(t(r.guest_tools ? 'set.tools.on' : 'set.tools.off'), 'ok');
       }, function (e) { failToast(e, 'err.action'); }).then(function () { F.saving = false; A.forms.gtools = null; render(); return load(); });
+    } });
+  }
+  // The old platform's guest tools (VMware Tools, open-vm-tools ...) are
+  // taken out of a migrated system, never of the source, unless this is
+  // switched off.
+  function oldToolsCheckbox() {
+    var o = (A.S && A.S.options) || {};
+    if (!('remove_old_tools' in o)) return null; // a manager from before it
+    var F = A.forms.otools;
+    if (!F || !F.saving) F = A.forms.otools = { on: o.remove_old_tools !== false };
+    return U.checkbox(F, 'on', t('set.oldtools.label'), t('set.oldtools.hint'), { key: 'set-oldtools', disabled: !!F.saving, onChange: function (v) {
+      if (isOffline()) { U.toast(t('conn.actionOffline'), 'bad'); F.on = !v; render(); return; }
+      F.saving = true;
+      api('/api/options', { method: 'POST', body: { remove_old_tools: !!v } }).then(function (r) {
+        if (A.S) A.S.options = r;
+        U.toast(t(r.remove_old_tools ? 'set.oldtools.on' : 'set.oldtools.off'), 'ok');
+      }, function (e) { failToast(e, 'err.action'); }).then(function () { F.saving = false; A.forms.otools = null; render(); return load(); });
     } });
   }
   // Copies from one platform host take turns; how many at once is set here.
@@ -5031,17 +5078,24 @@
     return b;
   }
   function certBlock(c) {
-    var ch = c.certificate_changed, pin = c.certificate;
+    var ch = c.certificate_changed, pin = c.certificate, none = !!c.certificate_unpinned;
+    if (none && !(ch && ch.sha256)) {
+      // No certificate is trusted yet and the server's was not read yet
+      // (it did not answer): its check reads it.
+      var nb = U.callout('bad', t('cert.none.title'), [el('p', null, t('cert.none.unread', { name: c.name }))], { icon: 'alert', cls: 'callout-sm cert-changed' });
+      nb.setAttribute('data-cert-none', c.name);
+      return nb;
+    }
     if (ch && ch.sha256) {
       var who = [ch.subject, ch.issuer ? t('cert.issuer', { issuer: ch.issuer }) : ''].filter(Boolean).join(' · ');
-      var b = U.callout('bad', t('cert.changed.title'), [
-        el('p', null, t('cert.changed.text', { name: c.name })),
+      var b = U.callout('bad', t(none ? 'cert.none.title' : 'cert.changed.title'), [
+        el('p', null, t(none ? 'cert.none.text' : 'cert.changed.text', { name: c.name })),
         el('dl', { class: 'dl small cert-dl' },
-          el('dt', null, t('cert.was')), el('dd', { class: 'mono' }, pin ? fp(pin.sha256) : '—'),
+          none ? null : el('dt', null, t('cert.was')), none ? null : el('dd', { class: 'mono' }, pin ? fp(pin.sha256) : '—'),
           el('dt', null, t('cert.now')), el('dd', null, el('span', { class: 'mono' }, fp(ch.sha256)), who ? el('span', { class: 'muted' }, ' · ' + who) : null)),
         el('p', { class: 'small' }, t(ch.ca ? 'cert.changed.ca' : 'cert.changed.noCa'))],
-        { icon: 'alert', cls: 'callout-sm cert-changed', actions: AC.isAdmin() ? [button(t('cert.accept'), { variant: 'secondary', size: 'sm', key: 'cert-accept-' + c.name, onClick: function () {
-          return U.dialog({ title: t('cert.accept.title', { name: c.name }), lines: [t('cert.accept.l1', { fp: fp(ch.sha256) }), t('cert.accept.l2')], confirm: t('cert.accept'), danger: true }).then(function (ok) {
+        { icon: 'alert', cls: 'callout-sm cert-changed', actions: AC.isAdmin() ? [button(t(none ? 'cert.none.accept' : 'cert.accept'), { variant: 'secondary', size: 'sm', key: 'cert-accept-' + c.name, onClick: function () {
+          return U.dialog({ title: t('cert.accept.title', { name: c.name }), lines: [t('cert.accept.l1', { fp: fp(ch.sha256) }), t(none ? 'cert.none.l2' : 'cert.accept.l2')], confirm: t(none ? 'cert.none.accept' : 'cert.accept'), danger: true }).then(function (ok) {
             if (!ok) return;
             return api('/api/connections/' + enc(c.name) + '/certificate', { method: 'POST', body: { accept: ch.sha256 } })
               .then(function () { U.toast(t('cert.accepted', { name: c.name }), 'ok'); if (A.connDet) delete A.connDet[c.name]; return load(); }, function (e) { failToast(e, 'err.action'); });
@@ -5066,7 +5120,7 @@
       : U.badge(c.unlocked ? 'ok' : 'warn', c.unlocked ? t('login.signedIn') : t('login.locked'));
     var sub = hv ? [c.about, c.host && (c.host.ips || []).length ? c.host.ips.join(', ') : ''].filter(Boolean).join(' · ')
       : [c.about, t('login.as', { user: c.user })].filter(Boolean).join(' · ');
-    var card = el('div', { class: 'subcard add-conn' + (c.unlocked && !c.sign_in_refused && (!hv || c.online) ? '' : ' tone-warn'), 'data-conn': c.name },
+    var card = el('div', { class: 'subcard add-conn' + (c.unlocked && !c.sign_in_refused && !c.certificate_unpinned && (!hv || c.online) ? '' : ' tone-warn'), 'data-conn': c.name },
       el('div', { class: 'subcard-head' }, el('div', { class: 'add-conn-id' }, el('span', { class: 'add-conn-icon', 'aria-hidden': 'true' }, addIcon(CONN_ICON[c.kind] || 'server')),
         el('div', null, el('h3', { class: 'card-title' }, c.name), el('p', { class: 'muted small' }, sub))),
         el('div', { class: 'row', 'data-conn-badges': c.name }, untestedBadge(connPlatform(c.kind)), checkBadgeFor(c.name, c.check, c.checking, false))));
@@ -5079,7 +5133,7 @@
     // (a check that failed or runs, a changed certificate, a refused
     // sign-in, a collector at work) keeps the card fully open.
     var colOpen = !!(A.forms.col && A.forms.col.conn === c.name);
-    var calm = !hv && c.kind !== 'hci' && c.unlocked && !c.sign_in_refused && !c.certificate_changed && !refused && !!c.check
+    var calm = !hv && c.kind !== 'hci' && c.unlocked && !c.sign_in_refused && !c.certificate_changed && !c.certificate_unpinned && !refused && !!c.check
       && HC.check.stateOf(c.check, c.checking) === 'ok' && !(c.sources || []).some(function (x) { return x.error; });
     var foldCol = calm && hasCollector(c) && !c.collector && !colOpen;
     // "Ready" already says it is signed in: the second badge only when it says something else.
@@ -5739,7 +5793,7 @@
       var c = connOf(d), s = HC.check.stateOf(d.check, d.checking);
       // Its HCI shows another certificate than the pinned one: nothing is
       // sent there until an admin accepts it (on this card).
-      if (!c || s === 'blocked' || c.certificate_changed) return 'bad';
+      if (!c || s === 'blocked' || c.certificate_changed || c.certificate_unpinned) return 'bad';
       if (!c.unlocked || c.sign_in_refused || s === 'limited') return 'warn';
       return s === 'checking' || s === 'none' ? 'info' : 'ok';
     };
@@ -5785,7 +5839,7 @@
           // The row above already names the network and the datastore.
           d.driver === 'scp' ? fact('cloud', t('scp.route.pool'), p.pool_name || p.pool || '—') : fact('disc', t('vm.iso'), p.iso || t('vm.isoAuto')),
           fact('vm', t('dest.machines'), tn('dest.inUse', jobs, { n: jobs }), jobs ? 'is-busy' : '')),
-        c && c.certificate_changed ? certBlock(c) : null,
+        c && (c.certificate_changed || c.certificate_unpinned) ? certBlock(c) : null,
         c ? refusedBlock(c) : null,
         d.check || d.checking ? checkFor('hci', d.name, d.check, d.checking, d) : null,
         c && !c.unlocked ? el('div', { class: 'dest-unlock' }, unlockForm(c)) : null,
@@ -5808,7 +5862,7 @@
           el('div', { class: 'dest-name' }, el('h2', { class: 'card-title' }, c.name), el('p', { class: 'muted small' }, [c.about, t('login.as', { user: c.user })].filter(Boolean).join(' · '))),
           el('div', { class: 'dest-badges' }, checkBadgeFor(c.name, c.check, c.checking, false), U.badge('info', t('dest.notSetUp')))),
         el('p', { class: 'dest-next' }, icon('arrow'), t('dest.notSetUpText')),
-        c.certificate_changed ? certBlock(c) : null,
+        c.certificate_changed || c.certificate_unpinned ? certBlock(c) : null,
         refusedBlock(c),
         c.check || c.checking ? checkFor('hci', c.name, c.check, c.checking, null) : null,
         c.unlocked ? resignForm(c) : unlockForm(c),
@@ -6048,7 +6102,7 @@
   function signedInNow() {
     A.signedIn = true; A.auth = null; if (!A.caps) A.capsTried = false;
     var after = A.after && A.after !== '#/signin' ? A.after : '#/';
-    A.after = null; A.sessionEnded = false;
+    A.after = null; A.sessionEnded = false; A.tokenRenewed = null;
     return AC.loadMe().then(function () { return loadCaps(); }).then(function () {
       // A named account's sign-in sets a cookie too (round 5): the event
       // stream and plain download links work, so the token is not kept.
@@ -6154,7 +6208,8 @@
     card.setAttribute('data-signin', 'password');
     card.appendChild(el('h1', { class: 'page-title' }, t('signin.title')));
     card.appendChild(el('p', { class: 'signin-lead' }, t('signin.pwText')));
-    if (A.sessionEnded) card.appendChild(U.callout('info', null, el('p', null, t('signin.ended')), { icon: 'clock', cls: 'callout-sm', role: 'status' }));
+    if (A.tokenRenewed) card.appendChild(U.callout('info', null, el('p', { 'data-token-renewed': '1' }, typeof A.tokenRenewed === 'string' ? t('tok.signAgainFile', { file: A.tokenRenewed }) : t('tok.signAgain')), { icon: 'key', cls: 'callout-sm', role: 'status' }));
+    else if (A.sessionEnded) card.appendChild(U.callout('info', null, el('p', null, t('signin.ended')), { icon: 'clock', cls: 'callout-sm', role: 'status' }));
     // The name field only when the manager has named accounts (GET /api/auth).
     if (A.auth && A.auth.accounts) card.appendChild(U.field(t('signin.name'), U.input(f, 'name', { key: 'signin-name', autocomplete: 'username', onEnter: function () { var p = findKey(A.mainEl, 'signin-pw'); if (p && p.focus) p.focus(); } }), { hint: t('signin.nameHint'), optional: true }));
     // Locked out: a calm box with a clock instead of a red field error;
@@ -6274,7 +6329,32 @@
     card.appendChild(el('form', { class: 'stack', 'data-form': 'pwchange', novalidate: true, on: { submit: function (e) { e.preventDefault(); } } },
       holder, el('div', { class: 'row' }, button(t('pw.save'), { variant: 'primary', key: 'pw-save', onClick: save })),
       el('details', { class: 'fold fold-quiet' }, el('summary', null, icon('next', 'fold-icon'), t('set.pwForgotQ')), el('div', { class: 'fold-body' }, el('p', null, t('pw.forgot'))))));
+    if (AC.isAdmin()) card.appendChild(adminTokenFold());
     return card;
+  }
+  // adminTokenFold: renew the admin token (rarely needed: after it was
+  // shown where it should not have been, or after an upgrade from a release
+  // whose backups held it). The manager never sends the new token: it is
+  // written to a file on the manager machine, and that file is named here.
+  function adminTokenFold() {
+    var f = A.forms.adminTok || (A.forms.adminTok = { file: '' });
+    var renew = function () {
+      if (isOffline()) { U.toast(t('conn.actionOffline'), 'bad'); return Promise.resolve(); }
+      return U.dialog({ title: t('tok.askTitle'), intro: t('tok.askIntro'), lines: [t('tok.askStops'), t('tok.askFile')], icon: 'key', danger: true, confirm: t('tok.renewIt') }).then(function (ok) {
+        if (!ok) return;
+        return api('/api/manager', { method: 'POST', body: { rotate_admin_token: true } }).then(function (r) {
+          if (r && r.signed_out) {
+            // This browser was signed in with the old token: sign in again.
+            A.tokenRenewed = r.admin_token_file || true; signedOut(); return;
+          }
+          f.file = (r && r.admin_token_file) || ''; A.folds = A.folds || {}; A.folds['admin-token'] = true;
+          U.toast(t('tok.done'), 'ok'); render();
+        }, function (e) { failToast(e, 'err.action'); });
+      });
+    };
+    return fold('admin-token', t('tok.q'), [el('p', { class: 'small' }, t('tok.text')),
+      f.file ? el('div', { class: 'stack', 'data-admin-token-file': '1', role: 'status' }, el('p', { class: 'small' }, t('tok.where')), U.copyBox(f.file, { label: t('tok.fileLabel') })) : null,
+      el('div', { class: 'row' }, button(t('tok.renew'), { variant: 'secondary', size: 'sm', icon: 'refresh', key: 'tok-renew', onClick: renew }))], 'fold-quiet', 'next');
   }
   function loadTLS() {
     A.tlsLoading = api('/api/tls').then(function (r) { A.tls = r; A.tlsErr = null; }, function (e) { A.tlsErr = e; })

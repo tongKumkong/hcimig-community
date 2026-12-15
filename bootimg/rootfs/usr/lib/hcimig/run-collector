@@ -11,4 +11,7 @@ if [ -z "$mgr" ]; then
 fi
 export HCIMIG_ENROLL="$enr"
 # --config gives it its name (set by the manager that built this ISO).
-exec /usr/bin/hcimig collector --manager "$mgr" --config "$cfg"
+# --node-file keeps its id and secret in memory (/run) while this machine
+# runs: started again by systemd it proves itself with them, not with the
+# join code of this image.
+exec /usr/bin/hcimig collector --manager "$mgr" --config "$cfg" --node-file /run/hcimig/collector-node.json

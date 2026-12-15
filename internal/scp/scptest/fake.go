@@ -95,7 +95,7 @@ type Fake struct {
 	quota                                                               map[string]map[string]map[string]*fq
 	tasks                                                               map[string]*task
 	nextID                                                              int
-	hidden                                                              map[string]int // name -> lists still without it
+	hidden                                                              map[string]int // name, or "id:"+id -> lists still without it
 	failAlloc                                                           int
 	failText                                                            string
 	failPlace                                                           int
@@ -442,6 +442,10 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			name := fmt.Sprint(s["name"])
 			if f.hidden[name] > 0 {
 				f.hidden[name]--
+				continue
+			}
+			if id := "id:" + fmt.Sprint(s["id"]); f.hidden[id] > 0 {
+				f.hidden[id]--
 				continue
 			}
 			rows = append(rows, s)

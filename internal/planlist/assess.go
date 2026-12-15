@@ -41,11 +41,14 @@ type System struct {
 // README.md ("Proven on real systems"). Keep SystemOf in step
 // with it: a system moves to Tested here when a migration of it has run.
 const (
-	noteWinNotRun   = "the adaptation (disk and network drivers, fixed addresses) is built for it and has not been run on a real one"
 	noteNoAgentWin  = "no hcimig agent for it (the agent needs Windows 7 / Server 2008 R2 or newer): it is read from outside, or switched off from the boot image"
 	noteLinuxNotRun = "the adaptation is built for it and has not been run on a real one"
-	noteOldLinux    = "no hcimig agent for it (the agent needs kernel 2.6.32 or newer): it is read from outside, or switched off from the boot image"
-	noteAsIs        = "hcimig adapts Linux and Windows only: the disks are copied and the system is left as it is, so it must already have drivers for the new VM (an IDE disk and an e1000 card)"
+	// No list of versions: the adaptation goes by what it finds in the
+	// system (its ramdisk tool, boot loader, network files), not by name.
+	noteRedHatWay = "hcimig goes by what it finds in the system, not by a list of versions: it is built like Red Hat, whose way has run (Red Hat, Rocky, AlmaLinux, Oracle, Anolis, openEuler); this name itself has not"
+	noteDebianWay = "hcimig goes by what it finds in the system, not by a list of versions: it is built like Debian, whose way has run (Debian, Ubuntu); this name itself has not"
+	noteOldLinux  = "no hcimig agent for it (the agent needs kernel 2.6.32 or newer): it is read from outside, or switched off from the boot image"
+	noteAsIs      = "hcimig adapts Linux and Windows only: the disks are copied and the system is left as it is, so it must already have drivers for the new VM (an IDE disk and an e1000 card)"
 )
 
 // SystemOf reads a system's name as a platform or a person writes it
@@ -95,47 +98,55 @@ func SystemOf(os string) System {
 			// vSphere's type for Windows Server 2016 is the type of every
 			// later one on a vSphere without a type of their own (the lab,
 			// 2026-12-11: a Windows Server 2022 VM): not called 2016.
-			return win("Windows Server 2016 or later", Untested, true, "the platform's type says only \"2016 or later\"; which one it is decides how far hcimig has been run on it (2019 and 2022 are run). The copied disks say it once the machine is added and copied")
+			return win("Windows Server 2016 or later", Tested, true, "the platform's type says only \"2016 or later\"; 2016, 2019, 2022 and 2025 are all run. The copied disks say which one it is once the machine is added and copied")
 		case has("windows 10 or later"):
-			return win("Windows 10 or later", Untested, true, "the platform's type says only \"Windows 10 or later\"; "+noteWinNotRun)
+			return win("Windows 10 or later", Tested, true, "the platform's type says only \"Windows 10 or later\"; Windows 10 and Windows 11 are both run")
 		case has("2022"):
 			return win("Windows Server 2022", Tested, true, "")
 		case has("2019"):
 			return win("Windows Server 2019", Tested, true, "")
 		case has("2025"):
-			return win("Windows Server 2025", Untested, true, noteWinNotRun)
+			return win("Windows Server 2025", Tested, true, "")
 		case has("2016"):
-			return win("Windows Server 2016", Untested, true, noteWinNotRun)
+			return win("Windows Server 2016", Tested, true, "")
 		case has("2012"):
-			return win("Windows Server 2012 / 2012 R2", Untested, true, noteWinNotRun)
+			return win("Windows Server 2012 / 2012 R2", Tested, true, "run for Windows Server 2012 R2 sent as a disk image file (adapted, started on VirtIO, guest tools installed); hcimig's agent inside 2012 R2 and Server 2012 without R2 are not run")
 		case has("2008 r2"), has("2008r2"):
-			return win("Windows Server 2008 R2", Untested, true, noteWinNotRun)
+			return win("Windows Server 2008 R2", Tested, true, "")
 		case has("2008"):
-			return win("Windows Server 2008", Untested, false, noteWinNotRun)
+			return win("Windows Server 2008", Tested, false, "run for Windows Server 2008 SP2 (64-bit), switched off")
 		case has("2003"):
 			return win("Windows Server 2003", Tested, false, "run for Windows Server 2003 R2 (32-bit), switched off")
 		case has("2000"), has("windows nt"), has(" nt "):
 			return win("Windows 2000 / NT", Untested, false, "never run")
 		case has("windows 11"):
-			return win("Windows 11", Untested, true, noteWinNotRun)
+			return win("Windows 11", Tested, true, "")
 		case has("windows 10"):
-			return win("Windows 10", Untested, true, noteWinNotRun)
+			return win("Windows 10", Tested, true, "")
 		case has("windows 8"):
-			return win("Windows 8 / 8.1", Untested, true, noteWinNotRun)
+			return win("Windows 8 / 8.1", Tested, true, "")
 		case has("windows 7"):
 			return win("Windows 7", Tested, true, "")
 		case has("vista"):
-			return win("Windows Vista", Untested, false, noteWinNotRun)
+			return win("Windows Vista", Tested, false, "run for Vista SP2 (64-bit), on VirtIO disk and network; HCI's guest tools do not install there")
 		case has("xp"):
-			return win("Windows XP", Untested, false, noteWinNotRun)
+			return win("Windows XP", Tested, false, "run for XP SP3 (32-bit): VirtIO disk, an RTL8139 network card (XP has a driver of its own for it)")
 		}
 		return win("Windows (the list does not say which)", Untested, true, "which Windows it is decides how far hcimig has been run on it")
+	case any("openeuler"):
+		return lin("openEuler", Tested, true, "")
+	case any("anolis"):
+		return lin("Anolis OS", Tested, true, "")
+	case any("tencentos", "ctyunos", "kylin linux advanced", "euleros", "asianux", "alibaba cloud linux", "bigcloud enterprise", "bclinux"), strings.HasPrefix(s, "alinux"):
+		// Before "centos": TencentOS has that word in its name.
+		return lin(Clean(os, 60), Untested, true, noteRedHatWay)
+	case any("deepin", "kali"):
+		return lin(Clean(os, 60), Untested, true, noteDebianWay)
+	case any("kylin", "uniontech"), strings.HasPrefix(s, "uos"):
+		return lin(Clean(os, 60), Untested, true, "hcimig goes by what it finds in the system, not by a list of versions: its server edition is built like Red Hat and its desktop edition like Debian, and both ways have run; this name itself has not")
 	case any("ubuntu"):
 		return lin("Ubuntu", Tested, true, "")
 	case any("debian"):
-		if v := firstNumber(after(s, "debian")); v >= 13 {
-			return lin("Debian "+strconv.Itoa(v), Untested, true, noteLinuxNotRun)
-		}
 		return lin("Debian", Tested, true, "")
 	case any("rocky"):
 		return lin("Rocky Linux", Tested, true, "")
@@ -143,14 +154,16 @@ func SystemOf(os string) System {
 		return lin("AlmaLinux", Tested, true, "")
 	case any("centos"):
 		switch v := firstNumber(after(s, "centos")); {
-		case v >= 7:
-			return lin("CentOS "+strconv.Itoa(v), Untested, true, "run for CentOS 3 to 6; "+noteLinuxNotRun)
+		case v >= 8:
+			return lin("CentOS "+strconv.Itoa(v), Tested, true, "run for CentOS 3 to 7 and for Red Hat Enterprise Linux 9 and its rebuilds, which are adapted the same way")
+		case v == 7:
+			return lin("CentOS 7", Tested, true, "")
 		case v == 6:
 			return lin("CentOS 6", Tested, true, "")
 		case v >= 3:
 			return lin("CentOS 3 to 5", Tested, false, "run switched off, from the boot image")
 		}
-		return lin("CentOS (the list does not say which)", Untested, true, "run for CentOS 3 to 6")
+		return lin("CentOS (the list does not say which)", Untested, true, "run for CentOS 3 to 7")
 	case any("fedora"):
 		return lin("Fedora", Tested, true, "")
 	case any("opensuse"):
@@ -160,15 +173,21 @@ func SystemOf(os string) System {
 		if v == 0 {
 			v = firstNumber(after(s, "rhel"))
 		}
-		note := "Red Hat Enterprise Linux itself has not been run (its rebuilds Rocky Linux and AlmaLinux have); " + noteLinuxNotRun
 		if v > 0 && v <= 5 {
-			return lin("Red Hat Enterprise Linux 5 or older", Untested, false, note)
+			return lin("Red Hat Enterprise Linux 5 or older", Untested, false, "Red Hat Enterprise Linux 5 and older have not been run (CentOS 3 and later have); "+noteLinuxNotRun)
 		}
-		return lin("Red Hat Enterprise Linux", Untested, true, note)
+		return lin("Red Hat Enterprise Linux", Tested, true, "run for Red Hat Enterprise Linux 9.4, and for its rebuilds CentOS 6 and 7, Rocky Linux 9 and AlmaLinux 9")
 	case any("oracle linux", "oracle enterprise linux"):
-		return lin("Oracle Linux", Untested, true, noteLinuxNotRun)
+		return lin("Oracle Linux", Tested, true, "run for Oracle Linux 9.4 (UEFI, UEK)")
 	case any("suse", "sles"):
-		return lin("SUSE Linux Enterprise", Untested, true, noteLinuxNotRun)
+		v := firstNumber(after(s, "enterprise"))
+		if v == 0 {
+			v = firstNumber(after(s, "sles"))
+		}
+		if v > 0 && v <= 11 {
+			return lin("SUSE Linux Enterprise 11 or older", Tested, true, "run for SUSE Linux Enterprise 11 SP3")
+		}
+		return lin("SUSE Linux Enterprise", Tested, true, "run for SUSE Linux Enterprise 12, 15 and 16.1")
 	case any("amazon linux"):
 		return lin("Amazon Linux", Untested, true, noteLinuxNotRun)
 	case any("photon"):

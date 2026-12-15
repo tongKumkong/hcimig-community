@@ -76,7 +76,6 @@ func roleMain(args []string) {
 		fmt.Println("role: no manager is set: this VM waits for a copy on its own (stand-alone)")
 	} else {
 		trace.Secret(c.Enroll)
-		_, macs, _ := receiver.LocalInfo()
 		ask := roleAsker(c.Manager, c.Enroll)
 		code := ""
 		role = decideRole(func(m []string) (*manager.RoleAnswer, error) {
@@ -85,7 +84,7 @@ func roleMain(args []string) {
 				code = a.Enroll
 			}
 			return a, err
-		}, macs, func(s string) { fmt.Println(s) }, time.Sleep)
+		}, cardMACs, func(s string) { fmt.Println(s) }, time.Sleep)
 		if role == "source" && code != "" {
 			// A source enrols with the code the manager gave it for this
 			// machine: the image's own credential admits new VMs only.
@@ -222,17 +221,35 @@ func roleAsker(mgrURL, enroll string) func(macs []string) (*manager.RoleAnswer, 
 	}
 }
 
-// decideRole asks until the manager says receiver or source. Every other
+// cardMACs: the MAC addresses of this machine's network cards as they are now.
+func cardMACs() []string {
+	_, macs, _ := receiver.LocalInfo()
+	return macs
+}
+
+// decideRole asks until the manager says receiver or source. The MAC
+// addresses are read again for every question: this program starts with the
+// machine, and the cards' driver may be loaded a moment later (seen on a
+// real HCI, 2026-12-15: the only list ever read was empty, and the manager
+// took a source VM for a new one). Without any card nothing is asked: the
+// answer would not be about this machine. Every other
 // outcome (no answer, a refusal, "hold", an answer this program does not
 // know) means: do nothing, say why, ask again.
-func decideRole(ask func([]string) (*manager.RoleAnswer, error), macs []string, say func(string), sleep func(time.Duration)) string {
+func decideRole(ask func([]string) (*manager.RoleAnswer, error), macs func() []string, say func(string), sleep func(time.Duration)) string {
 	say("role: asking the manager what this machine is. Nothing is written to its disks before it answers")
 	last := ""
 	for try := 0; ; try++ {
-		a, err := ask(macs)
+		var a *manager.RoleAnswer
+		var err error
+		cards := macs()
+		if len(cards) > 0 {
+			a, err = ask(cards)
+		}
 		msg := ""
 		var st errRoleStatus
 		switch {
+		case len(cards) == 0:
+			msg = "role: waiting: no network card was found in this machine yet; nothing is done here"
 		case err == nil && a.Role == "receiver":
 			say("role: the manager says this is a new VM (DESTINATION): it receives the copy of a machine")
 			return "receiver"

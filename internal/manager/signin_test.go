@@ -19,7 +19,7 @@ import (
 func TestRefusedSignInIsNotedAndHeld(t *testing.T) {
 	f := newHCIFake(t)
 	m, _ := testManager(t)
-	c := &Connection{Name: "hci-a", Kind: "hci", URL: f.srv.URL, User: "admin", password: "rotated-away"}
+	c := &Connection{Name: "hci-a", Kind: "hci", URL: f.srv.URL, User: "admin", password: "rotated-away", Thumbprint: certOf(f.srv)}
 	m.mu.Lock()
 	m.Conns["hci-a"] = c
 	d := &Destination{Name: "d", Driver: "hci", Params: map[string]string{"connection": "hci-a"}}
@@ -57,12 +57,12 @@ func TestRefusedSignInIsNotedAndHeld(t *testing.T) {
 	}
 	m.mu.Unlock()
 	// A person entering a sign-in now is always tried, also the same one.
-	again := &Connection{Name: "hci-a", Kind: "hci", URL: f.srv.URL, User: "admin", password: "rotated-away", fresh: true}
+	again := &Connection{Name: "hci-a", Kind: "hci", URL: f.srv.URL, User: "admin", password: "rotated-away", Thumbprint: certOf(f.srv), fresh: true}
 	if _, err := m.hsClient(again); !errors.As(err, &ref) {
 		t.Fatalf("a sign-in entered now was not tried: %v", err)
 	}
 	// The right one is kept and the note is gone.
-	good := &Connection{Name: "hci-a", Kind: "hci", URL: f.srv.URL, User: "admin", password: hciPW, fresh: true}
+	good := &Connection{Name: "hci-a", Kind: "hci", URL: f.srv.URL, User: "admin", password: hciPW, Thumbprint: certOf(f.srv), fresh: true}
 	if _, err := m.hsClient(good); err != nil {
 		t.Fatal(err)
 	}

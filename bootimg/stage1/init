@@ -27,8 +27,10 @@ M=$S/medium
 ARCHIVE=boot/initrd.img
 SUMFILE=boot/initrd.img.sum
 FIND_SECONDS=60         # then explain and open a shell (the search goes on)
+DISK_SECONDS=10         # CD drives and USB devices only until then (see find_medium)
 PATH=$S/bin:/usr/sbin:/usr/bin
 export PATH
+. "$S/config-rules"     # medium_class: the same rule load-config applies
 
 mkdir -p /proc /sys /dev "$T" "$M"
 mount -t proc proc /proc
@@ -61,17 +63,24 @@ modprobe -qa isofs sr_mod sd_mod 2>/dev/null
 # The medium is recognised by content, not by name: an ISO 9660 volume
 # labelled HCIMIG at the start of a whole device (CD, or an ISO written to a
 # USB stick) or of a partition, holding the archive this stage was built with.
+# Where it is looked for: first on CD drives and USB or card-reader devices
+# only ("first"), where every hcimig medium is attached; on any disk ("any")
+# only after DISK_SECONDS without one, for a machine that shows its medium
+# as a disk. A new VM carries the disks copied from its source, and one of
+# them could hold a copy of this very image with other settings: while a CD
+# drive is still being detected it must not win.
 is_hcimig_volume() {
   timeout 15 dd if="$1" of="$T/pvd" bs=2048 skip=16 count=1 2>/dev/null || return 1
   [ "$(dd if="$T/pvd" bs=1 skip=1 count=5 2>/dev/null)" = CD001 ] || return 1
   [ "$(dd if="$T/pvd" bs=1 skip=40 count=32 2>/dev/null | tr -d ' ')" = HCIMIG ]
 }
 OTHER=""
-find_medium() {
+find_medium() { # first | any
   local d n
   for d in /sys/class/block/*; do
     n=${d##*/}
     case "$n" in loop*|ram*|zram*|fd*|dm-*|md*|nbd*) continue ;; esac
+    [ "$1" = any ] || [ "$(medium_class "$n")" != disk ] || continue
     [ "$(cat "$d/size" 2>/dev/null || echo 0)" -gt 64 ] || continue    # empty CD drive, card reader without card
     [ -b "/dev/$n" ] || continue
     case " $OTHER " in *" $n "*) continue ;; esac
@@ -138,8 +147,9 @@ DEV=""
 told=0
 while :; do
   load_drivers
-  find_medium && break
+  find_medium first && break
   now=$(cut -d. -f1 /proc/uptime); waited=$((now - started))
+  [ "$waited" -ge "$DISK_SECONDS" ] && find_medium any && break
   if [ "$told" = 0 ] && [ "$waited" -ge "$FIND_SECONDS" ]; then
     told=1
     say "" \
@@ -166,6 +176,7 @@ close_shells
 model=$(cat "/sys/class/block/$DEV/device/model" 2>/dev/null | tr -s ' ' | sed 's/ $//')
 [ -n "$model" ] || model=$(cat "/sys/class/block/${DEV%[0-9]}/device/model" 2>/dev/null | tr -s ' ' | sed 's/ $//')
 say "hcimig: found the boot medium on $DEV${model:+ ($model)}."
+[ "$(medium_class "$DEV")" = disk ] && say "hcimig: (no CD drive or USB device holds it: it is read from a disk.)"
 
 # --------------------------------------------------------------- memory
 # The kernel caps the in-memory root at half of the RAM, and this stage's own
@@ -321,6 +332,9 @@ hardware_pack
 # PID 1, same environment, same arguments.
 umount "$M"
 sync; echo 3 > /proc/sys/vm/drop_caches
+# The device checked here is the only one the settings are read from
+# (load-config). In the root, not in /run: systemd mounts an empty /run.
+echo "$DEV $(medium_class "$DEV")" > /etc/hcimig-medium
 say "hcimig: starting the system."
 cd /
 xargs rm -f < "$S/modules.list"

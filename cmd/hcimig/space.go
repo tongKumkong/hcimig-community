@@ -45,6 +45,10 @@ type spaceWatch struct {
 // second point.
 var spaceFirstLook = time.Minute
 
+// spaceWatches counts the watches that run. Only a test waits for them,
+// before it puts the times above back.
+var spaceWatches sync.WaitGroup
+
 // startSpaceWatch begins the watch of a pass whose source said how to read
 // its stores. before: what the look before the snapshot found.
 func startSpaceWatch(lt *trace.Logger, src *passSource, final bool) *spaceWatch {
@@ -56,7 +60,11 @@ func startSpaceWatch(lt *trace.Logger, src *passSource, final bool) *spaceWatch 
 	if len(src.spaceBefore) > 0 {
 		w.guard.Look(time.Now(), src.spaceBefore, 0, 0) // cannot refuse: the open just accepted these numbers
 	}
-	go w.run()
+	spaceWatches.Add(1)
+	go func() {
+		defer spaceWatches.Done()
+		w.run()
+	}()
 	return w
 }
 

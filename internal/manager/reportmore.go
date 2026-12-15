@@ -534,6 +534,8 @@ func adaptText(l string, w map[string]string) string {
 		return fmt.Sprintf(w["a.net.scheduled"], paren)
 	case head == "network=dhcp":
 		return w["a.net.dhcp"]
+	case head == "network=platform":
+		return w["a.net.platform"]
 	case head == "network=not-restored":
 		return fmt.Sprintf(w["a.net.not"], paren)
 	case head == "network=off":

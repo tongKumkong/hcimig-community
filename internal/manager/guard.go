@@ -8,11 +8,11 @@ package manager
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"math"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -140,6 +140,16 @@ func (g *guard) shouldLog(reason, ip string) (bool, int) {
 	defer g.mu.Unlock()
 	k := reason + "|" + ip
 	now := g.now()
+	if len(g.evLast) >= 4096 {
+		// Many addresses (a scan, or one IPv6 network): the table of
+		// addresses heard from in the last minute stays bounded.
+		for o, at := range g.evLast {
+			if now.Sub(at) >= time.Minute {
+				delete(g.evLast, o)
+				delete(g.evSupp, o)
+			}
+		}
+	}
 	if last, ok := g.evLast[k]; ok && now.Sub(last) < time.Minute {
 		g.evSupp[k]++
 		return false, 0
@@ -256,9 +266,30 @@ const (
 
 var defaultListenLimits = listenLimits{PerAddr: 32, Unauth: 256}
 
+// Time limits of a public connection that has not proved a node credential
+// (or a join code). Each request on it gets pubBodyTime to send its body
+// (a tools report is at most 16 KiB; enrolment and role requests are read
+// after their credential checks out) and pubReplyTime to take its answer;
+// a download gets pubReplyTime more and as long as its file takes at
+// pubMinRate bytes a second, so a slow site link still gets the agent
+// program (20 MB at 32 KiB/s: about 11 minutes). After pubUnauthLife such a
+// connection is closed once its current answer is sent, so a stranger
+// cannot keep a place for ever with one cheap request after another. Once
+// a credential checks out, the handler sets the limits of the node's own
+// requests (pubNode, register, the relay upgrade). Variables for tests.
+var (
+	pubBodyTime   = time.Minute
+	pubReplyTime  = 2 * time.Minute
+	pubMinRate    = int64(32 << 10)
+	pubUnauthLife = 5 * time.Minute
+)
+
 // pubListener refuses connections before TLS: addresses outside the
-// allow-list, more than PerAddr from one address, and new connections while
-// Unauth are still unproven.
+// allow-list, more than PerAddr from one address, and new connections from
+// an address no node has proved itself from while Unauth are still
+// unproven. Connections from an address where nodes proved themselves are
+// held to that address's cap only, so strangers filling the Unauth places
+// do not keep the enrolled nodes of a site out.
 type pubListener struct {
 	net.Listener
 	m      *Manager
@@ -287,6 +318,12 @@ func (l *pubListener) nodeSeen(ip, id string) {
 
 // capFor: the connections at once allowed from ip. l.mu held.
 func (l *pubListener) capFor(ip string) int {
+	return l.lim.PerAddr + perNodeConns*l.knownNodes(ip)
+}
+
+// knownNodes: how many nodes proved their credential from ip within
+// nodeAddrMemory. l.mu held.
+func (l *pubListener) knownNodes(ip string) int {
 	n := 0
 	cut := time.Now().Add(-nodeAddrMemory)
 	for id, at := range l.nodesAt[ip] {
@@ -299,7 +336,7 @@ func (l *pubListener) capFor(ip string) int {
 	if n == 0 {
 		delete(l.nodesAt, ip)
 	}
-	return l.lim.PerAddr + perNodeConns*n
+	return n
 }
 
 func (l *pubListener) Accept() (net.Conn, error) {
@@ -323,38 +360,45 @@ func (l *pubListener) Accept() (net.Conn, error) {
 			continue
 		}
 		l.mu.Lock()
+		known := l.knownNodes(ip)
 		switch {
-		case l.perIP[ip] >= l.capFor(ip):
+		case l.perIP[ip] >= l.lim.PerAddr+perNodeConns*known:
 			at := l.perIP[ip]
 			l.mu.Unlock()
 			c.Close()
 			l.m.refuse(remote, "per-address-cap", fmt.Sprintf("public listener: refused a connection from %s: already %d connections from this address", remote, at), nil)
 			continue
-		case l.unauth >= l.lim.Unauth:
+		case known == 0 && l.unauth >= l.lim.Unauth:
 			l.mu.Unlock()
 			c.Close()
 			l.m.refuse(remote, "unauthenticated-cap", fmt.Sprintf("public listener: refused a connection from %s: %d connections are still unauthenticated", remote, l.lim.Unauth), nil)
 			continue
 		}
 		l.perIP[ip]++
-		l.unauth++
+		counted := known == 0
+		if counted {
+			l.unauth++
+		}
 		l.mu.Unlock()
-		return &pubConn{Conn: c, l: l, ip: ip}, nil
+		return &pubConn{Conn: c, l: l, ip: ip, counted: counted, born: time.Now()}, nil
 	}
 }
 
 // pubConn counts as unauthenticated until a request on it proves a node
-// credential (or a valid join code).
+// credential (or a valid join code). counted: it holds one of the Unauth
+// places (it came from an address no node had proved itself from).
 type pubConn struct {
 	net.Conn
-	l      *pubListener
-	ip     string
-	authed int32
-	closed int32
+	l       *pubListener
+	ip      string
+	counted bool
+	born    time.Time
+	authed  int32
+	closed  int32
 }
 
 func (c *pubConn) markAuthed() {
-	if atomic.CompareAndSwapInt32(&c.authed, 0, 1) {
+	if atomic.CompareAndSwapInt32(&c.authed, 0, 1) && c.counted {
 		c.l.mu.Lock()
 		c.l.unauth--
 		c.l.mu.Unlock()
@@ -368,7 +412,7 @@ func (c *pubConn) Close() error {
 		if c.l.perIP[c.ip] <= 0 {
 			delete(c.l.perIP, c.ip)
 		}
-		if atomic.LoadInt32(&c.authed) == 0 {
+		if atomic.LoadInt32(&c.authed) == 0 && c.counted {
 			c.l.unauth--
 		}
 		c.l.mu.Unlock()
@@ -379,14 +423,58 @@ func (c *pubConn) Close() error {
 type connKey struct{}
 
 // markAuthed tells the listener that the connection of r authenticated.
+// The stranger's time limit for the answer no longer applies: the handler
+// sets the node's own.
 func markAuthed(r *http.Request) {
 	c, _ := r.Context().Value(connKey{}).(net.Conn)
-	if tc, ok := c.(*tls.Conn); ok {
-		c = tc.NetConn()
-	}
-	if pc, ok := c.(*pubConn); ok {
+	if pc := pubConnOf(r); pc != nil {
 		pc.markAuthed()
+		c.SetWriteDeadline(time.Time{})
 	}
+}
+
+// pubConnOf: the public listener's connection of r (nil on the admin
+// listener).
+func pubConnOf(r *http.Request) *pubConn {
+	c, _ := r.Context().Value(connKey{}).(net.Conn)
+	if c == nil {
+		return nil
+	}
+	pc, _ := bareConn(c).(*pubConn)
+	return pc
+}
+
+// pubStrangerLimits sets the time limits of a request on a public
+// connection that has not proved a credential (see pubBodyTime). An
+// authenticated connection keeps what its handlers set.
+func pubStrangerLimits(w http.ResponseWriter, r *http.Request) {
+	pc := pubConnOf(r)
+	if pc == nil || atomic.LoadInt32(&pc.authed) != 0 {
+		return
+	}
+	now := time.Now()
+	rc := http.NewResponseController(w)
+	rc.SetReadDeadline(now.Add(pubBodyTime))
+	rc.SetWriteDeadline(now.Add(pubReplyTime))
+	if now.Sub(pc.born) >= pubUnauthLife {
+		w.Header().Set("Connection", "close")
+	}
+}
+
+// pubDownloadDeadline gives a stranger's download of file the time it
+// needs at pubMinRate on top of pubReplyTime. No effect on the admin
+// listener or on an authenticated connection.
+func pubDownloadDeadline(w http.ResponseWriter, r *http.Request, file string) {
+	pc := pubConnOf(r)
+	if pc == nil || atomic.LoadInt32(&pc.authed) != 0 {
+		return
+	}
+	st, err := os.Stat(file)
+	if err != nil {
+		return
+	}
+	d := pubReplyTime + time.Duration(st.Size()/pubMinRate+1)*time.Second
+	http.NewResponseController(w).SetWriteDeadline(time.Now().Add(d))
 }
 
 func withConn(ctx context.Context, c net.Conn) context.Context {

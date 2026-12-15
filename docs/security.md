@@ -17,8 +17,8 @@ boot image without a data disk) nothing below survives a restart.
 
 | file | holds | secret? |
 |---|---|---|
-| `state/index.json`, `state/jobs/<id>.json`, `state/nodes/<id>.json` (`state.json` is only a stub that makes an older release refuse to start) | jobs, nodes, connections (name, URL, user, thumbprint, never a password), destinations, mapping rules, waves, accounts, options | **yes**: each job's `token` (lets a copy connect to the relay), each node's `secret`, the new VMs' keys, the manager's own key, the old enrollment secret, the console password hash and each account's password hash (PBKDF2-SHA256) |
-| `admin-token` | the break-glass admin token the CLI reads | **yes** |
+| `state/index.json`, `state/jobs/<id>.json`, `state/nodes/<id>.json` (`state.json` is only a stub that makes an older release refuse to start) | jobs, nodes, connections (name, URL, user, thumbprint, never a password), destinations, mapping rules, waves, accounts, options | **yes**: each job's `token` (lets a copy connect to the relay; renewed when the job's new VM is replaced), each node's `secret` (and, for a source agent just after a copy, the new one it was given until it first uses it), the new VMs' keys, the manager's own key, the old enrollment secret, the console password hash and each account's password hash (PBKDF2-SHA256) |
+| `admin-token` | the break-glass admin token the CLI reads; written again when an admin replaces the token (section 3) | **yes** |
 | `manager.crt`, `manager.key` | the manager's TLS certificate and key for nodes | **key: yes** |
 | `joblogs/<id>.jsonl`, `plans/` | each job's log; the imported machine lists | masked like every log |
 | `signins.json` + `signins.key` | platform passwords and SCP secret keys, AES-256-GCM, the key in the second file | **yes**; both on the same disk on purpose (the manager must sign in after a restart with nobody there). Not written when "Keep platform sign-ins" is off or the data is in memory |
@@ -29,6 +29,7 @@ boot image without a data disk) nothing below survives a restart.
 | `console-settings.json` | the boot image's network settings (address, gateway, DNS) | no |
 | `restore-pending.json` | a backup waiting to be applied at the next start | **yes** (a backup, below) |
 | `restore-applied-<stamp>.json`, `*.before-restore-<stamp>` | the backup once applied; the files it replaced | **yes**: as a backup and as the state; delete them once the restore is confirmed |
+| `restore-refused-<stamp>.json` | a restore an earlier release staged whose job or machine ids are not plain names: not applied (section 5) | **yes** (a backup); delete it |
 | `setup-code`, `reset-password` | the one-time code for the first password; a file an operator creates to reset it | the code: yes, until used |
 
 Kept only in memory: console sessions (cookie), account sessions (by the
@@ -36,9 +37,11 @@ SHA-256 of the bearer token, never the token), failed sign-in counters,
 SCP's cached figures (10 minutes), operations of `/api/machines/act`.
 
 **Never in an API answer**: passwords, SCP secret keys, password hashes,
-node secrets, the new VMs' key and the old enrollment secret (not even
-in a download), the admin token, a job's token (`GET /api/jobs/{id}` and
-`/api/state` leave it out). The SCP access key is shown masked.
+node secrets (also a source's next one, which is not in the diagnostics
+bundle either), the new VMs' key and the old enrollment secret (not even
+in a download), the admin token (not in a backup either), a job's token
+(`GET /api/jobs/{id}` and `/api/state` leave it out). The SCP access key
+is shown masked.
 
 ## 2. What leaves the manager
 
@@ -50,42 +53,71 @@ The manager calls out to nothing on the internet by itself. It talks to:
   chose it for that machine — shutting down or disconnecting the source
   at the cutover. The default is to leave the source as it is.
 - **HCI** (destination): creating, starting and switching the new VMs,
-  uploading the boot image.
+  uploading the boot image. The manager's own image file is found by its
+  exact name and, when HCI lists a size, by its size; a file whose name
+  differs only in letter case is not used, and one of the exact name with
+  another size stops the new VM's creation until a person deletes or
+  renames it.
 - **SCP**: signed API calls with the access key; the secret key never
   leaves (requests are signed with it, AK/SK). Reads pools, tenants,
   quotas, networks; at a cutover hands the new VM over (allocate, place,
-  start, verify).
+  start, verify). Objects found by name are taken only when they are the
+  manager's: a boot image (or a collector's image) only when it belongs to
+  the admin project and carries the description the manager gave it (a
+  boot image also its size), so one of the same name that a tenant or another person
+  made is never booted or deleted; on the HCI route the VM handed over only
+  when it is in the admin project or already in the target tenant (a VM of
+  that name and MAC address in any other project is left alone, and the
+  hand-over fails in plain words if no other is found). A hand-over done
+  again uses the VM's SCP id recorded the first time.
 - **Nodes** (collectors, agents, receivers): commands on their poll, and
   for a copy the job's token so sender and receiver can meet at the
-  relay. A node proves itself with its own secret.
+  relay (valid for the new VM it was given to, and refused once the
+  migration is finished). A node proves itself with its own secret.
 - **The console and the CLI**: the API over TLS on the admin listener.
 - **Addresses an admin set** (section 9): a chat webhook or an SMTP relay for
   notifications, and the customer's own automation for cutover hooks.
   Nothing is called until an admin sets one.
 
 A **backup** (`GET /api/backup`) is the state (job tokens, node secrets,
-account hashes), the archive and the job logs; the admin token is left out unless
-sign-ins are kept, in which case the file also carries `signins.json`
+account hashes), the archive and the job logs. The admin token is always
+left out. When sign-ins are kept the file also carries `signins.json`
 and its key, i.e. every platform password. The file says so in its
-`notice` field.
+`notice` field. Backups made by releases before this one carry the admin
+token when sign-ins were kept (the default): after upgrading, replace the
+token once (section 3).
 
 ## 3. Who may do what
 
 Three ways in:
 
 - **Break-glass admin**: the console password (cookie session, 12 h) or
-  the admin token (CLI, `Authorization: Bearer`). Everything.
+  the admin token (CLI, `Authorization: Bearer`). Everything. The admin
+  token does not expire; an admin replaces it with `hcimig ctl manager
+  rotate-admin-token --yes` (`POST /api/manager {"rotate_admin_token":
+  true}`, or the console: Settings > Sign-in and security > Console
+  password > *Renew the admin token*): the old token stops at once, the
+  browser sessions opened with it end (those opened with the console
+  password go on), and the new token is written only to
+  `<data>/admin-token` on the manager machine, never into an answer. A
+  token set by
+  `HCIMIG_ADMIN_TOKEN` (the boot image's `admin_token`) is changed there
+  instead (`409`). The console password does not change. Audited
+  (`manager.change`, `admin_token: rotated`).
 - **Named accounts** (`/api/accounts`), each with a role and a scope
-  (connections, destinations, `scp/tenant`s, waves, may add sources):
+  (connections, destinations, `scp/tenant`s, waves, may add sources). A
+  tenant in a scope is matched by its id, or by its exact name, letter case
+  included, and only while no other tenant of that SCP has the name; `admin`
+  is the admin project only, never a tenant called Admin:
 
 | | admin | operator | read-only |
 |---|---|---|---|
 | `/api/machines`, `/api/summary`, `/api/me`, `/api/waves`, `/api/connections` (list), `/api/capabilities`, events | all | in scope | in scope |
 | `/api/plans` (machine lists), `/api/app-groups` | all | own lists / groups whose machines are all in scope | the same |
 | a connection's VMs and tree | all | in scope | in scope |
-| a job, its trail; batches; act operations | all | in scope / own | jobs in scope |
+| a job, its trail; batches; act operations | all | in scope / own (a batch: in scope as a machine of it would be, by its connection, its destination or SCP tenant and its wave; a batch that decides per VM by rules or a list: own only) | jobs in scope |
 | create jobs, batches, act on machines, set a job's target, resolve | yes | in scope (what is named is checked against the scope) | no |
-| wave actions (on machines in scope; renaming a wave is admin only) | yes | waves in scope | no |
+| wave actions (on machines in scope; making, changing, renaming and removing a wave is admin only) | yes | waves in scope; releasing a wave's hold and planning an application group's cutover only when every machine concerned is in scope | no |
 | add a source connection | yes | only with `add_sources` | no |
 | take a machine over from another manager | yes | **no** | no |
 | mappings, destinations, SCP pools, settings, network, accounts, audit, archive, **backup, restore**, TLS, updates | yes | no | no |
@@ -93,16 +125,42 @@ Three ways in:
 
 Anything not listed is refused (`403`) for operators and read-only
 accounts; something outside the scope answers `404`, as if it did not
-exist.
+exist. A path with a slash at its end or an empty part (`//`) is refused
+(`403`) to named accounts: write it without. Reads of a wave (its list,
+its page, the summary's wave windows) count and name only the machines in
+the account's scope; a hold raised by a machine outside it shows only
+that the wave is held, and since when.
+
+A batch key (`key` of `POST /api/jobs/batch`) belongs to the account that
+sends it: the same key from another account starts that account's own
+batch and returns nothing of the other one. A machine is put into an
+application group named indirectly (an imported list's `group` column, a
+mapping rule) only when the account may use that group (one it sees, or
+a new one, made as its own); otherwise the machine is added without it
+and its record says why. For an account with a scope, an SCP target is
+checked against its tenants before anything SCP says about that pool is
+looked at: a target outside the scope gets one answer whatever exists
+there. An operator cannot add a connection under the name of a removed
+connection that machines or jobs still name (`409`): it would gain those
+machines; an admin can.
 
 **The scope rule** (one function, `inScope` in
 `internal/manager/accounts.go`, used for seeing and for acting): a machine
 is in an account's scope only when its **source side** (a connection
 granted to the account or added by it; an agent source only for a job the
-account created or a node enrolled with the account's install code) **and** its **destination side** (the destination, or the
+account created or a node enrolled with the account's install code or
+Hyper-V host code) **and** its **destination side** (the destination, or the
 SCP tenant) are both in scope. A machine with no destination yet is decided
 by its source. A wave scope narrows further and never grants: a
 destination-only operator never sees machines from sources it was not given.
+A tenant named in a target or a mapping rule is found the same way (its id,
+or its exact name; a name several tenants share is refused, and so is one
+that only matches in another letter case), so SCP's list order never
+decides which tenant a job goes to. Saving an account refuses a new
+tenant entry that the last-read tenant list has only in another letter
+case or under several tenants (`400`); an entry an earlier release
+stored in another letter case no longer grants that tenant, and a refusal
+for that tenant names the entry.
 
 The job bundle for a limited account carries only the connections in its
 scope and only this job's own events; the whole-manager bundle
@@ -119,8 +177,7 @@ one) are admin only.
   trace.
 - **Named accounts**: the same per-address slow-down (so trying many names
   from one place slows down like many passwords), plus per name: 5 wrong
-  passwords within a minute are meant to lock that name for a minute (see
-  section 6, what is left open). An unknown name,
+  passwords within a minute lock that name for a minute. An unknown name,
   a disabled account and a wrong password answer the same `401` "wrong
   name or password" after the same work (a dummy hash check), so names
   cannot be found out. Every sign-in and failure is audited
@@ -130,6 +187,23 @@ one) are admin only.
   2 h unused; on sign-out; when the password changes (all other sessions
   of that account); when an admin disables or deletes the account or
   calls `POST /api/accounts/{name}/signout`.
+- **Disabling, making read-only or removing an account** also revokes the
+  install and source image codes it made (an agent enrolled before keeps
+  working with its own secret), cancels its running batches, and stops
+  its running operations of `/api/machines/act` (those under way finish;
+  the rest are refused with the reason, `stopped` on the operation). Work
+  started in its name makes no more machines: every job it would create
+  is refused (`your account <name> is no longer active`). A code is also
+  checked against its account at every use, so a code an earlier release
+  left is refused the same way. Enabled again, the account is shown a new
+  install code.
+- **A removed account's records** (connections, machines, jobs, batches,
+  application groups, imported lists, operations) are marked as made by
+  `<name> (removed)`. An account name has no spaces, so no account owns
+  them any more, a new account of the same name included; an admin still
+  sees them and who made them. Creating an account first releases in the
+  same way anything that still names that name (records an earlier
+  release left).
 - **Passwords**: PBKDF2-SHA256, 210,000 iterations, a 16-byte salt, a
   32-byte key; the console password needs at least 10 characters, an
   account's at least 12.
@@ -142,8 +216,18 @@ one) are admin only.
   plain interface name of this computer; the change rolls back by itself
   after 60 s unless confirmed. Audited.
 - `POST /api/restore` (admin): must be an hcimig backup whose state
-  belongs to its manager id; staged in `restore-pending.json` (0600),
-  applied at the next start. Audited with the counts.
+  belongs to its manager id, and every job, machine record and job log in
+  it must have a plain id (letters, digits, `-`, `_`) equal to the id its
+  record holds, since the ids become file names; otherwise the whole file
+  is refused (`400`) and nothing is staged. Staged in
+  `restore-pending.json` (0600), applied at the next start. A restore an
+  earlier release staged that fails the same check is not applied: it is
+  renamed `restore-refused-<stamp>.json` and the start records why. A
+  state file edited by hand with such ids loads without those records,
+  and the start says which. The manager always keeps its own admin token:
+  a token in an older backup does not come back with a restore. Audited
+  with the counts.
+- `POST /api/manager {"rotate_admin_token": true}` (admin): section 3.
 - `POST /api/jobs/{id}/takeover` (admin): only adds the other manager's id
   to the job; the next copy removes that manager's snapshots of the
   source VM. Audited.
@@ -153,6 +237,12 @@ one) are admin only.
   logs (tested in `hardening_test.go`).
 - Install commands (*Add a machine*, on the LAN and for a remote source
   alike): the program runs as root, so it comes only from this manager.
+  The short commands: curl accepts only the manager's key
+  (`--pinnedpubkey`); on Windows the file comes over plain HTTP from the
+  manager's own port and is run only when `Get-FileHash` gives the
+  SHA-256 printed in the command (for another site: HTTPS, with the
+  certificate's SHA-256 checked). No script is downloaded and run.
+  The commands for older systems:
   PowerShell checks the certificate's SHA-256 (the manager's or the
   console certificate); curl pins their keys where it knows
   `--pinnedpubkey`, and in every case the Linux command runs the file
@@ -162,7 +252,15 @@ one) are admin only.
   6.7) the command fetches the file with `wget`, which checks **no
   certificate** there: the SHA-256 check alone decides what is run (a
   listener in the middle can see the request, which carries no secret,
-  and can make the download fail, not replace the program). A command
+  and can make the download fail, not replace the program). Where the
+  system's own programs have no TLS 1.2 at all (Windows 7 and Server
+  2008 R2 without updates, an old Linux) the command fetches the file
+  over **plain HTTP from the same port**, under the same check, which the
+  Windows command makes too. Without TLS the admin port and the public
+  listener answer `GET /dl/auto` only, the file that HTTPS gives to
+  anybody as well; every other path and method gets 400
+  (`internal/manager/plainport.go`, tested in `plainport_test.go`). The
+  join code, sign-in and all node traffic exist only over TLS. A command
   copied before the manager's builds were updated refuses the new file:
   copy it again.
 - A job's `params` cannot change a destination's connection, address,
@@ -170,6 +268,26 @@ one) are admin only.
 
 - `POST /api/tools-report` (no sign-in): guarded by the job's **tools
   report code**, below.
+- **The public listener** (Settings > Other sites, off by default): only
+  the node calls, `/dl/auto` and the agent programs. A connection that
+  has not proved a credential has 1 min to send a request body and 2 min
+  to take an answer (a download also as long as its file takes at
+  32 KiB/s) and is closed after 5 min. At most 32 connections per address
+  (4 more for each node that proved itself from it in the last 10
+  minutes) and 256 unauthenticated ones in all; connections from an
+  address where a node proved itself in that time do not count toward the
+  256, so strangers cannot keep a known site's nodes out. `/dl/auto` and
+  `/dl/<file>` write at most one record line per address and outcome a
+  minute, with the count of the others. Details: [reference.md](reference.md),
+  "Machines at other sites (WAN)".
+- **The relay**: before a connection has proved the job's token, a frame
+  may be at most 4 KiB (checked before anything is set aside), and the
+  relay port holds at most 1024 such connections (128 from one address).
+- **Files a person gives the manager**: an imported list is limited to a
+  64 MiB file, 1 GiB unpacked, 100,000 rows, 4 MiB per row and 256 MiB of
+  kept text, and at most two are read at once. Disk images read as a
+  source (VHD, VHDX) and NBD answers with numbers outside the file or the
+  request are refused as errors, not followed.
 - `POST /api/node/install` (node credentials): the agent's install
   command, `agent --uninstall` and a failed self-update say how it went.
   Nothing new is open: it is the node's own secret, for that node only.
@@ -178,21 +296,31 @@ one) are admin only.
 
 ### The tools report code
 
-- **What it can do**: send reports about the guest tools install of one
-  job (`POST /api/tools-report`), nothing else. It is not a node secret,
-  not an enrolment code, opens no admin or node route, and reads nothing
-  (tested in `toolsreport_test.go`). The worst a holder can do is write
-  false or noisy tools reports into that one job's trail, at most 40 of at
-  most 16 KiB each, every string capped and masked; the platform's own
-  word stays the truth for "installed".
+- **What it can do**: send the first-start reports of one job's new VM
+  (`POST /api/tools-report`), nothing else: about the guest tools install,
+  that the new system is up, and about the uninstall of the old platform's
+  tools (`old-start`, `old-ok`, `old-left`, `old-failed`). It is not a node
+  secret, not an enrolment code, opens no admin or node route, and reads
+  nothing (tested in `toolsreport_test.go` and `oldtools_test.go`). The
+  worst a holder can do is write false or noisy reports into that one
+  job's trail, at most 40 of at most 16 KiB each, every string capped and
+  masked; the platform's own word stays the truth for "installed". An
+  old-tools report changes only that job's `old_tools` entries, and only
+  for a product whose uninstall the job's own adaptation scheduled; it
+  moves neither the job's state nor the tools install's, and a report
+  that names anything else is dropped.
 - **How the manager keeps it**: a new random code per cutover, kept only
   as its SHA-256 in the job's state (never shown by the API), compared in
   constant time.
   It expires 7 days after the cutover (7 days after the new VM's start
   once it started), is used up after 40 reports, is taken back when a
-  final pass schedules no tools or the install has said its last word and
-  the platform reports the tools, and goes with the job when the job is
-  deleted. Wrong codes from one address are locked out like failed
+  final pass placed no reporter in the new system (no tools install and no
+  first-start script: the adaptation's own record line says which, read
+  only at the start of a line) or the install has said its last word and
+  the platform reports the tools, goes with the job when the job is
+  deleted, and ends with the new VM it was written into: when that VM is
+  deleted, made again, restarted from the boot image or replaced by
+  another, or the migration is undone. Wrong codes from one address are locked out like failed
   sign-ins.
 - **Where it lies in the guest**: Linux `/var/lib/hcimig-tools/report.conf`,
   mode 0600 (root only); Windows `%SystemRoot%\Temp\hcimig-firstboot\report.conf`,
@@ -200,6 +328,28 @@ one) are admin only.
   file is deleted where that fails). Removed when the install ends for
   good (installed, or gave up). The manager masks the code in its own
   logs.
+- **The first-start folders on Windows**: `%SystemRoot%\Temp\hcimig-firstboot`
+  (the one-time script and its parts) and `%SystemRoot%\Temp\hcimig-vmtools`
+  (the copy of the tools installer) hold what the system account runs at
+  the new VM's first start, in a place where an ordinary user may make
+  folders. The adaptation removes whatever the copied system already
+  holds under these names (any capitals; a link is removed, not followed)
+  and makes them new, so no script, flag or installer of the source's is
+  used. Still offline it gives the folders and every file in them the
+  Administrators as owner and rights for SYSTEM and Administrators only,
+  and reads that back (the NTFS drivers would leave "Everyone: full
+  control"); the record says `folder_rights`. The first lines of the
+  script set the same again with `icacls` before anything is called
+  (entries of the folder's own for other accounts are reset first: taking
+  off only what is inherited left "Everyone" in, found on a real Windows
+  before any release had these lines). When
+  `icacls` fails: no tools install, no report, no uninstall of the old
+  tools; when the offline way had failed too, nothing at all is run from
+  the folder. Tested in `scripts/test-finalize-oldtools.sh`, on a real
+  NTFS volume with the ntfs-3g driver; the `icacls` lines were run as the
+  system account on a real Windows 7. Not yet seen: the offline setting
+  with the ntfs3 driver (the one used first). **Limit**: Windows before Vista (XP, Server 2003) has no
+  `icacls` with these switches, so only the offline setting protects it.
 - **TLS, decided plainly**: a report is sent over HTTPS to the manager's
   addresses. The manager's key is checked where the system's tool can:
   curl with `--pinnedpubkey` (the manager's and the console certificate's
@@ -214,7 +364,11 @@ one) are admin only.
   learn, which is the tools output and a code good only for this job's
   tools reports. If that trade is not acceptable at a site, switch the
   guest tools off for those jobs (job parameter `guest_tools=off`, or
-  the manager-wide setting): then no code is issued and nothing is placed.
+  the manager-wide setting): then no code stays good and nothing is placed
+  on Linux. A Windows system that gets a first-start script (fixed
+  addresses to give back, the old platform's tools to uninstall) still
+  reports with the code, through PowerShell and so always with the
+  certificate's fingerprint checked.
 
 ## 6. Nodes: who a node is, and who may enroll
 
@@ -232,13 +386,14 @@ its own kind of node.
 
 | credential | where it is | creates | lives |
 |---|---|---|---|
-| **install code** (agent code) | the commands under *Add a machine* (`/api/enroll`), made for the person who opens it | agents only, any number, in the source scope of the account that made it (`Node.Account`) | 24 h, or 7 / 30 days ("valid for"); revocable; listed for admins in Settings (`/api/wan/codes`) |
-| **source image code** | the image a person downloads for powered-off sources (`/dl/site.iso`, `hcimig manager --iso`) | agents only (scoped like the account that downloaded it) | 30 days; the date is in the download (`X-Hcimig-Code-Expires`) |
+| **install code** (agent code) | the commands under *Add a machine* (`/api/enroll`), made for the person who opens it | agents only, any number, in the source scope of the account that made it (`Node.Account`); an agent bound to a platform VM only for a connection in that scope | 24 h, or 7 / 30 days ("valid for"); revocable; listed for admins in Settings (`/api/wan/codes`); revoked when its account is disabled, made read-only or removed, and refused while that account is not active |
+| **source image code** | the image a person downloads for powered-off sources (`/dl/site.iso`, `hcimig manager --iso`) | agents only (scoped like the account that downloaded it) | 30 days; the date is in the download (`X-Hcimig-Code-Expires`); ends with its account, as the install code |
 | **job code** | the image for the hand-made VM of a *manual* destination (`/dl/site.iso?job=ID`) | one receiver, bound to that job | one use, 7 days |
-| **new VMs' key** (receiver key) | only in the boot image the manager uploads to a destination itself | receivers only, and only with the MAC addresses of a new VM (below); on the public listener only while *New VMs report in through the public address* is on (Settings → Other sites, off by default) | renews by itself every 30 days and on demand (`POST /api/enroll/renew`); an older generation stays only while new VMs created with it remain |
-| **HCI source code** | the role answer to an HCI source VM started from the boot image | that one agent | one use, 24 h |
+| **new VMs' key** (receiver key) | only in the boot image the manager uploads itself: to a destination, and to the datastore of an HCI cluster whose VM is added as a source (the same image starts that VM; it stays on that datastore) | receivers only, and only with the MAC addresses of a new VM (below); on the public listener only while *New VMs report in through the public address* is on (Settings → Other sites, off by default) | renews by itself every 30 days and on demand (`POST /api/enroll/renew`); an older generation stays only while new VMs created with it remain |
+| **HCI source code** | the role answer to an HCI source VM started from the boot image | that one agent; only the machine that enrols with the code given for that VM is bound to its record | one use, 24 h |
 | manager's own key | given by the manager to its own local readers (agentless VMware) | agents only, never from the public listener | permanent, never shown |
-| collector / Hyper-V codes | the console's commands to add a collector or a Hyper-V host | that collector / one Hyper-V host | one use, 24 h (the same node may use it again) |
+| collector / Hyper-V codes | the console's commands to add a collector or a Hyper-V host; a Hyper-V code is made per account, like the install code | that collector / one Hyper-V host. A Hyper-V code made for an account binds only a Hyper-V connection in that account's scope, and a host it adds is that account's connection; an admin's binds any | one use, 24 h. The same node may use it again after a restart, only while that node is silent (no report for 90 s) and from the network it last reported from (/24, /64); each such reclaim is audited (`node.reclaimed`, by join code) and shown as a warning |
+| **node secret** | each node's own, given at enrolment; kept in its node file (agent, Hyper-V host), or in memory (receiver, collector: `/run/hcimig/collector-node.json`) | proves that node only | as long as the node; a source agent inside its machine is given a new one after each copy of that machine, so the one copied onto the new VM stops working |
 
 **The Hyper-V host agent as a service.** The Hyper-V code is used
 once, in memory, by the install command. The host's own id and secret are
@@ -249,6 +404,26 @@ its readers asks the manager for a one-time code of its own (the manager
 gives those to any Hyper-V host or collector that proves its own id and
 secret). Stopping or removing the service by hand goes through a request
 file in the same folder, so only SYSTEM and Administrators can ask it.
+
+**The Windows state folder** (`%ProgramData%\hcimig`: the node files, the
+startup tasks' definitions while they are registered, the request file, the
+removal task's script, the services' lock files, the records of shadow
+copies, write tracking and stopped services). Programs running as SYSTEM
+read these files and act on them, and any user may create folders in
+`%ProgramData%`. So before anything in it is written or read, the folder is
+made safe: a real folder, not a link; owner Administrators (or SYSTEM);
+SYSTEM and Administrators only, full control handed down, nothing
+inherited. A folder that already exists with another owner or other rights
+is set right as a whole, and every entry in it whose owner is not SYSTEM or
+Administrators, every link and every file with a second name is deleted
+unread and named in the log. Each file hcimig makes there is made new and
+given owner Administrators before anything is written into it, the node
+file's secret included. When the folder cannot be made safe, nothing there
+is written or read: the install fails and the service ends, with the
+reason. The service's single-instance guard is a lock file in that folder,
+so no other account can hold it first. The ids of old shadow copies read
+back from it are used only in the form Windows gives them (`{GUID}`). What
+is changed on the machine: [changes.md](changes.md), section 2.1.
 
 **A receiver is admitted only when both hold**: the key of the image
 generation the manager created that very VM with (`Job.ImageGen`) **and**
@@ -271,8 +446,53 @@ not reported yet.
   *recreate the new VM* (deleted and created again, with new MAC addresses).
 - A new VM is never taken back by name and address. A new VM that restarted
   (it runs from memory and lost its secret) is taken back only with its
-  image's key and its MACs, and only while the bound receiver is silent.
+  image's key and its MACs, only while the bound receiver is silent, and
+  only from the very address the bound receiver reported from (the new
+  VM's MACs are the ones the manager gave it, so it gets the same address
+  again). From any other address, the same /24 included, the job pauses
+  as for a second machine; the bound node keeps its secret and the job's
+  token is not handed out. A new VM whose address really changed is
+  recreated. A claim from the right address while the bound receiver's last
+  report is under 90 seconds old is refused and waits (a quick restart):
+  nothing is stopped, unless the bound receiver asks for work after the
+  claim came; then there are two machines and the job pauses.
 - An agent may still be taken back from the same network (/24, /64).
+- A collector or Hyper-V host is taken back by its join code only while
+  it is silent (90 s) and from the network it reported from, and each such
+  reclaim is audited. A collector keeps its id and secret in memory
+  (`/run`) while its VM runs, so a restart of its program proves itself
+  with them; only a restart of the VM needs the code. One that comes back
+  from another network with only its code is refused: update or redeploy
+  the collector from its connection, or run the Hyper-V host command
+  again.
+- A node is bound to a platform VM (a reader's connection and VM) only
+  when its credential proves it: the manager's own key, an admin's code,
+  a collector's or Hyper-V host's reader code for the connection it
+  serves, an account's code for a connection in that account's scope, or
+  the node's own secret for the connection it is already bound to.
+  Otherwise it stays an agent of its own. When several connections share
+  a reader's address, it is bound to the one whose collector started it,
+  then the one that started that VM's reader, the one it was bound to
+  before, the admin's, or the only owner's; with two accounts and nothing
+  to tell them apart it is bound to none.
+- After each copy of a source machine ends, an agent inside that machine
+  that knows the command is given a new node secret (`rekey`). It writes
+  it to its node file before it uses it; the manager takes the present
+  secret until the new one is first used, then only the new one
+  (`node.rekeyed` in the audit). A source agent's own word that its
+  machine is off or off the network is not taken: only a reader through
+  the platform switches a source off first. An unchanged agent on a test
+  VM that enrols anew is refused.
+- The boot image reads its settings (the manager's address, the key or
+  code) only from the medium it started from: the device its first stage
+  checked, or after a start without the first stage the one hcimig CD or
+  USB stick. A volume labelled `HCIMIG` on another disk, such as one copied
+  from a source, is never read, so a copied disk cannot send a new VM to
+  another manager. A manager address that is not a host name, an IPv4
+  address or an IPv6 address in brackets with a port, or any value that is
+  not plain text, stops the start in rescue mode with the reason on the
+  console; the menu passes host and port to its connection test as
+  arguments, never as part of a command.
 - The boot image is out of the new VM's CD drive before the migrated system
   first starts: the HCI driver reads the VM back after switching it to its
   disk and empties the drive again if needed; it does not start the VM
@@ -287,22 +507,39 @@ not reported yet.
   them until a person starts a migration.
 - Cannot: create a receiver, a collector or a Hyper-V host; pose as a new
   VM; reach the console API; add sources outside its account's scope;
-  enrol anything after it expires (the agent says so, with the console's
-  address).
+  bind its agent to a VM of a connection outside its account's scope (the
+  agent stays an agent of its own); get an answer from
+  `/api/node/role`; enrol anything after it expires, or once its account
+  is disabled, made read-only or removed (the agent says so, with the
+  console's address).
 
 **New VMs' key** (only someone who can read a boot image on a destination
-datastore)
+datastore, or on the datastore of an HCI cluster whose VM was added as a
+source)
 
 - Can: report as the receiver of a new VM that has not reported yet **if**
   it also has that VM's MAC addresses and is first. When the real VM then
   reports, the job pauses and a person chooses.
 - Cannot: create anything else; be admitted without the MACs of a waiting
-  new VM; take a bound new VM's place (the job pauses instead); be used
-  from the internet; outlive the generations still in use.
+  new VM; take a bound new VM's place (the job pauses instead), also while
+  it is silent, from another address; join a job's relay with a token
+  given to a new VM that was replaced since; be used from the internet;
+  outlive the generations still in use.
 
 **Job code**: one receiver for one job's hand-made VM, once.
 
-**A node's own secret**: that node only.
+**Collector or Hyper-V code** (in the collector's ISO; in the command a
+person ran on the host)
+
+- Can: enrol that one collector or host; take it back while it is silent,
+  from the network it last reported from.
+- Cannot: take the place of a collector or host that is reporting, from
+  anywhere; take it back from another network; (a Hyper-V code of an
+  account) bind a Hyper-V connection outside that account's scope.
+
+**A node's own secret**: that node only. A source agent's is renewed
+after each copy, so the copy on the new VM's disks no longer works once
+the source took its new one.
 
 ### What is left open
 
@@ -318,8 +555,50 @@ datastore)
   and the console shows a warning, and a person puts the VM back.
 - Old images are marked removable but not deleted (HCI's call to delete an
   ISO is not known yet).
-- The per-name lockout of named accounts (section 4) does not take hold
-  in the code as it is: only the per-address slow-down limits guessing.
+- A restarted new VM is taken back only from the address its receiver
+  reported from. Someone who holds the key and the VM's MACs **and** can
+  take that exact address on its network (or sits behind the same NAT as
+  the new VMs on the public listener) can still claim it while it is
+  silent. A real new VM that comes back from another address (a lost DHCP
+  lease) pauses its job; a person chooses, and *recreate* is the way out.
+- A collector's ISO carries its join code for as long as the collector
+  lives, because its VM may restart at any time (HA included). Someone
+  with a copy of that ISO who is on the collector's own network (or behind
+  the same NAT, for a remote one) can still take its place while it is
+  silent, for example while its VM is off, and then receives the
+  connection's sign-in with its readers' orders. The reclaim is audited
+  and shown as a warning that says what to do if it was not a restart.
+- A source agent of a build before this one does not know `rekey` and
+  keeps its node secret, so the node file on a new VM copied from it
+  works until that agent updates itself (the service updates between
+  copies). With a current agent the copied secret still works during the
+  copy itself, until the copy ends and the source takes its new one.
+- Readers that already run with an order given while their connection had
+  no pinned certificate keep it until they restart; a collector's readers
+  get the pinned order when the certificate is accepted.
+- The time limits of the public listener bound each stranger connection,
+  not a stranger who keeps reconnecting: for a site with no enrolled node
+  yet, such a stranger can still hold the 256 unauthenticated places.
+- On HCI a file carries no owner: the manager's boot image file is told
+  apart only by its exact name and, when HCI's list gives one, its size.
+  Who may put or rename files in a datastore's iso folder is a matter of
+  HCI's accounts and roles. When HCI does not list the file yet but
+  answers an upload with "already exists", the file of that exact name is
+  taken as the manager's.
+- On Windows a node file of an earlier build is kept when its rights were
+  already SYSTEM and Administrators only, whatever its owner (on client
+  editions an administrator's own account owns what it made), so that an
+  update keeps the machine's identity. A user who made the state folder
+  before such an install and planted a node file with exactly those
+  rights would have it believed.
+- A user who opened a file in the state folder before it was set right
+  keeps that open handle: Windows does not take it back. While such a file
+  is held open the folder cannot be made safe, and the service ends with
+  that reason until it is closed.
+- The boot image looks at plain disks too after 10 seconds without a CD
+  or USB medium, for platforms that attach an ISO as a disk. On a machine
+  whose real CD is missing or not detected by then, a copied disk holding
+  a copy of the very same build's image could be taken as the medium.
 
 ### Not built: a per-VM credential
 
@@ -346,7 +625,15 @@ fingerprint, who accepted it and when (`connection.certificate`).
 - Any other change stops sign-ins to that platform: the connection shows
   `certificate_changed` with the old and new fingerprints, and an admin
   accepts the new one (`POST /api/connections/{name}/certificate`, audited).
-- A connection without a pin is pinned at the manager's start.
+- A connection without a pin (added by an earlier release) is pinned at
+  the manager's start when its server answers within a few seconds. One
+  whose server did not answer is not signed in to at all: its card shows
+  `certificate_unpinned`, a check reads the certificate the server shows
+  without signing in, and an admin accepts it on the card
+  (`POST /api/connections/{name}/certificate`) or signs in to the
+  connection again, which pins. Until then nothing is sent to it, and the
+  Nutanix and SCP clients check the certificate against the system's
+  authorities instead of accepting any.
 - Hyper-V has no outward call to pin: the host agent calls the manager.
 
 ## 8. Files people open

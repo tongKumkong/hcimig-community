@@ -286,7 +286,7 @@ func Probe(o ProbeOptions) *compat.Report {
 			}
 			ck.Detail = fmt.Sprintf("%d image(s), %d usable by VMs on %s", n, usable, st.Name)
 			if iso := p["iso"]; iso != "" {
-				if _, err := c.findISO(st.ID, iso); err != nil {
+				if _, err := c.findISO(st.ID, iso, false, 0); err != nil {
 					ck.Fix = "remove the image name from the destination so hcimig uploads its own, or upload that file in HCI"
 					return fmt.Errorf("the image %q named in the destination: %v", iso, err)
 				}

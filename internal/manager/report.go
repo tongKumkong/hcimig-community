@@ -179,12 +179,18 @@ type reportMachine struct {
 	RolesBlind     string
 	RolesBlindNeed bool
 
-	Tools      string // running | installed (the guest's own report) | waiting | not-known | vm-gone | missing | unknown (older jobs) | scheduled | ""
-	Adaptation []string
-	Warnings   []string
-	AgentCopy  string
-	ListWrong  bool
-	NotAdapted string // see Job.NotAdapted
+	Tools string // running | installed (the guest's own report) | waiting | not-known | vm-gone | missing | unknown (older jobs) | scheduled | ""
+	// OldTools: the OLD platform's guest tools found in the new system and
+	// what became of each (oldtools.go). OldToolsSaid: the adaptation of
+	// the final copy said what it found (an image older than this, and a
+	// system that was not adapted, say nothing).
+	OldTools     []OldTool
+	OldToolsSaid bool
+	Adaptation   []string
+	Warnings     []string
+	AgentCopy    string
+	ListWrong    bool
+	NotAdapted   string // see Job.NotAdapted
 	// BitLocker: volumes the agent inside Windows copied decrypted
 	// (Job.BitLockerAgent): BitLocker is to be turned on again.
 	BitLocker []string
@@ -478,6 +484,7 @@ func (m *Manager) reportOf(j *Job) *reportMachine {
 			if r.Tools == "" && p.Tools {
 				r.Tools = "scheduled"
 			}
+			r.OldToolsSaid, r.OldTools = p.OldTools != "", append([]OldTool(nil), j.OldTools...)
 			// What the adaptation said is this final copy's alone: an
 			// earlier cutover that was gone back from or given up adapted
 			// a system that is not the one that runs. The lab, release
@@ -622,7 +629,7 @@ var reportWords = map[string]map[string]string{
 		"for": "Prepared for", "steps": "The cutover, step by step", "step": "Step", "time": "Finished at", "skipped": "skipped", "zone": "Times are in", "recordclock": "times as on the manager's clock",
 		"a.virtio.yes": "Disk driver: the system has the VirtIO driver and can start from a VirtIO disk.", "a.virtio.no": "Disk driver: the system has no VirtIO driver; the new VM's disk stays on IDE.",
 		"a.tools": "HCI tools: set to install by themselves at the first start of the new VM.", "a.net.scheduled": "Fixed IP settings: given back by themselves at the first start (%s).",
-		"a.net.dhcp": "IP settings: the system uses DHCP; nothing to give back.", "a.net.not": "Fixed IP settings: NOT given back (%s). Type them on the new VM's console.",
+		"a.net.dhcp": "IP settings: the system uses DHCP; nothing to give back.", "a.net.platform": "IP settings: the new VM's network gives it its address; the source's fixed address does not fit there and was not set.", "a.net.not": "Fixed IP settings: NOT given back (%s). Type them on the new VM's console.",
 		"a.net.off": "Fixed IP settings: not given back; this is switched off in Settings.", "a.none": "Nothing was adapted.", "a.enc": "Encrypted system volume: %s.",
 		"a.agent":           "hcimig's own files in the copied system: %s removed, %s not found, %s refused, %s skipped.",
 		"s.source.services": "Chosen services stopped on the source",
@@ -648,7 +655,7 @@ var reportWords = map[string]map[string]string{
 		"firmware": "Firmware", "cpu": "CPU and memory", "disks": "Disks", "nics": "Network cards", "dest": "Destination", "network": "Network", "storage": "Storage",
 		"pool": "SCP resource pool", "tenant": "Tenant", "vmgroup": "VM group", "handover": "Hand-over to SCP", "ho_waiting": "at the cutover", "ho_running": "running now", "ho_done": "done: the VM is in its tenant", "ho_failed": "failed: not yet in its tenant",
 		"vmid": "VM id", "macs": "MAC addresses", "bus": "Disk after the cutover", "nic": "Network cards after the cutover",
-		"nic.driver": "%s: the system carries the VirtIO network driver", "nic.no-driver": "%s: the system was not found to carry the VirtIO network driver",
+		"nic.driver": "%s: the system carries the VirtIO network driver", "nic.no-driver": "%s: the system was not found to carry the VirtIO network driver", "nic.own-driver": "%s: the card this old system has a driver of its own for",
 		"nic.job": "%s: this machine's setting", "nic.platform": "%s: the platform did not take the model asked for; see the warnings",
 		"a.virtionet.yes": "Network driver: the system has the VirtIO network driver; the new VM's network cards are VirtIO.", "a.virtionet.no": "Network driver: the system has no VirtIO network driver; the new VM's network cards are e1000.",
 		"freeze.na": "No: hcimig cannot pause the writes of this kind of source",
@@ -680,6 +687,16 @@ var reportWords = map[string]map[string]string{
 		"do.finish": "The migration is not finished.", "do.tools": "Install the HCI tools (vmTools) in the new VM from HCI's console.",
 		"do.tools.running": "The HCI tools (vmTools) are being installed in the new VM by hcimig: look again when that has ended (the machine's page says it); install them from HCI's console only if it did not succeed.",
 		"do.oldtools":      "Windows: uninstall the old platform's tools (for example VMware Tools) in the new VM.", "do.ip": "Check the new VM's IP settings; a Windows machine with a fixed address may need it set again.",
+		"do.oldtools.failed":  "%s is still installed in the new VM: its uninstall failed. Uninstall it at the VM's console (Programs and Features).",
+		"do.oldtools.manual":  "%s is installed in the new VM and hcimig does not uninstall it: uninstall it there if it is not needed.",
+		"do.oldtools.nutanix": "%s is installed in the new VM and hcimig does not uninstall it: uninstall it there if it is not needed, and keep \"Nutanix VirtIO\" and \"Nutanix VM Mobility\" (a Windows no longer starts without their drivers).",
+		"do.oldtools.unknown": "%s was set to uninstall itself at the new VM's first start and no report came back: look in the new VM whether it is still installed.",
+		"do.oldtools.pending": "%s is being uninstalled by hcimig at the new VM's first start: look again later (the machine's page says how it ended).",
+		"do.oldtools.off":     "%s stays in the new VM because its removal was switched off: uninstall it there when it is no longer wanted.",
+		"do.oldtools.net":     "After %s was uninstalled, an address was no longer on its network card: check the new VM's network settings.",
+		"oldtools":            "Old platform's tools", "ot.none": "none found", "ot.scheduled": "set to uninstall at the first start", "ot.removing": "being uninstalled in the new VM",
+		"ot.removed": "removed", "ot.removed.restart": "removed (complete at the next restart of Windows)", "ot.kept": "left installed on purpose", "ot.manual": "still installed: hcimig does not uninstall it",
+		"ot.failed": "STILL INSTALLED: the uninstall failed", "ot.off": "left installed (removal switched off)", "ot.not-reported": "no report from the new VM: look there",
 		"do.source":    "The source was left running: shut it down or disconnect it before the new VM is used, then delete it when you are satisfied.",
 		"do.sourceoff": "The source was told to shut down: check that it is off, and delete it when you are satisfied with the new VM.",
 		"do.sourcenet": "The source was taken off the network (its network cards were disabled; it still runs): check that, and enable the cards again only to go back. Delete it when you are satisfied with the new VM.",
@@ -698,7 +715,7 @@ var reportWords = map[string]map[string]string{
 		"for": "จัดทำสำหรับ", "steps": "ขั้นตอนของ Cutover ตามลำดับ", "step": "ขั้นตอน", "time": "เสร็จเมื่อ", "skipped": "ข้าม", "zone": "เวลาที่แสดงเป็นเขตเวลา", "recordclock": "เวลาตามนาฬิกาของ manager",
 		"a.virtio.yes": "ไดรเวอร์ดิสก์: ระบบมีไดรเวอร์ VirtIO และบูตจากดิสก์ VirtIO ได้", "a.virtio.no": "ไดรเวอร์ดิสก์: ระบบไม่มีไดรเวอร์ VirtIO ดิสก์ของ VM ใหม่จึงใช้ IDE ต่อไป",
 		"a.tools": "เครื่องมือของ HCI: ตั้งให้ติดตั้งเองเมื่อเปิด VM ใหม่ครั้งแรก", "a.net.scheduled": "ค่า IP แบบกำหนดเอง: จะถูกคืนเองเมื่อเปิดเครื่องครั้งแรก (%s)",
-		"a.net.dhcp": "การตั้งค่า IP: ระบบใช้ DHCP ไม่มีอะไรต้องคืน", "a.net.not": "ค่า IP แบบกำหนดเอง: ไม่ได้คืนให้ (%s) ต้องพิมพ์เองที่ console ของ VM ใหม่",
+		"a.net.dhcp": "การตั้งค่า IP: ระบบใช้ DHCP ไม่มีอะไรต้องคืน", "a.net.platform": "การตั้งค่า IP: network ของ VM ใหม่เป็นผู้ให้ address ส่วน address แบบกำหนดเองของต้นทางใช้กับ network นี้ไม่ได้จึงไม่ได้ตั้ง", "a.net.not": "ค่า IP แบบกำหนดเอง: ไม่ได้คืนให้ (%s) ต้องพิมพ์เองที่ console ของ VM ใหม่",
 		"a.net.off": "ค่า IP แบบกำหนดเอง: ไม่ได้คืนให้ เพราะปิดไว้ใน การตั้งค่า", "a.none": "ไม่มีการปรับระบบ", "a.enc": "System volume ถูกเข้ารหัส: %s",
 		"a.agent":           "ไฟล์ของ hcimig ในระบบที่คัดลอกมา: ลบแล้ว %s ไม่พบ %s ถูกปฏิเสธ %s ข้าม %s",
 		"s.source.services": "หยุดบริการที่เลือกไว้บนเครื่องต้นทาง",
@@ -741,7 +758,7 @@ var reportWords = map[string]map[string]string{
 		"firmware": "Firmware", "cpu": "CPU และหน่วยความจำ", "disks": "ดิสก์", "nics": "การ์ดเครือข่าย", "dest": "ปลายทาง", "network": "เครือข่าย", "storage": "Storage",
 		"pool": "Resource pool ของ SCP", "tenant": "Tenant", "vmgroup": "VM group", "handover": "การส่งมอบให้ SCP", "ho_waiting": "ตอน cutover", "ho_running": "กำลังทำ", "ho_done": "เสร็จแล้ว: VM อยู่ใน tenant", "ho_failed": "ล้มเหลว: ยังไม่อยู่ใน tenant",
 		"vmid": "VM id", "macs": "MAC address", "bus": "ดิสก์หลัง Cutover", "nic": "การ์ดเครือข่ายหลัง Cutover",
-		"nic.driver": "%s: ระบบมีไดรเวอร์เครือข่าย VirtIO", "nic.no-driver": "%s: ไม่พบไดรเวอร์เครือข่าย VirtIO ในระบบ",
+		"nic.driver": "%s: ระบบมีไดรเวอร์เครือข่าย VirtIO", "nic.no-driver": "%s: ไม่พบไดรเวอร์เครือข่าย VirtIO ในระบบ", "nic.own-driver": "%s: การ์ดที่ระบบเก่านี้มีไดรเวอร์ของตัวเอง",
 		"nic.job": "%s: ตามค่าที่ตั้งไว้ของเครื่องนี้", "nic.platform": "%s: แพลตฟอร์มไม่รับรุ่นที่ขอ ดูคำเตือน",
 		"a.virtionet.yes": "ไดรเวอร์เครือข่าย: ระบบมีไดรเวอร์เครือข่าย VirtIO การ์ดเครือข่ายของ VM ใหม่เป็น VirtIO", "a.virtionet.no": "ไดรเวอร์เครือข่าย: ระบบไม่มีไดรเวอร์เครือข่าย VirtIO การ์ดเครือข่ายของ VM ใหม่เป็น e1000",
 		"freeze.na": "ไม่: hcimig พักการเขียนของต้นทางชนิดนี้ไม่ได้",
@@ -773,6 +790,16 @@ var reportWords = map[string]map[string]string{
 		"do.finish": "การย้ายยังไม่เสร็จ", "do.tools": "ติดตั้งเครื่องมือของ HCI (vmTools) ใน VM ใหม่จาก console ของ HCI",
 		"do.tools.running": "hcimig กำลังติดตั้งเครื่องมือของ HCI (vmTools) ใน VM ใหม่: ดูอีกครั้งเมื่อเสร็จ (หน้าของเครื่องจะแจ้ง) ติดตั้งจาก console ของ HCI เฉพาะเมื่อไม่สำเร็จ",
 		"do.oldtools":      "Windows: ถอนการติดตั้งเครื่องมือของแพลตฟอร์มเดิม (เช่น VMware Tools) ใน VM ใหม่", "do.ip": "ตรวจการตั้งค่า IP ของ VM ใหม่ เครื่อง Windows ที่ใช้ IP แบบกำหนดเองอาจต้องตั้งใหม่",
+		"do.oldtools.failed":  "%s ยังติดตั้งอยู่ใน VM ใหม่: การถอนการติดตั้งไม่สำเร็จ ให้ถอนการติดตั้งจาก console ของ VM (Programs and Features)",
+		"do.oldtools.manual":  "%s ติดตั้งอยู่ใน VM ใหม่ และ hcimig ไม่ถอนให้: ถอนการติดตั้งใน VM นั้นหากไม่ใช้แล้ว",
+		"do.oldtools.nutanix": "%s ติดตั้งอยู่ใน VM ใหม่ และ hcimig ไม่ถอนให้: ถอนการติดตั้งใน VM นั้นหากไม่ใช้แล้ว และให้เก็บ \"Nutanix VirtIO\" กับ \"Nutanix VM Mobility\" ไว้ (Windows จะเปิดไม่ขึ้นหากไม่มี driver ของสองตัวนี้)",
+		"do.oldtools.unknown": "ตั้งให้ %s ถอนตัวเองเมื่อ VM ใหม่เปิดเครื่องครั้งแรก แต่ไม่มีรายงานกลับมา: ดูใน VM ใหม่ว่ายังติดตั้งอยู่หรือไม่",
+		"do.oldtools.pending": "hcimig กำลังถอน %s เมื่อ VM ใหม่เปิดเครื่องครั้งแรก: ดูอีกครั้งภายหลัง (หน้าของเครื่องจะแจ้งผล)",
+		"do.oldtools.off":     "%s ยังอยู่ใน VM ใหม่ เพราะปิดการถอนไว้: ถอนการติดตั้งใน VM นั้นเมื่อไม่ต้องการแล้ว",
+		"do.oldtools.net":     "หลังถอน %s มี IP ที่ไม่อยู่บนการ์ดเครือข่ายเดิมแล้ว: ตรวจการตั้งค่าเครือข่ายของ VM ใหม่",
+		"oldtools":            "เครื่องมือของแพลตฟอร์มเดิม", "ot.none": "ไม่พบ", "ot.scheduled": "ตั้งให้ถอนเมื่อเปิดเครื่องครั้งแรก", "ot.removing": "กำลังถอนใน VM ใหม่",
+		"ot.removed": "ถอนแล้ว", "ot.removed.restart": "ถอนแล้ว (สมบูรณ์เมื่อ Windows restart ครั้งถัดไป)", "ot.kept": "ตั้งใจคงไว้", "ot.manual": "ยังติดตั้งอยู่: hcimig ไม่ถอนให้",
+		"ot.failed": "ยังติดตั้งอยู่: การถอนไม่สำเร็จ", "ot.off": "คงไว้ (ปิดการถอน)", "ot.not-reported": "ไม่มีรายงานจาก VM ใหม่: ดูใน VM นั้น",
 		"do.source":    "เครื่องต้นทางยังเปิดอยู่ ปิดหรือถอดออกจากเครือข่ายก่อนใช้ VM ใหม่ แล้วลบเมื่อมั่นใจแล้ว",
 		"do.sourceoff": "สั่งปิดเครื่องต้นทางแล้ว ตรวจว่าปิดจริง และลบเมื่อมั่นใจใน VM ใหม่แล้ว",
 		"do.sourcenet": "เครื่องต้นทางถูกนำออกจากเครือข่ายแล้ว (ปิดการ์ดเครือข่าย เครื่องยังทำงานอยู่) ตรวจสอบให้แน่ใจ และเปิดการ์ดกลับเฉพาะเมื่อต้องการย้อนกลับ ลบเครื่องเมื่อมั่นใจใน VM ใหม่แล้ว",
@@ -822,7 +849,37 @@ func (r *reportMachine) todo(w map[string]string) []string {
 		t = append(t, w["do.tools"])
 	}
 	windows := strings.Contains(strings.ToLower(r.OS), "windows") || r.Platform == "windows"
-	if windows && !r.OnSangfor && !asIs {
+	switch {
+	case asIs:
+	case r.OldToolsSaid:
+		// What the adaptation found, and what became of it: a line only
+		// for what is left to do or to look at.
+		for i := range r.OldTools {
+			o := &r.OldTools[i]
+			k := ""
+			switch o.State {
+			case "failed":
+				k = "do.oldtools.failed"
+			case "manual":
+				k = "do.oldtools.manual"
+				if o.Name == "Nutanix Guest Tools" {
+					k = "do.oldtools.nutanix"
+				}
+			case "not-reported":
+				k = "do.oldtools.unknown"
+			case "scheduled", "removing":
+				k = "do.oldtools.pending"
+			case "off":
+				k = "do.oldtools.off"
+			}
+			if k != "" {
+				t = append(t, fmt.Sprintf(w[k], o.label()))
+			}
+			if o.NetChanged {
+				t = append(t, fmt.Sprintf(w["do.oldtools.net"], o.label()))
+			}
+		}
+	case windows && !r.OnSangfor:
 		t = append(t, w["do.oldtools"])
 	}
 	if !asIs { // the as-is line says it for such a system
@@ -898,12 +955,15 @@ type reportView struct {
 	StateText  string
 	StateClass string
 	ToolsText  string
-	BusText    string
-	NICText    string // the network cards after the cutover, and why
-	Copies     []reportCopyView
-	Todo       []string
-	Adapt      []string // the adaptation's results as sentences
-	Steps      []reportStepView
+	// OldToolsText: the old platform's tools in the new system, in words;
+	// empty when the adaptation did not say.
+	OldToolsText string
+	BusText      string
+	NICText      string // the network cards after the cutover, and why
+	Copies       []reportCopyView
+	Todo         []string
+	Adapt        []string // the adaptation's results as sentences
+	Steps        []reportStepView
 }
 
 type reportStepView struct {
@@ -993,6 +1053,9 @@ func reportViewOf(r *reportMachine, w map[string]string) reportView {
 			if r.Tools == "" {
 				v.ToolsText = w["t.none"]
 			}
+		}
+		if r.Done && r.OldToolsSaid {
+			v.OldToolsText = oldToolsText(r.OldTools, w)
 		}
 		v.BusText = w["notyet"]
 		if r.Bus == "" && r.BackBus != "" {
@@ -1095,7 +1158,9 @@ func renderReportCSV(ms []*reportMachine) ([]byte, error) {
 		"roles", "role_accepted", "app_group", "app_tier"},
 		// The hand-off record (handoff.go), again at the end; and after it
 		// "result": what stands behind the state (reportResult).
-		append(append([]string(nil), handoffCols...), "result")...))
+		// "old_tools": the old platform's guest tools in the new system
+		// and what became of each (oldtools.go), after every column before.
+		append(append([]string(nil), handoffCols...), "result", "old_tools")...))
 	ts := func(t time.Time) string {
 		if t.IsZero() {
 			return ""
@@ -1112,7 +1177,7 @@ func renderReportCSV(ms []*reportMachine) ([]byte, error) {
 			fmt.Sprint(int64(r.CopySeconds)), fmt.Sprint(r.Changed), fmt.Sprint(r.Wire), ts(r.FirstCopy), ts(r.CutoverAt), fmt.Sprint(int64(r.CutoverSecs)),
 			r.Bus, r.Tools, fmt.Sprint(len(r.Warnings)), ts(r.Verified), verifyNum(r, r.VerifyCompared), verifyNum(r, r.VerifyRepaired), unread, accepted,
 			r.Pool, r.Tenant, r.VMGroup, r.Handover, ts(r.HandoverAt), r.Network, r.Storage, r.NIC,
-			r.RoleNames, map[bool]string{true: "true"}[r.RoleAccepted], r.AppGroup, tierText(r)}, append(handoffCells(r.Handoff), reportResult(r))...)))
+			r.RoleNames, map[bool]string{true: "true"}[r.RoleAccepted], r.AppGroup, tierText(r)}, append(handoffCells(r.Handoff), reportResult(r), oldToolsCell(r))...)))
 	}
 	cw.Flush()
 	return b.Bytes(), cw.Error()

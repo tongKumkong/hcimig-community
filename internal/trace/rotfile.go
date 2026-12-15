@@ -18,6 +18,9 @@ type RotFile struct {
 	Path     string
 	MaxBytes int64
 	Keep     int
+	// NoFollow: the file is never opened through a link (a spool's files,
+	// in a folder private to the process's user).
+	NoFollow bool
 	// OnRotate is called (outside the lock) after a rotation.
 	OnRotate func()
 
@@ -39,7 +42,11 @@ func (r *RotFile) open() error {
 	if err := os.MkdirAll(filepath.Dir(r.Path), 0o700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(r.Path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	flags := os.O_WRONLY | os.O_APPEND | os.O_CREATE
+	if r.NoFollow {
+		flags |= noFollow
+	}
+	f, err := os.OpenFile(r.Path, flags, 0o600)
 	if err != nil {
 		return err
 	}

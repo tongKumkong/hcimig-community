@@ -53,8 +53,12 @@ type agentFlags struct {
 }
 
 // spoolDir is where a managed agent keeps log events until the manager has
-// them: one directory per agent identity (manager, name, what it reads),
-// under the user cache directory (or the temp directory).
+// them: one directory per agent identity (manager, name, what it reads).
+// The service on Linux (root, started by systemd without a home folder)
+// keeps it beside its node file, /var/lib/hcimig/log-spool-<hex>, a folder
+// of root's own; any other run under the user cache directory (or the temp
+// directory). The spool refuses a folder that is not private to the user
+// (trace.OpenSpool).
 func (a *agentFlags) spoolDir() string {
 	if a.log.noSpool {
 		return ""
@@ -62,10 +66,32 @@ func (a *agentFlags) spoolDir() string {
 	if a.log.spoolDir != "" {
 		return a.log.spoolDir
 	}
-	base, err := os.UserCacheDir()
-	if err != nil || base == "" {
-		base = os.TempDir()
+	if a.unixService() {
+		return filepath.Join(filepath.Dir(a.nodeFile), a.spoolName())
 	}
+	return filepath.Join(userCacheBase(), "hcimig", a.spoolName())
+}
+
+// unixService: this is the agent's service on Linux (or another Unix): it
+// was given its node file.
+func (a *agentFlags) unixService() bool {
+	return a.nodeFile != "" && runtime.GOOS != "windows"
+}
+
+// oldSpoolDir is where the service of a version before the spool moved
+// beside the node file kept it ("" when this run is not that service):
+// under the cache folder of its home ($HOME/.cache: a loop started from
+// rc.local), or in the temporary folder (/tmp/hcimig: systemd gives the
+// service no home).
+func (a *agentFlags) oldSpoolDir() string {
+	if a.log.noSpool || a.log.spoolDir != "" || !a.unixService() {
+		return ""
+	}
+	return filepath.Join(userCacheBase(), "hcimig", a.spoolName())
+}
+
+// spoolName names the spool folder by the agent's identity.
+func (a *agentFlags) spoolName() string {
 	mgr := a.manager
 	if i := strings.Index(mgr, "#"); i >= 0 {
 		mgr = mgr[:i]
@@ -78,7 +104,7 @@ func (a *agentFlags) spoolDir() string {
 		id = append(id, "scp", a.scp)
 	}
 	h := sha256.Sum256([]byte(strings.Join(id, "|")))
-	return filepath.Join(base, "hcimig", "log-spool-"+hex.EncodeToString(h[:6]))
+	return "log-spool-" + hex.EncodeToString(h[:6])
 }
 
 func agentMain(args []string) {
@@ -142,7 +168,9 @@ func agentMain(args []string) {
 	if a.manager != "" && !a.list && !a.listVMs && !a.uninstall && !a.tryOpen {
 		spool = a.spoolDir()
 	}
+	moved := moveOldSpool(a.oldSpoolDir(), spool)
 	startTrace("source", nodeName(a.name), &a.log, spool)
+	moved()
 	if a.hyperv && a.via != "" {
 		markReaderSpool(spool, a.via) // the host's removal takes this spool with it
 	}

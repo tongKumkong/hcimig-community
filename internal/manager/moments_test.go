@@ -89,6 +89,13 @@ func TestWritesPausedAndRanOn(t *testing.T) {
 	if j.WritesPaused != nil || j.Detail != "final pass running" || j.FinalLetGo == nil {
 		t.Fatalf("after the thaw: %v %q", j.WritesPaused, j.Detail)
 	}
+	// Started from the boot image: the source's own system is off.
+	src.Machine.BootImage = true
+	m.recordRanOn(j, t0.Add(80*time.Second), false)
+	if j.RanOn != nil {
+		t.Fatalf("a boot image does not run on: %+v", j.RanOn)
+	}
+	src.Machine.BootImage = false
 	m.recordRanOn(j, t0.Add(80*time.Second), false)
 	if r := j.RanOn; r == nil || r.Seconds != 60 || r.Kept || r.DB == "" {
 		t.Fatalf("ran on %+v", j.RanOn)

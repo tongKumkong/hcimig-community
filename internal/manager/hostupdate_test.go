@@ -17,11 +17,21 @@ import (
 func TestHypervHostUpdatesItselfWhenNothingNeedsIt(t *testing.T) {
 	m, _ := collectorManager(t, t.TempDir())
 	m.cfg.Version = "2026.12.11.0900"
+	// The service enrols with its node file (its id and secret) from its
+	// second start on.
+	var last *Node
 	reg := func(ver string, knows ...string) *Node {
-		n, err := m.register(&RegisterReq{Kind: "hyperv-host", Name: "HV01", Version: ver, Service: true, Knows: knows}, "10.1.1.5")
+		r := &RegisterReq{Kind: "hyperv-host", Name: "HV01", Version: ver, Service: true, Knows: knows}
+		if last != nil {
+			m.mu.Lock()
+			r.ID, r.Secret = last.ID, last.Secret
+			m.mu.Unlock()
+		}
+		n, err := m.register(r, "10.1.1.5")
 		if err != nil {
 			t.Fatal(err)
 		}
+		last = n
 		return n
 	}
 	cmds := func(n *Node) []string {

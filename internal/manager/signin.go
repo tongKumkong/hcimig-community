@@ -109,11 +109,14 @@ func signInRefused(err error) bool {
 // to try it again; the error says so. c is read without the lock, as the
 // sign-in functions read the password.
 func (m *Manager) signInHeld(c *Connection) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c.needsPin() {
+		return errors.New(c.pinText())
+	}
 	if c.fresh {
 		return nil
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	cur := m.Conns[c.Name]
 	if cur == nil || cur.Refused == nil || cur.password != c.password || !time.Now().Before(cur.Refused.Next) {
 		return nil
@@ -169,8 +172,12 @@ func (m *Manager) signInNote(c *Connection, err error) {
 }
 
 // signInHoldText: why the connection's sign-in is not used now ("" when it
-// may be used). m.mu held.
+// may be used): no certificate is pinned for it, or the platform refused
+// it a short while ago. m.mu held.
 func (c *Connection) signInHoldText() string {
+	if c.needsPin() {
+		return c.pinText()
+	}
 	r := c.Refused
 	if r == nil || !time.Now().Before(r.Next) {
 		return ""

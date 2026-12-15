@@ -266,7 +266,11 @@ func (m *Manager) watchReset(stop <-chan struct{}) {
 // ---------------------------------------------------------------------------
 // Sessions
 
-func (m *Manager) newSession() string {
+func (m *Manager) newSession() string { return m.openSession(false) }
+
+// openSession: a new browser session; withToken: opened with the admin
+// token, so it ends when the token is renewed (rotateAdminToken).
+func (m *Manager) openSession(withToken bool) string {
 	id := proto.NewToken() + proto.NewToken()[:24]
 	m.authMu.Lock()
 	now := m.now()
@@ -275,9 +279,30 @@ func (m *Manager) newSession() string {
 			delete(m.sessions, k)
 		}
 	}
+	for k := range m.tokenSess {
+		if _, ok := m.sessions[k]; !ok {
+			delete(m.tokenSess, k)
+		}
+	}
 	m.sessions[id] = now.Add(sessionTTL)
+	if withToken {
+		if m.tokenSess == nil {
+			m.tokenSess = map[string]bool{}
+		}
+		m.tokenSess[id] = true
+	}
 	m.authMu.Unlock()
 	return id
+}
+
+// tokenSession: id is a live browser session opened with the admin token.
+func (m *Manager) tokenSession(id string) bool {
+	if !m.validSession(id) {
+		return false
+	}
+	m.authMu.Lock()
+	defer m.authMu.Unlock()
+	return m.tokenSess[id]
 }
 
 func (m *Manager) validSession(id string) bool {
@@ -448,7 +473,7 @@ func (m *Manager) hLogin(w http.ResponseWriter, r *http.Request) {
 	how := "password"
 	if strings.TrimSpace(in.Token) != "" {
 		how = "admin token"
-		ok = eq(strings.TrimSpace(in.Token), m.Admin)
+		ok = eq(strings.TrimSpace(in.Token), m.adminToken())
 	} else {
 		m.mu.Lock()
 		h := m.Password
@@ -475,7 +500,7 @@ func (m *Manager) hLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.guard.ok(failLogin, ip)
-	setSessionCookie(w, m.newSession())
+	setSessionCookie(w, m.openSession(how == "admin token"))
 	m.tr.Event(trace.Info, "api", "signed in with the "+how+" from "+r.RemoteAddr, trace.F{"remote": r.RemoteAddr, "with": how})
 	m.auditResult(r, "console.login", "admin", "", trace.F{"remote": r.RemoteAddr, "with": how})
 	writeJSON(w, 200, map[string]bool{"ok": true})

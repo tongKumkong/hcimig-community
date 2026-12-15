@@ -307,6 +307,22 @@ func (s *Server) current() (job, token, relay string) {
 	return s.Job, s.Token, s.relayAddr
 }
 
+// assignWait: how long a caller waits for a new VM that has no job yet.
+var assignWait = 10 * time.Second
+
+// currentSoon is current, but gives a VM without a job a moment to get one.
+// The manager tells the source and the new VM at the same time; on a fast
+// network the source can be here first, and "unknown job" ended the copy
+// (the lab, 2026-12-15: 3 ms).
+func (s *Server) currentSoon() (job, token, relay string) {
+	for end := time.Now().Add(assignWait); ; time.Sleep(50 * time.Millisecond) {
+		job, token, relay = s.current()
+		if job != "" || time.Now().After(end) {
+			return
+		}
+	}
+}
+
 func (s *Server) logf(f string, a ...interface{}) {
 	if s.Logf != nil {
 		s.Logf(f, a...)
@@ -354,7 +370,7 @@ func (s *Server) handle(c net.Conn, fp string) {
 	defer c.Close()
 	pc := proto.NewConn(c)
 	role, job, err := proto.ServerHandshake(pc, fp, func(role, job string) (string, bool) {
-		j, t, _ := s.current()
+		j, t, _ := s.currentSoon()
 		return t, role == proto.RoleSender && job == j && t != ""
 	})
 	if err != nil {

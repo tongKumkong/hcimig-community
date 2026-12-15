@@ -418,6 +418,7 @@ type Disk struct {
 	allocOnce sync.Once
 	alloc     []transfer.Extent
 	allocOK   bool
+	_         [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
 	reads     int64
 
 	// Read-ahead: the copy engine asks for one block (1 MiB) at a time, and
@@ -431,6 +432,7 @@ type Disk struct {
 	// yet). A read near it is part of a run; a read elsewhere (the check
 	// blocks of an unchanged disk, the sample of unused areas, the first
 	// block after a gap) is fetched alone, as exactly the bytes asked for.
+	_     [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
 	raPos int64
 	// fetched counts the bytes asked of the server (tests and the trail).
 	fetched int64

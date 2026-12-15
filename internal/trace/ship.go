@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -220,11 +222,15 @@ type spoolState struct {
 }
 
 // OpenSpool opens or creates a spool. maxBytes <= 0 means the default.
+// The directory must be private to the user the process runs as (on
+// Windows: a folder, not a link): a spool is refused in a folder another
+// user made or can write to, since files and links put there would be
+// written by this process (often root).
 func OpenSpool(dir string, maxBytes int64) (*Spool, error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultSpoolBytes
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := privateDir(dir); err != nil {
 		return nil, err
 	}
 	os.Chmod(dir, 0o700)
@@ -240,7 +246,7 @@ func OpenSpool(dir string, maxBytes int64) (*Spool, error) {
 	}
 	sp.stream, sp.acked, sp.saved = st.Stream, st.Acked, st.Acked
 	for _, seg := range segs {
-		f, err := os.Open(seg)
+		f, err := os.OpenFile(seg, os.O_RDONLY|noFollow, 0)
 		if err != nil {
 			continue
 		}
@@ -263,7 +269,7 @@ func OpenSpool(dir string, maxBytes int64) (*Spool, error) {
 		}
 		f.Close()
 	}
-	sp.file = &RotFile{Path: path, MaxBytes: maxBytes / 4, Keep: 3}
+	sp.file = &RotFile{Path: path, MaxBytes: maxBytes / 4, Keep: 3, NoFollow: true}
 	sp.writeState(st)
 	return sp, nil
 }
@@ -357,13 +363,110 @@ func (sp *Spool) writeState(st spoolState) {
 	}
 	b, _ := json.Marshal(st)
 	tmp := filepath.Join(sp.dir, "state.json.tmp")
-	if os.WriteFile(tmp, b, 0o600) == nil && os.Rename(tmp, filepath.Join(sp.dir, "state.json")) == nil {
+	if writeNew(tmp, b) == nil && os.Rename(tmp, filepath.Join(sp.dir, "state.json")) == nil {
 		sp.amu.Lock()
 		if st.Acked > sp.saved {
 			sp.saved = st.Acked
 		}
 		sp.amu.Unlock()
 	}
+}
+
+// writeNew writes a file that is made new: whatever is at path (a file
+// left by a crash, or a link) is removed first, and the file is created
+// only where nothing is (O_EXCL does not follow a link).
+func writeNew(path string, b []byte) error {
+	os.Remove(path)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// spoolFiles: the files a spool directory holds that are worth keeping:
+// the events (with their rotated segments), the state and the readable
+// log.
+func spoolFiles(dir string) []string {
+	var out []string
+	out = append(out, Segments(filepath.Join(dir, "events.jsonl"))...)
+	out = append(out, filepath.Join(dir, "state.json"))
+	out = append(out, Segments(filepath.Join(dir, "agent.log"))...)
+	return out
+}
+
+// AdoptSpool moves the spool an earlier version kept in the folder from
+// into the folder to, which is made private if it is not there. The folder
+// from is used only when it is private to this user (checkPrivate): a
+// folder another user made or can write to is left as it is and an error
+// says why. Its files are opened without following links and must be
+// plain files; they are copied, then removed, then from itself and its
+// parent folder named hcimig when they are empty. Nothing is moved when to
+// already holds events. It returns how many events moved that the manager
+// has not acknowledged.
+func AdoptSpool(from, to string) (int, error) {
+	if err := checkPrivate(from); err != nil {
+		return 0, err
+	}
+	if err := privateDir(to); err != nil {
+		return 0, err
+	}
+	if len(Segments(filepath.Join(to, "events.jsonl"))) > 0 {
+		return 0, fmt.Errorf("%s already holds a log spool", to)
+	}
+	var copied []string
+	for _, src := range spoolFiles(from) {
+		ok, err := copyPlain(src, filepath.Join(to, filepath.Base(src)))
+		if err != nil {
+			for _, c := range copied {
+				os.Remove(c)
+			}
+			return 0, err
+		}
+		if ok {
+			copied = append(copied, filepath.Join(to, filepath.Base(src)))
+		}
+	}
+	for _, src := range spoolFiles(from) {
+		os.Remove(src)
+	}
+	os.Remove(filepath.Join(from, "state.json.tmp"))
+	if os.Remove(from) == nil && strings.EqualFold(filepath.Base(filepath.Dir(from)), "hcimig") {
+		os.Remove(filepath.Dir(from))
+	}
+	n, _, _ := SpoolPending(to)
+	return n, nil
+}
+
+// copyPlain copies the plain file src to the new file dst (0600). A
+// missing src is not an error (false); a link or anything else that is
+// not a plain file is.
+func copyPlain(src, dst string) (bool, error) {
+	in, err := os.OpenFile(src, os.O_RDONLY|noFollow, 0)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("%s: %v", src, err)
+	}
+	defer in.Close()
+	if st, err := in.Stat(); err != nil || !st.Mode().IsRegular() {
+		return false, fmt.Errorf("%s is not a plain file", src)
+	}
+	os.Remove(dst)
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return false, err
+	}
+	_, err = io.Copy(out, in)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	return err == nil, err
 }
 
 // SpoolPending reads a spool directory without changing it: the number of

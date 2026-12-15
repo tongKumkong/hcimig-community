@@ -179,8 +179,15 @@ func openVHDX(f File) (layer, *layerInfo, error) {
 	if batLen == 0 || mdLen == 0 {
 		return nil, nil, errors.New("region table lacks the BAT or the metadata region")
 	}
-	if batOff+batLen > fsize || mdOff+mdLen > fsize || mdLen > 64*mib || batLen > 1<<34 {
+	// The offsets come from the file as 64-bit numbers: a negative one, or
+	// one whose end passes the file, is refused before anything is read
+	// there (compared without an addition that could wrap).
+	if batOff < 0 || mdOff < 0 || batLen > fsize || mdLen > fsize || batOff > fsize-batLen || mdOff > fsize-mdLen || mdLen > 64*mib || batLen > 1<<34 {
 		return nil, nil, errors.New("BAT or metadata region lies outside the file")
+	}
+	// The metadata region starts with its 32-byte table header.
+	if mdLen < 32 {
+		return nil, nil, fmt.Errorf("metadata region of %d bytes is shorter than its table header", mdLen)
 	}
 
 	// Metadata.
@@ -353,7 +360,15 @@ func (l *vhdxLayer) entry(block int64) uint64 {
 	return l.bat[i]
 }
 
-func entryOffset(e uint64) int64 { return int64(e>>20) << 20 }
+// entryOffset is the file offset of a BAT entry: bits 20-63 count
+// megabytes. An entry past what an int64 holds gives -1, which every
+// reader refuses.
+func entryOffset(e uint64) int64 {
+	if e>>20 >= 1<<43 {
+		return -1
+	}
+	return int64(e>>20) << 20
+}
 
 // sectorBitmap returns the sector bitmap block of a chunk (cached).
 func (l *vhdxLayer) sectorBitmap(chunk int64) ([]byte, error) {
@@ -369,6 +384,9 @@ func (l *vhdxLayer) sectorBitmap(chunk int64) ([]byte, error) {
 	e := l.bat[i]
 	if e&7 != sbPresent {
 		return nil, fmt.Errorf("a partially present block needs sector bitmap %d, which is not present (state %d)", chunk, e&7)
+	}
+	if entryOffset(e) < 0 {
+		return nil, fmt.Errorf("sector bitmap %d lies outside the file", chunk)
 	}
 	b := make([]byte, sectorBitmapSize)
 	if err := readFull(l.f, b, entryOffset(e)); err != nil {
@@ -389,12 +407,18 @@ func (l *vhdxLayer) read(p []byte, off int64, parent func([]byte, int64) error) 
 		e := l.entry(blk)
 		switch st := e & 7; st {
 		case pbFullyPresent:
+			if entryOffset(e) < 0 {
+				return fmt.Errorf("block %d lies outside the file", blk)
+			}
 			if err := readFull(l.f, q, entryOffset(e)+in); err != nil {
 				return fmt.Errorf("block %d: %w", blk, err)
 			}
 		case pbPartiallyPresent:
 			if !l.hasParent {
 				return fmt.Errorf("block %d is partially present in a disk without a parent", blk)
+			}
+			if entryOffset(e) < 0 {
+				return fmt.Errorf("block %d lies outside the file", blk)
 			}
 			if err := l.readPartial(q, blk, in, entryOffset(e), parent); err != nil {
 				return err

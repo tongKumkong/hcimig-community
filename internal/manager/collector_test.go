@@ -337,7 +337,7 @@ func api(t *testing.T, m *Manager, srv *httptest.Server, method, path string, bo
 }
 
 func signIn(m *Manager, f *esxFake) *Connection {
-	c := &Connection{Name: "esx", Kind: "vsphere", URL: f.srv.URL, User: "root", password: esxPW}
+	c := &Connection{Name: "esx", Kind: "vsphere", URL: f.srv.URL, User: "root", password: esxPW, Thumbprint: certOf(f.srv)}
 	m.addConnection(c)
 	return c
 }
@@ -481,8 +481,13 @@ func TestCollectorDeployRouteRestartRemove(t *testing.T) {
 	}
 
 	// The collector reboots: it enrolls again under its name and gets its
-	// VM again.
-	n2, _ := m.register(&RegisterReq{Kind: "collector", Name: name, Version: "test"}, "10.9.9.9")
+	// VM again. A reboot is silent first (its join code does not displace
+	// a collector that reports: codeReclaim).
+	nodeSilent(m, n.ID)
+	n2, err := m.register(&RegisterReq{Kind: "collector", Name: name, Version: "test"}, "10.9.9.9")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if n2.ID != n.ID {
 		t.Fatal("collector got a new identity")
 	}

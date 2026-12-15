@@ -46,7 +46,9 @@ func newGiveUpCase(t *testing.T) *giveUpCase {
 		return giveUpDriver{addrDriver: addrDriver{calls: &c.calls}, mu: &c.mu, n: &c.n, err: c.err}, nil
 	})
 	c.m, _ = collectorManager(t, t.TempDir())
+	c.m.mu.Lock()
 	c.m.Dests["g"] = &Destination{Name: "g", Driver: name}
+	c.m.mu.Unlock()
 	return c
 }
 

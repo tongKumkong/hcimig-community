@@ -8,7 +8,9 @@ package manager
 // with the MACs of a new VM the manager created that still waits for its
 // first report. A new VM is never taken back by name and address: a
 // restarted one is admitted again by its image's key and its MACs while
-// the bound one is silent; a second machine pauses the job (claimProblem).
+// the bound one is silent, and only from the very address the bound one
+// reported from (restartedReceiverJob); a second machine pauses the job
+// (claimProblem).
 //
 //   - A node's kind and name are fixed at its first enrolment. Enrolling
 //     again (with its own id and secret, or found by name or addresses) as
@@ -16,9 +18,11 @@ package manager
 //     refused and audited.
 //   - A collector enrols only with the join code the manager made for
 //     exactly that collector (one use, baked into its own image; it may
-//     rejoin with it after a restart, as the same node only). A Hyper-V host
-//     enrols only with a join code made for a Hyper-V host. Re-enrolling
-//     otherwise needs the node's own secret.
+//     rejoin with it after a restart, as the same node only, while that
+//     node is silent and from the network it reported from: codeReclaim).
+//     A Hyper-V host enrols only with a join code made for a Hyper-V host;
+//     one made for an account binds only a Hyper-V connection in that
+//     account's scope. Re-enrolling otherwise needs the node's own secret.
 //   - A known agent or new VM found again by its name and addresses (it
 //     restarted and lost its secret) is taken back, while it is live or in a
 //     job, only from the network (/24, /64) it reported from before.
@@ -98,7 +102,7 @@ func (m *Manager) sameIdentity(n *Node, r *RegisterReq, remote string) error {
 // through their own join code. m.mu held.
 func (m *Manager) mayReclaim(n *Node, r *RegisterReq, remote string, s *enrolScope) error {
 	if enrolOnlyByCode(n.Kind) && s != nil && s.code != nil {
-		return nil // its own code (codeAdmits, admit)
+		return m.codeReclaim(n, r, remote)
 	}
 	if s != nil && s.how == "receiver-key" {
 		// A restarted new VM: its image's key and its MACs, its receiver
@@ -120,6 +124,43 @@ func (m *Manager) mayReclaim(n *Node, r *RegisterReq, remote string, s *enrolSco
 		return errEnrol{"identity", why}
 	}
 	m.auditNode(remote, "node.reclaimed", n.ID, "", trace.F{"kind": n.Kind, "name": n.Name})
+	return nil
+}
+
+// codeReclaim: a collector or Hyper-V host that comes back with only its
+// join code (its own code: codeAdmits, admit), not its node secret. Once
+// enrolled, its standing identity is its node secret; the code takes the
+// node back only as a restart would: the node it names is silent (no
+// report for 90 seconds) and the claim comes from the network (/24, /64)
+// that node reported from. A collector keeps its secret over a restart of
+// its program (a file in its memory, cmd/hcimig collector --node-file);
+// only a restart of its VM, which starts again from its image, needs the
+// code. Every such reclaim is audited and said in the manager's events.
+// m.mu held.
+func (m *Manager) codeReclaim(n *Node, r *RegisterReq, remote string) error {
+	what := "collector"
+	if n.Kind == "hyperv-host" {
+		what = "Hyper-V host agent"
+	}
+	if n.online() {
+		why := fmt.Sprintf("%s %q is running and reporting from %s: its join code does not take its place. If it was restarted a moment ago, this passes by itself: it counts as stopped 90 seconds after its last report (%d s ago)",
+			what, n.Name, hostOf(n.Remote), int(time.Since(n.LastSeen).Seconds()))
+		m.identityRefused(r, remote, n.ID, why)
+		return errEnrol{"identity", why}
+	}
+	if n.Remote != "" && !sameNet(n.Remote, remote) {
+		why := fmt.Sprintf("%s %q reported from %s; its join code is not accepted from %s. If it was moved to another network, update it (or remove it and deploy it again) from its connection in the console",
+			what, n.Name, hostOf(n.Remote), hostOf(remote))
+		if n.Kind == "hyperv-host" {
+			why = fmt.Sprintf("%s %q reported from %s; its join code is not accepted from %s. If it was moved to another network, run the Hyper-V host command of Add a machine on it again",
+				what, n.Name, hostOf(n.Remote), hostOf(remote))
+		}
+		m.identityRefused(r, remote, n.ID, why)
+		return errEnrol{"identity", why}
+	}
+	m.auditNode(remote, "node.reclaimed", n.ID, "", trace.F{"kind": n.Kind, "name": n.Name, "by": "join code", "was": hostOf(n.Remote)})
+	m.tr.Event(trace.Warn, "enroll.reclaimed", fmt.Sprintf("%s %q enrolled again with its join code from %s (it had been silent since %s): it was restarted, or another machine with a copy of its join code took its place. If it was not restarted, remove it and deploy it again",
+		what, n.Name, hostOf(remote), n.LastSeen.Local().Format("2006-01-02 15:04:05")), trace.F{"node_id": n.ID, "kind": n.Kind, "remote": remote, "was": n.Remote})
 	return nil
 }
 
@@ -349,6 +390,7 @@ func (m *Manager) resolveClaim(j *Job, recreate bool) error {
 		rcv.switchedOff()
 	}
 	j.VM, j.Receiver, j.Claimed, j.Passes, j.Made, j.Memo, j.SrcDisks = nil, "", nil, nil, nil, nil, nil // the memo belongs to the deleted disks
+	m.newJobToken(j, "the claimed new VM was deleted")
 	j.State, j.Detail = "new", ""
 	j.logStep(trace.Info, "bind.claimed", trace.PhOK, "the claimed new VM was deleted; a new one is created", trace.F{"choice": "recreate"})
 	m.save()

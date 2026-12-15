@@ -25,10 +25,17 @@
 #                  system may be migrated back to
 #   guest_tools=0  do not install the platform's guest tools at the first start
 #   restore_ip=0   do not give a Windows its fixed IP settings back (see winnet)
+#   card_addrs=<json>  [{"ip":"..","cidr":"..","gw":"..","dhcp":true}] per new card, in
+#                  order ({} where nothing is known): the address the new VM's
+#                  network has for it (a subnet of an SCP tenant; see cardaddrs)
+#   remove_old_tools=0  do not take the old platform's guest tools (VMware Tools,
+#                  open-vm-tools ...) out of the copied system (see oldtools)
 #   tools_report_token, tools_report_job, tools_report_url (base URLs,
 #   space-separated), tools_report_pin (curl --pinnedpubkey hashes),
 #   tools_report_fp (certificate SHA-256 fingerprints, space-separated),
-#   tools_report_limit (seconds a report may take, default 15)
+#   tools_report_limit (seconds a report may take, default 15),
+#   tools_report_retry (seconds to wait before each further try of a report
+#   that reached nobody, space-separated, default "10 30")
 #                  the guest tools install reports to the manager (see guesttools)
 set -u
 JOB=${1:?usage: finalize.sh job.json}
@@ -693,6 +700,8 @@ ac_one() { # root linux|windows system-drive kind path
       [ -n "$lt" ] && [ "${lt##*/}" = rc.local ] && [ -f "$lt" ] && [ ! -L "$lt" ] && [ ! -L "${lt%/*}" ] || { ac_report refused "$p" "a link that does not lead to an rc.local file of this system"; return 0; }
       full=$lt
     fi
+    # SUSE 11 and before: /etc/init.d/after.local (cmd/hcimig, rcFile).
+    [ "$base" = after.local ] && [ "${full%/*}" = "$root/etc/init.d" ] && base=rc.local
     [ "$os" != windows ] && [ "$base" = rc.local ] && [ -f "$full" ] && [ ! -L "$full" ] || { ac_report refused "$p" "not an rc.local file"; return 0; }
     grep -q '# hcimig-agent$' "$full" || { ac_report missing "$p (the hcimig-agent line)"; return 0; }
     if sed -i '/# hcimig-agent$/d' "$full" 2>/dev/null; then ac_report removed "$p (the hcimig-agent line)"; else ac_report refused "$p" "could not be changed"; fi
@@ -728,8 +737,11 @@ ac_one() { # root linux|windows system-drive kind path
 # user of the copied system. The agent reports only the spool it writes
 # itself; the lab (release 142) found /root/.cache/hcimig/log-spool-* of the
 # install run on the new VM after two cutovers. Places:
-#   Linux    /tmp/hcimig, /var/tmp/hcimig, /root/.cache/hcimig, and
-#            <home>/.cache/hcimig of each home in the guest's /etc/passwd
+#   Linux    /tmp/hcimig, /var/tmp/hcimig, /root/.cache/hcimig,
+#            /var/lib/hcimig (where the service keeps its spool since the
+#            build after release 153; its node file there goes by the
+#            path the agent reported), and <home>/.cache/hcimig of each
+#            home in the guest's /etc/passwd
 #   Windows  \Windows\System32\config\systemprofile\AppData\Local\hcimig (the
 #            service), \Windows\Temp\hcimig, and for each folder in \Users:
 #            AppData\Local\hcimig and AppData\Local\Temp\hcimig
@@ -751,7 +763,7 @@ ac_sweep() {
       done <<< "$(find "$root$users" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)"
     fi
   else
-    cands+=(/tmp/hcimig /var/tmp/hcimig /root/.cache/hcimig)
+    cands+=(/tmp/hcimig /var/tmp/hcimig /root/.cache/hcimig /var/lib/hcimig)
     if [ -f "$root/etc/passwd" ] && [ ! -L "$root/etc/passwd" ]; then
       while IFS=: read -r _ _ _ _ _ h _; do
         case "$h" in /|"") continue ;; /*) ;; *) continue ;; esac
@@ -819,6 +831,88 @@ umount_root() {
   mark unmount ok "Linux root unmounted"
 }
 
+# BEGIN kernels
+# guest_kernels: the kernels this system can start, one version a line: the
+# folders under /lib/modules with a modules.dep, without those that are no
+# kernel at all. A third party's driver package leaves such a folder behind
+# for a kernel that is not installed: no kernel image, no kernel/ with the
+# kernel's own drivers, nothing built in. Seen on Anolis OS 8.9 as it comes
+# from its own disc (the lab, 2026-12-15: kmod-ast built for an earlier
+# kernel, and the ramdisk made for it). Counted as a kernel, it "lacked"
+# the VirtIO drivers and the new VM stayed on an IDE disk and e1000 cards.
+# Nor those that run only under the Xen hypervisor (xen_only_kernel), when
+# the system has another: the new VM cannot start them.
+guest_kernels() {
+  local k all any=
+  all=$(module_kernels)
+  for k in $all; do xen_only_kernel "$k" || { any=1; echo "$k"; }; done
+  [ -n "$any" ] || [ -z "$all" ] || printf '%s\n' "$all"
+}
+module_kernels() {
+  local d k f
+  for d in "$R"/lib/modules/*/; do
+    [ -e "${d}modules.dep" ] || continue
+    k=$(basename "$d")
+    if [ ! -d "${d}kernel" ] && [ ! -s "${d}modules.builtin" ] && [ ! -e "${d}vmlinuz" ]; then
+      for f in vmlinuz vmlinux kernel Image bzImage; do [ -e "$R/boot/$f-$k" ] && break; f=; done
+      [ -n "$f" ] || continue
+    fi
+    echo "$k"
+  done
+}
+# xen_only_kernel KVER: a kernel built for Xen alone (Red Hat 5 "el5xen",
+# SUSE 10 and 11 "-xen"). The later ones carry Xen beside everything else
+# (CONFIG_XEN with CONFIG_PARAVIRT) and start on any machine.
+xen_only_kernel() {
+  if [ -f "$R/boot/config-$1" ]; then grep -qE '^CONFIG_X86(_64)?_XEN=y' "$R/boot/config-$1"; return; fi
+  case "$1" in *[0-9]xen|*-xen) return 0 ;; esac
+  return 1
+}
+# xen_menu: a system that came from a Xen host may start such a kernel, or
+# the Xen hypervisor itself, by default. Its boot menu (GRUB of those years)
+# is set to the first entry with an ordinary kernel; without one nothing can
+# be done here, and it is said.
+xen_menu() {
+  local f def new k xen= plain=
+  for k in $(module_kernels); do if xen_only_kernel "$k"; then xen="$xen $k"; else plain="$plain $k"; fi; done
+  [ -n "$xen" ] || return 0
+  fact grub xen_kernels "${xen# }"
+  # The platform's installer (HCI 6.12) wants virtio_blk in the ramdisk of
+  # every kernel it finds, these too, and ends with "Current system is not
+  # support virtio!" (SUSE 11 on the lab, 2026-12-15).
+  [ -z "$plain" ] || log "this system also has a kernel for a Xen host (${xen# }): the platform's guest tools do not install while it is there. Remove that kernel package in the new VM (it cannot start here); the tools are tried again at the next start"
+  if [ -z "$plain" ]; then
+    warn "every kernel of this system (${xen# }) runs only on a Xen host: the new VM will NOT start. Install the distribution's ordinary kernel on the source (SUSE: kernel-default; Red Hat: kernel), then cut over again"
+    return 0
+  fi
+  for f in "$R/boot/grub/grub.conf" "$R/boot/grub/menu.lst"; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    def=$(sed -n -E 's/^[[:space:]]*default[[:space:]=]+([0-9]+|saved).*/\1/p' "$f" | head -1)
+    [ "$def" = saved ] && def=$(sed -n '1s/[^0-9].*//p' "$R/boot/grub/default" 2>/dev/null)
+    new=$(awk -v def="${def:-0}" -v xen="$xen " '
+      BEGIN { n = -1; pick = -1 }
+      /^[ \t]*title[ \t=]/ { n++; spare = (tolower($0) ~ /failsafe|rescue|single|recovery/) }
+      /^[ \t]*kernel[ \t=]/ && n >= 0 {
+        bad = ($0 ~ /\/xen[^\/ \t]*\.gz/); v = ""
+        if (match($0, /vmlinu[xz]-[^ \t]+/)) v = substr($0, RSTART + 8, RLENGTH - 8)
+        if (v ~ /^xen$/ || (v != "" && index(xen, " " v " "))) bad = 1
+        if (n == def) defbad = bad
+        if (!bad && v != "" && pick < 0 && !spare) pick = n
+      }
+      END { if (!defbad) print "fine"; else if (pick >= 0) print pick }' "$f")
+    case "$new" in
+      fine) continue ;;
+      "") warn "${f#$R}: the entry this system starts by default needs a Xen host, and no entry starts an ordinary kernel (installed: ${plain# }): the new VM will not start by itself; add an entry for it on the source, then cut over again"; continue ;;
+    esac
+    edit_inplace "$f" -E "s/^([[:space:]]*default[[:space:]=]+)([0-9]+|saved).*/\\1$new/"
+    grep -qE '^[[:space:]]*default[[:space:]=]' "$f" || { edit_inplace "$f" "1i default $new"; }
+    log "${f#$R}: the default entry needs a Xen host and cannot start here: the menu now starts entry $new, with an ordinary kernel ($(awk -v w="$new" 'BEGIN { n = -1 } /^[ \t]*title[ \t=]/ { if (++n == w) { sub(/^[ \t]*title[ \t=]+/, ""); print; exit } }' "$f"))"
+    fact grub default "${f#$R}: ${def:-0} -> $new (the entry before needs Xen)"
+  done
+  return 0
+}
+# END kernels
+
 # BEGIN initramfs
 # ramdisk_ready KVER IMG: the ramdisk of this kernel already carries every
 # driver the new hardware needs to find the root disk (VirtIO, and IDE for a
@@ -885,7 +979,7 @@ INITRD_OK=0; INITRD_TOOL=none; INITRD_KEPT=0; INITRD_REBUILT=0
 rebuild_initramfs() {
   local kvers kver img c t0 done=0 todo keep with lost mods="virtio_blk virtio_scsi virtio_pci virtio_net ata_piix ahci sd_mod"
   INITRD_KEPT=0; INITRD_REBUILT=0
-  kvers=$(for d in "$R"/lib/modules/*/; do k=$(basename "$d"); [ -e "$d/modules.dep" ] && echo "$k"; done)
+  kvers=$(guest_kernels)
   fact initramfs kernels "$(echo $kvers)"
   [ -n "$kvers" ] || { warn "no kernel modules found under /lib/modules; initramfs not rebuilt"; return; }
 
@@ -1042,7 +1136,7 @@ check_virtio() {
   local kver img c ok=1 n=0 list
   VIRTIO_OK=0
   [ "$INITRD_OK" = 1 ] || { fact initramfs virtio "no: the ramdisk was not rebuilt"; return; }
-  for kver in $(for d in "$R"/lib/modules/*/; do k=$(basename "$d"); [ -e "$d/modules.dep" ] && echo "$k"; done); do
+  for kver in $(guest_kernels); do
     img=
     for c in "/boot/initrd.img-$kver" "/boot/initramfs-$kver.img" "/boot/initrd-$kver" "/boot/initrd-$kver.img"; do
       [ -e "$R$c" ] && { img=$c; break; }
@@ -1086,7 +1180,7 @@ old_boot_name() {
   case "$label" in "") ;; *[!A-Za-z0-9_/.-]*) ;; *) echo "LABEL=$label"; return ;; esac
   disk=$(lsblk -no PKNAME "$dev" 2>/dev/null | head -1); num=$(printf '%s' "$dev" | grep -oE '[0-9]+$')
   [ -n "$disk" ] && [ -n "$num" ] && [ "/dev/$disk" = "$(printf '%s\n' $TDISKS | head -1)" ] || return
-  for k in "$R"/lib/modules/*/; do [ -e "${k}modules.dep" ] && { kernel_has_ide "$(basename "$k")" || ide=0; }; done
+  for k in $(guest_kernels); do kernel_has_ide "$k" || ide=0; done
   [ "$ide" = 1 ] && echo "/dev/hda$num"
 }
 fix_device_names() { # step files
@@ -1155,16 +1249,14 @@ VIRTIO_NET_OK=0; VIRTIO_NET_WHY=""
 check_virtio_net() {
   local d k n=0 m f miss="" list="" kerns
   VIRTIO_NET_OK=0; VIRTIO_NET_WHY=""
-  for d in "$R"/lib/modules/*/; do
-    [ -e "${d}modules.dep" ] || continue
-    k=$(basename "$d")
+  for k in $(guest_kernels); do
     for f in vmlinuz-"$k" vmlinux-"$k" initrd.img-"$k" initramfs-"$k".img initrd-"$k" initrd-"$k".img; do
       [ -e "$R/boot/$f" ] && { list="$list $k"; break; }
     done
   done
   kerns=$list
   if [ -z "$kerns" ]; then
-    for d in "$R"/lib/modules/*/; do [ -e "${d}modules.dep" ] && kerns="$kerns $(basename "$d")"; done
+    kerns=$(guest_kernels)
   fi
   for k in $kerns; do
     n=$((n+1)); d="$R/lib/modules/$k"
@@ -1187,7 +1279,8 @@ check_virtio_net() {
 # nic_final_model: the card model this system meets at its first start.
 # The option nic_model: "asis" (hcimig does not switch the card: a VM a
 # person made, a physical machine), a model the job asked for, or nothing
-# (the platform gets VirtIO when check_virtio_net said yes, else e1000).
+# (the platform gets VirtIO when check_virtio_net said yes, else e1000;
+# a Windows may get an rtl8139 instead, see win_own_card).
 nic_final_model() {
   case "$(opt nic_model "")" in
     asis) echo "" ;;
@@ -1651,12 +1744,28 @@ os_line() {
   printf '%s|%s|%s' "$id" "$ver" "$name" | tr -d '\r\n' | cut -c1-200
 }
 # win_os_line SOFTWARE-HIVE: product|build|edition of a Windows (the
-# registry's own English names, whatever the language of the system).
+# registry's own English names, whatever the language of the system). The
+# manager sets the new VM's guest type from this name, and ProductName is
+# not to be believed for the year: Windows 11 still says "Windows 10"
+# there. Same rule as inventory.WindowsName (internal/inventory/winname.go)
+# and probe-guest: keep them the same.
 win_os_line() {
-  local k='\Microsoft\Windows NT\CurrentVersion' p b e
+  local k='\Microsoft\Windows NT\CurrentVersion' p b e it n yr="" ed=""
   p=$(hivexget "$1" "$k" ProductName 2>/dev/null | tr -d '\r|')
   b=$(hivexget "$1" "$k" CurrentBuildNumber 2>/dev/null | tr -d '\r|')
   e=$(hivexget "$1" "$k" EditionID 2>/dev/null | tr -d '\r|')
+  it=$(hivexget "$1" "$k" InstallationType 2>/dev/null | tr -d '\r|')
+  n=$(printf '%s' "$b" | tr -dc '0-9'); n=${n:-0}
+  case "$it" in
+    *[Ss]erver*)
+      if [ "$n" -ge 26100 ]; then yr=2025; elif [ "$n" -ge 20348 ]; then yr=2022
+      elif [ "$n" -eq 17763 ]; then yr=2019; elif [ "$n" -eq 14393 ]; then yr=2016; fi
+      if [ -n "$yr" ]; then
+        case "$p" in *"Windows Server"*) ed=$(printf '%s' "$p" | sed -E 's/^(Microsoft )?Windows Server( [0-9]{4}( R2)?)?//') ;; esac
+        p="Windows Server $yr$ed"
+      fi ;;
+    *) case "$p" in "Windows 10"*) [ "$n" -ge 22000 ] && p="Windows 11${p#Windows 10}" ;; esac ;;
+  esac
   printf '%s|%s|%s' "$p" "$b" "$e" | tr -d '\n' | cut -c1-200
 }
 
@@ -1676,6 +1785,56 @@ fstab_subvol() {
 }
 # END fstabopts
 
+# BEGIN selinux ------------------------------------------------------------------
+# The guest's programs that ran here (a package removal, VMware's own
+# uninstaller, the tool that makes the ramdisk) wrote files without a SELinux
+# label: labels are given by the running kernel, and the boot image's has no
+# SELinux. In the new VM such a file is "unlabeled", and a service SELinux
+# confines may not read it. Seen on a CentOS 7 on the lab (2026-12-14): the
+# uninstaller had ldconfig write /etc/ld.so.cache, and postfix did not start
+# any more (a library "not found"). So every file that was made or changed
+# here and has no label gets the one the guest's own policy names for it
+# (its matchpathcon, which only answers), or, where that cannot be asked or
+# names none, the label of its folder, as a running SELinux would have done.
+SEL_MARK=""
+selinux_mark() { SEL_MARK=$(mktemp) || SEL_MARK=""; }
+sel_label() { getfattr -h -n security.selinux --only-values "$1" 2>/dev/null | tr -d '\0'; } # FILE
+SEL_LABEL_RE='^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+(:[A-Za-z0-9_.,:-]+)?$'
+selinux_labels() { # ROOT
+  local root=$1 mode d p l n=0 bad=0 rc dirs=() files=() asked=""
+  [ -n "$SEL_MARK" ] && [ -e "$SEL_MARK" ] || return 0
+  # A guest that labels its files: SELinux is not switched off in its
+  # settings, and /etc itself carries a label.
+  mode=$(sed -n 's/^[[:space:]]*SELINUX=[[:space:]]*\([a-z]*\).*/\1/p' "$root/etc/selinux/config" 2>/dev/null | tail -n 1)
+  if [ -z "$mode" ] || [ "$mode" = disabled ] || [ -z "$(sel_label "$root/etc")" ]; then rm -f "$SEL_MARK"; SEL_MARK=""; return 0; fi
+  for d in etc usr boot opt root tmp var lib lib64 bin sbin; do
+    [ -d "$root/$d" ] && [ ! -L "$root/$d" ] && dirs+=("$root/$d")
+  done
+  # The folders that may hold millions of files of the machine's own work
+  # are not walked: nothing that runs here writes there.
+  while IFS= read -r -d '' p; do
+    case "$p" in *$'\n'*) continue ;; esac
+    [ -n "$(sel_label "$p")" ] || files+=("$p")
+  done < <(timeout 300 find "${dirs[@]}" \( -path "$root/var/lib/docker" -o -path "$root/var/lib/containers" -o -path "$root/var/lib/kubelet" \
+      -o -path "$root/var/www" -o -path "$root/var/spool" -o -path "$root/var/lib/mysql" -o -path "$root/var/lib/pgsql" -o -path "$root/var/lib/libvirt/images" \) -prune \
+      -o \( -type f -o -type d -o -type l \) -cnewer "$SEL_MARK" -print0 2>/dev/null)
+  rm -f "$SEL_MARK"; SEL_MARK=""
+  [ ${#files[@]} -gt 0 ] || { fact selinux files_without_label 0; return 0; }
+  # Folders before what is in them: a file may take its folder's label.
+  while IFS= read -r p; do
+    l=$(guest_run 30 matchpathcon -n "${p#"$root"}" 2>/dev/null | head -n 1)
+    if printf '%s\n' "$l" | grep -qE "$SEL_LABEL_RE"; then asked=1; else l=$(sel_label "${p%/*}"); fi
+    if [ -n "$l" ] && setfattr -h -n security.selinux -v "$l" "$p" 2>/dev/null && [ "$(sel_label "$p")" = "$l" ]; then n=$((n+1)); else bad=$((bad+1)); fi
+  done < <(printf '%s\n' "${files[@]}" | head -n 2000 | sort)
+  [ ${#files[@]} -le 2000 ] || bad=$((bad + ${#files[@]} - 2000))
+  log "SELinux: $n file(s) written here got their label ($([ -n "$asked" ] && echo "named by the system's own policy" || echo "from their folder"))"
+  fact selinux labelled "$n"
+  if [ "$bad" -gt 0 ]; then
+    warn "SELinux: $bad file(s) written here have no label and it could not be set: if a service does not start on the new VM, run 'restorecon -R /etc /usr /var /boot' there"
+  fi
+}
+# END selinux
+
 fix_linux_root() { # device [mount options]
   local dev=$1 mopts=${2:-} spec mp fstype rest d bl sub
   mark mount start
@@ -1692,15 +1851,22 @@ fix_linux_root() { # device [mount options]
   ga_linux "$R"   # read only: the addresses in its settings (guestaddrs)
   # Old-hardware names in fstab must be understood before fstab is followed.
   CUR=mount; guess_aliases "$(FSTAB_FILES)"
-  # Mount what the chroot needs, following the guest's own fstab.
+  # Mount what the chroot needs, following the guest's own fstab, and
+  # /usr/local where it is a volume of its own (SLES and openSUSE keep it as
+  # a Btrfs subvolume): the copy of the hcimig agent is in /usr/local/sbin,
+  # and it stayed on a SLES 15 for that reason (the lab, 2026-12-15). Not
+  # needed to start the system, so one that is not found here (a network
+  # share) is a line in the record and no warning.
   local with=""
   while read -r spec mp fstype rest; do
     case "$spec" in \#*|"") continue ;; esac
-    case "$mp" in /boot|/boot/efi|/efi|/usr|/var) ;; *) continue ;; esac
-    d=$(resolve_spec "$spec"); [ -n "$d" ] && [ -b "$d" ] || { warn "fstab: cannot find $spec for $mp"; continue; }
+    case "$mp" in /boot|/boot/efi|/efi|/usr|/usr/local|/var) ;; *) continue ;; esac
+    d=$(resolve_spec "$spec")
+    if [ "$mp" = /usr/local ] && { [ -z "$d" ] || [ ! -b "$d" ]; }; then log "fstab: $spec for /usr/local is not on these disks, not opened"; continue; fi
+    [ -n "$d" ] && [ -b "$d" ] || { warn "fstab: cannot find $spec for $mp"; continue; }
     sub=$(fstab_subvol "$fstype" "${rest%%[[:space:]]*}")
     mkdir -p "$R$mp"; if mount ${sub:+-o "$sub"} "$d" "$R$mp" 2>/dev/null; then with="$with${with:+, }$mp${sub:+ ($sub)}"; else warn "cannot mount $d on $mp${sub:+ ($sub)}"; fi
-  done < <(awk '$2=="/boot"||$2=="/usr"||$2=="/var"{print} $2=="/boot/efi"||$2=="/efi"{e=e"\n"$0} END{print e}' "$R/etc/fstab" 2>/dev/null)
+  done < <(awk '$2=="/boot"||$2=="/usr"||$2=="/var"{print} $2=="/boot/efi"||$2=="/efi"||$2=="/usr/local"{e=e"\n"$0} END{print e}' "$R/etc/fstab" 2>/dev/null)
   for m in dev proc sys; do mount --bind "/$m" "$R/$m" 2>/dev/null; done
   mount --bind /dev/pts "$R/dev/pts" 2>/dev/null
   [ -d "$R/run" ] && mount -t tmpfs tmpfs "$R/run" 2>/dev/null
@@ -1726,9 +1892,12 @@ fix_linux_root() { # device [mount options]
     umount_root
     return
   fi
+  selinux_mark
   plain_md_names "$R"  # before its ARRAY lines are commented out
   plain_md_conf "$R"   # before the ramdisk is made again: it carries a copy of mdadm.conf
   plain_md_monitor "$R"
+  # The old platform's tools, before the ramdisk is made again.
+  linux_old_tools "$R"
   mark initramfs start
   rebuild_initramfs
   fact initramfs tool "$INITRD_TOOL"
@@ -1738,7 +1907,7 @@ fix_linux_root() { # device [mount options]
   if [ "$(opt fix_names 1)" = 1 ]; then
     CUR=grub; guess_aliases "$(BOOT_FILES)"   # /boot is mounted now: the boot loader may use such names too
     NAMES_CHANGED=0; mark fstab start; fix_device_names fstab "$(FSTAB_FILES)"; mark fstab ok "$NAMES_CHANGED file(s) changed to names that fit the new hardware"
-    NAMES_CHANGED=0; mark grub start;  fix_device_names grub "$(BOOT_FILES)";   mark grub ok "$NAMES_CHANGED boot loader file(s) changed to names that fit the new hardware"
+    NAMES_CHANGED=0; mark grub start;  fix_device_names grub "$(BOOT_FILES)"; xen_menu; mark grub ok "$NAMES_CHANGED boot loader file(s) changed to names that fit the new hardware"
   else
     mark fstab skip "fix_names=0"; mark grub skip "fix_names=0"
   fi
@@ -1751,9 +1920,11 @@ fix_linux_root() { # device [mount options]
   mark nics start
   fix_nics
   nic_linkdelay
+  ca_linux
   if [ -n "$NICS_SKIP" ]; then mark nics skip "$NICS_SKIP"; else mark nics ok "$NICS_DONE"; fi
   # The platform's tools, installed by themselves at the first start.
   tools_firstboot_linux "$R"
+  selinux_labels "$R"   # the last step that may run a program of the guest
   agent_cleanup "$R" linux
   LINUX_DONE=1
   umount_root
@@ -1932,8 +2103,10 @@ win_virtio() {
 #            by itself, DevicePath). Never on a Windows before Vista /
 #            Server 2008: no pnputil there, and the platform's drivers are
 #            not installed unattended on it (see tools_firstboot_windows);
-#   ""       no: WIN_NETKVM_WHY says why; the cards become e1000.
+#   ""       no: WIN_NETKVM_WHY says why; the cards become e1000, or
+#            rtl8139 (win_own_card).
 WIN_NETKVM=""; WIN_NETKVM_WHY=""; NETKVM_SCHEDULED=""
+WIN_CARD=""; WIN_CARD_RESULT="RESULT nic_model=rtl8139 (this Windows has a driver of its own for that card and none for the e1000)"
 win_virtio_net() {
   local root=$1 hive=$2 cs=$3 win drv sw ver="" bld="" arch=x86 ddb=0 folder tools src dst
   WIN_NETKVM=""; WIN_NETKVM_WHY=""; NETKVM_SCHEDULED=""
@@ -1951,8 +2124,18 @@ win_virtio_net() {
     hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' CurrentMajorVersionNumber >/dev/null 2>&1 && ver=10.0
   }
   case "$ver" in 5.*) bld=${bld:-2600} ;; esac
+  # Before Vista a certificate added to the trusted publishers is not
+  # enough for a network card. inf\certclas.inf lists the device classes
+  # for which Windows wants Microsoft's own signature; Net is on it, System
+  # is not. Server 2003 R2 SP2 on the lab (2026-12-15), certificates added:
+  # the balloon and serial drivers (System) went in by themselves, netkvm
+  # (Net), same signer, was "blocked (server install)", 0x800b0109. XP SP3
+  # the same (0x800b0110): its wizard installs it, and the card works, only
+  # after a person at the screen chooses "Continue Anyway". A
+  # VirtIO card there is a VM without a network. Lowering the driver
+  # signing policy of somebody's Windows is not ours to do.
   if [ -n "$bld" ] && [ "$bld" -lt 6000 ]; then
-    WIN_NETKVM_WHY="Windows older than Vista / Server 2008 (build $bld): hcimig does not install network drivers there"
+    WIN_NETKVM_WHY="Windows older than Vista / Server 2008 (build $bld): it installs a network driver by itself only with Microsoft's own signature, which the platform's driver does not have"
     return
   fi
   hivexsh "$hive" <<<'cd \DriverDatabase' >/dev/null 2>&1 && ddb=1
@@ -1980,6 +2163,25 @@ win_virtio_net() {
   fact registry virtio_net "driver package in the system, installed at the first start"
 }
 
+# win_own_card ROOT: the card for a Windows that gets no VirtIO one: e1000,
+# unless none of its driver descriptions (Windows\inf, its own and those a
+# vendor added) knows that card and one knows the RTL8139. Windows XP is
+# such a system: with an e1000 it stood without any network (the lab,
+# 2026-12-15). Windows 8 and later know no RTL8139, so they never get one.
+win_own_card() {
+  local inf f e1000= rtl=
+  inf=$(ci "$1" Windows inf) || inf=$(ci "$1" WINNT inf) || { echo e1000; return; }
+  for f in "$inf"/*; do
+    case "$f" in *.[iI][nN][fF]) ;; *) continue ;; esac
+    # Some are written in UTF-16: the zero bytes go before the search.
+    case "$(tr -d '\000' < "$f" 2>/dev/null | grep -aoiE 'VEN_(8086&DEV_100E|10EC&DEV_8139)' | tr a-z A-Z | sort -u | tr '\n' ' ')" in
+      *100E*) e1000=1; break ;;
+      *8139*) rtl=1 ;;
+    esac
+  done
+  if [ -z "$e1000" ] && [ -n "$rtl" ]; then echo rtl8139; else echo e1000; fi
+}
+
 # win_device_path SOFTWAREHIVE: let Windows find the copied driver packages.
 win_device_path() {
   local sw=$1 reg cur
@@ -1997,8 +2199,8 @@ win_device_path() {
   return 1
 }
 
-# win_trust_drivers SOFTWAREHIVE: let a Windows before Vista install the
-# platform's drivers that were copied in.
+# win_trust_drivers SOFTWAREHIVE: let a Windows before 10 / Server 2016
+# install the platform's drivers that were copied in.
 #
 # Such a Windows installs a driver by itself only when it can check the
 # signature of its catalogue. The platform's drivers for these systems are
@@ -2016,15 +2218,35 @@ win_device_path() {
 # machine. The root is added only when it is the one expected, by its
 # fingerprint (DigiCert Assured ID Root CA, which every Windows that gets
 # root updates trusts already); with another root nothing is added.
+# Windows Vista to 8.1 / Server 2008 to 2012 R2 need them too, and one more
+# root. Seen on a real Windows 7 SP1 (the lab, 2026-12-15): the first start
+# gave it the network driver with pnputil and Windows refused it as
+# "unsigned" (0x80096005, its setupapi.dev.log); the card came only twelve
+# minutes later, when the platform's installer had added these certificates
+# itself, and by then the fixed address had been given up. The time stamp
+# on those drivers leads to another root (DigiCert Trusted Root G4, also in
+# the folder cert), and without the maker's own certificate pnputil, which
+# nobody can answer at that moment, refuses a driver it could check.
+# The drivers for Windows 10 / Server 2016 and newer that the first start
+# needs are signed by Microsoft: nothing is added there.
+# A certificate the Windows already has is left exactly as it is (an
+# administrator may have limited what it is trusted for).
 # Switch: trust_platform_drivers=0 (Windows then asks for those drivers at
-# an administrator's sign-in until somebody lets it install them).
+# an administrator's sign-in until somebody lets it install them; from
+# Vista on they come with the platform's tools installer).
 WIN_TRUST_ROOT=0563B8630D62D75ABBC8AB1E4BDFB5A899B24D43
+WIN_TRUST_ROOT_TS=DDFB16CD4931C973A2037D3FC83A4D7D775D05E4
 WIN_TRUST=""
 win_trust_drivers() {
-  local sw=$1 ver tools cdir reg f der th len hex name store added="" K='HKEY_LOCAL_MACHINE\SOFTWARE'
+  local sw=$1 ver tools cdir reg f der th len hex name store want kept="" added="" K='HKEY_LOCAL_MACHINE\SOFTWARE'
   WIN_TRUST=""
   ver=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' CurrentVersion 2>/dev/null | tr -d '\r' | head -1)
-  case "$ver" in 5.*) ;; *) return 0 ;; esac
+  case "$ver" in
+    5.*) ;;
+    # Windows 10 / Server 2016 and newer also call themselves 6.3 here.
+    6.*) hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' CurrentMajorVersionNumber >/dev/null 2>&1 && return 0 ;;
+    *) return 0 ;;
+  esac
   if [ "$(opt trust_platform_drivers 1)" != 1 ]; then
     log "driver signatures: the platform's certificates are not added (trust_platform_drivers=0): Windows asks for the copied drivers at an administrator's sign-in until somebody lets it install them"
     fact registry driver_trust "not added (switched off)"; return 0
@@ -2033,16 +2255,20 @@ win_trust_drivers() {
   [ -n "$tools" ] && cdir=$(ci "$tools" cert) || { log "driver signatures: the tools image has no folder of certificates; Windows will ask for the copied drivers it cannot check"; fact registry driver_trust "not added: no certificates in the tools image"; return 0; }
   reg=$(mktemp); der=$(mktemp)
   printf 'Windows Registry Editor Version 5.00\r\n\r\n' > "$reg"
-  while read -r name store; do
-    f=$(ci "$cdir" "$name") || { added=""; break; }
+  while read -r name store want; do
+    # The time stamps' root: only where the drivers' time stamps need it. A
+    # tools image without it is an older one, whose drivers do not either.
+    [ "$name" = SfVirtioSha256Root.cer ] && case "$ver" in 5.*) continue ;; esac
+    f=$(ci "$cdir" "$name") || { [ "$name" = SfVirtioSha256Root.cer ] && continue; added=""; kept=""; break; }
     # DER as it is; a text file (PEM) is decoded.
     if head -c 10 "$f" | grep -q -- '-----BEGIN'; then sed '/^-----/d' "$f" | tr -d '\r' | base64 -d > "$der" 2>/dev/null; else cat "$f" > "$der"; fi
     th=$(sha1sum "$der" | cut -c1-40 | tr 'a-f' 'A-F'); len=$(wc -c < "$der" | tr -d ' ')
-    [ "$len" -gt 100 ] || { added=""; break; }
-    if [ "$store" = ROOT ] && [ "$th" != "$WIN_TRUST_ROOT" ]; then
-      warn "driver signatures: the root certificate in the tools image ($name, fingerprint $th) is not the one expected ($WIN_TRUST_ROOT): nothing is added to this Windows; it will ask for the copied drivers it cannot check"
+    [ "$len" -gt 100 ] || { added=""; kept=""; break; }
+    if [ "$store" = ROOT ] && [ "$th" != "${!want}" ]; then
+      warn "driver signatures: the root certificate in the tools image ($name, fingerprint $th) is not the one expected (${!want}): nothing is added to this Windows; it will ask for the copied drivers it cannot check"
       fact registry driver_trust "not added: unexpected root $th"; rm -f "$reg" "$der"; return 0
     fi
+    if hivexget "$sw" "\\Microsoft\\SystemCertificates\\$store\\Certificates\\$th" Blob >/dev/null 2>&1; then kept="$kept $store:$th"; continue; fi
     # A certificate in the registry: one property (32, the certificate
     # itself) as id, 1, length, bytes; Windows works out the rest.
     hex=$( { printf '\040\0\0\0\001\0\0\0'; printf "$(printf '\\%03o\\%03o\\%03o\\%03o' $((len & 255)) $((len >> 8 & 255)) $((len >> 16 & 255)) $((len >> 24 & 255)))"; cat "$der"; } | od -An -v -tx1 | tr -s ' \n' ',' | sed 's/^,//; s/,$//')
@@ -2050,11 +2276,17 @@ win_trust_drivers() {
     printf '[%s\\Microsoft\\SystemCertificates\\%s\\Certificates\\%s]\r\n"Blob"=hex:%s\r\n\r\n' "$K" "$store" "$th" "$hex" >> "$reg"
     added="$added $store:$th"
   done <<'CERTS'
-SfVirtioSha1Root.cer ROOT
-SfVirtioSha1Mediate.cer CA
-SfVirtioSha1.cer TrustedPublisher
+SfVirtioSha1Root.cer ROOT WIN_TRUST_ROOT
+SfVirtioSha1Mediate.cer CA -
+SfVirtioSha1.cer TrustedPublisher -
+SfVirtioSha256Root.cer ROOT WIN_TRUST_ROOT_TS
 CERTS
   rm -f "$der"
+  if [ -z "$added" ] && [ -n "$kept" ]; then
+    rm -f "$reg"
+    log "driver signatures: this Windows has the certificates of the platform's drivers already:$kept; nothing is added"
+    fact registry driver_trust "there already:$kept"; return 0
+  fi
   if [ -z "$added" ]; then
     rm -f "$reg"
     log "driver signatures: the tools image does not carry the three certificates expected for this Windows; nothing is added, and Windows will ask for the copied drivers it cannot check"
@@ -2063,7 +2295,7 @@ CERTS
   cp -f "$sw" "$sw.hcimig-bak"
   if hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$sw" "$reg" 2>/tmp/hivex-sw.log; then
     rm -f "$reg" "$sw.hcimig-bak"; WIN_TRUST=1
-    log "driver signatures: this Windows (version $ver) cannot check the signature of the platform's drivers on its own (the root of their authority is missing in a Windows of this age). The three certificates the tools image carries for it are added to the machine's certificate stores, as the platform's installer does:$added. Undo: certmgr.msc (Computer account), delete them there"
+    log "driver signatures: this Windows (version $ver) cannot check the signature of the platform's drivers on its own (the roots of their authority are missing in a Windows of this age without root updates). The certificates the tools image carries for it are added to the machine's certificate stores, as the platform's installer does:$added${kept:+ (there already:$kept)}. Undo: certmgr.msc (Computer account), delete them there"
     fact registry driver_trust "added:$added"
     return 0
   fi
@@ -2105,38 +2337,187 @@ CERTS
 TOOLS_SCHEDULED=""
 TOOLS_REPORT=""
 
+# win_volume_begin: a new Windows volume is being adapted. Every volume is
+# mounted at the same path, so what was made new on the one before says
+# nothing about this one.
+win_volume_begin() { WIN_FRESH_SET=""; }
+
+# win_sd_hex dir|file: the security descriptor (hex) of hcimig's own
+# folders and files in a Windows: owner and group Administrators, nothing
+# inherited, full control for SYSTEM (S-1-5-18) and Administrators
+# (S-1-5-32-544) and nobody else. A folder's entries are for what Windows
+# makes in it later, too.
+win_sd_hex() {
+  local fl=00; [ "$1" = dir ] && fl=03
+  printf '%s' 0100049048000000580000000000000014000000 0200340002000000 \
+    "00${fl}1400ff011f00" 010100000000000512000000 \
+    "00${fl}1800ff011f00" 01020000000000052000000020020000 \
+    01020000000000052000000020020000 01020000000000052000000020020000
+}
+# win_lock_tree DIR: gives DIR and everything in it that owner and those
+# rights, offline, and reads them back. The NTFS drivers give what they make
+# "Everyone: full control", and a file does not take over its folder's
+# rights (seen with ntfs-3g, 2026-12-14), so each one is set. ntfs3 and
+# ntfs-3g have their own name for the descriptor. WIN_LOCK: that name.
+win_lock_tree() {
+  local dir=$1 a d f all good
+  WIN_LOCK=""; d=$(win_sd_hex dir); f=$(win_sd_hex file)
+  # By the driver, never by trying: ntfs-3g takes the other's name too,
+  # keeps the value as something of its own and reads it back, with the
+  # real rights unchanged.
+  case "$(findmnt -n -o FSTYPE -T "$dir" 2>/dev/null | tail -n 1)" in
+    ntfs3) a=system.ntfs_security ;;
+    fuseblk|fuse|fuse.ntfs*|ntfs-3g) a=system.ntfs_acl ;;
+    *) return 1 ;;
+  esac
+  # Every file of an NTFS has a descriptor: one must be there to be changed.
+  getfattr -h -e hex -n "$a" "$dir" 2>/dev/null | grep -q "^$a=0x01" || return 1
+  find "$dir" -type d -exec setfattr -h -n "$a" -v "0x$d" {} + 2>/dev/null || return 1
+  find "$dir" -type f -exec setfattr -h -n "$a" -v "0x$f" {} + 2>/dev/null || return 1
+  all=$(find "$dir" -printf x | wc -c)
+  good=$( { find "$dir" -type d -exec getfattr -h -e hex -n "$a" {} + 2>/dev/null | grep -cix "$a=0x$d"
+            find "$dir" -type f -exec getfattr -h -e hex -n "$a" {} + 2>/dev/null | grep -cix "$a=0x$f"; } | awk '{n+=$1} END {print n+0}')
+  [ "$all" = "$good" ] || return 1
+  WIN_LOCK=$a
+}
+
+# win_fresh_dir WINDOWS-FOLDER NAME: a folder of hcimig's own under the copied
+# Windows's Temp folder, made NEW: the path is in WIN_DIR. What the system
+# runs from there at its first start runs as the system account, and
+# %SystemRoot%\Temp is a place where an ordinary user of the source may make
+# folders and then owns them. So whatever the copied system already holds
+# under that name, in any spelling of capitals, is removed whole first (a
+# link is removed, never followed) and nothing of it is used: no script, no
+# flag, no counter. Once per VOLUME and folder: the parts of one adaptation
+# share the folder they made. The rights of the new folder are set by the
+# first-start script itself, before it runs anything from it (own_cmd_lines),
+# and before that offline, here (win_lock_tree).
+win_fresh_dir() {
+  local win=$1 name=$2 tmp e had=""
+  WIN_DIR=""
+  tmp=$(ci "$win" Temp 2>/dev/null) || tmp="$win/Temp"
+  [ ! -L "$tmp" ] || { warn "first start: the Temp folder of this Windows is a link; nothing is placed there"; return 1; }
+  mkdir -p "$tmp" 2>/dev/null || return 1
+  [ "${WIN_FRESH_SET:-}" = 1 ] || { declare -gA WIN_FRESH=(); WIN_FRESH_SET=1; }
+  if [ -z "${WIN_FRESH[$tmp/$name]:-}" ]; then
+    while IFS= read -r e; do
+      [ -n "$e" ] || continue
+      had=1
+      rm -rf -- "$e" 2>/dev/null
+      if [ -e "$e" ] || [ -L "$e" ]; then warn "first start: a folder named $name that the copied system already held could not be removed; nothing is placed there"; return 1; fi
+    done <<< "$(find "$tmp" -maxdepth 1 -iname "$name" 2>/dev/null)"
+    [ -z "$had" ] || log "first start: the copied system already held a folder named $name in its Temp folder (from the source, or from an earlier adaptation): removed whole, nothing of it is used"
+    mkdir "$tmp/$name" 2>/dev/null || return 1
+    win_lock_tree "$tmp/$name" || :   # before anything is in it; again, and judged, when it is filled
+    WIN_FRESH[$tmp/$name]=1
+  fi
+  [ -d "$tmp/$name" ] && [ ! -L "$tmp/$name" ] || return 1
+  WIN_DIR="$tmp/$name"
+}
+
+# own_cmd_lines: the FIRST lines of the first-start script after its two
+# "set" lines, Windows line ends. Before anything else in the folder is
+# called: the folder and all in it (and the tools copy, when there is one)
+# get the Administrators as owner and rights for the system account and the
+# Administrators only, by SID, nothing inherited. Files written from the
+# boot image carry whatever rights its NTFS driver gave them.
+# /reset comes first: /inheritance:r and /grant:r take away only what a
+# folder inherits, and an entry of its own for somebody else (the driver's
+# "Everyone: full control") stayed, with icacls saying that all went well
+# (Windows 7 on the lab, 2026-12-14).
+# OFF says whether the adaptation had set the same rights offline and read
+# them back (win_lock_tree; firstboot_windows writes "ok" in once that is
+# so): then nobody else could ever open these files. OWN says how icacls
+# went: ok; none (Windows before Vista: no icacls with these switches);
+# failed (then no tools install, no report, no uninstall of the old tools;
+# the short parts, network settings and the like, run only with OFF=ok, and
+# PARTS is empty otherwise). A Vista without a service pack has an icacls
+# without these switches: failed.
+own_cmd_lines() { # [tools]: also the copy of the tools image
+  printf '%s\r\n' \
+    'set OWN=ok' \
+    'set OFF=no' \
+    'set PARTS=1' \
+    'ver | find "Version 5." >nul && set OWN=none' \
+    'if not exist "%SystemRoot%\System32\icacls.exe" set OWN=none' \
+    'if "%OWN%"=="ok" icacls "%FB%" /setowner *S-1-5-32-544 /T /Q >> "%LOG%" 2>&1 || set OWN=failed' \
+    'if "%OWN%"=="ok" icacls "%FB%" /reset /T /Q >> "%LOG%" 2>&1 || set OWN=failed' \
+    'if "%OWN%"=="ok" icacls "%FB%" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /Q >> "%LOG%" 2>&1 || set OWN=failed' \
+    'if "%OWN%"=="ok" icacls "%FB%\*" /reset /T /Q >> "%LOG%" 2>&1 || set OWN=failed'
+  [ "${1:-}" = tools ] && printf '%s\r\n' \
+    'set TB=%SystemRoot%\Temp\hcimig-vmtools' \
+    'if "%OWN%"=="ok" if exist "%TB%" icacls "%TB%" /setowner *S-1-5-32-544 /T /Q >> "%LOG%" 2>&1 || set OWN=failed' \
+    'if "%OWN%"=="ok" if exist "%TB%" icacls "%TB%" /reset /T /Q >> "%LOG%" 2>&1 || set OWN=failed' \
+    'if "%OWN%"=="ok" if exist "%TB%" icacls "%TB%" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /Q >> "%LOG%" 2>&1 || set OWN=failed' \
+    'if "%OWN%"=="ok" if exist "%TB%" icacls "%TB%\*" /reset /T /Q >> "%LOG%" 2>&1 || set OWN=failed'
+  printf '%s\r\n' \
+    'if "%OWN%"=="none" echo %DATE% %TIME% hcimig: first start: this Windows is older than Vista or has no icacls: the rights of %FB% stay as the adaptation left them (set offline: %OFF%) >> "%LOG%"' \
+    'if "%OWN%"=="failed" echo %DATE% %TIME% hcimig: first start: the rights of %FB% could not be limited to the system account and the Administrators (icacls, see above; set offline: %OFF%). No guest tools install, no report to the manager, no uninstall of the old platform tools. Install the tools by hand >> "%LOG%"' \
+    'if "%OWN%"=="failed" if "%OFF%"=="no" set PARTS=' \
+    'if not defined PARTS echo %DATE% %TIME% hcimig: first start: the rights were not set offline either, so nothing at all is run from %FB%: the fixed network settings, the disk policy, the shadow storage and the device settings are NOT done. Do them by hand >> "%LOG%"'
+}
+
+# tools_report_prog DIR linux|windows: hcimig's own small program that makes
+# the connection (cmd/hcimig-report), beside the script that calls it. An
+# old system's own means cannot always do it: PowerShell 2.0 never asks for
+# TLS 1.2 (Windows 7 on the lab, 2026-12-15: no report ever arrived), an old
+# curl cannot either or cannot check the certificate. Without the program,
+# or where it cannot run, the script sends with what the system has.
+TOOLS_REPORT_PROGS=${TOOLS_REPORT_PROGS:-/usr/lib/hcimig/report}
+tools_report_prog() {
+  local dir=$1 os=$2 arch=386 to=hcimig-report win
+  if [ "$os" = windows ]; then
+    to=hcimig-report.exe
+    win=$(ci "$root" Windows) || win=$(ci "$root" WINNT) || return 0
+    ci "$win" SysWOW64 >/dev/null 2>&1 && arch=amd64
+    [ -z "${WIN_NT60:-}" ] || os=windows60
+  else
+    local f
+    for f in lib64/ld-linux-x86-64.so.2 lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 lib/ld-musl-x86_64.so.1; do
+      { [ -e "$root/$f" ] || [ -L "$root/$f" ]; } && { arch=amd64; break; }
+    done
+  fi
+  [ -f "$TOOLS_REPORT_PROGS/$os-$arch" ] || return 0
+  if cp "$TOOLS_REPORT_PROGS/$os-$arch" "$dir/$to" 2>/dev/null && chmod 0700 "$dir/$to"; then return 0; fi
+  rm -f "$dir/$to"
+  log "the report program could not be placed; the new VM reports with its own means"
+}
+
 # tools_report_place DIR linux|windows [WHAT]: writes the report settings
 # (and, for Linux, report.sh) into DIR. Nothing when the manager gave no
 # code or a value does not look as expected. WHAT: who reports, for the
 # log, when it is not the tools install (firstboot_windows: a first-start
 # script without a tools install says once that the system is up).
 tools_report_place() {
-  local dir=$1 os=$2 what=${3:-guest tools: the install} tok job url pin fp lim
-  local re_tok='^[0-9a-f]{32,64}$' re_job='^[A-Za-z0-9_-]{1,64}$' re_url='^[][A-Za-z0-9.:/ _-]{8,600}$' re_pin='^[A-Za-z0-9+/=;]{0,400}$' re_fp='^[0-9a-fA-F ]{0,400}$' re_lim='^[0-9]{1,3}$'
+  local dir=$1 os=$2 what=${3:-guest tools: the install} tok job url pin fp lim rty
+  local re_rty='^[0-9 ]{0,20}$' re_tok='^[0-9a-f]{32,64}$' re_job='^[A-Za-z0-9_-]{1,64}$' re_url='^[][A-Za-z0-9.:/ _-]{8,600}$' re_pin='^[A-Za-z0-9+/=;]{0,400}$' re_fp='^[0-9a-fA-F ]{0,400}$' re_lim='^[0-9]{1,3}$'
   TOOLS_REPORT=""
   tok=$(opt tools_report_token ''); job=$(opt tools_report_job ''); url=$(opt tools_report_url '')
   pin=$(opt tools_report_pin ''); fp=$(opt tools_report_fp ''); lim=$(opt tools_report_limit 15)
+  rty=$(opt tools_report_retry '10 30')
   if [ -z "$tok" ] || [ -z "$url" ]; then
     log "$what does not report to the manager (no report code for this job)"; return 0
   fi
-  if ! [[ $tok =~ $re_tok && $job =~ $re_job && $url =~ $re_url && $pin =~ $re_pin && $fp =~ $re_fp && $lim =~ $re_lim ]]; then
+  if ! [[ $tok =~ $re_tok && $job =~ $re_job && $url =~ $re_url && $pin =~ $re_pin && $fp =~ $re_fp && $lim =~ $re_lim && $rty =~ $re_rty ]]; then
     warn "$what: the report settings from the manager do not look as expected; nothing is reported"; return 0
   fi
   ( umask 077
-    printf 'job=%s\ntoken=%s\nurl=%s\npin=%s\nfp=%s\nlimit=%s\n' "$job" "$tok" "$url" "$pin" "$fp" "$lim" > "$dir/report.conf" ) || { warn "$what: could not write the report settings"; return 0; }
+    printf 'job=%s\ntoken=%s\nurl=%s\npin=%s\nfp=%s\nlimit=%s\nretry=%s\n' "$job" "$tok" "$url" "$pin" "$fp" "$lim" "$rty" > "$dir/report.conf" ) || { warn "$what: could not write the report settings"; return 0; }
   chmod 0600 "$dir/report.conf"
   if [ "$os" = linux ]; then
     tools_report_sh > "$dir/report.sh" && chmod 0700 "$dir/report.sh"
   else
-    tools_report_ps1 > "$dir/hcimig-report.ps1"
+    [ -n "${WIN_OWN_REPORT:-}" ] || tools_report_ps1 > "$dir/hcimig-report.ps1"
   fi
+  tools_report_prog "$dir" "$os"
   TOOLS_REPORT=1
   log "$what reports to the manager ($url) when the new VM can reach it"
   [ -n "${3:-}" ] || fact tools report "arranged: $url"
 }
 
 # report.sh, the Linux reporter. Plain sh (it may run on old systems);
-# uses curl, else wget; neither: nothing is sent. Every send is ended
+# sends with hcimig-report beside it; where that cannot run with curl, else
+# wget; neither: nothing is sent. Every send is ended
 # after the limit (report.conf, default 15 s) whatever the tool does.
 tools_report_sh() {
   cat <<'REP'
@@ -2153,6 +2534,8 @@ umask 077
 cf() { sed -n "s/^$1=//p" "$C" | head -n 1; }
 TOKEN=$(cf token); JOB=$(cf job); URLS=$(cf url); PIN=$(cf pin); LIMIT=$(cf limit)
 case "$LIMIT" in ''|*[!0-9]*) LIMIT=15 ;; esac
+RETRY=$(cf retry); case "$RETRY" in *[!0-9\ ]*) RETRY="10 30" ;; esac
+grep -q '^retry=' "$C" || RETRY="10 30"
 [ -n "$TOKEN" ] && [ -n "$URLS" ] || exit 0
 EV=${1:-start}; TRY=${2:-0}; STATUS=${3:-}; SECS=${4:-}; FROM=${5:-}; WRAP=${6:-}
 note() { echo "$(date) hcimig: report '$EV': $*" >> "$LOG"; }
@@ -2231,6 +2614,9 @@ if command -v curl >/dev/null 2>&1; then TOOLS=curl
   if [ -n "$PIN" ] && { curl --help all 2>/dev/null; curl --help 2>/dev/null; } | grep -q -- '--pinnedpubkey'; then PINNED=pinned; fi
 fi
 command -v wget >/dev/null 2>&1 && TOOLS="$TOOLS wget"
+# First of all hcimig's own program: it needs nothing of this system and
+# always checks the manager's certificate.
+[ -x "$D/hcimig-report" ] && TOOLS="hcimig $TOOLS"
 [ -n "$TOOLS" ] || { note "not sent: neither curl nor wget in this system"; exit 0; }
 BF=$D/.report-$$-body
 # runfor N CMD...: CMD, ended after N seconds whatever it does.
@@ -2246,8 +2632,15 @@ runfor() {
 }
 RC=$D/.report-$$-rc
 sent=""; over=""
+# A report that reached nobody (not sent, not refused) is tried again after
+# 10 s and after 30 s more (report.conf retry): the platform's tools
+# installer may restart the network just before the last report (lab,
+# Ubuntu 26.04: "network is unreachable" 2 s after the installer ended),
+# and the manager hears the result only from here.
+for WAIT in first $RETRY; do
+[ "$WAIT" = first ] || { note "nobody reached; trying again in $WAIT s"; sleep "$WAIT"; }
 for TOOL in $TOOLS; do
-  if [ "$TOOL" = curl ]; then TLS=$PINNED; else TLS=unchecked; fi
+  case "$TOOL" in hcimig) TLS=pinned ;; curl) TLS=$PINNED ;; *) TLS=unchecked ;; esac
   {
     printf '{"job":%s,"event":%s,"try":%s,"exit":%s,"seconds":%s,"wrapper":%s,"stage":%s,"tls":%s,"tool":%s,"installer":%s,' \
       "$(jv "$JOB")" "$(jv "$EV")" "$(num "$TRY")" "$(num "$STATUS")" "$(num "$SECS")" "$(jv "$WRAP")" "$(jv "$STAGE")" "$(jv "$TLS")" "$(jv "$TOOL")" "$(jv "$INST")"
@@ -2255,6 +2648,19 @@ for TOOL in $TOOLS; do
       "$(jv "$OS_ID")" "$(jv "$OS_VER")" "$(jv "$OS_NAME")" "$(jv "$KERNEL")" "$(jv "$ARCH")" "$(jv "$INIT")" "$(jv "$PKG")" "$(jv "$SEL")" "$(jv "$AA")" "$(jv "$FW")" "$(jv "$BUS")" "$(jv "$IRT")" "$(printf '%s' "$ADDRS" | head -n 1 | js)"
     printf '"text":%s}' "$(js < "$TF")"
   } > "$BF"
+  if [ "$TOOL" = hcimig ]; then
+    # 0 sent, 3 refused, 4 not sent: its word is final (a certificate that
+    # does not match must not be followed by a way that does not look).
+    # Anything else: it could not run here.
+    runfor $((LIMIT * 2 + 5)) "$D/hcimig-report" "$C" "$BF" > "$RC" 2>/dev/null; st=$?
+    case "$st" in
+      0|3|4) while read -r l; do note "$l"; done < "$RC"
+        case "$st" in 0) sent=1 ;; 3) over=1 ;; esac
+        break ;;
+    esac
+    note "hcimig's own program cannot run here (status $st); trying what this system has"
+    continue
+  fi
   # The code goes in a file, not on the command line (where other users of
   # the system could see it).
   : > "$RC"
@@ -2282,12 +2688,15 @@ for TOOL in $TOOLS; do
   [ -z "$sent" ] && [ -z "$over" ] && [ -n "$notls" ] && [ "$PINNED" = unchecked ] || break
   case " $TOOLS " in *" wget "*) note "curl of this system could not agree on an encrypted connection with the manager (too old for TLS 1.2?); trying wget" ;; esac
 done
+[ -n "$sent" ] || [ -n "$over" ] && break
+done
 rm -f "$RC" "$BF" "$TF"
 exit 0
 REP
 }
 
-# hcimig-report.ps1, the Windows reporter (PowerShell 2.0 and newer). The
+# hcimig-report.ps1, the Windows reporter (PowerShell 2.0 and newer). It
+# sends with hcimig-report.exe beside it, else with .NET. The
 # manager's certificate is checked by its fingerprint. Every send ends
 # after 10 s. Called by the first-start script; never stops it.
 tools_report_ps1() {
@@ -2305,7 +2714,14 @@ $root = $env:SystemRoot
 $fb = Join-Path $root 'Temp\hcimig-firstboot'
 $log = Join-Path $root 'Temp\hcimig-vmtools.log'
 $res = Join-Path $root 'Temp\VMOptimizationToolsInstallResult'
-function Note([string]$t) { try { Add-Content -Path $log -Value ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + " hcimig: report '" + $Event + "': " + $t) } catch {} }
+# Another part of the first-start script reports through this file too (the
+# old platform's tools, events old-*): it names its own log, how long its
+# work took and what it worked on.
+if ($env:HCIMIG_REP_LOG) { $log = $env:HCIMIG_REP_LOG }
+# Said on the standard output, which the caller has put into the log: the
+# first-start script holds that file open, so nobody else can write to it
+# (lab, 2026-12-15: no such line had ever reached a log on Windows).
+function Note([string]$t) { try { [Console]::Out.WriteLine((Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + " hcimig: report '" + $Event + "': " + $t); [Console]::Out.Flush() } catch {} }
 function J($s) {
   if ($s -eq $null) { return 'null' }
   $s = [string]$s
@@ -2331,11 +2747,12 @@ if (-not $conf['token'] -or -not $conf['url']) { exit 0 }
 $secs = '-'
 $tf = Join-Path $fb 'hcimig-try.txt'
 if ($Event -eq 'try') { try { Set-Content -Path $tf -Value ([DateTime]::UtcNow.Ticks) } catch {} }
+elseif ($Event -like 'old-*') { if ($env:HCIMIG_REP_SECS -match '^[0-9]{1,6}$') { $secs = $env:HCIMIG_REP_SECS } }
 elseif ($Event -ne 'start') { try { $t0 = [long](Get-Content $tf | Select-Object -First 1); $secs = [string][int](([DateTime]::UtcNow.Ticks - $t0) / 10000000) } catch {} }
 # What this system is: each item cheap, each may stay empty.
 $e = @{}
 $e['system'] = 'windows'
-try { $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'; $e['os_name'] = [string]$cv.ProductName; $e['edition'] = [string]$cv.EditionID; $e['build'] = [string]$cv.CurrentBuildNumber; if ($cv.UBR) { $e['build'] = $e['build'] + '.' + [string]$cv.UBR }; $e['os_version'] = [string]$cv.CurrentVersion } catch {}
+try { $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'; $e['os_name'] = [string]$cv.ProductName; $e['edition'] = [string]$cv.EditionID; $e['build'] = [string]$cv.CurrentBuildNumber; if ($cv.UBR) { $e['build'] = $e['build'] + '.' + [string]$cv.UBR }; $e['os_version'] = [string]$cv.CurrentVersion; $b = [int]$cv.CurrentBuildNumber; $n = [string]$cv.ProductName; if ([string]$cv.InstallationType -match 'Server') { $y = ''; if ($b -ge 26100) { $y = '2025' } elseif ($b -ge 20348) { $y = '2022' } elseif ($b -eq 17763) { $y = '2019' } elseif ($b -eq 14393) { $y = '2016' }; if ($y -and ($n -match 'Windows Server')) { $n = 'Windows Server ' + $y + ($n -replace '^(Microsoft )?Windows Server( [0-9]{4}( R2)?)?', '') } } elseif ($b -ge 22000) { $n = $n -replace '^Windows 10', 'Windows 11' }; $e['os_name'] = $n } catch {}
 try { $os = Get-WmiObject Win32_OperatingSystem; $e['caption'] = [string]$os.Caption; $e['os_version'] = [string]$os.Version } catch {}
 $a = $env:PROCESSOR_ARCHITEW6432; if (-not $a) { $a = $env:PROCESSOR_ARCHITECTURE }; $e['arch'] = [string]$a
 try { $e['ps_version'] = [string]$PSVersionTable.PSVersion } catch {}
@@ -2361,10 +2778,11 @@ try {
 } catch {}
 $inst = ''
 try { $vi = (Get-Item (Join-Path $root 'Temp\hcimig-vmtools\VMOptimizationTools.exe')).VersionInfo; $inst = 'VMOptimizationTools.exe ' + [string]$vi.FileVersion } catch {}
+if ($Event -like 'old-*') { $inst = Cut ([string]$env:HCIMIG_REP_INST) 120 }
 # The end of the installer's account; on a failure also its result file.
 $text = ''
 try {
-  $k = 20; if ($Event -eq 'failed' -or $Event -eq 'gave-up') { $k = 60 }
+  $k = 20; if ($Event -eq 'failed' -or $Event -eq 'gave-up' -or $Event -eq 'old-failed') { $k = 60 }
   $lines = @(Get-Content $log | Select-Object -Last $k | ForEach-Object { Cut $_ 200 })
   if (($Event -eq 'failed' -or $Event -eq 'gave-up') -and (Test-Path $res)) { $lines += '--- VMOptimizationToolsInstallResult:'; $lines += @(Get-Content $res | Select-Object -First 20 | ForEach-Object { Cut $_ 200 }) }
   $text = [string]::Join("`n", $lines)
@@ -2384,25 +2802,61 @@ $body = '{"job":' + (J $conf['job']) + ',"event":' + (J $Event) + ',"try":' + (N
   ',"wrapper":' + (J $wrap) + ',"stage":' + (J $stg) + ',"tls":' + (J $tls) + ',"tool":"powershell","installer":' + (J $inst) +
   ',"env":{' + [string]::Join(',', $ep) + '},"text":' + (J $text) + '}'
 $bytes = [Text.Encoding]::UTF8.GetBytes($body)
-$n = 0
-foreach ($u in ([string]$conf['url']).Split(' ')) {
-  if (-not $u) { continue }
-  $n++; if ($n -gt 2) { break }
-  try {
-    $rq = [Net.HttpWebRequest]::Create($u + '/api/tools-report')
-    $rq.Method = 'POST'; $rq.Timeout = 10000; $rq.ReadWriteTimeout = 10000; $rq.KeepAlive = $false; $rq.Proxy = $null
-    $rq.ContentType = 'application/json'; $rq.ContentLength = $bytes.Length
-    $rq.Headers.Add('Authorization', 'HcimigTools ' + $conf['token'])
-    $st = $rq.GetRequestStream(); $st.Write($bytes, 0, $bytes.Length); $st.Close()
-    $rs = $rq.GetResponse(); $code = [int]$rs.StatusCode; $rs.Close()
-    Note ('sent to ' + $u + ' (HTTP ' + $code + ')')
-    break
-  } catch {
-    $code = 0
-    try { $code = [int]$_.Exception.InnerException.Response.StatusCode } catch {}
-    if ($code -ge 400 -and $code -lt 500) { Note ('refused by ' + $u + ' (HTTP ' + $code + '): the report code is not valid there any more'); break }
-    Note ('not sent to ' + $u + ': ' + (Cut ([string]$_.Exception.Message) 200))
+# First hcimig's own program: it needs nothing of this Windows (the .NET 2.0
+# of a Windows 7 without updates never asks for TLS 1.2). 0 sent, 3 refused,
+# 4 not sent: its word is final. Anything else: it could not run here.
+$own = Join-Path $fb 'hcimig-report.exe'
+# A report that reached nobody (not sent, not refused) is tried again after
+# 10 s and after 30 s more (report.conf retry): the platform's tools
+# installer may restart the network just before the last report, and the
+# manager hears the result only from here.
+$useOwn = Test-Path $own
+$waits = @(0)
+$rt = '10 30'; if ($conf.ContainsKey('retry')) { $rt = [string]$conf['retry'] }
+foreach ($x in $rt.Split(' ')) { if ($x -match '^[0-9]{1,3}$') { $waits += [int]$x } }
+$first = $true
+foreach ($w in $waits) {
+  if ($first) { $first = $false } elseif ($w -ge 0) { Note ('nobody reached; trying again in ' + $w + ' s'); if ($w -gt 0) { Start-Sleep -Seconds $w } }
+  $done = $false
+  if ($useOwn) {
+    $bf = Join-Path $fb 'hcimig-report-body.json'
+    $st = -1; $o = @()
+    try {
+      [IO.File]::WriteAllBytes($bf, [Text.Encoding]::UTF8.GetBytes($body.Replace('"tls":' + (J $tls) + ',"tool":"powershell"', '"tls":"pinned","tool":"hcimig"')))
+      $global:LASTEXITCODE = -1
+      $o = @(& $own (Join-Path $fb 'report.conf') $bf 2>$null)
+      $st = $LASTEXITCODE
+    } catch {}
+    Remove-Item $bf
+    if ((0, 3, 4) -contains $st) {
+      foreach ($l in $o) { Note $l }
+      if ((0, 3) -contains $st) { exit 0 }
+      continue
+    }
+    Note ("hcimig's own program cannot run here (status " + $st + '); trying with PowerShell')
+    $useOwn = $false
   }
+  $n = 0
+  foreach ($u in ([string]$conf['url']).Split(' ')) {
+    if (-not $u) { continue }
+    $n++; if ($n -gt 2) { break }
+    try {
+      $rq = [Net.HttpWebRequest]::Create($u + '/api/tools-report')
+      $rq.Method = 'POST'; $rq.Timeout = 10000; $rq.ReadWriteTimeout = 10000; $rq.KeepAlive = $false; $rq.Proxy = $null
+      $rq.ContentType = 'application/json'; $rq.ContentLength = $bytes.Length
+      $rq.Headers.Add('Authorization', 'HcimigTools ' + $conf['token'])
+      $st = $rq.GetRequestStream(); $st.Write($bytes, 0, $bytes.Length); $st.Close()
+      $rs = $rq.GetResponse(); $code = [int]$rs.StatusCode; $rs.Close()
+      Note ('sent to ' + $u + ' (HTTP ' + $code + ')')
+      $done = $true; break
+    } catch {
+      $code = 0
+      try { $code = [int]$_.Exception.InnerException.Response.StatusCode } catch {}
+      if ($code -ge 400 -and $code -lt 500) { Note ('refused by ' + $u + ' (HTTP ' + $code + '): the report code is not valid there any more'); $done = $true; break }
+      Note ('not sent to ' + $u + ': ' + (Cut ([string]$_.Exception.Message) 200))
+    }
+  }
+  if ($done) { break }
 }
 exit 0
 REP
@@ -2422,8 +2876,12 @@ tools_firstboot_linux() { # ROOT
   local root=$1 tools dst unit f rc="" t
   TOOLS_SCHEDULED=""
   [ "$(opt guest_tools 1)" = 1 ] || { log "guest tools: not asked for (switched off, in Settings or for this migration)"; return; }
-  if [ -e "$root/etc/systemd/system/multi-user.target.wants/SangforVMSTool.service" ] || [ -e "$root/etc/init.d/SangforVMSTool" ]; then
-    log "guest tools: already installed in this system"; fact tools state "already installed"; return
+  # Tools that came along with the copy (the source ran on this platform):
+  # the step is placed all the same. The installer leaves them as they are,
+  # and run-once.sh tells the platform that the new VM has them, which
+  # nothing else would.
+  if [ -e "$root/usr/local/VMOptimizationTools" ] || [ -L "$root/usr/local/VMOptimizationTools" ]; then
+    log "guest tools: already installed in this system; the platform is told at the first start"; fact tools present "already installed"
   fi
   if [ ! -d "$root/etc/systemd/system" ] || { [ ! -e "$root/usr/lib/systemd/systemd" ] && [ ! -e "$root/lib/systemd/systemd" ]; }; then
     # No systemd. Such a system runs its rc.local at the end of every start
@@ -2431,10 +2889,17 @@ tools_firstboot_linux() { # ROOT
     # Debian family: /etc/rc.local; SUSE: /etc/init.d/after.local). An
     # rc.local that exists but may not be run is left alone: making it
     # runnable would start whatever else its owner had switched off.
-    for f in etc/rc.d/rc.local etc/rc.local etc/init.d/after.local; do
-      [ -f "$root/$f" ] && [ ! -L "$root/$f" ] && { rc=$f; break; }
-    done
-    if [ -n "$rc" ] && [ ! -x "$root/$rc" ]; then
+    # A SUSE runs after.local only, and runs it whatever its mode: an
+    # rc.local there is run by nobody (the agent of builds before 2026-12-15
+    # made one, and the tools' lines that went into it never ran).
+    if [ -e "$root/etc/SuSE-release" ] && [ -d "$root/etc/init.d" ] && [ ! -L "$root/etc/init.d/after.local" ]; then
+      rc=etc/init.d/after.local
+    else
+      for f in etc/rc.d/rc.local etc/rc.local etc/init.d/after.local; do
+        [ -f "$root/$f" ] && [ ! -L "$root/$f" ] && { rc=$f; break; }
+      done
+    fi
+    if [ -n "$rc" ] && [ "$rc" != etc/init.d/after.local ] && [ ! -x "$root/$rc" ]; then
       log "guest tools: this system does not start with systemd and its /$rc is not set to run; install the platform's tools by hand after its first start"
       fact tools state "not scheduled: no systemd, rc.local switched off"; return
     fi
@@ -2498,6 +2963,22 @@ bash ./install.sh -scmtinstall </dev/null >> "$LOG" 2>&1
 rc=$?
 secs=$(( $(date +%s 2>/dev/null || echo 0) - ${t0:-0} ))
 echo "$(date) hcimig: installer ended with status $rc" >> "$LOG"
+# The tools came along with the copy (the source ran on this platform
+# already): the installer skips, and with it the one message that tells the
+# platform they are there. HCI then shows "not installed" for tools that
+# run (Ubuntu 14.04 on the lab, 2026-12-15). It is sent here with the tools'
+# own program, as their installer does at its end.
+if [ "$rc" = 0 ] && tail -n 1 /var/log/sangfor_vmtools_install.log 2>/dev/null | grep -q 'already installed, skip'; then
+  case "$(uname -m)" in x86_64) a=x64 ;; aarch64) a=aarch64 ;; *) a=x86 ;; esac
+  p=/usr/local/VMOptimizationTools/$a/vtp-sangfor-vmstools-install
+  for i in 1 2 3 4 5 6; do
+    [ -x "$p" ] || break
+    if "$p" InstallSuccess </dev/null >/dev/null 2>&1; then
+      echo "$(date) hcimig: the tools were installed already; the platform is told that this VM has them" >> "$LOG"; break
+    fi
+    sleep 10
+  done
+fi
 if [ "$rc" != 0 ] && [ "$n" -lt 3 ]; then
   echo "$(date) hcimig: it is tried again at the next start of this system" >> "$LOG"
   rep failed "$n" "$rc" "$secs" "$l0" retry-next-start
@@ -2515,7 +2996,7 @@ for f in /etc/rc.d/rc.local /etc/rc.local /etc/init.d/after.local; do
 done
 # The last report; then the report code goes, whatever the result.
 if [ "$rc" = 0 ]; then rep ok "$n" "$rc" "$secs" "$l0" done; else rep gave-up "$n" "$rc" "$secs" "$l0" left-for-a-run-by-hand; fi
-rm -f "$D/report.conf" "$D/report.sh" "$D"/.report-*
+rm -f "$D/report.conf" "$D/report.sh" "$D/hcimig-report" "$D"/.report-*
 # Installed: the copies are not needed any more. Failed three times: they
 # stay, so the installer can be run by hand.
 [ "$rc" = 0 ] && cd / && rm -rf "$D"
@@ -2622,8 +3103,8 @@ tools_firstboot_windows() {
     log "guest tools: this system already has Sangfor's service sftoolservice (an earlier install of the tools, possibly incomplete); the installer runs anyway"
     fact tools sftoolservice "present before the migration"
   }
-  dst="$win/Temp/hcimig-vmtools"
-  mkdir -p "$dst" || return
+  win_fresh_dir "$win" hcimig-vmtools || { warn "guest tools: the folder for the installer could not be made new in the system; the tools are not installed by hcimig"; return; }
+  dst=$WIN_DIR
   # Everything of the image except the Linux packages.
   for e in "$tools"/*; do
     n=${e##*/}
@@ -2633,6 +3114,8 @@ tools_firstboot_windows() {
     cp -rf "$e" "$dst/" 2>/dev/null
   done
   [ -f "$dst/VMOptimizationTools.exe" ] || { warn "guest tools: the installer could not be copied into the system"; return; }
+  if win_lock_tree "$dst"; then fact tools folder_rights "set offline and read back ($WIN_LOCK)"
+  else fact tools folder_rights "not set offline"; log "guest tools: the rights of the installer's folder could not be set offline; the first-start script sets them"; fi
   # The installer's mode. Learned on a real Windows Server 2022 on HCI 6.12
   # (2026-12-02): "/scmtinstall" (the mode Sangfor's own migration tool
   # uses on the SOURCE, before it migrates) ends with status 0 but only
@@ -2668,6 +3151,21 @@ tools_firstboot_windows() {
   log "guest tools: the platform's tools will be installed by themselves at the first start of this Windows (result in %SystemRoot%\\Temp\\hcimig-vmtools.log)"
   fact tools state "scheduled for the first start"
   log "RESULT tools=scheduled"
+}
+
+# net_again_lines: the fixed network settings once more, for a card that had
+# no driver at the first go (the lab, 2026-12-15, Windows 7: the installer
+# brought it two minutes after the ten minutes were over). Before the report
+# to the manager, which needs the network. setlocal: the network part has
+# counters of its own with the same names.
+net_again_lines() {
+  [ -n "${NET_SCHEDULED:-}" ] || return 0
+  printf '%s\r\n' \
+    'if defined PARTS if exist "%FB%\hcimig-net-again.cmd" setlocal' \
+    'if defined PARTS if exist "%FB%\hcimig-net-again.cmd" set NAGAIN=1' \
+    'if defined PARTS if exist "%FB%\hcimig-net-again.cmd" call "%FB%\hcimig-net-again.cmd"' \
+    'if defined NAGAIN del /f /q "%FB%\hcimig-net-again.cmd"' \
+    'if defined NAGAIN endlocal'
 }
 
 # tools_cmd_lines: the tools part of the first-start script (see
@@ -2707,6 +3205,11 @@ tools_cmd_lines() {
     'if exist "%VIOSER%" echo %DATE% %TIME% hcimig: adding the serial-port driver first; if Windows does not take it here, the installer below brings its own >> "%LOG%"' \
     'if exist "%VIOSER%" if "%PNPNEW%"=="1" pnputil /add-driver "%VIOSER%" /install >> "%LOG%" 2>&1' \
     'if exist "%VIOSER%" if "%PNPNEW%"=="0" pnputil -i -a "%VIOSER%" >> "%LOG%" 2>&1' \
+    'rem Windows Vista / Server 2008: the installer is a 32-bit program there and, run by the system account, puts the disk driver' \
+    'rem where the 64-bit Windows does not look for it ("Failed to install FastIO disk driver"). A driver Windows already has passes.' \
+    'set WLH=0' \
+    'ver | find "Version 6.0." >nul && set WLH=1' \
+    'if "%WLH%"=="1" for %%d in (viostor vioscsi netkvm balloon) do if exist "%SystemRoot%\Drivers\hcimig-virtio\%%d\%%d.inf" pnputil -i -a "%SystemRoot%\Drivers\hcimig-virtio\%%d\%%d.inf" >> "%LOG%" 2>&1' \
     'echo %DATE% %TIME% hcimig: VMOptimizationTools.exe /quiet (attempt %TRY%) >> "%LOG%"' \
     'VMOptimizationTools.exe /quiet >> "%LOG%" 2>&1' \
     'set RC=%ERRORLEVEL%' \
@@ -2720,7 +3223,9 @@ tools_cmd_lines() {
     'ping -n 61 127.0.0.1 >nul' \
     'goto again' \
     ':installed' \
-    'echo %DATE% %TIME% hcimig: RESULT installed (attempt %TRY%) >> "%LOG%"' \
+    'echo %DATE% %TIME% hcimig: RESULT installed (attempt %TRY%) >> "%LOG%"'
+  net_again_lines
+  printf '%s\r\n' \
     '%REP% ok %TRY% %RC% na <nul >> "%LOG%" 2>&1' \
     'cd /d "%SystemRoot%\Temp"' \
     'reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" 2>nul | find /i "hcimig-vmtools" >nul && goto keepcopy' \
@@ -2742,7 +3247,9 @@ tools_cmd_lines() {
     'echo %DATE% %TIME% hcimig: the wait before the installer was cut short (Windows is going down, as it does once for new hardware): the installer was not started; the next start of Windows tries again >> "%LOG%"' \
     'exit /b 0' \
     ':interrupted' \
-    'echo %DATE% %TIME% hcimig: RESULT unknown: Windows restarted while the installer ran; it is not started again >> "%LOG%"' \
+    'echo %DATE% %TIME% hcimig: RESULT unknown: Windows restarted while the installer ran; it is not started again >> "%LOG%"'
+  net_again_lines
+  printf '%s\r\n' \
     '%REP% gave-up 0 na restarted-during-install <nul >> "%LOG%" 2>&1' \
     'goto remove' \
     ':toomany' \
@@ -3092,14 +3599,16 @@ disks_cmd_lines() {
 # is asked for: first the fixed network settings (NET_SCHEDULED, see
 # winnet), then the platform's tools (TOOLS_SCHEDULED), or, on a Windows
 # before Vista, the devices without a driver (HW_SCHEDULED, win_quiet_hw);
-# the dead stores of shadow copies (VSS_SCHEDULED, win_dead_stores); and
-# the new-disk policy put back (DISKS_SCHEDULED, win_disks_online).
+# the dead stores of shadow copies (VSS_SCHEDULED, win_dead_stores); the
+# new-disk policy put back (DISKS_SCHEDULED, win_disks_online); and, last of
+# all, the old platform's tools uninstalled (OLDTOOLS_SCHEDULED, oldtools).
 # Appends the service to REGFILE (merged by the caller) and writes the script:
 #   %SystemRoot%\Temp\hcimig-firstboot\hcimig-run.cmd   the script
 #   %SystemRoot%\Temp\hcimig-firstboot\hcimig-net.cmd   the network part
 #   %SystemRoot%\Temp\hcimig-firstboot\hcimig-hw.cmd    the devices part
 #   %SystemRoot%\Temp\hcimig-firstboot\hcimig-vss.cmd   the shadow storage part
 #   %SystemRoot%\Temp\hcimig-firstboot\hcimig-disks.cmd the new-disk policy part
+#   %SystemRoot%\Temp\hcimig-firstboot\hcimig-oldtools.ps1 the old-tools part
 #   %SystemRoot%\Temp\hcimig-vmtools\                   the tools installer
 # Every ending removes the service and the script's own folder (its last
 # line; cmd then finds no next line and ends).
@@ -3111,14 +3620,37 @@ disks_cmd_lines() {
 # the cutover rests on where no guest tools answer. A manager that cannot
 # be reached is normal: the script ends the same way, a little later. A
 # Windows without PowerShell (before Vista) sends nothing.
+# win_ps_major SOFTWARE-HIVE: the major version of the PowerShell the copied
+# Windows carries, from its own registry (3.0 and newer say so under
+# PowerShell\3, 1.0 and 2.0 under PowerShell\1); nothing when it does not say.
+win_ps_major() {
+  local v
+  v=$(hivexget "$1" '\Microsoft\PowerShell\3\PowerShellEngine' PowerShellVersion 2>/dev/null | tr -d '\r' | head -1)
+  [ -n "$v" ] || v=$(hivexget "$1" '\Microsoft\PowerShell\1\PowerShellEngine' PowerShellVersion 2>/dev/null | tr -d '\r' | head -1)
+  v=${v%%.*}
+  case "$v" in ''|*[!0-9]*) return 0 ;; esac
+  printf '%s' "${v:0:3}"
+}
+
 FIRSTBOOT_PLACED=""
 firstboot_windows() {
-  local root=$1 cs=$2 reg=$3 win fb up="" K='HKEY_LOCAL_MACHINE\SYSTEM'
+  local root=$1 cs=$2 reg=$3 win fb up="" psold="" swh bld="" K='HKEY_LOCAL_MACHINE\SYSTEM'
   FIRSTBOOT_PLACED=""
-  [ -n "$TOOLS_SCHEDULED$NET_SCHEDULED${NETKVM_SCHEDULED:-}${HW_SCHEDULED:-}${VSS_SCHEDULED:-}${DISKS_SCHEDULED:-}" ] || return 0
+  [ -n "$TOOLS_SCHEDULED$NET_SCHEDULED${NETKVM_SCHEDULED:-}${HW_SCHEDULED:-}${VSS_SCHEDULED:-}${DISKS_SCHEDULED:-}${OLDTOOLS_SCHEDULED:-}" ] || return 0
   win=$(ci "$root" Windows) || win=$(ci "$root" WINNT) || return 0
-  fb="$win/Temp/hcimig-firstboot"
-  mkdir -p "$fb" || { warn "first start: could not create the folder for the one-time script${DISKS_SCHEDULED:+; the new-disk policy of this Windows stays \"online\" (set it back with diskpart, command san)}"; return 0; }
+  # The reporter script needs PowerShell 2.0. Vista has none, Server 2008
+  # has 1.0 or none, a Server Core may have none: there hcimig's own program
+  # writes the report too (hcimig-report self). Without that program such a
+  # system gets no reporter and is not asked for a report it cannot send.
+  WIN_OWN_REPORT=""; WIN_NT60=""
+  swh=$(ci "$win" System32 config SOFTWARE 2>/dev/null) &&
+    bld=$(hivexget "$swh" '\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber 2>/dev/null | tr -dc '0-9')
+  [ -n "$bld" ] && [ "$bld" -lt 7600 ] && WIN_NT60=1
+  if ! ci "$win" System32 WindowsPowerShell v1.0 powershell.exe >/dev/null 2>&1; then psold=1
+  elif [ -n "$WIN_NT60" ] && { psold=$(win_ps_major "$swh"); [ "${psold:-0}" -lt 2 ]; }; then psold=1
+  else psold=""; fi
+  if [ -n "$psold" ] && ls "$TOOLS_REPORT_PROGS/windows${WIN_NT60:+60}"-* >/dev/null 2>&1; then psold=""; WIN_OWN_REPORT=1; fi
+  win_fresh_dir "$win" hcimig-firstboot && fb=$WIN_DIR || { warn "first start: could not create the folder for the one-time script${DISKS_SCHEDULED:+; the new-disk policy of this Windows stays \"online\" (set it back with diskpart, command san)}"; return 0; }
   {
     printf '%s\r\n' \
       '@echo off' \
@@ -3133,20 +3665,29 @@ firstboot_windows() {
       printf '%s\r\n' 'set LOG=%SystemRoot%\Temp\hcimig-hw.log'
     elif [ -n "${VSS_SCHEDULED:-}" ]; then
       printf '%s\r\n' 'set LOG=%SystemRoot%\Temp\hcimig-vss.log'
-    else
+    elif [ -n "${DISKS_SCHEDULED:-}" ] || [ -z "${OLDTOOLS_SCHEDULED:-}" ]; then
       printf '%s\r\n' 'set LOG=%SystemRoot%\Temp\hcimig-disks.log'
+    else
+      printf '%s\r\n' 'set LOG=%SystemRoot%\Temp\hcimig-oldtools.log'
     fi
     printf '%s\r\n' 'set FB=%SystemRoot%\Temp\hcimig-firstboot'
+    # The folder's owner and rights, before anything in it is called.
+    if [ "$TOOLS_SCHEDULED" = windows ]; then own_cmd_lines tools; else own_cmd_lines; fi
+    # A start of Windows that comes while the old-tools part runs: the
+    # parts before it are done (oldtools_cmd_lines).
+    [ -n "${OLDTOOLS_SCHEDULED:-}" ] && printf '%s\r\n' 'if exist "%FB%\hcimig-parts-done.flag" goto remove'
     # up: no tools install, and the manager gave a report code.
-    if [ "$TOOLS_SCHEDULED" != windows ] && [ -n "$(opt tools_report_token '')" ] && [ -n "$(opt tools_report_url '')" ]; then up=1; fi
+    if [ "$TOOLS_SCHEDULED" != windows ] && [ -n "$(opt tools_report_token '')" ] && [ -n "$(opt tools_report_url '')" ] && [ -z "$psold" ]; then up=1; fi
     if [ "$TOOLS_SCHEDULED" = windows ] || [ -n "$up" ]; then
       # The report code: readable by SYSTEM and Administrators only (by
       # their SIDs, the same in every language of Windows). Where that
       # cannot be set, the code is removed and nothing is reported.
       printf '%s\r\n' \
         'set REP=rem' \
+        'if exist "%FB%\report.conf" icacls "%FB%\report.conf" /reset >nul 2>&1 || del /f /q "%FB%\report.conf" >nul 2>&1' \
         'if exist "%FB%\report.conf" icacls "%FB%\report.conf" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F >nul 2>&1 || del /f /q "%FB%\report.conf" >nul 2>&1' \
-        'if exist "%FB%\report.conf" if exist "%FB%\hcimig-report.ps1" set REP=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%FB%\hcimig-report.ps1"'
+        "$(if [ -n "$WIN_OWN_REPORT" ]; then echo 'if not "%OWN%"=="failed" if exist "%FB%\report.conf" if exist "%FB%\hcimig-report.exe" set REP="%FB%\hcimig-report.exe" self'
+           else echo 'if not "%OWN%"=="failed" if exist "%FB%\report.conf" if exist "%FB%\hcimig-report.ps1" set REP=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%FB%\hcimig-report.ps1"'; fi)"
     fi
     if [ -n "${NETKVM_SCHEDULED:-}" ]; then
       # The VirtIO network driver first (win_virtio_net): the new VM's
@@ -3166,33 +3707,45 @@ firstboot_windows() {
     fi
     if [ -n "$NET_SCHEDULED" ]; then
       printf '%s\r\n' \
-        'if exist "%FB%\hcimig-net.cmd" call "%FB%\hcimig-net.cmd"' \
+        'if defined PARTS if exist "%FB%\hcimig-net.cmd" call "%FB%\hcimig-net.cmd"'
+      # A card without its settings: kept for a second go after the
+      # platform's installer, which may be what brings the card's driver
+      # (net_again_lines).
+      [ "$TOOLS_SCHEDULED" = windows ] && printf '%s\r\n' \
+        'if defined NBAD if not "%NBAD%"=="0" if exist "%FB%\hcimig-net.cmd" copy /y "%FB%\hcimig-net.cmd" "%FB%\hcimig-net-again.cmd" >nul'
+      printf '%s\r\n' \
         'if exist "%FB%\hcimig-net.cmd" del /f /q "%FB%\hcimig-net.cmd"'
     fi
     if [ -n "${VSS_SCHEDULED:-}" ]; then
       printf '%s\r\n' \
-        'if exist "%FB%\hcimig-vss.cmd" call "%FB%\hcimig-vss.cmd"' \
+        'if defined PARTS if exist "%FB%\hcimig-vss.cmd" call "%FB%\hcimig-vss.cmd"' \
         'if exist "%FB%\hcimig-vss.cmd" del /f /q "%FB%\hcimig-vss.cmd"'
     fi
     if [ -n "${DISKS_SCHEDULED:-}" ]; then
       printf '%s\r\n' \
-        'if exist "%FB%\hcimig-disks.cmd" call "%FB%\hcimig-disks.cmd"' \
+        'if defined PARTS if exist "%FB%\hcimig-disks.cmd" call "%FB%\hcimig-disks.cmd"' \
         'if exist "%FB%\hcimig-disks.cmd" del /f /q "%FB%\hcimig-disks.cmd"'
     fi
-    [ "$TOOLS_SCHEDULED" = windows ] && tools_cmd_lines
+    if [ "$TOOLS_SCHEDULED" = windows ]; then
+      printf '%s\r\n' 'if "%OWN%"=="failed" goto ownskip'
+      tools_cmd_lines
+      printf '%s\r\n' ':ownskip'
+    fi
     if [ -n "${HW_SCHEDULED:-}" ]; then
       printf '%s\r\n' \
-        'if exist "%FB%\hcimig-hw.cmd" call "%FB%\hcimig-hw.cmd"' \
+        'if defined PARTS if exist "%FB%\hcimig-hw.cmd" call "%FB%\hcimig-hw.cmd"' \
         'if exist "%FB%\hcimig-hw.cmd" del /f /q "%FB%\hcimig-hw.cmd"'
     fi
     if [ -n "$up" ]; then
       # One word to the manager that this system is up (see above). What
       # the reporter itself prints (nothing, when all is well) goes to the log.
       printf '%s\r\n' \
-        'if exist "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" %REP% up 0 na na na <nul >> "%LOG%" 2>&1'
+        "$([ -n "$WIN_OWN_REPORT" ] || printf '%s ' 'if exist "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"')"'%REP% up 0 na na na <nul >> "%LOG%" 2>&1'
     fi
+    printf '%s\r\n' ':remove'
+    # The old platform's tools, last of all (oldtools).
+    [ -n "${OLDTOOLS_SCHEDULED:-}" ] && oldtools_cmd_lines
     printf '%s\r\n' \
-      ':remove' \
       'cd /d "%SystemRoot%\Temp"' \
       'sc config hcimig-vmtools start= disabled >> "%LOG%" 2>&1' \
       'sc delete hcimig-vmtools >> "%LOG%" 2>&1' \
@@ -3202,8 +3755,26 @@ firstboot_windows() {
   [ -n "${HW_SCHEDULED:-}" ] && hw_cmd_lines > "$fb/hcimig-hw.cmd"
   [ -n "${VSS_SCHEDULED:-}" ] && vss_cmd_lines > "$fb/hcimig-vss.cmd"
   [ -n "${DISKS_SCHEDULED:-}" ] && disks_cmd_lines > "$fb/hcimig-disks.cmd"
-  [ "$TOOLS_SCHEDULED" = windows ] && tools_report_place "$fb" windows
+  if [ -n "${OLDTOOLS_SCHEDULED:-}" ]; then
+    oldtools_ps1 > "$fb/hcimig-oldtools.ps1"
+    printf 'disabled=%s\r\n' "${OLDTOOLS_DISABLED:-}" > "$fb/hcimig-oldtools.conf"
+  fi
+  if [ "$TOOLS_SCHEDULED" = windows ]; then
+    if [ -n "$psold" ]; then log "guest tools: the install does not report to the manager (this Windows has no PowerShell 2.0 or newer, which the reporter needs); the result is in %SystemRoot%\\Temp\\hcimig-vmtools.log"
+    else tools_report_place "$fb" windows; fi
+  fi
   [ -n "$up" ] && tools_report_place "$fb" windows "first start: the new system"
+  # All its files are there: owner and rights offline, then the script is
+  # told (written in place: a new file would lose them).
+  if win_lock_tree "$fb"; then
+    fact registry folder_rights "set offline and read back ($WIN_LOCK)"
+    local run; run=$(mktemp)
+    sed 's/^set OFF=no\r*$/set OFF=ok\r/' "$fb/hcimig-run.cmd" > "$run" && cat "$run" > "$fb/hcimig-run.cmd"
+    rm -f "$run"
+  else
+    fact registry folder_rights "not set offline"
+    log "first start: the rights of the script's folder could not be set offline; the script sets them itself, before it runs anything else"
+  fi
   # A service whose program is cmd.exe: the service manager starts it at
   # boot as the system account. cmd does not answer like a service and is
   # ended after half a minute, so it only starts a second cmd that runs
@@ -3215,6 +3786,797 @@ firstboot_windows() {
   FIRSTBOOT_PLACED=1
 }
 # END guesttools ---------------------------------------------------------------
+
+# BEGIN oldtools ---------------------------------------------------------------
+# The OLD platform's guest tools (VMware Tools, open-vm-tools, ...) taken out
+# of the migrated system. Only ever the copy: nothing is removed on the
+# source, so the way back needs nothing.
+#
+# The vendor's own uninstaller does the removing; hcimig deletes no vendor's
+# registration, files or drivers by hand.
+#   Linux    here, offline, inside the guest and before the ramdisk is made
+#            again: the guest's own package manager, after a trial removal
+#            that shows nothing else needs the packages; a tar install by
+#            its own /usr/bin/vmware-uninstall-tools.pl.
+#   Windows  an uninstall needs a running Windows. Here the product is found
+#            in the copied registry and its auto-start user-mode services
+#            are set to disabled (the first start then has no "unrecoverable
+#            error", and this is what stays where the uninstall cannot run);
+#            no kernel driver and no class filter is touched. The uninstall
+#            itself runs at the first start as the LAST part of the one-time
+#            script (firstboot_windows), after the fixed network settings
+#            and the platform's tools: hcimig-oldtools.ps1, below.
+#
+# Why the Windows part is not a plain "msiexec /x" (what virt-v2v does and
+# its manual calls "known not to work in most cases"): custom actions of
+# VMware's installer ask the VMware host a question through the backdoor
+# port without first looking whether there is one; anywhere else that
+# instruction faults, the action crashes, and on Windows Server 2019 the
+# whole uninstall ends with 1603. Those actions (names starting
+# VM_LogStart, VM_CheckRequirements, VM_UninstGHIRestGuestHandle,
+# VM_SendMsiLogToHost) are taken out of the cached installer first, a copy
+# of it kept, the file seen to be free again, and then VMware's
+# own uninstall runs, with /norestart (without it, it restarts Windows).
+#
+# Never removed: a product a present disk controller or network card is
+# using (looked at in the running Windows), tools of the platform the
+# system is running on, VirtIO driver packages (Nutanix VirtIO, Nutanix VM
+# Mobility: Nutanix itself says a Windows no longer starts without them),
+# Sangfor's own tools.
+#
+# What is said, one line per product, for the manager:
+#   RESULT oldtools=<state>|<product>|<version>|<why>
+#   RESULT oldtools=none
+# states: scheduled (uninstalled at the first start), removed (here,
+# offline), kept (stays on purpose, nothing to do), manual (hcimig does not
+# uninstall it: a person does), failed, off (found; switched off).
+# <product> is always a name of the table below, never text of the guest;
+# a version or a tool's answer from the guest passes ot_ver / ot_line.
+#
+# Option remove_old_tools=0 switches it off.
+OLDTOOLS_SCHEDULED=""; OLDTOOLS_DISABLED=""; OLDTOOLS_VER=""
+OT_QUEUE=()
+# How long a removal inside a Linux guest may take (seconds).
+OT_LIMIT=${HCIMIG_OT_LIMIT:-900}
+
+# ot_ver TEXT: a version or package name as the guest gives it.
+ot_ver() { printf '%s' "$1" | tr -cd 'A-Za-z0-9._:+~-' | cut -c1-60; }
+# ot_line TEXT [MAX]: one line of a guest program's answer, for the record:
+# no line ends or control characters, nothing that reads as a result or a
+# step line of this script, no field separator.
+ot_line() {
+  printf '%s' "$1" | tr '\r\n\t|' '    ' | tr -d '\000-\037\177' | sed 's/RESULT /RESULT_/g; s/##hcimig/#hcimig/g' | cut -c1-"${2:-160}"
+}
+# ot_say STATE PRODUCT VERSION [WHY]
+ot_say() {
+  log "RESULT oldtools=$1|$2|$3|${4:-}"
+  fact oldtools "$1" "$2${3:+ $3}${4:+: $4}"
+}
+# ot_queue STATE PRODUCT VERSION [WHY]: said by ot_flush, once it is known
+# whether the registry could be changed (a scheduled uninstall is only
+# true when the one-time service is registered).
+ot_queue() { OT_QUEUE+=("$1|$2|$3|${4:-}"); }
+# ot_flush [failed]
+ot_flush() {
+  local e st p v why
+  for e in ${OT_QUEUE[@]+"${OT_QUEUE[@]}"}; do
+    IFS='|' read -r st p v why <<<"$e"
+    [ "$st" = none ] && { log "RESULT oldtools=none"; continue; }
+    if [ "${1:-}" = failed ] && [ "$st" = scheduled ]; then
+      st=manual; why="the registry could not be changed, so nothing uninstalls it at the first start: uninstall it at the new VM's console"
+    fi
+    ot_say "$st" "$p" "$v" "$why"
+  done
+  if [ "${1:-}" = failed ] && [ -n "$OLDTOOLS_DISABLED" ]; then
+    log "old platform tools: the registry could not be changed, so the services named above are NOT disabled: they keep their automatic start ($OLDTOOLS_DISABLED)"
+  fi
+  OT_QUEUE=()
+}
+
+# guest_run SECONDS CMD...: a program of the guest, run inside the guest
+# ($R), with a time limit and nothing to read from. Where the kernel allows
+# it the program gets a mount, process and network namespace of its own: a
+# fresh /proc that shows only itself and that it can read and not write
+# (what lies under /proc/sys is the running kernel's, the boot image's too,
+# and is guarded by the user, not by a right), a /dev that holds six plain devices
+# (and the usual links to its own open files) and no disk, a /sys it can
+# read and not write (nothing of the machine's firmware under it), and no
+# network. And it runs without the rights a package removal never needs,
+# taken AFTER the change of root and for every program it starts in turn:
+# it cannot change root again (the way out of a changed root), mount, make
+# a device node, load a kernel module, reach a disk or a port directly,
+# look into a process outside (the starter of its namespace, whose root is
+# the boot image's), set the clock or restart the machine. So nothing of
+# the boot image is within its reach: not /run/hcimig, not the disks. The
+# ONE place this step starts a guest's program from. What is mounted for
+# it is gone when it ends. When one of these cannot be made so, nothing of
+# the guest is run (GUEST_ISO=2) and the tools are left to a person.
+GUEST_ISO=""; GUEST_DROP=""
+# The capabilities taken, by number (linux/capability.h), setpcap last:
+# dac_read_search (files by handle, past every path) net_admin net_raw sys_module sys_rawio sys_chroot sys_ptrace sys_admin
+# sys_boot sys_time mknod audit_control mac_override mac_admin syslog
+# wake_alarm block_suspend audit_read perfmon bpf checkpoint_restore setpcap.
+GUEST_DROP_SET='2 12 13 16 17 18 19 21 22 25 27 30 32 33 34 35 36 37 38 39 40 8'
+# guest_enter ROOT CAPS CMD...: changes root, takes the rights (prctl
+# PR_CAPBSET_DROP: what is not in that set no program gets back, whatever
+# its file says), then becomes CMD. perl, because the change of root needs
+# the very right that must be gone afterwards: no tool does both in order.
+# The number of prctl is the processor family's (the boot image is amd64;
+# arm64 is known for the tests): on any other, nothing is entered.
+guest_enter() {
+  perl -e '
+    my ($r, $caps, @cmd) = @ARGV;
+    my $m = `uname -m`; chomp $m;
+    my $prctl = $m eq "x86_64" ? 157 : $m eq "aarch64" ? 167 : 0;
+    $prctl or die "hcimig: guest_enter: no prctl number known for $m\n";
+    chroot($r) or die "hcimig: guest_enter: chroot: $!\n";
+    chdir("/") or die "hcimig: guest_enter: chdir: $!\n";
+    for my $c (split / /, $caps) {
+      my ($nr, $op, $cap, $z) = ($prctl, 24, $c + 0, 0);
+      next if syscall($nr, $op, $cap, $z, $z, $z) == 0;
+      next if $!{EINVAL};   # a capability this kernel does not know
+      die "hcimig: guest_enter: right $c could not be taken: $!\n";
+    }
+    exec { $cmd[0] } @cmd; print STDERR "hcimig: guest_enter: $cmd[0]: $!\n"; exit 127;' "$@"
+}
+# guest_setup ROOT: the mounts, inside the new namespaces. Fails, with the
+# reason, when one is not as it must be.
+guest_setup() {
+  local r=$1 d n real
+  for d in proc dev sys; do
+    [ -d "$r/$d" ] && [ ! -L "$r/$d" ] || { echo "hcimig: /$d of this system is not a plain folder"; return 1; }
+  done
+  real=$(mktemp -d) && mount --rbind /dev "$real" || { echo "hcimig: the devices could not be reached"; return 1; }
+  mount -t proc -o ro,nosuid,nodev,noexec proc "$r/proc" || { echo "hcimig: no /proc of its own"; return 1; }
+  if [ -e "$r/proc/kcore" ]; then mount --bind "$real/null" "$r/proc/kcore" || { echo "hcimig: /proc/kcore could not be covered"; return 1; }; fi
+  for n in sys/kernel/core_pattern sysrq-trigger; do   # opened only, nothing written
+    [ ! -e "$r/proc/$n" ] || ! ( : >> "$r/proc/$n" ) 2>/dev/null || { echo "hcimig: /proc/$n can be written"; return 1; }
+  done
+  mount -t tmpfs -o mode=0755,size=64k tmpfs "$r/dev" || { echo "hcimig: no /dev of its own"; return 1; }
+  for n in null zero full random urandom tty; do
+    : > "$r/dev/$n" && mount --bind "$real/$n" "$r/dev/$n" || { echo "hcimig: no /dev/$n"; return 1; }
+  done
+  ln -s /proc/self/fd "$r/dev/fd"; ln -s /proc/self/fd/0 "$r/dev/stdin"; ln -s /proc/self/fd/1 "$r/dev/stdout"; ln -s /proc/self/fd/2 "$r/dev/stderr"
+  mount -t sysfs -o ro,nosuid,nodev,noexec sysfs "$r/sys" || mount -t tmpfs -o ro,size=4k tmpfs "$r/sys" || { echo "hcimig: no /sys of its own"; return 1; }
+  umount -l "$real" && rmdir "$real" || { echo "hcimig: the devices could not be put away"; return 1; }
+} 2>/dev/null
+# guest_isolated SECONDS CMD...: status 125 and the reason when it is not run.
+guest_isolated() {
+  local lim=$1; shift
+  timeout -k 10 "$lim" unshare --mount --pid --net --fork --kill-child bash -c "$(declare -f guest_enter guest_setup)"'
+    r=$1; drop=$2; shift 2
+    why=$(guest_setup "$r") || { echo "${why:-hcimig: the isolation could not be made}" >&2; exit 125; }
+    guest_enter "$r" "$drop" "$@"' guest_run "$R" "$GUEST_DROP_SET" "$@" </dev/null
+}
+# guest_run_probe: once, and not from inside a $( ): what it finds is kept.
+# Says in the record of every run which way the guest's programs ran.
+guest_run_probe() {
+  local why
+  [ -z "$GUEST_ISO" ] || return 0
+  if ! unshare --mount --pid --net --fork --kill-child true >/dev/null 2>&1; then
+    GUEST_ISO=0
+    log "old platform tools: the guest's programs run in a plain chroot here (a namespace of their own is refused)"
+    fact oldtools guest_run "plain chroot"
+  elif why=$(guest_isolated 30 sh -c : 2>&1); then
+    GUEST_ISO=1; GUEST_DROP=$GUEST_DROP_SET
+    log "old platform tools: the guest's programs run isolated (namespaces of their own, read-only /proc and /sys, rights taken)"
+    fact oldtools guest_run "isolated, rights taken"
+  else
+    GUEST_ISO=2
+    log "old platform tools: no program of the guest is run: the isolation could not be made ($(ot_line "$(printf '%s\n' "$why" | tail -n 1)" 140))"
+    fact oldtools guest_run "not run"
+  fi
+}
+guest_run() {
+  local lim=$1
+  [ -n "$GUEST_ISO" ] || guest_run_probe >/dev/null
+  case "$GUEST_ISO" in
+    1) guest_isolated "$@" ;;
+    0) shift; timeout -k 10 "$lim" chroot "$R" "$@" </dev/null ;;
+    *) echo "hcimig: not run: the isolation could not be made" >&2; return 125 ;;
+  esac
+}
+
+# linux_pkg_remove rpm|dpkg PRODUCT VERSION PKG...: a trial first; a set
+# another installed package needs stays.
+linux_pkg_remove() {
+  local pm=$1 prod=$2 ver=$3 out rc p left="" pol="" ; shift 3
+  if [ "$pm" = rpm ]; then out=$(guest_run 180 rpm -e --test "$@" 2>&1); rc=$?
+  else out=$(guest_run 180 dpkg --dry-run --remove "$@" 2>&1); rc=$?; fi
+  if [ "$rc" != 0 ]; then
+    ot_say kept "$prod" "$ver" "another installed package needs it ($(ot_line "$(printf '%s\n' "$out" | grep -i -m1 -E ' depends on |is needed by' || printf '%s\n' "$out" | grep -i -m1 -E 'depend|requir' || printf '%s\n' "$out" | grep -v '^$' | tail -n 1)" 140)); nothing was removed"
+    return
+  fi
+  if [ "$pm" = rpm ]; then
+    out=$(guest_run "$OT_LIMIT" rpm -e "$@" 2>&1); rc=$?
+  else
+    # No service of the guest is stopped or started from here: the usual
+    # answer file for that, when the guest has none of its own. Made and
+    # removed from inside the guest, so that a link the guest has at that
+    # path leads nowhere outside it; never written over one that is there.
+    pol=$(guest_run 30 sh -c 'set -C; if [ -d /usr/sbin ] && [ ! -e /usr/sbin/policy-rc.d ] && [ ! -L /usr/sbin/policy-rc.d ]; then printf "#!/bin/sh\nexit 101\n" > /usr/sbin/policy-rc.d && chmod 0755 /usr/sbin/policy-rc.d && echo made; fi' 2>/dev/null)
+    out=$(guest_run "$OT_LIMIT" env DEBIAN_FRONTEND=noninteractive dpkg --remove "$@" 2>&1); rc=$?
+    [ "$pol" = made ] && guest_run 30 rm -f /usr/sbin/policy-rc.d >/dev/null 2>&1
+  fi
+  for p in "$@"; do
+    if [ "$pm" = rpm ]; then guest_run 60 rpm -q "$p" >/dev/null 2>&1 && left="$left $p"
+    else guest_run 60 dpkg-query -W -f '${Status}' "$p" 2>/dev/null | grep -q 'ok installed' && left="$left $p"; fi
+  done
+  if [ -z "$left" ]; then
+    ot_say removed "$prod" "$ver" "packages removed with the system's own $pm: $*"
+  else
+    [ "$rc" = 124 ] && out="it did not end within $((OT_LIMIT / 60)) minutes and was stopped"
+    ot_say failed "$prod" "$ver" "still installed:$left ($(ot_line "$(printf '%s\n' "$out" | grep -v '^$' | tail -n 1)" 140)): remove it in the new VM"
+    warn "old platform tools: $prod could not be removed (still installed:$left)"
+  fi
+}
+
+# linux_tools_left ROOT: what VMware's uninstaller leaves in the system,
+# named for the record and left alone (seen on CentOS 7 with the tar
+# install, 2026-12-14). Taking the SELinux entries out would mean building
+# the guest's policy again offline; they name files and a domain of the
+# tools only. Looked at from outside: no link of the guest is followed at
+# the end of a path, and only fixed words are written.
+linux_tools_left() {
+  local root=$1 f left=""
+  for f in "$root"/etc/selinux/*/contexts/files/file_contexts.local; do
+    [ -f "$f" ] && [ ! -L "$f" ] && grep -qE '^/[^[:space:]]*(vmtoolsd|vmware-tools)' "$f" 2>/dev/null && { left="$left; SELinux file contexts of the tools"; break; }
+  done
+  for f in "$root"/etc/selinux/*/active/modules/*/permissive_vmtools_t "$root"/var/lib/selinux/*/active/modules/*/permissive_vmtools_t; do
+    [ -d "$f" ] && [ ! -L "$f" ] && { left="$left; SELinux policy module permissive_vmtools_t"; break; }
+  done
+  for f in /var/lib/vmware /etc/vmware-tools /usr/lib/vmware-tools; do
+    [ -d "$root$f" ] && [ ! -L "$root$f" ] && left="$left; $f"
+  done
+  [ -n "$left" ] || return 0
+  log "old platform tools: left behind by the uninstaller, not removed by hcimig: ${left#; }"
+  fact oldtools left_behind "${left#; }"
+}
+
+# linux_old_tools ROOT: see the head of this block. Called before the
+# ramdisk is made again.
+linux_old_tools() {
+  local root=$1 said=0 pm="" list="" name ver vm="" vmver="" lis="" lisver="" osp="" rc out f
+  mark oldtools start
+  local has_pkg=0 has_tar=0 has_lis=0
+  { [ -e "$root/usr/bin/vmtoolsd" ] || [ -e "$root/usr/sbin/vmtoolsd" ] || [ -e "$root/usr/bin/vmware-toolbox-cmd" ]; } && has_pkg=1
+  [ -f "$root/usr/bin/vmware-uninstall-tools.pl" ] && [ -f "$root/etc/vmware-tools/locations" ] && has_tar=1
+  ls -d "$root"/lib/modules/*/extra/microsoft-hyper-v >/dev/null 2>&1 && has_lis=1
+  if [ "$(opt remove_old_tools 1)" != 1 ]; then
+    [ "$has_tar" = 1 ] && { ot_say off "VMware Tools (tar install)" "" "switched off, in Settings or for this migration"; said=1; }
+    [ "$has_pkg" = 1 ] && [ "$has_tar" = 0 ] && { ot_say off "open-vm-tools" "" "switched off, in Settings or for this migration"; said=1; }
+    [ "$has_lis" = 1 ] && { ot_say off "Linux Integration Services (Hyper-V)" "" "switched off, in Settings or for this migration"; said=1; }
+    [ "$said" = 1 ] || log "RESULT oldtools=none"
+    mark oldtools skip "remove_old_tools=0"; return
+  fi
+  [ "$has_pkg$has_tar$has_lis" = 000 ] || guest_run_probe
+  if [ "$GUEST_ISO" = 2 ]; then
+    local no="nothing of this system could be run safely from the boot image: remove it in the new VM"
+    [ "$has_tar" = 1 ] && { ot_say manual "VMware Tools (tar install)" "" "$no"; said=1; }
+    [ "$has_pkg" = 1 ] && [ "$has_tar" = 0 ] && { ot_say manual "open-vm-tools" "" "$no"; said=1; }
+    [ "$has_lis" = 1 ] && { ot_say manual "Linux Integration Services (Hyper-V)" "" "$no"; said=1; }
+    has_pkg=0; has_tar=0; has_lis=0
+  fi
+  # A tar install: VMware's own uninstaller. It would make every ramdisk
+  # again from its record of the install; the three lines stop that (as
+  # virt-v2v does), and the ramdisk is made again right after this step.
+  if [ "$has_tar" = 1 ]; then
+    said=1
+    # Appended from inside the guest: a link at that path stays inside it.
+    guest_run 30 sh -c 'printf "remove_answer RESTORE_RAMDISK_CMD\nremove_answer RESTORE_RAMDISK_KERNELS\nremove_answer RESTORE_RAMDISK_ONECALL\n" >> /etc/vmware-tools/locations' >/dev/null 2>&1
+    out=$(guest_run "$OT_LIMIT" /usr/bin/vmware-uninstall-tools.pl 2>&1); rc=$?
+    if [ "$rc" = 0 ] && [ ! -e "$root/usr/bin/vmware-uninstall-tools.pl" ]; then
+      ot_say removed "VMware Tools (tar install)" "" "by its own /usr/bin/vmware-uninstall-tools.pl"
+      linux_tools_left "$root"
+    else
+      [ "$rc" = 124 ] && out="it did not end within $((OT_LIMIT / 60)) minutes and was stopped"
+      ot_say failed "VMware Tools (tar install)" "" "its own uninstaller ended with status $rc ($(ot_line "$(printf '%s\n' "$out" | grep -v '^$' | tail -n 1)" 140)): run /usr/bin/vmware-uninstall-tools.pl in the new VM"
+      warn "old platform tools: the VMware Tools uninstaller of this system ended with status $rc; three lines \"remove_answer RESTORE_RAMDISK_...\" were added to /etc/vmware-tools/locations"
+    fi
+  fi
+  # Packages.
+  if [ "$has_pkg" = 1 ] || [ "$has_lis" = 1 ]; then
+    if [ -s "$root/var/lib/dpkg/status" ] && guest_run 30 sh -c 'command -v dpkg-query' >/dev/null 2>&1; then
+      pm=dpkg; list=$(guest_run 120 dpkg-query -W -f '${Package} ${Version} ${Status}\n' 2>/dev/null | sed -n 's/ install ok installed$//p')
+    elif guest_run 30 sh -c 'command -v rpm' >/dev/null 2>&1; then
+      pm=rpm; list=$(guest_run 180 rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE}\n' 2>/dev/null)
+    fi
+    while read -r name ver; do
+      [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9+._-]{0,80}$ ]] || continue
+      case "$name" in
+        vmware-tools-libraries-*) osp=1 ;;
+        open-vm-tools) vm="$vm $name"; vmver=$(ot_ver "$ver") ;;
+        open-vm-tools-*|vmware-tools-*|VMwareTools|kmod-vmware-tools*) vm="$vm $name"; [ -n "$vmver" ] || vmver=$(ot_ver "$ver") ;;
+        microsoft-hyper-v*|kmod-microsoft-hyper-v*) lis="$lis $name"; [ -n "$lisver" ] || lisver=$(ot_ver "$ver") ;;
+      esac
+    done <<<"$list"
+    if [ -n "$osp" ]; then
+      said=1
+      ot_say manual "VMware Tools (packages)" "$vmver" "its vmware-tools-libraries packages stand in for parts of the system and need replacements from the system's repositories first: remove them in the new VM"
+    elif [ -n "$vm" ]; then
+      said=1
+      # shellcheck disable=SC2086
+      linux_pkg_remove "$pm" "open-vm-tools" "$vmver" $vm
+    elif [ "$has_pkg" = 1 ] && [ "$has_tar" = 0 ]; then
+      said=1
+      ot_say manual "open-vm-tools" "" "found in the system, but not as a package its package manager knows: remove it in the new VM if it is not needed (its service does not start off VMware)"
+    fi
+    if [ -n "$lis" ]; then
+      said=1
+      # shellcheck disable=SC2086
+      linux_pkg_remove "$pm" "Linux Integration Services (Hyper-V)" "$lisver" $lis
+    fi
+    # Package sources at vmware.com: switched off, where a file names no other.
+    for f in "$root"/etc/yum.repos.d/*.repo; do
+      [ ! -L "$root/etc" ] && [ ! -L "$root/etc/yum.repos.d" ] || break   # a link could lead out of the guest
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      grep -qE '^[[:space:]]*baseurl[[:space:]]*=[[:space:]]*https?://([^/]+\.)?vmware\.com/' "$f" || continue
+      grep -E '^[[:space:]]*baseurl[[:space:]]*=' "$f" | grep -qvE 'https?://([^/]+\.)?vmware\.com/' && continue
+      grep -qE '^[[:space:]]*enabled[[:space:]]*=[[:space:]]*1' "$f" || continue
+      edit_inplace "$f" -E 's/^([[:space:]]*enabled[[:space:]]*=[[:space:]]*)1/\10/'
+      log "old platform tools: package source ${f#"$root"} (vmware.com) switched off (enabled=0)"
+      fact oldtools repo "${f#"$root"} switched off"
+    done
+  fi
+  # Named only.
+  if [ -d "$root/usr/local/nutanix/ngt" ]; then
+    said=1
+    ot_say manual "Nutanix Guest Tools" "" "hcimig does not uninstall it: remove it in the new VM with Nutanix's own uninstall script (under /usr/local/nutanix/ngt)"
+  fi
+  [ "$said" = 1 ] || log "RESULT oldtools=none"
+  mark oldtools ok "the old platform's tools were looked for"
+}
+
+# The products a Windows is looked through for. DisplayName as an extended
+# regular expression (case ignored) ~ name in the record ~ what is done.
+OT_WIN_TABLE='^VMware Tools$~VMware Tools~uninstall
+^Nutanix Guest Tools$~Nutanix Guest Tools~manual-nutanix
+^(Citrix (XenServer|VM|Hypervisor) |XenServer |XCP-ng ).*Tools~Xen guest tools (Citrix, XenServer, XCP-ng)~manual
+^Oracle (VM )?VirtualBox Guest Additions~VirtualBox Guest Additions~manual
+^(Parallels|Virtuozzo) Tools~Parallels Tools~manual'
+OT_VMW_SERVICES='VMTools VGAuthService vm3dservice GISvc VMwareCAFCommAmqpListener VMwareCAFManagementAgentHost'
+
+# win_old_tools ROOT SYSTEMHIVE CS REGFILE: see the head of this block.
+# Sets OLDTOOLS_SCHEDULED (firstboot_windows then places the script) and
+# OLDTOOLS_DISABLED (the services set to disabled; the caller counts the
+# registry change). What it found is said by ot_flush.
+win_old_tools() {
+  local root=$1 hive=$2 cs=$3 reg=$4 win sw bld="" inst="" pat prod act dn dv ver svc st ty seen=" " off="" psv=""
+  OLDTOOLS_SCHEDULED=""; OLDTOOLS_DISABLED=""; OLDTOOLS_VER=""; OT_QUEUE=()
+  win=$(ci "$root" Windows) || win=$(ci "$root" WINNT) || return 0
+  sw=$(ci "$win" System32 config SOFTWARE 2>/dev/null) || { log "old platform tools: the SOFTWARE hive was not found; nothing looked for"; return 0; }
+  [ "$(opt remove_old_tools 1)" = 1 ] || off=1
+  bld=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber 2>/dev/null | tr -dc '0-9')
+  inst=$( for k in '\Microsoft\Windows\CurrentVersion\Uninstall' '\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall'; do
+            hivexregedit --export --unsafe-printable-strings --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$sw" "$k" 2>/dev/null
+          done | tr -d '\r' | awk '
+            function out() { if (n != "") print n "\t" v; n = ""; v = "" }
+            /^\[/ { out(); next }
+            /^"DisplayName"=str\([0-9]+\):"/ { n = $0; sub(/^"DisplayName"=str\([0-9]+\):"/, "", n); sub(/"$/, "", n) }
+            /^"DisplayVersion"=str\([0-9]+\):"/ { v = $0; sub(/^"DisplayVersion"=str\([0-9]+\):"/, "", v); sub(/"$/, "", v) }
+            END { out() }' )
+  if [ -z "$inst" ]; then
+    log "old platform tools: no list of installed programs could be read from this Windows; nothing looked for"
+    return 0
+  fi
+  while IFS='~' read -r pat prod act; do
+    [ -n "$pat" ] || continue
+    dv=$(printf '%s\n' "$inst" | awk -F'\t' -v p="$pat" 'tolower($1) ~ tolower(p) { print $2; found = 1; exit } END { exit !found }') || continue
+    case "$seen" in *" $prod "*) continue ;; esac
+    seen="$seen$prod "
+    ver=$(ot_ver "$dv")
+    if [ -n "$off" ]; then ot_queue off "$prod" "$ver" "switched off, in Settings or for this migration"; continue; fi
+    case "$act" in
+      manual) ot_queue manual "$prod" "$ver" "hcimig does not uninstall this product: uninstall it at the new VM's console if it is not needed" ;;
+      manual-nutanix) ot_queue manual "$prod" "$ver" "hcimig does not uninstall it: uninstall Nutanix Guest Tools at the new VM's console, and KEEP \"Nutanix VirtIO\" and \"Nutanix VM Mobility\" (Nutanix: a Windows no longer starts without their drivers)" ;;
+      uninstall)
+        # Its auto-start user-mode services: disabled. Never a driver.
+        for svc in $OT_VMW_SERVICES; do
+          st=$(hivexget "$hive" "\\$cs\\Services\\$svc" Start 2>/dev/null | tr -dc '0-9')
+          ty=$(hivexget "$hive" "\\$cs\\Services\\$svc" Type 2>/dev/null | tr -dc '0-9')
+          [ "$st" = 2 ] || continue
+          case "$ty" in 16|32|272|288) ;; *) continue ;; esac
+          printf '[HKEY_LOCAL_MACHINE\\SYSTEM\\%s\\Services\\%s]\r\n"Start"=dword:00000004\r\n\r\n' "$cs" "$svc" >> "$reg"
+          OLDTOOLS_DISABLED="$OLDTOOLS_DISABLED${OLDTOOLS_DISABLED:+ }$svc"
+        done
+        [ -n "$OLDTOOLS_DISABLED" ] && { log "old platform tools: $prod: services set to disabled (they were automatic): $OLDTOOLS_DISABLED"; fact oldtools disabled "$OLDTOOLS_DISABLED"; }
+        if [ -n "$bld" ] && [ "$bld" -lt 6000 ]; then
+          ot_queue manual "$prod" "$ver" "Windows older than Vista / Server 2008 (build $bld): hcimig uninstalls nothing there${OLDTOOLS_DISABLED:+; its services are set to disabled}: uninstall it at the new VM's console"
+        elif ! ci "$win" System32 WindowsPowerShell v1.0 powershell.exe >/dev/null 2>&1; then
+          ot_queue manual "$prod" "$ver" "this Windows has no PowerShell, which the uninstall at the first start needs${OLDTOOLS_DISABLED:+; its services are set to disabled}: uninstall it at the new VM's console"
+        elif [ -n "$bld" ] && [ "$bld" -lt 7600 ] && { psv=$(win_ps_major "$sw"); [ "${psv:-0}" -lt 2 ]; }; then
+          # Vista / Server 2008 can carry PowerShell 1.0 (2.0 came as an
+          # update): the script needs 2.0. From Windows 7 / Server 2008 R2
+          # on, 2.0 or newer is part of Windows.
+          ot_queue manual "$prod" "$ver" "this Windows has PowerShell ${psv:+$psv.x }older than 2.0, and the uninstall at the first start needs 2.0 or newer${OLDTOOLS_DISABLED:+; its services are set to disabled}: uninstall it at the new VM's console"
+        else
+          OLDTOOLS_SCHEDULED=1; OLDTOOLS_VER=$ver
+          ot_queue scheduled "$prod" "$ver" "uninstalled at the first start, after the platform's tools (result in %SystemRoot%\\Temp\\hcimig-oldtools.log)"
+        fi ;;
+    esac
+  done <<<"$OT_WIN_TABLE"
+  [ "${#OT_QUEUE[@]}" -gt 0 ] || ot_queue none "" ""
+  return 0
+}
+
+# oldtools_cmd_lines: the old-tools part of the first-start script, at its
+# ":remove" label (firstboot_windows), Windows line ends. The mark before
+# it makes a start of Windows that comes while this part runs go straight
+# to it: the parts before are done and are not done twice.
+oldtools_cmd_lines() {
+  printf '%s\r\n' \
+    'set OTLOG=%SystemRoot%\Temp\hcimig-oldtools.log' \
+    'set OTPS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe' \
+    'if "%OWN%"=="failed" echo %DATE% %TIME% hcimig: old tools: nothing is uninstalled: the rights of the first-start folder could not be limited (see the first-start log). Uninstall the old platform tools at the console >> "%OTLOG%"' \
+    'if "%OWN%"=="failed" goto otdone' \
+    'echo x> "%FB%\hcimig-parts-done.flag"' \
+    'if exist "%FB%\hcimig-oldtools.ps1" if not exist "%OTPS%" echo %DATE% %TIME% hcimig: old tools: no PowerShell in this Windows: nothing is uninstalled >> "%OTLOG%"' \
+    'if exist "%FB%\hcimig-oldtools.ps1" if exist "%OTPS%" "%OTPS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%FB%\hcimig-oldtools.ps1" <nul >> "%OTLOG%" 2>&1' \
+    ':otdone'
+}
+
+# hcimig-oldtools.ps1 (PowerShell 2.0 and newer). What it writes goes to
+# its standard output, which the first-start script appends to
+# %SystemRoot%\Temp\hcimig-oldtools.log.
+oldtools_ps1() {
+  cat <<'PS1' | sed 's/$/\r/'
+# Placed by hcimig at migration: uninstalls VMware Tools from this system,
+# which no longer runs on VMware, with VMware's own uninstaller. Runs once,
+# as the last part of hcimig's first-start script. It never restarts
+# Windows and it removes nothing a present disk controller or network card
+# is using. Its account: %SystemRoot%\Temp\hcimig-oldtools.log.
+$ErrorActionPreference = 'SilentlyContinue'
+$root = $env:SystemRoot
+$fb = Join-Path $root 'Temp\hcimig-firstboot'
+$dir = Join-Path $root 'hcimig-oldtools'
+$log = Join-Path $root 'Temp\hcimig-oldtools.log'
+$ps = Join-Path $root 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$t0 = [DateTime]::UtcNow
+$script:ver = ''
+$guid = '^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$'
+$known = @('VMTools', 'VGAuthService', 'vm3dservice', 'GISvc', 'VMwareCAFCommAmqpListener', 'VMwareCAFManagementAgentHost')
+function Say([string]$t) { [Console]::Out.WriteLine((Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + ' hcimig: old tools: ' + $t); [Console]::Out.Flush() }
+# One report to the manager through the reporter of the first-start script
+# (when the manager gave this migration a report code). EVENT, the
+# uninstaller's status (or na), one word on how it went.
+function Tell([string]$ev, [string]$status, [string]$stage) {
+  $rep = Join-Path $fb 'hcimig-report.ps1'
+  if (-not (Test-Path $rep) -or -not (Test-Path (Join-Path $fb 'report.conf'))) { return }
+  $env:HCIMIG_REP_LOG = $log
+  $env:HCIMIG_REP_SECS = [string][int]([DateTime]::UtcNow - $t0).TotalSeconds
+  $env:HCIMIG_REP_INST = ('VMware Tools ' + $script:ver).Trim()
+  & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $rep $ev 0 $status $stage | ForEach-Object { [Console]::Out.WriteLine([string]$_) }
+}
+function Find-Product {
+  foreach ($k in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall')) {
+    foreach ($s in @(Get-ChildItem $k)) {
+      $p = Get-ItemProperty $s.PSPath
+      if ([string]$p.DisplayName -eq 'VMware Tools' -and [string]$s.PSChildName -match $guid) {
+        return @([string]$s.PSChildName, ([string]$p.DisplayVersion -replace '[^A-Za-z0-9._-]', ''))
+      }
+    }
+  }
+  return $null
+}
+# The services the adaptation had set to disabled are given their automatic
+# start back: for a system that keeps its VMware Tools.
+function Restore-Services {
+  $names = @()
+  try { foreach ($l in @(Get-Content (Join-Path $fb 'hcimig-oldtools.conf'))) { if ($l -match '^disabled=(.*)$') { $names = $Matches[1].Split(' ') } } } catch {}
+  foreach ($n in $names) {
+    if ($known -contains $n) { & sc.exe config $n start= auto | Out-Null; Say ('service ' + $n + ' has its automatic start back') }
+  }
+}
+# A folder of its own for the copy of the cached installer and msiexec's
+# log: SYSTEM and Administrators only, nothing inherited, and that is read
+# back before the folder is used. A folder of that name somebody else made
+# is not used.
+function Own-Folder {
+  if (Test-Path -LiteralPath $dir) {
+    $o = ''
+    try { $o = (Get-Acl -Path $dir).GetOwner([Security.Principal.SecurityIdentifier]).Value } catch {}
+    if ($o -ne 'S-1-5-18' -and $o -ne 'S-1-5-32-544') { return $false }
+    if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+  } else {
+    New-Item -ItemType Directory -Path $dir | Out-Null
+  }
+  if (-not (Test-Path -LiteralPath $dir)) { return $false }
+  & icacls.exe $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+  if ($LASTEXITCODE -ne 0) { return $false }
+  # Read back: nobody but SYSTEM and Administrators is allowed anything there.
+  try {
+    $acl = Get-Acl -Path $dir
+    foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+      $who = [string]$r.IdentityReference.Value
+      if ([string]$r.AccessControlType -eq 'Allow' -and $who -ne 'S-1-5-18' -and $who -ne 'S-1-5-32-544') { return $false }
+    }
+    $o = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($o -ne 'S-1-5-18' -and $o -ne 'S-1-5-32-544') { return $false }
+  } catch { return $false }
+  # Its files are made new: one that is already there is removed first and
+  # never written through.
+  foreach ($n in @('VMwareTools-cached-installer.msi.orig', 'msiexec-uninstall.log', 'started.flag')) {
+    $f = Join-Path $dir $n
+    if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force }
+    if (Test-Path -LiteralPath $f) { return $false }
+  }
+  return $true
+}
+function Packed([string]$g) {
+  $h = $g.Trim('{}').Replace('-', '')
+  $r = ''
+  foreach ($seg in @(@(0, 8), @(8, 4), @(12, 4))) { $c = $h.Substring($seg[0], $seg[1]).ToCharArray(); [Array]::Reverse($c); $r += (-join $c) }
+  for ($i = 16; $i -lt 32; $i += 2) { $r += $h.Substring($i + 1, 1) + $h.Substring($i, 1) }
+  return $r.ToUpper()
+}
+function Addrs {
+  $a = @()
+  foreach ($n in @(Get-WmiObject Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=TRUE')) {
+    foreach ($ip in @($n.IPAddress)) { if ($ip -and ([string]$ip) -notmatch '^fe80:') { $a += ([string]$n.MACAddress).ToLower() + '=' + [string]$ip } }
+  }
+  return ,$a
+}
+function Installer-Busy { try { $m = [Threading.Mutex]::OpenExisting('Global\_MSIExecute'); $m.Close(); return $true } catch { return $false } }
+function Com([object]$o, [string]$name, [string]$kind, $a) { return $o.GetType().InvokeMember($name, $kind, $null, $o, $a) }
+# Takes the custom actions that ask the VMware host out of the cached
+# installer (one transaction). Returns their names. Runs in a PowerShell of
+# its own (below): the objects keep the file open until that process ends,
+# and an installer that is open somewhere is not used by Windows, which then
+# takes the untouched second copy VMware keeps (seen on Windows Server 2016
+# with Tools 11.1.1, 2026-12-14: status 1603).
+function Edit-Package([string]$pkg) {
+  $gone = @(); $inst = $null; $db = $null; $v = $null
+  try {
+    $inst = New-Object -ComObject WindowsInstaller.Installer
+    $db = Com $inst 'OpenDatabase' 'InvokeMethod' @($pkg, 1)
+    $names = @()
+    $v = Com $db 'OpenView' 'InvokeMethod' @('SELECT `Action` FROM `CustomAction`')
+    [void](Com $v 'Execute' 'InvokeMethod' $null)
+    while ($true) {
+      $r = Com $v 'Fetch' 'InvokeMethod' $null
+      if ($r -eq $null) { break }
+      $a = [string](Com $r 'StringData' 'GetProperty' @(1))
+      if ($a -match '^(VM_LogStart|VM_CheckRequirements|VM_UninstGHIRestGuestHandle|VM_SendMsiLogToHost)[A-Za-z0-9_.]{0,80}$') { $names += $a }
+    }
+    [void](Com $v 'Close' 'InvokeMethod' $null)
+    foreach ($a in $names) {
+      foreach ($t in @('CustomAction', 'InstallExecuteSequence', 'InstallUISequence', 'AdminExecuteSequence', 'AdminUISequence', 'AdvtExecuteSequence')) {
+        try {
+          $q = Com $db 'OpenView' 'InvokeMethod' @('DELETE FROM `' + $t + '` WHERE `Action`=''' + $a + '''')
+          [void](Com $q 'Execute' 'InvokeMethod' $null)
+          [void](Com $q 'Close' 'InvokeMethod' $null)
+        } catch {}
+      }
+      $gone += $a
+    }
+    if ($gone.Count -gt 0) { [void](Com $db 'Commit' 'InvokeMethod' $null) }
+  } catch {
+    [Console]::Out.WriteLine('ERR ' + $_.Exception.Message)
+    $gone = @()
+  }
+  foreach ($o in @($v, $db, $inst)) { if ($o -ne $null) { try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($o) } catch {} } }
+  $v = $null; $db = $null; $inst = $null
+  [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+  return ,$gone
+}
+
+if ($args.Count -eq 2 -and [string]$args[0] -eq 'edit') {
+  foreach ($a in (Edit-Package ([string]$args[1]))) { [Console]::Out.WriteLine('GONE ' + $a) }
+  exit 0
+}
+# Is nobody holding the file open? Waits up to two minutes.
+function Is-Free([string]$file) {
+  for ($i = 0; $i -lt 60; $i++) {
+    try { ([IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)).Close(); return $true } catch {}
+    Start-Sleep -Seconds 2
+  }
+  return $false
+}
+
+$found = Find-Product
+$flag = Join-Path $dir 'started.flag'
+if (Test-Path -LiteralPath $flag) {
+  # Windows went down while the uninstall ran. It is not started a second time.
+  if ($found -eq $null) { Say 'RESULT removed: Windows restarted while the uninstall ran, and VMware Tools is no longer installed'; Tell 'old-ok' 'na' 'after-restart'; Remove-Item -LiteralPath $dir -Recurse -Force; exit 0 }
+  $script:ver = $found[1]
+  Say 'RESULT failed: Windows restarted while the uninstall ran and VMware Tools is still installed; it is not started again. Uninstall it at the console'
+  Tell 'old-failed' 'na' 'restarted'
+  exit 0
+}
+if ($found -eq $null) {
+  Say 'RESULT removed: VMware Tools is not installed in this system (any more)'
+  Tell 'old-ok' 'na' 'already-gone'
+  exit 0
+}
+$code = $found[0]; $script:ver = $found[1]
+Say ('VMware Tools ' + $script:ver + ' is installed, product ' + $code)
+
+# 1. Not on the platform these tools belong to.
+$maker = ''
+try { $c = Get-WmiObject Win32_ComputerSystem; $maker = ([string]$c.Manufacturer + ' ' + [string]$c.Model).Trim() } catch {}
+if ($maker -match 'VMware') {
+  Say ('RESULT kept: this system runs on VMware (' + $maker + '): its tools stay')
+  Restore-Services
+  Tell 'old-left' 'na' 'on-vmware'
+  exit 0
+}
+# 2. Nothing a present disk controller or network card is using.
+$busy = @()
+foreach ($d in @(Get-WmiObject Win32_PnPSignedDriver)) {
+  if ([string]$d.DriverProviderName -notmatch 'VMware') { continue }
+  if (@('SCSIADAPTER', 'HDC', 'NET', 'DISKDRIVE') -notcontains ([string]$d.DeviceClass).ToUpper()) { continue }
+  $id = ([string]$d.DeviceID).Replace('\', '\\').Replace("'", "\'")
+  $e = Get-WmiObject Win32_PnPEntity -Filter ("DeviceID='" + $id + "'")
+  if ($e -ne $null -and [int]$e.ConfigManagerErrorCode -eq 0) { $busy += [string]$d.DeviceName }
+}
+if ($busy.Count -gt 0) {
+  Say ('RESULT kept: a device of this machine works with a VMware driver (' + [string]::Join(', ', $busy) + '): VMware Tools stays, because its uninstall would take that driver away')
+  Restore-Services
+  Tell 'old-left' 'na' 'in-use'
+  exit 0
+}
+# 3. No other installation at the same time.
+$w = 0
+while ((Installer-Busy) -and $w -lt 40) { if ($w -eq 0) { Say 'another installation is running; waiting for it (up to 10 minutes)' }; Start-Sleep -Seconds 15; $w++ }
+
+if (-not (Own-Folder)) {
+  Say ('RESULT failed: the folder ' + $dir + ' is not, and could not be made, SYSTEM''s and the Administrators'' alone; nothing was done. Uninstall VMware Tools at the console')
+  Tell 'old-failed' 'na' 'folder'
+  exit 0
+}
+Tell 'old-start' 'na' 'na'
+$before = Addrs
+
+# 4. The cached installer: a copy, then the actions that ask the VMware host out.
+$method = 'plain'
+$pkg = ''
+try { $pkg = [string](Get-ItemProperty ('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Products\' + (Packed $code) + '\InstallProperties')).LocalPackage } catch {}
+$want = '^' + [Regex]::Escape((Join-Path $root 'Installer')) + '\\[0-9A-Za-z]{1,40}\.msi$'
+$usable = $false
+if ($pkg -match $want -and (Test-Path -LiteralPath $pkg)) {
+  $it = Get-Item -LiteralPath $pkg -Force
+  if (-not ($it.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $usable = $true }
+}
+if ($usable) {
+  $copy = Join-Path $dir 'VMwareTools-cached-installer.msi.orig'
+  try { [IO.File]::Copy($pkg, $copy, $false) } catch { Say ('the copy could not be made: ' + $_.Exception.Message) }
+  if ((Test-Path -LiteralPath $copy) -and (Get-Item -LiteralPath $copy).Length -eq $it.Length) {
+    $gone = @()
+    foreach ($l in @(& $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $fb 'hcimig-oldtools.ps1') edit $pkg)) {
+      if ([string]$l -match '^GONE ([A-Za-z0-9_.]{1,120})$') { $gone += $Matches[1] }
+      elseif ([string]$l -match '^ERR (.*)$') { Say ('the cached installer could not be changed (' + $Matches[1] + '): the uninstall runs on it as it is') }
+    }
+    if ($gone.Count -gt 0) {
+      $method = 'edited'
+      Say ('the cached installer ' + $pkg + ' was changed: ' + $gone.Count + ' custom action(s) that ask the VMware host were taken out (' + [string]::Join(', ', $gone) + '); the file as it was: ' + $copy)
+    } else {
+      Remove-Item -LiteralPath $copy -Force
+      Say ('the cached installer ' + $pkg + ' has none of the custom actions that ask the VMware host; it is used as it is')
+    }
+  } else {
+    Say 'the cached installer could not be copied first, so it is not changed; the uninstall runs on it as it is'
+  }
+} else {
+  Say 'the cached installer of VMware Tools was not found where Windows keeps them; the uninstall runs without that change'
+}
+if ($usable -and -not (Is-Free $pkg)) {
+  Say ('RESULT failed: the cached installer ' + $pkg + ' is held open by another program, so Windows would not use it; the uninstall was not started. Uninstall VMware Tools at the console')
+  Tell 'old-failed' 'na' 'locked'
+  exit 0
+}
+
+# 5. VMware's own uninstall. No restart; its window never shows.
+$msilog = Join-Path $dir 'msiexec-uninstall.log'
+try { ([IO.File]::Open($flag, [IO.FileMode]::CreateNew)).Close() } catch {}
+$rc = -1; $try = 0; $over = $false
+while ($try -lt 3) {
+  $try++
+  $psi = New-Object Diagnostics.ProcessStartInfo
+  $psi.FileName = Join-Path $root 'System32\msiexec.exe'
+  $psi.Arguments = '/x ' + $code + ' /qn /norestart REBOOT=ReallySuppress /L*v "' + $msilog + '"'
+  $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+  Say ('msiexec ' + $psi.Arguments + ' (try ' + $try + ')')
+  $p = [Diagnostics.Process]::Start($psi)
+  if ($p -eq $null) { Say 'msiexec could not be started'; break }
+  if (-not $p.WaitForExit(2700000)) { $over = $true; break }
+  $rc = $p.ExitCode
+  Say ('msiexec ended with status ' + $rc)
+  if ($rc -ne 1618) { break }
+  Start-Sleep -Seconds 60
+}
+if ($over) {
+  Say 'RESULT failed: the uninstall has not ended after 45 minutes; it is left running (an installer is never stopped half way). Look at VMware Tools at the console'
+  Tell 'old-failed' 'na' 'timeout'
+  exit 0
+}
+Remove-Item -LiteralPath $flag -Force
+$after = Addrs
+$lost = @(); foreach ($a in $before) { if ($after -notcontains $a) { $lost += $a } }
+$still = Find-Product
+# What counts is whether the product is still registered: a step after the
+# removal itself may fail and give the whole run a status of its own.
+if ($still -eq $null) {
+  if (@(0, 3010, 1641, 1605) -notcontains $rc) { Say ('msiexec ended with status ' + $rc + ', but VMware Tools is no longer installed') }
+  $stage = $method
+  if ($rc -eq 3010 -or $rc -eq 1641) { $stage += ',restart' }
+  if ($lost.Count -gt 0) { $stage += ',net-changed'; Say ('LOOK AT THE NETWORK of this system: after the uninstall these addresses are no longer on their cards: ' + [string]::Join(' ', $lost)) }
+  # What stays, for the record, and whether a driver of it is running now.
+  # An entry that names no file any more is an empty key: not a driver.
+  $stay = @()
+  foreach ($f in @((Join-Path $env:ProgramFiles 'VMware\VMware Tools'), (Join-Path $env:CommonProgramFiles 'VMware'), (Join-Path $env:ProgramData 'VMware'))) { if ($f -and (Test-Path -LiteralPath $f)) { $stay += $f } }
+  foreach ($s in @('vmci', 'vsock', 'vmhgfs', 'VMMEMCTL', 'vmmouse', 'vmusbmouse', 'vm3dmp', 'vmrawdsk', 'pvscsi', 'vmxnet3ndis6', 'vsepflt', 'vnetWFP', 'vnetflt', 'giappdef', 'glxgi', 'fastdumpx64', 'vm3dmp_loader', 'vm3dmp-debug', 'vm3dmp-stats')) {
+    if ((Get-ItemProperty ('HKLM:\SYSTEM\CurrentControlSet\Services\' + $s)).ImagePath) {
+      $d = Get-WmiObject Win32_SystemDriver -Filter ("Name='" + $s + "'")
+      if ($d -ne $null -and [string]$d.State -eq 'Running') { $s += ' (running)' }
+      $stay += ('driver entry ' + $s)
+    }
+  }
+  if ($stay.Count -gt 0) { Say ('left behind by VMware''s uninstaller: ' + [string]::Join('; ', $stay)) }
+  if ($rc -eq 3010 -or $rc -eq 1641) { Say ('RESULT removed: VMware Tools ' + $script:ver + ' was uninstalled (status ' + $rc + '); the removal is complete at the next restart of Windows. hcimig does not restart it') }
+  else { Say ('RESULT removed: VMware Tools ' + $script:ver + ' was uninstalled (status ' + $rc + ')') }
+  Tell 'old-ok' ([string]$rc) $stage
+  Remove-Item -LiteralPath $dir -Recurse -Force
+  exit 0
+}
+# Not removed. The reasons from msiexec's own log go into this account.
+try {
+  $why = @(Get-Content -LiteralPath $msilog -Encoding Unicode | Where-Object { $_ -match 'Return value 3|Error [0-9]{4}\.|returned actual error code|Installation failed|Removal failed' } | Select-Object -Last 12)
+  foreach ($l in $why) { if ($l.Length -gt 200) { $l = $l.Substring(0, 200) }; Say ('msiexec: ' + $l) }
+} catch {}
+Say ('RESULT failed: VMware Tools ' + $script:ver + ' is still installed (msiexec status ' + $rc + '). Its services stay disabled. Uninstall it at the console; msiexec''s log is ' + $msilog)
+Tell 'old-failed' ([string]$rc) ($method + ',msi')
+exit 0
+PS1
+}
+# END oldtools -----------------------------------------------------------------
+
+# BEGIN cardaddrs ----------------------------------------------------------------
+# Where the new VM's cards go to a network that gives each card an address
+# of its own (a VPC subnet of an SCP tenant), the source's fixed address may
+# not fit there. Seen on the lab (2026-12-14): a Windows 7 moved to a tenant
+# subnet, with an address chosen for its card, got the source's address back
+# and nothing reached it until the platform's tools, once installed, set the
+# subnet's address (some 15 minutes). The manager says what it knows per
+# card (option card_addrs).
+ca_get() { opt card_addrs "" | jq -r --argjson i "$1" --arg k "$2" '(.[$i] // {})[$k] // empty | tostring' 2>/dev/null; } # INDEX KEY
+ca_ip4() { printf '%s' "$1" | grep -Eq '^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$'; }
+ca_int() { local IFS=.; set -- $1; echo $(( ($1 << 24) | ($2 << 16) | ($3 << 8) | $4 )); }
+ca_bits() { local n=${1#*/}; printf '%s' "$n" | grep -Eq '^([1-9]|[12][0-9]|3[0-2])$' && echo "$n"; } # CIDR -> prefix length
+ca_in() { # IP CIDR: the address is in that network
+  local n m; ca_ip4 "$1" && ca_ip4 "${2%/*}" && n=$(ca_bits "$2") && [ -n "$n" ] || return 1
+  m=$(( (0xffffffff << (32 - n)) & 0xffffffff ))
+  [ $(( $(ca_int "$1") & m )) = $(( $(ca_int "${2%/*}") & m )) ]
+}
+ca_mask() { local m=$(( (0xffffffff << (32 - $1)) & 0xffffffff )); echo "$((m >> 24 & 255)).$((m >> 16 & 255)).$((m >> 8 & 255)).$((m & 255))"; } # LENGTH
+# ca_linux: a Linux keeps its own network files. When they fix an address
+# that the new network does not have, the platform's tools set the right one
+# after their install (seen on a CentOS 7, 2026-12-14): a line in the record.
+# Without the tools nothing does: a warning.
+ca_linux() {
+  local n i ip cidr a fit want="" lost=""
+  n=$(opt card_addrs "" | jq -r 'length' 2>/dev/null); [ "${n:-0}" -gt 0 ] 2>/dev/null && [ -n "$GUEST_ADDRS" ] || return 0
+  for i in $(seq 0 $((n-1))); do
+    ip=$(ca_get "$i" ip); cidr=$(ca_get "$i" cidr)
+    [ -n "$ip$cidr" ] || return 0   # a card on a network nothing is known of: the address may be its
+    want="${want:+$want; }card $((i+1)): ${ip:-an address given by the network} in ${cidr:-its network}$([ -n "$(ca_get "$i" gw)" ] && echo ", gateway $(ca_get "$i" gw)")"
+  done
+  for a in $GUEST_ADDRS; do
+    fit=""
+    for i in $(seq 0 $((n-1))); do
+      ip=$(ca_get "$i" ip); cidr=$(ca_get "$i" cidr)
+      if [ -n "$ip" ]; then [ "$a" = "$ip" ] && fit=1; else ca_in "$a" "$cidr" && fit=1; fi
+    done
+    [ -n "$fit" ] || lost="${lost:+$lost }$a"
+  done
+  [ -n "$lost" ] || return 0
+  if [ "$(opt guest_tools 1)" = 1 ]; then
+    log "network: this Linux has the fixed address(es) $lost in its own network settings, and the new VM's network has others for it ($want). hcimig does not change them: the platform's tools set the network's address once they are installed, some minutes after the first start. If the new VM does not answer then, set the address on its console"
+  else
+    warn "network: this Linux has the fixed address(es) $lost in its own network settings, and the new VM's network has others for it ($want). hcimig does not change them, and the platform's tools, which would set the address, are not installed here: set it (or DHCP) on the new VM's console after the first start"
+  fi
+  fact nics card_addrs "not fitting: $lost; $want"
+}
+# END cardaddrs
 
 # BEGIN winnet -----------------------------------------------------------------
 # A migrated Windows gets its fixed (static) IPv4 settings back by itself.
@@ -3637,8 +4999,9 @@ win_network() {
     mark network skip "$why"; return 0
   fi
   win=$(ci "$root" Windows) || win=$(ci "$root" WINNT) || { NET_RESULT="not-restored (no Windows folder)"; mark network skip "no Windows folder"; return 0; }
-  fb="$win/Temp/hcimig-firstboot"
-  rm -f "$fb/hcimig-net.cmd" 2>/dev/null
+  # A network part of an earlier adaptation of these disks is not kept.
+  fb=$(ci "$win" Temp hcimig-firstboot 2>/dev/null) && [ ! -L "$fb" ] && rm -f "$fb/hcimig-net.cmd" 2>/dev/null
+  fb=""
   WN_OLD=$(wn_old "$hive")
   wn_ip6_static "$hive" "$cs"
   wn_read "$hive" "$cs"
@@ -3745,8 +5108,44 @@ win_network() {
     mark network skip "fixed IP settings NOT given back: $why"
     return 0
   fi
+  # A card whose new network has an address of its own for it: that one is
+  # set, with the source's other settings; or, when the network gives it by
+  # DHCP and the source's does not fit there, the card keeps DHCP.
+  if [ -n "$(opt card_addrs "")" ]; then
+    local ci cip ccidr cgw a0 bits rest a
+    local -a KEEP=()
+    for i in "${!TARGET[@]}"; do
+      k=${TARGET[$i]%%:*}; ci=""
+      for j in "${!NEW[@]}"; do [ "${NEW[$j]}" = "${TARGET[$i]#*:}" ] && { ci=$j; break; }; done
+      cip=$(ca_get "${ci:-0}" ip); ccidr=$(ca_get "${ci:-0}" cidr); cgw=$(ca_get "${ci:-0}" gw); bits=$(ca_bits "$ccidr")
+      a0=${WN_ADDR[$k]%% *}; a0=${a0%/*}
+      if [ -n "$cip" ] && ca_ip4 "$cip" && [ -n "$bits" ]; then
+        [ "$a0" = "$cip" ] && { KEEP+=("${TARGET[$i]}"); continue; }
+        log "network: \"${WN_NAME[$k]}\" had $a0 on the source; the new VM's card $((ci+1)) was given the address $cip/$bits${cgw:+, gateway $cgw} on its network: that one is set, with the DNS servers and other settings of the source"
+        fact network new_address "${WN_NAME[$k]}: $a0 -> $cip/$bits${cgw:+ gw $cgw}"
+        rest=${WN_ADDR[$k]#"${WN_ADDR[$k]%% *}"}
+        [ -n "$rest" ] && warn "network: \"${WN_NAME[$k]}\" also had the address(es)$(for a in $rest; do printf ' %s' "${a%/*}"; done) on the source: not set on the new VM, whose network gives this card one address"
+        WN_ADDR[$k]="$cip/$(ca_mask "$bits")"; WN_GW[$k]=""; WN_GWM[$k]=""
+        ca_ip4 "$cgw" && { WN_GW[$k]=$cgw; WN_GWM[$k]=0; }
+        KEEP+=("${TARGET[$i]}")
+      elif [ -z "$cip" ] && [ -n "$bits" ] && [ "$(ca_get "${ci:-0}" dhcp)" = true ] && ! ca_in "$a0" "$ccidr"; then
+        log "network: \"${WN_NAME[$k]}\" had the fixed address $a0 on the source, which is not in the new network $ccidr: the new card $((ci+1)) keeps DHCP and gets its address from there"
+        fact network left_dhcp "${WN_NAME[$k]}: $a0 is not in $ccidr"
+        warn "network: not set on the new VM, because its card gets an address from its network: $(wn_desc "$k")${WN_GIVE[$k]:+; also: ${WN_GIVE[$k]}}. Set by hand what it still needs (DNS servers of its domain, for example)"
+      else
+        [ -n "$bits" ] && ! ca_in "$a0" "$ccidr" && warn "network: \"${WN_NAME[$k]}\" gets its address $a0 back, which is not in the new network $ccidr: the new VM is not reachable until it has one of that network"
+        KEEP+=("${TARGET[$i]}")
+      fi
+    done
+    TARGET=("${KEEP[@]}")
+    if [ "${#TARGET[@]}" = 0 ]; then
+      NET_RESULT="platform (the source's fixed address is not in the new network, which gives the new VM its address)"
+      mark network ok "the new VM's network gives the address: the source's fixed one does not fit there"
+      return 0
+    fi
+  fi
   # The script for the first start.
-  mkdir -p "$fb" || { warn "network: could not create the folder for the first-start script"; NET_RESULT="not-restored (could not write into the system)"; mark network fail "could not write into the system"; return 0; }
+  win_fresh_dir "$win" hcimig-firstboot && fb=$WIN_DIR || { warn "network: could not create the folder for the first-start script"; NET_RESULT="not-restored (could not write into the system)"; mark network fail "could not write into the system"; return 0; }
   WN_SUBS=$(mktemp)
   {
     printf '%s\r\n' \
@@ -3811,7 +5210,8 @@ win_network() {
       'set /a NOK+=1' \
       'exit /b 0' \
       ':card_none' \
-      'echo %DATE% %TIME% hcimig: network: FAILED: no adapter with MAC %MAC% appeared within 10 minutes; nothing changed >> "%NLOG%"' \
+      'if not defined NAGAIN echo %DATE% %TIME% hcimig: network: FAILED: no adapter with MAC %MAC% appeared within 10 minutes; nothing changed >> "%NLOG%"' \
+      'if defined NAGAIN echo %DATE% %TIME% hcimig: network: FAILED: no adapter with MAC %MAC% either after the platform guest tools; nothing changed >> "%NLOG%"' \
       'set /a NBAD+=1' \
       'exit /b 0' \
       '' \
@@ -3823,6 +5223,7 @@ win_network() {
       'if defined NIC exit /b 0' \
       'set /a TRY+=1' \
       'if %TRY% GEQ 60 exit /b 1' \
+      'if defined NAGAIN if %TRY% GEQ 12 exit /b 1' \
       'ping -n 11 127.0.0.1 >nul' \
       'goto find_again' \
       '' \
@@ -3891,6 +5292,7 @@ umount_windows() {
 
 fix_windows() { # device
   local dev=$1 cfg hive cs reg svc n=0 why=""
+  win_volume_begin
   mark mount start
   umount "$P" 2>/dev/null
   if ! why=$(mount -t ntfs3 -o rw,noatime "$dev" "$P" 2>&1) || grep -q " $P ntfs3 ro" /proc/mounts; then
@@ -3962,6 +5364,10 @@ EOF
   # The new VM's data disks online at the first start (the new-disk policy).
   win_disks_online "$P" "$hive" "$cs" "$reg"
   [ -n "$DISKS_SCHEDULED" ] && n=$((n+1))
+  # The old platform's tools: found, their services disabled, the
+  # uninstall placed for the first start.
+  win_old_tools "$P" "$hive" "$cs" "$reg"
+  [ -n "$OLDTOOLS_DISABLED" ] && n=$((n+1))
   # One one-time service runs them all (network first).
   firstboot_windows "$P" "$cs" "$reg"
   [ "$FIRSTBOOT_PLACED" = 1 ] && n=$((n+1))
@@ -3972,7 +5378,7 @@ EOF
     WINDOWS_DONE=1
     if [ "$WIN_VIRTIO" = injected ] || [ "$WIN_NETKVM" = staged ]; then
       local swh; swh=$(ci "$cfg" SOFTWARE) && { win_device_path "$swh" || warn "Windows: could not tell Windows where the other VirtIO drivers are ($(tail -1 /tmp/hivex-sw.log 2>/dev/null)); the disk driver itself is in place"; }
-      # A Windows before Vista: so that it can install them by itself.
+      # A Windows before 10: so that it can install them by itself.
       [ -n "$swh" ] && win_trust_drivers "$swh"
     fi
     if [ -n "$WIN_VIRTIO" ]; then
@@ -3986,16 +5392,21 @@ EOF
     case "$WIN_NETKVM" in
       present) log "RESULT virtio_net=yes (Windows carries the VirtIO network driver: present)" ;;
       staged)  log "RESULT virtio_net=yes (Windows gets the VirtIO network driver at its first start: staged)" ;;
-      *)       log "Windows: the network cards stay e1000: $WIN_NETKVM_WHY"
+      *)       WIN_CARD=$(win_own_card "$P")
+               log "Windows: the network cards become $WIN_CARD: $WIN_NETKVM_WHY"
                fact registry virtio_net "no: $WIN_NETKVM_WHY"
-               log "RESULT virtio_net=no ($WIN_NETKVM_WHY; the network cards stay e1000)" ;;
+               log "RESULT virtio_net=no ($WIN_NETKVM_WHY; the network cards become $WIN_CARD)" ;;
     esac
+    [ "$WIN_CARD" = rtl8139 ] && log "$WIN_CARD_RESULT"
     [ -n "$NET_RESULT" ] && log "RESULT network=$NET_RESULT"
+    ot_flush
   else
     # The one-time service is not registered: nothing installs a driver
     # that is only staged.
+    ot_flush failed
     if [ "$WIN_NETKVM" = present ]; then log "RESULT virtio_net=yes (Windows carries the VirtIO network driver: present)"
-    else log "RESULT virtio_net=no (the registry could not be changed; the network cards stay e1000)"; fi
+    else WIN_CARD=$(win_own_card "$P"); log "RESULT virtio_net=no (the registry could not be changed; the network cards become $WIN_CARD)"; fi
+    [ "$WIN_CARD" = rtl8139 ] && log "$WIN_CARD_RESULT"
     if [ -n "$NET_SCHEDULED" ]; then
       warn "network: the fixed settings are NOT given back: the one-time service could not be registered"
       log "RESULT network=not-restored (the registry could not be changed)"

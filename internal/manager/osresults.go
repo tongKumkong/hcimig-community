@@ -31,6 +31,25 @@ type osResult struct {
 	NewVM   map[string]interface{} `json:"new_vm,omitempty"`
 	Tools   *osTools               `json:"tools,omitempty"`
 	Install *osInstall             `json:"install,omitempty"`
+	// OldTools: the old platform's guest tools in the copied system and
+	// what became of each; OldToolsNone: the adaptation looked and found
+	// none (neither: it did not say).
+	OldTools     []osOldTool `json:"old_tools,omitempty"`
+	OldToolsNone bool        `json:"old_tools_none,omitempty"`
+}
+
+// osOldTool: one product of the old platform (oldtools.go).
+type osOldTool struct {
+	Name       string `json:"name"`
+	Version    string `json:"version,omitempty"`
+	State      string `json:"state"`
+	Why        string `json:"why,omitempty"` // addresses masked
+	Method     string `json:"method,omitempty"`
+	Exit       *int   `json:"exit,omitempty"`
+	Seconds    *int   `json:"seconds,omitempty"`
+	Restart    bool   `json:"restart,omitempty"`
+	NetChanged bool   `json:"net_changed,omitempty"`
+	PS         string `json:"ps,omitempty"`
 }
 
 // osAdapt: what the cutover's adaptation found and did (its RESULT lines).
@@ -45,7 +64,7 @@ type osAdapt struct {
 	Initramfs  string   `json:"initramfs,omitempty"` // "<tool> ok|failed"
 	Virtio     *bool    `json:"virtio,omitempty"`
 	VirtioNet  *bool    `json:"virtio_net,omitempty"`
-	Network    string   `json:"network,omitempty"` // scheduled | dhcp | not-restored | off
+	Network    string   `json:"network,omitempty"` // scheduled | dhcp | platform | not-restored | off
 	ToolsSched bool     `json:"tools_scheduled"`
 	NotAdapted string   `json:"not_adapted,omitempty"`
 	Warnings   int      `json:"warnings"`
@@ -182,6 +201,12 @@ func (m *Manager) osResultOf(j *Job) *osResult {
 			r.NewVM = map[string]interface{}{}
 		}
 		r.NewVM["nic_model"], r.NewVM["nic_why"] = j.NICAfter, j.NICWhy
+	}
+	r.OldToolsNone = fp.OldTools == "none"
+	for i := range j.OldTools {
+		o := &j.OldTools[i]
+		r.OldTools = append(r.OldTools, osOldTool{Name: o.Name, Version: o.Version, State: o.State, Why: maskLine(o.Why, names...),
+			Method: o.Method, Exit: o.Exit, Seconds: o.Seconds, Restart: o.Restart, NetChanged: o.NetChanged, PS: o.PS})
 	}
 	if fp.Tools || j.Tools != "" || j.ToolsReport != nil {
 		t := &osTools{Platform: j.Tools, Result: "no-report"}

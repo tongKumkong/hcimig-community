@@ -419,7 +419,9 @@ func TestCollectorUpdateFailures(t *testing.T) {
 			if u := colUpdate(m); u.State != "failed" {
 				t.Fatalf("retried by itself %+v", u)
 			}
-			// The old VM, started again, reports in: the card still says what failed.
+			// The old VM, started again, reports in: the card still says what
+			// failed. Started again, it was silent first (codeReclaim).
+			nodeSilent(m, n.ID)
 			m.register(&RegisterReq{Kind: "collector", Name: name, Version: oldBuild}, "192.0.2.99")
 			if u := colUpdate(m); u == nil || u.State != "failed" {
 				t.Fatalf("failure forgotten %+v", u)
@@ -429,6 +431,7 @@ func TestCollectorUpdateFailures(t *testing.T) {
 				t.Fatalf("try again %d %v", code, out)
 			}
 			waitUpdate(t, m, "enroll")
+			nodeSilent(m, colState(m, "esx").NodeID) // the old VM is gone
 			m.register(&RegisterReq{Kind: "collector", Name: name, Version: newBuild}, "192.0.2.99")
 			waitUpdate(t, m, "")
 			if col := colState(m, "esx"); col.ISO == oldISO || len(col.VMs) != 1 || col.State != "ready" {
@@ -669,7 +672,9 @@ func TestCollectorConsoleAddressIsBuiltIntoItsImage(t *testing.T) {
 	}
 	oldISO := colState(m, "esx").ISO
 
-	// It reports in again and says which address was typed on its console.
+	// It reports in again (restarted: silent first) and says which address
+	// was typed on its console.
+	nodeSilent(m, n.ID)
 	n2, err := isoEnrol(t, m, f, oldISO, &RegisterReq{Kind: "collector", Name: name, Version: oldBuild, IPs: []string{"192.0.2.77"},
 		ConsoleNet: &ConsoleNet{IP: "192.0.2.77/24", GW: "192.0.2.1"}}, "192.0.2.77")
 	if err != nil || n2.ID != n.ID {

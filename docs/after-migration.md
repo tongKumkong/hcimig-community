@@ -38,7 +38,7 @@ Every change hcimig makes, also on the source and its platform, with the overrid
 | Disks and data | Its disks | The same content, block for block, up to the moment the final copy read it. Files the adaptation changes (sections 3 and 4) are the only differences. | Yes | Stop the services on the source, or treat them as down, from the start of the final copy until the new VM is up: what the source writes after the final copy has read it does not reach the new VM. |
 | Disk size | As on the source | Rounded up to whole GiB. A larger GPT disk gets its backup header moved to the new end. Partitions and file systems are **not** grown. | Partly | Grow partitions yourself if you want the extra space. |
 | Disk controller | Whatever the source had (VMware PVSCSI/LSI, Hyper-V, physical RAID, ...) | VirtIO disk (HCI "Support VirtIO") when the copied system was found to carry the VirtIO disk driver; emulated IDE otherwise. | Yes | If the VM is on IDE, see sections 3 and 4: it starts slowly (minutes of black screen in the boot loader). |
-| Network card model | Whatever the source had | VirtIO for every card when the copied system was found to carry the VirtIO network driver (Linux: `virtio_net` for every kernel; Windows: `netkvm` installed, or put in from HCI's tools image and installed at the first start); Intel e1000 otherwise (Windows XP / Server 2003, very old Linux). The machine's page and the report say which, and why. | Yes | Nothing. A fixed model for one machine can be set through the API (`nic_model`). |
+| Network card model | Whatever the source had | VirtIO for every card when the copied system was found to carry the VirtIO network driver (Linux: `virtio_net` for every kernel; Windows: `netkvm` installed, or put in from HCI's tools image and installed at the first start); Intel e1000 otherwise (Server 2003, very old Linux); Realtek RTL8139 for a Windows that has a driver for that card and none for the e1000 (Windows XP). The machine's page and the report say which, and why. | Yes | Nothing. A fixed model for one machine can be set through the API (`nic_model`). |
 | Network the card is on | The source's networks | **Every card** of the new VM is connected to the one network chosen in the destination. | Yes | Move cards to other networks in HCI if the source had cards on several networks. |
 | MAC address | The source's | New addresses from HCI. With "Give the new VM the same MAC addresses": the source's addresses. On HCI the new VM has addresses of its own while it copies and gets the source's at cutover, when it is switched to its own disk; on a destination you operate yourself, from the moment you create the VM. | Yes | On HCI: choose "taken off the network" or "shut down" for the source at cutover. By default hcimig does nothing to the source (see "The source machine" below): the new VM then starts beside it with the same MAC addresses, and you must take the source off the network yourself first, or cut over with the new VM left off. On a destination you operate yourself: keep the new VM on a network the source is not on until the source is off. |
 | IP settings | Linux and Windows: what the system's own settings say | Linux: the system's own settings, unchanged, except that old MAC addresses written in them are replaced by the new ones. Windows: the new card is new hardware and starts with DHCP; **fixed IPv4 settings are set again on it at the first start** when it is certain which card they belong to (section 4.4; run on the lab). HCI's own address injection is not used (its fields are sent empty). | Windows: yes, when the card is certain (switchable) | A DHCP system gets an address from DHCP for the new MAC (a reservation by MAC no longer matches unless the MAC was kept). A **Windows** system with a fixed address: read the machine's page. "fixed IP settings: given back" means check the address after the first start; "NOT given back" means type the settings the record lists (section 4.4). |
@@ -50,7 +50,7 @@ Every change hcimig makes, also on the source and its platform, with the overrid
 | CPU | Source's count | Same number of cores, 1 socket. CPU type: the cluster's own setting for new VMs (HCI's "vCPU type", asked from HCI; on the lab `Haswell-noTSX`), unless the destination's parameter `cpu` names another. | Yes | Adjust in HCI if needed. |
 | Memory | Source's size | Same size, but at least 2048 MB (the boot image needs it during the copy). | Yes | A source with less than 2 GB now has 2 GB; lower it in HCI if you wish. |
 | Time and clock | As on the source | The adaptation does not change time zone, NTP or clock settings. | No | Check the time after the first start. |
-| Old platform tools (VMware Tools, open-vm-tools, Hyper-V integration services) | Installed | Still installed. hcimig does not remove them. | No | Windows: the pre-check tells you to uninstall the old platform's tools after the first start on HCI. Linux: remove them if you wish. |
+| Old platform tools (VMware Tools, open-vm-tools, Hyper-V integration services) | Installed | VMware Tools and open-vm-tools are taken out of the new VM (section 5.5; run on the lab): on Linux during the adaptation, on Windows at the first start. Other platforms' tools stay and are named. The source keeps its tools. | Yes, by default (Settings, or `remove_old_tools=off`) | Read the row "Old platform tools" on the machine's page; uninstall yourself what it names as left for you. |
 | HCI guest tools (vmTools) | Not there (unless the source was an HCI VM) | Installed by themselves at the first start when "Install the HCI tools (vmTools) in migrated systems" is on (the default). | Yes (switchable) | If the machine's page says "guest tools: NOT running", install them by hand (section 5). |
 | Licences and activation tied to hardware or MAC | Valid on the source | Not checked by hcimig. The new VM has different hardware (CPU type, disk controller, network card) and, unless kept, other MACs. | No | Check Windows activation and any application licence tied to hardware or MAC. |
 | hcimig agent | On the source, if one was used | Its copy is removed from the new VM during the adaptation; the agent removes itself from the source after cutover (a source left running: once the new VM is started, so that a cutover that waits for a person can still copy again). Both unless "Remove the agent from the source after cutover" is unticked. | Yes | See "Clean up" on the machine's page. |
@@ -109,9 +109,9 @@ with "finished: guest adapted, no warnings" or "finished with N warning(s)".
 | (between `finalize.mount` and `finalize.initramfs`, when the migration made software RAID sets plain disks, section 12) | the system no longer looks for the sets | `ARRAY` lines in `/etc/mdadm.conf` or `/etc/mdadm/mdadm.conf` commented out (`# hcimig: this RAID set is a plain disk on this VM:`); the `mdmonitor.service` links in `/etc/systemd/system/*.wants/` deleted when no set is left; `/dev/mdN` and `/dev/md/NAME` names replaced by `UUID=` (with the next two steps) | the sets are copied as they are |
 | `finalize.initramfs` | makes sure every kernel's ramdisk can find a VirtIO or IDE disk (section 3.2) | `/etc/dracut.conf.d/99-hcimig.conf`, or `/etc/initramfs-tools/modules` and `initramfs.conf`, or `/etc/mkinitcpio.conf`, or `/etc/sysconfig/kernel` (SUSE), and the ramdisks in `/boot` that are rebuilt | no ramdisk tool found (WARN) |
 | `finalize.fstab` | replaces `/dev/sdXN`-style names, `/dev/mdN` names of sets made plain, and `/dev/disk/by-id`, `by-path` names by `UUID=` | `/etc/fstab`, `/etc/crypttab` | option `fix_names=0` |
-| `finalize.grub` | the same replacement in the boot loader's files | `/etc/default/grub`, `/etc/kernel/cmdline`, `/boot/grub/grub.cfg`, `/boot/grub2/grub.cfg`, `menu.lst`, `grub.cfg` and `grub.conf` on the EFI partition, `/boot/loader/entries/*.conf`, `/etc/sysconfig/grub` (`grubenv` is never edited) | option `fix_names=0` |
+| `finalize.grub` | the same replacement in the boot loader's files; an old system whose menu starts a kernel for Xen alone is set to its ordinary kernel. HCI's tools do not install while that Xen kernel is still in the system: remove its package in the new VM and restart | `/etc/default/grub`, `/etc/kernel/cmdline`, `/boot/grub/grub.cfg`, `/boot/grub2/grub.cfg`, `menu.lst`, `grub.cfg` and `grub.conf` on the EFI partition, `/boot/loader/entries/*.conf`, `/etc/sysconfig/grub` (`grubenv` is never edited) | option `fix_names=0` |
 | `finalize.nics` | keeps the interface names (section 3.5) | `/etc/udev/rules.d/70-hcimig-net.rules` (new); `70-persistent-net.rules` and `30-net_persistent_names.rules` emptied; the old MAC replaced by the new one in `ifcfg-*` (also SUSE's `/etc/sysconfig/network/` and `/etc/sysconfig/networking/`), netplan, NetworkManager, `/etc/network/interfaces*`, `/etc/systemd/network/*`. On old systems (section 3.8): the network records in `/etc/sysconfig/hwconf` rewritten for this VM's cards (records of cards it does not have are taken out), the `alias ethN` line in `/etc/modprobe.conf` or `/etc/modules.conf`; `LINKDELAY=30` added to the `ifcfg-*` of DHCP cards where the system's network service knows it (section 3.8, switch `fix_linkdelay=0`); a `70-hcimig-net.rules` of an earlier run deleted where udev is too old | no network card to pin. The naming rule alone is left out when the system has no `/etc/udev/rules.d` or a udev older than 098 |
-| `finalize.tools` (lines `tools state`) | places the HCI tools installer for the first start (section 5) | `/var/lib/hcimig-tools/` (with `report.conf`, 0600, and `report.sh` when the new VM reports to the manager), `/etc/systemd/system/hcimig-vmtools.service` and its link in `multi-user.target.wants`, or two lines in `rc.local` (an `rc.local` with mode 0755 is created when the system has none) | switched off, tools already installed, no tools image, or no way to run it at the first start |
+| `finalize.tools` (lines `tools state`) | places the HCI tools installer for the first start (section 5) | `/var/lib/hcimig-tools/` (with `report.conf`, 0600, and `report.sh`, `hcimig-report` when the new VM reports to the manager), `/etc/systemd/system/hcimig-vmtools.service` and its link in `multi-user.target.wants`, or two lines in `rc.local` (an `rc.local` with mode 0755 is created when the system has none) | switched off, tools already installed, no tools image, or no way to run it at the first start |
 | `finalize.agent-cleanup` | removes the copy of the hcimig agent that came with the disks | the paths the agent reported (`hcimig*` program, its log spool); the agent's start-up entry (`hcimig-agent.service` in the systemd unit folders, the `# hcimig-agent` line in `rc.local`); `log-spool-*` folders, then the folder if empty, in `/tmp/hcimig`, `/var/tmp/hcimig` and `~/.cache/hcimig` of root and of each user in `/etc/passwd` | the job keeps the agent, or no agent was used |
 | `finalize.unmount` | unmounts the system | | |
 | `finalize.uefi` | adds the fallback loader `EFI/BOOT/BOOTX64.EFI` (a copy of `shimx64.efi` with the other files of its vendor folder, or of `grubx64.efi` with its `grub.cfg`) | the EFI system partition | BIOS system (no EFI partition), the loader is already there, or option `fix_uefi=0` |
@@ -215,17 +215,21 @@ meets at its first start, not of the card it copies with (e1000, `8086:100e`, wh
 ### 3.6 What else changes on Linux
 
 Nothing. The adaptation does not touch the host name, `/etc/hosts`, `/etc/machine-id`, SSH host keys,
-users, services, the time settings, cloud-init, or application configuration. It does not remove
-open-vm-tools or Hyper-V daemons.
+users, services, the time settings, cloud-init, or application configuration. The one piece of
+software it removes is the old platform's tools (open-vm-tools, VMware Tools; section 5.5), unless that
+is switched off; Hyper-V daemons that came with the distribution stay.
 
 ### 3.7 Which Linux systems
 
 | | State |
 |---|---|
 | Ubuntu 22.04 on LVM, BIOS, systemd, update-initramfs | **run** on the lab: from VMware (through the collector) and from HCI; ramdisk kept; started to the login prompt |
+| Ubuntu 16.04, 18.04, 20.04, 22.04 and 26.04 with the agent | **run** on the lab: started on HCI from a VirtIO disk with a VirtIO network card, services running, HCI tools installed by themselves |
 | Debian 12, BIOS and UEFI | **run** on the lab |
+| Red Hat Enterprise Linux 9.4 (SELinux enforcing) and Oracle Linux 9.4 (UEFI, UEK) with the agent | **run** on the lab |
 | dracut: Rocky Linux 9.6 (UEFI, LVM, SELinux enforcing), AlmaLinux 9.9, Fedora 45 and openSUSE Leap 16.0 on Btrfs (cold copies, BIOS and UEFI) | **run** on the lab |
-| Other dracut systems (RHEL itself, Oracle Linux, SUSE 12 to 15), mkinitcpio (Arch), mkinitfs (Alpine), SUSE mkinitrd | built, tested with stand-ins only |
+| dracut on SUSE: SUSE Linux Enterprise 12, 15 and 16.1 on Btrfs (agent, BIOS) | **run** on the lab |
+| mkinitcpio (Arch), mkinitfs (Alpine), SUSE mkinitrd | built, tested with stand-ins only |
 | Systems without systemd (CentOS/RHEL 6, SLES 11, Ubuntu 14.04): HCI tools through `rc.local` | CentOS 6.6 **run** on the lab (agent in the guest): copied, cut over, started from a VirtIO disk, tools installed through `rc.local`. See section 3.8 for its first start after the tools |
 | CentOS 3.9, 4.8 and 5.4 (machine started from the boot ISO) | **run** on the lab: each started on the new VM and answered on the network without help (section 3.8). CentOS, not RHEL itself |
 | UEFI on HCI | **run** on the lab (Debian 12, Rocky Linux 9.6; the VM stays UEFI through the cutover) |
@@ -238,8 +242,8 @@ switched off: *Add a machine → Powered-off machine*, started from the boot ISO
 processor and about 1.1 GB of memory, whatever the system on the disks is (give a smaller VM 2 GB and a
 64-bit processor type for the migration, and set the new VM's memory on the set-up form). The
 install command says so itself on such a kernel, before it downloads anything. On RHEL/CentOS 6 before
-6.7 the system's `curl` cannot speak TLS 1.2; the command then fetches the program with `wget`, and the
-SHA-256 check decides as before whether it is run.
+6.7 the system's `curl` cannot speak TLS 1.2; the command then fetches the program with `wget`, or over
+plain HTTP where that cannot either, and the SHA-256 check decides as before whether it is run.
 
 What the adaptation does differently there, each from a run on the lab and from the system's own source
 code. **With these changes CentOS 3.9, 4.8 and 5.4 each started on the new VM on the lab and answered on
@@ -296,13 +300,13 @@ section 5.2 runs on every volume).
 | `finalize.registry` (line `registry virtio`) | gives Windows the VirtIO disk driver (section 4.2) | `System32\drivers\viostor.sys` (overwritten when the file is there without its service), `%SystemRoot%\Drivers\hcimig-virtio\`, the `viostor` service, the driver database (Windows 8 and later) or the critical device database (older), `DevicePath` in `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion` |
 | `finalize.tools` (line `tools state`) | places the HCI tools installer (section 5) | `%SystemRoot%\Temp\hcimig-vmtools\` |
 | `finalize.network` | reads the fixed IPv4 settings and, when the card is certain, places a script that sets them again at the first start (section 4.4) | `%SystemRoot%\Temp\hcimig-firstboot\hcimig-net.cmd` |
-| (part of `finalize.registry`) | one one-time service for the first start (section 5.2), placed when any of its jobs is needed: the network driver `netkvm`, the fixed network settings, quieting devices that have no driver, deleting unread shadow-copy stores, putting back the new-disk policy, the tools | `%SystemRoot%\Temp\hcimig-firstboot\` (`hcimig-run.cmd`, and as needed `hcimig-net.cmd`, `hcimig-hw.cmd`, `hcimig-vss.cmd`, `hcimig-disks.cmd`, `hcimig-report.ps1` with `report.conf` when the new VM reports to the manager), the service `hcimig-vmtools` (own process, automatic start, LocalSystem). Logs left in `%SystemRoot%\Temp`: `hcimig-net.log`, `hcimig-hw.log`, `hcimig-vss.log`, `hcimig-disks.log`, `hcimig-vmtools.log` |
+| (part of `finalize.registry`) | one one-time service for the first start (section 5.2), placed when any of its jobs is needed: the network driver `netkvm`, the fixed network settings, quieting devices that have no driver, deleting unread shadow-copy stores, putting back the new-disk policy, the tools | `%SystemRoot%\Temp\hcimig-firstboot\` (`hcimig-run.cmd`, and as needed `hcimig-net.cmd`, `hcimig-hw.cmd`, `hcimig-vss.cmd`, `hcimig-disks.cmd`, `hcimig-report.ps1`, `hcimig-report.exe` with `report.conf` when the new VM reports to the manager), the service `hcimig-vmtools` (own process, automatic start, LocalSystem). Logs left in `%SystemRoot%\Temp`: `hcimig-net.log`, `hcimig-hw.log`, `hcimig-vss.log`, `hcimig-disks.log`, `hcimig-vmtools.log` |
 | (part of `finalize.registry`) | new-disk policy "online" for the first start, so the data disks come up (put back at the first start, section 5.2; switch `fix_disks_online`) | `HKLM\SYSTEM\<control set>\Services\partmgr\Parameters\SanPolicy` = 1 |
 | (part of `finalize.registry`, Windows before Vista) | disables the platform's USB pointer device (section 4.3; switch `usb_pointer_off=0`) | `HKLM\SYSTEM\<control set>\Enum\USB\Vid_0627&Pid_0001\...\ConfigFlags` (bit 1 added, or `0x41` for a new entry) |
 | `finalize.agent-cleanup` | removes the copy of the hcimig agent | on the system volume only: the paths the agent reported; the agent's scheduled task `hcimig-agent` (`System32\Tasks\hcimig-agent` and its `TaskCache` keys in the SOFTWARE hive); `log-spool-*` folders, then the folder if empty, in `AppData\Local\hcimig` and `AppData\Local\Temp\hcimig` of every profile and of the system account, and in `Windows\Temp\hcimig` |
 | `finalize.unmount` | unmounts and waits until the `ntfs-3g` process has written everything | |
 | `finalize.uefi` | UEFI: copies `EFI\Microsoft\Boot\bootmgfw.efi` to `EFI\BOOT\BOOTX64.EFI` if that is missing | EFI system partition |
-| `finalize.registry` (Windows before Vista, switch `trust_platform_drivers`) | adds the three certificates of the tools image's drivers (section 4.2) | `HKLM\SOFTWARE\Microsoft\SystemCertificates\{ROOT,CA,TrustedPublisher}\Certificates\<sha1>` |
+| `finalize.registry` (Windows before 10 / Server 2016, switch `trust_platform_drivers`) | adds the certificates of the tools image's drivers (section 4.2) | `HKLM\SOFTWARE\Microsoft\SystemCertificates\{ROOT,CA,TrustedPublisher}\Certificates\<sha1>` |
 
 Before the registry is changed, the SYSTEM hive is copied to
 `Windows\System32\config\SYSTEM.hcimig-bak`. If the change fails, the original is put back. The copy is
@@ -338,6 +342,10 @@ driver. There are three cases:
    and then refuses them ("blocked (server install)" in its `setupapi.log`). Switch:
    `trust_platform_drivers`. Only a device for which the image has no driver for that Windows is marked
    "do not ask again" (on Server 2003: QEMU's configuration device).
+   Windows Vista to 8.1 and Server 2008 to 2012 R2 get the same certificates and one more root, which the
+   time stamps on their drivers lead to. Without them such a Windows refuses the network driver at its
+   first start, and the new VM has no network until the platform's tools are installed. Certificates the
+   Windows has already are not touched.
 3. **Neither**: the system stays on IDE. The record says why ("no VirtIO disk driver in this Windows and
    no tools image in a CD drive of this VM", or "the tools image has no VirtIO disk driver for this
    Windows").
@@ -374,22 +382,31 @@ them only when it can drive them (step `finalize.registry`, line `registry virti
    form by Windows version, as for the serial-port driver in section 5) **before** it gives back the fixed
    network settings (section 4.4), which wait for the card. Its lines are in
    `%SystemRoot%\Temp\hcimig-net.log`. `RESULT virtio_net=yes (... staged)`.
-3. **Otherwise** (Windows XP / Server 2003: no `pnputil`, and the platform's drivers are not installed
-   unattended there; no tools image; no package for this version): `RESULT virtio_net=no (<why>; the
-   network cards stay e1000)`, and the cutover gives the cards e1000, which Windows has a driver for.
+3. **Otherwise** (Windows XP / Server 2003: Windows of that age installs a network driver by itself only
+   with Microsoft's own signature, which the platform's driver does not have. Seen on Server 2003 R2 SP2 in
+   the lab, with the certificates added: the balloon and serial drivers went in, the network driver was
+   blocked, and the VM had no network; no tools image; no package for this version): `RESULT virtio_net=no (<why>; the
+   network cards become e1000)`, and the cutover gives the cards e1000, which Windows has a driver for. Windows XP has none:
+   it knows the RTL8139, and gets that card (`RESULT nic_model=rtl8139`). A VirtIO card works in XP too, but only after a
+   person allows its driver: shut the VM down, change the card's model to VirtIO on HCI, start it, and in the Found New
+   Hardware wizard choose "No, not this time", "Install automatically" and "Continue Anyway" (the driver is already in the
+   system; run on the lab, 2026-12-15). Windows asks because the driver has Sangfor's signature and not Microsoft's.
 
-Case 2 is built and tested with stand-in registry hives only: that Windows takes `netkvm` this way at its
-first start, unattended, is still to be proven on the lab (Windows Server 2008 R2 to 2025).
+Case 2 **ran** on the lab with Windows 7 SP1: the network driver was installed at the first start, unattended,
+and the VM came up with its network. Windows Server 2012 R2 (a disk image file), 2022 and 2025 and Windows 10
+also came up with VirtIO cards. Windows Server 2008 R2 SP1 and Server 2008 SP2 also came up with VirtIO disks and cards (2026-12-15); Server 2012 is tested with stand-in registry hives only.
 
 ### 4.3 Which Windows systems
 
 | | State |
 |---|---|
 | Windows Server 2016 / 2022 read from VMware (vCenter 6.7) without an agent, BIOS | **run** on the lab: started on HCI from IDE, and from VirtIO with the driver from `Win10/amd64`; HCI tools came up by themselves |
-| Windows Server 2019 (UEFI), Windows Server 2022 and Windows 7 SP1 with the agent | **run** on the lab, started on HCI from a VirtIO disk |
+| Windows Server 2016, 2019 (UEFI), 2022 and 2025, Windows 7 SP1, Windows 10 22H2 (UEFI) and Windows 11 24H2 (UEFI, TPM 2.0) with the agent | **run** on the lab, started on HCI from a VirtIO disk |
 | Windows Server 2022, generation 1 and 2 (UEFI), read from Hyper-V; Windows Server 2022 from Nutanix | **run** on the lab (Nutanix: at one site) |
 | Windows Server 2003 R2 SP2, 32-bit (a disk image file) | **run** on the lab: see below |
-| Windows Server 2008 R2, 2012, 2012 R2, desktop Windows other than 7, 64-bit 2003, Windows XP | built, tested with stand-in registry hives only |
+| Windows Server 2012 R2 (a disk image file of Microsoft's evaluation) | **run** on the lab: started on HCI from a VirtIO disk with a VirtIO network card, HCI tools installed; it stops at Windows' own first-start setup, as such an image does. The agent inside it: not run |
+| Windows Server 2008 R2 SP1, Windows Server 2008 SP2 (64-bit) | **run** on the lab |
+| Windows Server 2012, Windows 8 / 8.1, 64-bit 2003, Windows XP | built, tested with stand-in registry hives only |
 
 **Windows Server 2003 on HCI** (run on the lab with Microsoft's evaluation image, sent as an image file):
 
@@ -438,11 +455,18 @@ settings, **never by guessing**:
 | The new VM has one card and the system has one fixed configuration (the same settings on an old adapter and its successor count as one) | that configuration goes to the card |
 | Anything else: several cards without addresses per card (VMware, Hyper-V, Nutanix, a machine started from the boot image, whose reported addresses are the image's own), one card and several different configurations, settings only on a team or virtual switch, no card | **nothing is changed**. The record has one WARN line per configuration: "network: NOT given back, type it on the console after the first start: "Ethernet0": address ..., gateway ..., DNS ..." |
 
+**On a subnet of an SCP tenant** the new network decides: with an address chosen for the card
+(`--network vpc:sub-1=198.51.100.50`), that address is set, with the subnet's mask and gateway and the
+source's DNS servers and other settings. With none chosen, the source's address is given back when it is in
+the subnet; otherwise the card keeps DHCP and the record names what was not set. Further addresses of the
+same card are named, not set, when a new address is chosen.
+
 **At the first start** the one-time service (section 5.2) first runs `hcimig-net.cmd`, before the tools
 install. For each card it:
 
 1. finds the adapter by its new MAC address with `getmac /v /fo csv /nh`, waiting up to 10 minutes (every
-   10 s) for Windows to install the card's driver;
+   10 s) for Windows to install the card's driver; a card that was not there by then is looked for once
+   more after the platform's tools are installed;
 2. leaves the adapter alone if it already has the first address (`netsh interface ipv4 show addresses`);
 3. otherwise sets the settings with `netsh interface ipv4`: `set address ... source=static address= mask=
    gateway=` for the first address and gateway, `add address` for each further address, `add route
@@ -501,7 +525,7 @@ old adapter still holds it. Not looked at: an MTU set by hand (a per-interface v
 store) and IPv6 routes.
 
 **What the record and the page show**: the line `RESULT network=scheduled (Ethernet0: 192.0.2.10/24 gw
-192.0.2.1 dns 192.0.2.53)`, `RESULT network=dhcp (nothing to restore)`, `RESULT network=not-restored
+192.0.2.1 dns 192.0.2.53)`, `RESULT network=dhcp (nothing to restore)`, `RESULT network=platform (...)` (the new VM's network gives it the address and the source's does not fit there), `RESULT network=not-restored
 (<why>)` or `RESULT network=off (switched off in Settings)` (or `(switched off for this machine)`, or, in a test VM, `(a test VM is not given the source's addresses)`). The machine's page adds "fixed IP settings:
 given back by themselves at the first start (...)" or "fixed IP settings NOT given back (...): type them
 on the console", and the Activity log has "TYPE THE FIXED IP SETTINGS BY HAND" in the second case.
@@ -527,7 +551,8 @@ it off for itself with the parameter `guest_tools=off`.)
 |---|---|---|
 | At the start of Cut over | the manager loads HCI's tools image into the new VM (`tools.load`) | the tools image is not loaded |
 | Placed in the system | `/var/lib/hcimig-tools/` (`install.sh`, `VMOptimizationToolsLinux.tar.gz`, the busybox files, `sangfor-uos-ca-certificates.deb` when the image has it, `VMOptimizationTools.deb` when the system has dpkg, `run-once.sh`), and either the unit `/etc/systemd/system/hcimig-vmtools.service` (enabled), or, without systemd, two marked lines in `/etc/rc.d/rc.local`, `/etc/rc.local` or `/etc/init.d/after.local` | nothing; the record says "guest tools: not asked for (switched off in Settings)" |
-| Not placed when | the tools are already installed (`SangforVMSTool` service exists), no tools image with a Linux installer, no systemd and an `rc.local` that is not executable, no systemd and no known `rc.local`, or none of the system's kernels has the VirtIO serial driver the tools talk through (`virtio_console`: missing in RHEL/CentOS 3, 4 and early 5) | |
+| Tools that are there already (the source ran on HCI) | stay as they are: the installer skips, and the step then tells HCI that the new VM has them, with the tools' own program (`/usr/local/VMOptimizationTools/<x64, x86 or aarch64>/vtp-sangfor-vmstools-install InstallSuccess`). Without that HCI shows them as not installed although they run | |
+| Not placed when | no tools image with a Linux installer, no systemd and an `rc.local` that is not executable (SUSE 11 and before use `/etc/init.d/after.local`, which they run whatever its mode), no systemd and no known `rc.local`, or none of the system's kernels has the VirtIO serial driver the tools talk through (`virtio_console`: missing in RHEL/CentOS 3, 4 and early 5) | |
 | At the first start | after `multi-user.target`, `run-once.sh` runs `install.sh -scmtinstall` without a terminal, beside the start of the system (which does not wait for it) and with no time limit: how long it takes depends on the system. When the installer has ended well, the unit (or the `rc.local` lines) and the copies are removed. When it has not (it failed, or the system was switched off in the middle), it is tried again at the next start, three starts at most; after that the copies stay for a run by hand | nothing |
 | Removes itself | the unit (or the `rc.local` lines) and `/var/lib/hcimig-tools` are deleted when the installer has ended with status 0, or after the third start that tried; after a failure the copies stay so you can run `./install.sh` there by hand | |
 | Its own log | `/var/log/hcimig-vmtools.log` | |
@@ -543,6 +568,8 @@ it off for itself with the parameter `guest_tools=off`.)
 | Placed in the system | `%SystemRoot%\Temp\hcimig-vmtools\` (the whole tools image except the Linux packages), the script `%SystemRoot%\Temp\hcimig-firstboot\hcimig-run.cmd`, and the service `hcimig-vmtools` ("hcimig: first start after the migration (network settings, platform guest tools), once": automatic start, LocalSystem account, no sign-in needed) | no tools copy; the record says "guest tools: not asked for (switched off in Settings)". The script and the service are still placed when fixed IP settings are to be given back (section 4.4), with the network part only |
 | Not placed when | no tools image with `VMOptimizationTools.exe`, or Windows older than Vista / Server 2008 (XP, Server 2003): there the installer asks for a restart in the middle and cannot be watched (no PowerShell to report with), so the record says "not scheduled: Windows older than Vista / Server 2008; install the platform's tools by hand". On the lab's Server 2003 the unattended install failed five times, and run by hand the installer froze the console's keyboard and mouse until Windows was restarted from the platform: install the tools there in a maintenance window. There is no "already installed" check on Windows: Sangfor's service `sftoolservice` is also left by an install that did not work (seen on the lab), so it is only noted in the record | |
 | At the first start | first the fixed network settings, if any (section 4.4); then, when the agent left stores of the source's shadow copies unread, those files are deleted once Windows lists no shadow copy (they hold zeros; log `%SystemRoot%\Temp\hcimig-vss.log`; switch `drop_dead_shadow_storage`; docs/changes.md); then, on a VM with more than one disk whose Windows had another new-disk policy (SAN policy) than "online", that policy, which was "online" for this first start so that the data disks came up by themselves, is put back to what the source had (log `%SystemRoot%\Temp\hcimig-disks.log` with the list of disks; switch `fix_disks_online`; docs/changes.md); then the script waits 60 s for Windows to finish starting, installs the driver of HCI's communication device (`pnputil` with `%SystemRoot%\Drivers\hcimig-virtio\vioserial\vioser.inf`; the form of the command follows the Windows version, and when Windows does not take the driver here, as seen on Windows 7, the installer brings its own), then runs `VMOptimizationTools.exe /quiet`. When the installer leaves `%SystemRoot%\Temp\VMOptimizationToolsInstallResult` (its sign of failure), it waits 60 s and tries again, at most 5 times. If Windows restarts before the installer started, the next start repeats this (at most 5 starts); that includes a wait Windows cut short when it went down for its own restart for the new disk device (the wait ends with an error, a second way to wait fails too, and the log says "the wait before the installer was cut short"). If Windows restarted while the installer ran, it is not started again | nothing |
+| Windows Vista / Server 2008 only | Windows is given the copied disk, network and memory drivers (`pnputil -i -a`) right before the installer: run by itself it fails there with "Failed to install FastIO disk driver" (a 32-bit program whose copy of the driver the 64-bit Windows does not find). Seen on Server 2008 SP2 on the lab, 2026-12-15; with the drivers there first, it installs. Windows needs **one restart** afterwards before its memory and serial-port devices (and so the tools' service) work, and Sangfor's installer may only end at that restart (seen once in two runs; hcimig then records "installed"). The machine's page says so | |
+| Windows Vista | HCI's installer (6.12) does not finish there: five tries on the lab, each ended within seconds without a reason, and its own list of systems does not name Vista. The VM runs without the tools on VirtIO disk and network; the machine's page says that the install failed | |
 | Windows may restart itself once | not ordered by hcimig: seconds into its first start on HCI, Windows Server 2016 and newer finish their own device set-up for the new hardware, and when the controller of the boot disk cannot take its driver while the disk is in use, Windows restarts (System log: event 1074 from `winlogon.exe`, reason "Operating System: Upgrade (Planned)"; `%SystemRoot%\INF\setupapi.dev.log`: section "Sysprep Respecialize", "Devices need reboot"). Seen on the lab on Windows Server 2022, 16 s after the start. The first-start steps count on it: a network setting that Windows refused because it was shutting down is set at the next start (mark `hcimig-net-setN.ok` only when every call went through), and the tools installer waits until Windows has finished starting | **the same** |
 | Removes itself | the service is disabled and deleted at every ending, and last the script's folder `%SystemRoot%\Temp\hcimig-firstboot`. Windows' System log gets one Error 7009 from the Service Control Manager for `hcimig-vmtools` for each start the service saw ("A timeout was reached ... while waiting for the ... service to connect"): the service is a script, which does its work and does not answer Windows as a service program does. Usually there are two, because Windows restarts itself once for the new disk device right after the first start (System event 1074, "Operating System: Upgrade (Planned)"); the first-start logs then have their first lines twice. It is expected (seen on the lab, Windows Server 2022). After `RESULT installed` the copy `%SystemRoot%\Temp\hcimig-vmtools` (about the size of the tools image) is deleted too, unless a Windows `Run`/`RunOnce` entry points into it; after a failure it **stays**, for a run by hand | |
 | Its own log | `%SystemRoot%\Temp\hcimig-vmtools.log`, ending with a line `RESULT installed`, `RESULT failed after N attempts`, `RESULT unknown: Windows restarted while the installer ran` or `RESULT not installed: Windows ended five times ...` | |
@@ -576,11 +603,43 @@ it off for itself with the parameter `guest_tools=off`.)
    you can also run `cd /var/lib/hcimig-tools; ./install.sh`.
 3. With the tools running, HCI offers "Support VirtIO" for a Windows VM that is still on IDE.
 
+### 5.5 The old platform's tools (VMware Tools, open-vm-tools): taken out of the new VM
+
+Run on the lab: `open-vm-tools` removed on Red Hat Enterprise Linux 9.4 and Ubuntu 20.04, 22.04 and 26.04,
+VMware Tools (tar install) on CentOS 7, VMware Tools 11.1.1 on Windows Server 2016 and Windows 7. The switch is in **Settings**:
+"Remove the old platform's tools after migration", on by default; a job turns it off for itself with
+`remove_old_tools=off`. Nothing is ever removed on the source: only in the copy, so a source that is
+started again still has its tools. What exactly is changed is listed in
+[changes.md](changes.md) (4.2 `finalize.oldtools` and 4.3a).
+
+| System | What happens | When |
+|---|---|---|
+| Linux with VMware's packages (`open-vm-tools`, `vmware-tools-*`, `VMwareTools`) or Microsoft's Linux Integration Services packages | removed with the system's own `rpm` / `dpkg`, after a trial showed that no other installed package needs them. When one does, they stay and the record says which | at the cutover, during the adaptation |
+| Linux with VMware Tools installed from the tar file | removed by its own `vmware-uninstall-tools.pl` | at the cutover, during the adaptation |
+| Windows Vista / Server 2008 and later with VMware Tools | its services are set to disabled during the adaptation; at the first start, after the fixed IP settings and the HCI tools, VMware's own uninstaller removes it. hcimig first takes out of the cached installer the steps that ask the VMware host (without that the uninstall fails on some Windows versions outside VMware) and keeps a copy of the file. **Windows is not restarted**; where the uninstaller wants a restart the page says "complete at the next Windows restart" | first start of the new VM |
+| Windows XP / Server 2003 with VMware Tools | its services are set to disabled; uninstall it yourself | - |
+| Nutanix Guest Tools, Xen tools, VirtualBox additions, Parallels Tools | named on the machine's page and in the report for you to uninstall. Keep "Nutanix VirtIO" and "Nutanix VM Mobility": a Windows may not start without their drivers | - |
+| Hyper-V integration components in Windows; distribution packages such as hyperv-daemons | part of the system, harmless off their platform: left alone | - |
+
+The uninstall never removes tools that a disk controller or network card of the new machine is working
+with, and it keeps the tools of a system that (still) runs on VMware.
+
+Where to see the result: the machine's page, row **Old platform tools** (Removed, Uninstalls at first
+start, Uninstall failed, Uninstall by hand, Left installed, No report); the migration report (a line in
+"things to do" only when something is left for you); in the new VM `%SystemRoot%\Temp\hcimig-oldtools.log`.
+A new VM that cannot reach the manager still uninstalls; the page then says "No report. Check in the VM"
+after 30 minutes.
+
+When the page says "Uninstall failed": the tools' services stay disabled, so nothing of them runs.
+Uninstall VMware Tools from Programs and Features; if Windows' own uninstall also fails, the log above
+and `%SystemRoot%\hcimig-oldtools\msiexec-uninstall.log` say where it stopped.
+
 ## 6. What hcimig does not do
 
 So that nobody assumes it:
 
-- It does not uninstall VMware Tools, open-vm-tools, Hyper-V integration services or any other software.
+- It does not uninstall any software, with one exception: the old platform's tools in the new VM (VMware
+  Tools, open-vm-tools; section 5.5). Hyper-V integration services and every other program stay.
 - It does not change IP addresses, gateways, DNS servers or host names. On Linux it only replaces an old
   MAC address written in network files. On Windows it only sets the system's own fixed settings
   again on the new card, when that card is certain (section 4.4): IPv4, and from Vista / Server 2008 on
@@ -617,7 +676,7 @@ So that nobody assumes it:
 | Hyper-V host | `hcimig.exe` host agent, its startup task `hcimig-hyperv-host`, its identity file `hyperv-host.json` and its log spools | **Remove** on the host under Add a machine › Hyper-V VM; without the manager, `hyperv-host --uninstall` on the host (`docs/changes.md`) |
 | Nutanix VM | a snapshot and a temporary volume group per copy (read over iSCSI), or temporary disk images when iSCSI cannot be reached | removed after each copy |
 | Running VM on Sangfor SCP (run on SCP 6.12.0 only) | a temporary snapshot per copy; while a copy runs the VM shows as "Backing up"; changed-block tracking switched on in the VM | snapshot and lock removed after each copy; tracking stays on (switch it off in SCP if nothing else uses it) |
-| Source VM on HCI (untested) | the hcimig image in its CD drive, CD first in its boot order, powered on | put back when the migration is finished or deleted: powered off (only if hcimig started it), CD drive and boot order as before. The image file stays on the datastore |
+| Source VM on HCI (run on HCI 6.12 only) | the hcimig image in its CD drive, CD first in its boot order, 2048 MB of memory if it has less than 1536 MB, powered on | put back when the migration is finished or deleted: powered off (only if hcimig started it), CD drive, boot order and memory as before. The image file stays on the datastore |
 | Physical machine started from the boot image | nothing installed; it runs the image from memory | shut it down, or choose "Shut it down" under "The source machine at cutover" |
 | HCI destination datastore | the hcimig boot image file | stays (new VMs start from it) |
 
@@ -755,7 +814,9 @@ application: the list below is still yours.
 5. DHCP reservations, firewall rules and switch port security that use the old MAC: update them (unless
    the MAC was kept).
 6. HCI tools: the page says "guest tools: running". If it says "NOT running", follow section 5.4.
-7. Windows: uninstall VMware Tools (or the old platform's tools). Check activation. Check that no disk
+7. Windows: read the row "Old platform tools" on the machine's page (section 5.5): VMware Tools is
+   uninstalled by hcimig at the first start; uninstall yourself what the row names as left for you.
+   Check activation. Check that no disk
    check is asked for; if it is, let it run and note it. Windows may show "You must restart your
    computer to apply these changes" to whoever signs in first (seen on Windows 7: the new hardware's
    drivers were installed); restart when it suits. Restore points and "previous versions" of the source
@@ -770,7 +831,8 @@ application: the list below is still yours.
    `reg query "HKLM\SYSTEM\CurrentControlSet\Services\VSS\Providers" /s` and the same on the source.
    If it belongs to the old platform's tools, uninstalling them (as above) removes it; if not, ask
    the vendor whose name the provider's key carries before deleting it.
-8. Linux: optionally remove open-vm-tools or Hyper-V daemons.
+8. Linux: open-vm-tools is removed by hcimig (section 5.5; the row "Old platform tools" says so).
+   Optionally remove Hyper-V daemons.
 9. Applications: start and test them; check licences tied to hardware or MAC; check the time and NTP.
 10. Disk space: grow partitions if the new disk is larger and you need it.
 11. Clean up: on the machine's page, "Clean up" shows the agent removed from the source and its copy
@@ -790,28 +852,32 @@ Hyper-V host on Windows Server 2022, Sangfor HCI 6.12, SCP 6.12).
 
 **Run on real systems**
 
-- Linux: Ubuntu 22.04, Debian 12 (BIOS and UEFI), Rocky Linux 9.6 (UEFI, LVM, SELinux enforcing),
+- Linux: Ubuntu 16.04 to 26.04 (LTS releases), Red Hat Enterprise Linux 9.4, Oracle Linux 9.4, Debian 12 (BIOS and UEFI), Rocky Linux 9.6 (UEFI, LVM, SELinux enforcing),
   AlmaLinux 9.9, Fedora 45 and openSUSE Leap 16.0 on Btrfs, CentOS 6.6 (no systemd, md RAID), CentOS
   3.9, 4.8 and 5.4: copied, adapted and started on HCI; the ramdisk kept when it already carried the
   drivers; network names kept; HCI tools installed by themselves (systemd and `rc.local`).
-- Windows: Server 2016/2022 from VMware, Server 2019 (UEFI), Server 2022 and Windows 7 SP1 with the agent,
-  Server 2022 from Hyper-V (generation 1 and 2) and from Nutanix, Server 2003 R2 as an image file:
+- Windows: Server 2016/2022 from VMware, Server 2016, 2019 (UEFI), 2022 and 2025, Windows 7 SP1, 10 and 11 with the agent,
+  Server 2022 from Hyper-V (generation 1 and 2) and from Nutanix, Server 2003 R2 and 2012 R2 as image files:
   started from a VirtIO disk (the driver put in from HCI's tools image); HCI tools installed by
   themselves; fixed IP settings, IPv6 DNS, WINS and the DNS suffix given back at the first start.
+- Windows 8 and 8.1 with the agent, Windows XP SP3 and Vista SP2 switched off (Vista: HCI's tools did not install by
+  themselves), Server 2008 R2 with the agent; SUSE Linux Enterprise 11 to 16.1; a switched-off HCI VM as the source.
 - UEFI VMs on HCI (they stay UEFI through the cutover); the source's MAC addresses kept (a Linux VM);
   disks over three on a VirtIO disk; a virtual TPM 2.0 on the new VM when the machine's setting asks.
 - Domain controller and SQL Server (Windows Server 2022, SQL Server Express) as an agent source and read
   through Hyper-V; BitLocker (section 11); md RAID and Windows dynamic disks made plain disks (section 12).
+- The old platform's tools taken out (section 5.5): open-vm-tools on Red Hat Enterprise Linux 9.4 and Ubuntu 20.04,
+  22.04 and 26.04 (kept on Ubuntu 16.04 and 18.04, whose server package needs it), VMware Tools on CentOS 7 (tar
+  install), and VMware Tools 11.1.1 on Windows Server 2016 and Windows 7 at the first start.
 - HCI accepts VirtIO for a Windows guest type through its API, without vmTools in the guest.
 
 **Built, tested locally, not yet proven**
 
-- Linux families not named above (RHEL itself, Oracle Linux, SUSE 12 to 15, Arch, Alpine); several
+- Linux families not named above (SUSE 10 and older, Arch, Alpine); several
   network cards with `ifcfg`, NetworkManager, ifupdown or networkd; `by-id`/`by-path` names.
-- Windows Server 2008 R2, 2012 and 2012 R2, Windows XP; the tools on them.
+- Windows Server 2012; the agent inside Server 2012 R2.
 - `netkvm` put in from the tools image and installed at the first start, on its own (section 4.2).
 - The "NOT running" report after 20 minutes (never seen yet).
-- The HCI-as-a-source route (a powered-off VM, HCI only).
 - Whether HCI's tools CD is still attached to the new VM after cutover.
 - A new VM given a TPM because the source has one (the read of the source's TPM has run on Hyper-V only).
 - Exchange, cluster nodes and Linux databases (section 13): found from made-up registry hives and file

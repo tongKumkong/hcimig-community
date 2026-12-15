@@ -47,6 +47,7 @@ func TestNICModelAtCutover(t *testing.T) {
 		{"driver found", yes, nil, "virtio", "driver", true, true},
 		{"no driver", no, nil, "e1000", "no-driver", true, false},
 		{"older image: no line", "[finalize] RESULT virtio=yes", nil, "e1000", "no-driver", true, false},
+		{"an old Windows that knows only the RTL8139", no + "\n[finalize] RESULT nic_model=rtl8139 (x)", nil, "rtl8139", "own-driver", true, false},
 		{"job asks for e1000", yes, map[string]string{"nic_model": "e1000"}, "e1000", "job", true, true},
 		{"job asks for virtio", no, map[string]string{"nic_model": "virtio"}, "virtio", "job", true, false},
 		{"disk kept on IDE: the cards still follow the driver", yes, map[string]string{"virtio": "off"}, "virtio", "driver", false, true},
@@ -167,7 +168,7 @@ func TestNICModelInTheReport(t *testing.T) {
 	m.mu.Lock()
 	j := m.Jobs["j1"]
 	j.NICAfter, j.NICWhy = "e1000", "no-driver"
-	j.Passes[2].Finalize += "[finalize] RESULT virtio_net=no (Windows older than Vista / Server 2008 (build 3790): hcimig does not install network drivers there; the network cards stay e1000)\n"
+	j.Passes[2].Finalize += "[finalize] RESULT virtio_net=no (Windows older than Vista / Server 2008 (build 3790): it installs a network driver by itself only with Microsoft's own signature, which the platform's driver does not have; the network cards stay e1000)\n"
 	ms := m.reportData("")
 	m.mu.Unlock()
 	if ms[0].NIC != "e1000" || ms[1].NIC != "" {

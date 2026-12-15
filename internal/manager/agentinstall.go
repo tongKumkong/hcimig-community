@@ -89,7 +89,7 @@ func (m *Manager) hNodeInstall(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n := m.Nodes[id]
-	if n == nil || !eq(secret, n.Secret) {
+	if n == nil || !m.secretOK(n, secret) {
 		fail(w, http.StatusUnauthorized, errors.New("unknown node: enroll again"))
 		return
 	}

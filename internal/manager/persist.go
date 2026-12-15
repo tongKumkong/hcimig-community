@@ -228,7 +228,7 @@ func (m *Manager) durable(j *Job) {
 // only once the state that ordered them is on disk.
 func lasting(c Command) bool {
 	switch c.Cmd {
-	case "shutdown-source", "uninstall", "poweroff", "drop":
+	case "shutdown-source", "uninstall", "poweroff", "drop", CmdRekey:
 		return true
 	case "sync":
 		return c.Final

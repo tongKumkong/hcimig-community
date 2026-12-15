@@ -9,6 +9,8 @@
 package planlist
 
 import (
+	"archive/zip"
+	"bufio"
 	"bytes"
 	"encoding/csv"
 	"errors"
@@ -32,15 +34,51 @@ const (
 	KindXLSX        = "xlsx"         // a workbook with hcimig's own column names
 )
 
-// Limits of one list.
+// Limits of one list. A list is read as a stream, row by row: what a zip
+// unpacks to bounds the work, and the memory a list takes is bounded by
+// maxRowBytes for the row being read and MaxKept for what is kept of all
+// rows.
 type Limits struct {
 	MaxBytes    int64 // the file itself
-	MaxUnpacked int64 // what a zip may unpack to
+	MaxUnpacked int64 // what a zip may unpack to (each time a part is read)
 	MaxRows     int   // machines
+	// MaxKept: the text kept of the list's rows, each row and each machine
+	// of the other sheets counted with 64 bytes more (0: the default).
+	MaxKept int64
 }
 
-// DefaultLimits: the file up to 64 MiB, 1 GiB unpacked, 100,000 machines.
-var DefaultLimits = Limits{MaxBytes: 64 << 20, MaxUnpacked: 1 << 30, MaxRows: 100000}
+// DefaultLimits: the file up to 64 MiB, 1 GiB unpacked, 100,000 machines,
+// 256 MiB of text kept (a list of 100,000 machines from RVTools keeps
+// about 50 MiB).
+var DefaultLimits = Limits{MaxBytes: 64 << 20, MaxUnpacked: 1 << 30, MaxRows: 100000, MaxKept: 256 << 20}
+
+// maxRowBytes bounds one row of a sheet as it is read: a CSV record, or the
+// XML of a row or of a shared string of a workbook. A row of a real list
+// is a few KiB.
+const maxRowBytes = 4 << 20
+
+// errRowTooLong: a row passed maxRowBytes.
+var errRowTooLong = fmt.Errorf("a row of the list is longer than %d MiB, which no list of machines has: save the sheet again as CSV or .xlsx and give that", maxRowBytes>>20)
+
+// rowLimit stops a reader after left bytes; the caller sets left before
+// each row. The reader that reads ahead of the parser (4 KiB) is counted
+// too, so a row may be that much longer.
+type rowLimit struct {
+	r    io.Reader
+	left int64
+}
+
+func (l *rowLimit) Read(p []byte) (int, error) {
+	if l.left <= 0 {
+		return 0, errRowTooLong
+	}
+	if int64(len(p)) > l.left {
+		p = p[:l.left]
+	}
+	n, err := l.r.Read(p)
+	l.left -= int64(n)
+	return n, err
+}
 
 // Row is one machine of a list: what the list says about it, the plan
 // columns a person filled in, and hcimig's verdict from the list alone.
@@ -417,40 +455,117 @@ func (x xlsxSource) rows(name string, fn func([]string) error) error {
 // csvSource: one CSV, or several (a zip), each named by what its header
 // says it is.
 type csvSource struct {
-	files map[string][]byte // table name -> bytes
+	files map[string]csvPart // table name -> its CSV
 	order []string
+	b     *budget // what the zip's parts may unpack to
+}
+
+// csvPart is one CSV: the bytes of a plain CSV file, or a part of a zip,
+// unpacked again each time it is read (never kept whole).
+type csvPart struct {
+	data []byte
+	zf   *zip.File
 }
 
 func (c *csvSource) names() []string { return c.order }
 
 func (c *csvSource) rows(name string, fn func([]string) error) error {
-	data, ok := c.files[name]
+	p, ok := c.files[name]
 	if !ok {
 		return fmt.Errorf("no table %q", name)
 	}
-	return csvRows(data, fn)
+	return c.walk(p, fn)
 }
 
-// csvText gives the text of a CSV file: a byte order mark is taken off,
-// UTF-16 (a spreadsheet's "Unicode text") is turned into UTF-8.
-func csvText(data []byte) []byte {
-	switch {
-	case bytes.HasPrefix(data, []byte{0xEF, 0xBB, 0xBF}):
-		return data[3:]
-	case bytes.HasPrefix(data, []byte{0xFF, 0xFE}), bytes.HasPrefix(data, []byte{0xFE, 0xFF}):
-		le := data[0] == 0xFF
-		data = data[2:]
-		u := make([]uint16, 0, len(data)/2)
-		for i := 0; i+1 < len(data); i += 2 {
-			if le {
-				u = append(u, uint16(data[i])|uint16(data[i+1])<<8)
-			} else {
-				u = append(u, uint16(data[i+1])|uint16(data[i])<<8)
-			}
-		}
-		return []byte(string(utf16.Decode(u)))
+// walk reads the rows of one part.
+func (c *csvSource) walk(p csvPart, fn func([]string) error) error {
+	if p.zf == nil {
+		return csvRows(bytes.NewReader(p.data), fn)
 	}
-	return data
+	rc, err := p.zf.Open()
+	if err != nil {
+		return fmt.Errorf("the zip cannot be read (%s): %v", Clean(p.zf.Name, 80), err)
+	}
+	defer rc.Close()
+	return csvRows(c.b.reader(rc), fn)
+}
+
+// csvText gives the text of a CSV file as it is read: a byte order mark is
+// taken off, UTF-16 (a spreadsheet's "Unicode text") is turned into UTF-8.
+func csvText(br *bufio.Reader) io.Reader {
+	b, _ := br.Peek(3)
+	switch {
+	case bytes.HasPrefix(b, []byte{0xEF, 0xBB, 0xBF}):
+		br.Discard(3)
+	case bytes.HasPrefix(b, []byte{0xFF, 0xFE}), bytes.HasPrefix(b, []byte{0xFE, 0xFF}):
+		le := b[0] == 0xFF
+		br.Discard(2)
+		return &utf16Reader{r: br, le: le}
+	}
+	return br
+}
+
+// utf16Reader turns UTF-16 into UTF-8 as it is read: a pair of surrogates
+// is one character, a lone surrogate is U+FFFD, a last odd byte is left
+// out (as utf16.Decode does with the whole text).
+type utf16Reader struct {
+	r    *bufio.Reader
+	le   bool
+	buf  [4100]byte // out is a part of it
+	out  []byte
+	pend int32 // a unit read after a lone surrogate, plus one; 0: none
+	done bool
+}
+
+func (u *utf16Reader) unit() (rune, bool) {
+	if u.pend > 0 {
+		c := rune(u.pend - 1)
+		u.pend = 0
+		return c, true
+	}
+	b0, err := u.r.ReadByte()
+	if err != nil {
+		return 0, false
+	}
+	b1, err := u.r.ReadByte()
+	if err != nil {
+		return 0, false
+	}
+	if u.le {
+		return rune(b0) | rune(b1)<<8, true
+	}
+	return rune(b1) | rune(b0)<<8, true
+}
+
+func (u *utf16Reader) Read(p []byte) (int, error) {
+	for len(u.out) == 0 {
+		if u.done {
+			return 0, io.EOF
+		}
+		u.out = u.buf[:0]
+		for len(u.out) < 4096 {
+			c, ok := u.unit()
+			if !ok {
+				u.done = true
+				break
+			}
+			if utf16.IsSurrogate(c) {
+				d, ok := u.unit()
+				if c < 0xDC00 && ok && d >= 0xDC00 && d < 0xE000 {
+					c = utf16.DecodeRune(c, d)
+				} else {
+					c = utf8.RuneError
+					if ok {
+						u.pend = int32(d) + 1
+					}
+				}
+			}
+			u.out = utf8.AppendRune(u.out, c)
+		}
+	}
+	n := copy(p, u.out)
+	u.out = u.out[n:]
+	return n, nil
 }
 
 // csvDelim picks the separator from the first line: the most frequent of
@@ -477,17 +592,24 @@ func csvDelim(data []byte) rune {
 	return best
 }
 
-func csvRows(data []byte, fn func([]string) error) error {
-	data = csvText(data)
-	r := csv.NewReader(bytes.NewReader(data))
-	r.Comma = csvDelim(data)
+// csvRows reads a CSV row by row; no row may pass maxRowBytes.
+func csvRows(in io.Reader, fn func([]string) error) error {
+	text := bufio.NewReaderSize(csvText(bufio.NewReaderSize(in, 64<<10)), 64<<10)
+	head, _ := text.Peek(64 << 10) // the first line, or as much of it as tells the separator
+	lim := &rowLimit{r: text}
+	r := csv.NewReader(lim)
+	r.Comma = csvDelim(head)
 	r.FieldsPerRecord = -1
 	r.LazyQuotes = true
 	r.ReuseRecord = true
 	for {
+		lim.left = maxRowBytes
 		rec, err := r.Read()
 		if err == io.EOF {
 			return nil
+		}
+		if errors.Is(err, errTooBig) || errors.Is(err, errRowTooLong) {
+			return err
 		}
 		if err != nil {
 			return fmt.Errorf("the CSV cannot be read: %v", err)
@@ -537,21 +659,14 @@ func Parse(data []byte, name string, loc *time.Location, lim Limits) (*List, err
 			}
 			src, kind = xlsxSource{wb}, KindRVToolsXLSX
 		} else {
-			cs := &csvSource{files: map[string][]byte{}}
+			cs := &csvSource{files: map[string]csvPart{}, b: b}
 			for _, f := range z.File {
 				if !strings.HasSuffix(strings.ToLower(f.Name), ".csv") || f.FileInfo().IsDir() {
 					continue
 				}
-				rc, err := f.Open()
-				if err != nil {
-					return nil, fmt.Errorf("the zip cannot be read (%s): %v", Clean(f.Name, 80), err)
-				}
-				d, err := io.ReadAll(b.reader(rc))
-				rc.Close()
-				if err != nil {
+				if err := cs.add(Clean(f.Name, 80), csvPart{zf: f}); err != nil {
 					return nil, tooBig(partErr(Clean(f.Name, 80), err), lim)
 				}
-				cs.add(Clean(f.Name, 80), d)
 			}
 			if len(cs.order) == 0 {
 				return nil, errors.New("the zip holds no workbook and no .csv file: give the RVTools .xlsx, its sheets saved as .csv (alone or in a zip), or a CSV with hcimig's column names")
@@ -561,8 +676,10 @@ func Parse(data []byte, name string, loc *time.Location, lim Limits) (*List, err
 	} else if bytes.HasPrefix(data, []byte{0xD0, 0xCF, 0x11, 0xE0}) {
 		return nil, errors.New("this is an old Excel file (.xls): save it as .xlsx or as CSV and give that")
 	} else {
-		cs := &csvSource{files: map[string][]byte{}}
-		cs.add(Clean(name, 80), data)
+		cs := &csvSource{files: map[string]csvPart{}}
+		if err := cs.add(Clean(name, 80), csvPart{data: data}); err != nil {
+			return nil, tooBig(err, lim)
+		}
 		src, kind = cs, KindCSV
 	}
 	l, err := read(src, kind, loc, lim)
@@ -573,20 +690,37 @@ func Parse(data []byte, name string, loc *time.Location, lim Limits) (*List, err
 }
 
 func tooBig(err error, lim Limits) error {
+	if errors.Is(err, errKept) {
+		return fmt.Errorf("the list holds more than %d MiB of text in the columns hcimig keeps: split it by datacenter or cluster and import the parts", lim.maxKept()>>20)
+	}
 	if errors.Is(err, errTooBig) {
 		return fmt.Errorf("the file unpacks to more than %d MiB: a list that large is not read. Split it by datacenter or cluster, or save only the vInfo, vDisk, vNetwork and vPartition sheets", lim.MaxUnpacked>>20)
 	}
 	return err
 }
 
+// errKept: the rows kept of a list passed Limits.MaxKept.
+var errKept = errors.New("the list keeps more text than this manager reads from one list")
+
+func (lim Limits) maxKept() int64 {
+	if lim.MaxKept > 0 {
+		return lim.MaxKept
+	}
+	return DefaultLimits.MaxKept
+}
+
 // add names a CSV by what its header says it is: vInfo, vDisk, vNetwork,
-// vPartition, vDatastore, or "machines" (hcimig's own columns).
-func (c *csvSource) add(file string, data []byte) {
+// vPartition, vDatastore, or "machines" (hcimig's own columns). Only the
+// header is read here.
+func (c *csvSource) add(file string, p csvPart) error {
 	var head []string
-	csvRows(data, func(cells []string) error {
+	err := c.walk(p, func(cells []string) error {
 		head = append([]string(nil), cells...)
 		return errStop
 	})
+	if err != nil && err != errStop {
+		return err
+	}
 	t := newTable(file, head)
 	name := ""
 	has := func(n ...string) bool { return t.col(n...) >= 0 }
@@ -604,13 +738,14 @@ func (c *csvSource) add(file string, data []byte) {
 	case has("name") || has("vm"):
 		name = "machines"
 	default:
-		return
+		return nil
 	}
 	if _, dup := c.files[name]; dup {
-		return
+		return nil
 	}
-	c.files[name] = data
+	c.files[name] = p
 	c.order = append(c.order, name)
+	return nil
 }
 
 // The columns of the machines' sheet: field -> the header names it may
@@ -730,18 +865,32 @@ func read(src source, kind string, loc *time.Location, lim Limits) (*List, error
 		}
 	}
 
+	// What is kept of the rows, counted against lim.MaxKept: a sheet stops
+	// with errKept once it passes.
+	maxKept, kept := lim.maxKept(), int64(0)
+	keep := func(n int) error {
+		kept += int64(n) + 64
+		if kept > maxKept {
+			return errKept
+		}
+		return nil
+	}
+
 	// The other sheets first, by VM: what they add to a machine's row.
 	ex := map[string]*extra{}
-	at := func(key string) *extra {
+	at := func(key string) (*extra, error) {
 		e := ex[key]
 		if e == nil {
 			if len(ex) >= lim.MaxRows*2 {
-				return &extra{}
+				return &extra{}, nil
+			}
+			if err := keep(len(key)); err != nil {
+				return nil, err
 			}
 			e = &extra{}
 			ex[key] = e
 		}
-		return e
+		return e, nil
 	}
 	dsType := map[string]string{}
 	if rv {
@@ -754,6 +903,9 @@ func read(src source, kind string, loc *time.Location, lim Limits) (*List, error
 				}
 				name, typ := Clean(cell(cells, t.col("name")), 200), strings.ToLower(Clean(cell(cells, t.col("type")), 40))
 				if name != "" && len(dsType) < 100000 {
+					if err := keep(len(name) + len(typ)); err != nil {
+						return err
+					}
 					dsType[strings.ToLower(name)] = typ
 				}
 				return nil
@@ -777,7 +929,10 @@ func read(src source, kind string, loc *time.Location, lim Limits) (*List, error
 				if k == "" {
 					return nil
 				}
-				e := at(k)
+				e, err := at(k)
+				if err != nil {
+					return err
+				}
 				e.seenDisk = true
 				e.disks++
 				if v, ok := Int(cell(cells, cCap)); ok && v > 0 {
@@ -825,7 +980,10 @@ func read(src source, kind string, loc *time.Location, lim Limits) (*List, error
 				if k == "" {
 					return nil
 				}
-				e := at(k)
+				e, err := at(k)
+				if err != nil {
+					return err
+				}
 				e.seenPart = true
 				if v, ok := Int(cell(cells, cUsed)); ok && v >= 0 {
 					e.guestUsed += v
@@ -851,10 +1009,17 @@ func read(src source, kind string, loc *time.Location, lim Limits) (*List, error
 				if k == "" {
 					return nil
 				}
-				e := at(k)
+				e, err := at(k)
+				if err != nil {
+					return err
+				}
 				e.seenNet = true
 				if len(e.networks) < 16 {
-					e.networks = append(e.networks, Clean(cell(cells, cNet), 120))
+					n := Clean(cell(cells, cNet), 120)
+					if err := keep(len(n)); err != nil {
+						return err
+					}
+					e.networks = append(e.networks, n)
 				}
 				return nil
 			})
@@ -1116,6 +1281,9 @@ func read(src source, kind string, loc *time.Location, lim Limits) (*List, error
 			}
 			return nil
 		}
+		if err := keep(r.textBytes() + len(r.Key)); err != nil {
+			return err
+		}
 		seen[r.Key] = rowNo
 		l.Rows = append(l.Rows, r)
 		return nil
@@ -1149,10 +1317,31 @@ func read(src source, kind string, loc *time.Location, lim Limits) (*List, error
 var knownFlag = map[string]bool{FlagRDM: true, FlagIndependent: true, FlagShared: true, FlagVSAN: true, FlagVVol: true, FlagNoDisks: true,
 	FlagSecureBoot: true, FlagTemplate: true, FlagPlaceholder: true, FlagFT: true}
 
+// textBytes: the text a row keeps.
+func (r *Row) textBytes() int {
+	n := len(r.Key) + len(r.Name) + len(r.Ref) + len(r.UUID) + len(r.BIOSUUID) + len(r.Datacenter) + len(r.Cluster) + len(r.Host) +
+		len(r.Folder) + len(r.Power) + len(r.OS) + len(r.Firmware) + len(r.DNSName) + len(r.IP) + len(r.Platform) +
+		len(r.Wave) + len(r.Group) + len(r.Destination) + len(r.Datastore) + len(r.Owner) + len(r.Note)
+	for _, x := range r.Networks {
+		n += len(x) + 16
+	}
+	for _, x := range r.Flags {
+		n += len(x) + 16
+	}
+	for _, x := range r.Problems {
+		n += len(x) + 16
+	}
+	for k, v := range r.NetworkMap {
+		n += len(k) + len(v) + 32
+	}
+	return n
+}
+
 // joinKey: how a row of another sheet finds its machine: by the VM's id
-// when the sheet has it, else by its name.
+// when the sheet has it, else by its name. The id is cleaned and bounded
+// as the machine's own (Row.Ref) is.
 func joinKey(id, name string) string {
-	if id = strings.ToLower(strings.TrimSpace(id)); id != "" {
+	if id = strings.ToLower(Clean(id, 120)); id != "" {
 		return "id:" + id
 	}
 	if name = strings.ToLower(Clean(name, 200)); name != "" {

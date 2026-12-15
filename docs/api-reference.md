@@ -167,7 +167,8 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/logout"
 | 405 | not POST | `this call takes POST only` |
 
 Notes: the token is refused from then on (`401`). With the admin token nothing ends: the admin token
-does not expire.
+does not expire. It is replaced with `POST /api/manager {"rotate_admin_token": true}`
+([POST /api/manager](#post-apimanager)).
 
 ### POST /api/password
 
@@ -465,11 +466,13 @@ Notes: the id is what other managers name in "manager … is copying this VM" (s
 
 ### POST /api/manager
 
-Sets the display name. Answers like [GET /api/manager](#get-apimanager). Admin.
+Sets the display name, or replaces the admin token. Answers like [GET /api/manager](#get-apimanager)
+(the rotation answers as below). Admin.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
 | `name` | body | string | unchanged | the display name, at most 64 characters, no quotes, backslashes or line breaks; `""` goes back to the host name |
+| `rotate_admin_token` | body | bool | false | a new admin token: the old one stops at once (in scripts, on other machines and in old backups too), and the browser sessions opened with it end; those opened with the console password, and named accounts, go on. The new token is written only to `<data>/admin-token` on the manager machine (mode 600), never in the answer. `name` is not read in the same call |
 
 ```sh
 curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/manager" -d '{"name":"Main DC"}'
@@ -478,13 +481,28 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/manager"
 {"id": "3f9c0a12", "name": "Main DC", "display_name": "Main DC", "version": "2026.12.11.0900", "images": [], …}
 ```
 
+```sh
+curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/manager" -d '{"rotate_admin_token":true}'
+```
+```json
+{"ok": true, "admin_token_file": "<data>/admin-token", "signed_out": false,
+ "note": "the old admin token no longer works and the console sign-ins made with it have ended; the new token is only in this file on the manager machine"}
+```
+
 | Status | When | The error a caller sees |
 |---|---|---|
 | 200 | done | |
 | 400 | bad name | `name: at most 64 characters, without quotes, backslashes or line breaks` |
 | 400 | the body is not JSON | the decoder's message |
+| 409 | `rotate_admin_token` on a manager whose token is set by `HCIMIG_ADMIN_TOKEN` | `this manager's admin token is set by HCIMIG_ADMIN_TOKEN when it starts (on the boot image: admin_token in its configuration): change it there and restart the manager` |
+| 500 | the new token could not be written to its file | `the new admin token could not be written to … (the old one stays in force): …` |
 
-Notes: audited as `manager.rename`. The same with `hcimig ctl manager --name "Main DC"`.
+Notes: audited as `manager.rename`, and a rotation as `manager.change` (`admin_token: rotated`).
+`signed_out` is true when the caller's own sign-in ended with the old token (the token itself, or a
+browser session opened with it): sign in again. The same with `hcimig ctl manager --name "Main DC"`,
+`hcimig ctl manager rotate-admin-token --yes`, and in the console under Settings > Sign-in and security
+> Console password > *Renew the admin token* (admins). After a rotation, `hcimig ctl` on the manager machine reads the new token from the file; a script elsewhere needs
+the new token copied to it. The console password does not change.
 
 ### GET /api/manager/network
 
@@ -633,6 +651,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/accounts
 | 400 | bad role | `role: admin, operator or read-only` |
 | 400 | password missing or short | `a password of at least 12 characters` |
 | 400 | the body is not JSON | the decoder's message |
+| 400 | a new `scope.tenants` entry that the last-read tenant list of that SCP has only in another letter case, or under several tenants | `scope entry "scp-a/TENANT-ONE": SCP scp-a has no tenant named exactly "TENANT-ONE" (…)`, `scope entry "scp-a/tenant-one": SCP scp-a has 2 tenants named "tenant-one" (…)` |
 | 409 | the name exists | `there is already an account called "operator1"` |
 
 Notes: audited as `account.create` with the role and the scope. The password is stored as a salted
@@ -664,10 +683,13 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X PUT "$M/api/accounts/
 | 200 | changed | |
 | 400 | password short | `a password of at least 12 characters` |
 | 400 | bad role | `role: admin, operator or read-only` |
+| 400 | a new `scope.tenants` entry that the last-read tenant list of that SCP has only in another letter case, or under several tenants | `scope entry "scp-a/TENANT-ONE": SCP scp-a has no tenant named exactly "TENANT-ONE" (…)`, `scope entry "scp-a/tenant-one": SCP scp-a has 2 tenants named "tenant-one" (…)` |
 | 404 | no such account | `no such account` |
 
 Notes: audited as `account.change`. A change of role or scope applies to the account's next call;
-its open sessions stay.
+its open sessions stay. Disabling it or making it read-only also revokes the install and source image
+codes it made and cancels its running batches (their waiting machines are refused, "the batch was
+cancelled"); enabled again, it is shown a new install code.
 
 ### DELETE /api/accounts/{name}
 
@@ -689,7 +711,11 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X DELETE "$M/api/accoun
 | 200 | removed | |
 | 404 | no such account | `no such account` |
 
-Notes: audited as `account.remove`. Jobs, batches and connections keep the name in their `account`.
+Notes: audited as `account.remove`. Its install and source image codes are revoked and its running
+batches cancelled. What it owned (connections, machines, jobs, batches, application groups, imported
+lists, operations) keeps the name with ` (removed)` after it in `account`, for example
+`operator1 (removed)`: an admin still sees it and who made it, and a new account of the same name takes
+none of it over. Creating an account releases the same way anything that still names that name.
 
 ### POST /api/accounts/{name}/signout
 
@@ -805,6 +831,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/connecti
 | 400 | an SCP address given as `kind: hci` | `{"code": "is_scp", "url": "…", "error": "https://192.0.2.30 is a Sangfor SCP, not an HCI (its certificate says CN=SCP,…). Add it with \"Add an SCP\": …"}` |
 | 403 | an operator adds an SCP | `your account operator1 may add sources, not destinations` |
 | 409 | an operator signs in again under a name another account added | `there is already a connection called "vc-a"` |
+| 409 | an operator adds a connection under the name of a removed connection that machines or jobs still name | `the name "vc-a" is still used by machines of a removed connection: choose another name (an admin can add that connection again under it)` |
 | 501 | this build has no such platform | `{"code": "not_available", "error": "…"}` |
 
 The plain sentences for name and address problems (also in checks and other calls that reach a platform):
@@ -942,8 +969,8 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/connections/vc-a/vms?format=csv&c
 ```
 ```
 name,ref,uuid,bios_uuid,platform,datacenter,cluster,host,folder,power,os,cpus,memory_mb,disks,provisioned_mb,used_mb,guest_used_mb,networks,firmware,flags,system,verdict,route,why,wave,group,order,destination,datastore,network_map,window_start,window_end,owner,note,problems
-app01,vm-103,,,vmware,DC1,cl-2,esx-03.example.com,Apps,on,Red Hat Enterprise Linux 9 (64-bit),2,8192,1,81920,,,VM Network,,,Red Hat Enterprise Linux,untested,agentless,…,,,,,,,,,,,
-mail01,vm-104,,,vmware,DC1,cl-2,esx-03.example.com,Ops,off,Microsoft Windows Server 2016 (64-bit),2,8192,1,122880,,,VM Network,,,Windows Server 2016,untested,agentless,…,,,,,,,,,,,
+app01,vm-103,,,vmware,DC1,cl-2,esx-03.example.com,Apps,on,Red Hat Enterprise Linux 9 (64-bit),2,8192,1,81920,,,VM Network,,,Red Hat Enterprise Linux,tested,agentless,…,,,,,,,,,,,
+mail01,vm-104,,,vmware,DC1,cl-2,esx-03.example.com,Ops,off,Microsoft Windows Server 2016 (64-bit),2,8192,1,122880,,,VM Network,,,Windows Server 2016,tested,agentless,…,,,,,,,,,,,
 ```
 
 The answer is `text/csv` with a file name. Status codes as above.
@@ -1076,8 +1103,10 @@ until it is). The body may be empty.
 ### POST /api/connections/{name}/certificate
 
 Trusts the certificate the server shows now, after it changed (the
-connection carries `certificate_changed`). The given SHA-256 must be the
-one the server shows: no blind accept. Audited as
+connection carries `certificate_changed`), or for a connection that has
+no certificate pinned yet (`certificate_unpinned`; a check puts the
+certificate the server shows in `certificate_changed`). The given SHA-256
+must be the one the server shows: no blind accept. Audited as
 `connection.certificate-accepted`. Admin.
 
 | Name | In | Type | Default | Meaning |
@@ -1694,17 +1723,21 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/enroll?valid=7d"
 ```json
 {"manager_url": "https://192.0.2.5:8443#sha256=…",
  "linux": "case \"$(uname -r)\" in … HCIMIG_ENROLL=hj1-… ./hcimig agent --manager 'https://192.0.2.5:8443#sha256=…'; …",
- "windows": "[Net.ServicePointManager]::SecurityProtocol=3072; … .\\hcimig.exe agent --manager '…'; …",
+ "windows": "(New-Object Net.WebClient).DownloadFile('http://…'); if((Get-FileHash hcimig-agent.exe).Hash -eq '…'){… .\\hcimig-agent.exe agent --manager '…'}…",
+ "linux_old": "…", "windows_old": "…",
  "run": {"linux": "chmod +x hcimig && …", "windows": "$env:HCIMIG_ENROLL='hj1-…'; .\\hcimig.exe agent --manager '…'"},
  "vmware": "export VSPHERE_USER='administrator@vsphere.local' VSPHERE_PASS='...' HCIMIG_ENROLL=hj1-…\n./hcimig agent --vsphere https://VCENTER-OR-ESXI --vm NAME --manager '…'",
  "nutanix": "export NUTANIX_USER='admin' NUTANIX_PASS='...' HCIMIG_ENROLL=hj1-…\n./hcimig agent --nutanix https://PRISM:9440 --vm NAME --manager '…'",
  "hyperv": "… .\\hcimig.exe hyperv-host --manager '…'",
- "hyperv_code": {"id": "e78af9e8", "expires": "2026-12-12T09:00:00Z"},
+ "hyperv_code": {"id": "e78af9e8", "expires": "2026-12-12T09:00:00Z", "account": ""},
  "install_code": {"id": "b1893419", "expires": "2026-12-18T09:00:00Z", "valid": "7d", "valid_choices": ["24h", "7d", "30d"], "uses": 0, "account": ""},
  "iso": "https://192.0.2.5:8443/dl/site.iso",
  "downloads": [{"id": "linux-amd64", "os": "linux", "label": "Linux 64-bit (x86_64) (kernel 3.2 or newer)", "url": "https://192.0.2.5:8443/dl/hcimig-linux-amd64"}, …]}
 ```
 
+- `linux_old`, `windows_old`, `hyperv_old`: the same for older systems (RHEL/CentOS 6
+  and 7, SLES 11 and 12; Windows 7 to 8.1, Server 2008 R2 to 2012 R2, 32-bit): long,
+  as they work round what those systems' own download programs cannot do
 - `linux`, `windows`: one-line install commands; they fetch the right build
   from [`/dl/auto`](#get-dlauto), check its SHA-256, and install the agent
   as a service. `run`: the same without the download.
@@ -1712,6 +1745,10 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/enroll?valid=7d"
   only, any number of machines, until `expires`.
 - `hyperv`, `hyperv_code`: the command for a Hyper-V host carries its own
   code (one use, 24 hours); once it is used, the next call shows a new one.
+  Like the install code it belongs to the caller (`account`, `""` for an
+  admin): an account's code enrols a host whose Hyper-V connection is in
+  that account's scope, or a new host, whose connection is then that
+  account's own. An admin's code enrols any host.
 - `downloads`: every build, for a manual download.
 - The code itself is in the commands only; `GET /api/wan` lists the codes
   by id.
@@ -2109,7 +2146,7 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/options"
 ```
 ```json
 {"collector_auto_update": true, "agent_auto_update": true, "skip_unused": false, "track_changes": true, "guest_tools": true,
- "restore_ip": true, "address_check": true, "answer_look": true, "check_tell_minutes": 0,
+ "remove_old_tools": true, "restore_ip": true, "address_check": true, "answer_look": true, "check_tell_minutes": 0,
  "copies_per_host": 0, "copies_per_host_max": 4, "copies_per_datastore_max": 16, "copies_per_site_max": 16,
  "copies_total_max": 100, "creates_per_destination_max": 8, "batch_parallel_max": 32, "handover_parallel_max": 8,
  "source_free_pct": 5, "source_free_gib": 10, "archive_after_days": 30, "time_zone": "",
@@ -2126,6 +2163,7 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/options"
 | `skip_unused` | bool | unused areas of VMware disks are skipped (VMs added from now on) |
 | `track_changes` | bool | changed-block tracking is switched on on VMware source VMs (VMs added from now on) |
 | `guest_tools` | bool | the platform's guest tools are installed at the new VM's first start |
+| `remove_old_tools` | bool | the old platform's guest tools (VMware Tools, open-vm-tools) are taken out of a migrated system; never of the source (a job's own param `remove_old_tools=off` keeps them) |
 | `restore_ip` | bool | a migrated Windows gets its fixed IP settings back |
 | `address_check` | bool | before a new VM is started, the manager looks whether its source's address answers on its network (a job's own param `address_check` wins) |
 | `answer_look` | bool | after a cutover, the manager looks whether the new VM answers on its address |
@@ -2155,7 +2193,7 @@ Changes settings: send only what changes. Answers the settings after the change,
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
-| `collector_auto_update`, `agent_auto_update`, `skip_unused`, `track_changes`, `guest_tools`, `restore_ip`, `address_check`, `answer_look`, `carry_tags`, `keep_signins` | body | bool | | the switches of [GET /api/options](#get-apioptions) |
+| `collector_auto_update`, `agent_auto_update`, `skip_unused`, `track_changes`, `guest_tools`, `remove_old_tools`, `restore_ip`, `address_check`, `answer_look`, `carry_tags`, `keep_signins` | body | bool | | the switches of [GET /api/options](#get-apioptions) |
 | `check_tell_minutes` | body | number | | 0 to 1440 |
 | `copies_per_host` | body | number | | 1 to 16, or 0 to let the manager find it |
 | `copies_per_host_max` | body | number | | 1 to 16, 0 for the default (4) |
@@ -2248,9 +2286,10 @@ for a source, destination, wave and application group in its scope.
 | `firmware` | `bios`, `uefi` | only for a source that is a disk image file; refused for any other source |
 | `guest_tools` | `off` | the platform's guest tools are not scheduled to install themselves |
 | `network`, `networks`, `storage`, `storage_policy`, `preallocate` | as on the destination | the destination's placement settings for this machine (a [target](#a-jobs-target-after-creation) is the usual way) |
-| `nic_model` | `virtio`, `e1000`, `rtl8139` | the model of the new VM's network cards while it copies and after the cutover. Without it: VirtIO while copying; after the cutover VirtIO when the system has the driver, else e1000 |
+| `nic_model` | `virtio`, `e1000`, `rtl8139` | the model of the new VM's network cards while it copies and after the cutover. Without it: VirtIO while copying; after the cutover VirtIO when the system has the driver, else e1000 (RTL8139 for a Windows that knows only that card) |
 | `nutanix_pd` | `auto` (default), `existing`, `off` | a Nutanix VM: how changes are tracked through a protection domain |
 | `pause_hold` | `on`, `off` | a Linux machine with the agent, with `freeze` and `shutdown` or `disconnect`: keep the writes paused from the final copy until its cards are down. Without it: on where a database was found or the machine is in an application group |
+| `remove_old_tools` | `off`, `on` | `off`: the old platform's guest tools (VMware Tools, open-vm-tools) stay in the new VM as they were copied. Without it: the setting of [GET /api/options](#get-apioptions) |
 | `restore_ip` | `off` | a Windows system's fixed IP settings are not put back on the new VM |
 | `shadow_set` | `on` (default), `off` | a Windows agent reads all volumes from one shadow copy set (`on`) or one shadow copy per volume (`off`) |
 | `shutdown_order` | `after` | a VM read without an agent, with `shutdown` or `disconnect`: taken off after the cutover instead of before the final copy |
@@ -2266,7 +2305,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs" \
 ```json
 {"id": "jmail01dddd",
  "log": ["2026-12-11 15:20:46 +00:00 job created for source \"mail01\": 1 disk(s), firmware bios",
-         "2026-12-11 15:20:46 +00:00 preflight: Windows: after the first start on HCI, uninstall the old platform's tools if it has any (for example VMware Tools). …"]}
+         "2026-12-11 15:20:46 +00:00 preflight: Windows: the Sangfor tools (vmTools) install themselves at the first start on HCI. The old platform's tools: VMware Tools, where the system has them, are then uninstalled from the new VM by hcimig (never from the source); …"]}
 ```
 
 | Status | When | The error a caller sees |
@@ -2295,6 +2334,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs" \
 | 400 | SCP's figures cannot be read | `reading SCP scp-a: <reason>` |
 | 400 | a bad group name or tier, or the group cuts over | `an application group needs a name of letters, digits, . _ - (at most 64, no spaces)`, `a tier is a number from 1 to 20 (1 starts first)`, `application group shop is cutting over: nothing is added to it until that is over` |
 | 403 | the account's scope (operator) | `your account operator1 may not add machines of vc-b`, `… may not migrate to destination hci-b`, `… may not migrate into SCP tenant t1`, `… may not use wave wave-2`, `your account operator1 may not set the change record to trusted: only an admin may` |
+| 403 | an SCP target (given, or chosen by a rule, a wave or a default) whose tenant is outside an operator's scope; checked before anything SCP says about the pool or tenant is looked at, so the answer is the same whatever exists there | `your account operator1 may not migrate into that SCP resource pool and tenant: it is not in your account's scope` |
 | 403 | `app_group` outside an operator's scope (also a group that does not exist) | `your account operator1 may not use application group nosuch` |
 | 405 | any method but POST | `this call takes POST only` |
 | 409 | the source has a job that is not done | `source "web01" already has job "web01_20261211-0900"` |
@@ -3822,7 +3862,7 @@ may use).
 | `use_mapping` | body | bool | false | the mapping rules decide per VM; then `setup` names no destination or target |
 | `wave` | body | string | | a wave that exists; every VM joins it |
 | `app_group`, `app_tier` | body | string, number | | the application group every VM goes into, and its tier |
-| `key` | body | string | | the caller's name for this request: the same key again answers with the batch it started |
+| `key` | body | string | | the caller's name for this request: the same key again from the same account (the admin token counts as one) answers with the batch it started; a key another account used is not shared and starts a batch of the caller's own |
 
 `refs`, `select` and `selects` may be given together: the batch takes the union, each VM once, refs
 first in their order, then the list's order.
@@ -3847,7 +3887,7 @@ The answer is [the batch object](#the-batch-object) with its items.
 | Status | When | The error a caller sees |
 |---|---|---|
 | 202 | the batch started | |
-| 200 | `key` was used before: the batch it started, as it is now; nothing new is started | |
+| 200 | `key` was used before by the same account: the batch it started, as it is now; nothing new is started | |
 | 400 | body not JSON | the decoder's message |
 | 400 | no such connection (also when `connection` is missing) | `no connection called "vc-z"` |
 | 400 | the connection has no VMs to add (an HCI or SCP destination connection) | `a hci connection has no VMs to add` |
@@ -3876,7 +3916,7 @@ Notes:
   does not report in within 10 minutes is refused.
 - Batches live in the manager's memory; the 50 newest finished ones are kept. After a restart a
   running batch is gone: sending it again adds only what is missing.
-- A refusal of the scope check answers 400, not 403 (see findings).
+- A refusal of the scope check answers 403, as [POST /api/jobs](#post-apijobs) does.
 - The request is in the audit record as `jobs.batch`.
 
 ### POST /api/jobs/batch?rows=1
@@ -3907,7 +3947,11 @@ Notes: rows an account may not see are left out. Ask again with
 ### GET /api/jobs/batch
 
 Every batch the manager keeps, newest first, without their items. Any signed-in account; a named
-account that is not an admin sees the batches it started and those of connections in its scope.
+account that is not an admin sees the batches it started and those that are in its scope as a machine
+of the batch would be: its connection, its set-up destination (or the SCP tenant of its set-up target)
+and its wave. A batch whose place is decided per VM (mapping rules, a list, no destination or target in
+its set-up) is seen only by the account that started it and by admins. A batch another account may not
+see answers `404`, also for its cancel.
 
 No parameters.
 
@@ -4109,7 +4153,8 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X PUT "$M/api/mappings"
 
 Notes:
 - SCP targets are stored by SCP's ids: `pool`, `tenant`, `group` and each `networks` value may be
-  given by id or by name (a network also by its label); the answer adds `pool_name`, `tenant_name`,
+  given by id or by name (a tenant by its exact name, letter case included, and by its id when several
+  tenants share the name; a network also by its label); the answer adds `pool_name`, `tenant_name`,
   `group_name` and `network_names`. Sending the answer back unchanged is accepted. A group not found
   with `create_group: true` is kept by name (made at the cutover). When SCP cannot be read, the rule
   is stored as written and resolved when used. With one SCP connection, `scp` is filled in.
@@ -4180,8 +4225,11 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/mappings
 | 405 | not POST | `this call takes POST only` |
 
 Notes: an unknown node id, or one outside the operator's scope, is an item with the problem `no such
-source`. For an operator, a target outside its destinations or tenants is a problem of that item.
-SCP's figures are read first when needed (kept 10 minutes).
+source`. For an operator, a target outside its destinations or tenants is a problem of that item; an
+SCP target whose tenant is outside its scope has one problem, `your account operator1 may not migrate
+into that SCP resource pool and tenant: it is not in your account's scope`, whatever exists there (no
+network, group or destination of that pool is named). SCP's figures are read first when needed (kept
+10 minutes).
 
 ## Waves
 
@@ -4193,14 +4241,20 @@ change of the wave), `waves.rename`, `after-check` (the hold of a wave).
 The actions of a wave (add, remove, start-copies, plan-cutover, pause, resume) keep to the caller's
 scope: for an operator, a job id outside its scope is refused as `no such job`, as if it did not exist,
 and an action on the whole wave leaves the wave's machines outside its scope alone (they are not in
-`done` or `refused`). An unknown action answers 404 `there is no call /api/waves/wave-1/dance: a wave's actions
+`done` or `refused`). For an admin, an unknown action answers 404 `there is no call /api/waves/wave-1/dance: a wave's actions
 are rename, add, remove, start-copies, plan-cutover, pause, resume and release-hold`, also on a wave
-with no machines; an action with another method than POST answers 405 `this call takes POST only`.
+with no machines; an action with another method than POST answers 405 `this call takes POST only`. For
+an operator, an unknown action or another method than POST is refused 403 by the route policy (`your
+account operator1 (operator) may not GET /api/waves/wave-1/add`), and anything that makes, changes,
+renames or removes a wave answers 403 (`your account operator1 (operator) may not change waves: an
+admin does`).
 
 ### GET /api/waves
 
 Lists the waves with their state and counts, by name. Any signed-in account; an account that is not an
-admin sees only the waves named in its scope (an account with no wave in its scope sees none).
+admin sees only the waves named in its scope (an account with no wave in its scope sees none). For such
+an account `state` and `counts` cover only the wave's machines in its scope, and a hold raised by a
+machine outside it has empty `job`, `name` and `why` (only `at`).
 
 No parameters.
 
@@ -4302,7 +4356,9 @@ Notes: `wave` is the [wave](#the-wave-object). `jobs`: the ids of its machines, 
 (capability `waves.follow`): `own_source_after` and `own_interval` count the machines not cut over
 that keep a choice of their own differing from the wave's (the other two fields are 0 here).
 `sources`: what will be done to the sources of its machines not cut over (`keep` also where nothing
-is chosen).
+is chosen). For an account that is not an admin, `state`, `counts`, `jobs`, `own` and `sources` cover
+only the wave's machines in its scope, and a hold raised by a machine outside it has empty `job`,
+`name` and `why` (only `at`).
 
 ### PUT /api/waves/{wave}
 
@@ -4464,7 +4520,10 @@ Notes: a machine already cut over is skipped. A machine of an [application group
 is not planned alone: the group's cutover is planned for that time, once, when every machine of the
 group still to cut over is in this wave; otherwise the machine is refused with `it is in application
 group shop, and db01_20261211-0900 of that group is not in this wave: plan the group's cutover on the
-group's page`. `compares`: machines whose record is not proven compare everything before the cutover;
+group's page`. For an account that is not an admin, a machine of a group that has machines outside its
+scope is refused with `it is in application group shop, which has machines outside your scope: an
+admin plans that group's cutover`, and neither the group's plan nor its machines' own plans change.
+`compares`: machines whose record is not proven compare everything before the cutover;
 `count` of them, `from` (when the first compare starts), `late` (ids whose compare cannot end before
 the window opens: it starts at once), `unknown` (ids with no copy that read everything, so the time is
 a guess of an hour). The person who planned is recorded for the hand-off record's `cutover_by`. A
@@ -4519,7 +4578,9 @@ Notes: audit `wave.resume`.
 ### POST /api/waves/{wave}/release-hold
 
 Lets the wave's planned cutovers go on although one of its machines needs a look after its cutover.
-Admin; operator for a wave in its scope.
+Admin; an operator for a wave in its scope when it sees the machine that holds the wave and every
+machine of the wave still to cut over. A wave shared with machines outside the operator's scope is
+released by an admin.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
@@ -4535,6 +4596,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/waves/wa
 | Status | When | The error a caller sees |
 |---|---|---|
 | 200 | released | |
+| 403 | an operator, and the machine that holds the wave or a machine of the wave still to cut over is outside its scope | `wave wave-1 has machines outside the scope of your account operator1: an admin releases its hold` |
 | 404 | no such wave | `no such wave` |
 | 409 | the wave is not held | `the wave is not held` |
 
@@ -5069,7 +5131,7 @@ With `replace=k3v9x2m1qa` the answer keeps the id, has `"version": 2`, `updated`
 | 400 | larger than 64 MiB | `the file is larger than 64 MiB: a list may be 64 MiB at most. Split it by datacenter or cluster, or save only the vInfo, vDisk, vNetwork and vPartition sheets` |
 | 400 | 20 lists are kept | `20 lists are kept already: remove one that is no longer needed first` |
 | 400 | `replace` names no list this account sees | `there is no list "nosuch0000" to import a newer one over` |
-| 400 | the file cannot be read, or a limit is reached | one sentence saying what to do |
+| 400 | the file cannot be read, or a limit is reached | one sentence saying what to do, e.g. `a row of the list is longer than 4 MiB, which no list of machines has: save the sheet again as CSV or .xlsx and give that`, `the list holds more than 256 MiB of text in the columns hcimig keeps: split it by datacenter or cluster and import the parts` |
 
 Notes: what files are read and which columns: [The plan (imported list) object](#the-plan-imported-list-object).
 Times in a list without a zone are read in the zone of the request header `X-Hcimig-TZ`, else UTC.
@@ -5287,7 +5349,11 @@ batch refuses is refused there with the reason. Without `setup` the machines are
 started: quiesce on, the new VM started at cutover, nothing done to the source, no schedule. An apply
 never removes a machine, never changes a source, and never adds a VM twice (a VM already added is
 `same` or `update`). A machine updated from a list with a `group` is put into that application group
-(tier `order`); a group it cannot join is a note on the item, not a refusal. Audit `plan.apply` (and
+(tier `order`); a group it cannot join is a note on the item, not a refusal. For an account that is
+not an admin, a group it may not use (one with machines outside its scope) is not joined: the machine
+is added without it, and the preview and the apply say so on the item (`the list says application
+group shop, but …: the machine is not put into it`); a group that does not exist yet is made as that
+account's own. Audit `plan.apply` (and
 `wave.create` for each wave made).
 
 ## SCP
@@ -5399,7 +5465,7 @@ Admin.
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
 | `pool` | query | string | | the pool's id or name (required) |
-| `tenant` | query | string | | the tenant's id or name; empty: no tenant |
+| `tenant` | query | string | | the tenant's id or exact name (letter case included); empty: no tenant |
 | `refresh` | query | `1` | | read SCP again now |
 
 ```sh
@@ -5434,6 +5500,8 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/connections/scp-a/scp/place?pool=
 | 400 | no pool | `pool is required` |
 | 404 | unknown pool | `SCP scp-a has no resource pool "az-nope"` |
 | 404 | unknown tenant | `SCP scp-a has no tenant "tenant-nine"` |
+| 404 | the tenant's name in another letter case | `SCP scp-a has no tenant named exactly "TENANT-ONE" (tenant names are matched with their letter case; SCP has "tenant-one"): write the name as SCP shows it, or the tenant's id` |
+| 404 | a name several tenants share | `SCP scp-a has 2 tenants named "tenant-one" (ids …): name the tenant by its id` |
 | 502 | SCP could not be read | SCP's reason |
 
 ### PUT /api/connections/{name}/scp/pools/{az}
@@ -6148,7 +6216,7 @@ curl -sk -H "Authorization: Bearer $T" -o hcimig-backup.json "$M/api/backup"
 | `format` | `hcimig-backup/1` |
 | `notice` | what the file holds, in one paragraph: show it before a person downloads it |
 | `manager_id`, `created`, `version` | whose backup, when, from which release |
-| `state` | the manager's state. The admin token is in it only when the manager keeps sign-ins |
+| `state` | the manager's state. It never holds the admin token |
 | `archive` | the archived machines (absent when none) |
 | `signins` | the kept platform passwords (encrypted) and their key; only when the manager keeps sign-ins (Settings, `keep_signins`) |
 | `job_logs` | each job's whole log by job id (absent when none) |
@@ -6183,12 +6251,15 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/restore"
 | 200 | staged | |
 | 400 | not a backup | `this is not an hcimig backup file` |
 | 400 | its state is another manager's | `the backup's state does not belong to its manager id` |
+| 400 | a job, machine record or job log whose id is not a plain name (letters, digits, `-`, `_`) or is not the id its record holds | `the backup names a job "…" whose id is not usable (only letters, digits, - and _, as hcimig makes them): the file was changed or damaged and is refused as a whole` (also `a machine record "…"`, `the log of a job "…"`); nothing is staged |
 | 405 | not POST | `this call takes POST only` |
 | 500 | it cannot be written | the system's message |
 
 Notes: at the next start the replaced `state.json`, `state/` folder, `archive.json` and job logs are
-kept as `*.before-restore-<time>`. A file without the admin token keeps the token of the manager it is
-restored on. The restored manager has the backup's id: to the platforms it is the same manager.
+kept as `*.before-restore-<time>`. The manager keeps its own admin token: a backup an earlier release
+made with a token in it does not bring that token back. A restore staged by an earlier release whose
+ids are not usable (as in the 400 above) is not applied at the start: it is kept as
+`restore-refused-<time>.json` and the manager's record says why. The restored manager has the backup's id: to the platforms it is the same manager.
 Audited as `manager.restore`. The same with `hcimig ctl restore <file> --yes`.
 
 ### GET /api/bundle
@@ -6459,7 +6530,7 @@ listeners.
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
 | `job` | body | string | | the job's id |
-| `event` | body | string | | `start`, `try`, `ok`, `failed` or `gave-up` |
+| `event` | body | string | | the tools install: `start`, `try`, `ok`, `failed` or `gave-up`; a system without one: `up`; the uninstall of the old platform's tools (Windows): `old-start`, `old-ok`, `old-left`, `old-failed` |
 | `try`, `exit`, `seconds` | body | number | | the try, the vendor installer's status, how long it took |
 | `stage`, `wrapper`, `tls`, `tool`, `installer`, `text` | body | string | | where it was, what the script did next, how the call was secured, the installer, its output's end |
 | `env` | body | object | | the system it ran on: Linux `system`, `os_id`, `os_version`, `os_name`, `kernel`, `arch`, `init`, `packages`, `selinux`, `apparmor`, `firmware`, `root_bus`, `initramfs`; Windows `caption`, `build`, `edition`, `arch`, `ps_version`; both `network` (whether the cards got their fixed settings) and `addrs` (`mac=address/prefix;…`, at most 600 characters). Other keys are dropped; every value is capped, cleaned and masked |
@@ -6476,6 +6547,26 @@ listeners.
 
 The report lands in the job (`tools_report`; the addresses as `vm_addrs`)
 and its trail (`tools.install`, `tools.install-failed`, `tools.gave-up`).
+An `old-*` event changes only the product's entry in the job's
+`old_tools` (see below) and writes `oldtools.start`, `oldtools.removed`,
+`oldtools.left` or `oldtools.failed` to the trail; it is taken only for a
+product whose uninstall the job's own adaptation scheduled, with `exit`
+(the vendor uninstaller's status), `seconds` and, in `stage`, words of a
+fixed list (`edited`, `plain`, `restart`, `net-changed`, `on-vmware`,
+`in-use`, `already-gone`, `after-restart`, `restarted`, `folder`,
+`timeout`, `msi`); any other word is dropped.
+
+`old_tools` of a job: a list, one entry per product of the OLD platform
+found in the copied system at the cutover (absent when none was found).
+Each has `name`, `version`, `state` (`scheduled`: uninstalled at the first
+start; `removing`; `removed`; `kept`: left on purpose; `manual`: hcimig
+does not uninstall it; `failed`; `off`: removal switched off;
+`not-reported`: scheduled, and no report came within 30 minutes of the new
+VM's start), `why` (one sentence), `at`, and from the first start's report
+`exit`, `seconds`, `method` (`edited`: the cached installer was changed
+first; `plain`), `restart` (complete at the next restart of Windows),
+`net_changed` (an address was no longer on its card afterwards) and `ps`
+(the PowerShell version the uninstall ran under).
 Refusals are logged at most once a minute per address and reason, never
 with the body or the code.
 
@@ -6492,6 +6583,27 @@ the copy's data through the manager), `GET /` and `GET /ui/{file}` (the
 web console). A wrong node credential answers 401
 `unknown node: enroll again` (poll, report, install, public listener) or
 `unknown node` (child-code, relay).
+
+`/api/node/role` answers only the new VMs' key or the live code of a
+manual destination's image; an install code or another join code is
+refused (401). After each copy of a source machine ends, an agent that
+runs inside that machine and says in its register that it knows `rekey`
+(`knows`) is sent the command `rekey` with a new node secret (`secret`).
+The agent writes it to its node file before it uses it; the manager takes
+the present secret until the new one is used for the first time, and only
+the new one from then on (audited as `node.rekeyed`). The secret the copy
+carried onto the new VM then no longer works. The pending secret is not
+in any API answer or diagnostics bundle.
+
+The relay takes a job's token only while the job is not done and, for the
+new VM's side, while a new VM is bound to the job. The token is renewed
+whenever that new VM is replaced (deleted, made again, restarted from a
+fresh boot image, another machine bound in its place, or the migration
+taken back after its cutover), and a connection that waits with the old
+token is closed; a copy already joined goes on. Before a connection has
+proved the token, a frame may be at most 4 KiB, and the relay port holds
+at most 1024 such unfinished connections (128 from one address); a further
+one is closed and tries again.
 
 ## Objects
 
@@ -6596,7 +6708,8 @@ never in it. A job goes through these states (`state`):
 | `adopt` | array | managers this one took the machine over from ([takeover](#post-apijobsidtakeover)) |
 | `half_made_vm` | string | the platform id of a VM a failed creation may have left |
 | `provisioned_at`, `report_in_seconds`, `adapt_seconds` | | when the new VM was made, how long it took to report in, how long the adaptation took |
-| `tools`, `tools_since`, `tools_seen`, `tools_report`, `tools_log`, `guest_cleanup` | | after the cutover: the platform's tools (`waiting`, `running`, `not-known`, `vm-gone`), the install's last report, what the adaptation removed of the agent |
+| `tools`, `tools_since`, `tools_seen`, `tools_restart`, `tools_report`, `tools_log`, `guest_cleanup` | | after the cutover: the platform's tools (`waiting`, `running`, `not-known`, `vm-gone`), whether this Windows needs one restart after them (Vista, Server 2008), the install's last report, what the adaptation removed of the agent |
+| `old_tools` | | after the cutover: the old platform's guest tools found in the copied system and what became of each ([POST /api/tools-report](#post-apitools-report)) |
 | `not_adapted`, `ide_hidden`, `nic_after`, `nic_why`, `bitlocker_agent`, `enc_said` | | what the cutover could not adapt (`bitlocker`, `luks`, `unknown`), disks an IDE system cannot see, the cards' model after the cutover and why, BitLocker volumes read decrypted, the source's last word on encryption |
 | `vm_addrs`, `carried` | array | for the hand-off record: the new VM's addresses, what of the source's tags was carried over |
 | `plan` | object | what an imported list says of this machine |
@@ -6819,6 +6932,7 @@ with `with-vm`; [GET /api/machines/act/{id}](#get-apimachinesactid) follows it.
 | `cursor` | string | `"<done>.<refused>"`: give it as `since` to get only what was added after this answer |
 | `changed_only` | bool | true when `done` and `refused` hold only what was added after `since` |
 | `progress` | string | in words: `0 of 2 done, 2 refused` (while running also how many are under way and at once) |
+| `stopped` | string | only when the account that started it was disabled, made read-only or removed while it ran: why no more machines were started (`the account operator1 that started the operation was disabled`); the machines not yet started are in `refused` with that reason |
 
 ### The mapping rule
 
@@ -6831,7 +6945,7 @@ wins.
 | `note` | string | a remark |
 | `match` | object | what the machine must be: below. Every field given must match; empty ones match anything |
 | `target` | object | where it goes: [the target](#the-target); a rule gives `networks`, not `cards` |
-| `app_group`, `app_tier` | string, number | the application group (letters, digits, `. _ -`, at most 64) and its tier (1 to 20) a machine this rule matches goes into when it is added without a group of its own |
+| `app_group`, `app_tier` | string, number | the application group (letters, digits, `. _ -`, at most 64) and its tier (1 to 20) a machine this rule matches goes into when it is added without a group of its own. For a machine added by an account that is not an admin, only a group that account may use (or one that does not exist yet); otherwise the machine is added without it and its record says why |
 
 `match`:
 
@@ -6887,7 +7001,8 @@ password or secret key.
 | `collector` | object | only when it has one: `name`, `state` (`uploading`, `creating`, `starting`, `waiting`, `ready`, `failed`, `removing`), `detail`, `progress` (0-100), `late`, `step` (while removing: `stopping-readers`, `deleting-vm`), `vm_ref`, `place`, `datastore`, `network`, `iso`, `address` (`ip`, `gw`, `dns` when fixed), `remote`, `online`, `node_id`, `ips`, `last_seen`, `version`, `manager_version`, `vms` (how many it reads), `started`, `pending` (`action` `update`/`remove`, `asked`, `why`: what waits for copies to end), `update` (`state` `running`/`failed`/`available`/`waiting-signin`/`waiting-copy`, `step`, `progress`, `late`, `detail`, `from`, `to`, `auto`, `started`, `job`) |
 | `hyperv` | object | only for `hyperv`: `node_id`, `online`, `removing`, `host` (`name`, `online`, `last_seen`, `ips`, `version`, `listed_at`, `list_error`, `vms`, `update`) |
 | `certificate` | object | the pinned certificate: `sha256`, `by` (`first-use`, `given`, `accepted`, `renewed`), `at`, `ca` (signed by a CA), `subject`, `issuer`, `not_after` |
-| `certificate_changed` | object | only when the server showed another certificate: `sha256`, `at` (when seen), `ca`, `subject`, `issuer`, `not_after` |
+| `certificate_changed` | object | only when the server showed another certificate, or (with `certificate_unpinned`) the certificate a check read from a server with none pinned yet: `sha256`, `at` (when seen), `ca`, `subject`, `issuer`, `not_after` |
+| `certificate_unpinned` | boolean | only when no certificate is pinned for a vSphere, Nutanix, HCI or SCP connection at an `https://` address: its sign-in is sent nowhere until an admin accepts a certificate ([POST /api/connections/{name}/certificate](#post-apiconnectionsnamecertificate)) or the connection is signed in to again |
 | `sign_in_refused` | object | only when the platform refused the stored sign-in: `at` (first refusal), `last`, `retry_at` (the manager does not try by itself before), `n`, `text` (the platform's words), `via` |
 
 ### The destination object
@@ -7099,8 +7214,13 @@ a CSV of hcimig's own (a header with a `name` column; `docs/example-list.csv`; `
 /api/plans/{id}/csv` writes this form); any other `.xlsx` (its first sheet, read as hcimig's CSV).
 Columns are found by name (case, spaces, punctuation and `MiB`/`MB` do not matter). A CSV may be
 separated by `,` `;` or a tab, in UTF-8 or UTF-16; numbers may use either decimal mark. Limits: the
-file 64 MiB, what a workbook or zip unpacks to 1 GiB, 100,000 rows. `.xls` is refused. Formulas are
-not evaluated, macros and links not opened, every value cleaned.
+file 64 MiB, what a workbook or zip unpacks to 1 GiB, 100,000 rows, one row 4 MiB, 256 MiB of text
+kept of the rows. At most two lists are read at once; a further import waits for its turn. A row over
+the limit is refused with `a row of the list is longer than 4 MiB, which no list of machines has: save
+the sheet again as CSV or .xlsx and give that`, and too much kept text with `the list holds more than
+256 MiB of text in the columns hcimig keeps: split it by datacenter or cluster and import the parts`
+(both 400). `.xls` is refused. Formulas are not evaluated, macros and links not opened, every value
+cleaned.
 
 A row (`list` of `GET /api/plans/{id}?rows=1`):
 
@@ -7289,7 +7409,7 @@ What `GET /api/accounts`, `POST /api/accounts`, `PUT /api/accounts/{name}` and t
 | `role` | string | `admin`: everything, accounts included, `scope` is ignored; `operator`: sees and acts within its scope; `read-only`: sees within its scope, changes nothing |
 | `scope.connections` | list of strings | source connections whose VMs it sees and adds. `"*"`: all. Empty or `null`: none |
 | `scope.destinations` | list of strings | destinations its machines may go to |
-| `scope.tenants` | list of strings | SCP tenants, `"<scp connection>/<tenant id or name>"`; `"<scp>/admin"` is the no-tenant case, `"<scp>/*"` every tenant of that SCP (`"*/..."` any SCP). A job with an SCP target is decided by its tenant, not its destination |
+| `scope.tenants` | list of strings | SCP tenants, `"<scp connection>/<tenant id or exact name>"` (letter case included; a name several tenants of that SCP share grants none of them); `"<scp>/admin"` is the no-tenant case, never a tenant called admin, `"<scp>/*"` every tenant of that SCP (`"*/..."` any SCP). A job with an SCP target is decided by its tenant, not its destination |
 | `scope.waves` | list of strings | narrows only: a machine in a wave is in scope when the wave is listed (when the account has any). It never grants by itself. An operator acts on the waves listed |
 | `scope.add_sources` | bool | it may add its own source connections, which are then in its scope; absent when false |
 | `disabled` | bool | it cannot sign in (it is answered like a wrong password) |
@@ -7700,6 +7820,21 @@ in again at the same address keeps the pin; at a new address the
 certificate there is pinned anew. A Hyper-V host is not signed in to (its
 host agent calls the manager), so nothing is pinned there.
 
+A connection an earlier release added without a pin is pinned when the
+manager starts, if its server answers within a few seconds. One whose
+server did not answer is not signed in to: every use of it (sign-in,
+check, reading its VMs, a collector's readers, a destination's calls)
+answers `no certificate is trusted for vc-b yet, so its sign-in is not
+sent to it: an admin accepts the certificate the server shows on the
+connection's card, or signs in to the connection again`. Its card carries
+`certificate_unpinned: true`, and a check reads the certificate the server
+shows (without a sign-in) and keeps it in `certificate_changed`. An admin
+compares it with the server's own and accepts it with
+[`POST /api/connections/{name}/certificate`](#post-apiconnectionsnamecertificate),
+or signs in to the connection again, which pins the certificate the server
+shows then. When the pin is accepted, a collector's readers are sent their
+order again with it.
+
 A sign-in the platform itself refuses (wrong password, account locked;
 not a server that does not answer, a certificate or a missing right) is
 kept on the connection as `sign_in_refused`. Until its `retry_at` the
@@ -8026,7 +8161,7 @@ manager's address and enrolment secret in their name, so two managers never shar
 
 | Sign-in | How it is sent | Lasts | Ends |
 |---|---|---|---|
-| Admin token (`<data>/admin-token`, mode 600) | `Authorization: Bearer <token>` | does not expire | never (it is the manager's) |
+| Admin token (`<data>/admin-token`, mode 600) | `Authorization: Bearer <token>` | does not expire | when an admin replaces it ([`POST /api/manager {"rotate_admin_token": true}`](#post-apimanager), `hcimig ctl manager rotate-admin-token --yes`); the browser sessions opened with it end with it |
 | Named account | `POST /api/login {"name","password"}` → `token` as `Authorization: Bearer`; also the cookie `hcimig_account` | 12 hours from the sign-in (`expires`), and **2 hours unused** | [POST /api/logout](#post-apilogout); its own password change (its other sessions); an admin's [signout](#post-apiaccountsnamesignout), disabling, deleting it or setting its password |
 | Console password or admin token in a browser | `POST /api/login {"password"}` / `{"token"}` → cookie `hcimig_admin` | 12 hours | logout; a change of the console password (the other sessions); a password reset on the manager machine |
 

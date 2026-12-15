@@ -83,9 +83,13 @@ type HCISource struct {
 	JobID  string   `json:"job_id,omitempty"`
 	// CodeAt: when /api/node/role gave this VM its source code. Given once
 	// per record: the MACs it is asked with are no secret.
-	CodeAt  *time.Time `json:"code_at,omitempty"`
-	Created time.Time  `json:"created"`
-	Updated time.Time  `json:"updated"`
+	CodeAt *time.Time `json:"code_at,omitempty"`
+	// CodeID: the id of that code. Only the node enrolled with it is bound
+	// to this record (hciSourceEnrolled); MAC addresses are a machine's own
+	// word.
+	CodeID  string    `json:"code_id,omitempty"`
+	Created time.Time `json:"created"`
+	Updated time.Time `json:"updated"`
 	// Late: the VM did not report in within hciSourceLate (said once).
 	Late bool `json:"late,omitempty"`
 	busy bool
@@ -99,11 +103,24 @@ type HCIVMState struct {
 	CDSlot string `json:"cd_slot"` // the CD drive used (ide2 on HCI's own VMs)
 	CD     string `json:"cd"`      // what was in it ("none,media=cdrom": empty)
 	Boot   string `json:"boot"`    // boot order: "cd" disk first, "dc" CD first
+	// MemoryMB: 0 in a record from before 2026-12-15, when memory was never changed.
+	MemoryMB int64 `json:"memory_mb,omitempty"`
 }
+
+// The boot image runs from memory and stops on the VM's own screen below
+// about 1170 MB that it can use (bootimg/stage1/init). A VM of the age of
+// Windows XP has less: the lab's, set to 1024 MB of which HCI gave it 795,
+// stood at that screen while the manager only said "starting" (2026-12-15). Below imageMemoryLeast the VM is given
+// imageMemoryGiven while the image runs in it, and its own size again with
+// everything else that is put back.
+const (
+	imageMemoryLeast = 1536
+	imageMemoryGiven = 2048
+)
 
 // HCIChange is one change to a source VM.
 type HCIChange struct {
-	What string `json:"what"` // cd | boot | power
+	What string `json:"what"` // cd | boot | memory | power
 	From string `json:"from"`
 	To   string `json:"to"`
 	// State: asked (written down before the call: it may or may not have
@@ -437,7 +454,7 @@ func (m *Manager) hciSourceAdd(c *Connection, vmid, name string) error {
 	}
 	now := time.Now().UTC()
 	s := &HCISource{ID: proto.NewToken()[:10], Conn: c.Name, URL: c.URL, VMID: v.ID, Name: v.Name, MACs: v.MACs,
-		Orig:     HCIVMState{Power: v.Power, CDSlot: v.CDSlot, CD: v.CD, Boot: v.Boot},
+		Orig:     HCIVMState{Power: v.Power, CDSlot: v.CDSlot, CD: v.CD, Boot: v.Boot, MemoryMB: v.MemoryMB},
 		Settings: v.Settings, State: hsPreparing, Detail: "putting hcimig's boot image on the VM's datastore", Created: now, Updated: now, busy: true}
 	m.HCISources[s.ID] = s
 	m.save()
@@ -491,10 +508,21 @@ func (m *Manager) hsPrepare(s *HCISource, cl *hci.Client) {
 		// CD drive and the boot order may have been changed.
 		ci := m.hsChange(s, "cd", s.Orig.CD, ref)
 		bi := m.hsChange(s, "boot", s.Orig.Boot, "dc")
-		if err := cl.SetCDAndBoot(s.VMID, s.Orig.CDSlot, ref, "dc"); err != nil {
+		mi := -1
+		set := func() error { return cl.SetCDAndBoot(s.VMID, s.Orig.CDSlot, ref, "dc") }
+		if mb := s.Orig.MemoryMB; mb > 0 && mb < imageMemoryLeast {
+			mi = m.hsChange(s, "memory", memWords(mb), memWords(imageMemoryGiven))
+			set = func() error { return cl.SetCDBootMemory(s.VMID, s.Orig.CDSlot, ref, "dc", imageMemoryGiven) }
+		}
+		if err := set(); err != nil {
 			return fmt.Errorf("putting the boot image in the CD drive: %v", err)
 		}
-		m.hsSave(s, func() { s.Changes[ci].State, s.Changes[bi].State = "done", "done" })
+		m.hsSave(s, func() {
+			s.Changes[ci].State, s.Changes[bi].State = "done", "done"
+			if mi >= 0 {
+				s.Changes[mi].State = "done"
+			}
+		})
 		m.hsNotes(s, cl, "after the CD drive and the boot order were changed")
 		pi := m.hsChange(s, "power", s.Orig.Power, "running")
 		m.hsSave(s, func() { s.Detail = "starting the VM from the boot image" })
@@ -527,7 +555,11 @@ func (m *Manager) hsNotes(s *HCISource, cl *hci.Client, when string) {
 	if err != nil {
 		return
 	}
-	diff := hci.Differences(s.Settings, v.Settings, s.Orig.CDSlot, "boot")
+	known := []string{s.Orig.CDSlot, "boot"}
+	if s.gaveMemory() {
+		known = append(known, "memory")
+	}
+	diff := hci.Differences(s.Settings, v.Settings, known...)
 	if len(diff) == 0 {
 		return
 	}
@@ -592,18 +624,30 @@ func (m *Manager) hsRestore(s *HCISource, cl *hci.Client, why string) {
 		// 2. CD drive and boot order, when they are not as they were.
 		changed := false
 		for _, c := range s.Changes {
-			if (c.What == "cd" || c.What == "boot") && c.State != "restored" {
+			if (c.What == "cd" || c.What == "boot" || c.What == "memory") && c.State != "restored" {
 				changed = true
 			}
 		}
+		// Its memory is put back only when hcimig changed it.
+		memOff := func(v *hci.SourceVM) bool { return s.gaveMemory() && v.MemoryMB != s.Orig.MemoryMB }
 		if changed || v.CD != s.Orig.CD || v.Boot != s.Orig.Boot {
-			if v.CD != s.Orig.CD || v.Boot != s.Orig.Boot {
-				if err := cl.SetCDAndBoot(s.VMID, s.Orig.CDSlot, s.Orig.CD, s.Orig.Boot); err != nil {
+			if v.CD != s.Orig.CD || v.Boot != s.Orig.Boot || memOff(v) {
+				set, what := func() error { return cl.SetCDAndBoot(s.VMID, s.Orig.CDSlot, s.Orig.CD, s.Orig.Boot) }, "the CD drive and the boot order"
+				if memOff(v) {
+					set, what = func() error {
+						return cl.SetCDBootMemory(s.VMID, s.Orig.CDSlot, s.Orig.CD, s.Orig.Boot, s.Orig.MemoryMB)
+					}, "the CD drive, the boot order and the memory"
+				}
+				if err := set(); err != nil {
 					m.hsMark(s, "cd", "failed", err)
 					m.hsMark(s, "boot", "failed", err)
-					return fmt.Errorf("putting the CD drive and the boot order back: %v", err)
+					m.hsMark(s, "memory", "failed", err)
+					return fmt.Errorf("putting %s back: %v", what, err)
 				}
 				back = append(back, fmt.Sprintf("CD drive %s back to %s", s.Orig.CDSlot, cdWords(s.Orig.CD)), "boot order back to "+bootWords(s.Orig.Boot))
+				if memOff(v) {
+					back = append(back, "memory back to "+memWords(s.Orig.MemoryMB))
+				}
 			}
 			v2, err := cl.VMInfo(s.VMID)
 			if err != nil {
@@ -615,6 +659,12 @@ func (m *Manager) hsRestore(s *HCISource, cl *hci.Client, why string) {
 				m.hsMark(s, "boot", "failed", err)
 				return err
 			}
+			if memOff(v2) {
+				err := fmt.Errorf("HCI still reports %s of memory after the change to %s", memWords(v2.MemoryMB), memWords(s.Orig.MemoryMB))
+				m.hsMark(s, "memory", "failed", err)
+				return err
+			}
+			m.hsMark(s, "memory", "restored", nil)
 			m.hsMark(s, "cd", "restored", nil)
 			m.hsMark(s, "boot", "restored", nil)
 		}
@@ -655,6 +705,18 @@ func (m *Manager) hsMark(s *HCISource, what, state string, err error) {
 		}
 	})
 }
+
+// gaveMemory: hcimig asked for more memory for this VM.
+func (s *HCISource) gaveMemory() bool {
+	for _, c := range s.Changes {
+		if c.What == "memory" {
+			return true
+		}
+	}
+	return false
+}
+
+func memWords(mb int64) string { return fmt.Sprintf("%d MB", mb) }
 
 func cdWords(cd string) string {
 	if cd == "" || strings.HasPrefix(cd, "none") {
@@ -745,6 +807,18 @@ func (m *Manager) roleFor(macs []string) RoleAnswer {
 		}
 	}
 	s := m.hciSourceByMAC(macs)
+	if len(macs) == 0 {
+		// An image that asked before its network card was there (images
+		// before 2026-12-15 read the list once, too early on a real HCI).
+		// While a VM is waited for as a source this may be that VM: it is
+		// never called a new VM.
+		for _, w := range m.HCISources {
+			if w.NodeID == "" && (w.State == hsPreparing || w.State == hsStarting) {
+				return RoleAnswer{Role: "hold", Name: w.Name, Reason: fmt.Sprintf("this machine named no network card, and the manager is waiting for the source VM %s: "+
+					"it cannot tell whether this is that VM. Nothing is done here. If this stays, restart this VM", w.Name)}
+			}
+		}
+	}
 	switch {
 	case s == nil:
 		return RoleAnswer{Role: "receiver"}
@@ -777,9 +851,12 @@ func (m *Manager) hRoleOn(public bool) http.HandlerFunc {
 		cred := strings.TrimSpace(r.Header.Get("X-Hcimig-Enroll"))
 		m.mu.Lock()
 		ok := false
-		// The new VMs' key (an image the manager uploaded) or a live code
-		// (the image of a manual destination's VM).
-		if c := m.findCode(cred); c != nil && c.state(m.now()) == "active" {
+		// The new VMs' key (an image the manager uploaded) or the live
+		// code of the image of a manual destination's VM. Only those boot
+		// the image that asks: an install code or any other join code is
+		// no image's credential, and the answer can carry an HCI source's
+		// code.
+		if c := m.findCode(cred); c != nil && c.For == "receiver" && c.state(m.now()) == "active" {
 			ok = true
 		}
 		keyOff := false
@@ -859,12 +936,12 @@ func (m *Manager) sourceCode(s *HCISource, a RoleAnswer, ip string, macs []strin
 		return RoleAnswer{Role: "hold", Name: s.Name, Reason: fmt.Sprintf("the manager gives the VM %s its code once, and %s. Nothing is done here. "+
 			"If this VM was restarted, put it back on its card in the console and add it again", s.Name, why)}
 	}
-	code, _, err := m.makeCodeLocked("hci-source", "HCI source "+a.Name, 24, 1, true)
+	code, jc, err := m.makeCodeLocked("hci-source", "HCI source "+a.Name, 24, 1, true)
 	if err != nil {
 		return RoleAnswer{Role: "hold", Name: s.Name, Reason: "the manager could not make this VM's code (" + err.Error() + "); it asks again in a moment"}
 	}
 	now := time.Now().UTC()
-	s.CodeAt, s.Updated = &now, now
+	s.CodeAt, s.CodeID, s.Updated = &now, jc.ID, now
 	m.save()
 	a.Enroll = code
 	return a
@@ -874,13 +951,23 @@ func (m *Manager) sourceCode(s *HCISource, a RoleAnswer, ip string, macs []strin
 // Hooks called from the rest of the manager
 
 // hciSourceEnrolled binds a source that reports in from the boot image to
-// the record of the VM it runs in. m.mu held.
+// the record of the VM it runs in: only the node that enrolled with the code
+// the manager gave that VM (sourceCode); its MAC addresses only find the
+// record. A record from an older version that gave its code without
+// keeping its id takes a node enrolled with any HCI source code. m.mu held.
 func (m *Manager) hciSourceEnrolled(n *Node) {
 	if n.Kind != "agent" || n.Machine == nil || !n.Machine.BootImage {
 		return
 	}
 	s := m.hciSourceByMAC(nodeMACs(n))
 	if s == nil || !s.active() || (s.State != hsStarting && s.State != hsPreparing && s.State != hsReported) {
+		return
+	}
+	if !m.hciSourceCodeOf(s, n) {
+		if s.NodeID != n.ID {
+			m.tr.Event(trace.Warn, "hci-source.not-its-code", fmt.Sprintf("a machine %q started from the boot image has the MAC addresses of the HCI source VM %s but did not enrol with the code the manager gave that VM: it is not bound to it", n.Name, s.Name),
+				trace.F{"record": s.ID, "vmid": s.VMID, "node_id": n.ID, "remote": n.Remote})
+		}
 		return
 	}
 	if s.NodeID != "" && s.NodeID != n.ID && m.Nodes[s.NodeID] != nil {
@@ -906,6 +993,19 @@ func (m *Manager) hciSourceEnrolled(n *Node) {
 		m.tr.Event(trace.Info, "hci-source.reported", fmt.Sprintf("HCI VM %s reported in as the source %q", s.Name, n.Name),
 			trace.F{"vmid": s.VMID, "node_id": n.ID, "record": s.ID})
 	}
+}
+
+// hciSourceCodeOf: node n enrolled with the code the manager gave the VM of
+// record s. m.mu held.
+func (m *Manager) hciSourceCodeOf(s *HCISource, n *Node) bool {
+	if n.JoinCode == "" {
+		return false
+	}
+	if s.CodeID != "" {
+		return n.JoinCode == s.CodeID
+	}
+	c := m.Codes[n.JoinCode]
+	return s.CodeAt != nil && c != nil && c.For == "hci-source"
 }
 
 // hciSourceTaken refuses a second machine that enrols from the boot image

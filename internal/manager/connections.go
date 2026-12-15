@@ -268,6 +268,14 @@ func (m *Manager) hConnections(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, fmt.Errorf("there is already a connection called %q", in.Name))
 		return
 	}
+	if m.Conns[in.Name] == nil && a != nil && a.Role != RoleAdmin && m.connNameUsed(in.Name) {
+		// Nor a removed one: machines read through a removed connection
+		// still name it, and would be in the scope of whoever adds that
+		// name again.
+		m.mu.Unlock()
+		fail(w, 409, fmt.Errorf("the name %q is still used by machines of a removed connection: choose another name (an admin can add that connection again under it)", in.Name))
+		return
+	}
 	var oldPin *Connection
 	if old := m.Conns[in.Name]; old != nil && old.Kind == in.Kind {
 		if old.Kind == "scp" {
@@ -535,6 +543,12 @@ func (m *Manager) attachVM(c *Connection, ref, name string) error {
 	if k == nil {
 		return fmt.Errorf("a %s connection has no VMs to add", c.Kind)
 	}
+	m.mu.Lock()
+	unpinned, why := c.needsPin(), c.pinText()
+	m.mu.Unlock()
+	if unpinned {
+		return errors.New(why)
+	}
 	// Refused when the connection's last check found that this cannot work.
 	if err := m.gateSource(c, ref); err != nil {
 		return err
@@ -798,23 +812,49 @@ func (m *Manager) addConnection(c *Connection) {
 		// rotation, every one of them refused). They are sent the new one;
 		// a reader that is up takes it for its next start, one that waits
 		// because the old sign-in was refused starts with it at once.
-		if col, n := m.collectorOf(c); col != nil && n != nil && col.State == "ready" && c.Kind != "hyperv" {
-			if col.sent == nil {
-				col.sent = map[string]time.Time{}
-			}
-			for _, v := range col.VMs {
-				col.sent[v.VM] = time.Now()
-				m.enqueue(n, Command{Cmd: "attach", Attach: m.attachSpec(c, v.VM, v.Name)})
-			}
-			if len(col.VMs) > 0 {
-				m.tr.Event(trace.Info, "collector.attach", fmt.Sprintf("the new sign-in of %s is sent to collector %q for its %d reader(s)", c.Name, col.Name, len(col.VMs)),
-					trace.F{"connection": c.Name, "collector": col.Name, "vms": len(col.VMs)})
-			}
-		}
+		m.resendAttach(c, "the new sign-in")
 	}
 	m.save()
 	m.vaultSave()
 	m.mu.Unlock()
+}
+
+// connNameUsed: a source machine or a job still names a connection of
+// this name. m.mu held.
+func (m *Manager) connNameUsed(name string) bool {
+	for _, n := range m.Nodes {
+		if n.Conn == name || (n.Origin != nil && n.Origin.Connection == name) {
+			return true
+		}
+	}
+	for _, j := range m.Jobs {
+		if j.Origin != nil && j.Origin.Connection == name {
+			return true
+		}
+	}
+	return false
+}
+
+// resendAttach sends the connection's readers at its collector their
+// order again, with the sign-in and the pin the connection has now: a
+// reader that is up takes it for its next start, one that waits starts
+// with it at once. what names the change for the log. m.mu held.
+func (m *Manager) resendAttach(c *Connection, what string) {
+	col, n := m.collectorOf(c)
+	if col == nil || n == nil || col.State != "ready" || c.Kind == "hyperv" || c.password == "" || c.needsPin() {
+		return
+	}
+	if col.sent == nil {
+		col.sent = map[string]time.Time{}
+	}
+	for _, v := range col.VMs {
+		col.sent[v.VM] = time.Now()
+		m.enqueue(n, Command{Cmd: "attach", Attach: m.attachSpec(c, v.VM, v.Name)})
+	}
+	if len(col.VMs) > 0 {
+		m.tr.Event(trace.Info, "collector.attach", fmt.Sprintf("%s of %s is sent to collector %q for its %d reader(s)", what, c.Name, col.Name, len(col.VMs)),
+			trace.F{"connection": c.Name, "collector": col.Name, "vms": len(col.VMs)})
+	}
 }
 
 // looksSCP: a certificate subject as Sangfor SCP ships it

@@ -15,7 +15,8 @@ import (
 // read fails: a snapshot or checkpoint removed under the pass.
 type vanishDisk struct {
 	*FileDisk
-	after int64 // reads that still answer
+	after int64           // reads that still answer
+	_     [0]atomic.Int64 // align32
 	reads int64
 }
 

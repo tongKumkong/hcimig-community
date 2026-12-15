@@ -34,7 +34,9 @@ declare -A OPT
 opt()  { local v=${OPT[$1]:-}; echo "${v:-$2}"; }
 # The guest's tools are stand-ins in $R/fakebin; they see the root as $FAKE_ROOT.
 chroot() { local r=$1; shift; ( PATH="$r/fakebin:/usr/bin:/bin" FAKE_ROOT="$r" "$@" ); }
+eval "$(sed -n '/^# BEGIN kernels/,/^# END kernels/p' "$FIN")"
 eval "$(sed -n '/^# BEGIN initramfs/,/^# END initramfs/p' "$FIN")"
+eval "$(sed -n '/^check_virtio() {/,/^}/p' "$FIN")"
 type rebuild_initramfs >/dev/null 2>&1 && type ramdisk_ready >/dev/null 2>&1 && ok "the initramfs block loads on its own" || { fail "block not found"; exit 1; }
 
 ALL="virtio_blk virtio_scsi virtio_pci virtio_net ata_piix ahci sd_mod ext4"
@@ -131,6 +133,21 @@ listing 5.15.0-91-generic $ALL > "$R/boot/initramfs-5.15.0-91-generic.img.list"
 rebuild_initramfs
 [ "$INITRD_OK" = 1 ] && [ "$INITRD_KEPT" = 1 ] && [ "$INITRD_REBUILT" = 1 ] && [ "$(cat "$R/calls")" = "dracut -f /boot/initramfs-5.15.0-119-generic.img 5.15.0-119-generic" ]; want "dracut: the ramdisk made for the old hardware is rebuilt, the generic one kept" $?
 grep -q 'hostonly="no"' "$R/etc/dracut.conf.d/99-hcimig.conf"; want "dracut is set to build generic ramdisks from now on" $?
+
+# 6b. A folder under /lib/modules that is no kernel: a third party's driver made for a kernel
+#     that is not installed, with the ramdisk made for it (Anolis OS 8.9 as installed; the lab,
+#     2026-12-15: the new VM stayed on an IDE disk because that ramdisk has no VirtIO).
+guest anolis dracut
+for k in 5.15.0-119-generic 5.15.0-91-generic; do listing $k $ALL > "$R/boot/initramfs-$k.img.list"; done
+L=5.10.134-16.an8; mkdir -p "$R/lib/modules/$L/extra/drivers/gpu"; : > "$R/lib/modules/$L/modules.dep"; : > "$R/lib/modules/$L/extra/drivers/gpu/ast.ko"
+: > "$R/boot/initramfs-$L.img"; listing $L ata_piix sd_mod > "$R/boot/initramfs-$L.img.list"
+[ "$(echo $(guest_kernels))" = "5.15.0-119-generic 5.15.0-91-generic" ]; want "a folder with only a third party's driver is not a kernel" $?
+rebuild_initramfs; check_virtio
+[ "$INITRD_OK" = 1 ] && [ "$(calls)" = 0 ] && [ "$VIRTIO_OK" = 1 ]; want "its ramdisk is left alone, and the disk is VirtIO" $?
+: > "$R/boot/vmlinuz-$L"; check_virtio
+[ "$(guest_kernels | wc -l)" -eq 3 ] && [ "$VIRTIO_OK" = 0 ]; want "with a kernel image it is one, and then its ramdisk without VirtIO counts" $?
+rm -f "$R/boot/vmlinuz-$L"; mkdir -p "$R/lib/modules/$L/kernel"; check_virtio
+[ "$VIRTIO_OK" = 0 ]; want "so it is with a kernel/ folder of its own" $?
 
 # 7. Red Hat / CentOS 5: only mkinitrd, no tool that lists a ramdisk. The
 #    ramdisk is a gzip cpio archive and is read as such; one made for the
@@ -231,5 +248,41 @@ INITRD_OK=1; check_virtio
 printf 'LABEL=/ / ext3 defaults 1 1\n/dev/hdc /media/cdrom auto noauto 0 0\n/dev/hda3 swap swap defaults 0 0\n' > "$R/etc/fstab"
 : > "$OUT"; check_virtio
 [ "$VIRTIO_OK" = 0 ] && grep -q 'fstab still names a disk' "$OUT"; want "fstab: a line that names a partition of the disk still keeps it on IDE" $?
+
+# 11. Kernels that run only on a Xen host (Red Hat 5, SUSE 11): not counted
+# when there is another, and the boot menu starts an ordinary one.
+xen_guest() { # name; then kernels as KVER:xen|plain|pvops
+  local x k; R=$T/root.$1; OUT=$T/out.$1; : > "$OUT"; WARNINGS=0; shift
+  mkdir -p "$R/boot/grub"
+  for x in "$@"; do k=${x%%:*}; mkdir -p "$R/lib/modules/$k/kernel"; : > "$R/lib/modules/$k/modules.dep"
+    case "${x#*:}" in
+      xen) echo 'CONFIG_X86_64_XEN=y' ;; pvops) printf 'CONFIG_XEN=y\nCONFIG_PARAVIRT=y\n' ;; *) echo '# CONFIG_X86_64_XEN is not set' ;;
+    esac > "$R/boot/config-$k"; done
+}
+xen_guest sles11x 3.0.76-0.11-default:plain 3.0.76-0.11-xen:xen
+printf '# Modified by YaST2\ndefault 2\ntimeout 8\n\ntitle Failsafe -- SLES 11\n    root (hd0,1)\n    kernel /boot/vmlinuz-3.0.76-0.11-default root=/dev/sda2 noapic\ntitle SLES 11 SP3\n    root (hd0,1)\n    kernel /boot/vmlinuz-3.0.76-0.11-default root=/dev/sda2\ntitle Xen -- SLES 11\n    root (hd0,1)\n    kernel /boot/xen.gz vga=mode-0x314\n    module /boot/vmlinuz-3.0.76-0.11-xen root=/dev/sda2\n' > "$R/boot/grub/menu.lst"
+[ "$(guest_kernels)" = 3.0.76-0.11-default ]; want "a kernel for Xen alone is not counted beside an ordinary one" $?
+xen_menu
+grep -qx 'default 1' "$R/boot/grub/menu.lst" && [ "$(grep -c . "$R/boot/grub/menu.lst")" = 13 ] && [ "$WARNINGS" = 0 ] && grep -q 'starts entry 1, with an ordinary kernel (SLES 11 SP3)' "$OUT" && grep -q 'guest tools do not install while it is there' "$OUT"; want "the menu no longer starts the Xen hypervisor, nor the failsafe entry" $?
+cp "$R/boot/grub/menu.lst" "$T/menu1"; xen_menu; cmp -s "$T/menu1" "$R/boot/grub/menu.lst"; want "a second run changes nothing" $?
+# A Xen guest: the menu starts the Xen kernel itself (no hypervisor line), and has no default line.
+xen_guest el5x 2.6.18-194.el5xen:xen 2.6.18-194.el5:plain
+printf 'timeout=5\ntitle CentOS (2.6.18-194.el5xen)\n\troot (hd0,0)\n\tkernel /vmlinuz-2.6.18-194.el5xen ro root=LABEL=/\ntitle CentOS (2.6.18-194.el5)\n\troot (hd0,0)\n\tkernel /vmlinuz-2.6.18-194.el5 ro root=LABEL=/\n' > "$R/boot/grub/grub.conf"; ln -s ./grub.conf "$R/boot/grub/menu.lst"
+xen_menu
+[ "$(head -1 "$R/boot/grub/grub.conf")" = 'default 1' ] && [ -L "$R/boot/grub/menu.lst" ] && [ "$WARNINGS" = 0 ]; want "a Xen guest of Red Hat 5: the ordinary kernel is started" $?
+# The ordinary one is the default already: nothing is touched.
+xen_guest el5ok 2.6.18-194.el5xen:xen 2.6.18-194.el5:plain
+printf 'default=0\ntitle CentOS (2.6.18-194.el5)\n\tkernel /vmlinuz-2.6.18-194.el5 ro\ntitle CentOS Xen\n\tkernel /xen.gz-2.6.18-194.el5\n\tmodule /vmlinuz-2.6.18-194.el5xen ro\n' > "$R/boot/grub/grub.conf"; cp "$R/boot/grub/grub.conf" "$T/ok"
+xen_menu; cmp -s "$T/ok" "$R/boot/grub/grub.conf" && [ "$WARNINGS" = 0 ]; want "an ordinary default entry stays" $?
+# Nothing but Xen kernels; and an ordinary kernel without an entry.
+xen_guest el5only 2.6.18-194.el5xen:xen
+[ "$(guest_kernels)" = 2.6.18-194.el5xen ]; want "with nothing else the Xen kernel is still listed" $?
+xen_menu; [ "$WARNINGS" = 1 ] && grep -q 'the new VM will NOT start' "$OUT"; want "only Xen kernels: said loudly" $?
+xen_guest el5noentry 2.6.18-194.el5xen:xen 2.6.18-194.el5:plain
+printf 'default=0\ntitle Xen\n\tkernel /vmlinuz-2.6.18-194.el5xen ro\n' > "$R/boot/grub/grub.conf"
+xen_menu; [ "$WARNINGS" = 1 ] && grep -q 'no entry starts an ordinary kernel' "$OUT"; want "no entry with an ordinary kernel: said" $?
+# A kernel that carries Xen beside everything else is an ordinary one.
+xen_guest pv 4.18.0-513.el8.x86_64:pvops; xen_menu
+[ ! -s "$OUT" ] && [ "$(guest_kernels)" = 4.18.0-513.el8.x86_64 ]; want "a kernel with Xen built in beside the rest is left alone" $?
 
 [ "$FAILS" = 0 ] && echo "PASS" || { echo "$FAILS check(s) failed"; exit 1; }

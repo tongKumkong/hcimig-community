@@ -357,19 +357,32 @@ type PlacementReporter interface {
 // environment variables, never as values.
 type Factory func(params map[string]string) (Driver, error)
 
-var factories = map[string]Factory{}
+// factories: the driver types by name, behind a lock: drivers are made
+// from many goroutines.
+var (
+	factoriesMu sync.RWMutex
+	factories   = map[string]Factory{}
+)
 
 // Register adds a driver type.
-func Register(name string, f Factory) { factories[name] = f }
+func Register(name string, f Factory) {
+	factoriesMu.Lock()
+	factories[name] = f
+	factoriesMu.Unlock()
+}
 
 // New builds a driver.
 func New(driver string, params map[string]string) (Driver, error) {
+	factoriesMu.RLock()
 	f, ok := factories[driver]
+	var n []string
 	if !ok {
-		var n []string
 		for k := range factories {
 			n = append(n, k)
 		}
+	}
+	factoriesMu.RUnlock()
+	if !ok {
 		sort.Strings(n)
 		return nil, fmt.Errorf("unknown destination driver %q (available: %s)", driver, strings.Join(n, ", "))
 	}
@@ -428,14 +441,17 @@ const (
 
 // CutoverNICModel is the model the network cards of the migrated system
 // get at the switch to its own disk, and why: the job's setting ("job"),
-// VirtIO when the guest adaptation found the driver ("driver"), else e1000
-// ("no-driver").
-func CutoverNICModel(jobSetting string, virtioNet bool) (model, why string) {
+// VirtIO when the guest adaptation found the driver ("driver"), the card
+// the adaptation found the system to know instead ("own-driver": an old
+// Windows without one for the e1000), else e1000 ("no-driver").
+func CutoverNICModel(jobSetting string, virtioNet bool, own string) (model, why string) {
 	switch {
 	case jobSetting != "":
 		return jobSetting, "job"
 	case virtioNet:
 		return CopyNICModel, "driver"
+	case own != "":
+		return own, "own-driver"
 	}
 	return FallbackNICModel, "no-driver"
 }

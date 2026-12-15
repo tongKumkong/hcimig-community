@@ -281,7 +281,7 @@ func startFake(t *testing.T) (*Tracker, *fakeKernel, *fakeSys) {
 	sys := newFakeSys(t)
 	var logs []string
 	var lmu sync.Mutex
-	cfg := Config{SysBlock: sys.dir, DrainTimeout: 300 * time.Millisecond, Settle: time.Millisecond,
+	cfg := Config{SysBlock: sys.dir, DrainTimeout: 2 * time.Second, Settle: time.Millisecond,
 		Logf: func(f string, a ...interface{}) { lmu.Lock(); logs = append(logs, fmt.Sprintf(f, a...)); lmu.Unlock() }}
 	tr := newTracker(cfg.withDefaults(), k, "boot-1")
 	t.Cleanup(func() {
@@ -682,7 +682,7 @@ func TestBaselineWaitsForWritesOnTheirWay(t *testing.T) {
 	}
 	stat(50, 1000)
 	sys.file("sda/inflight", "       0        3")
-	cfg := Config{SysBlock: sys.dir, DrainTimeout: 300 * time.Millisecond, Settle: time.Millisecond, SettleMax: 2 * time.Second,
+	cfg := Config{SysBlock: sys.dir, DrainTimeout: 2 * time.Second, Settle: time.Millisecond, SettleMax: 2 * time.Second,
 		Logf: func(string, ...interface{}) {}}
 	tr := newTracker(cfg.withDefaults(), k, "boot-1")
 	defer tr.Close()
@@ -716,7 +716,7 @@ func TestBaselineWaitsForWritesOnTheirWay(t *testing.T) {
 	sys2.file("sda/inflight", "       0        9")
 	var said []string
 	var mu sync.Mutex
-	cfg2 := Config{SysBlock: sys2.dir, DrainTimeout: 300 * time.Millisecond, Settle: time.Millisecond, SettleMax: 40 * time.Millisecond,
+	cfg2 := Config{SysBlock: sys2.dir, DrainTimeout: 2 * time.Second, Settle: time.Millisecond, SettleMax: 40 * time.Millisecond,
 		Logf: func(f string, a ...interface{}) { mu.Lock(); said = append(said, fmt.Sprintf(f, a...)); mu.Unlock() }}
 	tr2 := newTracker(cfg2.withDefaults(), newFake(), "boot-1")
 	defer tr2.Close()

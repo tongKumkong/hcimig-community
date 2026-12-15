@@ -169,8 +169,13 @@ func (b *Batch) viewSince(since int64) Batch {
 type batches struct {
 	mu   sync.Mutex
 	byID map[string]*Batch
-	keys map[string]string // key -> id
+	keys map[string]string // batchKey(account, key) -> id
 }
+
+// batchKey: a request's key is its account's own (the admin token's is
+// account ""): the same key from another account starts that account's
+// own batch and never answers with this one.
+func batchKey(account, key string) string { return account + "\x00" + key }
 
 // keepBatches: finished batches kept for their results.
 const keepBatches = 50
@@ -232,7 +237,7 @@ func (m *Manager) startBatch(req BatchReq) (*Batch, bool, error) {
 	}
 	if req.Key != "" {
 		m.bt.mu.Lock()
-		if id, ok := m.bt.keys[req.Key]; ok {
+		if id, ok := m.bt.keys[batchKey(accountName(req.acct), req.Key)]; ok {
 			b := m.bt.byID[id]
 			m.bt.mu.Unlock()
 			if b != nil {
@@ -397,13 +402,13 @@ func (m *Manager) startBatch(req BatchReq) (*Batch, bool, error) {
 	}
 	b.progress()
 	m.bt.mu.Lock()
-	if req.Key != "" {
-		if id, ok := m.bt.keys[req.Key]; ok && m.bt.byID[id] != nil {
+	if k := batchKey(b.Account, req.Key); req.Key != "" {
+		if id, ok := m.bt.keys[k]; ok && m.bt.byID[id] != nil {
 			o := m.bt.byID[id]
 			m.bt.mu.Unlock()
 			return o, true, nil
 		}
-		m.bt.keys[req.Key] = b.ID
+		m.bt.keys[k] = b.ID
 	}
 	m.bt.byID[b.ID] = b
 	m.pruneBatches()
@@ -432,7 +437,7 @@ func (m *Manager) pruneBatches() {
 		}
 		delete(m.bt.byID, b.ID)
 		if b.Key != "" {
-			delete(m.bt.keys, b.Key)
+			delete(m.bt.keys, batchKey(b.Account, b.Key))
 		}
 	}
 }

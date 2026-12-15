@@ -11,3 +11,7 @@ hcimig-data/
 /.claude/
 # Diagnostics bundles (they hold host names and addresses)
 *.tar.gz
+
+# memory dumps of a crashed test
+*.core
+core

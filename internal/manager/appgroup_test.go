@@ -1178,6 +1178,14 @@ func TestAppGroupScale(t *testing.T) {
 	// Idle: 200 groups, none cutting over.
 	idle := median(5, func() { f.tick() })
 	// Every group starts its cutover in one go (a wave of 200 services).
+	// Making and starting 2,000 machines takes a busy computer under the race
+	// detector minutes, and nobody reports in here as real ones do all the
+	// time: they count as seen until well after the test.
+	f.with(func(m *Manager) {
+		for _, n := range m.Nodes {
+			n.LastSeen = time.Now().Add(time.Hour)
+		}
+	})
 	t0 := time.Now()
 	f.with(func(m *Manager) {
 		for _, g := range m.AppGroups {
@@ -1213,10 +1221,15 @@ func TestAppGroupScale(t *testing.T) {
 	})
 	t.Logf("200 groups x 10 machines: group round idle %s, all 200 cutting over %s; starting all 200 cutovers %s; whole scheduler round %s; GET list %s; GET one group %s", idle, busy, start, whole, list, page)
 	// A scheduler round is every 15 s; the groups' share of it must be small.
-	if idle > 20*time.Millisecond || busy > 400*time.Millisecond {
+	// The race detector makes everything about ten times slower.
+	slow := time.Duration(1)
+	if raceOn {
+		slow = 10
+	}
+	if idle > slow*20*time.Millisecond || busy > slow*400*time.Millisecond {
 		t.Fatalf("the groups' round is too slow: idle %s, all cutting over %s", idle, busy)
 	}
-	if list > 500*time.Millisecond || page > 300*time.Millisecond {
+	if list > slow*500*time.Millisecond || page > slow*300*time.Millisecond {
 		t.Fatalf("too slow: list %s, page %s", list, page)
 	}
 	// Slim state carries no group and no per-machine group field beyond
@@ -1323,35 +1336,35 @@ func TestPlanGroupPutsAMachineIntoItsGroup(t *testing.T) {
 	m := &Manager{Jobs: map[string]*Job{}}
 	j := &Job{ID: "j1", Name: "db01", State: "synced", Plan: &JobPlan{List: "l1", Group: "erp-shop", Order: 2}}
 	m.Jobs[j.ID] = j
-	if note := m.planGroup(j); note != "" || j.AppGroup != "erp-shop" || j.AppTier != 2 || m.AppGroups["erp-shop"] == nil {
+	if note := m.planGroup(j, nil); note != "" || j.AppGroup != "erp-shop" || j.AppTier != 2 || m.AppGroups["erp-shop"] == nil {
 		t.Fatalf("from the list: note %q, group %q tier %d", note, j.AppGroup, j.AppTier)
 	}
 	// The same list again changes nothing and says nothing.
 	lines := len(j.Log)
-	if note := m.planGroup(j); note != "" || len(j.Log) != lines {
+	if note := m.planGroup(j, nil); note != "" || len(j.Log) != lines {
 		t.Fatalf("applied twice: note %q, %d new lines", note, len(j.Log)-lines)
 	}
 	// Another group in a newer list: a machine is in one group at most, so
 	// it stays where it is and the note says so.
 	j.Plan.Group, j.Plan.Order = "erp-web", 1
-	if note := m.planGroup(j); note == "" || j.AppGroup != "erp-shop" || j.AppTier != 2 {
+	if note := m.planGroup(j, nil); note == "" || j.AppGroup != "erp-shop" || j.AppTier != 2 {
 		t.Fatalf("another group: note %q, group %q tier %d", note, j.AppGroup, j.AppTier)
 	}
 	// A name that is no group's name, on a machine without a group: added
 	// to none, with the reason.
 	k := &Job{ID: "j2", Name: "web01", State: "synced", Plan: &JobPlan{List: "l1", Group: "ERP shop (prod)", Order: 1}}
 	m.Jobs[k.ID] = k
-	if note := m.planGroup(k); note == "" || k.AppGroup != "" {
+	if note := m.planGroup(k, nil); note == "" || k.AppGroup != "" {
 		t.Fatalf("a name with spaces: note %q, group %q", note, k.AppGroup)
 	}
 	// An order that is not a tier: the group is joined with the first tier.
 	k.Plan.Group, k.Plan.Order = "erp-shop", 500
-	if note := m.planGroup(k); note == "" || k.AppGroup != "erp-shop" || k.AppTier < 1 || k.AppTier > appGroupMaxTier {
+	if note := m.planGroup(k, nil); note == "" || k.AppGroup != "erp-shop" || k.AppTier < 1 || k.AppTier > appGroupMaxTier {
 		t.Fatalf("an order that is no tier: note %q, group %q tier %d", note, k.AppGroup, k.AppTier)
 	}
 	// No group in the list: not taken out.
 	j.Plan.Group = ""
-	if note := m.planGroup(j); note != "" || j.AppGroup != "erp-shop" {
+	if note := m.planGroup(j, nil); note != "" || j.AppGroup != "erp-shop" {
 		t.Fatalf("a list without a group took the machine out: %q", j.AppGroup)
 	}
 }

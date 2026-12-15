@@ -21,10 +21,16 @@ OK_=$'\e[1;37;42m'; BAD_=$'\e[1;37;41m'; WARN_=$'\e[1;30;43m'; BUSY_=$'\e[1;37;4
 nics() { for p in /sys/class/net/*; do [ -e "$p/device" ] && basename "$p"; done; }
 cfgget() { jq -r --arg k "$1" '.[$k] // empty' "$cfg" 2>/dev/null; }
 cfgset() { local t; t=$(mktemp); jq --arg k "$1" --arg v "$2" '.[$k]=$v' "$cfg" 2>/dev/null > "$t" || echo "{\"$1\":\"$2\"}" > "$t"; cat "$t" > "$cfg"; rm -f "$t"; }
-mgr_host() { cfgget manager | sed -E 's#^https?://##; s#[/\#].*$##'; }
+# The manager's host and port from the settings, as two words ("10.0.0.5
+# 8443", "[fd00::5] 8443"), or nothing when the address is not a valid one
+# (config-rules: load-config refuses such an address at the start).
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/hcimig/config-rules"
+mgr_addr() { manager_addr "$(cfgget manager)"; }
 unit() { case "$mode" in manager) echo hcimig-manager ;; collector) echo hcimig-collector ;; source) echo hcimig-source ;; *) echo hcimig-receiver ;; esac; }
 is_vm() { systemd-detect-virt -q 2>/dev/null; }
-tcp_open() { timeout 3 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+# tcp_open HOST PORT: whether a connection opens. Host and port are passed
+# to the inner shell as arguments, never as part of its program.
+tcp_open() { local h=${1#\[}; h=${h%\]}; timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$h" "$2" 2>/dev/null; }
 
 lldp_of() { # interface -> "switch port Gi1/0/12 vlan 20"
   lldpcli -f keyvalue show neighbors ports "$1" 2>/dev/null | awk -F= -v i="$1" '
@@ -77,10 +83,12 @@ gather() {
   GW=$(ip -4 route show default 2>/dev/null | awk '{print $3; exit}'); GW_OK=0
   [ -n "$GW" ] && ping -c1 -W1 "$GW" >/dev/null 2>&1 && GW_OK=1
 
-  MGR=$(mgr_host); MGR_OK=0
-  if [ -n "$MGR" ]; then
-    local h=${MGR%:*} p=${MGR##*:}; [ "$p" = "$MGR" ] && p=8443
-    tcp_open "$h" "$p" && MGR_OK=1
+  MGR=""; MGR_OK=0
+  if [ -n "$(cfgget manager)" ]; then
+    local h p
+    read -r h p <<< "$(mgr_addr)"
+    if [ -n "$h" ]; then MGR="$h:$p"; tcp_open "$h" "$p" && MGR_OK=1
+    else MGR="(not a valid address)"; fi
   fi
 
   SVC=$(systemctl is-active "$(unit)" 2>/dev/null); SVC=${SVC:-unknown}
@@ -143,7 +151,11 @@ verdict() {
 }
 
 verdict_now() {
-  if [ "$NIC_COUNT" = 0 ]; then
+  if [ -s /run/hcimig/config-error ]; then
+    # load-config did not use the settings of this start: nothing runs.
+    V_TONE=bad; V_TAG="SETTINGS NOT USED"; V_TEXT="The settings of this start were refused: nothing runs by itself."
+    V_MORE="$(head -1 /run/hcimig/config-error | cut -c1-300)"
+  elif [ "$NIC_COUNT" = 0 ]; then
     V_TONE=bad; V_TAG="NO NETWORK CARD"; V_TEXT="This machine has no network card that Linux can use."
     V_MORE="Add a network card (e1000 or virtio) to the VM, then press r to reboot."
   elif [ "$LINK_UP" = 0 ]; then
@@ -507,6 +519,11 @@ set_manager() {
   echo "  At another site: use the public address and a join code (hj1-...) instead."
   echo
   read -rp "  Manager URL (https://ip:8443#sha256=...), empty to cancel: " u; [ -n "$u" ] || return
+  if ! manager_addr "$u" >/dev/null; then
+    echo "  ${RED}Not saved: that is not a manager address.${N} It looks like https://10.0.0.5:8443#sha256=..."
+    echo "  (the host is a name, an IPv4 address or an IPv6 address in brackets)."
+    pause; return
+  fi
   read -rp "  Enrollment secret or join code (empty to keep the current one): " e
   e=$(printf '%s' "$e" | tr -d '[:space:]')
   cfgset manager "$u"; [ -n "$e" ] && cfgset enroll "$e"
@@ -521,7 +538,8 @@ conn_test() {
   title "Test a connection"
   read -rp "  Host or IP to test (empty = gateway and manager): " t
   echo
-  for h in ${t:-$(ip -4 route show default | awk '{print $3; exit}') $(mgr_host | sed 's/:.*//')}; do
+  for h in ${t:-$(ip -4 route show default | awk '{print $3; exit}') $(mgr_addr | cut -d' ' -f1)}; do
+    h=${h#\[}; h=${h%\]}
     [ -n "$h" ] || continue
     if ping -c3 -W2 "$h" >/dev/null 2>&1; then echo "  ping $h        ${GRN}answers${N}"; else echo "  ping $h        ${RED}no answer${N}"; fi
     for p in 8443 7443; do

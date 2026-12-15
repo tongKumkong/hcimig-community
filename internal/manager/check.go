@@ -98,7 +98,7 @@ func (nutanixKind) check(m *Manager, c *Connection, deep bool, o checkOpts) *com
 		return noPassword("nutanix", c.Name)
 	}
 	return nutanix.Probe(nutanix.Config{URL: c.URL, User: c.User, Password: c.password, Thumbprint: c.Thumbprint,
-		Insecure: c.Thumbprint == "", Logf: m.logf, Trace: m.tr}, c.Name)
+		Logf: m.logf, Trace: m.tr}, c.Name)
 }
 
 // The host agent checks its own host when it enrolls and when asked; the
@@ -214,12 +214,18 @@ func (m *Manager) checkConnection(name string, deep bool, o checkOpts) (*compat.
 		return nil, errors.New("a check of this connection is already running; wait for it")
 	}
 	c.checking = true
+	unpinned := c.needsPin()
 	m.mu.Unlock()
 	m.nudge()
 	m.tr.Event(trace.Info, "check", fmt.Sprintf("checking %s connection %s (%s)", c.Kind, name, map[bool]string{true: "deep", false: "read-only"}[deep]),
 		trace.F{"connection": name, "kind": c.Kind, "deep": deep, "vm": o.VM})
-	r := k.check(m, c, deep, o)
-	if r != nil && r.Verdict != compat.Ready {
+	var r *compat.Report
+	if unpinned {
+		r = m.pinWanted(c) // its sign-in goes nowhere until a certificate is pinned
+	} else {
+		r = k.check(m, c, deep, o)
+	}
+	if r != nil && r.Verdict != compat.Ready && !unpinned {
 		// A changed certificate is said as such (certpin.go).
 		if retry, cerr := m.certCheck(c); cerr != nil {
 			r.Checks = append([]compat.Check{{ID: "certificate", Title: "The server shows the certificate pinned when it was added", Core: true,
@@ -363,6 +369,8 @@ func (m *Manager) checkDestination(name string, deep bool) (*compat.Report, erro
 		r.Finish()
 	case c.password == "":
 		r = noPassword("hci-destination", name)
+	case c.needsPin():
+		r = m.pinWanted(c)
 	default:
 		m.tr.Event(trace.Info, "check", fmt.Sprintf("checking HCI destination %s (%s)", name, map[bool]string{true: "deep", false: "read-only"}[deep]),
 			trace.F{"destination": name, "connection": c.Name, "deep": deep})

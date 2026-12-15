@@ -30,6 +30,7 @@ label_like() { :; }
 edit_inplace() { local f=$1 t; shift; t=$(mktemp); if sed "$@" "$f" > "$t" && ! cmp -s "$t" "$f"; then cat "$t" > "$f"; fi; rm -f "$t"; }
 declare -A OPT
 opt()  { local v=${OPT[$1]:-}; echo "${v:-$2}"; }
+eval "$(sed -n '/^# BEGIN kernels/,/^# END kernels/p' "$FIN")"
 eval "$(sed -n '/^# BEGIN nics/,/^# END nics/p' "$FIN")"
 type fix_nics >/dev/null 2>&1 && ok "the nics block loads on its own" || { fail "block not found"; exit 1; }
 has()  { grep -qF -- "$1" "$2" && ok "$3" || fail "$3 (missing: $1)"; }
@@ -380,6 +381,9 @@ case "$VIRTIO_NET_WHY" in *2.6.18-8.el5:virtio_net*) ok "virtio_net: the kernel 
 vnguest c; vnkern 6.8.0-1 module; mkdir -p "$R/lib/modules/5.4.0-old"; : > "$R/lib/modules/5.4.0-old/modules.dep"
 check_virtio_net > "$OUT" 2>&1
 [ "$VIRTIO_NET_OK" = 1 ] && ok "virtio_net: a module tree of a kernel no longer in /boot does not count" || fail "virtio_net: leftover tree counted: $VIRTIO_NET_WHY"
+vnguest e; vnkern 5.10.134-16.2.an8 module; mkdir -p "$R/lib/modules/5.10.134-16.an8/extra"; : > "$R/lib/modules/5.10.134-16.an8/modules.dep"; : > "$R/boot/initramfs-5.10.134-16.an8.img"
+check_virtio_net > "$OUT" 2>&1
+[ "$VIRTIO_NET_OK" = 1 ] && has 'all 1 kernel(s) carry virtio_net' "$OUT" "virtio_net: a third party's driver folder with a ramdisk, but no kernel, does not count" || fail "virtio_net: no kernel, but counted: $VIRTIO_NET_WHY"
 vnguest d; check_virtio_net > "$OUT" 2>&1
 [ "$VIRTIO_NET_OK" = 0 ] && ok "virtio_net: no kernel found: no" || fail "virtio_net: no kernel: yes"
 VIRTIO_NET_OK=0

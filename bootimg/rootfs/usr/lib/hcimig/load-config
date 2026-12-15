@@ -6,25 +6,81 @@
 mkdir -p /run/hcimig /run/systemd/network
 cfg=/run/hcimig/config.json
 echo '{}' > "$cfg"
+rm -f /run/hcimig/config-error /run/hcimig/medium
+. "$(dirname "$0")/config-rules"
 
-# 1. Boot medium (CD or USB) labelled HCIMIG. Absent when network-booted.
-for i in $(seq 1 20); do
-  dev=$(blkid -L HCIMIG 2>/dev/null) && break
-  udevadm settle -t 1 2>/dev/null; sleep 0.5
+# refuse REASON: the settings of this start cannot be used. Nothing then
+# runs by itself (rescue mode), and the reason is on the console at once and
+# on the menu's screen: a machine that silently took other settings, or
+# none, would be worse.
+refused=0
+refuse() {
+  [ "$refused" = 1 ] && return
+  refused=1
+  printf '%s\n' "$1" > /run/hcimig/config-error
+  echo "load-config: $1" >&2
+  printf '\nhcimig: THE SETTINGS OF THIS START ARE NOT USED.\n  %s\n\n' "$1" > /dev/console 2>/dev/null
+}
+
+# 1. The boot medium. The settings are read from one device only: the one
+# the first stage found and checked (stage1/init writes its name into
+# /etc/hcimig-medium) or, after a compatibility start or a network boot
+# (no first stage), the one ISO 9660 volume labelled HCIMIG on a CD drive or
+# a USB or card-reader device (config-rules). A volume labelled HCIMIG on any
+# other disk is never read: a new VM carries the disks copied from its
+# source, and whatever is on them must not choose its manager.
+medium=""
+if [ -e /etc/hcimig-medium ]; then
+  read -r n _ < /etc/hcimig-medium
+  case "$n" in
+    ""|*[!A-Za-z0-9_-]*) refuse "the first stage left no usable name of the boot medium (\"$n\"). Start the machine again." ;;
+    *) medium=$n ;;
+  esac
+else
+  # No first stage: absent when network-booted. Wait a little for slow
+  # drives, as before.
+  for i in $(seq 1 20); do
+    cands=$(blkid -t LABEL=HCIMIG -o device 2>/dev/null | while read -r d; do
+      n=${d#/dev/}
+      [ "$(medium_class "$n")" != disk ] && [ "$(blkid -o value -s TYPE "$d" 2>/dev/null)" = iso9660 ] && echo "$n"
+    done)
+    [ -n "$cands" ] && break
+    udevadm settle -t 1 2>/dev/null; sleep 0.5
+  done
+  medium=$(printf '%s\n' "$cands" | medium_pick); rc=$?
+  if [ "$rc" = 2 ]; then
+    refuse "more than one hcimig CD or USB stick is attached ($(echo $medium | sed 's/ /, /g')) and this start cannot tell which one it came from. Detach the ones not meant for this machine and start it again."
+    medium=""
+  fi
+fi
+# Every other volume with that label: one line each, in the log.
+blkid -t LABEL=HCIMIG -o device 2>/dev/null | while read -r d; do
+  n=${d#/dev/}
+  [ -n "$medium" ] && [ "$(medium_disk "$n")" = "$(medium_disk "$medium")" ] && continue
+  echo "load-config: a volume labelled HCIMIG on $d was not used: settings are read only from the boot medium${medium:+ (/dev/$medium)}, never from another disk" >&2
 done
-if [ -n "$dev" ]; then
+if [ -n "$medium" ]; then
   mkdir -p /run/hcimig/cd
-  if mount -o ro "$dev" /run/hcimig/cd 2>/dev/null; then
+  mounted=0
+  for i in $(seq 1 10); do
+    mount -t iso9660 -o ro "/dev/$medium" /run/hcimig/cd 2>/dev/null && { mounted=1; break; }
+    udevadm settle -t 1 2>/dev/null; sleep 0.5
+  done
+  if [ "$mounted" = 1 ]; then
+    echo "/dev/$medium" > /run/hcimig/medium
     if [ -f /run/hcimig/cd/hcimig/config.json ]; then
       tail -n +2 /run/hcimig/cd/hcimig/config.json | tr -d '\0' > /run/hcimig/slot.json
       jq -e 'type=="object"' /run/hcimig/slot.json >/dev/null 2>&1 && cp /run/hcimig/slot.json "$cfg"
     fi
     umount /run/hcimig/cd
+  else
+    refuse "the boot medium /dev/$medium cannot be read. Check that the hcimig CD or USB stick is still attached, and start the machine again."
   fi
 fi
 
 # 2. Kernel command line: hcimig.<key>=<value>
 cmdkeys=" "
+set -f   # words of the command line are not file name patterns
 for w in ${HCIMIG_CMDLINE-$(cat /proc/cmdline)}; do   # HCIMIG_CMDLINE: tests
   case "$w" in
     hcimig.*=*)
@@ -32,7 +88,26 @@ for w in ${HCIMIG_CMDLINE-$(cat /proc/cmdline)}; do   # HCIMIG_CMDLINE: tests
       jq --arg k "$k" --arg v "$v" '.[$k]=$v' "$cfg" > "$cfg.new" && mv "$cfg.new" "$cfg" ;;
   esac
 done
+set +f
 chmod 600 "$cfg"
+
+# The settings are data: every value is text without control characters
+# (a line break would add a line to a network file), and a manager address
+# is a host name, an IPv4 address or an IPv6 address in brackets, with a
+# port (config-rules). The scripts and the menu rely on this.
+if ! jq -e 'all(.[]; type=="string" and (test("[[:cntrl:]]") | not))' "$cfg" >/dev/null 2>&1; then
+  refuse "the settings of this image hold a value that is not plain text. Make the image again on the manager."
+fi
+for k in manager manager_public; do
+  [ "$refused" = 1 ] && break
+  v=$(jq -r --arg k "$k" '.[$k] // empty' "$cfg" 2>/dev/null)
+  [ -z "$v" ] || manager_addr "$v" >/dev/null ||
+    refuse "\"$(printf '%s' "$v" | tr -cd '[:print:]' | cut -c1-80)\" is not a valid manager address (https://host:port, the host a name, an IPv4 address or an IPv6 address in brackets). Start this machine again from an image made by your manager."
+done
+if [ "$refused" = 1 ]; then
+  mv -f "$cfg" /run/hcimig/config.refused.json
+  echo '{"mode":"shell"}' > "$cfg"; chmod 600 "$cfg"
+fi
 
 # Role of this machine: receiver (default), source, manager, collector or shell.
 mode=$(jq -r '.mode // "receiver"' "$cfg")

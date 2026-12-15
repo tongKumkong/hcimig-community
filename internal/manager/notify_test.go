@@ -469,10 +469,10 @@ func TestNotifyNeverBlocksTheManagerAndRetries(t *testing.T) {
 	h := newHookSrv(t)
 	m, srv, _ := notifyTestManager(t, h, nil)
 	oldRetry, oldTO := notifyRetry, notifyTimeout
-	notifyRetry, notifyTimeout = []time.Duration{0, 10 * time.Millisecond, 10 * time.Millisecond}, 300*time.Millisecond
-	defer func() { notifyRetry, notifyTimeout = oldRetry, oldTO }()
+	notifyRetry, notifyTimeout = []time.Duration{0, 10 * time.Millisecond, 10 * time.Millisecond}, 10*time.Second
+	defer func() { m.ntf.wg.Wait(); notifyRetry, notifyTimeout = oldRetry, oldTO }() // no sender still reads them
 
-	h.set(200, "", 250*time.Millisecond) // slow
+	h.set(200, "", 2*time.Second) // slow
 	t0 := time.Now()
 	m.mu.Lock()
 	for i := 0; i < 2*notifyQueueMax; i++ { // far more than the line holds
@@ -480,7 +480,7 @@ func TestNotifyNeverBlocksTheManagerAndRetries(t *testing.T) {
 	}
 	m.mu.Unlock()
 	m.notifyFlush()
-	if d := time.Since(t0); d > 200*time.Millisecond {
+	if d := time.Since(t0); d > time.Second {
 		t.Fatalf("telling and flushing took %s with a slow destination", d)
 	}
 	// The manager works while the message is under way.

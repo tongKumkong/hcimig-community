@@ -1,6 +1,8 @@
 package manager
 
 import (
+	"encoding/json"
+	"net"
 	"strings"
 
 	"hcimig/internal/trace"
@@ -18,6 +20,7 @@ import (
 //	[finalize] RESULT network=off (switched off in Settings)
 //	[finalize] RESULT network=off (switched off for this machine)
 //	[finalize] RESULT network=off (a test VM is not given the source's addresses)
+//	[finalize] RESULT network=platform (the source's fixed address is not in the new network, ...)
 //
 // The machine's page shows it next to the result of the cutover.
 
@@ -50,6 +53,8 @@ func (m *Manager) networkNote(j *Job) {
 		j.Detail += "; " + netScheduled + rest + "), result in %SystemRoot%\\Temp\\hcimig-net.log"
 	case "dhcp":
 		j.Detail += "; IP settings: DHCP, nothing to give back"
+	case "platform":
+		j.Detail += "; IP settings: " + rest
 	case "not-restored":
 		j.Detail += "; fixed IP settings NOT given back (" + rest + "): type them on the console, the record lists them"
 		j.addLog("TYPE THE FIXED IP SETTINGS BY HAND on the new VM's console: " + rest + ". The lines \"network: NOT given back\" above list them")
@@ -95,4 +100,72 @@ func (m *Manager) networkFirstStart(j *Job, said string) {
 	}
 	j.logStep(trace.Warn, "network.first-start", trace.PhFail, "LOOK AT THE FIXED IP SETTINGS on the new VM: its first start reports \""+said+
 		"\". Look at its cards (ipconfig /all) and at %SystemRoot%\\Temp\\hcimig-net.log there, which names the card and has netsh's answers; type what is missing by hand, the lines \"network:\" above list the settings", trace.F{"said": said})
+}
+
+// cardAddr is what the adaptation is told of one card of the new VM: the
+// address chosen for it and the subnet it goes to (finalize.sh, block
+// cardaddrs). Empty where nothing is known.
+type cardAddr struct {
+	IP   string `json:"ip,omitempty"`
+	CIDR string `json:"cidr,omitempty"`
+	GW   string `json:"gw,omitempty"`
+	DHCP bool   `json:"dhcp,omitempty"`
+}
+
+// cardAddrs: the cards of a job that goes to an SCP tenant, in order, as
+// JSON; "" when no card is on a VPC subnet. Without it a Windows got the
+// source's fixed address back on a subnet that had given its card another
+// one, and nothing reached it until the platform's tools were installed
+// (the lab, 2026-12-14). m.mu held.
+func (m *Manager) cardAddrs(j *Job) string {
+	out, known := m.cardAddrList(j)
+	if !known {
+		return ""
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// cardAddrList: one entry per card of a job that goes to an SCP tenant;
+// known is false when nothing is known of any of them. m.mu held.
+func (m *Manager) cardAddrList(j *Job) ([]cardAddr, bool) {
+	t := j.Target
+	if t == nil || t.SCP == "" {
+		return nil, false
+	}
+	pl := m.scpc.place(t.SCP, t.Tenant, t.Pool)
+	out, known := make([]cardAddr, len(t.Cards)), false
+	for i, cd := range t.Cards {
+		out[i].IP = cd.IP
+		if pl != nil && cd.Network != "" {
+			if n, ok := findNetwork(pl.Networks, cd.Network); ok && n.Kind == "vpc" {
+				out[i].CIDR, out[i].GW, out[i].DHCP = n.CIDR, n.Gateway, n.DHCP
+			}
+		}
+		known = known || out[i].IP != "" || out[i].CIDR != ""
+	}
+	return out, known
+}
+
+// tenantAway: every card of the new VM goes to a subnet of an SCP tenant
+// and addr lies in none of them. The address look is made from the network
+// the copy runs on, which is another one: a machine that answers for addr
+// there cannot meet the new VM. An address inside a subnet still counts,
+// and so does every card whose network is not known. m.mu held.
+func (m *Manager) tenantAway(j *Job, addr string) bool {
+	cards, _ := m.cardAddrList(j)
+	ip := net.ParseIP(addr)
+	if len(cards) == 0 || ip == nil {
+		return false
+	}
+	for _, c := range cards {
+		_, n, err := net.ParseCIDR(c.CIDR)
+		if err != nil || n.Contains(ip) {
+			return false
+		}
+	}
+	return true
 }

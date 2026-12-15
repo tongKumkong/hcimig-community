@@ -419,7 +419,7 @@ Each part of a scope is a list. `"*"` means all of that kind; an empty list mean
 |---|---|
 | `connections` | source connections whose VMs the account sees and adds |
 | `destinations` | destinations its machines may go to |
-| `tenants` | SCP tenants, written `"<scp connection>/<tenant id or name>"`; `"scp-one/admin"` is the no-tenant case; `"scp-one/*"` is every tenant of that SCP. A job with an SCP target is allowed by its tenant (its HCI destination need not be listed) |
+| `tenants` | SCP tenants, written `"<scp connection>/<tenant id or exact name>"`: the name as SCP shows it, letter case included (a name that several tenants share grants none of them: write the id); `"scp-one/admin"` is the no-tenant case, never a tenant called Admin; `"scp-one/*"` is every tenant of that SCP. A job with an SCP target is allowed by its tenant (its HCI destination need not be listed) |
 | `waves` | waves it sees, fills and runs |
 | `add_sources` | it may add its own source connections; they are then in its scope |
 
@@ -433,7 +433,12 @@ So an account given only a destination sees no machine until it is also given th
 An **operator** may create jobs and batches from a source in scope to a destination or tenant in scope,
 run job actions and many-machine actions on machines it sees, run the actions of waves in scope, and use
 the mapping dry run. Settings, destinations, mapping rules, waves themselves, other connections,
-accounts, backup and restore are admin only.
+accounts, backup and restore are admin only. On a wave that also holds machines outside its scope, an
+operator sees and counts only its own machines, cannot release the wave's hold (an admin does), and
+cannot plan the cutover of an application group that has machines outside its scope. A machine an
+operator adds through a list or a mapping rule joins only an application group the operator may use;
+otherwise it is added without it and its record says why. A batch `key` belongs to the account that
+sends it.
 
 Example: a team that migrates the finance cluster of the north site into one tenant.
 
@@ -451,6 +456,12 @@ Example: a team that migrates the finance cluster of the north site into one ten
 - An account changes its own password in the console; an admin can end all sessions of an account: the
   *Accounts* page says how many sessions an account has open and offers **Sign out everywhere**
   (`POST /api/accounts/{name}/signout`). The account and its password stay as they are.
+- **Disabling an account, making it read-only, or removing it** also ends the install commands it made
+  (machines already added keep working), cancels its running batches and stops its running many-machine
+  operations. Enabled again, it is shown a new install command.
+- **A removed account's** connections, machines, jobs, batches, groups and lists stay, marked
+  `<name> (removed)` ("set up by op-finance (removed)"): admins see them; a new account given the same
+  name starts empty and takes none of them over.
 
 When an operator tries something it may not do, it gets `403` with a sentence like
 "your account op-finance (operator) may not ..." followed by what it tried. Other refusals you may see:
@@ -461,7 +472,12 @@ When an operator tries something it may not do, it gets `403` with a sentence li
 | "your account op-finance may not add machines of vc-south" | that connection is not in its scope |
 | "your account op-finance may not migrate to destination hci-b" | that destination is not in its scope |
 | "your account op-finance may not migrate into SCP tenant tenant-two" | that tenant is not in its scope |
+| "your account op-finance may not migrate into SCP tenant tenant-one (the entry "scp-one/TENANT-ONE" of your account's scope is not this tenant's exact name, "tenant-one": …)" | the scope names the tenant in another letter case; an admin writes the exact name or the tenant's id into the scope. With "names more than one SCP tenant": several tenants have that name, and the scope needs the id |
 | "your account op-finance may not use wave w-payroll" | that wave is not in its scope |
+| "your account op-finance may not migrate into that SCP resource pool and tenant: it is not in your account's scope" | an SCP target (given, or chosen by a rule, a wave or a default) is outside its tenants; the same sentence whatever is there |
+| "wave w-finance has machines outside the scope of your account op-finance: an admin releases its hold" | the wave is shared with machines it does not see |
+| "the name "vc-old" is still used by machines of a removed connection: choose another name (an admin can add that connection again under it)" | that name belonged to a connection an admin removed; its machines would come with it |
+| "your account op-finance is no longer active" | work it started (a batch) after the account was disabled or removed |
 
 ---
 
@@ -956,6 +972,14 @@ SCP's id. Case and spacing do not matter. A classic switch is named by its name,
 group as `edge / port group`. `=address` after the name gives the card a fixed address on a VPC
 subnet; the console's set-up form has no field for that yet (command line and API only).
 
+**The address inside the system.** A Windows with a fixed address gets the address chosen here at its
+first start, with the subnet's mask and gateway and the source's DNS servers. With no address chosen, it
+gets the source's back when that is in the subnet, and otherwise keeps DHCP and takes what the subnet
+gives. A Linux with DHCP takes the subnet's address. The files of a Linux with a fixed address are not
+changed by hcimig; Sangfor's guest tools set the subnet's address once they are installed, some minutes
+after the first start (seen on CentOS 7 and Windows 7). With the tools install switched off, hcimig warns
+and you set the address on the new VM's console.
+
 `--storage-class` is needed only when the tenant has quota for more than one storage class in that
 pool.
 
@@ -967,6 +991,11 @@ most 10 minutes old.
 
 Before you start a large wave into a tenant, run the dry run (section 5.4) and read `totals[].quota`.
 The tenant picker also shows what is left per pool when the manager has read it in the last 10 minutes.
+
+A tenant's quota for its own images (SCP: *Private Image Repository*) is not used by a migration: the
+manager uploads its boot image into the admin project. It counts only when somebody uploads a hcimig ISO
+into the tenant by hand, for example to run a manager there: about 210 MB for each version, so delete the
+older ones that no VM uses.
 
 ### 7.4 The checks before anything is copied
 
@@ -986,6 +1015,8 @@ refusal is a `400` (in a batch: the VM's `reason`). Each sentence, what it means
 | "tenant tenant-one has quota for 2 storage classes in pool Pool-A: say which one the disks go on (storage_class): ..." | more than one storage class | give `--storage-class`; the list shows what is left in each |
 | "tenant tenant-one has no quota for storage class "Gold" in pool Pool-A: choose one of ..." | that class is not in the tenant's quota | choose one from the list |
 | "SCP scp-one has no resource pool "az-9"" / "SCP scp-one has no tenant "tenant-x"" | wrong id or name | check the pickers |
+| "SCP scp-one has no tenant named exactly "TENANT-ONE" (tenant names are matched with their letter case; SCP has "tenant-one"): write the name as SCP shows it, or the tenant's id" | the tenant's name differs in letter case | write it as SCP shows it, or give the id (the console's pickers send ids) |
+| "SCP scp-one has 2 tenants named "finance" (ids ...): name the tenant by its id" | several tenants share that name | give the tenant's id |
 | "resource pool Pool-A is HCI 192.0.2.11, which has 2 destinations (hci-a, hci-a2): say which one (destination)" | the pool's HCI has several destinations | add `destination` |
 | "destination hci-b does not make VMs on HCI 192.0.2.11, the cluster of resource pool Pool-A (that HCI's: hci-a)" | destination and pool do not match | use the destination of the pool's HCI |
 | "there are 2 SCP connections (scp-one, scp-two): say which one (scp)" | ambiguous | give `--scp` |
@@ -1005,7 +1036,7 @@ check:
 | Datastore in the resource pool | the datastore the destination names, or the virtual datastore with most room | "the resource pool has no datastore "gold-1" (it has: ...)": change the destination's settings |
 | Memory and CPU of the pool's cluster | what SCP reports for the cluster: memory free, CPU in use | a warning, never a block: "cluster ... has 12 GB of memory free", "cluster ...'s CPU is 95% busy" (under a tenth of the memory free, or CPU over 90%): look at the cluster before a large wave goes there |
 | Network of the new VMs while they copy | each network the destination names, among the admin project's classic networks and edge port groups in the pool | "the admin project has no classic network or edge port group "copy-net" in this resource pool (it has: ...)": change the settings |
-| Boot image in SCP | whether hcimig's boot image is in SCP for this pool; when it is not, it is uploaded with the first new VM | a warning, never a block: "SCP did not list its images ..." (the account needs the right to list and upload images) |
+| Boot image in SCP | whether hcimig's boot image is in SCP for this pool; when it is not, it is uploaded with the first new VM. Only an image the manager uploaded itself (in the admin project, with its description and the boot image's size) is used; one of the same name that anyone else made is left alone and named on this line ("SCP has 1 image(s) named ... of another owner or not made by this manager, left alone: no new VM starts from them (...)") | a warning, never a block: "SCP did not list its images ..." (the account needs the right to list and upload images) |
 | Boot image in SCP (an image you named) | that the ISO image the destination names is in SCP, ready, and in this pool | a block, because nothing is uploaded in its place: "SCP has no image "..."": upload the boot ISO in SCP, or let the manager upload it |
 | Storage policy of the new VMs' disks | only when the destination names one: that the datastore has it | "datastore ... has no storage policy "..." (it has: ...)": change the settings |
 | Make, read and delete a test VM through SCP | only in the deep check: a small VM made as a migration makes one, read back, deleted | SCP's own sentence for what it refused; a block until a check passes again |
@@ -1048,8 +1079,11 @@ host name, attaching the image); that still shows at the first machine.
 
 Each step is in the job's log by name:
 
-1. `scp.find`: SCP looks for the new VM by its exact name in the pool, confirmed by a MAC address. It
-   asks again until SCP lists it (3 minutes at first; the deadline adapts to how long SCP took before).
+1. `scp.find`: SCP looks for the new VM by its exact name in the pool, confirmed by a MAC address, in
+   the admin project (where a VM made on HCI appears) or the target tenant only: a VM of that name in
+   any other project is left alone. A hand-over done again uses the VM found the first time, by its SCP
+   id. It asks again until SCP lists it (3 minutes at first; the deadline adapts to how long SCP took
+   before).
 2. `scp.allocate` (only with a tenant): about 45 s. SCP detaches the card; that is expected.
 3. `scp.place`: one edit for the group and the cards. MACs and every other card setting are kept; only
    the network changes.
@@ -1085,6 +1119,7 @@ Hand-over failures and what to do:
 | "SCP has no VM named "fin-db01-hci" in pool Pool-A: check that the VM exists on the HCI cluster of this pool and that SCP has picked it up (it can take a few minutes after the VM is made)" | SCP has not listed the VM yet | wait a few minutes, then Hand over again |
 | "SCP has 2 VMs named "fin-db01-hci" in pool Pool-A that match (ids ...): rename the extra ones in HCI or SCP so the VM to hand over is unique, then try again" | name clash | rename the other VM, then Hand over again |
 | "SCP has a VM named "fin-db01-hci" in pool Pool-A, but none of its network cards (...) has the MAC address of the migrated VM (...): it may be another VM with the same name" | a different VM with that name | find and rename it |
+| "SCP lists a VM named "fin-db01-hci" in pool Pool-A with the new VM's MAC address only in another project (...), neither the admin project, where a VM made on HCI appears, nor the target tenant: it is not taken as the new VM and nothing is handed over ..." | a VM in another project has the new VM's name and MAC address, and the new VM itself was not listed in time | look in SCP at who made that VM; if the new VM is still to appear, Hand over again later |
 | "SCP task ... still running after ...: it may still finish; look it up in SCP's operation log" | SCP is slow | check SCP's operation log; Hand over again is safe |
 | "SCP task ... failed without saying why: look it up in SCP's operation log" | SCP failed | read SCP's log, fix, Hand over again |
 | "the manager restarted during the hand-over" | restart in the middle | Hand over again |
@@ -1452,6 +1487,10 @@ and change nothing). Nobody answers: one line in the record, and the cutover goe
 **the new VM is not switched to its own disk and not started**, nothing is done to the source, and the
 machine is in Problems ("Not started: the source's address is in use"). Its page names the address and
 the MAC address that answered, and says whether that is the source itself or another machine.
+
+Two answers stop nothing, and the record says why: an address the source had from DHCP, which the new VM
+will not hold; and, for a new VM in an SCP tenant, an address outside the tenant's subnets (the look is
+made on the network the copy runs on, not on the tenant's subnet).
 
 This is what happens with the default choice "Leave it as it is" when the source and the new VM are on
 the same network: the cutover ends waiting for you instead of starting a second machine with the same
@@ -2094,6 +2133,7 @@ What the report cannot do:
    "The connection <name> needs its sign-in".
 5. Collectors update by themselves (9.2).
 6. New VMs that run an older boot image: see 9.3.
+7. Once, after upgrading to this release: section 9.6.
 
 The first start of a release with one file per job converts the old `state.json` once (at 20,000
 machines this takes about 10 s more than a usual start) and keeps it as `state.json.before-split`
@@ -2161,7 +2201,7 @@ Nothing to do at the update. What changes:
   the console (Add a machine) at https://… and run it again."
 - **The agent stays installed as a service.** Run as root (`sudo`) or in an elevated PowerShell, the
   command enrols the machine and leaves a service that starts at boot and restarts after a failure:
-  Linux `hcimig-agent.service` (or a line in `/etc/rc.local` without systemd), Windows a startup task
+  Linux `hcimig-agent.service` (without systemd a line in `/etc/rc.local`, on SUSE 11 in `/etc/init.d/after.local`), Windows a startup task
   `hcimig-agent` running as SYSTEM. Its identity is in `/var/lib/hcimig/node.json` or
   `%ProgramData%\hcimig\node.json`, readable by root / SYSTEM and Administrators only; the install code
   is never written. `--foreground` runs it in the terminal only.
@@ -2169,8 +2209,9 @@ Nothing to do at the update. What changes:
   the service, the identity file and the program. The copy on the new VM loses them too. Both take
   hcimig's log spools wherever the agent or its install run kept them: under the cache folder of the
   account that ran it (`$XDG_CACHE_HOME/hcimig`, `~/.cache/hcimig`, also root's and, after `sudo`, the
-  user's) and under the temporary folder (`$TMPDIR/hcimig`, `/tmp/hcimig`, `/var/tmp/hcimig`; the
-  service, which runs without a home, writes there), then those folders when they are empty. Only
+  user's), under the temporary folder (`$TMPDIR/hcimig`, `/tmp/hcimig`, `/var/tmp/hcimig`, where a
+  service of an earlier version wrote) and beside the service's node file (`/var/lib/hcimig`), then
+  those folders when they are empty. Only
   folders named `hcimig`, only `log-spool-*` in them, and in those only the files a spool consists of; a
   folder with anything else in it is kept and listed as LEFT with what is in it. A removal by hand stops
   the service first, so that its last lines do not make its spool again. The last line says the result
@@ -2260,6 +2301,89 @@ The console asks `GET /api/capabilities`. A manager from before that call answer
 says once that the manager is older and hides what it does not have. Scripts should do the same: check
 `features` with "contains" before using a family of calls.
 
+### 9.6 After upgrading to this release
+
+Once, after the first start of this release on a manager that ran an earlier one:
+
+- **Replace the admin token.** Backups made by earlier releases hold it whenever the manager kept
+  sign-ins (the default), so every copy of such a backup carries a token that works. On the manager
+  machine: `hcimig ctl manager rotate-admin-token --yes`; or in the console, signed in as an admin:
+  *Settings > Sign-in and security > Console password > Renew the admin token*. The old token stops at
+  once, together with the browser sessions opened with it; the console password does not change. The
+  new token is only in `<data>/admin-token` on the manager machine: `hcimig ctl` there reads it by
+  itself, and a script on another machine needs it copied over. A token set by `admin_token` in the boot
+  image's configuration (`HCIMIG_ADMIN_TOKEN`) is changed there instead, followed by a restart. Backups
+  made from now on never hold the token; destroy the old ones you do not need.
+- **Connections without an accepted certificate.** A connection an earlier release added without
+  pinning its certificate, whose server did not answer at this start, is not signed in to any more. Its
+  card says "No certificate is trusted yet: nothing is sent to this server", and its machines cannot be
+  read or copied. Check the connection once the server answers, compare the SHA-256 the card shows with
+  the server's own certificate, and press **Trust this certificate** (admin); or sign in to the
+  connection again, which pins the certificate the server shows then. Without the console:
+  `POST /api/connections/{name}/certificate` (`hcimig ctl check <connection>` prints the same sentence;
+  it has no accept command).
+- **Collectors and Hyper-V hosts are held to their network.** A collector or Hyper-V host that comes
+  back with only its join code is taken back only while it is silent (90 s after its last report) and
+  only from the network it last reported from. One that was moved to another network is refused: update
+  or redeploy the collector from its connection (this makes a new image and code), or run the Hyper-V
+  host command of *Add a machine* on the host again. A collector VM restarted within 90 s of its last
+  report waits until the 90 s have passed.
+- **Waves shared between scopes.** An operator whose wave also holds machines outside its scope now
+  sees only its own machines on the wave's page and cannot release the wave's hold: an admin does. Plan
+  the cutover of an application group that spans scopes as an admin.
+- **Batch keys are per account.** A script that sent the same `key` from two accounts to reach one
+  batch now gets one batch per account; use one account for such a script.
+- **A new VM that restarts from another address** (a lost DHCP lease, a changed reservation) pauses its
+  job with the problem that two machines claim it, instead of being taken back. Choose **Recreate**.
+- **Source agents get a new secret after each copy**, from their next update on (agents installed as a
+  service update themselves between copies). Until it has updated, an agent keeps its secret, and so
+  does the copy of its node file on the new VM.
+- **The old platform's tools are taken out of new VMs, by default.** From this release a cutover (and a
+  test start) removes VMware Tools / open-vm-tools from the NEW VM: on Linux during the adaptation, on
+  Windows at the first start, without a restart; the source is not touched. A site that wants the old
+  behaviour (the tools stay, a person uninstalls them) switches it off before the next cutover: *Settings
+  > Remove the old platform's tools after migration*, or for one migration its setting
+  `remove_old_tools=off`. See [after-migration.md](after-migration.md), section 5.5.
+- **The Linux agent's log spool moves** at the service's first start of this release, from `/tmp/hcimig`
+  (or `/root/.cache/hcimig`) to `/var/lib/hcimig`, with the events not yet sent. See
+  [changes.md](changes.md), section 1.2.
+- **SCP tenants are matched by id or exact name.** An account scope, a target or a mapping rule that
+  names a tenant in another letter case than SCP shows it no longer reaches that tenant. Saved rules and
+  jobs keep working (they are stored by the tenant's id; only a rule saved while SCP could not be read
+  keeps the name as typed, and is matched the same way). An account whose scope has such an entry no
+  longer sees or acts on that tenant's machines, and a refusal says which entry: an admin writes the
+  name exactly as SCP shows it, or the tenant's id, into the account's scope (*Accounts*). A
+  script that passes `--tenant` with another letter case gets "has no tenant named exactly ..." and must
+  use SCP's spelling or the id. A name that several tenants share is refused as well: use the id.
+- **SCP and HCI boot images.** This release's boot image is uploaded once to each SCP pool and each
+  HCI datastore in use, as after every update. In SCP an image of that name that the manager
+  did not upload itself is now left alone: it is named on the destination's check line and the manager
+  uploads its own beside it. On HCI a file whose name differs in letter case is not used, and a file of the exact name whose listed size is not the boot
+  image's stops the creation of new VMs with a sentence naming the datastore and the file (delete or
+  rename it in HCI). Older boot images are deleted in SCP only when they are the manager's own (admin
+  project, its description).
+- **Windows agents and Hyper-V host services set their folder right.** At its first start after the
+  update (the service updates itself between copies), the service makes `%ProgramData%\hcimig` safe:
+  owner Administrators, SYSTEM and Administrators only, nothing inherited. The machine keeps its
+  identity (a node file whose rights were already SYSTEM and Administrators only is kept). Anything in
+  the folder that hcimig did not make is deleted, one log line each ("... was not made by hcimig ...:
+  it was removed and nothing in it was used"); on client editions of Windows this can be a record of
+  shadow copies or of tries that an earlier build left after a run by hand, so a shadow copy such a
+  record named stays on the machine (`vssadmin list shadows`; delete it there if it is hcimig's). The
+  log then says `state folder check: ...: owner Administrators ..., protected yes, as it must be yes`.
+  When the folder cannot be made safe, the service ends with "the folder ... could not be made safe
+  (...)" and the task starts it again each minute, so the machine shows as not reporting: the sentence
+  names what stands in the way, for example a file there that another program holds open (close it).
+- **A machine started from the boot image may stop at SETTINGS NOT USED.** The image now reads its
+  settings only from the medium it started from and refuses a manager address that is not
+  `https://host:port` (a host name, an IPv4 address or an IPv6 address in brackets) or a value that is
+  not plain text. Its console then shows "THE SETTINGS OF THIS START ARE NOT USED." with the reason,
+  the menu shows **SETTINGS NOT USED** in red, and nothing runs. Use an image made by this manager
+  (**Start it from the boot image again** for a new VM; download or make the image again for a source
+  or a collector), and check the manager's address if the reason names it. A hcimig ISO attached as a
+  plain disk is used only when no CD drive or USB device holds one within 10 seconds, and never after
+  a compatibility start: attach it as a CD drive or a USB device.
+
 ---
 
 ## 10. Backup, restore, and a second manager
@@ -2272,7 +2396,8 @@ hcimig ctl backup /secure/place/mgr-2026-12-12.json      # written with mode 600
 
 One JSON file with the manager's id, its jobs, waves, archive and job logs. It always holds every job's
 token (without them no source reconnects). When the manager keeps sign-ins, it also holds the kept
-platform passwords and the admin token. **Keep the file like a password.** Admin only.
+platform passwords. It never holds the admin token (backups of releases before this one did: see 9.6).
+**Keep the file like a password.** Admin only.
 
 ### 10.2 Restore
 
@@ -2282,9 +2407,13 @@ hcimig ctl restore /secure/place/mgr-2026-12-12.json --yes
 
 The file is checked (format, and that its state belongs to its manager id) and staged. It applies **at
 the next start**: restart the manager. The replaced `state.json`, `state/` folder, `archive.json` and job logs
-are kept as `*.before-restore-<time>`. A file without the admin token keeps the token of the manager it is restored
-on. Refusals: "this is not an hcimig backup file", "the backup's state does not belong to its manager
-id".
+are kept as `*.before-restore-<time>`. The manager keeps its own admin token: a token in a backup of an
+earlier release does not come back. Refusals: "this is not an hcimig backup file", "the backup's state
+does not belong to its manager id", and for a file whose job or machine ids are not plain names "the
+backup names a job "…" whose id is not usable (only letters, digits, - and _, as hcimig makes them): the
+file was changed or damaged and is refused as a whole". A restore staged by an earlier release with such
+ids is not applied at the start; it is kept as `restore-refused-<time>.json` and the manager's record
+says why.
 
 The manager id travels with the backup, so a restored manager is the same manager to the platforms (it
 finds and removes its own snapshots).
@@ -2449,6 +2578,13 @@ side to see which operating systems go through end to end and where the others s
   start, try, ok, failed, gave-up; or `no-report`), `reports`, `first_report_after_seconds`, `tries`,
   `failed_tries`, `exit` (the vendor installer's), `stage`, `seconds`, `tls`, `installer`, `env` (what
   the guest said it is).
+- `old_tools`: the old platform's guest tools in the copied system, one entry per product: `name`,
+  `version`, `state` (scheduled, removing, removed, kept, manual, failed, off, not-reported), `why`
+  (addresses and names masked), and from the uninstall at the first start `method` (edited, plain),
+  `exit` (the vendor uninstaller's), `seconds`, `restart`, `net_changed`, `ps` (the PowerShell version
+  the uninstall ran under). `old_tools_none`: the
+  adaptation looked and found none. Neither: it did not say (an older boot image, or a system that was
+  not adapted).
 - `install` (kind agent-install): `how` (systemd, rc.local, windows-task), `ok`, `seen_after_seconds`,
   `replaced`, `reason` (the state when not seen), `version`, `env`.
 
@@ -2485,6 +2621,13 @@ side to see which operating systems go through end to end and where the others s
   (DHCP), a firewall, or the VM did not boot from the image. The time allowed is twice the longest a
   new VM took on this manager, at least 5 minutes.
 - What to do: open the VM's console on HCI. The boot image's screen says what is missing.
+- The menu shows **SETTINGS NOT USED** in red (the console: "THE SETTINGS OF THIS START ARE NOT
+  USED." and the reason): the image refused its own settings and runs nothing (a manager address that
+  is not `https://host:port`, a value that is not plain text, a boot medium it could not read, or two
+  hcimig CDs or sticks after a compatibility start). Press **Start it from the boot image again** on the
+  machine's page, so that it starts from the manager's current image; check the manager's address in
+  its settings if the reason names it. An address typed on the menu (key 3) does not get it going: the
+  machine stays in rescue mode, and a restart from the same image reads the same settings again.
 - A **black screen with only a cursor** on a VM with **UEFI firmware and one core**: the boot image does
   not start on such a VM on HCI when its display adapter is **Cirrus** (HCI's UEFI firmware then leaves
   the kernel no memory below 1 MB, and it stops before the screen comes up). hcimig

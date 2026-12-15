@@ -5,22 +5,23 @@ import (
 	"testing"
 )
 
-// The lock of the one agent per machine: held when it exists already, and
-// also when it exists and this account may not open it.
+// The lock of the one agent per machine is a file in the state folder: it
+// is held when another process has it open (shared with nobody), and also
+// when Windows is deleting it because its holder is ending. Anything else
+// cannot tell, and does not keep the agent from running.
 func TestServiceLockFree(t *testing.T) {
 	for _, c := range []struct {
-		h    uintptr
 		e    error
-		free bool
+		held bool
 		what string
 	}{
-		{1, syscall.Errno(0), true, "made new"},
-		{1, syscall.ERROR_ALREADY_EXISTS, false, "exists"},
-		{0, syscall.ERROR_ACCESS_DENIED, false, "exists, made by the system account, opened by an administrator"},
-		{0, syscall.Errno(8), true, "Windows cannot say"},
+		{errSharingViolation, true, "open in the running agent"},
+		{syscall.ERROR_ACCESS_DENIED, true, "being deleted as the agent before ends"},
+		{syscall.ERROR_FILE_NOT_FOUND, false, "no agent runs"},
+		{syscall.Errno(8), false, "Windows cannot say"},
 	} {
-		if got := serviceLockFree(c.h, c.e); got != c.free {
-			t.Errorf("%s: free=%v, want %v", c.what, got, c.free)
+		if got := lockFileHeld(c.e); got != c.held {
+			t.Errorf("%s: held=%v, want %v", c.what, got, c.held)
 		}
 	}
 }

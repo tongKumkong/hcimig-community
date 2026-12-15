@@ -9,10 +9,12 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"hcimig/internal/proto"
 	"hcimig/internal/trace"
 	"hcimig/internal/vmware"
 )
@@ -145,9 +147,26 @@ func (m *Manager) hManager(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		var in struct {
 			Name *string `json:"name"`
+			// RotateAdminToken: a new admin token; the old one stops at once.
+			RotateAdminToken bool `json:"rotate_admin_token"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<12)).Decode(&in); err != nil {
 			fail(w, 400, err)
+			return
+		}
+		if in.RotateAdminToken {
+			// The caller's own sign-in ends with the old token when it is
+			// that token, or a browser session opened with it; a session
+			// opened with the console password, or a named account, goes on.
+			own := m.tokenSession(sessionOf(r)) || (acctOf(r) == nil && !m.validSession(sessionOf(r)))
+			where, err := m.rotateAdminToken()
+			if err != nil {
+				fail(w, statusOf(err, 500), err)
+				return
+			}
+			m.audit(r, "manager.change", "", trace.F{"admin_token": "rotated"})
+			writeJSON(w, 200, map[string]interface{}{"ok": true, "admin_token_file": where, "signed_out": own,
+				"note": "the old admin token no longer works and the console sign-ins made with it have ended; the new token is only in this file on the manager machine"})
 			return
 		}
 		if in.Name != nil {
@@ -171,6 +190,50 @@ func (m *Manager) hManager(w http.ResponseWriter, r *http.Request) {
 	m.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(b)
+}
+
+// adminToken: the admin token in force. Read without m.mu (every request
+// asks); a rotation sets it.
+func (m *Manager) adminToken() string {
+	if v, ok := m.adminTok.Load().(string); ok && v != "" {
+		return v
+	}
+	return m.Admin
+}
+
+// rotateAdminToken replaces the admin token: the old one stops at once
+// (copies of it, in a script or an old backup, included), console sign-ins
+// end, and the new token is written only to <data>/admin-token (mode 600),
+// where hcimig ctl on the manager machine reads it. It returns that path.
+// A token preset by HCIMIG_ADMIN_TOKEN is changed where it is set.
+func (m *Manager) rotateAdminToken() (string, error) {
+	if len(os.Getenv("HCIMIG_ADMIN_TOKEN")) >= 20 {
+		return "", existsErr{errors.New("this manager's admin token is set by HCIMIG_ADMIN_TOKEN when it starts (on the boot image: admin_token in its configuration): change it there and restart the manager")}
+	}
+	tok := proto.NewToken()
+	trace.Secret(tok)
+	p := filepath.Join(m.cfg.DataDir, "admin-token")
+	// The file first: a token that cannot be written down is not put in force.
+	if err := writeSynced(p, []byte(tok+"\n")); err != nil {
+		return "", fmt.Errorf("the new admin token could not be written to %s (the old one stays in force): %v", p, err)
+	}
+	m.mu.Lock()
+	m.Admin = tok
+	m.adminTok.Store(tok)
+	m.save()
+	m.mu.Unlock()
+	m.Flush() // in the state before the answer: a restart keeps the new token
+	// The browser sessions opened with the old token end with it; those
+	// opened with the console password go on.
+	m.authMu.Lock()
+	n := len(m.tokenSess)
+	for k := range m.tokenSess {
+		delete(m.sessions, k)
+	}
+	m.tokenSess = nil
+	m.authMu.Unlock()
+	m.tr.Event(trace.Info, "api", "the admin token was replaced; the old one no longer works and the console sign-ins made with it have ended", trace.F{"file": p, "ended_sessions": n})
+	return p, nil
 }
 
 // takeOver lets this manager's reader remove manager from's snapshots of

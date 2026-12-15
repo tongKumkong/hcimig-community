@@ -35,6 +35,16 @@ eq "no options"                 "$(sv btrfs '')"                                
 # The line that uses it mounts with the option and says so.
 grep -qF 'mount ${sub:+-o "$sub"} "$d" "$R$mp"' "$FIN" && ok "the fstab mounts use it" || fail "the fstab mounts do not pass the subvolume"
 
+# Which lines of fstab are opened, and in which order: the two lines of
+# finalize.sh that choose them, run on the fstab of a SLES 15. /usr/local is
+# a subvolume of its own there and holds the copy of the hcimig agent.
+printf '%s\n' 'UUID=a / btrfs defaults 0 0' 'UUID=a /usr/local btrfs subvol=/@/usr/local 0 0' 'UUID=a /var btrfs subvol=/@/var 0 0' \
+  'UUID=b /usr ext4 defaults 0 2' 'UUID=a /home btrfs subvol=/@/home 0 0' 'UUID=c /boot/efi vfat defaults 0 2' '#UUID=d /usr/local ext4 defaults 0 2' > "$T/fstab"
+grep -F "done < <(awk '\$2==\"/boot\"" "$FIN" | sed "s/.*<(awk '//; s/' \"\$R.*//" > "$T/pick.awk"
+got=$(awk -f "$T/pick.awk" "$T/fstab" | while read -r spec mp rest; do case "$spec" in \#*|"") continue ;; esac; printf '%s ' "$mp"; done)
+eq "the volumes opened, /usr before /usr/local" "$got" "/var /usr /usr/local /boot/efi "
+grep -qF '/boot|/boot/efi|/efi|/usr|/usr/local|/var) ;;' "$FIN" && ok "/usr/local is among the folders opened" || fail "/usr/local is not opened"
+
 # A real Btrfs: the default subvolume is the root, /var is "@var".
 if command -v mkfs.btrfs >/dev/null 2>&1 && truncate -s 300M "$T/img" && LOOP=$(losetup -f --show "$T/img" 2>/dev/null) && mkfs.btrfs -q "$LOOP" 2>/dev/null; then
   mkdir -p "$T/top" "$T/var"

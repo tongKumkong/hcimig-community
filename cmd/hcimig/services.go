@@ -16,6 +16,7 @@ import (
 
 	"hcimig/internal/hyperv"
 	"hcimig/internal/manager"
+	"hcimig/internal/statedir"
 	"hcimig/internal/trace"
 )
 
@@ -337,16 +338,22 @@ func okPart(ok []string) string {
 type svcFile struct{ path string }
 
 // svcRecordFile is where the record is kept: with hcimig's other files of
-// this machine.
+// this machine (Windows: the state folder, made safe before the record is
+// written or read).
 func svcRecordFile() string {
-	dir := os.Getenv("ProgramData")
-	if dir == "" {
-		dir = os.TempDir()
+	if d := statedir.Path(); d != "" {
+		return filepath.Join(d, "stopped-services.json")
 	}
-	return filepath.Join(dir, "hcimig", "stopped-services.json")
+	return filepath.Join(os.TempDir(), "hcimig", "stopped-services.json")
 }
 
 func (f svcFile) load() (*svcRecord, error) {
+	if err := statedir.Guard(f.path); err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
 	b, err := os.ReadFile(f.path)
 	if os.IsNotExist(err) {
 		return nil, nil
@@ -366,11 +373,19 @@ func (f svcFile) save(r *svcRecord) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
+	if statedir.Holds(f.path) {
+		if _, err := statedir.Ensure(); err != nil {
+			return err
+		}
+	} else if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
 		return err
 	}
 	tmp := f.path + ".new"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	if statedir.Holds(tmp) {
+		if err := statedir.CreateNew(tmp, b); err != nil {
+			return err
+		}
+	} else if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, f.path)

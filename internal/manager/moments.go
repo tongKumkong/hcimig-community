@@ -195,6 +195,9 @@ func (m *Manager) recordRanOn(j *Job, offAt time.Time, held bool) {
 		return
 	}
 	src := m.Nodes[j.SourceNode]
+	if src != nil && src.Machine != nil && src.Machine.BootImage {
+		return // only the hcimig image runs there: its own system is off and writes nothing
+	}
 	how := j.after()
 	r := &RanOn{How: how, DB: ranOnRoles(j, src), Advice: ranOnAdvice(src)}
 	if held {

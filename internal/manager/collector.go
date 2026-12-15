@@ -209,7 +209,7 @@ func (m *Manager) collectorEnrolled(n *Node, code *JoinCode) {
 func (m *Manager) reconcileCollector(n *Node) {
 	for _, c := range m.Conns {
 		col := c.Collector
-		if col == nil || col.NodeID != n.ID || col.State != "ready" || (c.password == "" && c.Kind != "hyperv") || len(col.VMs) == 0 {
+		if col == nil || col.NodeID != n.ID || col.State != "ready" || (c.password == "" && c.Kind != "hyperv") || c.needsPin() || len(col.VMs) == 0 {
 			continue
 		}
 		have := map[string]bool{}

@@ -126,9 +126,13 @@ func (m *Manager) goBack(j *Job, typed string) error {
 		j.Passes[n-1].GivenUp = true
 	}
 	j.State, j.FailedStep = "failed", stepGoBack
+	m.newJobToken(j, "the migration was undone after its cutover")
 	j.Detail = "went back after the cutover: " + b.VM + ". " + b.Source +
 		". " + goBackAgain + goBackCompare + ". Until then, what was written on the new VM since the cutover is on its disks only"
 	j.Tools, j.ToolsSince, j.ToolsSeen, j.toolsErr, j.toolsHinted = "", nil, nil, "", false
+	// The new VM is off: nothing is waited for from it, and what was found
+	// in it is found again by the next cutover's adaptation.
+	j.OldTools, j.OldToolsSince = nil, nil
 	j.ThenCutover, j.CutoverPlan, j.PlanWait = false, nil, ""
 	m.waveHoldFixed(j, "a person went back after its cutover")
 	j.Check, j.Back = nil, b
@@ -514,7 +518,24 @@ func (m *Manager) waveHeld(j *Job) string {
 		w.Hold = nil
 		return ""
 	}
+	if m.holderHidden(j, h) {
+		// The text goes into j's own record (its wait reason, its log and a
+		// missed plan), which every account that sees j reads: it names the
+		// holder only when all of them see the holder too.
+		return fmt.Sprintf("wave %s is held: a machine of the wave needs a look after its cutover. The wave's page names it to an admin and to the accounts that see it; they release the hold there", w.Name)
+	}
 	return fmt.Sprintf("wave %s is held: %s needs a look after its cutover. Release the hold on the wave's page, or fix that machine", w.Name, w.Hold.Name)
+}
+
+// holderHidden: an account that is not an admin sees j but not h, the
+// machine that holds j's wave. m.mu held.
+func (m *Manager) holderHidden(j, h *Job) bool {
+	for _, a := range m.Accounts {
+		if a != nil && a.Role != RoleAdmin && m.seesJob(a, j) && !m.seesJob(a, h) {
+			return true
+		}
+	}
+	return false
 }
 
 // waveRelease: a person releases the hold. The machine that caused it

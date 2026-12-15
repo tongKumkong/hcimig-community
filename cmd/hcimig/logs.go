@@ -48,6 +48,11 @@ func spoolDirs() []string {
 		bases = append(bases, b)
 	}
 	bases = append(bases, os.TempDir())
+	if runtime.GOOS != "windows" {
+		// The service keeps its spool beside its node file
+		// (/var/lib/hcimig); an earlier version kept it under /tmp.
+		bases = append(bases, filepath.Dir(filepath.Dir(servicePaths().nodeFile)))
+	}
 	if r := os.Getenv("SystemRoot"); runtime.GOOS == "windows" && r != "" {
 		// Installed as a service, the agent runs as SYSTEM and logs in
 		// SYSTEM's profile; the person asking is an administrator (lab,

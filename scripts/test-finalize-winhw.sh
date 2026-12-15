@@ -181,7 +181,7 @@ run
 [ -z "$HW_SCHEDULED" ] && [ -z "$FIRSTBOOT_PLACED" ] && ok "a driver for every device: no script is placed" || fail "all staged, but scheduled=$HW_SCHEDULED placed=$FIRSTBOOT_PLACED"
 has 'not needed: a driver is in place for each' "$T/log" "and the record says so"
 
-# 9. The platform's signing certificates for a Windows before Vista (win_trust_drivers).
+# 9. The platform's signing certificates for a Windows before 10 (win_trust_drivers).
 swver() { printf 'Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft]\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT]\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion]\r\n"CurrentVersion"="%s"\r\n\r\n' "$1" > "$T/v.reg"
   hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$SW" "$T/v.reg" 2>"$T/err" || fail "version seed: $(cat "$T/err")"; }
 blob() { hivexget "$SW" "\\Microsoft\\SystemCertificates\\$1\\Certificates\\$2" Blob 2>/dev/null | od -An -v -tx1 | tr -d ' \n'; }
@@ -216,11 +216,44 @@ win trustoff 3790; swver 5.2; OPT=([trust_platform_drivers]=0); : > "$T/log"
 win_trust_drivers "$SW"
 [ -z "$WIN_TRUST" ] && [ -z "$(blob ROOT "$RT")" ] && ok "trust_platform_drivers=0: nothing is added" || fail "switched off, but added"
 has 'trust_platform_drivers=0' "$T/log" "and the record says what Windows will then do"
-for v in 6.0 6.1 6.3; do
-  win "trust$v" 7601; swver "$v"; OPT=(); : > "$T/log"
+# Vista to 8.1: the same three and the root of the time stamps (the lab, 2026-12-15: a Windows 7
+# refused the network driver as "unsigned" at its first start).
+is "$WIN_TRUST_ROOT_TS" DDFB16CD4931C973A2037D3FC83A4D7D775D05E4 "the second root that may be added is DigiCert Trusted Root G4, by its fingerprint"
+[ -z "$(blob ROOT "$(th "$TD/cert/SfVirtioSha1Mediate.cer")")" ] || fail "an authority between ended up among the roots"
+head -c 1428 /dev/urandom > "$TD/cert/SfVirtioSha256Root.cer"; GT=$(th "$TD/cert/SfVirtioSha256Root.cer"); REALTS=$WIN_TRUST_ROOT_TS
+win trusttsbad 7601; swver 6.1; OPT=(); : > "$T/log"; WARNINGS=0
+win_trust_drivers "$SW"
+[ -z "$WIN_TRUST" ] && [ -z "$(blob ROOT "$GT")" ] && [ -z "$(blob ROOT "$RT")" ] && [ "$WARNINGS" = 1 ] && ok "Windows 7, an unexpected second root: nothing is added, and that is a warning" || fail "an unexpected second root was added"
+WIN_TRUST_ROOT_TS=$GT
+win trust5 3790; swver 5.2; OPT=(); : > "$T/log"; win_trust_drivers "$SW"
+[ "$WIN_TRUST" = 1 ] && [ -z "$(blob ROOT "$GT")" ] && ok "Server 2003: the second root is not added, its drivers do not need it" || fail "Server 2003 got the second root"
+for v in 6.0 6.1 6.2 6.3; do
+  win "trust$v" 7601; swver "$v"; OPT=(); : > "$T/log"; WARNINGS=0
   win_trust_drivers "$SW"
-  [ -z "$WIN_TRUST" ] && [ ! -s "$T/log" ] && [ -z "$(blob ROOT "$RT")" ] && ok "Windows $v: nothing is added and nothing said" || fail "Windows $v: touched"
+  [ "$WIN_TRUST" = 1 ] && [ "$(blob ROOT "$RT")" = "$(want "$TD/cert/SfVirtioSha1Root.cer")" ] && [ "$(blob ROOT "$GT")" = "$(want "$TD/cert/SfVirtioSha256Root.cer")" ] \
+    && [ "$(blob CA "$MT")" = "$(want "$TD/cert/SfVirtioSha1Mediate.cer")" ] && [ "$(blob TrustedPublisher "$LT")" = "$(want "$T/leaf.der")" ] && [ "$WARNINGS" = 0 ] \
+    && ok "Windows $v: the three certificates and the root of the time stamps are added" || fail "Windows $v: $(cat "$T/log")"
 done
+# Once more on the same hive, with one certificate an administrator has limited: left as they are.
+printf 'Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\SystemCertificates\\ROOT\\Certificates\\%s]\r\n"Blob"=hex:01,02,03\r\n\r\n' "$RT" > "$T/lim.reg"
+hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$SW" "$T/lim.reg"; H0=$(sha256sum < "$SW"); : > "$T/log"
+win_trust_drivers "$SW"
+[ -z "$WIN_TRUST" ] && [ "$(blob ROOT "$RT")" = 010203 ] && [ "$(sha256sum < "$SW")" = "$H0" ] && has "has the certificates of the platform's drivers already" "$T/log" "certificates that are there already are left exactly as they are" || fail "a certificate that was there was changed"
+win trustsome 7601; swver 6.1; OPT=(); : > "$T/log"
+printf 'Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\SystemCertificates]\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\SystemCertificates\\ROOT]\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\SystemCertificates\\ROOT\\Certificates]\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\SystemCertificates\\ROOT\\Certificates\\%s]\r\n"Blob"=hex:01,02,03\r\n\r\n' "$RT" > "$T/lim.reg"
+hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$SW" "$T/lim.reg"
+win_trust_drivers "$SW"
+[ "$WIN_TRUST" = 1 ] && [ "$(blob ROOT "$RT")" = 010203 ] && [ -n "$(blob ROOT "$GT")" ] && [ -n "$(blob TrustedPublisher "$LT")" ] && ok "one is there already: only the missing ones are added" || fail "partly there: $(cat "$T/log")"
+# Windows 10 / Server 2016 and newer call themselves 6.3 too: nothing.
+win trust10 14393; swver 6.3; printf 'Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion]\r\n"CurrentMajorVersionNumber"=dword:0000000a\r\n\r\n' > "$T/ten.reg"
+hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$SW" "$T/ten.reg"; OPT=(); : > "$T/log"
+win_trust_drivers "$SW"
+[ -z "$WIN_TRUST" ] && [ ! -s "$T/log" ] && [ -z "$(blob ROOT "$RT")" ] && ok "Windows 10 / Server 2016 and newer: nothing is added and nothing said" || fail "Windows 10: touched"
+# An older tools image without the second root: the three alone.
+rm -f "$TD/cert/SfVirtioSha256Root.cer"; win trustold 7601; swver 6.1; OPT=(); : > "$T/log"; WARNINGS=0
+win_trust_drivers "$SW"
+[ "$WIN_TRUST" = 1 ] && [ -n "$(blob ROOT "$RT")" ] && [ "$WARNINGS" = 0 ] && ok "a tools image without the second root: the three are added" || fail "older tools image: $(cat "$T/log")"
+WIN_TRUST_ROOT_TS=$REALTS
 rm -f "$TD/cert/SfVirtioSha1Mediate.cer"
 win trustpart 2600; swver 5.1; OPT=(); : > "$T/log"; WARNINGS=0
 win_trust_drivers "$SW"
@@ -242,7 +275,7 @@ OPT=([shadow_stores_not_read]="31 file(s), 4.1 GiB"); vss v1 20348
 is "$VSS_SCHEDULED" 1 "stores not read, Server 2022: scheduled"
 is "$FIRSTBOOT_PLACED" 1 "the one-time service is placed for it alone"
 grep -q 'shadow copy storage: 31 file(s), 4.1 GiB of the source' "$T/log" && grep -q 'dead_shadow_storage' "$T/log" && ok "the record says how much and what happens at the first start" || fail "record: $(cat "$T/log")"
-printf '%s\n' "$RUNS" | grep -qxF 'set LOG=%SystemRoot%\Temp\hcimig-vss.log' && printf '%s\n' "$RUNS" | grep -qxF 'if exist "%FB%\hcimig-vss.cmd" call "%FB%\hcimig-vss.cmd"' && ok "the run script calls the part and logs to its log" || fail "run script: $RUNS"
+printf '%s\n' "$RUNS" | grep -qxF 'set LOG=%SystemRoot%\Temp\hcimig-vss.log' && printf '%s\n' "$RUNS" | grep -qxF 'if defined PARTS if exist "%FB%\hcimig-vss.cmd" call "%FB%\hcimig-vss.cmd"' && ok "the run script calls the part and logs to its log" || fail "run script: $RUNS"
 printf '%s\n' "$VSC" | grep -qF '"%SystemRoot%\System32\vssadmin.exe" list shadows' && printf '%s\n' "$VSC" | grep -qxF 'if not "%VSN%"=="0" goto vsalive' && printf '%s\n' "$VSC" | grep -qxF 'if "%VSOK%"=="0" goto vsnotool' && ok "nothing is deleted while Windows lists a shadow copy, or cannot be asked" || fail "the guards are missing"
 a=$(printf '%s\n' "$VSC" | grep -n -xF 'if not "%VSN%"=="0" goto vsalive' | cut -d: -f1); d=$(printf '%s\n' "$VSC" | grep -n -F 'do call :vsvol' | cut -d: -f1)
 [ -n "$a" ] && [ -n "$d" ] && [ "$a" -lt "$d" ] && ok "the question comes before the first volume is looked at" || fail "order: ask ${a:-none}, volumes ${d:-none}"
@@ -282,7 +315,7 @@ is "$DISKS_SCHEDULED" 1 "policy \"offline for shared buses\", six disks: schedul
 is "$FIRSTBOOT_PLACED" 1 "the one-time service is placed for it alone"
 hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$H" "$REG" 2>"$T/err" && is "$(pol)" 1 "the copied registry says online for the first start" || fail "merge: $(cat "$T/err")"
 grep -q 'disks: this Windows brings a disk it meets in a new place online by its new-disk policy, which is "offline for shared buses" here' "$T/log" && grep -q 'new_disk_policy msg=online for the first start, then back to: offline for shared buses' "$T/log" && ok "the record says what the policy was and what happens" || fail "record: $(cat "$T/log")"
-printf '%s\n' "$RUNS" | grep -qxF 'set LOG=%SystemRoot%\Temp\hcimig-disks.log' && printf '%s\n' "$RUNS" | grep -qxF 'if exist "%FB%\hcimig-disks.cmd" call "%FB%\hcimig-disks.cmd"' && ok "the run script calls the part and logs to its log" || fail "run script: $RUNS"
+printf '%s\n' "$RUNS" | grep -qxF 'set LOG=%SystemRoot%\Temp\hcimig-disks.log' && printf '%s\n' "$RUNS" | grep -qxF 'if defined PARTS if exist "%FB%\hcimig-disks.cmd" call "%FB%\hcimig-disks.cmd"' && ok "the run script calls the part and logs to its log" || fail "run script: $RUNS"
 printf '%s\n' "$DKC" | grep -qxF 'reg add "%DKKEY%" /v SanPolicy /t REG_DWORD /d 2 /f >> "%DKLOG%" 2>&1' && printf '%s\n' "$DKC" | grep -qxF 'set DKKEY=HKLM\SYSTEM\CurrentControlSet\Services\partmgr\Parameters' && ok "the first start puts the source's value back" || fail "script: $DKC"
 printf '%s\n' "$DKC" | grep -qxF 'echo san policy=OfflineShared> "%DKTMP%"' && printf '%s\n' "$DKC" | grep -qxF 'echo list disk>> "%DKTMP%"' && ok "the running Windows is told too, and the list of disks goes into the log" || fail "script: $DKC"
 w=$(printf '%s\n' "$DKC" | grep -n -xF 'ping -n 21 127.0.0.1 >nul' | cut -d: -f1); r=$(printf '%s\n' "$DKC" | grep -n -F 'reg add' | cut -d: -f1)

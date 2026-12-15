@@ -14,7 +14,11 @@ import (
 func TestMappingSCPTargetsByID(t *testing.T) {
 	m, srv := testManagerSCP(t)
 	body := `{"version": 0, "rules": [{"name": "fin", "match": {"folder": "Finance"},
-	  "target": {"pool": "pool-a", "tenant": "TENANT-ONE", "group": "default group", "networks": {"*": "one-vpc/one-subnet"}}}]}`
+	  "target": {"pool": "pool-a", "tenant": "tenant-one", "group": "default group", "networks": {"*": "one-vpc/one-subnet"}}}]}`
+	// A tenant's name is its exact name: another letter case names none.
+	if code, b := apiDo(t, m, "PUT", srv.URL+"/api/mappings", strings.Replace(body, `"tenant-one"`, `"TENANT-ONE"`, 1)); code != 400 || !strings.Contains(string(b), "letter case") {
+		t.Fatalf("put in another letter case: %d %s", code, b)
+	}
 	code, b := apiDo(t, m, "PUT", srv.URL+"/api/mappings", body)
 	if code != 200 {
 		t.Fatalf("put: %d %s", code, b)

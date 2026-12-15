@@ -1,0 +1,70 @@
+#!/bin/sh
+# Test the SELinux part of bootimg/rootfs/usr/lib/hcimig/finalize.sh (between
+# "# BEGIN selinux" and "# END selinux") in a container:
+#   scripts/test-finalize-selinux.sh
+# A folder on a tmpfs stands in for the guest; a small script for its
+# matchpathcon. Needs the right to set security.* attributes (--privileged).
+set -e
+if [ "${1:-}" != --inside ]; then
+  root=$(cd "$(dirname "$0")/.." && pwd)
+  exec docker run --rm --privileged --tmpfs /g -v "$root":/src:ro "${HCIMIG_TEST_IMAGE:-ubuntu:26.04}" bash /src/scripts/test-finalize-selinux.sh --inside
+fi
+command -v getfattr >/dev/null || { apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq attr >/dev/null 2>&1; }
+command -v getfattr >/dev/null || { echo "FAIL attr is not available in the test container"; exit 1; }
+set +e -u
+FIN=/src/bootimg/rootfs/usr/lib/hcimig/finalize.sh; T=$(mktemp -d); FAILS=0; WARNINGS=0
+fail() { echo "FAIL $*"; FAILS=$((FAILS+1)); }
+ok()   { echo "ok   $*"; }
+is()   { [ "$1" = "$2" ] && ok "$3" || fail "$3 (got: $1, want: $2)"; }
+log()  { echo "[finalize] $*" >> "$T/log"; }
+warn() { echo "[finalize] WARN: $*" >> "$T/log"; WARNINGS=$((WARNINGS+1)); }
+fact() { :; }
+eval "$(sed -n '/^# BEGIN selinux/,/^# END selinux/p' "$FIN")"
+type selinux_labels >/dev/null 2>&1 || { fail "function not found"; exit 1; }
+# The guest's program, as guest_run starts it: paths as the guest sees them.
+POLICY=1; ASKED=$T/asked
+guest_run() {
+  shift; [ "$1 $2" = "matchpathcon -n" ] || return 127
+  echo "$3" >> "$ASKED"; [ "$POLICY" = 1 ] || return 127
+  case "$3" in /etc/ld.so.cache) echo system_u:object_r:ld_so_cache_t:s0 ;; /var/lib/rpm*) echo system_u:object_r:rpm_var_lib_t:s0 ;; /tmp/*) echo '<<none>>' ;; *) echo 'bad; label $(x)' ;; esac
+}
+lab() { setfattr -h -n security.selinux -v "$1" "$2"; }
+guest() { # MODE
+  R=/g/$1; rm -rf "$R" "$ASKED"; : > "$ASKED"; mkdir -p "$R/etc/selinux" "$R/var/lib/rpm" "$R/var/www" "$R/tmp" "$R/usr/lib" "$T/out"
+  ln -s usr/lib "$R/lib"; echo "# SELINUX= one of" > "$R/etc/selinux/config"; echo "SELINUX=$1" >> "$R/etc/selinux/config"
+  echo old > "$R/etc/passwd"; echo old > "$R/etc/bare"
+  if [ "$1" != disabled ]; then
+    find "$R" -exec setfattr -h -n security.selinux -v system_u:object_r:etc_t:s0 {} +
+    lab system_u:object_r:tmp_t:s0 "$R/tmp"; setfattr -x security.selinux "$R/etc/bare"
+  fi
+  sleep 0.1; selinux_mark; sleep 0.1
+  rm -f "$R/etc/ld.so.cache"; echo new > "$R/etc/ld.so.cache"; echo new > "$R/var/lib/rpm/Packages"; echo new > "$R/usr/lib/dated"; touch -d 2001-01-01 "$R/usr/lib/dated"; echo new > "$R/tmp/x"; echo new > "$R/etc/other file"
+  echo new >> "$R/etc/passwd"; echo new > "$R/var/www/data"; ln -s "$T/out/victim" "$R/etc/link"; echo v > "$T/out/victim"
+}
+guest enforcing; selinux_labels "$R"
+is "$(sel_label "$R/etc/ld.so.cache")" system_u:object_r:ld_so_cache_t:s0 "the library cache has the label of the guest's policy"
+is "$(sel_label "$R/var/lib/rpm/Packages")" system_u:object_r:rpm_var_lib_t:s0 "the package database too"
+is "$(sel_label "$R/usr/lib/dated")" system_u:object_r:etc_t:s0 "a file written now with an old date (a package manager's way) is found"
+is "$(sel_label "$R/tmp/x")" system_u:object_r:tmp_t:s0 "a path the policy names no label for takes its folder's"
+is "$(sel_label "$R/etc/other file")" system_u:object_r:etc_t:s0 "an answer that is no label is not used; a name with a space works"
+is "$(sel_label "$R/etc/passwd")" system_u:object_r:etc_t:s0 "a file that has its label keeps it"
+is "$(sel_label "$R/etc/bare")" "" "a file that had none on the source is not touched"
+is "$(sel_label "$R/var/www/data")" "" "the machine's own data is not walked"
+is "$(sel_label "$R/etc/link")" system_u:object_r:etc_t:s0 "a link gets the label itself"
+is "$(sel_label "$T/out/victim")" "" "what it leads to is left alone"
+grep -q passwd "$ASKED" && fail "asked about a labelled file" || ok "only files without a label are asked about"
+grep -q "6 file(s) written here got their label (named by the system's own policy)" "$T/log" && ok "the record says how many" || fail "the record: $(cat "$T/log")"
+is "$WARNINGS" 0 "no warning"
+[ -z "$SEL_MARK" ] && ok "the time mark is removed" || fail "mark left"
+: > "$T/log"; POLICY=0; guest permissive; selinux_labels "$R"
+is "$(sel_label "$R/etc/ld.so.cache")" system_u:object_r:etc_t:s0 "a guest without matchpathcon: the folder's label"
+grep -q "from their folder" "$T/log" && ok "and the record says so" || fail "the record: $(cat "$T/log")"
+: > "$T/log"; guest disabled; selinux_labels "$R"
+is "$(sel_label "$R/etc/ld.so.cache")" "" "SELinux switched off in the guest: nothing is labelled"
+[ ! -s "$T/log" ] && [ ! -s "$ASKED" ] && ok "and nothing is said or asked" || fail "said: $(cat "$T/log")"
+rm -rf /g/none; mkdir -p /g/none/etc; R=/g/none; selinux_mark; echo x > "$R/etc/y"; selinux_labels "$R"
+is "$(sel_label "$R/etc/y")" "" "a guest without SELinux at all: nothing"
+# In the script itself: marked before the guest's programs, labelled after.
+m=$(grep -n '^  selinux_mark$' "$FIN" | cut -d: -f1); o=$(grep -n '^  linux_old_tools "\$R"' "$FIN" | cut -d: -f1); i=$(grep -n '^  rebuild_initramfs$' "$FIN" | cut -d: -f1); e=$(grep -n '^  selinux_labels "\$R"' "$FIN" | cut -d: -f1)
+[ -n "$m" ] && [ "$m" -lt "$o" ] && [ "$i" -lt "$e" ] && ok "marked before the old tools' removal, labelled after the ramdisk" || fail "order ($m $o $i $e)"
+[ "$FAILS" = 0 ] && echo "ALL OK" || { echo "$FAILS FAILED"; exit 1; }

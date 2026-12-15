@@ -67,15 +67,15 @@ Operations guide: [docs/operations.md](docs/operations.md) · Reference: [docs/r
 
 | Source | How it is read | In the source system | Proof so far |
 |---|---|---|---|
-| **Linux server** (kernel 2.6.32 and newer; VM or physical) | hcimig agent, one command | a program file, removed after cutover; no driver, no restart | Run on Debian 12, Ubuntu 24.04, Rocky Linux 9.6, CentOS 6.6 |
-| **Windows server or PC** (Windows 7 / Server 2008 R2 and newer) | hcimig agent with VSS shadow copies, one PowerShell line | a program file, removed after cutover; no driver, no restart | Run on Windows Server 2019, 2022 and Windows 7 SP1 |
-| **Any machine, switched off** (old Windows and Linux, appliances, physical servers) | started from the boot ISO in SOURCE mode, or its disk image files | nothing | Run for Windows Server 2003 R2, CentOS 3.9 / 4.8 / 5.4, Ubuntu, Fedora, openSUSE |
+| **Linux server** (kernel 2.6.32 and newer; VM or physical) | hcimig agent, one command | a program file, removed after cutover; no driver, no restart | Run on Debian 12, Ubuntu 16.04 / 18.04 / 20.04 / 22.04 / 24.04 / 26.04, Red Hat Enterprise Linux 9.4, Rocky Linux 9.6, AlmaLinux 9.5, CentOS 6.6 / 7, Oracle Linux 9.4, Anolis OS 8.9, openEuler 24.03 |
+| **Windows server or PC** (Windows 7 / Server 2008 R2 and newer) | hcimig agent with VSS shadow copies, one PowerShell line | a program file, removed after cutover; no driver, no restart | Run on Windows Server 2008 R2, 2016, 2019, 2022, 2025, Windows 7 SP1, Windows 10 22H2 and Windows 11 24H2 |
+| **Any machine, switched off** (old Windows and Linux, appliances, physical servers) | started from the boot ISO in SOURCE mode, or its disk image files | nothing | Run for Windows Server 2003 R2 and 2008 SP2, Windows Server 2012 R2 (image file), CentOS 3.9 / 4.8 / 5.4, Ubuntu, Fedora, openSUSE |
 | **VMware vSphere VM** (vCenter or ESXi) | agentless: snapshot, read over HTTPS, changed-block tracking | nothing | Run against ESXi 6.5 and vCenter 6.7 |
 | **VMware site on a slow or remote link** | a small collector VM at the VMware site reads the VMs there | nothing | Run through vCenter 6.7 |
 | **Microsoft Hyper-V VM** | agentless: a service on the Hyper-V host, checkpoints, built-in VHDX/VHD reader | nothing | One Windows Server 2022 host: running Windows Server 2022 and Linux guests, generation 1 and 2, with change tracking |
 | **Nutanix AHV VM** | agentless through Prism Element | nothing | One real cluster (AOS 7.3): a running Windows Server 2022 VM, with change tracking |
 | **Sangfor HCI / SCP VM, running** (SCP and HCI 6.11.3 or newer) | agentless through the platform's backup interface | nothing | Run on SCP 6.12 |
-| **Sangfor HCI VM, powered off** (HCI only) | the manager starts it from the boot image and puts it back | nothing | *Untested* on a real HCI |
+| **Sangfor HCI VM, powered off** (HCI only) | the manager starts it from the boot image and puts it back | nothing | Run on HCI 6.12: Windows XP SP3, Vista SP2 and Server 2008, one disk each |
 
 The console marks every untested route with an **Untested** badge. For an important machine on an
 untested platform, use the agent inside the guest: it works on any platform.
@@ -164,6 +164,9 @@ The manager also runs as a program on Linux, macOS or Windows:
 - UEFI: fallback loader installed when missing; display adapter set so UEFI systems start on Sangfor
   HCI and SCP; GPT backup header moved when the new disk is larger.
 - **Sangfor guest tools (vmTools) installed by themselves** at the first start, Linux and Windows.
+- The old platform's tools (VMware Tools, open-vm-tools) taken out of the new VM, with the vendor's
+  own uninstaller and without a restart; the source keeps them. Run on the lab on Linux
+  (Red Hat Enterprise Linux 9.4, Ubuntu 20.04 to 26.04, CentOS 7) and Windows (Server 2016, Windows 7).
 - Software RAID (Linux md, Windows dynamic disks) arrives as plain disks by default; "as it is" on request.
 - Encrypted volumes (BitLocker, LUKS) read through the platform or the boot image are copied as they
   are and named in the record, locked and suspended BitLocker told apart; a BitLocker system volume
@@ -300,16 +303,16 @@ hcimig says plainly what has run on real systems and what is only built and test
 | Area | Run for real | Not yet |
 |---|---|---|
 | VMware → Sangfor HCI | ESXi 6.5 and vCenter 6.7 to HCI 6.12: Ubuntu and Windows Server end to end, changed-block tracking, the collector | Distributed port groups, other vSphere versions |
-| Agents | Debian 12, Ubuntu 24.04, Rocky Linux 9.6, CentOS 6.6; Windows Server 2019, 2022 (a domain controller with SQL Server under load: VSS writers, services stopped for the final copy), Windows 7 | Windows Server 2008 R2 / 2012, RHEL and SLES themselves |
+| Agents | Debian 12, Ubuntu 16.04 / 18.04 / 20.04 / 22.04 / 24.04 / 26.04, Red Hat Enterprise Linux 9.4, Rocky Linux 9.6, AlmaLinux 9.5, CentOS 6.6 / 7, Oracle Linux 9.4, Anolis OS 8.9, openEuler 24.03, SUSE Linux Enterprise 11 / 12 / 15 / 16.1, Ubuntu 14.04 (32-bit); Windows Server 2008 R2, 2016, 2019, 2025, Windows 7, 8, 8.1, 10 and 11, Windows Server 2022 (a domain controller with SQL Server under load: VSS writers, services stopped for the final copy) | Windows Server 2012 / 2012 R2 |
 | Application groups | Three Rocky Linux 9.6 machines with the agent (database, application, web): order, start by tier, give up, try again, start the good ones; no confirmed request lost | Machines read without an agent, an SCP member |
-| Old systems, switched off | Windows Server 2003 R2, CentOS 3.9 / 4.8 / 5.4 | Windows XP, other distributions of that age |
+| Old systems, switched off | Windows XP SP3, Vista SP2, Server 2003 R2 and 2008 SP2, CentOS 3.9 / 4.8 / 5.4 | Other distributions of that age |
 | Hyper-V | One Windows Server 2022 host: running Windows Server 2022 guests (generation 2 with two disks, generation 1) migrated whole under steady writes, Linux guests of generation 1 and 2, the host service (it also updates itself with the manager), change tracking, a paused or stopped copy that goes on where it stopped, left-over reference points listed and removed, the source shut down or taken off the network before the final copy | Failover clusters and shared storage, other host versions, older Windows guests read this way |
 | Sangfor SCP | SCP 6.12: tenants, VPC subnets, fixed IP, hand-over, UEFI systems, a running SCP VM as a source, that source shut down or taken off the network before the final copy | Other SCP versions, a second pool |
 | Remote sites | Through a real address translation on a lab: agents, a Hyper-V host, a VMware collector, new VMs in tenant networks, two tenants as two customers, an outage in the middle of a copy | The internet itself, a proxy device, a VMware site the manager cannot reach |
 | Nutanix AHV | One cluster on AOS 7.3 through Prism Element: a running Windows Server 2022 VM (BIOS, one 200 GiB disk) migrated whole, read by a collector on the cluster, change tracking through a protection domain of hcimig's own | Linux guests, UEFI, several disks or storage containers, a VM that is already in a protection domain, other AOS versions |
 | BitLocker and TPM | Windows Server with C: and D: under BitLocker: through the agent the volumes arrive decrypted; through Hyper-V the recovery screen at the first start, and suspended on the source then resumed on the new VM without a key; locked and suspended told apart. A virtual TPM 2.0 made on the new VM on HCI and through SCP 6.12 | The TPM made because the source has one, end to end; what follows a typed recovery key; the TPM read on VMware, Nutanix, SCP and the agents |
-| Sangfor HCI as a powered-off source | – | Never run against a real system |
-| Linux adaptation | Debian, Ubuntu, Rocky, AlmaLinux, CentOS 3 to 6, Fedora, openSUSE (BIOS and UEFI, Btrfs) | Arch, SLES, Secure Boot, unified kernel images |
+| Sangfor HCI as a powered-off source | HCI 6.12: a Windows Server 2008 VM listed, started from the boot image, migrated, and put back as it was (off, its own CD and boot order) | Other HCI versions, a VM with several disks |
+| Linux adaptation | Debian, Ubuntu, Red Hat Enterprise Linux 9.4, Rocky, AlmaLinux, Oracle Linux, CentOS 3 to 7, Fedora, openSUSE and SUSE Linux Enterprise 12 to 16.1 (BIOS and UEFI, Btrfs) | Arch, Secure Boot, unified kernel images |
 
 All of this ran on one lab. Treat a platform version that is not listed as untested, run the built-in
 connection check, and try a test machine first.
@@ -349,7 +352,7 @@ For VMware the manager must be able to reach vCenter or ESXi.
 
 Yes, switched off: start the machine from the boot ISO in SOURCE mode or send its disk image. The
 copied system is adapted like any other, including the VirtIO driver for Windows Server 2003. Windows
-Server 2003 R2 and CentOS 3 to 5 have run on the lab; Windows XP has not yet.
+Server 2003 R2, Windows XP, Vista and CentOS 3 to 5 have run on the lab.
 
 ### Can I migrate a physical server (P2V)?
 
@@ -426,7 +429,7 @@ make e2e SRC=/path/to/some-linux-disk.raw    # a full rehearsal in QEMU, no HCI 
 
 | Program | Runs on |
 |---|---|
-| `hcimig-linux-amd64`, `-arm64` | Linux kernel 3.2 and newer |
+| `hcimig-linux-amd64`, `-arm64` | Linux kernel 3.2 and newer (ARM: not as a machine to migrate, the new VM is x86) |
 | `hcimig-linux-amd64-legacy`, `-386-legacy` | Linux kernel 2.6.32 and newer (RHEL / CentOS 6, SLES 11 SP1) |
 | `hcimig-windows-amd64.exe` | Windows 10 / 11, Server 2016 to 2025 |
 | `hcimig-windows-amd64-legacy.exe`, `-386-legacy.exe` | Windows 7, Server 2008 R2, 2012, 2012 R2 |

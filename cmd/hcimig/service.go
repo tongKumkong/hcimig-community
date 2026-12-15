@@ -11,8 +11,8 @@ package main
 //     starts at boot, restarts after a failure and runs the agent with
 //     --foreground --node-file: it proves itself with the node file.
 //       Linux: a systemd unit (hcimig-agent.service). Without systemd: a
-//         line in /etc/rc.local that starts a small restart loop, started
-//         now as well.
+//         line in /etc/rc.local (SUSE: /etc/init.d/after.local) that
+//         starts a small restart loop, started now as well.
 //       Windows: a scheduled task "hcimig-agent" that runs at startup as
 //         SYSTEM, and every minute after that: with one instance at a
 //         time (IgnoreNew) the minute trigger does nothing while the
@@ -50,6 +50,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"hcimig/internal/statedir"
 )
 
 const serviceName = "hcimig-agent"
@@ -78,6 +80,9 @@ func servicePaths() svcPaths {
 		if pd == "" {
 			pd = `C:\ProgramData`
 		}
+		// The node file is in hcimig's state folder (statedir.Path, the
+		// same folder), which is made safe before anything in it is written
+		// or read (internal/statedir).
 		return svcPaths{program: filepath.Join(pf, "hcimig", "hcimig.exe"), nodeFile: filepath.Join(pd, "hcimig", "node.json")}
 	}
 	// The program sits among the system's own programs: on a system with
@@ -86,8 +91,32 @@ func servicePaths() svcPaths {
 	// ("connect: permission denied" on a Rocky Linux 9.6, the lab,
 	// 2026-12-03). A file created in /usr/local/sbin is labelled as an
 	// ordinary program by the folder it is in.
-	return svcPaths{program: "/usr/local/sbin/hcimig", nodeFile: "/var/lib/hcimig/node.json",
+	p := svcPaths{program: "/usr/local/sbin/hcimig", nodeFile: "/var/lib/hcimig/node.json",
 		unit: "/etc/systemd/system/" + serviceName + ".service", rcLocal: "/etc/rc.local"}
+	p.rcLocal = rcFile("/")
+	return p
+}
+
+// rcFile is the file a Linux without systemd runs at the end of a start.
+// SUSE (11 and before) never runs /etc/rc.local: its /etc/init.d/rc runs
+// /etc/init.d/after.local (the lab, 2026-12-15: after a restart of a
+// SUSE 11 the agent would not have come back).
+func rcFile(root string) string {
+	if fileExists(filepath.Join(root, "etc/SuSE-release")) && dirExists(filepath.Join(root, "etc/init.d")) {
+		return filepath.Join(root, suseRC)
+	}
+	return filepath.Join(root, "etc/rc.local")
+}
+
+const suseRC = "etc/init.d/after.local"
+
+// rcFiles: rcLocal, and where builds before 2026-12-15 put the line on a
+// SUSE.
+func (p svcPaths) rcFiles() []string {
+	if filepath.Base(p.rcLocal) == filepath.Base(suseRC) {
+		return []string{p.rcLocal, "/etc/rc.local"}
+	}
+	return []string{p.rcLocal}
 }
 
 // nodeState is the node file: who this agent is to its manager.
@@ -98,7 +127,13 @@ type nodeState struct {
 	Name    string `json:"name,omitempty"`
 }
 
+// readNodeState reads the node file. In hcimig's state folder (Windows)
+// the folder is made safe first: a node file another account put there is
+// removed then, and not read.
 func readNodeState(p string) (*nodeState, error) {
+	if err := statedir.Guard(p); err != nil {
+		return nil, err
+	}
 	b, err := os.ReadFile(p)
 	if err != nil {
 		return nil, err
@@ -111,36 +146,92 @@ func readNodeState(p string) (*nodeState, error) {
 }
 
 // writeNodeState writes the node file so that only root / SYSTEM and
-// Administrators can read it.
+// Administrators can read it. On Windows the state folder is made safe
+// (owner and rights SYSTEM and Administrators only) before the secret is
+// written, and the temporary file is created new inside it, so that it has
+// the folder's rights from its birth. A folder that cannot be made safe
+// gets no file, and the error says why.
 func writeNodeState(p string, s *nodeState) error {
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	dir := filepath.Dir(p)
+	inState := statedir.Holds(p)
+	if inState {
+		if _, err := statedir.Ensure(); err != nil {
+			return err
+		}
+	} else if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	b, _ := json.Marshal(s)
 	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) { // left by a write that did not end
 		return err
 	}
-	if runtime.GOOS == "windows" {
-		// SIDs, not names: the names are translated on non-English Windows.
-		// The folder hands its rights down to what is in it, (OI)(CI):
-		// without that, taking the inherited rights off the folder left
-		// the files already in it with no rights at all, and the agent
-		// could not open its own write-tracking test file there ("Access
-		// is denied", so no write tracking; a Windows Server 2019 on the
-		// lab, 2026-12-03).
-		for _, f := range []string{filepath.Dir(p), tmp} {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	fail := func(err error) error {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if inState {
+		if err := statedir.Own(tmp); err != nil {
+			return fail(err)
+		}
+	}
+	if runtime.GOOS == "windows" && !inState {
+		// A node file given by hand outside the state folder: the folder
+		// and the still empty file get SYSTEM and Administrators only
+		// before the secret goes in. SIDs, not names: the names are
+		// translated on non-English Windows. The folder hands its rights
+		// down to what is in it, (OI)(CI): without that, taking the
+		// inherited rights off the folder left the files already in it
+		// with no rights at all (a Windows Server 2019 on the lab,
+		// 2026-12-03).
+		for _, x := range []string{dir, tmp} {
 			who := []string{"*S-1-5-18:F", "*S-1-5-32-544:F"}
-			if f != tmp {
+			if x != tmp {
 				who = []string{"*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"}
 			}
-			if out, err := exec.Command("icacls", append([]string{f, "/inheritance:r", "/grant:r"}, who...)...).CombinedOutput(); err != nil {
-				os.Remove(tmp)
-				return fmt.Errorf("limiting who can read %s: %v: %s", f, err, strings.TrimSpace(string(out)))
+			// /reset first: the line after it takes off only inherited
+			// rights, and an entry of the folder's own for somebody else
+			// stayed (Windows 7 on the lab, 2026-12-14).
+			if out, err := exec.Command("icacls", x, "/reset").CombinedOutput(); err != nil {
+				return fail(fmt.Errorf("limiting who can read %s: %v: %s", x, err, strings.TrimSpace(string(out))))
+			}
+			if out, err := exec.Command("icacls", append([]string{x, "/inheritance:r", "/grant:r"}, who...)...).CombinedOutput(); err != nil {
+				return fail(fmt.Errorf("limiting who can read %s: %v: %s", x, err, strings.TrimSpace(string(out))))
 			}
 		}
 	}
+	if _, err := f.Write(b); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
 	return os.Rename(tmp, p)
+}
+
+// nodeFileKept: the enrolment's node file is in place, in the safe state
+// folder (Windows), before a service that proves itself with it is
+// registered; the install then also says the folder's check line.
+func nodeFileKept(p string) error {
+	if _, err := readNodeState(p); err != nil {
+		return fmt.Errorf("this machine's identity could not be kept in %s, so the service could not prove itself to the manager: %v", p, err)
+	}
+	logStateCheck()
+	return nil
+}
+
+// logStateCheck says in one line the owner and rights of the state folder
+// as Windows reads them back (Windows; nothing elsewhere).
+func logStateCheck() {
+	if line := statedir.Check(); line != "" {
+		logf("%s", line)
+	}
 }
 
 // wantService: this run should leave a service behind.
@@ -182,11 +273,14 @@ func installService(a *agentFlags) error {
 		args = append(args, "--name", a.name)
 	}
 	if runtime.GOOS == "windows" {
+		if err := nodeFileKept(p.nodeFile); err != nil {
+			return err
+		}
 		return installTask(p.program, args)
 	}
 	if _, err := exec.LookPath("systemctl"); err == nil && dirExists("/run/systemd/system") {
 		unit := "[Unit]\nDescription=hcimig migration agent (remove: " + p.program + " agent --uninstall)\nAfter=network-online.target\nWants=network-online.target\n\n" +
-			"[Service]\nExecStart=" + shellJoin(append([]string{p.program}, args...)) + "\nRestart=on-failure\nRestartSec=10\nRestartPreventExitStatus=" + fmt.Sprint(exitExpired) + "\n\n" +
+			"[Service]\nExecStart=" + unitExec(append([]string{p.program}, args...)) + "\nRestart=on-failure\nRestartSec=10\nRestartPreventExitStatus=" + fmt.Sprint(exitExpired) + "\n\n" +
 			"[Install]\nWantedBy=multi-user.target\n"
 		if err := os.WriteFile(p.unit, []byte(unit), 0o644); err != nil {
 			return err
@@ -203,6 +297,9 @@ func installService(a *agentFlags) error {
 	loop := rcLoop(p, args)
 	if err := addRCLocal(p.rcLocal, loop); err != nil {
 		return err
+	}
+	for _, f := range p.rcFiles()[1:] {
+		dropRCLocal(f)
 	}
 	c := exec.Command("/bin/sh", "-c", loop)
 	// The install code stays with the install command: the service that
@@ -317,19 +414,48 @@ type winTask struct {
 	name string // the task's name in Task Scheduler
 	desc string // its description: what it runs and how it is removed
 	what string // what it runs, in the removal's lines ("agent")
-	lock string // the named lock of its one instance (serviceLock)
+	// lock is the file in the state folder that the one instance keeps
+	// open, shared with nobody, while it runs (serviceLock). Only SYSTEM
+	// and Administrators can make files there, so no other account can
+	// hold it first.
+	lock string
+	// mutex is the named lock of Windows that builds before 2026-12-14
+	// held instead: a service of such a build that still runs (an update
+	// in progress) counts as running when SYSTEM or Administrators made
+	// it. One made by another account is not hcimig's and keeps nothing
+	// from starting.
+	mutex string
+}
+
+// takeServiceLock makes the state folder safe, then lets open (the
+// system's own step, uninstall_windows.go) take or look at t's lock file
+// in it. A folder that cannot be made safe is an error: nothing in it is
+// trusted, the lock neither.
+func takeServiceLock(t winTask, open func(path string) (bool, error)) (bool, error) {
+	dir, err := statedir.Ensure()
+	if err != nil {
+		return false, err
+	}
+	return open(filepath.Join(dir, t.lock))
 }
 
 // agentTask is the agent's task (service.go above).
-var agentTask = winTask{name: serviceName, desc: "hcimig migration agent (remove: hcimig.exe agent --uninstall)", what: "agent", lock: `Global\hcimig-agent-service`}
+var agentTask = winTask{name: serviceName, desc: "hcimig migration agent (remove: hcimig.exe agent --uninstall)", what: "agent",
+	lock: "agent.lock", mutex: `Global\hcimig-agent-service`}
 
 // writeTask registers the agent's startup task (Windows), or replaces it.
 func writeTask(program string, args []string) error { return agentTask.write(program, args) }
 
 // write registers the startup task (Windows), or replaces it.
 func (t winTask) write(program string, args []string) error {
-	f := filepath.Join(filepath.Dir(servicePaths().nodeFile), "task.xml")
-	if err := os.WriteFile(f, utf16File(t.xml(program, args)), 0o600); err != nil {
+	// The definition schtasks reads is made new in the state folder, where
+	// only SYSTEM and Administrators can change it before it is read.
+	dir, err := statedir.Ensure()
+	if err != nil {
+		return err
+	}
+	f := filepath.Join(dir, t.name+".xml")
+	if err := statedir.CreateNew(f, utf16File(t.xml(program, args))); err != nil {
 		return err
 	}
 	defer os.Remove(f)
@@ -541,10 +667,12 @@ func removeService(byHand bool) (removed []string, left []string) {
 				exec.Command("systemctl", "daemon-reload").Run()
 			}
 		}
-		if ok, err := dropRCLocal(p.rcLocal); err != nil {
-			left = append(left, p.rcLocal+": "+err.Error())
-		} else if ok {
-			removed = append(removed, p.rcLocal+" (the "+serviceName+" line)")
+		for _, f := range p.rcFiles() {
+			if ok, err := dropRCLocal(f); err != nil {
+				left = append(left, f+": "+err.Error())
+			} else if ok {
+				removed = append(removed, f+" (the "+serviceName+" line)")
+			}
 		}
 		removed = append(removed, stopRCLoop(p)...)
 	}
@@ -636,7 +764,24 @@ func copyFile(from, to string) error {
 	return os.Rename(tmp, to)
 }
 
-// shellJoin quotes each word for /bin/sh (and a systemd ExecStart line).
+// unitExec: the words of a systemd ExecStart line. Only a word that needs it
+// is quoted: systemd before 218 (RHEL 7.0 and 7.1, SLES 12, Debian 8) takes no
+// quotes round the program's path and drops the whole line ("lacks
+// ExecStart setting", a SLES 12 on the lab, 2026-12-15). A percent sign and
+// a dollar sign are doubled: systemd would fill in something else there.
+func unitExec(words []string) string {
+	var out []string
+	for _, w := range words {
+		w = strings.NewReplacer("%", "%%", "$", "$$").Replace(w)
+		if w == "" || strings.ContainsAny(w, " \t\"'\\;") {
+			w = `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(w) + `"`
+		}
+		out = append(out, w)
+	}
+	return strings.Join(out, " ")
+}
+
+// shellJoin quotes each word for /bin/sh.
 func shellJoin(words []string) string {
 	var out []string
 	for _, w := range words {

@@ -105,6 +105,7 @@ func TestAttemptAfterReleaseOnlyFetchesTheAnswer(t *testing.T) {
 // goneDisk counts reads of a source that must not be read any more.
 type goneDisk struct {
 	SourceDisk
+	_     [0]atomic.Int64 // align32
 	reads int64
 }
 

@@ -121,6 +121,21 @@ func hashToolsCode(code string) string {
 	return hex.EncodeToString(s[:])
 }
 
+// endToolsKey ends the report code of j once nothing more is to come with
+// it: the platform sees its tools, their install has said its last word,
+// and no uninstall of the old platform's tools is still to report. Those
+// run after the install, so ending the code at the install refused their
+// reports (seen on the lab: Windows 7, VMware Tools removed, the record
+// left at "scheduled"). m.mu held.
+func (j *Job) endToolsKey() {
+	if j.ToolsKey == nil || j.Tools != "running" || j.ToolsReport == nil || j.oldToolsOpen() {
+		return
+	}
+	if ev := j.ToolsReport.Event; ev == "ok" || ev == "gave-up" {
+		j.ToolsKey = nil
+	}
+}
+
 // toolsReportOptions issues a new tools report code for the final pass of
 // j and puts what the adaptation needs into o. A code issued before for
 // this job is no longer good. m.mu held.
@@ -272,6 +287,11 @@ func (m *Manager) toolsReportIn(j *Job, in *toolsReportIn, now time.Time) {
 	ev := clean(in.Event, 16, false)
 	switch ev {
 	case "start", "try", "ok", "failed", "gave-up":
+	case "old-start", "old-ok", "old-left", "old-failed":
+		// The uninstall of the old platform's tools (oldtools.go): its
+		// own line and the trail, nothing of the tools install's.
+		m.oldToolsIn(j, ev, in, now)
+		return
 	case "up":
 		// The first-start script of a system without a tools install: one
 		// word that it is up, with its cards and addresses.

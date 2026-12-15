@@ -193,11 +193,11 @@ func TestLANInstallCommandChecksTheDownload(t *testing.T) {
 	fp := strings.ToUpper(m.fp)
 	m.mu.Unlock()
 	sum := sha256.Sum256(good)
-	lin, win := cmds["linux"], cmds["windows"]
+	lin, win := cmds["linux_old"], cmds["windows_old"]
 	if strings.Contains(lin, "-fkLo") || !strings.Contains(lin, "--pinnedpubkey") || !strings.Contains(lin, hex.EncodeToString(sum[:])) || strings.Contains(lin, "\n") {
 		t.Fatalf("linux command: %s", lin)
 	}
-	if strings.Contains(win, "{$true}") || !strings.Contains(win, fp) || strings.Contains(cmds["hyperv"], "{$true}") {
+	if strings.Contains(win, "{$true}") || !strings.Contains(win, fp) || strings.Contains(cmds["hyperv_old"], "{$true}") {
 		t.Fatalf("windows command: %s", win)
 	}
 	if _, err := exec.LookPath("sh"); err != nil {

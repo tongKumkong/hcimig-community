@@ -629,8 +629,9 @@ type Disk struct {
 	vd     VirtualDisk
 	file   string
 	s      *Session
-	slot   string // "SCSI 0:0"
-	change string // ChangeToken; "" = not tracked
+	slot   string          // "SCSI 0:0"
+	change string          // ChangeToken; "" = not tracked
+	_      [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
 	reads  int64
 	bytes  int64
 	closed int32

@@ -177,6 +177,11 @@ func addrWho(as []AddrAnswer) string {
 	return strings.Join(b, "; ")
 }
 
+// awayWhy: why an answer on the copy's network does not stop a new VM that
+// goes to a tenant's subnet (the lab, 2026-12-15: a Windows with
+// 192.0.2.10 going to 198.51.100.24 was held for its own old address).
+const awayWhy = ". That is no conflict: the new VM goes to a subnet of the SCP tenant that does not contain this address"
+
 // addrStops reports which answers stop the cutover of j: every one but the
 // source's own card answering while this cutover is still to take the
 // source off itself (shut it down, or disconnect it, after the switch).
@@ -220,7 +225,25 @@ func (m *Manager) addrCheck(j *Job, p *Pass, src *Node) (held bool) {
 		j.logStep(trace.Info, "address.look", trace.PhOK, "looked for "+addrLooked(r)+" on "+m.lookNets(j)+" before the start: nobody answered there"+m.lookUnseen(j, src, false), f)
 		return false
 	}
-	as := addrAnswers(r, src)
+	var as, free, away []AddrAnswer
+	for _, a := range addrAnswers(r, src) {
+		switch {
+		case m.tenantAway(j, a.IP):
+			away = append(away, a)
+		case leaseEnds(j, a.IP):
+			free = append(free, a)
+		default:
+			as = append(as, a)
+		}
+	}
+	if len(away) > 0 {
+		j.logStep(trace.Info, "address.look", trace.PhOK, "looked for "+addrLooked(r)+" on the network the copy runs on: "+addrWho(away)+awayWhy, f)
+	}
+	if len(free) > 0 {
+		// The lab, 2026-12-15: a Vista with DHCP, read by the boot image,
+		// was held because that image still had the address.
+		j.logStep(trace.Info, "address.look", trace.PhOK, "looked for "+addrLooked(r)+" on "+m.lookNets(j)+" before the start: "+addrWho(free)+". That is no conflict: the copied system has no fixed address (DHCP), and the new VM's card, which has a MAC address of its own, gets another one", f)
+	}
 	stop, expected := addrStops(j, as)
 	if len(expected) > 0 {
 		j.AddrSrcSeen = true // the start rests on the source's word (addrOnWordLine)
@@ -341,7 +364,7 @@ func (m *Manager) addrHoldAction(j *Job, arg string) error {
 		}
 		m.enqueue(rcv, Command{Cmd: "addr-probe", Job: j.ID, Pass: j.PassNo, Options: map[string]string{"id": id, "addrs": h.Look, "cards": strconv.Itoa(cards)}})
 		j.logStep(trace.Info, "address.look", trace.PhStart, "the new VM's boot image is asked to look again whether "+strings.ReplaceAll(addrPlain(h.Look), " ", ", ")+" answers on its network; the cutover goes on by itself when nobody does", trace.F{"look": id})
-		go m.addrLookExpire(j.ID, id)
+		go m.addrLookExpire(j.ID, id, AddrLookWait)
 		m.save()
 		return nil
 	case "address-clear":
@@ -407,8 +430,8 @@ func addrPlain(look string) string {
 // addrLookExpire ends the wait for a look that was ordered again and never
 // answered (a boot image from before the order knows no such word). Not
 // under m.mu.
-func (m *Manager) addrLookExpire(id, look string) {
-	time.Sleep(AddrLookWait)
+func (m *Manager) addrLookExpire(id, look string, wait time.Duration) {
+	time.Sleep(wait)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j := m.Jobs[id]
@@ -449,7 +472,21 @@ func (m *Manager) addrLookStatus(n *Node) {
 		j.addrClear, j.AddrSrcSeen = true, false
 		go m.addrGoOn(j.ID)
 	default:
-		as := addrAnswers(r, m.Nodes[j.SourceNode])
+		var as, away []AddrAnswer
+		for _, a := range addrAnswers(r, m.Nodes[j.SourceNode]) {
+			if m.tenantAway(j, a.IP) {
+				away = append(away, a)
+			} else {
+				as = append(as, a)
+			}
+		}
+		if len(as) == 0 && len(away) > 0 {
+			// A cutover held by a release that did not know this yet.
+			j.logStep(trace.Info, "address.look", trace.PhOK, "the new VM looked again: "+addrWho(away)+awayWhy, f)
+			j.addrClear, j.AddrSrcSeen = true, false
+			go m.addrGoOn(j.ID)
+			break
+		}
 		h.SrcSeen = h.SrcSeen || anySource(as)
 		stop, _ := addrStops(j, as)
 		if len(stop) == 0 {

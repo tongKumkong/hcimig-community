@@ -50,7 +50,8 @@ type Disk struct {
 		ReadAt(p []byte, off int64) (int, error)
 	}
 
-	mode  int32 // 0 ranged, 1 streaming
+	mode  int32           // 0 ranged, 1 streaming
+	_     [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
 	reads int64
 
 	raMu sync.Mutex

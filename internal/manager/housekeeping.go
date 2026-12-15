@@ -251,14 +251,13 @@ func (m *Manager) hBackup(w http.ResponseWriter, r *http.Request) {
 	b := Backup{Format: backupFormat, Notice: backupNotice, ManagerID: m.ID, Created: time.Now().UTC(), Version: m.cfg.Version, State: m.encodeState(),
 		Archive: append([]*ArchivedJob(nil), m.archive...)}
 	keep := m.keepSignins()
-	if !keep {
-		// The admin token is a password: it stays on this manager (a
-		// restore keeps the token of the manager it is restored on).
-		var st map[string]json.RawMessage
-		if json.Unmarshal(b.State, &st) == nil {
-			delete(st, "admin")
-			b.State, _ = json.Marshal(st)
-		}
+	// The admin token is a password: it never leaves this manager, whatever
+	// is kept of the sign-ins (a restore keeps the token of the manager it
+	// is restored on).
+	var st map[string]json.RawMessage
+	if json.Unmarshal(b.State, &st) == nil {
+		delete(st, "admin")
+		b.State, _ = json.Marshal(st)
 	}
 	if keep {
 		m.vaultSave()
@@ -317,6 +316,10 @@ func (m *Manager) hRestore(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, errors.New("the backup's state does not belong to its manager id"))
 		return
 	}
+	if err := backupIDsUsable(&b); err != nil {
+		fail(w, 400, err)
+		return
+	}
 	if err := writeSynced(m.restorePath(), raw); err != nil {
 		fail(w, 500, err)
 		return
@@ -324,6 +327,36 @@ func (m *Manager) hRestore(w http.ResponseWriter, r *http.Request) {
 	m.audit(r, "manager.restore", b.ManagerID, trace.F{"created": b.Created, "jobs": len(st.Jobs), "archived": len(b.Archive), "signins": len(b.Signins) > 0})
 	writeJSON(w, 200, map[string]interface{}{"ok": true, "manager_id": b.ManagerID, "jobs": len(st.Jobs), "archived": len(b.Archive),
 		"signins": len(b.Signins) > 0, "applies": "at the next start of the manager: restart it now"})
+}
+
+// backupIDsUsable: every job and node a backup names, and every job log it
+// carries, has an id that is a plain file name (validJobID) and is the id
+// its record holds. The ids become file names under the data directory; a
+// backup with any other is refused as a whole.
+func backupIDsUsable(b *Backup) error {
+	var st struct {
+		Jobs  map[string]*Job  `json:"jobs"`
+		Nodes map[string]*Node `json:"nodes"`
+	}
+	if err := json.Unmarshal(b.State, &st); err != nil {
+		return fmt.Errorf("the backup's state cannot be read: %v", err)
+	}
+	for id, j := range st.Jobs {
+		if !validJobID(id) || j == nil || j.ID != id {
+			return fmt.Errorf("the backup names a job %q whose id is not usable (only letters, digits, - and _, as hcimig makes them): the file was changed or damaged and is refused as a whole", clip(id, 80))
+		}
+	}
+	for id, n := range st.Nodes {
+		if !validJobID(id) || n == nil || n.ID != id {
+			return fmt.Errorf("the backup names a machine record %q whose id is not usable (only letters, digits, - and _, as hcimig makes them): the file was changed or damaged and is refused as a whole", clip(id, 80))
+		}
+	}
+	for id := range b.JobLogs {
+		if !validJobID(id) {
+			return fmt.Errorf("the backup carries the log of a job %q whose id is not usable (only letters, digits, - and _, as hcimig makes them): the file was changed or damaged and is refused as a whole", clip(id, 80))
+		}
+	}
+	return nil
 }
 
 // applyRestore puts a pending restore in place before the state is read
@@ -339,14 +372,23 @@ func applyRestore(dataDir string) error {
 		return fmt.Errorf("restore-pending.json is not a backup: %v", err)
 	}
 	stamp := time.Now().UTC().Format("20060102-150405")
+	if err := backupIDsUsable(&b); err != nil {
+		// Staged by a release that did not check this: nothing of it is
+		// applied, and it is not tried again at every start.
+		os.Rename(p, filepath.Join(dataDir, "restore-refused-"+stamp+".json"))
+		return fmt.Errorf("%v; nothing of it was applied (the file is kept as restore-refused-%s.json)", err, stamp)
+	}
 	state := []byte(b.State)
 	var st map[string]json.RawMessage
-	if json.Unmarshal(state, &st) == nil && st["admin"] == nil {
-		// Without the admin token in the file, keep this manager's.
+	if json.Unmarshal(state, &st) == nil {
+		// The manager keeps its own admin token, also against an older
+		// backup that carries one (a token that was copied with a backup
+		// does not come back with it). Without one, the start makes one.
+		delete(st, "admin")
 		if a := stateAdmin(dataDir); a != nil {
 			st["admin"] = a
-			state, _ = json.Marshal(st)
 		}
+		state, _ = json.Marshal(st)
 	}
 	// The restored state is one document; the next start splits it
 	// (statefiles.go). The files it replaces are kept.

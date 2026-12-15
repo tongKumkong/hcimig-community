@@ -116,7 +116,7 @@ func openVHD(f File) (layer, *layerInfo, error) {
 	if l.bs < 512 || l.bs%512 != 0 || l.bs > 256*mib {
 		return nil, nil, fmt.Errorf("VHD block size %d is not valid", l.bs)
 	}
-	if n*l.bs < l.vsize || n > 1<<26 || batOff+4*n > fsize {
+	if n*l.bs < l.vsize || n > 1<<26 || batOff < 0 || batOff > fsize-4*n {
 		return nil, nil, errors.New("VHD block allocation table is not valid")
 	}
 	l.bitmapLen = ((l.bs/512+7)/8 + 511) / 512 * 512
@@ -138,7 +138,7 @@ func openVHD(f File) (layer, *layerInfo, error) {
 			ln := int64(binary.BigEndian.Uint32(e[8:]))
 			off := int64(binary.BigEndian.Uint64(e[16:]))
 			key := map[string]string{"W2ru": "relative_path", "W2ku": "absolute_win32_path"}[code]
-			if key == "" || ln <= 0 || ln > 64*kib || off+ln > fsize || ln%2 != 0 {
+			if key == "" || ln <= 0 || ln > 64*kib || off < 0 || off > fsize-ln || ln%2 != 0 {
 				continue
 			}
 			b := make([]byte, ln)

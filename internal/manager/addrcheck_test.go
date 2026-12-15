@@ -62,7 +62,9 @@ func newAddrCase(t *testing.T) *addrCase {
 	name := "addr-test-" + strings.ReplaceAll(t.Name(), "/", "-")
 	dest.Register(name, func(map[string]string) (dest.Driver, error) { return c.drv, nil })
 	c.m, _ = collectorManager(t, t.TempDir())
+	c.m.mu.Lock()
 	c.m.Dests["a"] = &Destination{Name: "a", Driver: name}
+	c.m.mu.Unlock()
 	return c
 }
 
@@ -569,5 +571,67 @@ func TestLookSaysWhatItSaw(t *testing.T) {
 	m.mu.Unlock()
 	if addr != "" || !strings.Contains(why, "the copied system's settings fix none") {
 		t.Fatalf("no address: %q %q", addr, why)
+	}
+}
+
+// A source with its address from DHCP: the new VM's card has a MAC address
+// of its own and gets another one, so what answers at the old one says
+// nothing about the new VM (the lab, 2026-12-15: another machine had it).
+func TestNoLookAtALeaseThatEnded(t *testing.T) {
+	c := newAddrCase(t)
+	m := c.m
+	j, _, _ := c.job("lease", "windows", "clear 192.0.2.10#0=-", func(j *Job, _ *Node) { j.ShutdownSrc, j.SourceAfter = true, "shutdown" })
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := &j.Passes[len(j.Passes)-1]
+	addr, _, _ := m.answerTargetFrom(j)
+	if addr == "" {
+		t.Fatal("the case has no address to begin with")
+	}
+	p.Network = "dhcp (nothing to restore)"
+	if got, why, _ := m.answerTargetFrom(j); got != "" || !strings.Contains(why, addr+" from DHCP") {
+		t.Fatalf("looked at %q: %q", got, why)
+	}
+	j.KeepMAC = true // the DHCP server knows the card
+	if got, _, _ := m.answerTargetFrom(j); got != addr {
+		t.Fatalf("MAC address kept: %q", got)
+	}
+	j.KeepMAC, j.Target = false, &Target{Cards: []CardTarget{{IP: addr}}}
+	if got, _, _ := m.answerTargetFrom(j); got != addr {
+		t.Fatalf("the platform gives this address: %q", got)
+	}
+}
+
+// The copied Windows has no fixed address: that its old address from DHCP
+// answers stops nothing, unless the new VM will hold it all the same.
+func TestAnEndedLeaseDoesNotHoldTheCutover(t *testing.T) {
+	c := newAddrCase(t)
+	answered := "[finalize] RESULT network=dhcp (nothing to restore)\n[finalize] RESULT addr-probe=answered 192.0.2.10#0=" + srcMAC + "@eth0\n"
+	for _, x := range []struct {
+		name, log string
+		keepMAC   bool
+		given     string
+		held      bool
+	}{
+		{"lease", answered, false, "", false},
+		{"mackept", answered, true, "", true},
+		{"given", answered, false, "192.0.2.10", true},
+		{"fixed", strings.Replace(answered, "dhcp (nothing to restore)", "scheduled (Ethernet0: 192.0.2.10/24)", 1), false, "", true},
+		{"notsaid", strings.SplitN(answered, "\n", 2)[1], false, "", true},
+	} {
+		j, src, _ := c.job(x.name, "windows", "clear 192.0.2.10#0=-", nil)
+		c.m.mu.Lock()
+		j.SourceHold, j.State, j.KeepMAC = nil, "cutover", x.keepMAC
+		if x.given != "" {
+			j.Target = &Target{Cards: []CardTarget{{IP: x.given}}}
+		}
+		p := &j.Passes[len(j.Passes)-1]
+		p.Finalize, p.Network = x.log, networkResult(x.log)
+		held := c.m.addrCheck(j, p, src)
+		last := j.Log[len(j.Log)-1]
+		c.m.mu.Unlock()
+		if held != x.held || (!held && !strings.Contains(last, "no conflict")) {
+			t.Errorf("%s: held %v, want %v (%q)", x.name, held, x.held, last)
+		}
 	}
 }
