@@ -376,7 +376,11 @@ check_virtio_net > "$OUT" 2>&1
 has 'all 2 kernel(s) carry virtio_net' "$OUT" "virtio_net: said in the record"
 vnguest b; vnkern 6.8.0-1 module; vnkern 2.6.18-8.el5 none
 check_virtio_net > "$OUT" 2>&1
-[ "$VIRTIO_NET_OK" = 0 ] && ok "virtio_net: one kernel without it: no" || fail "virtio_net: want no"
+[ "$VIRTIO_NET_OK" = 1 ] && ok "virtio_net: an older kernel without it, not started by default: yes" || fail "virtio_net: want yes: $VIRTIO_NET_WHY"
+has 'key=virtio_net_left_out msg=2.6.18-8.el5' "$OUT" "virtio_net: the kernel without it is named in the record"
+mkdir -p "$R/etc/default" "$R/boot/grub"; echo 'GRUB_DEFAULT=saved' > "$R/etc/default/grub"; echo 'saved_entry=CentOS (2.6.18-8.el5)' > "$R/boot/grub/grubenv"
+check_virtio_net > "$OUT" 2>&1
+[ "$VIRTIO_NET_OK" = 0 ] && ok "virtio_net: the saved entry starts the kernel without it: no" || fail "virtio_net: want no"
 case "$VIRTIO_NET_WHY" in *2.6.18-8.el5:virtio_net*) ok "virtio_net: the kernel without it is named" ;; *) fail "virtio_net: why: $VIRTIO_NET_WHY" ;; esac
 vnguest c; vnkern 6.8.0-1 module; mkdir -p "$R/lib/modules/5.4.0-old"; : > "$R/lib/modules/5.4.0-old/modules.dep"
 check_virtio_net > "$OUT" 2>&1

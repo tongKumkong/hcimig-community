@@ -16,7 +16,7 @@ func TestReachText(t *testing.T) {
 		{"dial tcp: lookup scp.example.test on [::1]:53: read udp [::1]:40000->[::1]:53: read: connection refused", "https://scp.example.test", "cannot look up names"},
 		{"dial tcp: lookup vc.example.test on 192.0.2.53:53: i/o timeout", "https://vc.example.test", "cannot look up names"},
 		{"dial tcp: lookup nope.example.test on 192.0.2.53:53: no such host", "https://nope.example.test", "does not know the name nope.example.test"},
-		{"could not reach 198.51.100.7:443: EOF", "https://198.51.100.7", "did not answer on its address"},
+		{"could not reach 198.51.100.7:443: EOF", "https://198.51.100.7", "closed the connection as soon as"},
 		{"read tcp 192.0.2.1:5000->198.51.100.7:443: read: connection reset by peer", "https://198.51.100.7", "use the name"},
 	} {
 		got, ok := reachText(errors.New(c.err), c.url)
@@ -24,8 +24,8 @@ func TestReachText(t *testing.T) {
 			t.Errorf("%s: %q", c.err, got)
 		}
 	}
-	if _, ok := reachText(errors.New("could not reach scp.example.test:443: EOF"), "https://scp.example.test"); ok {
-		t.Error("EOF on a name is not the address case")
+	if got, ok := reachText(errors.New("could not reach scp.example.test:443: EOF"), "https://scp.example.test"); !ok || strings.Contains(got, "use the name") || !strings.Contains(got, "older TLS") {
+		t.Errorf("EOF on a name: the TLS sentence without the proxy advice: %q", got)
 	}
 }
 
@@ -48,7 +48,7 @@ func TestSignInEOFOnAddress(t *testing.T) {
 		}
 	}()
 	code, b := apiPost(t, m, srv.URL+"/api/connections", `{"name":"scp-x","kind":"scp","url":"https://`+ln.Addr().String()+`","access_key":"ak-test","secret_key":"sk-test"}`)
-	if code != 400 || !strings.Contains(string(b), "did not answer on its address") || strings.Contains(string(b), "EOF") {
+	if code != 400 || !strings.Contains(string(b), "closed the connection as soon as") || strings.Contains(string(b), "EOF") {
 		t.Fatalf("%d %s", code, b)
 	}
 	if code, b := apiPost(t, m, srv.URL+"/api/connections", `{"name":"scp-y","kind":"scp","url":"https://192.0.2.9","server_name":"https://x","access_key":"a","secret_key":"b"}`); code != 400 || !strings.Contains(string(b), "server_name") {

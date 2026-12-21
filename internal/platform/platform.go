@@ -63,7 +63,7 @@ var Features = []Feature{
 	{Route: "vmware", ID: "unchanged-check", Name: "VMware, powered-off VM: not reading again a disk that did not change (256 check blocks)",
 		Support: Tested, Note: "proven on the lab: a 67 s cutover"},
 	{Route: "linux", ID: "write-tracking", Name: "Linux agent: reading only the areas written since the pass before (the kernel's block trace)",
-		Support: Untested, Note: "real-kernel tests on 3.10, 4.18 and 6.8; one run on a real Rocky Linux 9.6, where the compare counted 1 block of 20,480 as missed (probably written while the compare ran): not proven"},
+		Support: Tested, Note: "real-kernel tests on 3.10, 4.18 and 6.8; a whole migration at a site (2026-12-21, Ubuntu 24.04.4, kernel 6.8, LVM, 150 GB, running): the compare of the whole disk before the cutover found nothing missed, the 15 blocks written while it ran were named by the record, and the final copy read 176 MiB instead of the whole disk. An earlier lab run on Rocky Linux 9.6 counted 1 block of 20,480 as missed, probably written while the compare ran. Trusted by default since 2026-12-21 (owner); checked can still be chosen"},
 	{Route: "image", ID: "unchanged-check", Name: "Machine started from the hcimig image: not reading again a disk whose write counters did not move",
 		Support: Tested, Note: "proven on the lab (2026-12-05): machines with CentOS 3.9, 4.8 and 5.4 started from the image; after each \"unchanged\" pass a compare of the whole disks ran before the cutover, more than five in all, and none found a difference"},
 }

@@ -3072,10 +3072,14 @@ side to see which operating systems go through end to end and where the others s
   fixed address; the change is confirmed from where you are, or rolled back after 60 s).
 - You see: "the DNS server of this manager does not know the name vcenter.example.com: check the name,
   or use the address instead".
-- You see: "192.0.2.30 did not answer on its address; if it is behind a proxy it may only answer under
-  its name: use the name (and make sure this manager can look names up), or give the name as
-  server_name on the connection".
-- What to do: use the name, or for SCP give `server_name`.
+- You see: "192.0.2.30 closed the connection as soon as the secure (HTTPS) connection began, also when
+  hcimig offered older TLS settings (RSA cipher suites, TLS 1.0/1.1). If it is behind a proxy ...".
+  hcimig has already tried its older TLS settings by itself: a platform that needs them (ESXi 6.0,
+  HCI 6.11, TLS 1.0-only stacks) is reached and said once in the log ("accepts only TLS cipher suites
+  with RSA key exchange ..."), so this message means something else closes the connection.
+- What to do: behind a proxy, use the name, or for SCP give `server_name`. Otherwise open the address
+  in a browser on the same network: if the browser gets through, a firewall or IPS rule is stopping
+  HTTPS from the manager's address.
 
 #### Another manager is copying
 

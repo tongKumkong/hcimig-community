@@ -2725,10 +2725,13 @@ bundle ทั้งสองแบบมี `os-results.jsonl`: หนึ่ง�
   (เมื่อระบุ IP ถือว่าเป็น IP แบบคงที่ การเปลี่ยนจะถูกยืนยันจากเครื่องที่คุณสั่ง หรือย้อนกลับเองหลัง 60 วินาที)
 - สิ่งที่เห็น: "the DNS server of this manager does not know the name vcenter.example.com: check the name,
   or use the address instead" (DNS ไม่รู้จักชื่อนี้)
-- สิ่งที่เห็น: "192.0.2.30 did not answer on its address; if it is behind a proxy it may only answer under
-  its name: use the name (and make sure this manager can look names up), or give the name as server_name
-  on the connection"
-- ทำอย่างไร: ใช้ชื่อแทน หรือสำหรับ SCP ใส่ `server_name`
+- สิ่งที่เห็น: "192.0.2.30 closed the connection as soon as the secure (HTTPS) connection began, also when
+  hcimig offered older TLS settings (RSA cipher suites, TLS 1.0/1.1). If it is behind a proxy ..."
+  hcimig ลองค่า TLS แบบเก่าให้เองแล้ว: platform ที่ต้องใช้ (ESXi 6.0, HCI 6.11, ระบบที่รับแค่ TLS 1.0)
+  จะเชื่อมต่อได้และบอกครั้งเดียวใน log ("accepts only TLS cipher suites with RSA key exchange ...")
+  ข้อความนี้จึงหมายถึงมีอย่างอื่นตัดการเชื่อมต่อ
+- ทำอย่างไร: ถ้าอยู่หลัง proxy ใช้ชื่อแทน หรือสำหรับ SCP ใส่ `server_name` ไม่เช่นนั้นให้เปิดที่อยู่นั้นใน
+  browser จาก network เดียวกัน: ถ้า browser เข้าได้ แปลว่า firewall หรือ IPS กั้น HTTPS จาก IP ของ manager
 
 #### manager ตัวอื่นกำลังคัดลอก
 

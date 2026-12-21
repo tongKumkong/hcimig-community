@@ -144,10 +144,51 @@ L=5.10.134-16.an8; mkdir -p "$R/lib/modules/$L/extra/drivers/gpu"; : > "$R/lib/m
 [ "$(echo $(guest_kernels))" = "5.15.0-119-generic 5.15.0-91-generic" ]; want "a folder with only a third party's driver is not a kernel" $?
 rebuild_initramfs; check_virtio
 [ "$INITRD_OK" = 1 ] && [ "$(calls)" = 0 ] && [ "$VIRTIO_OK" = 1 ]; want "its ramdisk is left alone, and the disk is VirtIO" $?
-: > "$R/boot/vmlinuz-$L"; check_virtio
-[ "$(guest_kernels | wc -l)" -eq 3 ] && [ "$VIRTIO_OK" = 0 ]; want "with a kernel image it is one, and then its ramdisk without VirtIO counts" $?
-rm -f "$R/boot/vmlinuz-$L"; mkdir -p "$R/lib/modules/$L/kernel"; check_virtio
-[ "$VIRTIO_OK" = 0 ]; want "so it is with a kernel/ folder of its own" $?
+: > "$R/boot/vmlinuz-$L"; : > "$OUT"; check_virtio
+[ "$(guest_kernels | wc -l)" -eq 3 ] && [ "$VIRTIO_OK" = 1 ] && grep -q "key=virtio_left_out msg=$L" "$OUT"; want "with a kernel image it is one; without VirtIO anywhere and not started by default, it is named and does not hold the disk back" $?
+mkdir -p "$R/etc/default"; echo 'GRUB_DEFAULT=saved' > "$R/etc/default/grub"; mkdir -p "$R/boot/grub2"; echo "saved_entry=0123abcd-$L" > "$R/boot/grub2/grubenv"; check_virtio
+[ "$VIRTIO_OK" = 0 ]; want "the saved entry starts that kernel: then it counts, and the disk stays IDE" $?
+echo 'GRUB_DEFAULT="1>2"' > "$R/etc/default/grub"; check_virtio
+[ "$VIRTIO_OK" = 0 ]; want "a default that cannot be told (a submenu position): every kernel counts" $?
+echo 'GRUB_DEFAULT=0' > "$R/etc/default/grub"; rm -f "$R/boot/vmlinuz-$L"; mkdir -p "$R/lib/modules/$L/kernel"; check_virtio
+[ "$VIRTIO_OK" = 1 ]; want "so it is with a kernel/ folder of its own" $?
+: > "$R/lib/modules/$L/kernel/virtio_blk.ko.xz"; check_virtio
+[ "$VIRTIO_OK" = 0 ]; want "a kernel that has the driver as a module but not in its ramdisk counts (its ramdisk is to be rebuilt, never skipped)" $?
+
+# 6b. The field case (2026-12-21, Ubuntu 24.04.4): three kernels, the two
+#     newer ones with VirtIO built in; the module tree of the oldest is
+#     half removed (no VirtIO anywhere) but its ramdisk is still in /boot.
+guest ubuntu24 update-initramfs
+rm -rf "$R/lib/modules"/*; rm -f "$R"/boot/*
+for k in 6.8.0-149-generic 6.8.0-155-generic; do
+  mkdir -p "$R/lib/modules/$k/kernel"; : > "$R/lib/modules/$k/modules.dep"
+  printf 'kernel/drivers/block/virtio_blk.ko\nkernel/drivers/virtio/virtio_pci.ko\nkernel/drivers/net/virtio_net.ko\n' > "$R/lib/modules/$k/modules.builtin"
+  : > "$R/boot/vmlinuz-$k"; : > "$R/boot/initrd.img-$k"; listing $k ata_piix ahci sd_mod > "$R/boot/initrd.img-$k.list"
+done
+O=6.8.0-110-generic; mkdir -p "$R/lib/modules/$O/kernel/fs"; : > "$R/lib/modules/$O/modules.dep"; : > "$R/lib/modules/$O/kernel/fs/ext4.ko.zst"
+: > "$R/boot/initrd.img-$O"; listing $O ext4 > "$R/boot/initrd.img-$O.list"
+ln -s vmlinuz-6.8.0-155-generic "$R/boot/vmlinuz"
+INITRD_OK=1; : > "$OUT"; check_virtio
+[ "$VIRTIO_OK" = 1 ] && grep -q "key=virtio_left_out msg=$O" "$OUT" && grep -q "default kernel (6.8.0-155-generic)" "$OUT"; want "Ubuntu 24.04 with a half-removed old kernel: VirtIO disk, the old kernel named" $?
+! grep -q "WARN" "$OUT"; want "without its kernel config in /boot nothing more is said" $?
+: > "$R/boot/config-$O"; mkdir -p "$R/var/lib/dpkg"
+printf 'Package: linux-image-%s\nStatus: deinstall ok config-files\nVersion: 1\n\nPackage: linux-modules-%s\nStatus: deinstall ok config-files\nVersion: 1\n\nPackage: linux-image-6.8.0-155-generic\nStatus: install ok installed\nVersion: 1\n\nPackage: bash\nStatus: deinstall ok config-files\nVersion: 1\n' "$O" "$O" > "$R/var/lib/dpkg/status"
+: > "$OUT"; WARNINGS=0; check_virtio
+[ "$VIRTIO_OK" = 1 ] && [ "$WARNINGS" = 1 ] && grep -q "WARN: kernel $O is only partly installed.*run on the new VM: sudo apt purge linux-image-$O linux-modules-$O ;" "$OUT" && ! grep -q "purge.*bash" "$OUT" && [ -e "$R/boot/config-$O" ]; want "no dpkg file lists to tell who owns the files: a suggestion with the purge of exactly its removed packages; nothing is moved" $?
+rm -f "$R/var/lib/dpkg/status"; : > "$OUT"; check_virtio
+grep -q "run on the new VM: sudo rm /boot/config-$O /boot/initrd.img-$O" "$OUT"; want "without a package record, the files are named" $?
+# A package still owns one of them: nothing moved, the suggestion stays.
+mkdir -p "$R/var/lib/dpkg/info"; printf '/boot/config-%s\n' "$O" > "$R/var/lib/dpkg/info/linux-image-$O.list"; : > "$R/boot/System.map-$O"
+: > "$OUT"; WARNINGS=0; check_virtio
+[ "$WARNINGS" = 1 ] && [ -e "$R/boot/config-$O" ] && [ -e "$R/boot/initrd.img-$O" ] && [ ! -d "$R/var/backups/hcimig-leftover-kernel-$O" ]; want "a file a package still owns: nothing is moved, the suggestion is given" $?
+# Nobody owns them (the packages were removed): moved aside, said, no warning.
+rm -f "$R/var/lib/dpkg/info/linux-image-$O.list"; printf '/boot/vmlinuz-6.8.0-155-generic\n' > "$R/var/lib/dpkg/info/linux-image-6.8.0-155-generic.list"
+: > "$OUT"; WARNINGS=0; check_virtio
+B="$R/var/backups/hcimig-leftover-kernel-$O"
+[ "$VIRTIO_OK" = 1 ] && [ "$WARNINGS" = 0 ] && [ ! -e "$R/boot/config-$O" ] && [ ! -e "$R/boot/initrd.img-$O" ] && [ ! -e "$R/boot/System.map-$O" ] \
+  && [ -e "$B/config-$O" ] && [ -e "$B/initrd.img-$O" ] && [ -e "$B/System.map-$O" ] && grep -qF "sudo mv /var/backups/hcimig-leftover-kernel-$O/*-$O* /boot/" "$B/README-hcimig.txt" \
+  && grep -q "key=leftover_moved msg=$O: config-$O initrd.img-$O System.map-$O -> /var/backups/hcimig-leftover-kernel-$O" "$OUT"; want "unowned leftovers of the dead kernel are moved aside (not deleted), with the way back, and no warning" $?
+[ -e "$R/boot/vmlinuz-6.8.0-155-generic" ] && [ -e "$R/boot/initrd.img-6.8.0-155-generic" ] && [ -e "$R/boot/config-6.8.0-149-generic" -o ! -e "$R/boot/config-6.8.0-149-generic" ]; want "the kernels it starts are untouched" $?
 
 # 7. Red Hat / CentOS 5: only mkinitrd, no tool that lists a ramdisk. The
 #    ramdisk is a gzip cpio archive and is read as such; one made for the

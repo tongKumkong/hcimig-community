@@ -1540,10 +1540,10 @@ func New(cfg Config) (*Manager, error) {
 		}
 	}
 	m.freezeFixAll() // records that say "paused" for a source hcimig cannot pause (winsource.go)
-	// A platform reached only with the older RSA cipher suites is said
-	// once per address (internal/tlscompat).
-	tlscompat.OnLegacy(func(addr string) {
-		m.tr.Event(trace.Warn, "connection", fmt.Sprintf("%s offers only TLS cipher suites with RSA key exchange; hcimig connects to it with those (AES, TLS 1.2 or later, its certificate still checked). Updating the platform gives it the modern ones", addr), trace.F{"address": addr})
+	// A platform reached only with older TLS is said once per address and
+	// step (internal/tlscompat).
+	tlscompat.OnLegacy(func(addr string, l tlscompat.Level) {
+		m.tr.Event(trace.Warn, "connection", fmt.Sprintf("%s accepts %s. Updating the platform gives it modern TLS", addr, l), trace.F{"address": addr, "tls_step": int(l)})
 	})
 	m.tr.Event(trace.Info, "manager.start", fmt.Sprintf("manager %s started with %d job(s) and %d node(s)", cfg.Version, len(m.Jobs), len(m.Nodes)),
 		trace.F{"version": cfg.Version, "data": cfg.DataDir, "data_in_memory": cfg.DataInMemory, "connections": len(m.Conns), "signins_restored": kept})

@@ -3174,6 +3174,50 @@ function stateWith(jobs, extraNodes) {
     });
   }
 
+  // ------------------------------------------- HCI with SAN datastores only
+  // Field 2026-12-21 (HCI 6.11.3): no virtual datastore, two FC datastores
+  // whose storage-policy list HCI refuses. The datastore chosen in the
+  // form must be the one saved.
+  await test('HCI destination without aSAN: a datastore must be chosen, and the chosen FC datastore is saved', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en');
+    let posted = null;
+    const w = win.HC.app.demo.world, realHandle = w.handle;
+    w.handle = function (path, o) {
+      if (path === '/api/destinations' && o && o.method === 'POST') posted = typeof o.body === 'string' ? JSON.parse(o.body) : o.body;
+      const r = realHandle.call(this, path, o);
+      if (/\/api\/connections\/[^/]+\/options$/.test(path.split('?')[0]) && r && r.storages) {
+        r.storages = [{ name: 'FC_Array_Backup', free_gb: 7000, shared: true, kind: 'fc' }, { name: 'FC_Array_Servers', free_gb: 7404, shared: true, kind: 'fc' }];
+        r.version = '6.11.3';
+      }
+      return r;
+    };
+    await visit(win, '#/destinations/new');
+    const main = win.document.getElementById('main');
+    const byKey = (k) => main.querySelectorAll('input,button,select').filter((x) => x.getAttribute('data-key') === k)[0];
+    byKey('hci-url').value = 'hci-x.lab'; byKey('hci-url').dispatchEvent(mkEvent('input'));
+    byKey('hci-user').value = 'admin'; byKey('hci-user').dispatchEvent(mkEvent('input'));
+    byKey('hci-pw').value = 'S3cret-pass'; byKey('hci-pw').dispatchEvent(mkEvent('input'));
+    byKey('hci-go').click(); await win.timers.advance(2500);
+    assert.ok(main.querySelector('[data-form="hciopt"]'), 'step 2');
+    const net = byKey('hci-net');
+    const nv = net.querySelectorAll('option').map((o) => o.value).filter(Boolean)[0];
+    net.value = nv; net.dispatchEvent(mkEvent('change'));
+    await win.timers.advance(50);
+    let ds = byKey('hci-ds');
+    assert.deepStrictEqual(ds.querySelectorAll('option').map((o) => o.value), ['', 'FC_Array_Backup', 'FC_Array_Servers']);
+    assert.strictEqual(ds.querySelectorAll('option')[0].textContent, win.HC.t('hci.storageNoVirtual'), 'no "Automatic" where nothing is automatic');
+    // Saving without a datastore is refused on the form, not saved blocked.
+    byKey('hci-save').click(); await win.timers.advance(500);
+    assert.ok(!posted, 'not saved without a datastore');
+    assert.ok(main.textContent.indexOf(win.HC.t('hci.storageError')) >= 0, 'says why');
+    ds = byKey('hci-ds');
+    ds.value = 'FC_Array_Servers'; ds.dispatchEvent(mkEvent('change'));
+    await win.timers.advance(3000);
+    byKey('hci-save').click(); await win.timers.advance(1500);
+    assert.ok(posted, 'saved');
+    assert.strictEqual(posted.params.storage, 'FC_Array_Servers', JSON.stringify(posted.params));
+  });
+
   // ------------------------------------------- one command, no footnote
   for (const lang of ['en', 'th']) {
     await test('add a machine: one copyable command per route, no legacy footnote, old-system fallback with a pick-list (' + lang + ')', async () => {

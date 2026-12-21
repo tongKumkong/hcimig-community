@@ -71,9 +71,10 @@ Every way of reading a source, and how far it has been proven. The same levels a
 code (`internal/platform/platform.go`): the console puts an **Untested** badge on a route marked untested
 (none of the routes below is today), and the agent, the job's trail and the diagnostics bundle say so.
 Parts of a route are marked on their own: reading only what was written since the last copy is
-**checked** (a compare of the whole disk before each cutover) for the Linux agent (block trace) and the
-Windows agent (ETW), and **trusted** for VMware, Hyper-V, Nutanix (with hcimig's protection domain),
-SCP and a machine started from the boot image.
+**checked** (a compare of the whole disk before each cutover) for the Windows agent (ETW), and
+**trusted** for the Linux agent (block trace; since 2026-12-21, after a site migration whose compare
+found nothing missed), VMware, Hyper-V, Nutanix (with hcimig's protection domain), SCP and a machine
+started from the boot image.
 
 | Source route | Status |
 |---|---|
@@ -839,7 +840,13 @@ Script: `bootimg/rootfs/usr/lib/hcimig/finalize.sh`, readable and editable on si
 
 - Linux: checks each kernel's initramfs for the virtio and IDE/AHCI drivers and rebuilds only those
   that lack one, with the guest's own tool (dracut / update-initramfs / mkinitrd / mkinitcpio /
-  mkinitfs); sets the guest to build generic ramdisks from then on; replaces `/dev/sdXN` style
+  mkinitfs); the new VM gets a VirtIO disk and VirtIO network cards when the kernels the guest starts
+  by default (the newest, and one GRUB's default or saved entry names) carry the drivers; an older
+  kernel that has them nowhere (not built in, no module file) does not hold the new VM back on IDE and
+  e1000, and is named in the record as one that would not find its disk there (when its config and
+  ramdisk are still in /boot, the platform's tools installer refuses while it is there: on Debian and
+  Ubuntu, files of it that no package owns are moved to /var/backups/hcimig-leftover-kernel-<version>/
+  (nothing deleted, no package script run); otherwise the record gives the command); sets the guest to build generic ramdisks from then on; replaces `/dev/sdXN` style
   references in `fstab` and the boot loader by `UUID=`; pins network interface names to the new MAC
   addresses; keeps SELinux labels on the files it touches.
 - Windows: sets the inbox IDE/AHCI drivers to start at boot in the offline registry (and the critical

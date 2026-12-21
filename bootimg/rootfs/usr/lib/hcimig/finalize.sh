@@ -911,6 +911,105 @@ xen_menu() {
   done
   return 0
 }
+# kernel_never_has MOD KVER: the kernel has the driver nowhere: not built
+# in, no module file in its tree. Nothing can be put in its ramdisk then.
+kernel_never_has() {
+  local d="$R/lib/modules/$2"
+  grep -qs "/$1\.ko" "$d/modules.builtin" && return 1
+  [ -n "$(find "$d" -name "$1.ko*" -print -quit 2>/dev/null)" ] && return 1
+  return 0
+}
+# boot_kernels: the kernels the system starts by default, of guest_kernels:
+# the newest (grub-mkconfig lists kernels newest first, and entry 0 is the
+# default), the one /boot/vmlinuz points at (Debian, Ubuntu), and one that
+# GRUB_DEFAULT or the saved entry (grubenv) names. When the default is a
+# number other than 0 or a name without a kernel version of this system,
+# which entry starts cannot be told: every kernel is printed.
+boot_kernels() {
+  local all k def="" saved="" e f out=""
+  all=$(guest_kernels)
+  [ -n "$all" ] || return 0
+  def=$(sed -n 's/^[[:space:]]*GRUB_DEFAULT=//p' "$R/etc/default/grub" 2>/dev/null | tail -1 | tr -d "\"'")
+  if [ "$def" = saved ]; then
+    for e in "$R"/boot/grub/grubenv "$R"/boot/grub2/grubenv "$R"/boot/efi/EFI/*/grubenv; do
+      [ -f "$e" ] && saved=$(sed -n 's/^saved_entry=//p' "$e" | tail -1) && [ -n "$saved" ] && break
+    done
+    def=$saved
+  fi
+  if [ -n "$def" ] && [ "$def" != 0 ]; then
+    for k in $all; do
+      [ "${def#*"$k"}" != "$def" ] && out="$out $k"
+    done
+    [ -n "$out" ] || { printf '%s\n' $all; return 0; }
+  fi
+  f=$(readlink "$R/boot/vmlinuz" 2>/dev/null); f=${f##*/vmlinuz-}; f=${f#vmlinuz-}
+  { printf '%s\n' $out; printf '%s\n' $all | sort -V | tail -1
+    for k in $all; do [ "$k" = "$f" ] && echo "$k"; done; } | awk 'NF && !s[$0]++'
+}
+# left_out MOD KVER: a kernel the system does not start by default that has
+# the driver nowhere does not hold the new VM back from the VirtIO device:
+# it is named in the record instead (field, 2026-12-21: an Ubuntu 24.04
+# with the module tree of an old kernel half removed went to IDE and e1000
+# although the kernel it starts has both drivers built in).
+left_out() {
+  kernel_never_has "$1" "$2" || return 1
+  boot_kernels | grep -qx "$2" && return 1
+  return 0
+}
+# move_leftover KVER: the files in /boot of a kernel left out above (no
+# VirtIO anywhere, not started by default) are moved aside to
+# /var/backups/hcimig-leftover-kernel-KVER/ when no installed package owns
+# any of them (Debian, Ubuntu: dpkg's file lists): what a removed kernel
+# package left behind. The platform's tools installer then installs (it
+# refuses while such a kernel has a config and a ramdisk in /boot; field
+# 2026-12-21). Moved, not deleted; no package script runs, the boot menu
+# and the package database are not changed (owner 2026-12-21: automatic
+# when it is safe). Returns 1, moving nothing, when that cannot be told.
+move_leftover() {
+  local k=$1 f files="" dst="/var/backups/hcimig-leftover-kernel-$1"
+  [ -d "$R/var/lib/dpkg/info" ] || return 1
+  for f in "config-$k" "initrd.img-$k" "initramfs-$k.img" "initrd-$k" "initrd-$k.img" "System.map-$k" "vmlinuz-$k" "vmlinux-$k"; do
+    [ -e "$R/boot/$f" ] || continue
+    grep -qsxF "/boot/$f" "$R"/var/lib/dpkg/info/*.list && return 1
+    files="$files $f"
+  done
+  [ -n "$files" ] || return 1
+  mkdir -p "$R$dst" || return 1
+  chmod 700 "$R$dst"
+  for f in $files; do
+    mv "$R/boot/$f" "$R$dst/" || { warn "moving /boot/$f aside failed: what was moved is in $dst"; return 1; }
+  done
+  printf 'Moved here by hcimig at the migration (%s): what was left in /boot of kernel %s,\nwhose packages were removed before. It has no VirtIO driver and is not the kernel\nthis system starts. To put the files back: sudo mv %s/*-%s* /boot/\n' \
+    "$(date -u '+%Y-%m-%d %H:%M UTC')" "$k" "$dst" "$k" > "$R$dst/README-hcimig.txt"
+  log "kernel $k: what its removed packages left in /boot (${files# }) was moved to $dst, so the platform's tools can install (their installer refuses while it is in /boot); nothing was deleted, to put it back: sudo mv $dst/*-$k* /boot/"
+  fact initramfs leftover_moved "$k: ${files# } -> $dst"
+  return 0
+}
+# leftover_hint KVER: for a kernel left out above whose kernel config and
+# ramdisk are still in /boot, the command that removes what is left of it.
+# hcimig does not remove it (owner 2026-12-21: suggest, do not clean the
+# system on its behalf), but the platform's tools installer checks every
+# kernel with a /boot/config-* and a ramdisk, and refuses to install while
+# one lacks VirtIO (HCI's vmtools-install.sh, "Current system is not
+# support virtio!"; field 2026-12-21). Prints nothing when that is not so.
+leftover_hint() {
+  local k=$1 img="" c pk=""
+  [ -e "$R/boot/config-$k" ] || return 0
+  for c in "/boot/initrd.img-$k" "/boot/initramfs-$k.img" "/boot/initrd-$k" "/boot/initrd-$k.img"; do
+    [ -e "$R$c" ] && { img=$c; break; }
+  done
+  [ -n "$img" ] || return 0
+  # Debian, Ubuntu: the packages of that kernel that are removed but not
+  # purged ("rc"); their purge removes the leftover files.
+  if [ -f "$R/var/lib/dpkg/status" ]; then
+    pk=$(awk -v k="$k" 'BEGIN{RS=""} /\nStatus: deinstall ok config-files/ && $0 ~ ("Package: [^\n]*" k) { match($0, /Package: [^\n]+/); print substr($0, RSTART+9, RLENGTH-9) }' "$R/var/lib/dpkg/status" | tr '\n' ' ')
+  fi
+  if [ -n "$pk" ]; then
+    echo "sudo apt purge ${pk% }"
+  else
+    echo "sudo rm /boot/config-$k $img (after checking that no package still owns them)"
+  fi
+}
 # END kernels
 
 # BEGIN initramfs
@@ -1133,7 +1232,7 @@ rebuild_initramfs() {
 # nothing in fstab may still name the disk by its old /dev/sdX name.
 VIRTIO_OK=0
 check_virtio() {
-  local kver img c ok=1 n=0 list
+  local kver img c ok=1 n=0 list left=""
   VIRTIO_OK=0
   [ "$INITRD_OK" = 1 ] || { fact initramfs virtio "no: the ramdisk was not rebuilt"; return; }
   for kver in $(guest_kernels); do
@@ -1142,11 +1241,22 @@ check_virtio() {
       [ -e "$R$c" ] && { img=$c; break; }
     done
     [ -n "$img" ] || continue
-    n=$((n+1))
-    grep -qs 'virtio_blk' "$R/lib/modules/$kver/modules.builtin" && continue
+    grep -qs 'virtio_blk' "$R/lib/modules/$kver/modules.builtin" && { n=$((n+1)); continue; }
     list=$(ramdisk_list "$img")
-    printf '%s\n' "$list" | grep -q 'virtio_blk' || { ok=0; fact initramfs virtio_missing "$img"; }
+    printf '%s\n' "$list" | grep -q 'virtio_blk' && { n=$((n+1)); continue; }
+    if left_out virtio_blk "$kver"; then left="$left $kver"; continue; fi
+    n=$((n+1)); ok=0; fact initramfs virtio_missing "$img"
   done
+  if [ -n "$left" ]; then
+    local lk hint
+    for lk in $left; do
+      move_leftover "$lk" && continue
+      hint=$(leftover_hint "$lk")
+      [ -n "$hint" ] && warn "kernel $lk is only partly installed (its drivers are gone, its config and ramdisk are still in /boot). The platform's tools installer checks every such kernel and will refuse to install the guest tools while it is there; the system itself starts fine from its default kernel. hcimig leaves it as it is. To let the tools install, run on the new VM: $hint ; the tools are tried again at its next start"
+    done
+    fact initramfs virtio_left_out "${left# }"
+    log "kernel(s)${left} have no VirtIO disk driver at all (not built in, no module file, so none can be put in their ramdisk) and are not what this system starts by default: on the new VM's VirtIO disk they would not find their root disk; the default kernel ($(boot_kernels | tr '\n' ' ' | sed 's/ $//')) does"
+  fi
   if [ "$n" -eq 0 ]; then fact initramfs virtio "no: no kernel with a ramdisk was found"; return; fi
   if [ "$ok" != 1 ]; then fact initramfs virtio "no: a ramdisk lacks the virtio_blk driver"; return; fi
   # A line for a CD or floppy drive, or one that is not mounted at the
@@ -1247,7 +1357,7 @@ BOOT_FILES() {
 # /boot names none, every module tree with a modules.dep.
 VIRTIO_NET_OK=0; VIRTIO_NET_WHY=""
 check_virtio_net() {
-  local d k n=0 m f miss="" list="" kerns
+  local d k n=0 m f miss="" list="" kerns left=""
   VIRTIO_NET_OK=0; VIRTIO_NET_WHY=""
   for k in $(guest_kernels); do
     for f in vmlinuz-"$k" vmlinux-"$k" initrd.img-"$k" initramfs-"$k".img initrd-"$k" initrd-"$k".img; do
@@ -1259,13 +1369,21 @@ check_virtio_net() {
     kerns=$(guest_kernels)
   fi
   for k in $kerns; do
-    n=$((n+1)); d="$R/lib/modules/$k"
+    d="$R/lib/modules/$k"
+    # A kernel the system does not start by default, without the driver
+    # anywhere, is named instead (left_out).
+    if left_out virtio_net "$k" || left_out virtio_pci "$k"; then left="$left $k"; continue; fi
+    n=$((n+1))
     for m in virtio_net virtio_pci; do
       grep -qs "/$m\.ko" "$d/modules.builtin" && continue
       [ -n "$(find "$d" -name "$m.ko*" -print -quit 2>/dev/null)" ] && continue
       miss="$miss $k:$m"
     done
   done
+  if [ -n "$left" ]; then
+    fact nics virtio_net_left_out "${left# }"
+    log "kernel(s)${left} have no VirtIO network driver and are not what this system starts by default: started on the new VM they would have no network"
+  fi
   if [ "$n" = 0 ]; then
     VIRTIO_NET_WHY="no kernel with its modules was found"
   elif [ -n "$miss" ]; then

@@ -273,6 +273,13 @@ func agentMain(args []string) {
 		fmt.Println(string(b))
 		return
 	}
+	// On a running production machine (its own disks, or a Hyper-V host),
+	// below that machine's own programs (prio.go); a pass given --final by
+	// hand runs at normal priority, as a managed final pass does.
+	onProduction := os.Getenv("HCIMIG_BOOT_IMAGE") != "1" && (a.hyperv || (a.vsphere == "" && a.nutanix == "" && a.scp == "" && len(a.images) == 0))
+	if onProduction && !a.final {
+		prioLowAtStart()
+	}
 	if a.manager != "" {
 		managedAgent(&a, src)
 		source.StopTracking()

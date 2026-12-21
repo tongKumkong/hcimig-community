@@ -26,10 +26,13 @@ import (
 	"math/big"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"hcimig/internal/tlscompat"
 )
 
 // fakeHost speaks the host side of a session as NET-0002 records it.
@@ -1288,5 +1291,46 @@ func TestConnectRefused(t *testing.T) {
 	}
 	if ConnectTimeout != 10*time.Second {
 		t.Fatalf("connect timeout %v, want 10 s (D-0049)", ConnectTimeout)
+	}
+}
+
+// An ESXi 6.0 authentication service offers only RSA key exchange and
+// closes the connection without an alert when none is offered (field,
+// 2026-12-21: its web server did the same). The ticket is not presented
+// before that TLS, so Dial connects again with the older settings of
+// internal/tlscompat, remembers the step for the host, and the NFC stream
+// uses them too; a hang-up on the stream itself is never retried there.
+func TestAuthServiceThatHangsUpWithoutRSA(t *testing.T) {
+	f := newFakeHost(t)
+	f.ssl = true
+	hangUp := func(c *tls.Config) {
+		rec := c.GetConfigForClient
+		c.GetConfigForClient = func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+			rec(h)
+			for _, s := range h.CipherSuites {
+				if s == tls.TLS_RSA_WITH_AES_128_GCM_SHA256 {
+					return nil, nil
+				}
+			}
+			h.Conn.Close()
+			return nil, errors.New("no RSA suite offered")
+		}
+	}
+	f.authTLS = hangUp
+	tk, addr, done := startFakeN(t, f, 2)
+	conn, err := Dial(context.Background(), addr, tk, Options{SSL: true, Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.c.Close()
+	if err := <-done; err == nil {
+		t.Error("the first session should have ended at the TLS handshake")
+	}
+	key := net.JoinHostPort(addr, strconv.Itoa(tk.Port))
+	if tlscompat.LevelOf(key) != tlscompat.OlderSuites {
+		t.Errorf("step remembered for %s: %v", key, tlscompat.LevelOf(key))
+	}
+	if n := len(f.offered()); n != 3 {
+		t.Errorf("%d ClientHellos, want 3 (refused, accepted, stream)", n)
 	}
 }

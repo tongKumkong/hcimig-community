@@ -129,6 +129,10 @@ manager รันเป็นโปรแกรมบน Linux, macOS หรื�
 - ส่งข้อมูลตรงจากต้นทางไป VM ใหม่ หรือผ่าน relay ของ manager เมื่อทางตรงถูกปิด
 - เมื่อ connection หลุด ระบบลองใหม่เองและทำต่อจากจุดเดิม ไม่ส่งซ้ำ การคัดลอกที่ถูก pause หรือ stop กลางทาง
   จะทำต่อจากจุดนั้นในการคัดลอกครั้งถัดไป
+- ระหว่างคัดลอก agent ทำงานด้วยลำดับความสำคัญต่ำกว่าโปรแกรมของเครื่องเอง (CPU และดิสก์) มีเพียงการคัดลอกรอบสุดท้าย
+  ที่ใช้ลำดับปกติ
+- vCenter และ ESXi รุ่นเก่าที่รับเฉพาะค่า TLS แบบเก่า (RSA cipher suite, TLS 1.0/1.1) เชื่อมต่อได้: hcimig ลดระดับเอง
+  โดยยังตรวจ certificate และแจ้งว่าได้ทำ
 - ส่ง boot disk ก่อนเสมอ และวางไว้ที่ช่อง disk แรกของ VM
 
 **Cutover**
@@ -147,7 +151,8 @@ manager รันเป็นโปรแกรมบน Linux, macOS หรื�
 
 - Linux: สร้าง initramfs ใหม่เฉพาะที่ขาด driver VirtIO หรือ IDE/AHCI (dracut, update-initramfs, mkinitrd, mkinitcpio,
   mkinitfs), เปลี่ยน `fstab` และ boot loader เป็น `UUID=`, ผูกชื่อ network interface กับ card ใหม่, รักษา SELinux label,
-  รองรับระบบเก่าที่ใช้ kudzu
+  รองรับระบบเก่าที่ใช้ kudzu kernel ที่ระบบเริ่มเป็นตัวตัดสินเรื่อง VirtIO ไฟล์ที่ค้างของ kernel ที่ถูกลบแล้ว
+  (ไม่มี package เป็นเจ้าของ) จะถูกย้ายออกแบบย้อนกลับได้ เพื่อให้ tools ของ platform ติดตั้งได้
 - Windows: ตั้ง driver IDE/AHCI ให้ start ตอน boot ใน registry แบบ offline, ใส่ **VirtIO disk driver** จาก
   tools image ของ platform, **คืนค่า IPv4 แบบ fixed** ให้ card ใหม่ตอน start ครั้งแรก, ทำให้ disk online เหมือนต้นทาง
 - UEFI: ติดตั้ง fallback loader เมื่อไม่มี, ตั้ง display adapter ให้ระบบ UEFI start บน Sangfor HCI และ SCP ได้,

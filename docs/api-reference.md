@@ -838,7 +838,7 @@ The plain sentences for name and address problems (also in checks and other call
 
 - no DNS server, or it does not answer: `this manager cannot look up names (no DNS server is set, or it does not answer): set one in the manager's network settings (Settings > Network, PUT /api/manager/network, hcimig ctl network --dns, or key 2 on the manager's console screen), or use the address instead of the name`
 - an unknown name: `the DNS server of this manager does not know the name vc-b.example.com: check the name, or use the address instead`
-- an address that closes the connection: `192.0.2.40 did not answer on its address; if it is behind a proxy it may only answer under its name: use the name (and make sure this manager can look names up), or give the name as server_name on the connection`
+- an address that closes the connection: `192.0.2.40 closed the connection as soon as the secure (HTTPS) connection began, also when hcimig offered older TLS settings (RSA cipher suites, TLS 1.0/1.1). If it is behind a proxy it may only answer under its name: ...` (hcimig retries with older TLS settings by itself first; the proxy advice only for an address)
 
 Notes: the password or secret key is never returned and never written to a
 log. Signing in again under the same name keeps the collector, the VMs read

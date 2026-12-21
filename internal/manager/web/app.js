@@ -6023,9 +6023,18 @@
     f.errors = f.errors || {};
     if (f.name == null) f.name = dest ? dest.name : c.name;
     var canName = !dest || feat('destinations.rename');
+    // A cluster whose datastores all say their kind and none is virtual:
+    // nothing is automatic there, the datastore must be chosen (one alone
+    // is chosen already).
+    var sts0 = o.storages || [];
+    var noVirtual = sts0.length > 0 && sts0.every(function (s) { return s.kind && s.kind !== 'virtual'; });
+    if (noVirtual && !f.storage && sts0.length === 1) f.storage = sts0[0].name;
     var save = function () {
       f.errors = {};
       if (!f.network) { f.errors.network = t('hci.networkError'); render(); return Promise.resolve(); }
+      // No virtual datastore: Automatic would save a destination its
+      // check blocks (field, 2026-12-21: HCI 6.11.3 with FC only).
+      if (!f.storage && noVirtual) { f.errors.storage = t('hci.storageError'); render(); return Promise.resolve(); }
       if (isOffline()) { U.toast(t('conn.actionOffline'), 'bad'); return Promise.resolve(); }
       // Its name: the connection's (its address) unless a person gave
       // another. An existing destination is renamed first, then saved.
@@ -6051,12 +6060,12 @@
       // always called; a person may give it one that says more.
       canName ? U.field(t('dest.nameField'), U.input(f, 'name', { key: 'hci-name' }), { hint: t(dest ? 'dest.nameHintEdit' : 'dest.nameHint') }) : null,
       networkField(f, o),
-      U.field(t('vm.datastore'), U.select(f, 'storage', [['', t('hci.storageAuto')]].concat((o.storages || []).map(function (s) {
+      U.field(t('vm.datastore'), U.select(f, 'storage', [['', t(noVirtual ? 'hci.storageNoVirtual' : 'hci.storageAuto')]].concat((o.storages || []).map(function (s) {
         // Automatic takes only the virtual datastore; any other kind is
         // listed with its kind, to be chosen on purpose.
         if (s.kind && s.kind !== 'virtual') return [s.name, t('hci.storageOptKind', { name: s.name, kind: dsKind(s.kind), free: s.free_gb })];
         return [s.name, t(s.shared ? 'hci.storageOpt' : 'hci.storageOptLocal', { name: s.name, free: s.free_gb })];
-      })), { key: 'hci-ds', onChange: function () { f.policy = ''; render(); } }), { hint: t('hci.storageHint') }),
+      })), { key: 'hci-ds', onChange: function () { f.policy = ''; if (f.errors) f.errors.storage = null; render(); } }), { hint: t('hci.storageHint'), required: noVirtual, error: f.errors.storage }),
       policyField(f, o),
       el('p', { class: 'quiet-line small hci-iso-auto', 'data-iso-auto': '1' }, icon('disc'), t('hci.isoAuto')),
       el('button', { type: 'button', class: 'disclosure', 'aria-expanded': f.advOpen ? 'true' : 'false', 'aria-controls': 'hci-adv', key: 'hci-adv-btn',

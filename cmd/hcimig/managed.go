@@ -1163,6 +1163,10 @@ func shutFirst(lt *trace.Logger, src *passSource) (did, wasOff bool) {
 
 func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Command, ctl *passCtl) (*transfer.SendResult, error) {
 	trace.Secret(cmd.Token)
+	if cmd.Final {
+		// The applications wait for this pass: normal priority (prio.go).
+		defer prioForFinal()()
+	}
 	lt := tl().With(cmd.Job, cmd.Pass)
 	cs := lt.Step("connect", trace.F{"targets": cmd.Targets, "relay": cmd.Relay})
 	target := ""

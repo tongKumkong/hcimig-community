@@ -33,8 +33,14 @@ func reachText(err error, rawURL string) (string, bool) {
 			return noDNSText, true
 		}
 	}
-	if net.ParseIP(host) != nil && (strings.Contains(e, "EOF") || strings.Contains(e, "connection reset")) {
-		return host + " did not answer on its address; if it is behind a proxy it may only answer under its name: use the name (and make sure this manager can look names up), or give the name as server_name on the connection", true
+	if strings.Contains(e, "EOF") || strings.Contains(e, "connection reset") {
+		// Port open, then closed at the start of the secure connection,
+		// also with the older TLS settings (internal/tlscompat).
+		txt := host + " closed the connection as soon as the secure (HTTPS) connection began, also when hcimig offered older TLS settings (RSA cipher suites, TLS 1.0/1.1)."
+		if net.ParseIP(host) != nil {
+			txt += " If it is behind a proxy it may only answer under its name: use the name (and make sure this manager can look names up), or give the name as server_name on the connection."
+		}
+		return txt + " Otherwise something between this manager and " + host + " stops HTTPS from it (a firewall or IPS rule): open https://" + host + " in a browser on the same network and compare", true
 	}
 	return "", false
 }

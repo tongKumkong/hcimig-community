@@ -1,0 +1,69 @@
+package main
+
+import (
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+// The agent lowers itself, a final pass raises it back and lowers it again
+// afterwards; on Linux every thread of the process follows, the ones the
+// runtime makes later too.
+func TestPriorityLowAndFinal(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("threads are checked on Linux")
+	}
+	if os.Geteuid() != 0 {
+		t.Skip("going back to normal priority needs root, as the agent's service has")
+	}
+	defer func() { setLowPriority(false); prioOn, prioLow = false, false }()
+	prioLowAtStart()
+	if !prioOn {
+		t.Fatal("not lowered")
+	}
+	allNice(t, 10)
+	done := make(chan struct{})
+	go func() { runtime.LockOSThread(); <-done }() // a thread made after
+	defer close(done)
+	prioRefresh() // as the agent does every 15 s
+	allNice(t, 10)
+	if err := syscall.Setpriority(syscall.PRIO_PROCESS, 0, 5); err != nil {
+		t.Logf("raising priority is not allowed here (%v): the final pass stays low, with a warning", err)
+		return
+	}
+	syscall.Setpriority(syscall.PRIO_PROCESS, 0, 10)
+	back := prioForFinal()
+	allNice(t, 0)
+	back()
+	allNice(t, 10)
+}
+
+func allNice(t *testing.T, want int) {
+	t.Helper()
+	ents, err := os.ReadDir("/proc/self/task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		tid, _ := strconv.Atoi(e.Name())
+		b, err := os.ReadFile("/proc/self/task/" + e.Name() + "/stat")
+		if err != nil {
+			continue
+		}
+		f := strings.Fields(string(b[strings.LastIndexByte(string(b), ')')+2:]))
+		if n, _ := strconv.Atoi(f[16]); n != want { // field 19, nice
+			t.Errorf("thread %d nice %d, want %d", tid, n, want)
+		}
+		io, _, en := syscall.Syscall(syscall.SYS_IOPRIO_GET, 1, uintptr(tid), 0)
+		wantIO := uintptr(0)
+		if want == 10 {
+			wantIO = 2<<13 | 7
+		}
+		if en == 0 && io != wantIO && !(want == 0 && io == 4) { // 4: "none" reads back as best effort 4 on some kernels
+			t.Errorf("thread %d disk priority %#x, want %#x", tid, io, wantIO)
+		}
+	}
+}

@@ -46,8 +46,10 @@ func TestShortCutoverField(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 	// Kinds whose reader says nothing: by kind.
-	for _, p := range []string{"linux", "windows"} {
-		if s := m.shortCutover(&Node{Machine: &inventory.Machine{Platform: p}}, nil); s == nil || !s.Short || s.Proven {
+	// Linux's block trace is proven since 2026-12-21 (a site migration),
+	// the Windows agent's is not yet.
+	for p, proven := range map[string]bool{"linux": true, "windows": false} {
+		if s := m.shortCutover(&Node{Machine: &inventory.Machine{Platform: p}}, nil); s == nil || !s.Short || s.Proven != proven {
 			t.Fatalf("%s: %+v", p, s)
 		}
 	}

@@ -47,6 +47,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"hcimig/internal/tlscompat"
 )
 
 // Ticket is vCenter's answer to NfcGetVmFiles (a HostServiceTicket).
@@ -153,6 +155,10 @@ var (
 	// errAuthCiphers: the same refusal by the authentication service, before
 	// the ticket was presented; Dial then offers the full list itself.
 	errAuthCiphers = errors.New("nfc: the authentication service refused AES-128-GCM alone")
+	// errAuthOldTLS: the authentication service refused the TLS offer or
+	// hung up during it, before the ticket was presented: Dial tries the
+	// next step of the older TLS settings.
+	errAuthOldTLS = errors.New("the authentication service refused the TLS offer or closed the connection")
 )
 
 // Conn is one NFC session.
@@ -224,15 +230,38 @@ const MaxServerSockBuf = 1 << 20
 // o.AllCiphers; when the authentication service refuses that, it connects
 // again with the full list (the ticket is not presented before that TLS).
 func Dial(ctx context.Context, addr string, t Ticket, o Options) (*Conn, error) {
-	aes128 := !aesHardware && !o.AllCiphers
-	c, err := dial(ctx, addr, t, o, aes128)
-	if aes128 && errors.Is(err, errAuthCiphers) {
-		c, err = dial(ctx, addr, t, o, false)
+	// An old host (ESXi 6.0) offers only RSA key exchange or old TLS, as
+	// its web server does, and may hang up instead of saying so: the
+	// authentication session climbs the same ladder as the web connection
+	// (internal/tlscompat), before the ticket is presented, and the step
+	// that worked is remembered for the host.
+	port := t.Port
+	if port == 0 {
+		port = 902
+	}
+	key := net.JoinHostPort(strings.Trim(addr, "[]"), strconv.Itoa(port))
+	var c *Conn
+	var err error
+	for i, step := range tlscompat.Order(key) {
+		aes128 := step == tlscompat.Modern && !aesHardware && !o.AllCiphers
+		c, err = dial(ctx, addr, t, o, aes128, step)
+		if aes128 && errors.Is(err, errAuthCiphers) {
+			c, err = dial(ctx, addr, t, o, false, step)
+		}
+		if err == nil {
+			if i > 0 {
+				tlscompat.Remember(key, step)
+			}
+			return c, nil
+		}
+		if !errors.Is(err, errAuthOldTLS) || ctx.Err() != nil {
+			break
+		}
 	}
 	return c, err
 }
 
-func dial(ctx context.Context, addr string, t Ticket, o Options, aes128 bool) (*Conn, error) {
+func dial(ctx context.Context, addr string, t Ticket, o Options, aes128 bool, step tlscompat.Level) (*Conn, error) {
 	if o.Timeout == 0 {
 		o.Timeout = 60 * time.Second
 	}
@@ -262,7 +291,7 @@ func dial(ctx context.Context, addr string, t Ticket, o Options, aes128 bool) (*
 		reply = o.Timeout
 	}
 	c := &Conn{c: raw, timeout: o.Timeout, replyTimeout: reply, SSL: o.SSL, SkipZeros: o.SkipZeros}
-	if err := c.authenticate(addr, t, o.SSL, aes128); err != nil {
+	if err := c.authenticate(addr, t, o.SSL, aes128, step); err != nil {
 		raw.Close()
 		return nil, err
 	}
@@ -286,7 +315,7 @@ func (c *Conn) deadline() { _ = c.c.SetDeadline(time.Now().Add(c.timeout)) }
 // a second TLS session on it, pinned to the same certificate. With aes128
 // both offer AES-128-GCM alone over TLS 1.2; a TLS-level refusal of that is
 // errAuthCiphers for the first session, ErrCipherRefused for the second.
-func (c *Conn) authenticate(addr string, t Ticket, ssl, aes128 bool) error {
+func (c *Conn) authenticate(addr string, t Ticket, ssl, aes128 bool, step tlscompat.Level) error {
 	c.deadline()
 	line, err := readLineRaw(c.c)
 	if err != nil {
@@ -299,10 +328,15 @@ func (c *Conn) authenticate(addr string, t Ticket, ssl, aes128 bool) error {
 	if err != nil {
 		return err
 	}
+	cfg = tlscompat.Step(cfg, step)
 	tc := tls.Client(c.c, cfg)
 	if err := tc.Handshake(); err != nil {
 		if aes128 && !errors.Is(err, ErrTLS) && tlsRefusal(err) {
 			return fmt.Errorf("%w: %v", errAuthCiphers, err)
+		}
+		if !errors.Is(err, ErrTLS) && (tlsRefusal(err) || tlscompat.HungUp(err)) {
+			// Before the ticket: another step may be tried (Dial).
+			return fmt.Errorf("nfc: TLS with the host: %w: %w", errAuthOldTLS, err)
 		}
 		return fmt.Errorf("nfc: TLS with the host: %w", err)
 	}

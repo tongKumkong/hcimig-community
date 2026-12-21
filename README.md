@@ -137,6 +137,10 @@ The manager also runs as a program on Linux, macOS or Windows:
 - A broken connection is retried by itself and continues where it stopped; nothing is sent twice. A
   copy that was paused or stopped part way goes on from there at the next copy.
 - The boot disk is always sent first and lands on the VM's first disk slot.
+- Agents run below the machine's own programs (CPU and disk priority) during copies; only the final copy
+  runs at normal priority.
+- Older vCenter and ESXi that offer only old TLS settings (RSA cipher suites, TLS 1.0/1.1) are reached:
+  hcimig steps down by itself, still checking the certificate, and says that it did.
 
 **Cutover**
 
@@ -157,7 +161,9 @@ The manager also runs as a program on Linux, macOS or Windows:
 
 - Linux: rebuilds the initramfs only where the VirtIO or IDE/AHCI driver is missing (dracut,
   update-initramfs, mkinitrd, mkinitcpio, mkinitfs); `fstab` and boot loader entries moved to `UUID=`;
-  network interface names pinned to the new cards; SELinux labels kept; old systems with kudzu.
+  network interface names pinned to the new cards; SELinux labels kept; old systems with kudzu. The
+  kernel the system starts decides VirtIO; the leftover files of a removed kernel (no package owns them)
+  are moved aside, reversibly, so the platform's tools install.
 - Windows: inbox IDE/AHCI drivers set to start at boot in the offline registry; the **VirtIO disk
   driver** put in from the platform's tools image; **fixed IPv4 settings restored** on the new card at
   the first start; disks brought online as on the source.
