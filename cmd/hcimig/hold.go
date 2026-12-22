@@ -308,6 +308,9 @@ func pausedOffHere(c *mgrClient, st *agentBusy, files *inventory.AgentFiles, src
 		},
 		down: cardsDown,
 		persist: func(then string) error {
+			if !uninstall {
+				c.takeSecret("") // the writes go on now (this order runs in the goroutine of loop)
+			}
 			out, err := exec.Command("/bin/sh", "-c", cardsStayDown(then)).CombinedOutput()
 			if err != nil {
 				return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))

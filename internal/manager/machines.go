@@ -476,6 +476,9 @@ func (m *Manager) jobRow(j *Job, cx *rowCtx) *machineRow {
 	switch j.State {
 	case "done", "failed", "synced":
 		status = j.State
+		if copyWaits(j) {
+			status = "queued"
+		}
 	case "new":
 		status = "create-vm"
 		if j.AutoStart && !manual {
@@ -1187,6 +1190,14 @@ func (m *Manager) hNodes(w http.ResponseWriter, r *http.Request) {
 	offset, _ := strconv.Atoi(qv.Get("offset"))
 	limit, _ := strconv.Atoi(qv.Get("limit"))
 	countOnly := qv.Get("count") == "1"
+	// A named account: the sources of its scope that have no migration yet
+	// (it sets them up); the others are in GET /api/machines.
+	acct := acctOf(r)
+	limited := acct != nil && acct.Role != RoleAdmin
+	if limited && !free {
+		fail(w, 403, fmt.Errorf("your account %s (%s) may list only the machines without a migration: add free=1", acct.Name, acct.Role))
+		return
+	}
 	m.mu.Lock()
 	out := make([]nodeRow, 0, len(m.Nodes))
 	byKind := map[string]int{}
@@ -1195,6 +1206,9 @@ func (m *Manager) hNodes(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if free && n.JobID != "" && m.Jobs[n.JobID] != nil {
+			continue
+		}
+		if limited && !m.seesNode(acct, n) {
 			continue
 		}
 		row := nodeRowOf(n)

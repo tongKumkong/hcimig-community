@@ -2,6 +2,8 @@ package manager
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -47,5 +49,45 @@ func TestLogCapNoisyJobFirst(t *testing.T) {
 	s.enforce()
 	if len(warned) != 1 || !strings.Contains(warned[0], "HCIMIG_LOG_CAP_MB") {
 		t.Fatalf("warnings: %v", warned)
+	}
+}
+
+// Far over the cap, the clean-up takes the manager's own older log files
+// and leaves the audit record whole: who did what is kept for its ten
+// files, however much the machines write.
+func TestLogCapLeavesTheAuditRecord(t *testing.T) {
+	s, err := newLogStore(t.TempDir(), 1<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.isLive = func(string) bool { return true }
+	s.warn = func(string, trace.F) {}
+	old := time.Now().Add(-90 * 24 * time.Hour)
+	put := func(name string) {
+		p := filepath.Join(s.dir, name)
+		if err := os.WriteFile(p, []byte(strings.Repeat("x", 4<<10)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		os.Chtimes(p, old, old)
+	}
+	audit := []string{auditFileName}
+	for i := 1; i <= 10; i++ {
+		audit = append(audit, fmt.Sprintf("%s.%d", auditFileName, i))
+	}
+	for _, n := range audit {
+		put(n)
+	}
+	put("manager.jsonl.1")
+	put("node-a.jsonl.2")
+	s.enforce()
+	for _, n := range audit {
+		if _, err := os.Stat(filepath.Join(s.dir, n)); err != nil {
+			t.Errorf("the clean-up of the logs took %s of the audit record", n)
+		}
+	}
+	for _, n := range []string{"manager.jsonl.1", "node-a.jsonl.2"} {
+		if _, err := os.Stat(filepath.Join(s.dir, n)); err == nil {
+			t.Errorf("%s is an old log and was kept over the cap", n)
+		}
 	}
 }

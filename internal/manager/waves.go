@@ -136,14 +136,16 @@ func (c *waveCounts) add(j *Job, manual bool) {
 			c.CuttingOver++ // cut over, not yet in its tenant
 		case j.State == "cutover" || j.ThenCutover:
 			c.CuttingOver++
-		case j.State == "synced" || j.State == "ready" && len(j.Passes) > 0:
+		case j.State == "synced":
 			c.Ready++
-		case j.State == "syncing" || len(j.Passes) > 0 || waveStarted(j, manual):
+		case j.State == "failed" && j.RetryAt == nil && !copyWaits(j):
+			c.Problems++ // needs a person; one that tries again by itself is copying
+		case j.State == "syncing" || j.State == "failed" || !j.Paused && waveStarted(j, manual):
 			c.Copying++
 		default:
-			c.New++
+			c.New++ // also one stopped or paused in its first copy: to start, not ready
 		}
-		if j.State == "failed" || handoverOpen {
+		if handoverOpen {
 			c.Problems++
 		}
 		if j.Paused {
@@ -156,6 +158,13 @@ func (c *waveCounts) add(j *Job, manual bool) {
 			c.PlanMissed++
 		}
 	}
+}
+
+// copyWaits: a copy of a machine whose last one failed was asked for again
+// and waits its turn: nothing is asked of a person now. m.mu held.
+func copyWaits(j *Job) bool {
+	return j.State == "failed" && j.QueuedAt != nil && !j.QueuedAt.IsZero() && j.SourceHold == nil && j.HookHold == nil &&
+		!(j.Back != nil && j.FailedStep == stepGoBack)
 }
 
 // waveStarted: its copy was asked for and has not begun yet: its new VM is
@@ -182,12 +191,14 @@ func (m *Manager) manualDest(j *Job) bool {
 
 func waveStateOf(c waveCounts) string {
 	switch {
-	case c.Machines == 0 || c.New == c.Machines:
+	case c.Machines == 0 || c.New == c.Machines && c.Paused == 0:
 		return "planned"
 	case c.Done == c.Machines:
 		return "done"
 	case c.CuttingOver > 0:
 		return "cutting-over"
+	case c.Copying == 0 && (c.Problems > 0 || c.Paused > 0):
+		return "stopped" // nothing moves by itself: a person goes on
 	case c.Ready+c.Done == c.Machines:
 		return "ready"
 	}
@@ -241,19 +252,26 @@ func (m *Manager) waveRoom(j *Job) bool {
 	return n < w.MaxCopies
 }
 
+// waveNightOver: j leaves the wave it is in (how: "was taken out of wave
+// w-a", "was moved from wave w-a to wave w-b"). The cutover planned while
+// it was in it is not started at that wave's time: the machine was taken
+// away from that night. A person plans it again if it is still wanted.
+// m.mu held.
+func (m *Manager) waveNightOver(j *Job, how string) {
+	if j.Wave == "" || j.CutoverPlan == nil || j.State == "done" || j.State == "cutover" {
+		return
+	}
+	at := *j.CutoverPlan
+	j.CutoverPlan, j.PlanWait = nil, ""
+	j.logStep(trace.Warn, "cutover.plan", trace.PhSkip, fmt.Sprintf("the cutover planned for %s was cancelled: the machine %s. Plan it again if it is still wanted", at.Format("2006-01-02 15:04 MST"), how), trace.F{"at": at, "wave": j.Wave})
+}
+
 // joinWave puts a job into a wave ("" takes it out): a machine is in one
 // wave at most. The wave's interval, limit and source default apply to
 // what the job did not choose. m.mu held.
 func (m *Manager) joinWave(j *Job, name string) error {
 	if name == "" {
-		// Out of its wave: the cutover planned while it was in it is not
-		// started at that wave's time (the machine was taken out of that
-		// night). A person plans it again if it is still wanted.
-		if was := j.Wave; was != "" && j.CutoverPlan != nil && j.State != "done" && j.State != "cutover" {
-			at := *j.CutoverPlan
-			j.CutoverPlan, j.PlanWait = nil, ""
-			j.logStep(trace.Warn, "cutover.plan", trace.PhSkip, fmt.Sprintf("the cutover planned for %s was cancelled: the machine was taken out of wave %s. Plan it again if it is still wanted", at.Format("2006-01-02 15:04 MST"), was), trace.F{"at": at, "wave": was})
-		}
+		m.waveNightOver(j, "was taken out of wave "+j.Wave)
 		m.waveTakeBack(j)
 		j.Wave = ""
 		return nil
@@ -266,7 +284,10 @@ func (m *Manager) joinWave(j *Job, name string) error {
 		return errors.New("the cutover has started or is over")
 	}
 	if j.Wave != "" && j.Wave != name {
-		m.waveTakeBack(j) // from one wave straight into another
+		// From one wave straight into another: it was moved away from that
+		// night, so the cutover planned for it is not started then.
+		m.waveNightOver(j, "was moved from wave "+j.Wave+" to wave "+name)
+		m.waveTakeBack(j)
 	}
 	j.Wave = name
 	m.waveGive(j, w)

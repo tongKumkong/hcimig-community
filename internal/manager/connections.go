@@ -68,6 +68,8 @@ type Connection struct {
 	// taken from this connection's Hyper-V host (nodeChecks).
 	hostCheckWhen time.Time
 	password      string
+	// signedAt: when a person signed in to it again (signin.go).
+	signedAt time.Time
 	// fresh: a sign-in a person is entering now (not yet kept): always
 	// tried, whatever was noted for the one held before (signin.go).
 	fresh bool
@@ -97,6 +99,7 @@ type child struct {
 	started time.Time
 	done    bool
 	err     string
+	renew   bool // told to end for the connection's new sign-in: started again (renewReaders)
 }
 
 type connState struct {
@@ -593,7 +596,7 @@ func (m *Manager) attachVM(c *Connection, ref, name string) error {
 		return err
 	}
 	cmd := exec.Command(self, args...)
-	cmd.Env = append(os.Environ(), "HCIMIG_ENROLL="+m.AgentKey) // agents only (credentials.go)
+	cmd.Env = append(os.Environ(), "HCIMIG_ENROLL="+m.AgentKey, ReaderEnv+"=manager") // agents only (credentials.go)
 	cmd.Stdin = strings.NewReader(stdin)
 	logw := &lineLog{prefix: "[" + name + "] ", logf: m.logf}
 	m.tr.Event(trace.Info, "connection", fmt.Sprintf("starting an agentless source for VM %s on %s", ref, c.Name), trace.F{"vm": ref, "connection": c.Name})
@@ -613,7 +616,12 @@ func (m *Manager) attachVM(c *Connection, ref, name string) error {
 		if err != nil {
 			ch.err = err.Error() + ": " + logw.last
 		}
+		renew := ch.renew && conns.children[key] == ch
 		conns.mu.Unlock()
+		if renew {
+			m.ResumeLocal(ch.conn)
+			return
+		}
 		if err != nil {
 			m.tr.Event(trace.Warn, "connection", fmt.Sprintf("agentless source for VM %s ended", ref), trace.F{"vm": ref, "error": ch.err})
 		}
@@ -806,13 +814,18 @@ func (m *Manager) addConnection(c *Connection) {
 	c.fresh = false
 	old := m.Conns[c.Name]
 	m.Conns[c.Name] = c
-	if old != nil && old.Kind == c.Kind && (old.password != c.password || old.User != c.User) {
+	// Refused before and signed in to again: also with the same password
+	// (an account that was locked and is unlocked now). The collector still
+	// holds that sign-in back and would call it refused again.
+	if old != nil && old.Kind == c.Kind && (old.password != c.password || old.User != c.User || old.Refused != nil) {
 		// Signed in again with another password: a collector's readers
 		// still hold the old one and would go on with it (after a
 		// rotation, every one of them refused). They are sent the new one;
 		// a reader that is up takes it for its next start, one that waits
 		// because the old sign-in was refused starts with it at once.
-		m.resendAttach(c, "the new sign-in")
+		c.signedAt = time.Now()
+		m.resendAttach(c, "the new sign-in", true)
+		m.renewReaders(c, false)
 	}
 	m.save()
 	m.vaultSave()
@@ -839,7 +852,9 @@ func (m *Manager) connNameUsed(name string) bool {
 // order again, with the sign-in and the pin the connection has now: a
 // reader that is up takes it for its next start, one that waits starts
 // with it at once. what names the change for the log. m.mu held.
-func (m *Manager) resendAttach(c *Connection, what string) {
+// signedIn: a person signed in again just now: the collector ends the hold it
+// has on this connection's sign-in and tries at once.
+func (m *Manager) resendAttach(c *Connection, what string, signedIn bool) {
 	col, n := m.collectorOf(c)
 	if col == nil || n == nil || col.State != "ready" || c.Kind == "hyperv" || c.password == "" || c.needsPin() {
 		return
@@ -847,9 +862,13 @@ func (m *Manager) resendAttach(c *Connection, what string) {
 	if col.sent == nil {
 		col.sent = map[string]time.Time{}
 	}
-	for _, v := range col.VMs {
+	for i, v := range col.VMs {
 		col.sent[v.VM] = time.Now()
-		m.enqueue(n, Command{Cmd: "attach", Attach: m.attachSpec(c, v.VM, v.Name)})
+		spec := m.attachSpec(c, v.VM, v.Name)
+		if spec != nil {
+			spec.SignedIn = signedIn && i == 0 // once: one reader tries it first
+		}
+		m.enqueue(n, Command{Cmd: "attach", Attach: spec})
 	}
 	if len(col.VMs) > 0 {
 		m.tr.Event(trace.Info, "collector.attach", fmt.Sprintf("%s of %s is sent to collector %q for its %d reader(s)", what, c.Name, col.Name, len(col.VMs)),

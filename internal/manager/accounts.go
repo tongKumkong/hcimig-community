@@ -449,6 +449,10 @@ func (m *Manager) allowed(ri *reqInfo, r *http.Request) error {
 	switch {
 	case get && (p == "/api/machines" || p == "/api/summary" || p == "/api/me" || p == "/api/waves" || p == "/api/connections" || p == "/api/capabilities" || p == "/api/plans"):
 		return nil // /api/plans: the lists the account imported (plan.go)
+	case get && p == "/api/migration-report":
+		return nil // of the machines in its scope (reportPick)
+	case get && p == "/api/state" && r.URL.Query().Get("jobs") == "0":
+		return nil // the shell its console starts from, held to its scope (scopedshell.go)
 	case get && (p == "/api/app-groups" || strings.HasPrefix(p, "/api/app-groups/")):
 		return nil // the handler shows the groups whose machines are all in the account's scope
 	case p == "/api/logout", p == "/api/me/password", get && p == "/api/events":
@@ -463,8 +467,8 @@ func (m *Manager) allowed(ri *reqInfo, r *http.Request) error {
 		m.mu.Lock()
 		ok := m.connIn(a, parts[0])
 		m.mu.Unlock()
-		if ok && (len(parts) == 1 || parts[1] == "vms" || parts[1] == "tree") {
-			// The connection itself (its card), and its VMs.
+		if ok && (len(parts) == 1 || parts[1] == "vms" || parts[1] == "tree" || parts[1] == "check") {
+			// The connection itself (its card), its last check, and its VMs.
 			return nil
 		}
 		return errNotFound
@@ -479,6 +483,8 @@ func (m *Manager) allowed(ri *reqInfo, r *http.Request) error {
 	switch {
 	case get && p == "/api/enroll":
 		return nil // an install code in the account's source scope (credentials.go)
+	case get && (p == "/api/nodes" || strings.HasPrefix(p, "/api/nodes/") && strings.Count(p, "/") == 3):
+		return nil // the machines of its scope to set up; the handlers check each (seesNode)
 	case p == "/api/jobs" || p == "/api/jobs/batch" || p == "/api/machines/act" || p == "/api/mappings/resolve":
 		return nil // the handlers check the scope of what is named
 	case p == "/api/plans" || strings.HasPrefix(p, "/api/plans/"):
@@ -565,7 +571,7 @@ func (m *Manager) accountLogin(w http.ResponseWriter, r *http.Request, name, pw 
 	if !ok {
 		// Per address too: many names tried from one place slow down
 		// like many passwords for one name.
-		if d := m.guard.fail(failLogin, ip); d > 0 {
+		if d := m.guard.failAs(failLogin, ip, name); d > 0 {
 			m.mu.Lock()
 			m.noteAcctFail(name, now)
 			m.mu.Unlock()
@@ -583,7 +589,7 @@ func (m *Manager) accountLogin(w http.ResponseWriter, r *http.Request, name, pw 
 		return
 	}
 	delete(m.acctFails, name)
-	m.guard.ok(failLogin, ip)
+	m.guard.okAs(failLogin, ip, name)
 	for k, s := range m.acctSess {
 		if now.After(s.expires) || !s.last.IsZero() && now.Sub(s.last) > accountIdle {
 			delete(m.acctSess, k)
@@ -676,7 +682,7 @@ func (m *Manager) hMePassword(w http.ResponseWriter, r *http.Request) {
 	h := a.Hash
 	m.mu.Unlock()
 	if !h.verify(in.Current) {
-		d := m.guard.fail(failLogin, ip)
+		d := m.guard.failAs(failLogin, ip, a.Name)
 		m.auditResult(r, "account.password", a.Name, "the current password is not right", trace.F{"remote": r.RemoteAddr})
 		if d > 0 {
 			tooMany(w, d)
@@ -706,7 +712,7 @@ func (m *Manager) hMePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	m.save()
 	m.mu.Unlock()
-	m.guard.ok(failLogin, ip)
+	m.guard.okAs(failLogin, ip, a.Name)
 	m.audit(r, "account.password", a.Name, trace.F{"ended_sessions": n})
 	writeJSON(w, 200, map[string]interface{}{"ok": true, "signed_out": n})
 }

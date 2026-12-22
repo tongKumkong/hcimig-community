@@ -766,6 +766,10 @@ func (m *Manager) planOutcomeOf(p *PlanList, rows []planlist.Row, req planReq, a
 					it.Notes = append(it.Notes, fmt.Sprintf("the list says wave %s, which your account may not use", r.Wave))
 				default:
 					it.Changes = append(it.Changes, fmt.Sprintf("wave: %s -> %s", orText(j.Wave, "none"), r.Wave))
+					if j.Wave != "" && j.CutoverPlan != nil {
+						// joinWave: the night it is moved away from is over for it.
+						it.Changes = append(it.Changes, fmt.Sprintf("its cutover planned for %s is cancelled: plan it again in wave %s", j.CutoverPlan.Format("2006-01-02 15:04 MST"), r.Wave))
+					}
 					it.own = &batchOwn{wave: r.Wave}
 				}
 			}

@@ -1941,7 +1941,7 @@ func (d *driver) BootDisk(vm *dest.VM, o dest.BootOptions) error {
 	}
 	// A UEFI VM that still has the Cirrus display gets Standard VGA: with
 	// Cirrus its system may not start (uefiDisplay). In the same edit.
-	displayWas := ""
+	displayWas, displayNow := "", ""
 	// instWas: whether HCI counted the system as installed before this
 	// edit ("?" = not read). Only for the record: it is what decides
 	// whether HCI gives a Windows guest type VirtIO (see the read-back).
@@ -1949,6 +1949,9 @@ func (d *driver) BootDisk(vm *dest.VM, o dest.BootOptions) error {
 	if cfg, cerr := c.config(vm.ID); cerr == nil {
 		for k, v := range uefiDisplay(cfg) {
 			change[k], displayWas = v, displayBIOS
+		}
+		if g, _ := scalar(cfg["graphic_type"]); o.Display != "" && g != o.Display && (o.DisplaySet || g == displayBIOS || g == displayUEFI) {
+			change["graphic_type"], displayWas, displayNow = o.Display, "", o.Display+" (it was "+g+")"
 		}
 		if v, ok := scalar(cfg["os_installed"]); ok {
 			instWas = v
@@ -2061,6 +2064,9 @@ func (d *driver) BootDisk(vm *dest.VM, o dest.BootOptions) error {
 	}
 	if coresWas > 0 {
 		d.tl.Infof("VM %s set to %d core(s), the source's number (it had %d while the boot image copied)", vm.ID, o.CPUs, coresWas)
+	}
+	if displayNow != "" {
+		d.tl.Event(trace.Info, "boot.switch-to-disk", fmt.Sprintf("VM %s: display adapter set to %s", vm.ID, displayNow), trace.F{"vmid": vm.ID, "display": o.Display})
 	}
 	if displayWas != "" {
 		d.tl.Event(trace.Info, "boot.switch-to-disk", fmt.Sprintf("VM %s: display adapter set to Standard VGA (it was Cirrus). With Cirrus, HCI's UEFI firmware leaves a system no memory below 1 MB and some systems do not start", vm.ID),

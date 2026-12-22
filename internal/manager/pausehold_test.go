@@ -270,3 +270,72 @@ func TestHeldPauseEndedByTheSourceItself(t *testing.T) {
 		t.Fatalf("order paused %v, log %v", c.Paused, j.Log)
 	}
 }
+
+// The source let its writes go after it was ordered off and before it took
+// the order: the record must not say that they stayed paused.
+func TestHeldPauseEndedAfterTheOrder(t *testing.T) {
+	m, j, src := pauseRig(t, "shutdown")
+	m.mu.Lock()
+	if err := m.startPass(j, true); err != nil {
+		t.Fatal(err)
+	}
+	pass := j.PassNo
+	at := time.Now().UTC().Add(-3 * time.Minute)
+	j.FinalMoment = &at
+	m.sourcePaused(j)
+	m.sourceOff(j, src)
+	if !j.srcOffHeld {
+		t.Fatal("not ordered off as paused")
+	}
+	m.mu.Unlock()
+	line, _ := json.Marshal(trace.Event{T: time.Now().UTC().Add(-20 * time.Second), Seq: 1, Level: trace.Warn, Step: "source.thaw", Job: j.ID, Pass: pass, Msg: "this machine's writes go on: the manager was not reached for 2m0s"})
+	if _, err := m.ingest(src.ID, src.Secret, &trace.Batch{Stream: "hold2", FromSeq: 1, Events: []json.RawMessage{line}}, 300); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sourceSaid(j, true, 10*time.Second)
+	if j.RanOn == nil || j.RanOn.Kept || j.RanOn.Seconds < 20 || loggedIn(j, "did not run on") || !loggedIn(j, "NOT kept until it is off") {
+		t.Fatalf("ran on %+v, log %v", j.RanOn, j.Log)
+	}
+}
+
+// A source that went off with its pause: the group and the job do not go on
+// saying that its writes are paused.
+func TestHeldPauseIsOverWhenTheSourceIsOff(t *testing.T) {
+	m, j, src := pauseRig(t, "shutdown")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.startPass(j, true); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Add(-time.Minute)
+	j.FinalMoment, j.WritesPaused = &at, &at
+	m.sourcePaused(j)
+	m.sourceOff(j, src)
+	if j.WritesPaused == nil {
+		t.Fatal("still paused until its word")
+	}
+	m.sourceSaid(j, true, 3*time.Second)
+	if j.WritesPaused != nil || j.RanOn == nil || !j.RanOn.Kept {
+		t.Fatalf("paused since %v, ran on %+v", j.WritesPaused, j.RanOn)
+	}
+}
+
+// An agent that was removed before it could take its new secret: the one on
+// the copied disks is ended with the cutover.
+func TestCopiedSecretEndsWithTheRemovedAgent(t *testing.T) {
+	m, _, src := pauseRig(t, "shutdown")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	src.Secret, src.NextSecret = "old", "new"
+	m.copiedSecretEnds(src)
+	if !m.secretOK(src, "old") {
+		t.Fatal("the secret of an agent that is still there was ended")
+	}
+	src.Removal = &Removal{State: "after-off"}
+	m.copiedSecretEnds(src)
+	if m.secretOK(src, "old") || src.NextSecret != "" {
+		t.Fatal("the copied secret is still accepted")
+	}
+}

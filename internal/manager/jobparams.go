@@ -20,7 +20,7 @@ var jobParamKeys = map[string]bool{
 	"change_record": true, "catch_up": true, "shutdown_order": true, "pause_hold": true,
 	"storage": true, "storage_policy": true, "network": true, "networks": true, "preallocate": true, "cpu": true,
 	"drop_dead_shadow_storage": true, "adapt": true, "firmware": true, "nutanix_pd": true, "address_check": true,
-	"stop_services": true, "shadow_set": true, "answer_look": true, "tpm": true,
+	"stop_services": true, "shadow_set": true, "answer_look": true, "tpm": true, "display": true,
 }
 
 // jobFixKeys are the switches of the adaptation a job may turn: each one
@@ -82,6 +82,9 @@ func checkJobParams(p map[string]string) error {
 		}
 		if k == "tpm" && p[k] != "on" && p[k] != "off" {
 			return fmt.Errorf("a job's setting %q is on (the new VM gets a TPM 2.0 of its own) or off (it gets none), not %q; without it the new VM gets a TPM 2.0 when the source has a TPM", k, p[k])
+		}
+		if k == "display" && p[k] != "cirrus" && p[k] != "std" && p[k] != "qxl" && p[k] != "vmware" {
+			return fmt.Errorf("a job's setting %q is cirrus, std (Standard VGA), qxl or vmware (VMware compatible): the display adapter of the new VM after the cutover, not %q; without it: Standard VGA for UEFI, for a Linux whose kernel has its driver and for Windows 8 / Server 2012 or later, else Cirrus", k, p[k])
 		}
 		if k == "nic_model" && p[k] != "virtio" && p[k] != "e1000" && p[k] != "rtl8139" {
 			return fmt.Errorf("a job's setting %q is virtio, e1000 or rtl8139 (the model of the new VM's network cards, while it copies and after the cutover), not %q; without it the cards are VirtIO while the VM copies and, after the cutover, VirtIO when the migrated system carries the driver, else e1000", k, p[k])

@@ -40,6 +40,7 @@ import (
 	"time"
 
 	"hcimig/internal/dest"
+	"hcimig/internal/inventory"
 	"hcimig/internal/trace"
 )
 
@@ -90,7 +91,17 @@ func (m *Manager) goBack(j *Job, typed string) error {
 	if err := m.goBackRefused(j); err != nil {
 		return err
 	}
-	if strings.TrimSpace(typed) != j.Name {
+	// A domain controller whose new VM has replicated must not come back as
+	// it was (docs/after-migration.md, 13): only on a word of its own, after
+	// the name ("dc01 domain-controller"), or one given at the cutover.
+	named, dcWord := strings.TrimSpace(typed), false
+	if s := strings.TrimSuffix(named, " "+inventory.RoleDC); s != named {
+		named, dcWord = strings.TrimSpace(s), true
+	}
+	if named == j.Name && inventory.HasRole(rolesOf(j), inventory.RoleDC) && !dcWord && (j.RoleAck == nil || j.RoleAck.Kind != inventory.RoleDC) {
+		return fmt.Errorf("this machine is a domain controller: once its new VM has replicated with the others, starting the old one again damages the directory (USN rollback). Repair the new VM, or remove it from the domain and promote a new one. Only when it is the only domain controller, or the new VM never reached another one: give the name and the word %q as the argument (%s %s)", inventory.RoleDC, j.Name, inventory.RoleDC)
+	}
+	if named != j.Name {
 		return fmt.Errorf("going back changes production machines: give the machine's name (%s) as the argument to confirm", j.Name)
 	}
 	b := &WentBack{At: time.Now().UTC()}
@@ -480,8 +491,8 @@ func (m *Manager) waveHoldBy(j *Job, why string) {
 			continue
 		}
 		left++
-		if o.CutoverPlan != nil {
-			planned++
+		if g := m.AppGroups[o.AppGroup]; o.CutoverPlan != nil || g != nil && g.Plan != nil {
+			planned++ // its own plan, or its application group's
 		}
 	}
 	if left == 0 {

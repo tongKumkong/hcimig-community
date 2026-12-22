@@ -51,7 +51,7 @@ Commands:
                                  --arg keep|disconnect|shutdown; apply-rules places machines the mapping rules
                                  placed again (until their new VM is made); settings --arg '{"path":"relay"}' changes
                                  what a migration will do (limit_mbps, path, freeze, start_destination, keep_agent,
-                                 keep_mac, virtio, cpus, memory_mb, tpm), from its next copy. Prints what was done and what was refused
+                                 keep_mac, virtio, cpus, memory_mb, tpm, display), from its next copy. Prints what was done and what was refused
                                  and why; exit 5 when something was refused
   batch <connection> [--refs vm-1,vm-2 | --from FILE.csv | --cluster C --host H --folder F --q TEXT]
            [--destination D] [--interval MIN] [--source-after ...] [--auto-start] [--wave W]
@@ -186,7 +186,8 @@ Commands:
   go-back <job> --arg <its name>  after a cutover: power the new VM off through its platform (it is
                                  not deleted, its disks are not touched), then bring the source back
                                  the way hcimig took it off. What hcimig cannot do for the source it
-                                 says. The machine's name is the confirmation: this changes
+                                 says. The machine's name is the confirmation (a domain
+                                 controller: "<name> domain-controller"): this changes
                                  production machines. What was written on the new VM stays there
   boot <job> [--arg without-hook]
                                  start the new VM of a cutover that stopped before the start. A cutover hook

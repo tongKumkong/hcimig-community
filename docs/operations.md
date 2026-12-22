@@ -366,7 +366,8 @@ The state is kept in the manager's data disk: `state/index.json` (everything but
 machines, and the list of jobs), `state/jobs/<id>.json` (one file per job), `state/nodes/<id>.json`
 (one file per machine that reported in), `archive.json`, job logs in `joblogs/`, the sign-ins when they
 are kept. `state.json` only holds a sentence for an older release (below). Leave **at least 2 GB free** for state, job logs and backups at
-20,000 machines. Logs are capped (500 MB by default, `--log-cap-mb`). Running jobs keep their current
+20,000 machines. Logs are capped (500 MB by default, `--log-cap-mb`); the
+audit record is not part of that and keeps its own ten files of 20 MB. Running jobs keep their current
 log file; if the cap is reached with only running jobs left, the oldest part of the busiest job's log
 goes first and the manager warns (step `logs.cap`): at thousands of running jobs, raise the cap.
 
@@ -432,7 +433,10 @@ So an account given only a destination sees no machine until it is also given th
 
 An **operator** may create jobs and batches from a source in scope to a destination or tenant in scope,
 run job actions and many-machine actions on machines it sees, run the actions of waves in scope, and use
-the mapping dry run. Settings, destinations, mapping rules, waves themselves, other connections,
+the mapping dry run. In the console it adds machines as an admin does (the command for a machine at
+another site comes from an admin, who makes the join codes); the datastore and the network of a new VM
+are the destination's or a mapping rule's. Operators and read-only accounts can save the report and its
+CSVs of the machines they see. Settings, destinations, mapping rules, waves themselves, other connections,
 accounts, backup and restore are admin only. On a wave that also holds machines outside its scope, an
 operator sees and counts only its own machines, cannot release the wave's hold (an admin does), and
 cannot plan the cutover of an application group that has machines outside its scope. A machine an
@@ -658,8 +662,9 @@ and warns for those that stay: such a source and its new VM would both be on the
 cutover, so each of those cutovers waits, with its new VM not started, when the source's address answers
 on the new VM's network (8.4).
 
-The wave's `state` is worked out: `planned`, `copying`, `ready` (every machine copied, or done),
-`cutting-over`, `done`. `counts` has `machines`, `new`, `copying`, `ready`, `cutting_over`, `done`,
+The wave's `state` is worked out: `planned`, `copying`, `stopped` (nothing is copying and a machine
+failed or is paused), `ready` (every machine copied, or done), `cutting-over`, `done`. Each machine is
+counted once. `counts` has `machines`, `new`, `copying`, `ready`, `cutting_over`, `done`,
 `problems`, `paused`.
 
 Filling a wave: give `wave` in a batch (`hcimig ctl batch vc-north --cluster Cluster-A --wave w-finance`),
@@ -700,7 +705,8 @@ for:
   cutover planned for … was cancelled: the cutover window of wave w-finance was changed and that time
   is outside it now", and you plan the wave again. A planned time that is still inside the new window
   stays.
-- You take a machine out of its wave. Its planned cutover is cancelled ("… the machine was taken out
+- You take a machine out of its wave, or move it to another wave (also from a list). Its planned
+  cutover is cancelled ("… the machine was taken out
   of wave w-finance. Plan it again if it is still wanted").
 
 Nothing is done to a source in either case.
@@ -762,7 +768,8 @@ still to cut over is in that wave; otherwise those machines are refused with tha
 1. **Nothing is changed unless every machine is ready.** Each must have a good copy and pass the checks
    a single cutover makes. The refusal lists what is missing, machine by machine; the group's page
    shows the same list before anybody asks. A planned cutover that cannot start within one hour of its
-   time is not started, and the group says why.
+   time is not started, and the group says why. While the group's cutover runs, the copies its machines
+   make on their own interval are left out.
 2. **A copy first.** What a single cutover runs before its final copy (the catch-up of what was written
    since the last copy, or the compare of a change record that is not proven) runs for every machine
    while every source keeps working. These copies take their turn at the limits like any copy. When
@@ -849,12 +856,17 @@ cutover of a member is refused with "this machine is in the cutover of applicati
 which is running". When no group cutover runs, a member can still be cut over alone; the dialog and the
 command line say first that it is in a group and where the group's cutover is.
 
+**A manager that stops while a new VM is being started** (a crash, a power cut) asks the platform when it is
+back, before it does anything: a new VM that runs ends the cutover, one that is off was not started and
+the source is put back. Until the platform answers, the machine says "the platform is asked whether it
+runs", and no copy, start or removal is taken.
+
 **After a manager restart** the cutover goes on where it was: what was asked, who is ready and what was
 decided are on the manager's disk. A new VM whose start was under way when the manager stopped is not
-started a second time: the machine says "look on the platform" and the group is held.
+started a second time: the group is held until the platform has said whether it runs.
 
 **What you see.** One state per group (`copying`, `ready`, `cutting-over`, `held`, `done`,
-`partly-done`, `went-back`) and one progress line ("3 of 4 ready, 0 started, 0 up"); each machine keeps its own
+`partly-done`, `went-back`, or `stopped`: machines failed and none copies) and one progress line ("3 of 4 ready, 0 started, 0 up"); each machine keeps its own
 record with the group's steps in it. The migration report has a section per group with its tiers, its
 cutover, how long it was held for a person, each machine's final-copy moment and how long its writes
 were paused or it ran on after it, how long the service was away (per tier and for the whole stack:
@@ -1108,7 +1120,8 @@ A machine that goes into a pool names its sixth step "Running in SCP"; handed ov
 when the manager has destinations of both kinds.
 
 **A failure never undoes the cutover.** The new VM is ready but not started, and the source was not
-touched. The detail says:
+touched, unless it was shut down or taken off the network before the final copy: then it stays so, the
+machine says "THE SOURCE IS OFF", and a third choice brings it back (7.6). The detail says:
 "cut over; not yet in tenant tenant-one: <SCP's message>. The new VM is ready but not started, and the
 source was not touched: hand over again, or start it under the admin project (Start outside the tenant)".
 
@@ -1134,6 +1147,10 @@ Hand-over failures and what to do:
   networks is not edited again, and the log says
   "already in tenant tenant-one, group finance, on its networks: nothing to do". When it succeeds, the
   rest of the cutover follows (what was chosen for the source, then the start).
+- **Give up, bring the source back** (console, or `POST /api/jobs/<id>/stop`): offered when the source was
+  shut down or taken off the network before the final copy, because then nothing of the machine runs
+  while the hand-over waits (the machine's page says "THE SOURCE IS OFF"). The new VM is not started, the
+  source is started or connected again, and the machine is copied again before its next cutover.
 - **Start outside the tenant** (console "Start outside the tenant", act `start-anyway`): runs the rest of the cutover now, with
   the VM where it is (under the admin project; or, after a successful allocation, in the tenant without
   its network). So a night cutover never waits for someone to raise a quota. Hand over again works
@@ -1740,7 +1757,8 @@ looked.
   the VM runs; "stopped" is a finding.
 - **Today** counts "needs a look" with what needs a person (cause "Migrated, needs a look"). "Not
   checked yet" is one quiet line with the way to those machines (the list filter `unchecked=yes`).
-- **A wave is held** when one of its machines needs a look: its planned cutovers that are left wait,
+- **A wave is held** when one of its machines needs a look: its planned cutovers that are left wait
+  (also those of application groups with a machine in it),
   and past the window they are recorded as not started, as any planned cutover that could not start.
   Nothing that runs is stopped, and a cutover you start by hand is not held. The hold ends when that
   machine no longer needs a look, when you go back for it (8.8), or when you choose **Release the
@@ -1784,7 +1802,9 @@ to the source**, for what that cutover did. In order:
 
 **The action Go back** (administrators and operators; on the machine's page under "Going back to the
 source", or `hcimig ctl go-back <job> --arg <the machine's name>`). You type the machine's name; the
-order is in the audit log and in the machine's record. It does this, in this order:
+order is in the audit log and in the machine's record. For a **domain controller** you type its name and
+`domain-controller`: bringing an old one back beside others can damage the directory (after-migration,
+section 13). It does this, in this order:
 
 1. **It powers the new VM off through its platform** (HCI or SCP). This is the platform's power-off,
    not a shutdown from inside the system: if you can still reach the system, shut it down yourself
@@ -2641,6 +2661,11 @@ side to see which operating systems go through end to end and where the others s
   (or on SCP: the VM's settings, graphics card), start it. hcimig sets this itself at cutover, on HCI
   and through SCP.
   A VM you made by hand keeps what you chose: the instructions for it name Standard VGA.
+- A migrated system **runs but its console stays black** (it answers on the network): press Refresh on the
+  console first, its picture can be old. Still black: power the VM off, choose another display adapter
+  (Standard VGA for a recent Linux, Cirrus for Windows XP and Server 2003), start it. For machines still to
+  be cut over, set **Display adapter after the cutover** under Settings; a test start shows the screen before
+  the cutover. Remote Desktop and SSH do not depend on this adapter.
 - If the VM is not running the boot image at all (it could not be started from it: "VM created but could
   not be booted from the hcimig ISO", or it was restarted into something else), press **Start it from
   the boot image again** on the machine's page. hcimig attaches its current boot image and restarts the
@@ -3051,10 +3076,12 @@ side to see which operating systems go through end to end and where the others s
 - What the manager does: it stops using that sign-in by itself, so that repeated tries do not lock the
   account out, and tries it once every 15 minutes. If the platform takes it again (an identity source that
   was away), the box goes away by itself. Copies already made are kept.
-- What to do: press **Sign in again** on the box and enter the new password, under the same name. Machines
-  go on from where they were. A reader that is already running keeps the sign-in it was given until it
-  starts again; the new one is sent to a collector's readers at once and is used for everything the manager
-  starts from then on.
+- What to do: press **Sign in again** on the box and enter the new password, under the same name (or the
+  same one, when the account was only locked and is unlocked now). Machines go on from where they were.
+  Every reader of the connection starts again with the new sign-in, one whose copy runs after that copy; a
+  reader you started by hand keeps its own and says so in its log.
+- One reader that is refused is enough: the others of that connection are told to leave the old sign-in
+  alone, so a password change costs the account a few failures and not some from every reader.
 - A collector's readers: when the platform refuses their sign-in, the collector holds every reader of that
   connection for 15 minutes and then lets one try once, and the connection's card shows the same box. The
   readers say "the platform refused the sign-in of connection <name>: this VM is not read". After

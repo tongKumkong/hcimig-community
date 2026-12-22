@@ -109,7 +109,8 @@
     var nextSync = ms(j.next_sync);
     switch (j.state) {
       case 'done': status = 'done'; break;
-      case 'failed': status = 'failed'; break;
+      // Asked for again and waiting its turn: nothing to do for a person.
+      case 'failed': status = j.queued_at && !isZeroTime(j.queued_at) && !j.source_hold && !j.hook_hold && !wentBack(j) ? 'queued' : 'failed'; break;
       case 'new': status = j.auto_start && !manual ? 'vm-starting' : 'create-vm'; break; // Save and start: the manager creates the VM
       case 'provisioned': status = manual ? 'waiting-vm' : 'vm-starting'; break;
       case 'ready': status = j.queued_at && !isZeroTime(j.queued_at) ? 'queued' : j.interval_min > 0 && nextSync ? 'scheduled-first' : 'ready'; break; // queued: its first copy waits its turn on the host
@@ -386,14 +387,14 @@
     var w = function (n) { return words ? { n: HC.countWord(n), N: HC.countWord(n, true) } : { n: String(n), N: String(n) }; };
     if (!counts.total) return HC.t('head.empty');
     if (!you && !auto) return HC.tn('head.allDone', done, w(done));
-    if (!you) return HC.t('head.nothingForYou') + ' ' + HC.tn('head.autoOnly', auto, w(auto));
+    if (!you) return HC.t(counts.look ? 'head.nothingLook' : 'head.nothingForYou') + ' ' + HC.tn('head.autoOnly', auto, w(auto));
     // Machines that are only not started yet are not counted with the
     // ones that stopped or wait for their cutover: at thousands they hid
     // the real work ("1660 need you" for 186 problems). They get their own
     // short sentence.
     var wait = Math.max(0, Math.min(counts.toStart || 0, you)), real = you - wait;
     var parts = [];
-    if (real) parts.push(HC.tn('head.you', real, w(real)));
+    if (real) parts.push(HC.tn(counts.look ? 'head.look' : 'head.you', real, w(real)));
     if (wait) parts.push(HC.tn(real ? 'head.alsoStart' : 'head.start', wait, w(wait)));
     if (auto) parts.push(HC.tn('head.alsoAuto', auto, w(auto)));
     return parts.join(' ');

@@ -330,6 +330,20 @@ func (m *Manager) wavePlansGroup(wave string, g *AppGroup, at time.Time) error {
 	return nil
 }
 
+// plannedWithItsGroup: a time given to many machines at once does not plan
+// a machine of an application group alone, as a wave's plan does not: it
+// would cut over before its group, out of the group's order. On its own
+// page a person can still plan one machine alone, where the group is named.
+func (m *Manager) plannedWithItsGroup(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j := m.Jobs[id]
+	if j == nil || j.State == "done" || m.AppGroups[j.AppGroup] == nil {
+		return nil
+	}
+	return fmt.Errorf("it is in application group %s, whose machines cut over together: plan the group's cutover on the group's page (or this machine alone on its own page)", j.AppGroup)
+}
+
 // groupHeld is an application group whose cutover waits for a person, as
 // the summary (the Today page) names it.
 type groupHeld struct {
@@ -415,6 +429,7 @@ func groupCountsOf(js []*Job) groupCounts {
 
 // groupStateOf: empty | copying | ready | cutting-over | held | done |
 // partly-done (some of its machines are cut over, the others not) |
+// stopped (machines failed, and none copies) |
 // went-back (a person went back from the cutover of some of its machines,
 // and none of them copies now).
 func groupStateOf(g *AppGroup, c groupCounts) string {
@@ -433,6 +448,8 @@ func groupStateOf(g *AppGroup, c groupCounts) string {
 		return "ready"
 	case c.Ready+c.Done == c.Machines:
 		return "partly-done"
+	case c.Copying == 0 && c.Problems > 0:
+		return "stopped" // the rest failed: nothing goes on by itself
 	}
 	return "copying"
 }

@@ -101,12 +101,16 @@ func newGroupFix(t *testing.T) *groupFix {
 	groupStagger, groupTierWait, groupTierLimit, groupBackWait, groupPowerEvery = 0, 10*time.Millisecond, 10*time.Second, 40*time.Millisecond, time.Millisecond
 	SourceOffWait, sourceOffPoll, AgentWordWait = 300*time.Millisecond, 2*time.Millisecond, 300*time.Millisecond
 	AgentHeadStart = map[string]time.Duration{"linux": 5 * time.Millisecond, "windows": 5 * time.Millisecond}
+	f := &groupFix{t: t, drv: &groupDriver{startErr: map[string]error{}, power: map[string]string{}}, dir: t.TempDir()}
 	t.Cleanup(func() {
+		if f.m != nil { // the starts of a group read these under the manager's lock
+			f.m.mu.Lock()
+			defer f.m.mu.Unlock()
+		}
 		groupStagger, groupTierWait, groupTierLimit, groupBackWait, groupHoldAfter, groupPowerEvery = o1, o2, o3, o4, o5, o6
 		SourceOffWait, sourceOffPoll, AgentHeadStart, AgentWordWait = o7, o8, o9, o10
 		groupMomentWait = o11
 	})
-	f := &groupFix{t: t, drv: &groupDriver{startErr: map[string]error{}, power: map[string]string{}}, dir: t.TempDir()}
 	drv := f.drv
 	dest.Register("group-test", func(map[string]string) (dest.Driver, error) { return drv, nil })
 	f.m, f.srv = collectorManager(t, f.dir)
@@ -552,7 +556,7 @@ func TestAppGroupHeldThenStartGood(t *testing.T) {
 		if !logHas(app, "WITHOUT this one") || web.State != "done" {
 			t.Fatalf("records: %q", app.Log)
 		}
-		if st := groupStateOf(m.AppGroups["shop"], groupCountsOf(m.groupJobs("shop"))); st != "copying" {
+		if st := groupStateOf(m.AppGroups["shop"], groupCountsOf(m.groupJobs("shop"))); st != "stopped" {
 			t.Fatalf("a group with one machine left: %s", st)
 		}
 	})

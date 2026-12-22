@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -115,7 +116,13 @@ func (d removeDriver) BootDisk(*dest.VM, dest.BootOptions) error {
 	return nil
 }
 func (d removeDriver) BootImage(*dest.VM, *dest.VMSpec) error { return nil }
+
+// removeMu: machines are removed several at a time.
+var removeMu sync.Mutex
+
 func (d removeDriver) Remove(vm *dest.VM) error {
+	removeMu.Lock()
+	defer removeMu.Unlock()
 	if *d.err == nil {
 		*d.removed = append(*d.removed, vm.Name)
 	}

@@ -136,7 +136,7 @@ func scpSource(a *agentFlags) *passSource {
 				// A VM that is off (shut down before the final copy, or by its
 				// owner) has nothing to quiesce: the advice below would be
 				// wrong for it (seen on the lab, 2026-12-10).
-				if now, err := c.Server(ctx, vm.ID); err == nil && !now.Running() {
+				if now, err := c.Server(ctx, vm.ID); err == nil && now.Off() {
 					sp.Infof("the VM is off: its disks are read as its shutdown left them")
 				} else {
 					sp.Infof("the platform's snapshot of a running VM holds what is on its disks at that moment (crash-consistent): the guest is not quiesced through this route. For an application-consistent final copy, shut the VM down before the cutover.")
@@ -183,7 +183,7 @@ func scpSource(a *agentFlags) *passSource {
 			if err != nil {
 				return false, err
 			}
-			return !s.Running(), nil
+			return s.Off(), nil
 		},
 		// SCP gives no start time: the power state and the cards' Connect.
 		look: func() (*manager.SourceLook, error) {
@@ -193,9 +193,9 @@ func scpSource(a *agentFlags) *passSource {
 			if err != nil {
 				return nil, err
 			}
-			l := &manager.SourceLook{On: s.Running(), State: s.Status, Cards: true}
+			l := &manager.SourceLook{On: !s.Off(), State: s.Status, Cards: true}
 			for _, cd := range s.Cards {
-				if cd.Connected && s.Running() {
+				if cd.Connected && !s.Off() {
 					l.CardsOn = append(l.CardsOn, fmt.Sprintf("%s (%s, %s)", cd.VIFID, cd.MAC, cd.Where()))
 				}
 			}

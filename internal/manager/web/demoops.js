@@ -18,7 +18,7 @@
     'connections.tree', 'connections.tree.folder', 'connections.vms', 'jobs.target', 'jobs.time-zone',
     'machines', 'machines.act', 'machines.act.operations', 'machines.apply-rules', 'machines.pipeline', 'machines.plan', 'manager.new-vm-key', 'options.ceilings', 'options.source-free', 'manager.network',
     'mappings', 'mappings.resolve', 'mappings.resolve.networks', 'mappings.scp-ids', 'scp',
-    'scp.tenants.quota', 'state.slim', 'state.lean', 'audit', 'audit.filters', 'accounts.cookie',
+    'scp.tenants.quota', 'state.slim', 'state.lean', 'state.scoped', 'audit', 'audit.filters', 'accounts.cookie',
     'me.abilities', 'act.target-object', 'connections.inventory.own', 'summary', 'waves', 'plans', 'app-groups'];
   var ABILITIES = {
     operator: ['view', 'password.own', 'jobs.create', 'jobs.act', 'jobs.target', 'batch', 'resolve', 'plans', 'waves.act'],
@@ -85,7 +85,7 @@
       else if (r.group === 'ready') c.ready++;
       else c.new++;
     });
-    var state = !c.machines ? 'planned' : c.done === c.machines ? 'done' : c.cutting_over ? 'cutting-over' : c.ready + c.done === c.machines ? 'ready'
+    var state = !c.machines ? 'planned' : c.done === c.machines ? 'done' : c.cutting_over ? 'cutting-over' : !c.copying && (c.problems || c.paused) ? 'stopped' : c.ready + c.done === c.machines ? 'ready'
       : !c.copying && !c.ready && !c.done && !c.problems ? 'planned' : 'copying';
     // Held by a machine that needs a look after its cutover: only while
     // that machine still does (as the manager ends the hold by itself).
@@ -337,6 +337,7 @@
     if (!c.machines) return 'empty';
     if (c.done === c.machines) return 'done';
     if (c.ready + c.done === c.machines) return c.done ? 'partly-done' : 'ready';
+    if (!c.copying && c.problems) return 'stopped';
     return 'copying';
   }
   // partOf: where a machine stands in the group's cutover (the manager's memberStatus).
@@ -593,7 +594,7 @@
   };
 
   // ------------------------------------------------------------ routes
-  var READ_OK = /^\/api\/(me|events|machines|summary|waves(\/[^/]+)?|app-groups(\/[^/]+)?|connections|jobs\/[^/]+|jobs\/batch(\/[^/]+)?|capabilities|auth)$/;
+  var READ_OK = /^\/api\/(me|events|machines|summary|waves(\/[^/]+)?|app-groups(\/[^/]+)?|connections|jobs\/[^/]+|jobs\/batch(\/[^/]+)?|capabilities|auth|enroll)$/;
   var baseHandle = W.handle;
   W.handle = function (path, o) {
     var url = path.split('?'), p = url[0], q = {}, method = o.method || 'GET', body = o.body || {}, m, self = this;
@@ -632,6 +633,23 @@
       if (method === 'GET' && (m = /^\/api\/connections\/([^/]+)\/(vms|tree)$/.exec(p))) {
         var cn0 = decodeURIComponent(m[1]), c0 = this.conns[cn0];
         if (!c0 || !(has(s.scope.connections, cn0) || c0.account === s.name)) throw fail('no such connection', 404);
+      } else if (method === 'GET' && p === '/api/state' && String(q.jobs) === '0') {
+        // The shell of a named account (scopedshell.go): what is in its
+        // scope, and the destinations its machines go to.
+        var full = this.state(), used = {}, sc = s.scope;
+        this.visibleRows(this.machineRowsAll()).forEach(function (r) { if (r.destination) used[r.destination] = 1; });
+        return { scoped: true, nodes: [], jobs: [], platforms: full.platforms, options: full.options, now: full.now,
+          connections: full.connections.filter(function (c) { return has(sc.connections, c.name) || c.account === s.name; }),
+          destinations: full.destinations.filter(function (d) { return has(sc.destinations, d.name) || used[d.name]; }).map(function (d) {
+            var o = { name: d.name, driver: d.driver }; if (d.check) o.check = d.check; if (!has(sc.destinations, d.name)) o.seen_only = true; return o;
+          }) };
+      } else if (method === 'GET' && (m = /^\/api\/nodes(?:\/([^/]+))?$/.exec(p)) && s.role === 'operator') {
+        if (!m[1] && String(q.free) !== '1') throw this.mayNot('list the machines that have a migration here (add free=1)');
+        var mine = function (n) { return n.kind === 'agent' && (n.connection || (n.origin || {}).connection ? has(sc0.connections, n.connection || n.origin.connection) : n.account === s.name); }, sc0 = s.scope;
+        var got = baseHandle.call(this, path, o);
+        if (m[1]) { if (!mine(got)) throw fail('no such node', 404); return got; }
+        got.nodes = (got.nodes || []).filter(function (n) { return mine(self.nodes[n.id] || n); }); got.total = got.nodes.length;
+        return got;
       } else if (method === 'GET' && !READ_OK.test(p)) throw this.mayNot(p === '/api/state' ? 'read the whole state (it is for admins)' : 'read ' + p);
       if (method !== 'GET' && s.role === 'read-only') throw this.mayNot('change anything (read-only)');
       if (method !== 'GET' && !/^\/api\/(machines\/act|jobs(\/batch)?|jobs\/[^/]+\/[a-z-]+|waves\/[^/]+\/[a-z-]+|app-groups(\/[^/]+(\/[a-z-]+)?)?|mappings\/resolve)$/.test(p)) throw this.mayNot(/^\/api\/waves/.test(p) ? 'change waves themselves (admins do)' : 'do this (admins do)');

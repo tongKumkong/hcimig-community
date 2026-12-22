@@ -224,6 +224,16 @@ func (m *Manager) ingest(id, secret string, b *trace.Batch, size int) (uint64, e
 			j.SrcPaused, j.pauseAsked = false, true
 			changed = true
 		}
+		// The same after the order to go off was given, before the source
+		// took it: a source that keeps its pause lets go only when it is off
+		// the network, after its word (lab, 2026-12-22: "its writes stayed
+		// paused" was recorded for a source that had just said the opposite).
+		if e.Step == "source.thaw" && e.Ph != trace.PhStart && e.Role == "source" && e.Pass == j.PassNo && j.srcOffHeld && j.srcOffAt.IsZero() {
+			j.srcOffHeld = false
+			j.logStep(trace.Warn, "source.freeze", trace.PhSkip, "the pause of the source's writes was NOT kept until it is off the network, although that was chosen: it ended before the source took the order to go off. "+
+				"What reached the source since then is not on the new VM. The line of its agent above says when and why", nil)
+			changed = true
+		}
 		// How long the new VM took to adapt the copied system: what the
 		// console says while the next one runs ("the last ones took ...").
 		if e.Step == "finalize" && e.Ph == trace.PhOK && e.Role == "receiver" && e.Pass == j.PassNo && e.DurMS > 0 {

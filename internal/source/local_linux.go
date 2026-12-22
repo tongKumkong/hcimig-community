@@ -491,6 +491,7 @@ func openLocal(s *Session, o *Options) error {
 			}
 			if err := tr.Add(d.trackAs); err != nil {
 				trackingOff(o, d.DiskInfo.Name, err)
+				d.compareAll = true
 				continue
 			}
 			tracked = append(tracked, d)
@@ -538,6 +539,7 @@ func openLocal(s *Session, o *Options) error {
 			}
 			if errs[i] != nil {
 				trackingOff(o, d.DiskInfo.Name, errs[i])
+				d.compareAll = true
 				continue
 			}
 			d.tracker, d.change = tr, toks[i]
@@ -545,7 +547,12 @@ func openLocal(s *Session, o *Options) error {
 	}
 	for _, sd := range s.Disks {
 		if d, ok := sd.(*localDisk); ok {
-			d.state = diskState(sysBlock, d.DiskInfo)
+			// A disk the tracker gave up on is compared in full, as its line
+			// says: the reason is often that the kernel does not count its
+			// writes, and then unmoved counters are no proof either.
+			if !d.compareAll {
+				d.state = diskState(sysBlock, d.DiskInfo)
+			}
 		}
 	}
 	return nil
@@ -576,6 +583,8 @@ type localDisk struct {
 	state   string
 	tracker *track.Tracker
 	change  string // the cut of this pass; "" = not tracked
+	// compareAll: write tracking is not in use for this disk (trackingOff).
+	compareAll bool
 	// trackAs: the name the tracker knows this disk by (trackedAs).
 	trackAs string
 	// blank: parts that are not copied and read as zeros (the members of
@@ -779,8 +788,10 @@ var sysBlock = "/sys/block"
 // matter of seconds whatever their size. A disk of a running system that
 // was written to gives a new token, and everything is compared as before.
 //
-// "" (no proof) when the counters cannot be read, or while a request is
-// still on its way to the disk.
+// "" (no proof) when the counters cannot be read, while a request is still
+// on its way to the disk, or when the kernel was told not to count this
+// disk (queue/iostats 0, a tuning for fast disks): its counters stand still
+// whatever is written.
 func writeState(sys string, d inventory.Disk) string {
 	if d.Name == "" || d.Size <= 0 {
 		return ""
@@ -789,7 +800,11 @@ func writeState(sys string, d inventory.Disk) string {
 	if boot == "" {
 		return ""
 	}
-	f := strings.Fields(readTrim(filepath.Join(sys, strings.ReplaceAll(d.Name, "/", "!"), "stat")))
+	dir := filepath.Join(sys, strings.ReplaceAll(d.Name, "/", "!"))
+	if readTrim(filepath.Join(dir, "queue", "iostats")) == "0" {
+		return ""
+	}
+	f := strings.Fields(readTrim(filepath.Join(dir, "stat")))
 	// Fields: reads(4), then write requests, merges, sectors, ticks; in
 	// flight; two times; then (kernel 4.18+) discard requests, merges,
 	// sectors, ticks.

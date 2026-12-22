@@ -59,6 +59,7 @@ var apiFeatures = []string{
 	"scp.tenants.quota",         // quota left per pool in the tenant list
 	"state.slim",                // /api/state?slim=1
 	"state.lean",                // /api/state?jobs=0, ?ids=a,b; GET /api/jobs/{id} with failed_step, adapting, cutover_forecast
+	"state.scoped",              // /api/state?jobs=0 for a named account, held to its scope; GET /api/nodes?free=1 and /api/nodes/{id} for an operator
 	"audit",                     // GET /api/audit
 	"audit.filters",             // actor, action_prefix, since, until, before; next_before
 	"accounts.cookie",           // the account sign-in sets a cookie too

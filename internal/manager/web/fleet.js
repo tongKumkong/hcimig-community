@@ -158,7 +158,7 @@
       }, onEnter: function () { if (timer) root.clearTimeout(timer); go({ q: form.q.trim() }); } });
       search.setAttribute('aria-label', t('table.search'));
       var sortF = { s: o.sort };
-      var sort = U.select(sortF, 's', [['', t('fl.sort.activity')], ['name', t('fl.sort.name')], ['status', t('fl.sort.status')], ['-percent', t('fl.sort.percent')], ['-size', t('fl.sort.size')], ['-created', t('fl.sort.created')], ['-last_pass', t('fl.sort.lastPass')], ['site', t('fl.dim.site')], ['cluster', t('fl.dim.cluster')], ['destination', t('fl.dim.destination')]],
+      var sort = U.select(sortF, 's', [['', t(K.canAct() ? 'fl.sort.activity' : 'fl.sort.look')], ['name', t('fl.sort.name')], ['status', t('fl.sort.status')], ['-percent', t('fl.sort.percent')], ['-size', t('fl.sort.size')], ['-created', t('fl.sort.created')], ['-last_pass', t('fl.sort.lastPass')], ['site', t('fl.dim.site')], ['cluster', t('fl.dim.cluster')], ['destination', t('fl.dim.destination')]],
         { key: 'fl-sort', onChange: function (x) { go({ sort: x }); } });
       // Grouping by SCP pool or tenant only where an SCP is connected.
       var hasScp = ((A.S && A.S.connections) || []).some(function (c) { return c.kind === 'scp'; });
@@ -667,6 +667,9 @@
       ['datacenter', 'cluster', 'host'].forEach(function (k) { if (s[k] != null) sel[k] = s[k]; });
       if (V.q) sel.q = V.q;
       if (V.power) sel.power = V.power;
+      // "Choose all" at the top of the tree: every VM of the connection,
+      // said so (a scope that names nothing is refused as a mistake).
+      if (!Object.keys(sel).length) sel.all = true;
       return sel;
     }
     function inventory(c) {
@@ -804,7 +807,7 @@
     // One set-up for all of them: where they go (a destination, an SCP
     // pool, or where the rules say), then the dry run right before "Add N".
     function setupMany(c, V, box) {
-      var SC = K.scp, dests = ((A.S && A.S.destinations) || []).filter(function (d) { return d.driver !== 'manual'; });
+      var SC = K.scp, dests = ((A.S && A.S.destinations) || []).filter(function (d) { return d.driver !== 'manual' && !d.seen_only; });
       var f = V.setup || (V.setup = { interval: '60', auto: true, after: '', freeze: true, tgt: SC.newTarget(dests.length === 1 ? dests[0].name : '') });
       if (!V.setupInit) {
         V.setupInit = true;

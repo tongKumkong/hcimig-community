@@ -37,11 +37,15 @@ type auditLog struct {
 	f  *trace.RotFile
 }
 
+// auditFileName: the audit record, its older files audit.jsonl.1 to .10
+// beside it. The size cap of the logs leaves them alone (logstore.go).
+const auditFileName = "audit.jsonl"
+
 func (m *Manager) auditFile() *trace.RotFile {
 	m.aud.mu.Lock()
 	defer m.aud.mu.Unlock()
 	if m.aud.f == nil {
-		m.aud.f = &trace.RotFile{Path: filepath.Join(m.cfg.DataDir, "logs", "audit.jsonl"), MaxBytes: 20 << 20, Keep: 10}
+		m.aud.f = &trace.RotFile{Path: filepath.Join(m.cfg.DataDir, "logs", auditFileName), MaxBytes: 20 << 20, Keep: 10}
 	}
 	return m.aud.f
 }
@@ -70,8 +74,20 @@ func (m *Manager) auditSync() {
 	m.aud.mu.Unlock()
 }
 
+// auditTextMax: how much of a target or a result one entry keeps. A path or
+// a refusal is as long as the caller made it (headers up to 64 KiB); a few
+// thousand such calls pushed every older entry out of the record.
+const auditTextMax = 500
+
+func auditCut(s string) string {
+	if r := []rune(s); len(r) > auditTextMax {
+		return string(r[:auditTextMax]) + fmt.Sprintf(" … (%d characters more)", len(r)-auditTextMax)
+	}
+	return s
+}
+
 func (m *Manager) auditWrite(r *http.Request, action, target, result string, f trace.F, sync bool) {
-	e := AuditEntry{At: time.Now().UTC(), Actor: "admin", Action: action, Target: target, Result: trace.Redact(result), F: trace.RedactFields(f)}
+	e := AuditEntry{At: time.Now().UTC(), Actor: "admin", Action: action, Target: auditCut(target), Result: auditCut(trace.Redact(result)), F: trace.RedactFields(f)}
 	if r != nil {
 		e.Remote = r.RemoteAddr
 	}
@@ -111,7 +127,7 @@ func (m *Manager) auditNode(remote, action, target, result string, f trace.F) {
 // auditActor records what the manager itself ("manager") or a machine
 // ("node") did or tried.
 func (m *Manager) auditActor(actor, remote, action, target, result string, f trace.F) {
-	e := AuditEntry{At: time.Now().UTC(), Actor: actor, Remote: remote, Action: action, Target: target, Result: trace.Redact(result), F: trace.RedactFields(f)}
+	e := AuditEntry{At: time.Now().UTC(), Actor: actor, Remote: remote, Action: action, Target: auditCut(target), Result: auditCut(trace.Redact(result)), F: trace.RedactFields(f)}
 	b, err := json.Marshal(e)
 	if err != nil {
 		return
@@ -155,7 +171,7 @@ func (m *Manager) hAudit(w http.ResponseWriter, r *http.Request) {
 			(until.IsZero() || !e.At.After(until)) && (before.IsZero() || e.At.Before(before))
 	}
 	var out []AuditEntry
-	for _, p := range trace.Segments(filepath.Join(m.cfg.DataDir, "logs", "audit.jsonl")) {
+	for _, p := range trace.Segments(filepath.Join(m.cfg.DataDir, "logs", auditFileName)) {
 		fh, err := os.Open(p)
 		if err != nil {
 			continue

@@ -932,6 +932,18 @@ func (s Server) OnVMware() bool { return strings.EqualFold(s.Arch, "vmware") }
 // record of one VM (seen on 6.12.0) only in status, which is "running", or
 // "run_backup" while it is locked for a backup.
 func (s Server) Running() bool {
+	return s.runs()
+}
+
+// Off: SCP says that the VM is switched off. Every other word (starting,
+// backup, snapshotting, migrate, suspend, paused_io_error, one this build
+// does not know) is not off: a source is taken as off only when it is.
+func (s Server) Off() bool {
+	st := strings.ToLower(strings.TrimSpace(s.Status))
+	return st == "stopped" || st == "" && strings.EqualFold(s.PowerState, "off")
+}
+
+func (s Server) runs() bool {
 	st := strings.ToLower(s.Status)
 	return s.PowerState == "on" || strings.HasPrefix(st, "run")
 }

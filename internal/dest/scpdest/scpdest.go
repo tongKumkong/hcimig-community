@@ -989,7 +989,7 @@ func (d *Driver) BootDisk(vm *dest.VM, o dest.BootOptions) error {
 	}
 	sp := d.tl.Step("boot.switch-to-disk", trace.F{"server": vm.ID, "virtio": o.Virtio, "os": o.OS})
 	// Switched while the VM is still a Linux VM: SCP takes VirtIO for it.
-	text, err := d.c.SwitchToDisk(ctx, vm.ID, scp.SwitchOptions{KeepIDE: !o.Virtio})
+	text, err := d.c.SwitchToDisk(ctx, vm.ID, scp.SwitchOptions{KeepIDE: !o.Virtio, Display: o.Display, DisplaySet: o.DisplaySet})
 	if err != nil {
 		return sp.End(fmt.Errorf("switching to disk boot: %v", err))
 	}

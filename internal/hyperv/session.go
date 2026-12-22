@@ -71,6 +71,7 @@ type Session struct {
 	// nothing: the pass copied nothing (refused, stopped, failed): its
 	// checkpoint is removed, not kept as a reference point (NothingCopied).
 	nothing bool
+	final   bool // the last copy before the new VM starts
 	// unfinished: the pass was paused or stopped part way after it had
 	// compared whole blocks (KeepUnfinished): Close keeps its checkpoint as
 	// a reference point marked unfinished, for the next copy to go on from.
@@ -174,7 +175,7 @@ func (c *Client) Open(ctx context.Context, id string, o Options) (_ *Session, er
 	}
 	s.Running = isRunning(v.State)
 	s.RCT = rctUsable(v)
-	s.job, s.vmName = o.Job, v.Name
+	s.job, s.vmName, s.final = o.Job, v.Name, o.Final
 	paths := map[string]string{}
 	for _, p := range read {
 		paths[p.d.slot()] = p.d.Path
@@ -432,7 +433,25 @@ func (s *Session) Close() error {
 		ctx := context.Background()
 		switch {
 		case s.taken && s.RCT:
+			// Read from a checkpoint, so the copy is sound whatever the VM
+			// did; but the final copy of a VM that was off is what its new
+			// VM starts from, and one started meanwhile writes on.
+			var started error
+			if s.final && s.Machine != nil && !s.Running && !s.nothing {
+				if st, err := s.c.status(ctx, s.tl, s.vm); err != nil {
+					started = fmt.Errorf("hyperv: could not check that the VM stayed off: %w", err)
+				} else if isRunning(st.State) {
+					s.tl.Event(trace.Error, "source.snapshot", ErrStartedDuringRead.Error(), trace.F{"state": st.State})
+					started = ErrStartedDuringRead
+				}
+				if started != nil {
+					s.nothing = true // the last good copy's point stays the one to go on from
+				}
+			}
 			s.closeErr = s.convertOwn(ctx)
+			if started != nil {
+				s.closeErr = started
+			}
 		case s.taken:
 			s.closeErr = s.removeOwn(ctx)
 		case s.Machine != nil && !s.Running:

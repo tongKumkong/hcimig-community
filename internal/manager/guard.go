@@ -45,7 +45,14 @@ type failRec struct {
 	n     int
 	until time.Time
 	last  time.Time
+	// who: how many of n were tried under which account name, so that a
+	// good sign-in of one account ends its own failures only (okAs).
+	who map[string]int
 }
+
+// failWhoMax: names counted apart per address; tries under further names
+// stay with the address until it is forgotten.
+const failWhoMax = 64
 
 // guard counts failures by category and address.
 type guard struct {
@@ -80,7 +87,10 @@ func (g *guard) blocked(cat, ip string) time.Duration {
 }
 
 // fail records a failure and returns the lockout it caused (0: none yet).
-func (g *guard) fail(cat, ip string) time.Duration {
+func (g *guard) fail(cat, ip string) time.Duration { return g.failAs(cat, ip, "") }
+
+// failAs is fail for a try under an account's name.
+func (g *guard) failAs(cat, ip, who string) time.Duration {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.now()
@@ -93,6 +103,14 @@ func (g *guard) fail(cat, ip string) time.Duration {
 	}
 	r.n++
 	r.last = now
+	if who != "" {
+		if r.who == nil {
+			r.who = map[string]int{}
+		}
+		if _, known := r.who[who]; known || len(r.who) < failWhoMax {
+			r.who[who]++
+		}
+	}
 	if r.n <= g.pol.FreeFails {
 		return 0
 	}
@@ -113,6 +131,25 @@ func (g *guard) ok(cat, ip string) {
 	g.mu.Lock()
 	delete(g.fails, cat+"|"+ip)
 	g.mu.Unlock()
+}
+
+// okAs: a good sign-in of one account ends the failures that were tried
+// under its own name. Those under other names, and wrong console passwords
+// or admin tokens, stay: whoever holds any account could otherwise wipe
+// them after every few guesses, and the lockout would never come.
+func (g *guard) okAs(cat, ip, who string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	k := cat + "|" + ip
+	r := g.fails[k]
+	if r == nil {
+		return
+	}
+	r.n -= r.who[who]
+	delete(r.who, who)
+	if r.n <= 0 {
+		delete(g.fails, k)
+	}
 }
 
 // prune forgets idle records and caps the table. g.mu held.

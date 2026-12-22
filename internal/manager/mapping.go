@@ -881,7 +881,7 @@ func (m *Manager) hResolve(w http.ResponseWriter, r *http.Request) {
 		fs := make([]vmFilter, 0, len(sels))
 		for _, s := range sels {
 			if s == (BatchSelect{}) {
-				fail(w, 400, errors.New("a scope in selects is empty: name a datacenter, cluster, host, folder, q or power"))
+				fail(w, 400, errors.New("a scope in selects is empty: name a datacenter, cluster, host, folder, q or power, or say all"))
 				return
 			}
 			fs = append(fs, vmFilter{q: strings.ToLower(strings.TrimSpace(s.Q)), datacenter: s.Datacenter, cluster: s.Cluster, host: s.Host,

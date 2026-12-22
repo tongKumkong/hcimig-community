@@ -393,17 +393,21 @@ func AddEarlier(earlier map[int]DiskStats, res *SendResult) {
 }
 
 type sender struct {
-	c     *proto.Conn
-	o     SendOptions
-	bs    int
-	zh    *zeroHashes
-	msgs  chan Msg
-	rerr  atomic.Value // error from the reader goroutine
-	cur   atomic.Value // *sendDisk currently receiving hashes
-	limit *limiter
+	c       *proto.Conn
+	o       SendOptions
+	bs      int
+	zh      *zeroHashes
+	msgs    chan Msg
+	rerr    atomic.Value          // error from the reader goroutine
+	tripped atomic.Pointer[error] // what Watch said when it ended the pass
+	cur     atomic.Value          // *sendDisk currently receiving hashes
+	limit   *limiter
 	// unchanged: nothing changed since the last pass (PassMemo); the disks
 	// are only checked in a few places. Used by the goroutine of Send only.
 	unchanged bool
+	// sentDone, wireDone: what the disks already finished sent. Written by
+	// the goroutine of Send between two disks, when no reporter runs.
+	sentDone, wireDone int64
 	// distrust: a report of what changed was caught being wrong in this
 	// pass; every later disk is compared in full.
 	distrust bool
@@ -704,6 +708,7 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 					return
 				case <-t.C:
 					if err := o.Watch(); err != nil {
+						s.tripped.Store(&err)
 						s.fail(err)
 						return
 					}
@@ -977,6 +982,8 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 		done += get(&sd.scan)
 		sd.stats.UnusedRead = get(&sd.allocChecked)
 		res.Disks = append(res.Disks, sd.stats)
+		s.sentDone += get(&sd.stats.SentBytes)
+		s.wireDone += get(&sd.stats.WireBytes)
 		sd.badMu.Lock()
 		for _, off := range sd.bad {
 			badAt = append(badAt, fmt.Sprintf("disk %d at %d", i, off))
@@ -1241,6 +1248,12 @@ func (s *sender) wait(op string) (Msg, error) {
 func (s *sender) sendDisk(sd *sendDisk) error {
 	sd.dst = make([]proto.Hash, sd.n)
 	s.cur.Store(sd)
+	// The watch may have tripped between two disks, when there was no disk
+	// for fail to end: this one is not begun. (Looked at after the store:
+	// a later trip finds this disk.)
+	if err := s.tripped.Load(); err != nil {
+		return *err
+	}
 	// A compare-everything copy asks the receiver which pieces of the blocks
 	// it repairs differed (Msg.Diffs; an older receiver ignores it).
 	if err := s.c.WriteJSON(Msg{Op: "disk_begin", Disk: sd.idx, Size: sd.size, Rehash: s.o.Rehash, Diffs: sd.auditOn}); err != nil {
@@ -2180,7 +2193,7 @@ func (s *sender) progress(sd *sendDisk, disks int, done int64) (stop func()) {
 			left = rl
 		}
 		s.o.Progress(Progress{Disk: sd.idx, Disks: disks, DiskSize: sd.size, Scanned: sc, ReadLeft: left,
-			SentBytes: get(&sd.stats.SentBytes), WireBytes: get(&sd.stats.WireBytes),
+			SentBytes: s.sentDone + get(&sd.stats.SentBytes), WireBytes: s.wireDone + get(&sd.stats.WireBytes),
 			TotalSize: get(&s.planTotal), TotalDone: done + sc, Phase: "syncing", ReadErrors: get(&sd.stats.ReadErrors),
 			ReadMS: get(&sd.tRead) / 1e6, WaitMS: get(&sd.tWait) / 1e6, PackMS: get(&sd.tPack) / 1e6, SendMS: get(&sd.tSend) / 1e6,
 			ReadBytes: get(&sd.readBytes),

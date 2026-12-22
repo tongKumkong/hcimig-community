@@ -696,7 +696,8 @@ as long as the copy runs. hcimig does not let that file fill the datastore:
   4 h and 8 h, and reports a failure only after that. A final copy (a cutover) is not tried again.
 - A VM that is off is read without a snapshot that grows: the rule does not apply to it.
 - Hyper-V: the same for the volume of each disk file (drive, mounted folder, cluster shared volume or
-  share), asked from Windows on the host.
+  share), asked from Windows on the host. A VM that was off and is started while its final copy
+  reads it: the copy ends with that reason and is not used for a cutover.
 
 The floor is set in *Settings > Copying and cutover > Ceilings for large sites* (`source_free_pct`,
 `source_free_gib` in `POST /api/options`) and goes to the reader with every order to copy. Without the
@@ -950,7 +951,8 @@ the managed ones send them to the manager, which keeps one file per job.
   `versions.txt` and `README.txt`. Host names and addresses, no passwords or tokens.
 - **Manager**: `<data>/logs/job-<id>.jsonl` (everything about a job, from every component, in arrival
   order), `manager.jsonl`, `node-<id>.jsonl`. 20 MB files, 500 MB in all (`--log-cap-mb` or
-  `HCIMIG_LOG_CAP_MB`); the oldest logs of finished or removed jobs go first, then rotated manager and
+  `HCIMIG_LOG_CAP_MB`; the audit record `audit.jsonl` is outside this and keeps ten older files of its
+  own); the oldest logs of finished or removed jobs go first, then rotated manager and
   node files, then, only if still over, the oldest rotated files of running jobs, from the job with the
   most log first (the current file of a running job is never deleted; when only those are left the
   manager warns once an hour, step `logs.cap`). Directory 0700, files 0600. The console output looks as

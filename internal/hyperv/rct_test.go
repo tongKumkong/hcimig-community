@@ -918,3 +918,23 @@ func TestRCTDiskRemovedAndMergedByHyperV(t *testing.T) {
 		t.Fatalf("record:\n%s", said.String())
 	}
 }
+
+// A VM that is off is read through a checkpoint as well. Started while its
+// FINAL copy is read, it writes on beside the new VM: that copy is not one
+// to cut over from. For any other copy it does no harm.
+func TestRCTStoppedVMStartedDuringTheFinalCopy(t *testing.T) {
+	for _, final := range []bool{true, false} {
+		r := newRCTFake(t, "Off")
+		c := rctClient(r, "")
+		s, err := c.Open(context.Background(), vmID, Options{Job: "j", Final: final})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.mu.Lock()
+		r.state = "Running"
+		r.mu.Unlock()
+		if err := s.Close(); errors.Is(err, ErrStartedDuringRead) != final {
+			t.Fatalf("final %v: %v", final, err)
+		}
+	}
+}

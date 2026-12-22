@@ -114,7 +114,10 @@ Three ways in:
 |---|---|---|---|
 | `/api/machines`, `/api/summary`, `/api/me`, `/api/waves`, `/api/connections` (list), `/api/capabilities`, events | all | in scope | in scope |
 | `/api/plans` (machine lists), `/api/app-groups` | all | own lists / groups whose machines are all in scope | the same |
-| a connection's VMs and tree | all | in scope | in scope |
+| a connection's VMs, tree and last check | all | in scope | in scope |
+| `/api/state?jobs=0` (what the console starts from) | all | its connections; the destinations in its scope or used by its machines, by name and kind, without their settings | the same |
+| the migration report and its CSVs | all | its machines | its machines |
+| the machines without a migration yet (`/api/nodes?free=1`, `/api/nodes/{id}`), an install code | all | its own agents and the VMs of its connections | no |
 | a job, its trail; batches; act operations | all | in scope / own (a batch: in scope as a machine of it would be, by its connection, its destination or SCP tenant and its wave; a batch that decides per VM by rules or a list: own only) | jobs in scope |
 | create jobs, batches, act on machines, set a job's target, resolve | yes | in scope (what is named is checked against the scope) | no |
 | wave actions (on machines in scope; making, changing, renaming and removing a wave is admin only) | yes | waves in scope; releasing a wave's hold and planning an application group's cutover only when every machine concerned is in scope | no |
@@ -180,7 +183,9 @@ one) are admin only.
   passwords within a minute lock that name for a minute. An unknown name,
   a disabled account and a wrong password answer the same `401` "wrong
   name or password" after the same work (a dummy hash check), so names
-  cannot be found out. Every sign-in and failure is audited
+  cannot be found out. A good sign-in ends only the failures that address
+  made under the same name: wrong console passwords and wrong passwords of
+  other accounts stay counted. Every sign-in and failure is audited
   (`account.login`, with the address). At most 10,000 names are counted;
   stale ones are dropped first.
 - **Sessions of named accounts**: end 12 h after the sign-in, or after
@@ -479,7 +484,10 @@ not reported yet.
   that knows the command is given a new node secret (`rekey`). It writes
   it to its node file before it uses it; the manager takes the present
   secret until the new one is first used, then only the new one
-  (`node.rekeyed` in the audit). A source agent's own word that its
+  (`node.rekeyed` in the audit). An agent whose writes are paused for a
+  cutover takes it when they go on; when the agent is removed before
+  that, the manager ends the old secret with the cutover. A source
+  agent's own word that its
   machine is off or off the network is not taken: only a reader through
   the platform switches a source off first. An unchanged agent on a test
   VM that enrols anew is refused.

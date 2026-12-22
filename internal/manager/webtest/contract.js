@@ -450,6 +450,14 @@ async function walk(n, base, token, opts) {
   await step(op, 'operator: application groups', () => visit(op, '#/groups'));
   await step(op, 'operator: Add', () => visit(op, '#/add/vmware?conn=' + encodeURIComponent(vsphere), 3000));
   await step(op, 'operator: Add from a list', () => visit(op, '#/add/list', 2000));
+  // An operator adds machines too: its own install command, and somewhere to
+  // send them (it had neither until 2026-12-22, and no run noticed).
+  await step(op, 'operator: Add a Linux machine', async () => {
+    await visit(op, '#/add/linux', 2500);
+    const cmd = main(op).querySelector('pre');
+    if (!cmd || !/HCIMIG_ENROLL=/.test(cmd.textContent)) throw new Error('no install command for an operator: ' + main(op).textContent.slice(0, 300));
+    if (!op.HC.app.S || !op.HC.app.S.scoped) throw new Error('the operator does not start from the scoped shell');
+  });
   return { R, lines, demoIds: ids };
 }
 

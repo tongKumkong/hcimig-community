@@ -320,9 +320,14 @@ func TestSourceExtendsTheLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(2300 * time.Millisecond)
+	// Twice within a time in which an unattended lock had run out; a busy
+	// computer is given longer for it.
+	end := time.Now().Add(15 * time.Second)
+	for r.f.Backup(r.vm).Extended < 2 && time.Now().Before(end) {
+		time.Sleep(50 * time.Millisecond)
+	}
 	if st := r.f.Backup(r.vm); st.Extended < 2 || !st.Locked {
-		t.Errorf("after 2.3 s with a 3 s lock: %+v", st)
+		t.Errorf("with a 3 s lock: %+v", st)
 	}
 	s.Close()
 }

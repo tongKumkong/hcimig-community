@@ -331,6 +331,9 @@ func vsphereConnect(a *agentFlags) *vmware.Client {
 // own, unmistakable answer counts, as for the manager's own sign-ins: a
 // server that does not answer, a certificate or a missing right never does.
 func refusedMark(err error) string {
+	if err == nil {
+		return ""
+	}
 	var s *scp.SignInRefused
 	if vmware.IsFault(err, "InvalidLogin") || nutanix.IsStatus(err, 401) || errors.As(err, &s) {
 		return collector.RefusedMark + ": "

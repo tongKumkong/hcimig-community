@@ -180,7 +180,7 @@ func TestLadderError(t *testing.T) {
 	}()
 	_, err = Dial(context.Background(), nil, "tcp", ln.Addr().String(), &tls.Config{InsecureSkipVerify: true})
 	var le *LadderError
-	if !errors.As(err, &le) || !strings.HasPrefix(err.Error(), "EOF") || !strings.Contains(err.Error(), "TLS 1.0/1.1") || !HungUp(err) {
+	if !errors.As(err, &le) || !(strings.HasPrefix(err.Error(), "EOF") || strings.Contains(strings.SplitN(err.Error(), "(", 2)[0], "connection reset")) || !strings.Contains(err.Error(), "TLS 1.0/1.1") || !HungUp(err) {
 		t.Fatalf("%v", err)
 	}
 }

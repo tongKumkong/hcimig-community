@@ -118,12 +118,12 @@ func TestDropsThatWereRecoveredDoNotUseUpTheAttempts(t *testing.T) {
 func TestProgressAfterAReconnectGoesOn(t *testing.T) {
 	var got []transfer.Progress
 	report := func(p transfer.Progress) { got = append(got, p) }
-	earlier := map[int]transfer.DiskStats{1: {Disk: 1, SentBytes: 700, WireBytes: 300}}
+	earlier := map[int]transfer.DiskStats{0: {Disk: 0, SentBytes: 40, WireBytes: 20}, 1: {Disk: 1, SentBytes: 700, WireBytes: 300}}
 	f := progressWithEarlier(report, earlier)
 	earlier[1] = transfer.DiskStats{} // the caller goes on changing its map
 	f(transfer.Progress{Disk: 0, SentBytes: 5, WireBytes: 2})
 	f(transfer.Progress{Disk: 1, SentBytes: 5, WireBytes: 2})
-	if len(got) != 2 || got[0].SentBytes != 5 || got[0].WireBytes != 2 || got[1].SentBytes != 705 || got[1].WireBytes != 302 {
+	if len(got) != 2 || got[0].SentBytes != 45 || got[0].WireBytes != 22 || got[1].SentBytes != 745 || got[1].WireBytes != 322 {
 		t.Fatalf("figures: %+v", got)
 	}
 	if progressWithEarlier(nil, earlier) != nil {

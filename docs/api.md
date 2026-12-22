@@ -820,8 +820,8 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | POST | /api/destinations/{name}/rename | rename a destination | admin | [→](api-reference.md#post-apidestinationsnamerename) |
 | DELETE | /api/destinations/{name} | forget a destination | admin | [→](api-reference.md#delete-apidestinationsname) |
 | | **[Sources and nodes](api-reference.md#sources-and-nodes)** | | | |
-| GET | /api/nodes | the nodes, short, filtered and in pages | admin | [→](api-reference.md#get-apinodes) |
-| GET | /api/nodes/{id} | one node whole | admin | [→](api-reference.md#get-apinodesid) |
+| GET | /api/nodes | the nodes, short, filtered and in pages | admin; operator (`free=1`, own scope) | [→](api-reference.md#get-apinodes) |
+| GET | /api/nodes/{id} | one node whole | admin; operator (own scope) | [→](api-reference.md#get-apinodesid) |
 | DELETE | /api/nodes/{id} | forget a node that belongs to no job | admin | [→](api-reference.md#delete-apinodesid) |
 | POST | /api/nodes/{id}/uninstall | have an agent remove itself | admin | [→](api-reference.md#post-apinodesiduninstall) |
 | GET | /api/enroll | install commands with an install code | admin; operator (own scope) | [→](api-reference.md#get-apienroll) |
@@ -829,7 +829,7 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | | **[Machines and state](api-reference.md#machines-and-state)** | | | |
 | GET | /api/state | the whole state (every job and node, whole); not for polling | admin | [→](api-reference.md#get-apistate) |
 | GET | /api/state?slim=1 | the state without each job's log and passes | admin | [→](api-reference.md#get-apistateslim1) |
-| GET | /api/state?jobs=0 | the shell: connections, destinations, options; no jobs | admin | [→](api-reference.md#get-apistatejobs0) |
+| GET | /api/state?jobs=0 | the shell: connections, destinations, options; no jobs | admin; operator and read-only (own scope) | [→](api-reference.md#get-apistatejobs0) |
 | GET | /api/state?ids={ids} | the state of a few named jobs only | admin | [→](api-reference.md#get-apistateidsids) |
 | GET | /api/events | change stream (Server-Sent Events): says when to read again | any | [→](api-reference.md#get-apievents) |
 | GET | /api/summary | the Today counts: groups, turns, problems by cause, plans | any (scope) | [→](api-reference.md#get-apisummary) |
@@ -956,9 +956,9 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | DELETE | /api/notifications/{id} | remove a destination | admin | [→](api-reference.md#delete-apinotificationsid) |
 | POST | /api/notifications/{id}/test | send a test message | admin | [→](api-reference.md#post-apinotificationsidtest) |
 | | **[Reports](api-reference.md#reports)** | | | |
-| GET | /api/migration-report | the HTML report | admin | [→](api-reference.md#get-apimigration-report) |
-| GET | /api/migration-report?format=csv | report CSV, one line per machine | admin | [→](api-reference.md#get-apimigration-reportformatcsv) |
-| GET | /api/migration-report?format=csv&rows=cards | report CSV, one line per card | admin | [→](api-reference.md#get-apimigration-reportformatcsvrowscards) |
+| GET | /api/migration-report | the HTML report | admin; operator and read-only (own scope) | [→](api-reference.md#get-apimigration-report) |
+| GET | /api/migration-report?format=csv | report CSV, one line per machine | admin; operator and read-only (own scope) | [→](api-reference.md#get-apimigration-reportformatcsv) |
+| GET | /api/migration-report?format=csv&rows=cards | report CSV, one line per card | admin; operator and read-only (own scope) | [→](api-reference.md#get-apimigration-reportformatcsvrowscards) |
 | GET | /api/report-settings | customer name and logo | admin | [→](api-reference.md#get-apireport-settings) |
 | POST | /api/report-settings | set customer name and logo | admin | [→](api-reference.md#post-apireport-settings) |
 | | **[Audit](api-reference.md#audit)** | | | |

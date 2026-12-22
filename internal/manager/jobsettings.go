@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"hcimig/internal/dest"
 	"hcimig/internal/inventory"
 	"hcimig/internal/trace"
 )
@@ -273,6 +274,27 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 			}
 		}
 	}
+	// The display adapter after the cutover: it is set at the switch to the
+	// system's own disk, so it can be chosen until then.
+	display := j.Params["display"]
+	wasDisplay := display
+	if raw, ok := in["display"]; ok {
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil || v != "auto" && v != dest.DisplayCirrus && v != dest.DisplayStd && v != dest.DisplayQXL && v != dest.DisplayVMware {
+			return errors.New("display: auto, cirrus, std, qxl or vmware")
+		}
+		if v == "auto" {
+			v = ""
+		}
+		if v == dest.DisplayCirrus && j.Spec != nil && strings.EqualFold(j.Spec.Firmware, "uefi") {
+			return errors.New("display: a UEFI VM does not start its system with the Cirrus adapter on this platform: choose std, qxl or vmware")
+		}
+		if v != display {
+			display = v
+			f["display"] = orText(v, "auto")
+			said = append(said, "the new VM's display adapter after the cutover: "+orText(v, "chosen by hcimig from the drivers its system has"))
+		}
+	}
 	// The new VM's TPM (tpm.go): what it is made with, so only until it is made.
 	tpm := tpmMode(j)
 	wasTPM := tpm
@@ -349,9 +371,9 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 	}
 	for k := range in {
 		switch k {
-		case "limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm":
+		case "limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm", "display":
 		default:
-			keys := []string{"limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm"}
+			keys := []string{"limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm", "display"}
 			sort.Strings(keys)
 			return fmt.Errorf("settings: %q cannot be changed here (these can: %s)", k, strings.Join(keys, ", "))
 		}
@@ -422,6 +444,14 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 				j.Params = map[string]string{}
 			}
 			j.Params["nutanix_pd"] = pd
+		}
+	}
+	if display != wasDisplay {
+		if j.Params == nil {
+			j.Params = map[string]string{}
+		}
+		if j.Params["display"] = display; display == "" {
+			delete(j.Params, "display")
 		}
 	}
 	if tpm != wasTPM {

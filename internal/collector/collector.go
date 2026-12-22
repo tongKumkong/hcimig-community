@@ -56,6 +56,10 @@ type Attach struct {
 	EnableCBT  bool   `json:"enable_cbt,omitempty"`
 	SkipUnused bool   `json:"skip_unused,omitempty"`
 	NoCBT      bool   `json:"no_cbt,omitempty"`
+	// SignedIn: a person signed in to the connection again just now, also
+	// with the same password (an account that was unlocked): a refusal of
+	// before no longer holds its readers back.
+	SignedIn bool `json:"signed_in,omitempty"`
 }
 
 // VMStatus is one reader as reported to the manager.
@@ -362,6 +366,15 @@ func (s *Supervisor) Attach(a Attach) error {
 	}
 	s.mu.Lock()
 	s.defaults()
+	if a.SignedIn {
+		a.SignedIn = false
+		delete(s.signIns, holdKey(a))
+		for _, e := range s.vms {
+			if e.refused && holdKey(e.spec) == holdKey(a) {
+				e.refused, e.err = false, ""
+			}
+		}
+	}
 	k := key(a.Connection, a.VM)
 	if e := s.vms[k]; e != nil {
 		e.spec = a

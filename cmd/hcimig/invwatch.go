@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/trace"
 )
 
 // invWatch keeps the manager's picture of this machine fresh.
@@ -41,6 +42,37 @@ type invWatch struct {
 	// and removed again between two looks is otherwise no change at all
 	// (the lab, 2026-12-11).
 	refused bool
+	// signIn: the platform refused the sign-in this reader was started
+	// with (its words, until the manager has them); quiet: no look is
+	// taken any more, for that reason or because the manager said so.
+	// Every look with a refused sign-in is one more failure on the
+	// account, and all readers of a connection share it (2026-12-22: 50
+	// readers after a password change, about 600 failures an hour).
+	signIn string
+	quiet  bool
+}
+
+// hold: the connection's sign-in was refused, here or elsewhere: no more
+// looks with it. A reader is started again for the next sign-in.
+func (w *invWatch) hold() {
+	w.mu.Lock()
+	w.quiet = true
+	w.mu.Unlock()
+}
+
+// signInRefused: the platform's words of a refusal the manager does not
+// have yet ("" none).
+func (w *invWatch) signInRefused() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.signIn
+}
+
+// signInSaid: the manager took them.
+func (w *invWatch) signInSaid() {
+	w.mu.Lock()
+	w.signIn = ""
+	w.mu.Unlock()
 }
 
 // diskSetRefused: a copy was just refused for its disks. The set seen now
@@ -80,7 +112,7 @@ func (w *invWatch) registered(m *inventory.Machine, now time.Time) {
 // not what the manager has (and its JSON, for delivered); nil otherwise.
 func (w *invWatch) due(now time.Time) (*inventory.Machine, []byte) {
 	w.mu.Lock()
-	wait := w.sent == nil || now.Before(w.next) && !w.asked
+	wait := w.quiet || w.sent == nil || now.Before(w.next) && !w.asked
 	asked := w.asked || w.refused
 	w.mu.Unlock()
 	if wait || (w.idle != nil && !w.idle()) {
@@ -97,6 +129,10 @@ func (w *invWatch) due(now time.Time) (*inventory.Machine, []byte) {
 	defer w.mu.Unlock()
 	w.next = now.Add(pause)
 	w.asked = false
+	if refusedMark(err) != "" {
+		w.quiet, w.signIn = true, trace.Redact(err.Error())
+		return nil, nil
+	}
 	if err != nil || m == nil {
 		return nil, nil // the next look says it; the manager keeps what it has
 	}

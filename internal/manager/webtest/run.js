@@ -4902,6 +4902,12 @@ function stateWith(jobs, extraNodes) {
     const inWave = Object.values(w.jobs).filter((j) => j.wave === 'w-pilot').length;
     assert.strictEqual(total, inWave, 'only the machines of the wave');
     assert.ok(!main().querySelector('[data-filter-dim="wave"]'), 'the wave is the page, not a filter');
+    {
+      // In its window, with machines ready: the cutover plan is the main
+      // button, also while a few machines have a problem.
+      const prim = (k) => /btn-primary|is-primary|primary/.test(r3k(main(), 'button', k).getAttribute('class') || '');
+      assert.ok(prim('wv-plan') && !prim('wv-start'), 'the plan is the main button: ' + r3k(main(), 'button', 'wv-plan').getAttribute('class') + ' / ' + r3k(main(), 'button', 'wv-start').getAttribute('class'));
+    }
     r3k(main(), 'button', 'wv-start').click(); await win.timers.advance(50);
     assert.ok(/Start copies of \d+ machines of w-pilot/.test(win.document.body.querySelector('dialog').textContent), 'asks with the count');
     lastBtn(win).click(); await win.timers.advance(1200);
@@ -6731,6 +6737,30 @@ function stateWith(jobs, extraNodes) {
     const named = Object.keys(w.conns).filter((c) => txt0.indexOf(c) >= 0);
     assert.ok(named.length > 0 && named.every((c) => scope0.indexOf(c) >= 0 || w.conns[c].account === 'noi'), 'only its connections: ' + named.join(' '));
     assert.deepStrictEqual(badText(win), []);
+    // An install command of its own for each kind of machine; for one at
+    // another site it is told to ask an admin (who makes the join codes).
+    for (const kind of ['linux', 'windows', 'hyperv', 'iso']) {
+      await visit(win, '#/add/' + kind); await win.timers.advance(2500);
+      assert.ok(main().textContent.indexOf(win.HC.t('add.loading') || 'Making the install commands') < 0 && !/Making the install commands/.test(main().textContent), kind + ': still waiting for the command');
+    }
+    await visit(win, '#/add/linux'); await win.timers.advance(1500);
+    assert.ok(/HCIMIG_ENROLL=/.test(main().querySelector('pre').textContent), 'the command');
+    const other = main().querySelector('[data-remote="linux"]').querySelector('input');
+    other.checked = true; other.dispatchEvent(mkEvent('change')); await win.timers.advance(500);
+    assert.ok(main().querySelector('[data-wan-ask="linux"]') && !main().querySelector('[data-wan-off]'), 'ask an admin for the command');
+    // Places of its scope to send machines to, and no others.
+    const myDests = A.S.destinations.filter((d) => !d.seen_only).map((d) => d.name).sort();
+    assert.deepStrictEqual(myDests, w.accounts.noi.scope.destinations.slice().sort(), 'the destinations of its scope');
+    // A machine it may cut over: hcimig starts the new VM, and says so, as
+    // for an admin; a test start is offered.
+    const ready = w.visibleRows(w.machineRowsAll()).filter((r) => r.kind === 'job' && r.status === 'synced')[0];
+    assert.ok(ready, 'a machine of its scope that is ready');
+    await visit(win, '#/machine/' + ready.id); await win.timers.advance(1500);
+    const it = win.HC.appInternals.machine ? win.HC.appInternals.machine(ready.id) : A.M.byId(ready.id);
+    assert.strictEqual(it.manual, false, 'an HCI machine is not taken for one a person builds');
+    assert.ok(it.actions.some((a) => a.id === 'test-start'), 'test start is offered: ' + it.actions.map((a) => a.id).join(' '));
+    assert.ok(!win.document.querySelector('[data-diag="header"]'), 'no diagnostics of the whole manager');
+    assert.deepStrictEqual(badText(win), []);
     await visit(win, '#/waves'); await win.timers.advance(300);
     assert.ok(!r3k(main(), 'a', 'wv-new'), 'it cannot make waves');
     await visit(win, '#/machines');
@@ -8376,6 +8406,12 @@ function stateWith(jobs, extraNodes) {
       assert.ok(!r3k(rm(), 'button', 'ag-cutover') && !r3k(rm(), 'button', 'ag-add') && !rm().querySelector('.ag-row-edit'), 'read-only: nothing to change');
       assert.ok(rm().textContent.indexOf(ro.HC.t('acct.lookOnly')) >= 0);
     }
+    // Nothing tells an account that only looks that it is its turn.
+    await visit(ro, '#/');
+    ['today.yourTurn', 'today.next', 'today.also'].forEach((k) => assert.ok(rm().textContent.indexOf(ro.HC.t(k)) < 0, 'read-only Today: ' + k));
+    assert.ok(rm().textContent.indexOf(ro.HC.t('machines.needs')) >= 0 && !/needs? you/i.test(rm().textContent), rm().textContent.slice(0, 200));
+    await visit(ro, '#/machines');
+    assert.ok(rm().textContent.indexOf(ro.HC.t('machines.noCopies')) < 0, 'a lean console does not say that nothing copies');
   });
 
   await test('page shell: no inline code, scripts and styles from the manager only', () => {

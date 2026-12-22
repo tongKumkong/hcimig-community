@@ -10,7 +10,7 @@
   function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
   function put(n, c) { clear(n); if (c) [].concat(c).forEach(function (x) { if (x) n.appendChild(x); }); return n; }
   var NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-  var TONE = { planned: 'neutral', copying: 'info', ready: 'ok', 'cutting-over': 'warn', done: 'ok' };
+  var TONE = { planned: 'neutral', copying: 'info', ready: 'ok', 'cutting-over': 'warn', stopped: 'bad', done: 'ok' };
 
   HC.waves = { make: function (K) {
     var A = K.A;
@@ -242,13 +242,16 @@
     }
     function actions(w) {
       var c = w.counts || {};
-      var toStart = (c.new || 0) + (c.problems || 0), canPlan = (c.ready || 0) > 0 && w.window_end && Date.parse(w.window_end) > Date.now();
-      var canStart = !!(toStart || c.paused);
+      var fresh = (c.new || 0) + (c.paused || 0), canPlan = (c.ready || 0) > 0 && w.window_end && Date.parse(w.window_end) > Date.now();
+      var canStart = !!(fresh || c.problems);
+      // In its window the wave is there to cut over; before it, a failed
+      // machine is no reason to hold back the plan for the ones ready.
+      var open = canPlan && w.window_start && Date.parse(w.window_start) <= Date.now(), planFirst = canPlan && (open || !fresh);
       return el('div', { class: 'wv-actions card', role: 'group', 'aria-label': t('wv.actions') },
         el('div', { class: 'row' },
-          // The main button is the next thing this wave can do: starting while something is left to start, then planning its cutover.
-          button(t('wv.do.start'), { variant: canStart ? 'primary' : 'secondary', icon: 'play', key: 'wv-start', disabled: !canStart, onClick: function () { return ask(w, 'start-copies'); } }),
-          button(t('wv.do.plan'), { variant: !canStart && canPlan ? 'primary' : 'secondary', icon: 'clock', key: 'wv-plan', disabled: !canPlan, onClick: function () { return ask(w, 'plan-cutover'); } }),
+          // The main button is the next thing this wave can do: starting what never started, then planning its cutover.
+          button(t('wv.do.start'), { variant: canStart && !planFirst ? 'primary' : 'secondary', icon: 'play', key: 'wv-start', disabled: !canStart, onClick: function () { return ask(w, 'start-copies'); } }),
+          button(t('wv.do.plan'), { variant: planFirst ? 'primary' : 'secondary', icon: 'clock', key: 'wv-plan', disabled: !canPlan, onClick: function () { return ask(w, 'plan-cutover'); } }),
           button(t('wv.do.pause'), { variant: 'quiet', icon: 'pause', key: 'wv-pause', disabled: !(c.copying || c.new || c.ready) || c.paused === c.machines, onClick: function () { return ask(w, 'pause'); } }),
           c.paused ? button(t('wv.do.resume'), { variant: 'secondary', icon: 'play', key: 'wv-resume', onClick: function () { return send(w, 'resume', {}); } }) : null),
         el('p', { class: 'small muted' }, !canPlan && !(c.ready) ? t('wv.planWhen') : !canPlan ? t('wv.planOver') : t('wv.planHint', { n: c.ready })));

@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -205,5 +206,31 @@ func TestHeldFinalPlan(t *testing.T) {
 	// A first try: as ordered, nothing to say.
 	if q, r, note := heldFinalPlan(true, false, false); !q || r || note != "" {
 		t.Fatalf("first: quiesce %v, resume %v, %q", q, r, note)
+	}
+}
+
+// A new node secret that comes while the writes are paused (the manager
+// hands one out when a copy ended) is not written to the paused disk: the
+// agent goes on answering, and takes it when the writes go on.
+func TestNewSecretWaitsForThePause(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "node.json")
+	if err := writeNodeState(p, &nodeState{Manager: "https://m:8443", ID: "id1", Secret: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	c := &mgrClient{base: "https://m:8443", id: "id1", secret: "old", nodeFile: p}
+	pz := newPauseWatch(func() {})
+	c.takeSecret("new")
+	if ns, err := readNodeState(p); err != nil || ns.Secret != "old" || c.secret != "old" {
+		t.Fatalf("taken during the pause: %+v %v, in use %q", ns, err, c.secret)
+	}
+	c.takeSecret("newer") // the last one handed out counts
+	pz.gone()
+	pz.gone() // harmless twice
+	if writesArePaused() {
+		t.Fatal("still counted as paused")
+	}
+	c.takeSecret("")
+	if ns, err := readNodeState(p); err != nil || ns.Secret != "newer" || c.secret != "newer" || c.laterSecret != "" {
+		t.Fatalf("after the pause: %+v %v, in use %q", ns, err, c.secret)
 	}
 }

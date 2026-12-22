@@ -50,6 +50,9 @@ type mgrClient struct {
 	// inv: set for an agent that runs in the machine it migrates; its
 	// inventory goes with a poll when it changed (invwatch.go).
 	inv *invWatch
+	// laterSecret: a new node secret that waits until this machine's writes
+	// go on (takeSecret). Used by the goroutine of loop only.
+	laterSecret string
 }
 
 func newMgrClient(url, enroll string) *mgrClient {
@@ -267,12 +270,19 @@ func (c *mgrClient) loop(reg func() *manager.RegisterReq, status func() interfac
 			in["clock_off_ms"] = *off
 		}
 		var invSent []byte
+		refusedSaid := false
 		if c.inv != nil {
+			if s := c.inv.signInRefused(); s != "" {
+				in["sign_in_refused"], refusedSaid = s, true
+			}
 			if mc, b := c.inv.due(time.Now()); mc != nil {
 				in["machine"], invSent = mc, b
 			}
 		}
 		err := c.post("/api/node/poll", in, &out, false)
+		if err == nil && refusedSaid {
+			c.inv.signInSaid()
+		}
 		if err == nil && invSent != nil {
 			c.inv.delivered(invSent)
 			tl().Event(trace.Info, "inventory", "the manager has this machine's inventory as seen now (changed since it was last sent, asked for, or looked at again after a copy refused for its disks)", nil)
@@ -298,14 +308,39 @@ func (c *mgrClient) loop(reg func() *manager.RegisterReq, status func() interfac
 		}
 		b.reset()
 		managerAnswered()
+		c.takeSecret("")
 		for _, cmd := range out.Commands {
 			if cmd.Cmd == manager.CmdRekey {
-				c.rekey(cmd.Secret)
+				c.takeSecret(cmd.Secret)
 				continue
+			}
+			if cmd.Cmd == "uninstall" {
+				// The node file goes: a secret written now could be left
+				// behind. The manager ends the old one (cutoverDone).
+				c.laterSecret = ""
 			}
 			handle(cmd)
 		}
 	}
+}
+
+// takeSecret takes a new node secret now, or, while this machine's writes
+// are paused, as soon as they go on: the node file is on a paused disk, and
+// an agent that waits for that write answers the manager no more. On the
+// lab (2026-12-22) that ended a pause that was to be kept until the source
+// was off the network: after two minutes without the manager the writes went
+// on. "": only one that waits.
+func (c *mgrClient) takeSecret(secret string) {
+	if secret != "" {
+		trace.Secret(secret)
+		c.laterSecret = secret
+	}
+	if c.laterSecret == "" || (c.nodeFile != "" && writesArePaused()) {
+		return
+	}
+	s := c.laterSecret
+	c.laterSecret = ""
+	c.rekey(s)
 }
 
 // rekey takes the new node secret the manager handed this node (after a
@@ -345,6 +380,27 @@ func nodeName(name string) string {
 // ---------------------------------------------------------------------------
 // Managed agent
 
+// keptIdentity: who this machine is to the manager, when the install command
+// is run again on it (an update, a repair, "let me run it once more"). With
+// the command's code alone the manager, which still saw the earlier service
+// seconds ago, took the machine for another one: it was listed a second
+// time, or under an older record of it, and the migration set up for it lost
+// its source (the lab, 2026-12-22). Only for the same manager, which gets
+// back the secret it gave, and the same name: a clone of the machine under a
+// name of its own is another machine. An id the manager does not know, or
+// whose secret it has replaced, is passed over there and the code decides.
+func keptIdentity(nodeFile, mgr, name string) (id, secret string) {
+	ns, err := readNodeState(nodeFile)
+	bare := func(u string) string {
+		u, _, _ = strings.Cut(u, "#")
+		return strings.TrimRight(strings.ToLower(u), "/")
+	}
+	if err != nil || ns.ID == "" || !strings.EqualFold(ns.Name, name) || bare(ns.Manager) != bare(mgr) {
+		return "", ""
+	}
+	return ns.ID, ns.Secret
+}
+
 func managedAgent(a *agentFlags, src *passSource) {
 	enroll := a.enroll
 	var ns *nodeState
@@ -383,6 +439,7 @@ func managedAgent(a *agentFlags, src *passSource) {
 			logf("not run as root / Administrator: hcimig runs in this terminal only and leaves no service (run the command with sudo, or in an elevated PowerShell, to install it)")
 		} else {
 			c.nodeFile = servicePaths().nodeFile
+			c.id, c.secret = keptIdentity(c.nodeFile, a.manager, nodeName(a.name))
 			c.afterEnrol = func() {
 				// Installed only when the service reached the manager
 				// (installreport.go).
@@ -580,6 +637,7 @@ func managedAgent(a *agentFlags, src *passSource) {
 					rep.Paused = rep.Paused && pauseIsKept(cmd.Job)
 					err := c.post("/api/node/report", rep, nil, false)
 					if err == nil {
+						renewIfIdle(c, st) // asked for while this copy ran
 						return
 					}
 					time.Sleep(pause(err, b))
@@ -616,6 +674,25 @@ func managedAgent(a *agentFlags, src *passSource) {
 				restartLater()
 				os.Exit(exitUpdated)
 			}()
+		case manager.CmdHoldLooks:
+			// Another reader of this connection, or the manager, was
+			// refused the sign-in: none of the others tries it too.
+			if c.inv != nil {
+				c.inv.hold()
+			}
+		case manager.CmdRenewSignIn:
+			// A person signed in to the connection again. This reader has
+			// the sign-in it was started with; the one that started it (a
+			// collector, the manager) has the new one and starts it again.
+			// A copy that runs is not ended for it.
+			if a.via == "" && os.Getenv(manager.ReaderEnv) == "" {
+				logf("the connection of this VM was signed in to again in the console; this reader was started by hand and keeps its own sign-in: start it again if that one is no longer valid")
+				return
+			}
+			st.mu.Lock()
+			st.renew = true
+			st.mu.Unlock()
+			renewIfIdle(c, st)
 		case manager.CmdInventoryNow:
 			// The manager makes a job for this machine: look now, and
 			// send what is seen with the next poll, changed or not.
@@ -727,9 +804,27 @@ func managedAgent(a *agentFlags, src *passSource) {
 type agentBusy struct {
 	mu                              sync.Mutex
 	running, uninstalling, updating bool
+	renew                           bool      // start again with the connection's new sign-in once no copy runs
 	ctl                             *passCtl  // the running pass
 	since                           time.Time // when the running pass began
 }
+
+// renewIfIdle ends this reader so that it is started again with its
+// connection's new sign-in, when that was asked for and no copy runs.
+func renewIfIdle(c *mgrClient, st *agentBusy) {
+	st.mu.Lock()
+	go1 := st.renew && !st.running && !st.uninstalling && !st.updating
+	st.mu.Unlock()
+	if !go1 {
+		return
+	}
+	logf("the connection was signed in to again: starting again with the new sign-in")
+	c.flushLogs(5 * time.Second)
+	readerExit(0)
+}
+
+// readerExit is os.Exit (tests keep the process).
+var readerExit = os.Exit
 
 // abortPass carries out the manager's "abort": the running pass of that job
 // ends (connection closed, source released as at a normal end) and is

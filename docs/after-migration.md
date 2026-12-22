@@ -1097,22 +1097,26 @@ caught); the time source (`w32tm /query /status`); DNS registration.
 ### 13.3 SQL Server and Exchange
 
 The new VM holds the databases as they were at the moment the final copy read them: for a source
-read through its platform, one moment for all disks; with an agent in Windows, each NTFS volume from
-its shadow copy. The server repairs that at its first start as after a power cut. What it committed
+read through its platform, one moment for all disks; with an agent in Windows, one set of shadow
+copies of all volumes, taken at one moment with the applications' writers (when Windows cannot make
+the set, each volume has its own moment, seconds apart, and the record warns). The server repairs that at its first start as after a power cut. What it committed
 after that moment is on the source only.
 
 For a copy of databases that were closed properly:
 
-- stop the services on the source before you confirm the cutover. The pre-check and the dialog name
-  them, in the order to stop them: the SQL Server Agent before the engine (`SQLSERVERAGENT`,
+- on a Windows machine with the agent, name the services in the cutover dialog under "Services to stop
+  before the final copy" (job setting `stop_services`): hcimig stops them right before the final copy
+  and starts them again if the cutover does not happen. None are named by default;
+- or stop the services on the source yourself before you confirm the cutover. The pre-check and the
+  dialog name them, in the order to stop them: the SQL Server Agent before the engine (`SQLSERVERAGENT`,
   `MSSQLSERVER`; for a named instance `SQLAgent$<name>`, `MSSQL$<name>`), the Exchange transport
-  services before the store (`MSExchangeFrontEndTransport`, `MSExchangeTransport`, `MSExchangeIS`).
-  hcimig names them and does not stop them;
+  services before the store (`MSExchangeFrontEndTransport`, `MSExchangeTransport`, `MSExchangeIS`);
 - or, for a VM on VMware, Hyper-V or SCP, choose "Shut it down": Windows is shut down before the
   final copy, which closes the databases.
 
-A SQL Server whose data and log files are on different volumes, read by an agent: stop the services.
-The volumes' shadow copies are not promised to be of the same instant.
+A SQL Server whose data and log files are on different volumes, read by an agent: when the record warns
+that the volumes were read from separate shadow copies, their moments differ. Stop the services, by one
+of the two ways above, and copy again before you use the databases.
 
 After the first start: read the SQL Server error log (recovery of each database completed), run
 `DBCC CHECKDB` when time allows; on Exchange `Get-MailboxDatabase -Status`. Availability groups

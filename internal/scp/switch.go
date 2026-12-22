@@ -34,6 +34,10 @@ type SwitchOptions struct {
 	// KeepIDE leaves the disks on IDE (no use_virtio, no use_vblk), for a
 	// guest without VirtIO drivers.
 	KeepIDE bool
+	// Display: the display adapter ("" = as it is, but Cirrus on UEFI);
+	// DisplaySet: a person chose it, so it also replaces one set in SCP.
+	Display    string
+	DisplaySet bool
 }
 
 // SwitchToDisk makes a stopped VM made through SCP boot from its own disk,
@@ -266,6 +270,13 @@ func switchBody(raw map[string]json.RawMessage, opt SwitchOptions) (map[string]i
 		json.Unmarshal(was["graphic_type"], &g)
 		if strings.EqualFold(g, displayCirrus) {
 			adv["graphic_type"] = displayStd
+		}
+	}
+	if opt.Display != "" {
+		var g string
+		json.Unmarshal(was["graphic_type"], &g)
+		if opt.DisplaySet || g == "" || strings.EqualFold(g, displayCirrus) || strings.EqualFold(g, displayStd) {
+			adv["graphic_type"] = opt.Display
 		}
 	}
 	if opt.KeepIDE {

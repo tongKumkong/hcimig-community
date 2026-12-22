@@ -269,7 +269,8 @@ The manager also runs as a program on Linux, macOS or Windows:
 | Machines at other sites → manager | one public TCP port of your choice (for example 443) |
 | Manager → Sangfor HCI / SCP, vCenter / ESXi | TCP 443 |
 | Manager or collector → ESXi host, for a running VM on ESXi 7 and later | TCP 902 |
-| Manager → Prism Element; the reader → the cluster's Data Services IP | TCP 9440; TCP 3260 (without it, disks are read through Prism, more slowly) |
+| Manager → Prism Element | TCP 9440 |
+| The reader (manager or collector) → a Nutanix cluster's Data Services IP, which hands it on to a controller VM | TCP 3260 to the Data Services IP and TCP 3205 to every controller VM (without both, disks are read through Prism, more slowly) |
 | Manager → a Sangfor cluster node, when a running Sangfor VM is the source | the disk port SCP names for each copy |
 
 For VMware, the manager signs in to vCenter or ESXi itself (to list the VMs and to place a collector),

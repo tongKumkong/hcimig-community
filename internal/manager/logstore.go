@@ -317,6 +317,12 @@ func (s *logStore) usage() (total int64, files []logFile) {
 		if err != nil || fi.IsDir() {
 			continue
 		}
+		if strings.HasPrefix(de.Name(), auditFileName) {
+			// The audit record is not a log to be tidied away: who did what
+			// is kept for its own ten files (audit.go), whatever the
+			// machines' logs need. Neither counted here nor deleted.
+			continue
+		}
 		lf := logFile{path: filepath.Join(s.dir, de.Name()), size: fi.Size(), mod: fi.ModTime()}
 		if n := de.Name(); strings.HasPrefix(n, "job-") {
 			if i := strings.Index(n, ".jsonl"); i > 4 {
@@ -332,7 +338,7 @@ func (s *logStore) usage() (total int64, files []logFile) {
 // enforce deletes logs until the total is under the cap: whole logs of
 // finished or removed jobs first (least recently written first), then
 // rotated manager and node segments, oldest first. Live jobs are never
-// touched.
+// touched, nor is the audit record (usage).
 func (s *logStore) enforce() {
 	total, files := s.usage()
 	if total <= s.cap {

@@ -166,6 +166,12 @@ type BootOptions struct {
 	// Disconnect: every network card of the VM is disconnected at this
 	// switch (a test copy of a new VM, started beside the running source).
 	Disconnect bool
+	// Display: the display adapter the migrated system gets at this switch
+	// (cirrus, std, qxl, vmware), and DisplaySet: a person chose it. "" =
+	// as the driver decides. An adapter that is none of those hcimig gives
+	// a VM was chosen on the platform and is changed only by DisplaySet.
+	Display    string
+	DisplaySet bool
 	// NICModel: the model every network card gets at this switch, while
 	// the VM is powered off: "virtio" when the guest adaptation proved the
 	// system carries the VirtIO network driver, else "e1000"; the job's
@@ -454,6 +460,46 @@ func CutoverNICModel(jobSetting string, virtioNet bool, own string) (model, why 
 		return own, "own-driver"
 	}
 	return FallbackNICModel, "no-driver"
+}
+
+// The display adapters of the platform, in its own words.
+const (
+	DisplayCirrus = "cirrus"
+	DisplayStd    = "std"
+	DisplayQXL    = "qxl"
+	DisplayVMware = "vmware"
+)
+
+// Displays: what a machine's setting "display" may name.
+var Displays = []string{DisplayCirrus, DisplayStd, DisplayQXL, DisplayVMware}
+
+// CutoverDisplay is the display adapter the migrated system gets at the
+// switch to its own disk, and why: the machine's setting ("job"); Standard
+// VGA for a system that does well with it ("driver": found names those
+// adapters, from the guest adaptation: a Linux whose kernels that start have
+// the driver, Windows 8 and Server 2012 or later); else "" (the driver's
+// rule: Cirrus for BIOS, Standard VGA for UEFI), as for older systems.
+//
+// Having a driver is not enough for the other two (HCI 6.12, 2026-12-22):
+// "VMware compatible" is there for vmwgfx, which on Ubuntu 26.04 turns the
+// working screen off and then fails ("unsupported hypervisor"), so that the
+// system has none; and the platform's QXL is 1b36:0101, which Linux' qxl
+// driver does not take, so that the screen stays at the firmware's 640x480.
+// They are given only when a person chooses them. A UEFI VM never gets
+// Cirrus: the platform's firmware then leaves its system no memory below 1 MB.
+func CutoverDisplay(setting string, uefi bool, found string) (display, why string) {
+	if setting != "" {
+		if uefi && setting == DisplayCirrus {
+			return DisplayStd, "uefi"
+		}
+		return setting, "job"
+	}
+	for _, f := range strings.Split(found, ",") {
+		if f == DisplayStd {
+			return DisplayStd, "driver"
+		}
+	}
+	return "", ""
 }
 
 // ---------------------------------------------------------------------------

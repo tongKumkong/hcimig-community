@@ -205,6 +205,11 @@ func (m *Manager) act(r *http.Request, req ActReq) (*ActResult, int, error) {
 			if action == "settings" {
 				arg = settingsBy(arg, whoOf(r))
 			}
+			if action == "cutover-at" && arg != "" && arg != "off" {
+				if err = m.plannedWithItsGroup(row.ID); err != nil {
+					break
+				}
+			}
 			err = m.Action(row.ID, action, arg)
 		default:
 			err = m.Action(row.ID, action, string(req.Arg))

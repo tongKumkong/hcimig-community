@@ -615,6 +615,12 @@ func (m *Manager) hState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	if a := acctOf(r); a != nil && a.Role != RoleAdmin {
+		// Only the shell, held to its scope (allowed, scopedshell.go).
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(append(m.scopedShell(a), '\n'))
+		return
+	}
 	b := m.view(stateOpts{slim: q.Get("slim") == "1", noJobs: q.Get("jobs") == "0", ids: splitIDs(q.Get("ids"))})
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(b)
@@ -959,6 +965,10 @@ func (m *Manager) hNodeDelete(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n := m.Nodes[id]
+	if a := acctOf(r); a != nil && a.Role != RoleAdmin && (n == nil || !m.seesNode(a, n)) {
+		fail(w, 404, errors.New("no such node"))
+		return
+	}
 	if n != nil && r.Method == http.MethodGet {
 		// GET /api/nodes/<id>: one node whole, as /api/state has it (its
 		// machine: system, size, disks, cards), for a page that shows one
@@ -1258,6 +1268,9 @@ func (m *Manager) hPoll(w http.ResponseWriter, r *http.Request) {
 		// Machine: an agent's inventory, sent again when it changed
 		// since the agent enrolled (freshinv.go).
 		Machine *inventory.Machine `json:"machine"`
+		// SignInRefused: the platform's words, when a reader's look was
+		// refused the sign-in it was started with (signin.go).
+		SignInRefused string `json:"sign_in_refused"`
 	}
 	json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in)
 	if in.ClockOffMS != nil {
@@ -1265,6 +1278,9 @@ func (m *Manager) hPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.Machine != nil {
 		m.noteMachine(id, secret, in.Machine)
+	}
+	if in.SignInRefused != "" {
+		m.noteReaderRefused(id, secret, in.SignInRefused)
 	}
 	cmds, err := m.pollCtx(r.Context(), id, secret, in.Status, PollWait)
 	if err != nil && r.Context().Err() != nil {

@@ -253,7 +253,8 @@ manager รันเป็นโปรแกรมบน Linux, macOS หรื�
 | เครื่องที่ site อื่น → manager | TCP port สาธารณะหนึ่ง port ที่เลือกเอง (เช่น 443) |
 | manager → Sangfor HCI / SCP, vCenter / ESXi | TCP 443 |
 | manager หรือ collector → ESXi host สำหรับ VM ที่เปิดอยู่บน ESXi 7 ขึ้นไป | TCP 902 |
-| manager → Prism Element; ตัวอ่าน → Data Services IP ของ cluster | TCP 9440; TCP 3260 (ถ้าไม่มี จะอ่าน disk ผ่าน Prism ซึ่งช้ากว่า) |
+| manager → Prism Element | TCP 9440 |
+| ตัวอ่าน (manager หรือ collector) → Data Services IP ของ Nutanix cluster ซึ่งส่งต่อไปยัง controller VM | TCP 3260 ไปที่ Data Services IP และ TCP 3205 ไปที่ controller VM ทุกตัว (ถ้าขาดอันใดอันหนึ่ง จะอ่าน disk ผ่าน Prism ซึ่งช้ากว่า) |
 | manager → node ของ Sangfor cluster เมื่อต้นทางเป็น VM บน Sangfor ที่เปิดอยู่ | port ของ disk ที่ SCP แจ้งในแต่ละการคัดลอก |
 
 สำหรับ VMware ตัว manager เป็นผู้ sign in เข้า vCenter หรือ ESXi เอง (เพื่อดูรายการ VM และวาง collector)

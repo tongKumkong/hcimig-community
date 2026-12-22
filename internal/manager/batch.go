@@ -51,6 +51,9 @@ type BatchSelect struct {
 	Folder     string `json:"folder,omitempty"`
 	Q          string `json:"q,omitempty"`
 	Power      string `json:"power,omitempty"`
+	// All: every VM of the connection, said in so many words. A scope that
+	// names nothing is refused: it is a mistake more often than a wish.
+	All bool `json:"all,omitempty"`
 }
 
 // BatchReq is the body of POST /api/jobs/batch.
@@ -268,7 +271,7 @@ func (m *Manager) startBatch(req BatchReq) (*Batch, bool, error) {
 	}
 	for _, s := range sels {
 		if s == (BatchSelect{}) {
-			return nil, false, errors.New("a scope in selects is empty: name a datacenter, cluster, host, folder, q or power")
+			return nil, false, errors.New("a scope in selects is empty: name a datacenter, cluster, host, folder, q or power, or say all")
 		}
 	}
 	setup := BatchSetup{}

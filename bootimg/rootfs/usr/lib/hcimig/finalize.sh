@@ -1613,6 +1613,32 @@ local_nic_id() {
     echo; return
   done
 }
+# display_drivers: which of the display adapters the platform offers every
+# kernel this system starts by default has a driver for (modules.alias, or
+# built in), as "vmware,qxl,std,cirrus" or a part of it; empty when none is
+# found (an old system, whose X has drivers of its own). The platform's QXL
+# is 1b36:0101 (HCI 6.12), which Linux' qxl driver does not name.
+display_drivers() {
+  local k name id mod d all out="" n
+  all=$(boot_kernels)
+  [ -n "$all" ] || return 0
+  while read -r name id mod; do
+    n=1
+    for k in $all; do
+      d="$R/lib/modules/$k"
+      grep -qsiE "^alias pci:v0000$id" "$d/modules.alias" && continue
+      grep -qsE "/($mod)\.ko" "$d/modules.builtin" && continue
+      n=0; break
+    done
+    [ "$n" = 1 ] && out="$out,$name"
+  done <<'DISPLAYS'
+vmware 15ADd00000405 vmwgfx
+qxl 1B36d00000101 qxl
+std 1234d00001111 bochs|bochs-drm
+cirrus 1013d000000B8 cirrus|cirrus-qemu
+DISPLAYS
+  printf '%s' "${out#,}"
+}
 # guest_driver_for VENDOR DEVICE: the driver this system's own kernels name
 # for that PCI network card (modules.pcimap, or modules.alias), or nothing.
 guest_driver_for() {
@@ -2035,6 +2061,7 @@ fix_linux_root() { # device [mount options]
   if [ "$VIRTIO_OK" = 1 ]; then log "RESULT virtio=yes (the guest can start from a VirtIO disk)"; else log "RESULT virtio=no (the disk stays on IDE)"; fi
   check_virtio_net
   if [ "$VIRTIO_NET_OK" = 1 ]; then log "RESULT virtio_net=yes ($VIRTIO_NET_WHY)"; else log "RESULT virtio_net=no ($VIRTIO_NET_WHY; the network cards stay e1000)"; fi
+  log "RESULT display=$(display_drivers) (display adapters the kernel that starts has a driver for)"
   mark nics start
   fix_nics
   nic_linkdelay

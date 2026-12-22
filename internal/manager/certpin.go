@@ -367,7 +367,7 @@ func (m *Manager) hCertificate(w http.ResponseWriter, r *http.Request, c *Connec
 	if from == "" {
 		// Readers a collector started without a pin take this one at
 		// their next start.
-		m.resendAttach(c, "the accepted certificate")
+		m.resendAttach(c, "the accepted certificate", false)
 	}
 	m.save()
 	m.mu.Unlock()

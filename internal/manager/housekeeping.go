@@ -69,6 +69,15 @@ type ArchivedJob struct {
 	DoneAt      time.Time      `json:"done_at"`
 	ArchivedAt  time.Time      `json:"archived_at"`
 	Report      *reportMachine `json:"report,omitempty"`
+	// Account: whose machine it was (scope of an agent source); absent on
+	// one archived by an older build, which only admins are shown.
+	Account string `json:"account,omitempty"`
+}
+
+// asJob: the archived machine as far as the scope of an account and the
+// choice of a report look at it.
+func (a *ArchivedJob) asJob() *Job {
+	return &Job{ID: a.ID, Name: a.Name, Account: a.Account, Origin: a.Origin, Destination: a.Destination, Target: a.Target, Wave: a.Wave}
 }
 
 func (m *Manager) archivePath() string { return filepath.Join(m.cfg.DataDir, "archive.json") }
@@ -119,7 +128,7 @@ func (m *Manager) archiveTick(now time.Time) int {
 		if j.Test != nil {
 			continue // its test VM is still on the platform: the job stays where that is said
 		}
-		a := &ArchivedJob{ID: j.ID, Name: j.Name, SourceRef: j.SourceRef, Origin: j.Origin, Destination: j.Destination, Target: j.Target, Wave: j.Wave,
+		a := &ArchivedJob{ID: j.ID, Account: j.Account, Name: j.Name, SourceRef: j.SourceRef, Origin: j.Origin, Destination: j.Destination, Target: j.Target, Wave: j.Wave,
 			State: j.State, Detail: j.Detail, Created: j.Created, DoneAt: doneAt(j), ArchivedAt: now.UTC()}
 		a.Report = m.reportOf(j) // one job: not a walk over all of them
 		a.Source = a.Report.Source

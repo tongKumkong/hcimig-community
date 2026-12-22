@@ -11,7 +11,7 @@
   function enc(s) { return encodeURIComponent(s); }
   function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
   var NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-  var TONE = { empty: 'neutral', copying: 'info', ready: 'ok', 'cutting-over': 'warn', held: 'bad', done: 'ok', 'partly-done': 'warn', 'went-back': 'warn' };
+  var TONE = { empty: 'neutral', copying: 'info', ready: 'ok', 'cutting-over': 'warn', held: 'bad', done: 'ok', 'partly-done': 'warn', 'went-back': 'warn', stopped: 'bad' };
   var PART_TONE = { 'left-out': 'neutral', waiting: 'neutral', 'copy-before': 'info', 'final-copy': 'info', ready: 'ok', 'source-told': 'ok', starting: 'warn', started: 'warn', up: 'ok', failed: 'bad', 'given-up': 'neutral', 'went-back': 'warn' };
   var MAX_TIER = 20;
 

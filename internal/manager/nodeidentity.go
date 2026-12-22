@@ -201,7 +201,7 @@ func (m *Manager) sameMachineAgain(r *RegisterReq, s *enrolScope) *Node {
 			continue
 		}
 		// One that a migration still waits for first, then the latest seen.
-		if best == nil || (m.Jobs[e.JobID] != nil) && m.Jobs[best.JobID] == nil || (m.Jobs[e.JobID] != nil) == (m.Jobs[best.JobID] != nil) && e.LastSeen.After(best.LastSeen) {
+		if w, b := m.jobOfSource(e.ID) != nil, best != nil && m.jobOfSource(best.ID) != nil; best == nil || w && !b || w == b && e.LastSeen.After(best.LastSeen) {
 			best = e
 		}
 	}

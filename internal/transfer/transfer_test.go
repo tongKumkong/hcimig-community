@@ -165,6 +165,11 @@ func TestFullThenDeltaThenFinal(t *testing.T) {
 		same(t, s0, t0.Name(), size0)
 		same(t, s1, t1.Name(), size1)
 		if compress {
+			// Far less than 64 MiB, and counted all the same: the manager
+			// reads from it that a source it does not hear is there.
+			if w := r.Status().Written; w <= 0 || w > size0+size1 {
+				t.Fatalf("bytes written, as the new VM reports them: %d", w)
+			}
 			// The destination's own account of its time comes back with
 			// each disk: it wrote blocks, so writing took time.
 			for _, d := range res.Disks {

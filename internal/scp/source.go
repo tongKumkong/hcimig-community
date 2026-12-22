@@ -508,7 +508,7 @@ func (c *Client) OpenSource(ctx context.Context, serverID string, o SourceOption
 		s.Disks = append(s.Disks, sd)
 	}
 
-	if !srv.Running() {
+	if srv.Off() {
 		m.Notes = append(m.Notes, "VM is powered off; it was still read from a snapshot, so starting it meanwhile is harmless")
 	}
 	if n := srv.ProtectionNote(); n != "" {

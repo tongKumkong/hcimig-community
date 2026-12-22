@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"hcimig/internal/proto"
@@ -76,7 +77,15 @@ type pauseWatch struct {
 	conn     *proto.Conn // the data connection in use (watched tightly while paused)
 }
 
+// writesPaused counts the pauses of this machine's writes that are in place
+// now, also one kept after its copy (hold.go).
+var writesPaused int32
+
+// writesArePaused: nothing may wait for a write to this machine's disks now.
+func writesArePaused() bool { return atomic.LoadInt32(&writesPaused) > 0 }
+
 func newPauseWatch(release func()) *pauseWatch {
+	atomic.AddInt32(&writesPaused, 1)
 	return &pauseWatch{since: time.Now(), release: release}
 }
 
@@ -97,6 +106,9 @@ func (p *pauseWatch) gone() {
 		return
 	}
 	p.mu.Lock()
+	if !p.released {
+		atomic.AddInt32(&writesPaused, -1)
+	}
 	p.released = true
 	c := p.conn
 	p.mu.Unlock()

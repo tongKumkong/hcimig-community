@@ -69,7 +69,7 @@ type Status struct {
 	Machine   *inventory.Machine `json:"machine,omitempty"`
 	Disk      int                `json:"disk"`
 	Disks     int                `json:"disks"`
-	Written   int64              `json:"written"`
+	Written   int64              `json:"written"` // bytes written, all disks, moves with every block
 	Hashed    int64              `json:"hashed"`
 	Passes    int                `json:"passes"`
 	LastError string             `json:"last_error,omitempty"`
@@ -590,9 +590,15 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 					return
 				}
 				n := atomic.AddInt64(&d.written, ln)
+				// Counted at every block: from this the manager knows that a
+				// source it does not hear is still there, also when its disk
+				// gives only a few MiB a minute.
+				r.mu.Lock()
+				r.status.Written += ln
 				if n%(64<<20) < ln {
-					r.setStatus(func(s *Status) { s.Written += 64 << 20 })
+					r.status.Updated = time.Now()
 				}
+				r.mu.Unlock()
 			}(p)
 
 		case proto.FrameJSON:

@@ -918,6 +918,42 @@ func handOverHarmless(j *Job) bool {
 	return true
 }
 
+// handOverOpen: cut over, but the hand-over to SCP failed: the new VM is on
+// its own disk and not started, and a person decides what is next.
+func handOverOpen(j *Job) bool {
+	return j.State == "done" && j.SCP != nil && j.SCP.State == "failed" && j.SCP.Pending
+}
+
+// handOverSrc: what the source is while a failed hand-over waits, and what
+// can be chosen. One that was shut down or taken off the network before the
+// final copy stays so (the final copy is what the new VM starts from), and
+// then nothing of the machine runs: that is said, not "was not touched"
+// (2026-12-22).
+func handOverSrc(j *Job) string {
+	const either = "hand over again, or start it under the admin project (Start outside the tenant)"
+	const giveUp = "hand over again, start it under the admin project (Start outside the tenant), or give the cutover up, which brings the source back"
+	switch {
+	case j.SrcOffFirst:
+		return "THE SOURCE IS OFF: it was shut down before the final copy, so nothing of this machine runs now: " + giveUp
+	case j.SrcNetOffFirst:
+		return "THE SOURCE IS OFF THE NETWORK: its network cards were disconnected before the final copy, so nobody reaches this machine now: " + giveUp
+	}
+	return "the source was not touched: " + either
+}
+
+// handOverGiveUp ends a cutover whose hand-over failed without starting the
+// new VM: the source comes back as it was (srcBackOnTick, now that the
+// machine is no longer cut over), and the new VM is restarted from the
+// hcimig image for the next copy. m.mu held.
+func (m *Manager) handOverGiveUp(j *Job, why, step string, f trace.F) {
+	j.SCP.Pending = false
+	j.State, j.FailedStep = "failed", "scp.place"
+	heldGivenUp(j)
+	j.Detail = why + " after its hand-over to SCP had failed: the new VM was not started. " + m.heldSourceBack(j, "Nothing was done to the source") + ". " + givenUpVM
+	j.logStep(trace.Info, "cutover.held", trace.PhSkip, j.Detail, f)
+	m.givenUpReimage(j, why, step, f)
+}
+
 // handOverFailed: the cutover stays done; what is missing is said, and the
 // rest of the cutover waits for "Hand over again". m.mu held.
 func (m *Manager) handOverFailed(j *Job, err error) {
@@ -928,7 +964,7 @@ func (m *Manager) handOverFailed(j *Job, err error) {
 	}
 	j.State = "done"
 	j.SCP.Pending = true
-	j.Detail = fmt.Sprintf("cut over; not yet in %s: %s. The new VM is ready but not started, and the source was not touched: hand over again, or start it under the admin project (Start outside the tenant)", where, poolNamed(t, err.Error()))
+	j.Detail = fmt.Sprintf("cut over; not yet in %s: %s. The new VM is ready but not started, and %s", where, poolNamed(t, err.Error()), handOverSrc(j))
 	j.logStep(trace.Warn, "scp.place", trace.PhFail, j.Detail, trace.F{"error": err.Error()})
 	m.save()
 }
@@ -1078,7 +1114,7 @@ func scpRestarted(j *Job) bool {
 		where = "its SCP group and networks"
 	}
 	j.State = "done"
-	j.Detail = fmt.Sprintf("cut over; not yet in %s: the manager restarted during the hand-over. The new VM is ready but not started, and the source was not touched: hand over again, or start it under the admin project (Start outside the tenant)", where)
+	j.Detail = fmt.Sprintf("cut over; not yet in %s: the manager restarted during the hand-over. The new VM is ready but not started, and %s", where, handOverSrc(j))
 	j.logf("%s", j.Detail)
 	return true
 }

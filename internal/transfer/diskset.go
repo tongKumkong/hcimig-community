@@ -29,6 +29,20 @@ func DiskRefs(disks []inventory.Disk) []DiskRef {
 // source's disks are no longer the ones the earlier copies read.
 const DiskSetChanged = "the source's disks are not the ones the earlier copies read"
 
+// DisksNamed: every disk of the set has a name. A set kept from a reader
+// that did not name its disks yet (an older collector or host agent, its
+// first good copy after the manager was updated) has none, and can only be
+// held to its number: an empty name matches no disk, and every later copy
+// was refused for good ("gone: , ; new: Hard disk 1").
+func DisksNamed(set []DiskRef) bool {
+	for _, d := range set {
+		if d.Name == "" {
+			return false
+		}
+	}
+	return len(set) > 0
+}
+
 // CheckDiskSet refuses a pass whose disks are not the set the earlier good
 // passes of this migration read (expect; nil: nothing is known, nothing is
 // checked). Disks reach their place on the new VM by their position in the
@@ -52,6 +66,7 @@ func CheckDiskSet(expect []DiskRef, now []inventory.Disk, names bool) error {
 	if len(expect) == 0 {
 		return nil
 	}
+	names = names && DisksNamed(expect)
 	list := func(l []DiskRef) string {
 		var s []string
 		for _, d := range l {

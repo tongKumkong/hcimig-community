@@ -2093,7 +2093,7 @@
         if ('limit_mbps' in ch && !(ch.limit_mbps >= 0 && ch.limit_mbps <= 100000 && Math.floor(ch.limit_mbps) === ch.limit_mbps)) throw fail('limit_mbps: a whole number of Mbit/s, 0 for no limit');
         if ('keep_mac' in ch && !!ch.keep_mac !== !!j.keep_mac && j.vm && this.isManual(j)) throw fail('keep_mac: the new VM was made by hand with its cards: set their MAC addresses on the platform');
         Object.keys(ch).forEach(function (k) {
-          if (['limit_mbps', 'path', 'freeze', 'start_destination', 'keep_agent', 'keep_mac', 'virtio', 'cpus', 'memory_mb', 'nutanix_pd', 'pause_hold', 'stop_services', 'shadow_set', 'tpm'].indexOf(k) < 0) throw fail('settings: "' + k + '" cannot be changed here');
+          if (['limit_mbps', 'path', 'freeze', 'start_destination', 'keep_agent', 'keep_mac', 'virtio', 'cpus', 'memory_mb', 'nutanix_pd', 'pause_hold', 'stop_services', 'shadow_set', 'tpm', 'display'].indexOf(k) < 0) throw fail('settings: "' + k + '" cannot be changed here');
         });
         if ('virtio' in ch) { j.params = j.params || {}; if (ch.virtio) delete j.params.virtio; else j.params.virtio = 'off'; delete ch.virtio; }
         // A Linux agent only: the pause kept until the source is off the network (job param).
@@ -2125,6 +2125,11 @@
           j.params = Object.assign({}, j.params); if (ch.nutanix_pd !== 'auto') j.params.nutanix_pd = ch.nutanix_pd; else delete j.params.nutanix_pd; delete ch.nutanix_pd;
         }
         // The new VM's TPM 2.0: until it is made (job param).
+        if ('display' in ch) {
+          if (['auto', 'cirrus', 'std', 'qxl', 'vmware'].indexOf(ch.display) < 0) throw fail('display: auto, cirrus, std, qxl or vmware');
+          j.params = Object.assign({}, j.params); if (ch.display === 'auto') delete j.params.display; else j.params.display = ch.display;
+          delete ch.display;
+        }
         if ('tpm' in ch) {
           if (['source', 'on', 'off'].indexOf(ch.tpm) < 0) throw fail('tpm: source, on or off');
           if (ch.tpm !== ((j.params || {}).tpm || 'source')) {

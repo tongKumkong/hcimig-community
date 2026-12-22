@@ -130,3 +130,27 @@ func TestOtherFailuresStillRestart(t *testing.T) {
 		t.Fatalf("not a refusal: %+v", v)
 	}
 }
+
+// The account was locked and an admin unlocked it: a person signs in again
+// with the same password. The hold ends at once, for all readers.
+func TestSignedInAgainWithTheSamePassword(t *testing.T) {
+	fs := &fakeStarter{last: refusedLine}
+	s, _, _ := newSup(t, fs)
+	s.RefusedHold = time.Hour
+	vms := []string{"vm-1", "vm-2", "vm-3"}
+	for _, vm := range vms {
+		s.Attach(Attach{Connection: "vc", URL: "https://vc", User: "svc", Password: pw, VM: vm})
+	}
+	defer s.Detach("", "")
+	waitFor(t, "the refusal", func() bool { return s.Status().VMs[0].SignInRefused && s.Status().VMs[2].SignInRefused })
+	fs.setLast("")
+	for i, vm := range vms {
+		s.Attach(Attach{Connection: "vc", URL: "https://vc", User: "svc", Password: pw, VM: vm, SignedIn: i == 0})
+	}
+	for _, v := range s.Status().VMs {
+		if v.SignInRefused && !v.Running {
+			t.Fatalf("%s still says refused right after the new sign-in", v.VM)
+		}
+	}
+	waitFor(t, "all three reading again", func() bool { return s.Running() == 3 })
+}

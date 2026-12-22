@@ -70,7 +70,21 @@ func TestWriteStateFollowsTheKernelsCounters(t *testing.T) {
 	if b := writeState(sys, inventory.Disk{Name: "sdz", Size: 1 << 30}); b != "" {
 		t.Fatalf("a disk without counters gave a token: %q", b)
 	}
+	// A disk whose writes the kernel was told not to count: its counters
+	// never move, so they prove nothing (2026-12-22: such a disk was called
+	// unchanged at every copy, also the last one).
 	stat("sda", idle)
+	if err := os.MkdirAll(filepath.Join(sys, "sda", "queue"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for on, want := range map[string]bool{"0\n": false, "1\n": true} {
+		if err := os.WriteFile(filepath.Join(sys, "sda", "queue", "iostats"), []byte(on), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if b := writeState(sys, d); (b != "") != want {
+			t.Fatalf("iostats %q: token %q", on, b)
+		}
+	}
 	if b := writeState(sys, inventory.Disk{Name: "sda"}); b != "" {
 		t.Fatalf("a disk without a size gave a token: %q", b)
 	}

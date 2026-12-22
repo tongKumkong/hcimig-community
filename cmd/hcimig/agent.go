@@ -1044,8 +1044,8 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 }
 
 // progressWithEarlier: the live figures of an attempt after a reconnect go
-// on from what the attempts before it sent on that disk, instead of
-// starting at zero again (lab, 2026-12-07). earlier is copied: the caller
+// on from what the attempts before it sent, on that disk and the ones
+// before it, instead of starting at zero again (lab, 2026-12-07). earlier is copied: the caller
 // changes it between attempts.
 func progressWithEarlier(report func(transfer.Progress), earlier map[int]transfer.DiskStats) func(transfer.Progress) {
 	if report == nil || len(earlier) == 0 {
@@ -1056,9 +1056,11 @@ func progressWithEarlier(report func(transfer.Progress), earlier map[int]transfe
 		was[k] = v
 	}
 	return func(p transfer.Progress) {
-		if e, ok := was[p.Disk]; ok {
-			p.SentBytes += e.SentBytes
-			p.WireBytes += e.WireBytes
+		for d, e := range was {
+			if d <= p.Disk {
+				p.SentBytes += e.SentBytes
+				p.WireBytes += e.WireBytes
+			}
 		}
 		report(p)
 	}

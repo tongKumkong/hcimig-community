@@ -478,6 +478,10 @@
     // HCI destination's from its HCI (by name), an SCP destination's from
     // its pool through SCP (by id). null while not known.
     A.dsChoices = A.dsChoices || {};
+    // An account that is not an admin is told no settings of a destination,
+    // nor what its platform offers: its new VMs are made as the destination
+    // (or a mapping rule) says.
+    function asSet(d) { return !!d && !d.params; }
     function dsChoices(d) {
       var p = d.params || {}, x = A.dsChoices[d.name];
       if (x && (x.loading || Date.now() - x.at < 60000)) return x;
@@ -501,6 +505,7 @@
     function datastorePart(f, o, dests, changed) {
       var d = dests.filter(function (x) { return x.name === f.destination; })[0];
       if (!d || (d.driver !== 'hci' && d.driver !== 'scp')) return null;
+      if (asSet(d) && !o.made) return el('p', { class: 'quiet-line small', 'data-as-set': d.name }, icon('info'), ' ', t('tg.asSet'));
       var p = d.params || {};
       // The new VM exists: its datastore is a fact, not a choice (a
       // changed setting would move nothing).
@@ -521,7 +526,7 @@
     // networks are a fact (o.made).
     function hciNetsPart(f, o, dests, changed) {
       var d = dests.filter(function (x) { return x.name === f.destination; })[0];
-      if (!d || d.driver !== 'hci') return null;
+      if (!d || d.driver !== 'hci' || asSet(d) && !o.made) return null;
       var p = d.params || {}, now = p.network_name || p.network || '—';
       if (o.made) {
         var mn = (o.made.networks || []).filter(Boolean);
@@ -566,7 +571,7 @@
     function targetPart(f, o) {
       o = o || {};
       var box = el('div', { class: 'target-part', 'data-target-part': o.key || '1' });
-      var pools = readyPools(), dests = (o.dests || ((A.S && A.S.destinations) || []).filter(function (d) { return d.driver !== 'manual'; }));
+      var pools = readyPools(), dests = (o.dests || ((A.S && A.S.destinations) || []).filter(function (d) { return d.driver !== 'manual' && !d.seen_only; }));
       var changed = function () { draw(); if (o.onChange) o.onChange(); };
       var draw = function () {
         clear(box);
@@ -898,6 +903,13 @@
         }, function (e) { K.failToast(e, 'err.action'); });
       });
     }
+    // giveUp: the cutover ends without the new VM, and the source, shut down
+    // or taken off the network for it, is brought back.
+    function giveUp(j) {
+      return U.dialog({ title: t('ho.giveUpTitle'), intro: t('ho.giveUpIntro'), icon: 'alert', confirm: t('ho.giveUpDo') }).then(function (ok) {
+        if (ok) return K.api('/api/jobs/' + enc(j.id) + '/stop', { method: 'POST' }).then(function () { U.toast(t('ho.giveUpDone'), 'ok'); return K.load(); }, function (e) { K.failToast(e, 'err.action'); });
+      });
+    }
     // scpTodo: what to do about a refusal in SCP's or the manager's own
     // words, for the ones hcimig knows (docs/operations.md 7.4). known:
     // '' instead of the general advice when it is none of them.
@@ -936,7 +948,9 @@
           el('div', { class: 'row' }, button(t('ho.again'), { variant: 'primary', icon: 'refresh', key: 'handover-' + j.id, onClick: function () { return handOver(j); } }),
           // Start outside the tenant (round 5): the VM starts on HCI outside its tenant;
           // offered while the machine waits for the hand-over (scp.pending).
-          x.pending && (!K.canAct || K.canAct()) ? button(t('ho.anyway'), { variant: 'secondary', icon: 'play', key: 'handover-anyway-' + j.id, onClick: function () { return startAnyway(j); } }) : null)));
+          x.pending && (!K.canAct || K.canAct()) ? button(t('ho.anyway'), { variant: 'secondary', icon: 'play', key: 'handover-anyway-' + j.id, onClick: function () { return startAnyway(j); } }) : null,
+          // Its source is off for this cutover: the third way, back to it.
+          x.pending && (j.source_off_first || j.source_net_off_first) && (!K.canAct || K.canAct()) ? button(t('ho.giveUp'), { variant: 'quiet', key: 'handover-giveup-' + j.id, onClick: function () { return giveUp(j); } }) : null)));
       } else if (x && (x.state === 'running')) out.appendChild(el('p', { class: 'small', 'data-handover': 'running' }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), ' ', t('ho.running')));
       else if (x && x.state === 'done') out.appendChild(el('p', { class: 'small ok-text', 'data-handover': 'done' }, icon('check'), ' ', t('ho.done', { tenant: tg.tenant_name || t('tg.noTenant'), s: x.seconds || 0 }), ' ', t(x.started ? 'ho.started' : 'ho.notStarted')));
       else if (x && x.state === 'waiting') out.appendChild(el('p', { class: 'small muted', 'data-handover': 'waiting' }, t('ho.waiting')));

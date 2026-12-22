@@ -23,7 +23,7 @@ func managerMain(args []string) {
 	pubListen := fs.String("public-listen", envOr("HCIMIG_PUBLIC_LISTEN", ""), "also listen here for machines at other sites (e.g. :8444); serves only what remote nodes need (default with --public-address: :8444)")
 	pubAddr := fs.String("public-address", envOr("HCIMIG_PUBLIC_ADDRESS", ""), "host:port remote machines use to reach the public listener (the address and port the firewall forwards, e.g. mgr.example.com:443); switches it on")
 	pubAllow := fs.String("public-allow", envOr("HCIMIG_PUBLIC_ALLOW", ""), "comma-separated addresses or networks allowed on the public listener (default: any)")
-	logCap := fs.Int("log-cap-mb", int(envInt("HCIMIG_LOG_CAP_MB", 500)), "total size of <data>/logs; the oldest logs of finished jobs go first")
+	logCap := fs.Int("log-cap-mb", int(envInt("HCIMIG_LOG_CAP_MB", 500)), "total size of <data>/logs without the audit record; the oldest logs of finished jobs go first")
 	reset := fs.Bool("reset-password", false, "forgot the console password: clear it (on this machine only) and show a new setup code, then exit")
 	fs.Parse(args)
 	if *reset {

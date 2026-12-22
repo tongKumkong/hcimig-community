@@ -70,6 +70,9 @@ func (m *Manager) collectorSignIn(n *Node) {
 		if c == nil || c.Collector == nil || c.Collector.NodeID != n.ID {
 			continue
 		}
+		if now.Sub(c.signedAt) < signInSettle {
+			continue // said of the sign-in before the one a person just gave
+		}
 		if c.Refused != nil {
 			if c.Refused.Via == n.Name {
 				c.Refused.Last = now
@@ -83,12 +86,14 @@ func (m *Manager) collectorSignIn(n *Node) {
 		c.Refused = &SignInRefused{At: now, Last: now, Next: now.Add(signInRetry), N: 1, Text: text, Via: n.Name}
 		m.tr.Event(trace.Error, "connection", fmt.Sprintf("%s refused the sign-in that collector %s uses for its readers. Sign in again on the connection's card; the collector tries the old one at most once in %s, so that the account is not locked out", name, n.Name, signInRetry),
 			trace.F{"connection": name, "collector": n.Name, "error": text})
+		m.holdReaders(c, nil)
 		m.save()
 	}
 	for name := range running {
 		if c := m.Conns[name]; c != nil && c.Refused != nil && c.Refused.Via == n.Name && refused[name] == "" {
 			m.tr.Event(trace.Info, "connection", fmt.Sprintf("%s takes the sign-in of collector %s's readers again", name, n.Name), trace.F{"connection": name, "collector": n.Name})
 			c.Refused = nil
+			m.renewReaders(c, true)
 			m.save()
 		}
 	}
@@ -154,6 +159,7 @@ func (m *Manager) signInNote(c *Connection, err error) {
 		m.tr.Event(trace.Info, "connection", fmt.Sprintf("%s takes the manager's sign-in again (it was refused %d time(s) since %s)", name, c.Refused.N, c.Refused.At.Local().Format("15:04")),
 			trace.F{"connection": name})
 		c.Refused = nil
+		m.renewReaders(c, true)
 		m.save()
 	case refused:
 		text := trace.Redact(err.Error())
@@ -164,6 +170,7 @@ func (m *Manager) signInNote(c *Connection, err error) {
 			c.Refused = &SignInRefused{At: now}
 			m.tr.Event(trace.Error, "connection", fmt.Sprintf("%s refused the sign-in the manager holds: %s. Sign in again on its card; the manager tries the old one at most once in %s", name, text, signInRetry),
 				trace.F{"connection": name, "error": text})
+			m.holdReaders(c, nil)
 		}
 		c.Refused.Last, c.Refused.Next, c.Refused.Text = now, now.Add(signInRetry), text
 		c.Refused.N++
@@ -191,4 +198,99 @@ func (c *Connection) signInHoldText() string {
 // m.mu held.
 func (c *Connection) needsSignIn() bool {
 	return c.Kind != "hyperv" && (c.password == "" || c.Refused != nil)
+}
+
+// ---------------------------------------------------------------------------
+// The readers of a connection and its sign-in
+
+// Orders to a connection's readers about its sign-in, and the environment
+// variable by which a reader the manager started itself knows that it is
+// started again when it ends.
+const (
+	CmdHoldLooks   = "hold-looks"    // refused: no look with this sign-in any more
+	CmdRenewSignIn = "renew-sign-in" // signed in again: end when no copy runs, to be started with the new one
+	ReaderEnv      = "HCIMIG_READER"
+)
+
+// signInSettle: a refusal reported this soon after a person signed in again
+// is one of the sign-in before: a reader or collector that had not got the
+// new one yet.
+const signInSettle = 90 * time.Second
+
+// readersOf: the machines read through this connection. m.mu held.
+func (m *Manager) readersOf(c *Connection) []*Node {
+	var out []*Node
+	for _, n := range m.Nodes {
+		if n.Kind == "agent" && n.Conn == c.Name {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// holdReaders tells the connection's readers, but the one that reported,
+// not to look at their VMs with a sign-in that is refused. m.mu held.
+func (m *Manager) holdReaders(c *Connection, said *Node) {
+	if c.Kind == "hyperv" {
+		return
+	}
+	for _, n := range m.readersOf(c) {
+		if n != said && !n.looksHeld && n.online() {
+			m.enqueue(n, Command{Cmd: CmdHoldLooks})
+		}
+		n.looksHeld = true
+	}
+}
+
+// renewReaders has the connection's readers started again with its new
+// sign-in, each as soon as no copy of it runs. heldOnly: those told to hold
+// (the platform takes the same sign-in again). m.mu held.
+func (m *Manager) renewReaders(c *Connection, heldOnly bool) {
+	if c.Kind == "hyperv" {
+		return
+	}
+	for _, n := range m.readersOf(c) {
+		if (n.looksHeld || !heldOnly) && n.online() {
+			m.enqueue(n, Command{Cmd: CmdRenewSignIn})
+		}
+		n.looksHeld = false
+	}
+	conns.mu.Lock()
+	for _, ch := range conns.children {
+		if ch.conn == c.Name && !ch.done {
+			ch.renew = true // the manager's own: started again when it ends
+		}
+	}
+	conns.mu.Unlock()
+}
+
+// noteReaderRefused: a reader looked at its VM and the platform refused the
+// sign-in it was started with. The connection says so, as for a refusal the
+// manager met itself, and its other readers leave that sign-in alone.
+func (m *Manager) noteReaderRefused(id, secret, words string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := m.Nodes[id]
+	if n == nil || !m.secretOK(n, secret) || n.Kind != "agent" {
+		return
+	}
+	c := m.Conns[n.Conn]
+	if c == nil || c.Kind == "hyperv" {
+		return
+	}
+	n.looksHeld = true
+	now := time.Now().UTC()
+	if now.Sub(c.signedAt) < signInSettle {
+		m.enqueue(n, Command{Cmd: CmdRenewSignIn}) // it still has the one before
+		n.looksHeld = false
+		return
+	}
+	if c.Refused == nil {
+		text := clip(trace.Redact(words), 300)
+		c.Refused = &SignInRefused{At: now, Last: now, Next: now.Add(signInRetry), N: 1, Text: text}
+		m.tr.Event(trace.Error, "connection", fmt.Sprintf("%s refused the sign-in that the reader of %s uses: %s. None of the connection's readers uses it for a look any more. Sign in again on the connection's card; the manager tries the one it holds once in %s", c.Name, n.Name, text, signInRetry),
+			trace.F{"connection": c.Name, "node": n.Name, "error": text})
+		m.save()
+	}
+	m.holdReaders(c, n)
 }

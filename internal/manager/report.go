@@ -573,7 +573,27 @@ func (m *Manager) reportOf(j *Job) *reportMachine {
 	return r
 }
 
+// reportPick: the machines a report is asked for: one, a wave, an
+// application group, or all of them; and for a named account (acct) only
+// those in its scope. What is left out is not built: a machine's record is
+// read from its file for it.
+type reportPick struct {
+	only, wave, group string
+	acct              *Account
+}
+
+// takes: j is in the report, as the machine it is now or was when archived
+// (group: its application group as the report names it). m.mu held.
+func (p reportPick) takes(m *Manager, j *Job, group string) bool {
+	return (p.only == "" || p.only == j.ID) && (p.wave == "" || p.wave == j.Wave) && (p.group == "" || p.group == group) &&
+		(p.acct == nil || p.acct.Role == RoleAdmin || m.seesJob(p.acct, j))
+}
+
 func (m *Manager) reportData(only string) []*reportMachine {
+	return m.reportOfMany(reportPick{only: only})
+}
+
+func (m *Manager) reportOfMany(p reportPick) []*reportMachine {
 	var out []*reportMachine
 	cx := m.rowContext()
 	add := func(j *Job) {
@@ -586,17 +606,19 @@ func (m *Manager) reportData(only string) []*reportMachine {
 		}
 		out = append(out, r)
 	}
-	if only != "" {
-		if j := m.Jobs[only]; j != nil {
+	if p.only != "" {
+		if j := m.Jobs[p.only]; j != nil && p.takes(m, j, j.AppGroup) {
 			add(j)
 		}
 	} else {
 		for _, j := range m.Jobs {
-			add(j)
+			if p.takes(m, j, j.AppGroup) {
+				add(j)
+			}
 		}
 	}
 	for _, a := range m.archive {
-		if a.Report != nil && (only == "" || only == a.ID) {
+		if a.Report != nil && p.takes(m, a.asJob(), a.Report.AppGroup) {
 			// A copy: the report adds what it reads from the stored steps,
 			// and the archive's own record is not written to outside the lock.
 			cp := *a.Report
@@ -1190,30 +1212,13 @@ func (m *Manager) hMigrationReport(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	only := q.Get("job")
+	acct := acctOf(r)
 	m.mu.Lock()
-	if only != "" && m.Jobs[only] == nil {
+	ms := m.reportOfMany(reportPick{only: only, wave: q.Get("wave"), group: q.Get("app_group"), acct: acct})
+	if only != "" && len(ms) == 0 {
 		m.mu.Unlock()
 		fail(w, 404, fmt.Errorf("no such job"))
 		return
-	}
-	ms := m.reportData(only)
-	if wv := q.Get("wave"); wv != "" {
-		var keep []*reportMachine
-		for _, r := range ms {
-			if r.Wave == wv {
-				keep = append(keep, r)
-			}
-		}
-		ms = keep
-	}
-	if ag := q.Get("app_group"); ag != "" {
-		var keep []*reportMachine
-		for _, r := range ms {
-			if r.AppGroup == ag {
-				keep = append(keep, r)
-			}
-		}
-		ms = keep
 	}
 	version := m.cfg.Version
 	opt := reportOptions{Zone: reportZone(q.Get("tz")), Customer: m.Options.ReportCustomer, Logo: m.Options.ReportLogo,
@@ -1226,6 +1231,17 @@ func (m *Manager) hMigrationReport(w http.ResponseWriter, r *http.Request) {
 	}
 	if !opt.Solo {
 		opt.Groups = m.reportGroups(ms)
+		if acct != nil && acct.Role != RoleAdmin {
+			// A group with a machine outside the account's scope: its
+			// holds and decisions name machines the account does not see.
+			var mine []reportGroup
+			for _, g := range opt.Groups {
+				if ag := m.AppGroups[g.Name]; ag != nil && m.groupSees(acct, ag, m.groupJobs(g.Name)) {
+					mine = append(mine, g)
+				}
+			}
+			opt.Groups = mine
+		}
 	}
 	m.mu.Unlock()
 	if c := strings.TrimSpace(q.Get("customer")); c != "" {

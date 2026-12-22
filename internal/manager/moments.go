@@ -201,6 +201,8 @@ func (m *Manager) recordRanOn(j *Job, offAt time.Time, held bool) {
 	how := j.after()
 	r := &RanOn{How: how, DB: ranOnRoles(j, src), Advice: ranOnAdvice(src)}
 	if held {
+		// Off the network with its pause: nothing reports the end of it.
+		j.WritesPaused = nil
 		r.Kept, r.From, r.To = true, *j.FinalMoment, offAt
 		r.Seconds = offAt.Sub(r.From).Seconds()
 		j.RanOn = r

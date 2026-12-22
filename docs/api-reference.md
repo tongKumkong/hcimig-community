@@ -1581,7 +1581,8 @@ commands of [`GET /api/enroll`](#get-apienroll), or through a connection.
 
 ### GET /api/nodes
 
-The nodes, short (no inventory, no status), sorted by name. Admin.
+The nodes, short (no inventory, no status), sorted by name. Admin; an operator with `free=1`: the
+sources in its scope that have no migration yet (its own agents, the VMs of its connections), nothing else.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
@@ -1618,7 +1619,7 @@ row is a [node](#the-node-object).
 ### GET /api/nodes/{id}
 
 One node whole: the list's fields plus its inventory (`machine`), addresses,
-status and install record. Never its secret. Admin.
+status and install record. Never its secret. Admin; an operator for a source in its scope (`404` otherwise).
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
@@ -1882,6 +1883,11 @@ next to the whole `passes` and `log`.
 The shell every page needs: connections, destinations, options, platforms, the manager's facts, and
 of the nodes only the collectors and Hyper-V hosts (without their `status`). No jobs. Its size does not
 grow with the number of machines. Admin. Capability `state.lean`.
+
+A named account (operator, read-only) gets the same call held to its scope, with `scoped: true`: its
+connections; the destinations in its scope and those its machines go to (the latter with
+`seen_only: true`: not to be chosen for a new machine), each with `name`, `driver` and the verdict of
+its last check, never its settings; the platforms and a few options. Capability `state.scoped`.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
@@ -2294,6 +2300,7 @@ for a source, destination, wave and application group in its scope.
 | `shadow_set` | `on` (default), `off` | a Windows agent reads all volumes from one shadow copy set (`on`) or one shadow copy per volume (`off`) |
 | `shutdown_order` | `after` | a VM read without an agent, with `shutdown` or `disconnect`: taken off after the cutover instead of before the final copy |
 | `stop_services` | names | a Windows machine with the agent on its own system only: services stopped right before the final copy (the names `sc query` shows; commas, semicolons or blanks between; at most 20) |
+| `display` | `cirrus`, `std`, `qxl`, `vmware` | the new VM's display adapter after the cutover. Without it: Standard VGA for UEFI, for a Linux whose kernels that start have its driver (`bochs`) and for Windows 8, Server 2012 and later, else Cirrus. A UEFI VM never gets Cirrus |
 | `tpm` | `on`, `off` | the new VM gets a TPM 2.0 (`on`) or none. Without it: a TPM 2.0 when the source has a TPM |
 | `virtio` | `off` | keep the new VM on an IDE disk after the cutover (the same as the action [virtio](#post-apijobsidvirtio)) |
 | `fix_linux`, `fix_windows`, `fix_names`, `fix_uefi`, `fix_rebuild_ramdisk`, `fix_linkdelay`, `fix_disks_online` | `0`, `1` | switches of the adaptation: `0` leaves that part out. `fix_disks_online=0`: a migrated Windows keeps its new-disk policy and data disks may come up offline |
@@ -3400,6 +3407,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 | 400 | the source was removed from hcimig | `hcimig no longer knows this machine's source (it was removed from hcimig): there is nothing it could bring back` |
 | 400 | the source VM is gone from its platform | `the source VM is no longer on its platform: there is nothing to go back to` |
 | 400 | without the name | `going back changes production machines: give the machine's name (web01_20261211-0900) as the argument to confirm` |
+| 400 | a domain controller, with its name alone | the reason; `arg` is then the name, a space and `domain-controller` |
 | 400 | the platform refused the power-off (nothing else was done) | `the new VM could not be powered off: <reason>. Nothing else was done and the source is left as it is. Shut the new VM down on the platform, then choose Go back again` |
 | 400 | the job changed meanwhile | `the machine changed while its new VM was powered off: look at its page` |
 
@@ -3431,6 +3439,7 @@ before anything is changed. Capability `jobs.settings` (`virtio`:
 | `nutanix_pd` | string | `auto`, `existing`, `off` (a Nutanix VM only) |
 | `cpus` | int 1-512 | the size the new VM is made with; until it is made |
 | `memory_mb` | int | from 512; rounded up to a multiple of 512; until the VM is made |
+| `display` | string | `auto`, `cirrus`, `std`, `qxl`, `vmware`: the display adapter after the cutover; until the cutover |
 | `tpm` | string | `source`, `on`, `off`; until the VM is made |
 
 ```sh
@@ -3589,7 +3598,8 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jap
 ### POST /api/jobs/{id}/set-wave
 
 Puts the machine in a wave, moves it to another, or takes it out (`arg`
-empty; a cutover planned while it was in the wave is then cancelled).
+empty). A cutover planned while it was in a wave is cancelled when it leaves that wave, also straight
+into another one; the machine's record says so.
 Admin; operator for a machine in its scope, and only into a wave in its
 scope.
 
@@ -3706,7 +3716,7 @@ Give either `ids` or `filter`, not both.
 | `action` | `arg` | What it does on each machine | The same for one job |
 |---|---|---|---|
 | `start` | none | a machine whose new VM hcimig creates: created in its line, then its first copy; otherwise a copy now (or in its turn) | [POST /api/jobs/{id}/start](#post-apijobsidstart) |
-| `plan-cutover` | an RFC 3339 time (within 60 days), or `off` (or `""`) to drop the plan and clear a "missed" note | the cutover starts by itself then | [POST /api/jobs/{id}/cutover-at](#post-apijobsidcutover-at) |
+| `plan-cutover` | an RFC 3339 time (within 60 days), or `off` (or `""`) to drop the plan and clear a "missed" note | the cutover starts by itself then; a machine of an application group is refused a time here (plan the group, or that machine alone by its own call) | [POST /api/jobs/{id}/cutover-at](#post-apijobsidcutover-at) |
 | `source-after` | `keep`, `disconnect`, `shutdown`, or `""` to take the choice back | what is done to the source at the cutover | [POST /api/jobs/{id}/source-after](#post-apijobsidsource-after) |
 | `pause` | none | stops a copy under way or waiting its turn; nothing starts by itself (schedule, creation, retry, planned cutover) until resumed | [POST /api/jobs/{id}/pause](#post-apijobsidpause) |
 | `resume` | none | ends the pause (so does any start, copy or cutover a person orders) | [POST /api/jobs/{id}/resume](#post-apijobsidresume) |
@@ -3856,7 +3866,7 @@ may use).
 |---|---|---|---|---|
 | `connection` | body | string | | the connection whose VMs are added |
 | `refs` | body | list | | the VMs by the platform's ref (`vm-101`) |
-| `select` | body | object | | one scope of the connection's list: `datacenter`, `cluster`, `host`, `folder` (that folder and below), `q`, `power` (as [GET /api/connections/{name}/vms](#get-apiconnectionsnamevms) filters) |
+| `select` | body | object | | one scope of the connection's list: `datacenter`, `cluster`, `host`, `folder` (that folder and below), `q`, `power` (as [GET /api/connections/{name}/vms](#get-apiconnectionsnamevms) filters), or `all: true` for every VM of the connection; one that names nothing is refused |
 | `selects` | body | list | | several such scopes (at most 500), each VM once |
 | `setup` | body | object | | the set-up of every job: `destination`, `target`, `params`, `path`, `interval_min`, `keep_mac`, `freeze`, `source_after`, `start_destination`, `limit_mbps`, `no_compress`, `auto_start`, as in [POST /api/jobs](#post-apijobs) |
 | `use_mapping` | body | bool | false | the mapping rules decide per VM; then `setup` names no destination or target |
@@ -5936,7 +5946,9 @@ or a carriage return gets a leading `'`.
 ### GET /api/migration-report
 
 The migration report as one HTML page with no outside resource (it opens offline and prints on A4).
-Admin.
+Admin; a named account gets the machines in its scope (an archived one of an agent source
+only when it was archived by a build that kept its account), and an application group's part only when it sees every
+machine of the group.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
@@ -5976,7 +5988,7 @@ the response page by page. `job` with `full=1` or alone gives one machine's repo
 ### GET /api/migration-report?format=csv
 
 One line per machine: the report's figures, then the [hand-off record](#the-hand-off-record)'s
-columns, then `result`. Admin.
+columns, then `result`. Same access as the HTML report.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
@@ -6003,7 +6015,8 @@ listed under [The hand-off record](#the-hand-off-record).
 
 ### GET /api/migration-report?format=csv&rows=cards
 
-One line per network card, for firewall rules, DHCP reservations and IP address management. Admin.
+One line per network card, for firewall rules, DHCP reservations and IP address management. Same access
+as the HTML report.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
@@ -6676,7 +6689,7 @@ never in it. A job goes through these states (`state`):
 | `paused` | bool | a person paused it |
 | `queued_at`, `queued_behind`, `queue_for`, `queue_pos`, `queue_len`, `wait_from` | | a copy waits its turn: since when, behind which machine, for what (a host, a datastore, …), its place |
 | `next_sync` | time | the next scheduled copy; absent when none |
-| `progress` | object | the running copy: `phase`, `disk`, `disks`, `scanned`, `total_done`, `total_size`, `sent_bytes`, `wire_bytes`, `mode`, `secure`, … |
+| `progress` | object | the running copy: `phase`, `disk`, `disks`, `scanned`, `total_done`, `total_size`, `sent_bytes`, `wire_bytes` (these four: all disks), `mode`, `secure`, … |
 | `stopping` | object | a stop was asked: `at`, `pass` |
 | `heard`, `link_trouble`, `cpu_bound`, `moved_at` | | a running copy that stands still (what was last heard), cannot reach the new VM, is held back by the sender's CPU; when it last moved data |
 | `passes` | array of [pass](#the-pass-object) | the last 50 copies |
@@ -7116,7 +7129,7 @@ What `POST`/`PUT /api/waves` answer and `GET /api/waves/{wave}` has as `wave`. I
 | `no_check_hold` | boolean | true: the wave is not held when one of its machines needs a look after its cutover; left out when false |
 | `hold` | object | only while the wave is held: `job` (id), `name` (machine), `why` (300 characters at most), `at`. Set by the manager only; see [The hold of a wave](#the-hold-of-a-wave) |
 | `created` | RFC 3339 time | when it was made |
-| `state` | string | lists only: `planned` (no machine, or none started), `copying`, `ready` (every machine copied, or done), `cutting-over` (one is cutting over, or cut over and not yet handed to its SCP tenant), `done` (all cut over) |
+| `state` | string | lists only: `planned` (no machine, or none started), `copying`, `stopped` (nothing is copying and a machine failed or is paused), `ready` (every machine copied, or done), `cutting-over` (one is cutting over, or cut over and not yet handed to its SCP tenant), `done` (all cut over) |
 | `counts` | object | lists and `GET /api/waves/{wave}`: `machines`, `new`, `copying` (a copy runs, ran, or was started and waits its turn), `ready`, `cutting_over`, `done`, `problems` (failed, or the hand-over to SCP failed), `paused`, `plan_waiting` and `plan_missed` (planned cutovers waiting past their time, and not started; capability `machines.plan`) |
 
 What a machine has from its wave (capability `waves.follow`): its job carries `wave` and
@@ -7140,7 +7153,7 @@ of `GET /api/app-groups` each group also has `state`, `counts` and `cutover`.
 | `plan_wait` | string | why the planned cutover could not start yet (it waits up to an hour) |
 | `plan_missed` | object or null | a planned cutover that was not started: `at` (planned for), `why`, `when` (dropped) |
 | `created` | RFC 3339 time | when it was made |
-| `state` | string | lists and the single answer: `empty`, `copying`, `ready` (every machine has a good copy and none is cut over), `cutting-over`, `held` (its cutover waits for a person), `done`, `partly-done` (some cut over, the others ready), `went-back` (a person went back from the cutover of some of its machines and none copies now) |
+| `state` | string | lists and the single answer: `empty`, `copying`, `ready` (every machine has a good copy and none is cut over), `cutting-over`, `held` (its cutover waits for a person), `done`, `partly-done` (some cut over, the others ready), `stopped` (machines failed and none copies), `went-back` (a person went back from the cutover of some of its machines and none copies now) |
 | `counts` | object | `machines`, `tiers` (the highest tier), `ready` (state `synced`), `copying`, `done`, `problems` (failed), `went_back` (of the problems, machines a person went back from) |
 | `cutover` | object or null | the [group cutover](#the-group-cutover-object) that runs, or the last one |
 
@@ -7178,7 +7191,7 @@ for its group, `group_wait` (`since`, `run`, `switched`, `scp_seconds`: what the
 | `phase` | string | `copies-before`, `final-copies` (tier by tier, the last tier first), `waiting`, `sources-off`, `starting` (tier by tier, tier 1 first), `giving-up`; ended: `done`, `given-up`, `not-started` |
 | `active` | boolean | it runs (not ended) |
 | `tier`, `tiers` | integer | the tier being worked on; the highest tier |
-| `hold` | object or null | while it waits for a person: `at`, `why` (`member-failed`, `too-long`, `source-held`, `start-failed`, `not-up`, `copy-failed`, `copy-stuck`), `job`, `name`, `text`, `choices` (of `retry`, `start-good`, `give-up`) |
+| `hold` | object or null | while it waits for a person: `at`, `why` (`member-failed`, `too-long`, `source-held`, `start-failed`, `went-back`, `not-up`, `copy-failed`, `copy-stuck`), `job`, `name`, `text`, `choices` (of `retry`, `start-good`, `give-up`) |
 | `ended` | time or null | when it ended |
 | `why` | string | why it ended without the cutover |
 | `decisions` | array of string or null | what people chose while it was held, each `<time> <who>: <what>` |
@@ -7432,7 +7445,8 @@ What a non-admin account may call (everything else is `403`):
 | `GET /api/me`, `GET /api/capabilities`, `GET /api/events`, `POST /api/logout`, `POST /api/me/password` | yes | yes |
 | `GET /api/machines`, `/api/summary`, `/api/waves`, `/api/connections`, `/api/plans`, `/api/app-groups[/…]`, `/api/jobs/batch[/…]` (filtered to its scope) | yes | yes |
 | `GET /api/waves/{wave in scope}`, `GET /api/jobs/{id in scope}[/…]`, `GET /api/connections/{name in scope}` and its `/vms`, `/tree` | yes | yes |
-| `GET /api/enroll` (an install code for its own sources) | | yes |
+| `GET /api/state?jobs=0` (the shell, held to its scope), `GET /api/migration-report` (its machines) | yes | yes |
+| `GET /api/enroll` (an install code for its own sources), `GET /api/nodes?free=1`, `GET /api/nodes/{id in scope}` | | yes |
 | `POST /api/jobs`, `POST /api/jobs/batch[/…]`, `POST /api/machines/act`, `GET /api/machines/act/{id}`, `POST /api/mappings/resolve` (the handler checks the scope of what is named) | | yes |
 | `/api/plans[/…]`, `/api/app-groups[/…]` changes | | yes |
 | job actions `POST /api/jobs/{id in scope}/…` except `takeover`; `POST /api/waves/{wave in scope}/{action}` | | yes |
@@ -7995,11 +8009,14 @@ cutover then runs as phases (`phase` of the [group cutover](#the-group-cutover-o
 
 **Held.** When something goes wrong the cutover stops where it is and waits for a person: `hold` says
 `why` (`member-failed`, `copy-failed`, `copy-stuck`, `too-long`, `source-held`, `start-failed`,
-`not-up`), which machine, and the `choices`. `/api/summary` counts it in `app_groups_held`; a
+`went-back`, `not-up`), which machine, and the `choices`. `went-back`: a person took a started machine
+back to its source while the group runs; its new VM is never started again by the group, and the only
+choice is `start-good`. `/api/summary` counts it in `app_groups_held`; a
 notification goes out only through the machines' own rows (a failed machine, one that waits), not for
 the group as such. Every hold is kept in `holds`, every answer in `decisions`.
 
-- `retry`: tries again what failed (a final copy, the start of a new VM) or, for `too-long` and
+- `retry`: tries again what failed (a final copy, the start of a new VM; the start asks what the
+  machine's own start asks first, the before-start hook too) or, for `too-long` and
   `not-up`, waits longer (another `hold_after_minutes`).
 - `start-good`: before any new VM is started, goes on without the machines that are not ready; they
   are left out (`left_out`, member `status: left-out`) and are cut over on their own later. After the

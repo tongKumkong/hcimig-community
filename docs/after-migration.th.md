@@ -949,20 +949,23 @@ domain controller ที่ถูกคัดลอกจึงไม่รู�
 ### 13.3 SQL Server และ Exchange
 
 VM ใหม่มีฐานข้อมูลตามสภาพ ณ ขณะที่การคัดลอกครั้งสุดท้ายอ่าน: ต้นทางที่อ่านผ่านแพลตฟอร์มคือขณะเดียวกันสำหรับทุกดิสก์
-ส่วน agent ใน Windows อ่าน NTFS volume แต่ละตัวจาก shadow copy ของ volume นั้น เซิร์ฟเวอร์จะซ่อมสภาพนี้เองตอนเริ่มครั้งแรก
-เหมือนหลังไฟดับ สิ่งที่ commit หลังขณะนั้นอยู่บนต้นทางเท่านั้น
+ส่วน agent ใน Windows อ่านจาก shadow copy ชุดเดียวของทุก volume ที่สร้างในขณะเดียวกันพร้อม writer ของแอปพลิเคชัน
+(ถ้า Windows สร้างชุดไม่ได้ แต่ละ volume จะเป็นขณะของตัวเอง ห่างกันเป็นวินาที และบันทึกจะเตือน)
+เซิร์ฟเวอร์จะซ่อมสภาพนี้เองตอนเริ่มครั้งแรกเหมือนหลังไฟดับ สิ่งที่ commit หลังขณะนั้นอยู่บนต้นทางเท่านั้น
 
 ถ้าต้องการสำเนาของฐานข้อมูลที่ปิดเรียบร้อย:
 
-- หยุด service บนต้นทางก่อนยืนยัน Cutover การตรวจก่อนเริ่มและหน้าต่าง Cutover บอกชื่อ service ตามลำดับที่ควรหยุด:
+- เครื่อง Windows ที่มี agent: ระบุชื่อ service ในกล่อง cutover ที่ "บริการที่ให้หยุดก่อนคัดลอกรอบสุดท้าย"
+  (การตั้งค่างาน `stop_services`) hcimig จะหยุดให้ก่อนการคัดลอกครั้งสุดท้าย และเริ่มให้ใหม่ถ้า cutover ไม่เกิดขึ้น
+  ค่าเริ่มต้นคือไม่มี service ใดถูกระบุ
+- หรือหยุด service บนต้นทางเองก่อนยืนยัน Cutover การตรวจก่อนเริ่มและหน้าต่าง Cutover บอกชื่อ service ตามลำดับที่ควรหยุด:
   SQL Server Agent ก่อน engine (`SQLSERVERAGENT`, `MSSQLSERVER` สำหรับ named instance คือ `SQLAgent$<ชื่อ>`, `MSSQL$<ชื่อ>`)
   และ transport service ของ Exchange ก่อน store (`MSExchangeFrontEndTransport`, `MSExchangeTransport`, `MSExchangeIS`)
-  hcimig บอกชื่อ แต่ไม่หยุดให้
 - หรือสำหรับ VM บน VMware, Hyper-V หรือ SCP เลือก "ปิดเครื่อง": Windows ถูก shut down ก่อนการคัดลอกครั้งสุดท้าย
   ซึ่งปิดฐานข้อมูลให้เรียบร้อย
 
-SQL Server ที่ data file และ log file อยู่คนละ volume และอ่านด้วย agent: ให้หยุด service
-เพราะ shadow copy ของแต่ละ volume ไม่ได้รับประกันว่าเป็นขณะเดียวกัน
+SQL Server ที่ data file และ log file อยู่คนละ volume และอ่านด้วย agent: ถ้าบันทึกเตือนว่าแต่ละ volume อ่านจาก
+shadow copy แยกกัน แปลว่าเป็นคนละขณะ ให้หยุด service ด้วยวิธีใดวิธีหนึ่งข้างต้น แล้วคัดลอกใหม่ก่อนใช้ฐานข้อมูล
 
 หลังเปิดครั้งแรก: อ่าน error log ของ SQL Server (recovery ของแต่ละฐานข้อมูลเสร็จ) รัน `DBCC CHECKDB` เมื่อมีเวลา
 บน Exchange ใช้ `Get-MailboxDatabase -Status` ส่วน availability group และ database availability group

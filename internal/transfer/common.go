@@ -189,7 +189,7 @@ type Progress struct {
 	Disks      int    `json:"disks"`
 	DiskSize   int64  `json:"disk_size"`
 	Scanned    int64  `json:"scanned"`    // bytes compared so far on this disk
-	SentBytes  int64  `json:"sent_bytes"` // raw bytes sent on this disk
+	SentBytes  int64  `json:"sent_bytes"` // raw bytes sent, all disks so far (as TotalDone)
 	WireBytes  int64  `json:"wire_bytes"`
 	TotalSize  int64  `json:"total_size"` // all disks
 	TotalDone  int64  `json:"total_done"` // bytes compared, all disks

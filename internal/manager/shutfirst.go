@@ -266,8 +266,8 @@ func (m *Manager) srcBackOnTick() {
 		if !j.SrcOffFirst && !j.SrcNetOffFirst || j.State == "cutover" || j.State == "syncing" || j.RetryAt != nil || j.busy != "" || j.Stopping != nil {
 			continue
 		}
-		if cutoverHeld(j) {
-			continue
+		if cutoverHeld(j) || handOverOpen(j) || startUnknown(j) {
+			continue // a person decides; what is known of the source is kept for that
 		}
 		if m.groupKeepsSourceOff(j) {
 			// Its application group's cutover is not decided yet: the

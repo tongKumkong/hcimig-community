@@ -109,6 +109,12 @@ func (m *Manager) diskSetAfterPass(j *Job, res *transfer.SendResult) string {
 			if j.SrcDisks[i].ID == "" && now[i].ID != "" {
 				j.SrcDisks[i].ID = now[i].ID
 			}
+			// The same for the names, from a set kept without them (an
+			// older reader made the first good copy): the disk in this
+			// place, when it is as large as the one kept there.
+			if j.SrcDisks[i].Name == "" && now[i].Name != "" && j.SrcDisks[i].Size == now[i].Size {
+				j.SrcDisks[i].Name = now[i].Name
+			}
 		}
 	}
 	return ""

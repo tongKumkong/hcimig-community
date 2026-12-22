@@ -497,6 +497,10 @@ func (m *Manager) plannedAfterHook(id string, at time.Time) {
 	if !same() {
 		return
 	}
+	if m.planTooLate(j, at, time.Now()) {
+		m.cutoverPlanTick() // waited for its turn too long: not asked, recorded as not started
+		return
+	}
 	err := m.hookGate(j, hookBefore)
 	if j.CutoverPlan == nil || !j.CutoverPlan.Equal(at) {
 		return // planned again, or cancelled, while the hook was asked

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/scp"
 )
 
 // The agent looks at its machine again while it waits, and says so only
@@ -170,5 +171,64 @@ func TestInvWatchAfterADiskSetRefusal(t *testing.T) {
 	at = at.Add(invEvery)
 	if m, _ := w.due(at); m != nil {
 		t.Fatal("an unchanged inventory was sent after the next copy started")
+	}
+}
+
+// A look the platform refuses the sign-in for is the last one: every
+// further look would be one more failure on the account all readers of the
+// connection share. What it said goes to the manager once; a busy reader is
+// not ended for a new sign-in, an idle one is.
+func TestRefusedLookIsTheLastOne(t *testing.T) {
+	takes := 0
+	var fail error
+	w := &invWatch{
+		take: func() (*inventory.Machine, error) { takes++; return &inventory.Machine{Hostname: "db1"}, fail },
+		idle: func() bool { return true },
+	}
+	t0 := time.Unix(1_800_000_000, 0)
+	w.registered(&inventory.Machine{Hostname: "db1"}, t0)
+	// A server that does not answer is no refusal: looked at again.
+	fail = errors.New("connection reset")
+	at := t0.Add(invEvery)
+	w.due(at)
+	if w.signInRefused() != "" || takes != 1 {
+		t.Fatalf("a network fault was taken for a refusal: %q", w.signInRefused())
+	}
+	fail = &scp.SignInRefused{Err: errors.New("SCP refused the sign-in of user \"svc\"")}
+	for i := 1; i <= 288; i++ { // a day of looks
+		w.due(at.Add(time.Duration(i) * invEvery))
+	}
+	if takes != 2 {
+		t.Fatalf("%d sign-ins in a day after the refusal, want the one that was refused", takes-1)
+	}
+	if w.signInRefused() == "" {
+		t.Fatal("the manager is not told")
+	}
+	w.signInSaid()
+	w.now() // even when the manager asks for a look
+	if w.due(at.Add(1000 * invEvery)); takes != 2 || w.signInRefused() != "" {
+		t.Fatalf("looked again (%d) or said again", takes)
+	}
+	// Told by the manager because another reader was refused.
+	other := &invWatch{take: func() (*inventory.Machine, error) { t.Fatal("a held reader looked"); return nil, nil }}
+	other.registered(&inventory.Machine{}, t0)
+	other.hold()
+	other.due(t0.Add(10 * invEvery))
+}
+
+func TestNewSignInWaitsForTheCopy(t *testing.T) {
+	old := readerExit
+	defer func() { readerExit = old }()
+	ended := 0
+	readerExit = func(int) { ended++ }
+	c, st := &mgrClient{}, &agentBusy{running: true}
+	renewIfIdle(c, st)
+	st.renew = true
+	if renewIfIdle(c, st); ended != 0 {
+		t.Fatal("a running copy was ended for a new sign-in")
+	}
+	st.running = false
+	if renewIfIdle(c, st); ended != 1 {
+		t.Fatal("not started again once the copy was over")
 	}
 }
