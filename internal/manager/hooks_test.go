@@ -118,7 +118,9 @@ func TestHookBeforeCutoverGatesTheCutover(t *testing.T) {
 	}
 	m.mu.Lock()
 	if !logHas(j, "set for this machine) agreed: HTTP 204") {
-		t.Fatalf("the record:\n%s", strings.Join(j.Log, "\n"))
+		rec := strings.Join(j.Log, "\n")
+		m.mu.Unlock() // Close, at the end of a failed test, takes it
+		t.Fatalf("the record:\n%s", rec)
 	}
 	// "On no answer: go on", and the hook is silent: the cutover starts,
 	// and the record says on what ground.
@@ -130,7 +132,9 @@ func TestHookBeforeCutoverGatesTheCutover(t *testing.T) {
 	}
 	m.mu.Lock()
 	if !logHas(j, "gave no answer") || !logHas(j, "The cutover goes on, as this hook is set (on no answer: go on)") {
-		t.Fatalf("the record:\n%s", strings.Join(j.Log, "\n"))
+		rec := strings.Join(j.Log, "\n")
+		m.mu.Unlock() // Close, at the end of a failed test, takes it
+		t.Fatalf("the record:\n%s", rec)
 	}
 	// A refusal stops even then.
 	j.State, src.queue = "synced", nil

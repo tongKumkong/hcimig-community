@@ -116,6 +116,11 @@ type passSource struct {
 	// noShadowSet: set before open from the manager's order
 	// (manager.Command.NoShadowSet).
 	noShadowSet bool
+	// resetTracking: set before open from the manager's order
+	// (manager.Command.ResetTracking); trackingReset: what open made of it
+	// (transfer.SendResult.TrackingReset).
+	resetTracking bool
+	trackingReset string
 	// plain: set before open by a pass whose manager asked for the
 	// source's software RAID as plain disks (inventory/plain.go); the
 	// disks named to open are then disks of the reader's plan.
@@ -438,7 +443,7 @@ func vsphereSource(a *agentFlags) *passSource {
 				"cbt": vm.ChangeTracking, "server": c.About().FullName})
 			owner, ownerName, adopt := getReaderOwner()
 			cfg := ps.spaceCfg
-			s, err := c.Open(vm.Ref, vmware.Options{Quiesce: quiesce || a.freeze, EnableCBT: a.vsEnableCBT, IgnoreCBT: a.vsNoCBT || atomic.LoadInt32(&allocDistrust) == 1, SkipUnused: a.vsSkipUnused, Logf: sp.Logf,
+			s, err := c.Open(vm.Ref, vmware.Options{Quiesce: quiesce || a.freeze, EnableCBT: a.vsEnableCBT, IgnoreCBT: a.vsNoCBT || atomic.LoadInt32(&allocDistrust) == 1, SkipUnused: a.vsSkipUnused, Logf: sp.Logf, ResetCBT: ps.resetTracking && !a.vsNoCBT,
 				Owner: owner, OwnerName: ownerName, Adopt: adopt, Space: &cfg, Final: ps.final})
 			if low := asSpaceLow(err); low != nil {
 				// Not a failed snapshot: none was asked for. The step that
@@ -449,6 +454,7 @@ func vsphereSource(a *agentFlags) *passSource {
 			if err != nil {
 				return nil, nil, nil, sp.End(err)
 			}
+			ps.trackingReset = s.TrackingReset()
 			if before := s.SpaceBefore(); len(before) > 0 && s.SnapshotName() != "" {
 				ps.space, ps.spaceBefore = s.Space, before
 				var free []string

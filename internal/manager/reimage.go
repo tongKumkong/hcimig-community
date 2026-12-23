@@ -100,6 +100,8 @@ func (m *Manager) noRecordWhy(j *Job, c *Command) string {
 		return "this source's report of what changed was once proven wrong, so no copy of this machine goes by it"
 	case m.recordTrust(j).Mode == RecordOff:
 		return "the source's record of what changed is switched off for this machine"
+	case c.ResetTracking:
+		return "the source's change tracking is reset before this copy, as ordered: its record starts anew"
 	case c.Rehash:
 		return "the new VM's disks were read again (a verify)"
 	case j.FinalLeftNoRecord && attemptSince(j):

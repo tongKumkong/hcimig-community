@@ -697,7 +697,7 @@ type jobNodeRow struct {
 // case of Action (a test holds the two together).
 var jobActions = []string{"sync", "cutover", "provision", "resume", "start", "stop", "stop-retry", "handover", "start-anyway", "set-wave", "set-app-group",
 	"pause", "takeover", "remove-half-made", "reimage", "test-start", "accept-role", "accept-live", "test-end", "claim-keep", "claim-recreate", "bind",
-	"verify", "cutover-at", "interval", "source-after", "settings", "rename", "virtio", "accept-unreadable", "change-record", "boot", "source-off",
+	"verify", "reset-tracking", "cutover-at", "interval", "source-after", "settings", "rename", "virtio", "accept-unreadable", "change-record", "boot", "source-off",
 	"start-vm", "go-back", "delete"}
 
 func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {

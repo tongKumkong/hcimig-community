@@ -87,6 +87,9 @@ func (m *Manager) shortCutover(n *Node, j *Job) *ShortCutover {
 	if f := forecast(j); f != nil {
 		s.Reads = f.Reads
 		switch {
+		case f.Reads == "all" && j.trackingDead():
+			s.Short = false
+			s.Why = trackingDeadWords(j) + ". " + trackingResetWords
 		case f.Reads == "all" && j.RecordLost != nil:
 			// Not the source's tracking: the new VM lost its own record (the
 			// lab, 2026-12-11, said "VMware changed-block tracking was not

@@ -72,6 +72,13 @@ type fakeVM struct {
 	noSnapPerm       bool
 	noRead           bool
 	changeGen        int
+	// ctkBroken: tracking is on and gives change ids, and every question is
+	// refused with FileFault until it is switched off and on (a site,
+	// 2026-12-23). cbtOff: times it was switched off. changeUUID: the
+	// tracking's id ("": "52 aa").
+	ctkBroken  bool
+	cbtOff     int
+	changeUUID string
 	// noCtk: tracking is switched on but has no files yet (it was enabled
 	// while the VM was off): questions fail until a snapshot is taken.
 	noCtk      bool
@@ -400,7 +407,7 @@ func (f *fakeVC) dispatch(w http.ResponseWriter, req *node) (string, bool) {
 		f.nextID++
 		vm.changeGen++
 		vm.noCtk = false
-		sn := fakeSnap{id: fmt.Sprintf("snapshot-%d", f.nextID), name: req.str("name"), desc: req.str("description"), changeID: fmt.Sprintf("52 aa/%d", vm.changeGen)}
+		sn := fakeSnap{id: fmt.Sprintf("snapshot-%d", f.nextID), name: req.str("name"), desc: req.str("description"), changeID: fmt.Sprintf("%s/%d", vm.ctkID(), vm.changeGen)}
 		vm.snaps = append(vm.snaps, sn)
 		f.created = append(f.created, sn.name)
 		return f.newTask(true, `<result type="VirtualMachineSnapshot" xsi:type="ManagedObjectReference">`+sn.id+`</result>`), false
@@ -424,7 +431,15 @@ func (f *fakeVC) dispatch(w http.ResponseWriter, req *node) (string, bool) {
 		vm := f.vms[req.str("_this")]
 		if req.str("spec", "changeTrackingEnabled") == "true" {
 			vm.cbtAsked++
+			if !vm.cbt && vm.cbtOff > 0 {
+				vm.changeUUID = "52 bb" // tracking started anew
+				vm.ctkBroken = false
+			}
 			vm.cbt = true
+		}
+		if req.str("spec", "changeTrackingEnabled") == "false" {
+			vm.cbtOff++
+			vm.cbt = false
 		}
 		for _, dc := range req.child("spec").children("deviceChange") {
 			d := dc.child("device")
@@ -449,7 +464,7 @@ func (f *fakeVC) dispatch(w http.ResponseWriter, req *node) (string, bool) {
 				capacity = d.capacity
 			}
 		}
-		if !vm.cbt || capacity == 0 || vm.noCtk {
+		if !vm.cbt || capacity == 0 || vm.noCtk || vm.ctkBroken {
 			writeFault(w, "FileFault", "Error caused by file /vmfs/volumes/x/vm-ctk.vmdk", `<file>/vmfs/volumes/x/vm-ctk.vmdk</file>`)
 			return "", true
 		}
@@ -461,6 +476,9 @@ func (f *fakeVC) dispatch(w http.ResponseWriter, req *node) (string, bool) {
 		areas := f.cbtAreas[key]
 		if cid := req.str("changeId"); cid != "*" && f.cbtSince != nil {
 			since, ok := f.cbtSince[cid]
+			for _, sn := range vm.snaps {
+				ok = ok || sn.changeID == cid // asked from its own state: nothing
+			}
 			if !ok {
 				writeFault(w, "FileFault", "Error caused by file /vmfs/volumes/x/vm-ctk.vmdk", `<file>/vmfs/volumes/x/vm-ctk.vmdk</file>`)
 				return "", true
@@ -589,7 +607,7 @@ func (vm *fakeVM) deviceXML(elem string, snap *fakeSnap) string {
 		}
 		chg := ""
 		if vm.cbt && (snap != nil || !vm.noOwnChangeID) {
-			cid := fmt.Sprintf("52 aa/%d", vm.changeGen+100)
+			cid := fmt.Sprintf("%s/%d", vm.ctkID(), vm.changeGen+100)
 			if snap != nil {
 				cid = snap.changeID
 			}
@@ -603,6 +621,13 @@ func (vm *fakeVM) deviceXML(elem string, snap *fakeSnap) string {
 			elem, d.key, esc(d.label), bt, esc(d.file), ds, mode, d.extra, chg, d.ctrl, d.unit, capx, elem)
 	}
 	return b.String()
+}
+
+func (vm *fakeVM) ctkID() string {
+	if vm.changeUUID == "" {
+		return "52 aa"
+	}
+	return vm.changeUUID
 }
 
 func (vm *fakeVM) snapTree() string {

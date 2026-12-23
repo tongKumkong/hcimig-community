@@ -170,6 +170,10 @@ Commands:
   reimage <job>                  restart the new VM from the manager's current boot image
   verify <job>                   a copy that reads and compares every block of the new VM's disks and
                                  repairs what differs (slower; the report records it)
+  reset-tracking <job>           VMware: switch the source VM's changed-block tracking off and on again
+                                 (it keeps running), then a copy that compares everything; for a
+                                 machine whose tracking does not answer. The next backup that uses
+                                 the tracking reads the whole disks once
   interval <job> <minutes>       sync on a schedule (0 = off)
   virtio <job> on|off            off: keep this machine's new VM on an IDE disk after the cutover
   source-after <job> keep|disconnect|shutdown
@@ -1110,7 +1114,7 @@ func ctlMain(args []string) {
 				fmt.Println("  " + l)
 			}
 		})
-	case "provision", "sync", "handover", "verify", "test-start", "test-end", "reimage":
+	case "provision", "sync", "handover", "verify", "reset-tracking", "test-start", "test-end", "reimage":
 		av := ""
 		if cmd == "test-start" && len(pos) > 1 {
 			// "isolated": the word asked for a domain controller's test VM.

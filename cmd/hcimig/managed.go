@@ -1354,6 +1354,7 @@ func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Comma
 		src.spaceCfg = a.spaceDefault()
 	}
 	src.noShadowSet = cmd.NoShadowSet
+	src.resetTracking, src.trackingReset = cmd.ResetTracking, ""
 	if ctl.stopped() {
 		cs.Skip("the pass was stopped by the operator before it connected")
 		return nil, errStopped
@@ -1411,7 +1412,11 @@ func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Comma
 			return nil, errStopped
 		}
 	}
-	return runPassCtl(lt, src, target, cmd.Job, cmd.Token, quiesce, cmd.Disks, o, a.retries, cs, ctl)
+	res, err := runPassCtl(lt, src, target, cmd.Job, cmd.Token, quiesce, cmd.Disks, o, a.retries, cs, ctl)
+	if res != nil {
+		res.TrackingReset = src.trackingReset
+	}
+	return res, err
 }
 
 // ---------------------------------------------------------------------------

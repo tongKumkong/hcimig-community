@@ -28,6 +28,10 @@ type Options struct {
 	// EnableCBT turns on changed-block tracking before the snapshot when it
 	// is off (ReconfigVM). CBT lets unallocated areas be skipped.
 	EnableCBT bool
+	// ResetCBT starts changed-block tracking anew before this pass's
+	// snapshot (resetTracking): ordered by a person, because the tracking of
+	// this VM no longer answers. A running VM only.
+	ResetCBT bool
 	// IgnoreCBT reads every byte even when CBT could tell what is allocated.
 	IgnoreCBT bool
 	// SkipUnused: areas that changed-block tracking reports as never written
@@ -92,7 +96,13 @@ type Session struct {
 	info        *vmInfo
 	space       spaceState
 	spaceBefore []spaceguard.Store
+	// trackingReset: what came of Options.ResetCBT ("" when not asked for).
+	trackingReset string
 }
+
+// TrackingReset: "done" when this session had VMware start changed-block
+// tracking anew, or why it did not; "" when it was not asked to.
+func (s *Session) TrackingReset() string { return s.trackingReset }
 
 // Snapshot is the managed object id of the session snapshot ("" for a cold
 // read of a powered-off VM).
@@ -383,6 +393,23 @@ func (c *Client) Open(vm string, o Options) (*Session, error) {
 				s.spaceBefore = stores
 			}
 		}
+		if o.ResetCBT && !v.Template {
+			v2, why, err := s.resetTracking(v)
+			if err != nil {
+				return nil, err
+			}
+			s.trackingReset = "done"
+			if why != "" {
+				s.trackingReset = why
+				m.Notes = append(m.Notes, "changed-block tracking was not reset: "+why)
+			} else {
+				m.Notes = append(m.Notes, "changed-block tracking was switched off and on again, as ordered: VMware's record of writes starts anew. The next backup of this VM by a program that uses it reads the whole disks once")
+			}
+			notes := m.Notes
+			v = v2
+			m, vdisks = v.machine()
+			m.Notes = notes
+		}
 		quiesce := o.Quiesce
 		if quiesce && v.Tools != "" && v.Tools != "guestToolsRunning" {
 			quiesce = false
@@ -403,6 +430,11 @@ func (c *Client) Open(vm string, o Options) (*Session, error) {
 			return nil, err
 		}
 		logf("vmware: took snapshot %q (%s) of %q", s.snapName, s.snap.Value, v.Name)
+	}
+
+	if !running && o.ResetCBT {
+		s.trackingReset = "the VM is powered off: its copies go by the content ids of its disks, not by changed-block tracking"
+		m.Notes = append(m.Notes, "changed-block tracking was not reset: "+s.trackingReset)
 	}
 
 	// Change ids of the frozen state (snapshot config, or the VM's own for
@@ -491,6 +523,76 @@ func (c *Client) Open(vm string, o Options) (*Session, error) {
 	s.info = v
 	ok = true
 	return s, nil
+}
+
+// resetTracking switches changed-block tracking of a running VM off and on
+// again. VMware applies either at the VM's next stun, so a snapshot is taken
+// and removed while it is off; the pass's own snapshot, taken right after,
+// applies the "on". The VM keeps running. It returns the VM as it is after
+// that, and why the tracking was not reset ("" when it was); an error only
+// when the VM cannot be read safely now. Tracking that was switched off is
+// always switched on again, whatever went wrong in between.
+func (s *Session) resetTracking(v *vmInfo) (*vmInfo, string, error) {
+	c := s.c
+	set := func(on bool) error {
+		_, err := c.runTask("ReconfigVM_Task", s.vm.xml("_this")+"<spec>"+tag("changeTrackingEnabled", strconv.FormatBool(on))+"</spec>",
+			"switching changed-block tracking "+map[bool]string{true: "on", false: "off"}[on], s.timeout)
+		return err
+	}
+	s.logf("vmware: resetting changed-block tracking of %q: off, a snapshot taken and removed, on again", v.Name)
+	why := ""
+	if err := set(false); err != nil {
+		// The task may have been carried out although its result was not
+		// seen: "on" is asked for below all the same.
+		why = "it could not be switched off: " + err.Error()
+	}
+	var left error
+	if why == "" {
+		s.snapName = s.prefix() + "tracking-" + time.Now().UTC().Format("20060102T150405Z")
+		cerr := s.createSnapshot(false)
+		if rerr := s.removeSnapshot(); rerr != nil {
+			left = rerr // a snapshot must not stay behind
+		}
+		s.snap, s.snapName, s.taken = moRef{}, "", left != nil
+		if cerr != nil {
+			why = "the snapshot that applies it could not be taken: " + cerr.Error()
+		}
+	}
+	var on error
+	for i := 0; i < 3; i++ {
+		if on = set(true); on == nil {
+			break
+		}
+		time.Sleep(c.backoff << uint(i+1))
+	}
+	if left != nil {
+		s.taken = false // removeSnapshot tried and said so; Close has nothing of its own
+		return nil, "", left
+	}
+	if on != nil {
+		why = "it was switched off and COULD NOT BE SWITCHED ON AGAIN (" + on.Error() + "): switch it on in vSphere, or let the next copy do it"
+	}
+	ctx, cancel := ctxTimeout(10 * time.Minute)
+	v2, err := c.vmInfo(ctx, s.vm.Value)
+	cancel()
+	if err != nil {
+		return nil, "", err
+	}
+	if len(v2.Snapshots) > 0 {
+		return nil, "", fmt.Errorf("vmware: VM %q has a snapshot after its changed-block tracking was reset: not read. Delete all snapshots in vSphere and run again", v.Name)
+	}
+	// The disks must be the base files again: a consolidation that did not
+	// finish leaves the VM on a delta file, and the base would be stale.
+	was := map[int32]string{}
+	for _, d := range v.Devices.disks {
+		was[d.Key] = d.FileName
+	}
+	for _, d := range v2.Devices.disks {
+		if was[d.Key] != d.FileName {
+			return nil, "", fmt.Errorf("vmware: disk %q of VM %q is on %s after its changed-block tracking was reset (it was on %s): the snapshot's consolidation has not finished. Consolidate the VM's disks in vSphere and run again", d.Label, v.Name, d.FileName, was[d.Key])
+		}
+	}
+	return v2, why, nil
 }
 
 func (s *Session) createSnapshot(quiesce bool) error {

@@ -1163,7 +1163,50 @@ func (d *Disk) AskChangedSince(changeID string) ([]transfer.Extent, error) {
 	if !d.useCBT {
 		return nil, errors.New("vmware: changed-block tracking is not in use for this disk")
 	}
-	return d.c.changedAreas(d.s.vm, d.snapshot, d.dev.Key, d.size, changeID)
+	ext, err := d.c.changedAreas(d.s.vm, d.snapshot, d.dev.Key, d.size, changeID)
+	if err != nil && IsFault(err, "FileFault") {
+		return nil, fmt.Errorf("%w; %s", err, changeIDWords(changeID, d.changeID))
+	}
+	return ext, err
+}
+
+// changeIDWords says what a question VMware refused means, from the change
+// id it was asked with and the one of the state being read. A change id is
+// "<uuid of the tracking>/<number>": another uuid means that the tracking
+// was started anew in between (a reset by a backup, for one), the same uuid
+// that VMware has the record and cannot read it.
+func changeIDWords(old, now string) string {
+	u := func(s string) string {
+		if i := strings.LastIndex(s, "/"); i > 0 {
+			return s[:i]
+		}
+		return s
+	}
+	switch {
+	case now == "":
+		return "asked from change id " + old + "; the disk has no change id now"
+	case u(old) != u(now):
+		return "the tracking was started anew since then (change id " + old + ", now " + now + ")"
+	}
+	return "it is still the same tracking (change id " + old + ", now " + now + "), so VMware cannot read its own record"
+}
+
+// ProbeChanges asks changed-block tracking what was written since the state
+// this session froze: nothing, when it works (transfer.ChangeProber). Only
+// FileFault is taken as "the record cannot be read"; any other refusal says
+// nothing about it.
+func (d *Disk) ProbeChanges() error {
+	if !d.useCBT || d.changeID == "" || d.snapshot.Value == "" || d.s == nil || atomic.LoadInt32(&d.s.closed) != 0 {
+		return nil
+	}
+	ctx, cancel := ctxTimeout(2 * time.Minute)
+	defer cancel()
+	_, err := d.c.call(ctx, "QueryChangedDiskAreas", d.s.vm.xml("_this")+d.snapshot.xml("snapshot")+
+		tag("deviceKey", strconv.Itoa(int(d.dev.Key)))+tag("startOffset", "0")+tag("changeId", d.changeID))
+	if err != nil && IsFault(err, "FileFault") {
+		return err
+	}
+	return nil
 }
 
 // ChangedSince asks CBT what changed on a disk of a Session since changeID.

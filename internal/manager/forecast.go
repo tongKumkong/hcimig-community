@@ -82,6 +82,10 @@ func forecast(j *Job) *CutoverForecast {
 			}
 		}
 	}
+	if j.trackingDead() && f.Reads == "written" {
+		f.Reads = "all" // the platform will not say what was written
+		f.Seconds = compareTime(j).Seconds()
+	}
 	// The time of the final copy is taken from a copy of the same kind:
 	// a short one for a source that is not read again, a repeat copy (not
 	// the first, which also sent everything) for one that is.

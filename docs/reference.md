@@ -71,9 +71,9 @@ Every way of reading a source, and how far it has been proven. The same levels a
 code (`internal/platform/platform.go`): the console puts an **Untested** badge on a route marked untested
 (none of the routes below is today), and the agent, the job's trail and the diagnostics bundle say so.
 Parts of a route are marked on their own: reading only what was written since the last copy is
-**checked** (a compare of the whole disk before each cutover) for the Windows agent (ETW), and
-**trusted** for the Linux agent (block trace; since 2026-12-21, after a site migration whose compare
-found nothing missed), VMware, Hyper-V, Nutanix (with hcimig's protection domain), SCP and a machine
+**trusted** by default (no compare of the whole disk before a cutover) for the Linux agent (block trace;
+since 2026-12-21, after a site migration whose compare found nothing missed), the Windows agent (ETW;
+since 2026-12-23, compared whole on Windows Server 2022 only), VMware, Hyper-V, Nutanix (with hcimig's protection domain), SCP and a machine
 started from the boot image.
 
 | Source route | Status |

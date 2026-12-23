@@ -368,7 +368,7 @@
       var ps = j.passes || [], lp = ps.length ? ps[ps.length - 1] : null;
       out.push(j.id, j.name, j.state, j.detail, j.destination, j.receiver, j.interval_min, j.next_sync, j.retry_at, j.retry_no, j.failed_step, j.queued_at, j.queued_behind,
         j.start_destination, j.not_adapted, j.keep_agent, j.auto_start, j.then_cutover, j.stopping, j.source_after, j.adapting, j.provisioned_at, j.limit_mbps, j.keep_mac, j.freeze, j.path,
-        jsig(j.cutover_plan), j.plan_wait || '', jsig(j.plan_missed), jsig(j.cutover_forecast), jsig(j.target), jsig(j.scp), j.paused, j.wave, jsig(j.guest_cleanup), jsig(j.params), jsig(j.disks), jsig(j.disks_left), j.vm ? j.vm.id : '', ps.length, jsig(lp), j.progress ? j.progress.phase || '+' : '-', (j.log || []).length,
+        jsig(j.cutover_plan), j.plan_wait || '', jsig(j.plan_missed), jsig(j.cutover_forecast), jsig(j.tracking_fail), jsig(j.target), jsig(j.scp), j.paused, j.wave, jsig(j.guest_cleanup), jsig(j.params), jsig(j.disks), jsig(j.disks_left), j.vm ? j.vm.id : '', ps.length, jsig(lp), j.progress ? j.progress.phase || '+' : '-', (j.log || []).length,
         jsig(j.heard), jsig(j.claimed), jsig(j.unreadable), jsig(j.record_wrong), j.tools, j.tools_seen, jsig(j.old_tools), jsig(j.room_wait));
     });
     (S.nodes || []).forEach(function (n) {
@@ -1316,6 +1316,10 @@
         return U.dialog({ title: t('confirm.verify.title', { name: name }), confirm: t('act.verifyNow'), icon: 'check',
           lines: [t('confirm.verify.l1'), t('confirm.verify.l2', { size: C.size(diskBytes(j)) })] })
           .then(function (ok) { if (ok) return jobAct('verify', null, 'done.verify'); });
+      case 'reset-tracking':
+        return U.dialog({ title: t('trk.confirm.title', { name: name }), confirm: t('trk.do'), icon: 'refresh',
+          lines: [t('trk.confirm.l1'), t('trk.confirm.l2'), t('trk.confirm.l3', { size: C.size(diskBytes(j)) })] })
+          .then(function (ok) { if (ok) return jobAct('reset-tracking', null, 'trk.done'); });
       case 'cutover': return cutoverDialog(it).then(function (ok) { if (ok) return jobAct('cutover', null, 'done.cutover'); });
       case 'plan': return planDialog(it).then(function (at) { if (at) return jobAct('cutover-at', at, 'done.plan'); });
       case 'unplan': return jobAct('cutover-at', 'off', 'done.unplan');
@@ -1729,6 +1733,7 @@
     var role = roleCut(cc, it, holder), live = liveCut(cc, j, holder);
     var body = el('div', { class: 'cut-body' },
       un ? unreadableJob(Object.assign({}, j, { unreadable: un }), true, holder) : null,
+      trackingCallout(it, true, dlg),
       cc ? cutCheckBlock(cc) : null,
       sc.flow,
       cutFold(sc, facts),
@@ -2548,6 +2553,7 @@
       s.quiet ? el('p', { class: 'quiet-line small', 'data-story-quiet': '1' }, icon('info'), el('span', null, s.quiet)) : null,
       s.iso ? jobIso(j) : null,
       j && recordWrongLoud(j) ? recordWrongCallout(j.record_wrong, false, j) : null,
+      j ? trackingCallout(it, false) : null,
       j && j.unreadable && j.state !== 'done' ? unreadableJob(j, false) : null,
       heardLine(j),
       busy ? progressBlock(it) : null,
@@ -3116,6 +3122,22 @@
       { icon: 'alert', cls: (small ? 'callout-sm ' : '') + 'record-wrong' });
     c.setAttribute('data-record-wrong', String(w.missed));
     c.setAttribute('data-record-repaired', repaired ? '1' : '0');
+    return c;
+  }
+  // trackingCallout: the source platform's record of writes does not answer
+  // (tracking_fail): every copy compares whole disks, the final one too.
+  // With the way to repair it, as long as a copy can be started.
+  function trackingCallout(it, small, dlg) {
+    var j = it.job, f = j && j.tracking_fail;
+    if (!f || !f.dead || j.state === 'done' || j.state === 'cutover') return null;
+    var can = j.state === 'synced' || j.state === 'failed';
+    var c = U.callout('warn', t('trk.title'), [
+      el('p', null, t('trk.means')),
+      can ? el('p', { class: 'small muted' }, t('trk.cost')) : null],
+      { icon: 'clock', cls: (small ? 'callout-sm ' : '') + 'tracking-dead',
+        actions: can ? [U.button(t('trk.do'), { variant: 'secondary', size: 'sm', key: 'trk-' + (small ? 'cut-' : '') + j.id,
+          onClick: function () { if (dlg && dlg.close) dlg.close(); return perform(it, { id: 'reset-tracking' }); } })] : null });
+    c.setAttribute('data-tracking-dead', String(f.count || 1));
     return c;
   }
   function recKindName(k) { return HC.hasText('rec.kind.' + k) ? t('rec.kind.' + k) : k || ''; }

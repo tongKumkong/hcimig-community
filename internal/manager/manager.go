@@ -90,6 +90,9 @@ type Command struct {
 	Sample   int  `json:"sample,omitempty"`
 	Audit    bool `json:"audit,omitempty"`
 	NoRecord bool `json:"no_record,omitempty"`
+	// ResetTracking (sync, a VMware VM): have the platform start its record
+	// of writes anew before this copy's snapshot (trackreset.go).
+	ResetTracking bool `json:"reset_tracking,omitempty"`
 	// Resume: an automatic retry of a final pass whose connection broke
 	// (the receiver must not adapt the guest a second time).
 	Resume bool `json:"resume,omitempty"`
@@ -957,6 +960,11 @@ type Job struct {
 	// until the next good copy the next one compares everything, and a
 	// cutover runs that compare first (attemptLeftNoRecord).
 	FinalLeftNoRecord bool `json:"final_left_no_record,omitempty"`
+	// TrackingFail: the platform's record of writes gave the last copy no
+	// answer; nil when it did. ResetTracking: a person ordered that record
+	// to be started anew by the next copy (trackreset.go).
+	TrackingFail  *TrackingFail `json:"tracking_fail,omitempty"`
+	ResetTracking bool          `json:"reset_tracking,omitempty"`
 	// DisksLeft: the source's disks this migration does not copy, because
 	// "Disks to copy" names others: those left out when it was set up, and
 	// those a copy found added since (disksleft.go).
@@ -3678,6 +3686,8 @@ func (m *Manager) Action(id, action string, arg string) error {
 		}
 		j.logStep(trace.Info, "copy.verify", trace.PhStart, "a person asked for a copy that re-reads the new VM's disks and compares every block with the source", nil)
 		return nil
+	case "reset-tracking":
+		return m.orderTrackingReset(j)
 	case "cutover":
 		if err := cutoverCanStart(j); err != nil {
 			return err
@@ -4285,6 +4295,10 @@ func (m *Manager) startPass(j *Job, final bool) error {
 	if j.NoMemo {
 		c.Last, c.NoRecord = nil, true
 	}
+	if j.ResetTracking && !final {
+		// The record starts anew: nothing can be asked from the old point.
+		c.ResetTracking, c.Last = true, nil
+	}
 	// How far the source's record is trusted (trust.go).
 	audit := false
 	switch rt := m.recordTrust(j); {
@@ -4489,6 +4503,7 @@ func (m *Manager) passDone(j *Job, res *transfer.SendResult, errText string) {
 	}
 	if errText == "" && res != nil {
 		j.RecordLost = nil // the new VM has a record again
+		m.noteTracking(j, res)
 	}
 	if res != nil && res.ReportWrong {
 		j.RehashAsked = false // the tool itself needs the next compare
@@ -6011,7 +6026,10 @@ func (m *Manager) startCutoverPass(j *Job, now time.Time) error {
 			"The final copy follows by itself and relies on the record only for the minutes since", roundMin(dur), m.srcMeanwhile(j)), trace.F{"expected_s": int64(dur.Seconds())})
 		return nil
 	}
-	if t := m.recordTrust(j); t.Mode == RecordTrusted && !j.NoMemo {
+	if j.trackingDead() {
+		j.logStep(trace.Warn, "cutover.compare-first", trace.PhSkip, "the final copy compares the whole disks: "+trackingDeadWords(j), trace.F{"expected_s": int64(compareTime(j).Seconds())})
+	}
+	if t := m.recordTrust(j); t.Mode == RecordTrusted && !j.NoMemo && !j.trackingDead() {
 		// Said in the record too, not only in the forecast (the lab,
 		// 2026-12-05): why no compare of the whole disks comes first.
 		how := "it is proven on real systems"

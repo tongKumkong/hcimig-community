@@ -6507,6 +6507,22 @@ function stateWith(jobs, extraNodes) {
       assert.ok(main().querySelectorAll('[data-panel]').some((x) => x.getAttribute('data-panel') === 'copies' && /is-picked/.test(x.getAttribute('class')) && !x.hidden), 'a picked tab slides in');
       w.changed(); await win.timers.advance(4000);
       assert.ok(!main().querySelectorAll('[data-panel]').some((x) => /is-picked/.test(x.getAttribute('class'))), 'and not again when the page redraws');
+      // VMware's tracking does not answer (a site, 2026-12-23): said on the page and in the cutover dialog, with the reset.
+      assert.ok(!main().querySelector('[data-tracking-dead]'), 'nothing said while it answers');
+      k.tracking_fail = { at: new Date().toISOString(), pass: 3, count: 2, dead: true, error: 'FileFault' };
+      w.changed(); await win.timers.advance(4000);
+      const trk = main().querySelector('[data-tracking-dead]');
+      assert.ok(trk && trk.textContent.indexOf(T('trk.means')) >= 0, 'said on the page');
+      assert.ok(trk.querySelectorAll('button').some((b) => b.getAttribute('data-key') === 'trk-' + k.id), 'with the reset');
+      main().querySelectorAll('button').filter((b) => (b.getAttribute('data-key') || '') === 'd-' + k.id + ':cutover')[0].click(); await win.timers.advance(50);
+      const td = win.document.body.querySelector('dialog'), tb = td.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'trk-cut-' + k.id)[0];
+      assert.ok(tb, 'and in the cutover dialog');
+      tb.click(); await win.timers.advance(400);
+      const rd = win.document.body.querySelectorAll('dialog').filter((x) => x.textContent.indexOf(T('trk.confirm.l2')) >= 0)[0];
+      assert.ok(rd && k.state === 'synced', 'asked first, nothing done yet');
+      rd.querySelectorAll('button').filter((b) => b.textContent.indexOf(T('common.cancel')) >= 0)[0].click(); await win.timers.advance(400);
+      delete k.tracking_fail; w.changed(); await win.timers.advance(4000);
+      assert.ok(!main().querySelector('[data-tracking-dead]'), 'gone when it answers again');
       const cut = main().querySelectorAll('button').filter((b) => (b.getAttribute('data-key') || '') === 'd-' + k.id + ':cutover')[0];
       cut.click(); await win.timers.advance(50);
       const d = win.document.body.querySelector('dialog');

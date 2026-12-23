@@ -1979,6 +1979,11 @@
       this.jobLog(j, Date.now(), 'automatic retries cancelled by an operator action (' + action + ')');
     }
     switch (action) {
+      case 'reset-tracking':
+        if (j.state === 'cutover' || j.state === 'done') throw fail('the cutover has started or is over');
+        if (!j.tracking_fail) throw fail('only the change tracking of a VMware VM that is read through vSphere can be reset');
+        delete j.tracking_fail;
+        return this.action(id, 'sync', '');
       case 'verify':
         // The copy that compares every block (round 6).
         if (j.state === 'cutover' || j.state === 'done') throw fail('the cutover has started or is over');

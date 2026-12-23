@@ -305,6 +305,10 @@ type SendResult struct {
 	// caller that ran the attempts). The list must not be used again for
 	// this machine.
 	AllocWrong bool `json:"alloc_wrong,omitempty"`
+	// TrackingReset: this pass was asked to have the source platform start
+	// its record of writes anew before it read the disks: "done", or why it
+	// was not (set by the caller). "": not asked, or an older reader.
+	TrackingReset string `json:"tracking_reset,omitempty"`
 	// Partial: with an error, what the disk the attempt ended in had done
 	// by then (Disks holds only the disks it finished). The caller that
 	// runs the attempts adds it to the pass's figures (WithEarlier).
@@ -763,6 +767,7 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 	// line says so; said once, before reading (the lab, 2026-12-11: after a
 	// copy that copied nothing the next one compared 48 GiB and no line told
 	// why).
+	unanswered := make([]string, len(disks)) // DiskStats.RecordUnanswered
 	whole, wholeDisk := compareAllWhy(o, ok.Seal, s.bs, len(disks)), map[int]string{}
 	if l := o.Last; l != nil && (!o.Rehash || o.Audit) && l.Seal != "" && ok.Seal == l.Seal && l.BlockSize == s.bs && len(l.Tokens) == len(disks) && len(l.Sizes) == len(disks) {
 		s.unchanged = true
@@ -808,6 +813,7 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 				t0 := time.Now()
 				ext, err := ct.ChangedSince(l.Changes[i])
 				if err != nil {
+					unanswered[i] = err.Error()
 					o.Trace.Event(trace.Warn, "source.changed-areas", fmt.Sprintf("disk %d: the source platform could not say what was written since the last pass (%v): the whole disk is compared", i, err),
 						trace.F{"disk": i, "error": err.Error()})
 					o.Logf("disk %d: written areas since the last pass not known (%v): comparing the whole disk", i, err)
@@ -836,6 +842,26 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 			o.Trace.Event(trace.Warn, "source.changed-areas", "the disks of this pass are not the disks of the last pass, one for one ("+strings.Join(diff, "; ")+"): what the source recorded as written since then cannot be laid on them, so every disk is compared in full",
 				trace.F{"disks": len(disks), "differ": len(diff)})
 			o.Logf("the disks differ from the last pass's (%s): comparing every disk in full", strings.Join(diff, "; "))
+		}
+	}
+	// Does the platform's record answer at all? Asked where this pass had no
+	// answer from it (none was asked for, or it failed), so that a record
+	// that cannot be read is known now and not in the final copy of a
+	// cutover (a site, 2026-12-23: VMware answered FileFault at every copy,
+	// and the cutover compared 114 GiB again right after a full compare).
+	dead := make([]string, len(disks))
+	for i, d := range disks {
+		p, is := d.(ChangeProber)
+		if !is || changes[i] == "" || deltas[i] != nil || s.unchanged || o.NoRecord {
+			continue
+		}
+		if err := p.ProbeChanges(); err != nil {
+			dead[i] = err.Error()
+			o.Trace.Event(trace.Warn, "source.record-dead", fmt.Sprintf("disk %d: the source platform cannot read its own record of writes, not even from this copy's starting point (%v): the next copy, and the final copy of a cutover, will compare the whole disk too until that record is started anew", i, err),
+				trace.F{"disk": i, "error": err.Error(), "token": changes[i]})
+			o.Logf("disk %d: the source's record of writes does not answer at all (%v)", i, err)
+		} else {
+			o.Trace.Event(trace.Debug, "source.record-probe", fmt.Sprintf("disk %d: the source's record of writes was asked from this copy's starting point and nothing speaks against it", i), trace.F{"disk": i, "token": changes[i]})
 		}
 	}
 	// A pass that stopped before it ended: what it compared, where that
@@ -953,7 +979,7 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 		}
 		sd.cond = sync.NewCond(&sd.mu)
 		sd.n = (sd.size + int64(s.bs) - 1) / int64(s.bs)
-		sd.stats = DiskStats{Disk: i, Size: sd.size, Blocks: sd.n}
+		sd.stats = DiskStats{Disk: i, Size: sd.size, Blocks: sd.n, RecordUnanswered: unanswered[i], RecordDead: dead[i]}
 		for _, e := range sd.delta {
 			sd.stats.Named += e.Length
 		}

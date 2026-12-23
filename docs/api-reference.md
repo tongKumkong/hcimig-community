@@ -2701,6 +2701,34 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 Notes: the job's `rehash_next` stays true until such a copy ends well; a
 person who stops it ends the wish. A refused verify changes nothing: ask again when the job can copy. The same with `hcimig ctl verify web01`.
 
+### POST /api/jobs/{id}/reset-tracking
+
+For a VMware VM read through vSphere whose change tracking does not answer
+(the job's `tracking_fail.dead`): starts a copy that first switches
+changed-block tracking off and on again on the running source VM, then
+compares every disk in full. The next backup that uses the tracking reads
+the whole disks once. Admin; operator for a machine in its scope.
+
+| Name | In | Type | Default | Meaning |
+|---|---|---|---|---|
+| `id` | path | string | | the job id |
+
+```sh
+curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jweb01aaaa/reset-tracking"
+```
+```json
+{"ok": true}
+```
+
+| Status | When | The error a caller sees |
+|---|---|---|
+| 200 | started | |
+| 400 | not a VMware VM read through vSphere | `only the change tracking of a VMware VM that is read through vSphere can be reset` |
+| 400 | in or after the cutover | `the cutover has started or is over` |
+| 400 | as for [sync](#post-apijobsidsync) | `job is syncing: a pass can start when it is ready, synced or failed`, … |
+
+The same with `hcimig ctl reset-tracking web01`.
+
 ### POST /api/jobs/{id}/start
 
 Starts the machine: a job without a new VM (state `new`, or `failed` with
@@ -6717,6 +6745,8 @@ never in it. A job goes through these states (`state`):
 | `guest_roles`, `role_ack`, `roles_said`, `roles_blind` | | what the machine is used for (`at`, `from`, `roles`), a person's word for a domain controller (`kind`, `at`), roles already said, why roles could not be read ([Machines with a role](#machines-with-a-role-domain-controllers-and-database-servers)) |
 | `record_wrong` | object | the source's record of what changed was caught missing blocks: `at`, `pass`, `kind`, `mech`, `how`, `mode`, `audit` (found by a compare-everything copy, else by the sample), `repaired` (a copy ended well since: a fact, nothing left to do), `missed`, `writers`, `platform`, `agent`, `version`, `disks` (`disk`, `size`, `missed`, `missed_at` (first byte offsets), `areas` (-1: it said nothing changed), `sampled`, `where`) |
 | `no_memo`, `no_alloc`, `audit_next`, `rehash_next`, `rehash_asked`, `record_lost`, `final_left_no_record`, `memo` | | the record is no longer relied on, the platform's list of unused areas is no longer asked, the next copy compares everything, the next copy re-reads the new VM's disks (`rehash_asked`: a person's verify), the new VM lost its record of its disks, the record the last copy left ([Trust](#trust-in-a-sources-record-of-what-changed), [verify](#post-apijobsidverify)) |
+| `tracking_fail` | object | the source platform's record of writes gave the last copy no answer: `at`, `pass`, `count` (copies in a row), `dead` (the next copy will have none either, so the final copy compares whole disks), `error` |
+| `reset_tracking` | bool | the next copy resets the source VM's change tracking ([reset-tracking](#post-apijobsidreset-tracking)) |
 | `check`, `answer_before`, `back` | object | the check after the cutover, the look at the source's address before it, a person's going back ([The check after a cutover](#the-check-after-a-cutover-and-going-back)); capability `after-check` |
 | `scp` | object | the hand-over to SCP at the cutover: `connection`, `state` (`waiting`, `running`, `done`, `failed`), `server_id`, `pending` (failed and waiting: [handover](#post-apijobsidhandover), [start-anyway](#post-apijobsidstart-anyway)), `verified`, `error`, … |
 | `test` | object | a test start: `vm`, `state`, `detail`, `started`, `data_as_of`, … |

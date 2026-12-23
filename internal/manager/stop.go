@@ -180,6 +180,10 @@ func (m *Manager) passStopped(j *Job, confirmed bool, note string) {
 	} else {
 		j.Detail = "the copy was " + ended + " by the operator; blocks already copied are kept: the next copy reads again what the source wrote since the last good copy (all of it where the source keeps no record of its writes) and sends only what the new VM does not have yet"
 	}
+	if j.ResetTracking && paused == "" {
+		j.ResetTracking = false
+		j.logStep(trace.Info, "source.tracking-reset", trace.PhSkip, "the copy that resets the source's change tracking was stopped: the reset is not ordered again by itself (the steps of that copy say whether it was done already)", nil)
+	}
 	if j.RehashAsked && p.Rehash && paused == "" {
 		// A compare of everything that a person asked for and a person
 		// stopped is over: it is not done again by the next copy or by

@@ -181,6 +181,12 @@ type DiskStats struct {
 	// RecordAreas: how many areas the record reported (-1: it said nothing
 	// changed).
 	RecordAreas int `json:"record_areas,omitempty"`
+	// RecordUnanswered: the source platform was asked what was written
+	// since the last pass and could not say (its words): the whole disk was
+	// compared. RecordDead: it cannot say so from this pass's own point
+	// either (ChangeProber), so the next pass will meet the same.
+	RecordUnanswered string `json:"record_unanswered,omitempty"`
+	RecordDead       string `json:"record_dead,omitempty"`
 }
 
 // Progress is reported periodically by both ends.
@@ -455,6 +461,15 @@ type ChangeTracker interface {
 // for a question that is not "what does this pass read" (goOn).
 type ChangeAsker interface {
 	AskChangedSince(token string) ([]Extent, error)
+}
+
+// ChangeProber is optionally implemented by a ChangeTracker that can test
+// its platform's record right now: ProbeChanges asks what was written since
+// this pass's own token (the answer is "nothing"). An error means that the
+// platform cannot read its record, so a later pass asking from this token
+// will not be answered either; nil: it answered, or the test says nothing.
+type ChangeProber interface {
+	ProbeChanges() error
 }
 
 // LateChangeTracker is optionally implemented by a ChangeTracker whose
