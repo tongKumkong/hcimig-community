@@ -3033,6 +3033,22 @@ function stateWith(jobs, extraNodes) {
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
     });
 
+    await test('a new VM held back for room: the page says so in its language, with the figures (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v);
+      const j = w.jobs[A.M.jobs.filter((x) => x.name === 'branch-pos')[0].id];
+      Object.assign(j, { state: 'new', auto_start: true, detail: 'waits for room on h: said in English', vm: null, receiver: '', passes: [], failed_step: '', retry_at: null,
+        room_wait: { kind: 'disk', datastore: 'DS-ONE', need: 500 * 1073741824, free: 3.7 * 1099511627776, reserved: 16.8 * 1099511627776, reserved_vms: 2 } });
+      w._rowsClean = false; w.changed(); win.dispatch('online'); await win.timers.advance(1000);
+      const main = win.document.getElementById('main');
+      await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1000);
+      const has = (x) => main.textContent.indexOf(x) >= 0;
+      ['room.title.disk', 'room.status', 'room.worst', 'room.todo.disk'].forEach((k) => assert.ok(has(T(k)), k));
+      assert.ok(has('DS-ONE') && has(T('room.reserved', { n: 2, size: win.HC.core.size(16.8 * 1099511627776) })), 'the figures');
+      assert.ok(!has('said in English') && !has(T('story.creating.title')), 'not the English sentence, and not "being created"');
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
     await test('source datastore short of free space: the machine waits, with the numbers, and is not called a lost connection (' + lang + ')', async () => {
       const win = await bootDemo('?demo=1&all=1', lang);
       const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v);

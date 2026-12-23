@@ -131,6 +131,31 @@ func gateLabel(key string) string {
 	return "host " + paceHost(key)
 }
 
+// storeOf: the name (or id) of the datastore j's new VM is on, or goes to:
+// where it was made, else what the machine itself says (its settings, its
+// target), else its destination's. "" = the platform chooses. The same
+// order as driverFor. A machine sent to a datastore of its own was counted
+// on its destination's (a site, 2026-12-23: a file server on one array held
+// back the VMs of another). m.mu held.
+func (m *Manager) storeOf(j *Job) string {
+	if (j.VM != nil || j.roomTaken) && j.Store != "" {
+		return j.Store
+	}
+	if j.VM != nil && j.Made != nil && j.Made.Storage != "" {
+		return j.Made.Storage
+	}
+	if s := j.Params["storage"]; s != "" {
+		return s
+	}
+	if j.Target != nil && j.Target.Datastore != "" {
+		return j.Target.Datastore
+	}
+	if d := m.Dests[j.Destination]; d != nil {
+		return d.Params["storage"]
+	}
+	return ""
+}
+
 // storeKey: the datastore the job's new VM writes to. m.mu held.
 func (m *Manager) storeKey(j *Job) string {
 	d := m.Dests[j.Destination]
@@ -138,7 +163,7 @@ func (m *Manager) storeKey(j *Job) string {
 		return "@ds:" + j.Destination
 	}
 	if d.Driver == "scp" {
-		st := d.Params["storage"]
+		st := m.storeOf(j)
 		if st == "" {
 			st = "(default)"
 		}
@@ -149,7 +174,7 @@ func (m *Manager) storeKey(j *Job) string {
 		if where == "" {
 			where = d.Params["url"]
 		}
-		st := d.Params["storage"]
+		st := m.storeOf(j)
 		if st == "" {
 			st = "(default)"
 		}

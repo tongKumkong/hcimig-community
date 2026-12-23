@@ -229,6 +229,9 @@ func TestCreationWaitsForRoom(t *testing.T) {
 		if j.State == "new" && !strings.Contains(j.Detail, "vCPUs") {
 			t.Fatalf("the reason names vCPUs: %q", j.Detail)
 		}
+		if w := j.RoomWait; j.State == "new" && (w == nil || w.Kind != "cpu" || w.Need != 1) {
+			t.Fatalf("the figures for the page: %+v", w)
+		}
 	}
 	cs := m.Dests["h"].Capacity
 	if cs == nil || !cs.Known || cs.Healthy != 4 || cs.PlannedVMs < 1 || cs.Fits > cs.PlannedVMs || cs.VCPUTotal != 1000 {
@@ -247,6 +250,89 @@ func TestCreationWaitsForRoom(t *testing.T) {
 	m.mu.Lock()
 	if err == nil || !strings.Contains(err.Error(), "waits for room") {
 		t.Fatalf("manual creation: %v", err)
+	}
+}
+
+// The datastore's case says whose sizes it counts, and that they are the
+// worst case.
+func TestRoomWaitText(t *testing.T) {
+	w := &RoomWait{Kind: "disk", Datastore: "ds", Need: 500 << 30, Free: 3 << 40, Reserved: 16 << 40, ReservedVMs: 2}
+	got := w.text("h")
+	for _, want := range []string{"waits for room on h", "up to 500.0 GiB", "ds has 3.0 TiB free", "(2) may still write up to 16.0 TiB", "full disk sizes", "Nothing has failed"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%q is not in %q", want, got)
+		}
+	}
+	if strings.Contains(got, "ahead of it") {
+		t.Errorf("no machine is ahead: %q", got)
+	}
+}
+
+// storeRoom is a platform with a datastore of its own per machine.
+type storeRoom struct {
+	slowCreate
+	name string
+	free int64
+}
+
+func (d *storeRoom) FreeSpace() (string, int64, error) { return d.name, d.free, nil }
+
+// A big VM on one datastore does not hold back the VMs of another one, and
+// still does on its own (a site, 2026-12-23).
+func TestRoomIsCountedPerDatastore(t *testing.T) {
+	const g = int64(1) << 30
+	m, _ := collectorManager(t, t.TempDir())
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.Dests["h"] = &Destination{Name: "h", Driver: "hci", Params: map[string]string{"connection": "c", "storage": "ARRAY-A"}}
+	spec := func(gb int64) *dest.VMSpec { return &dest.VMSpec{CPUs: 1, MemoryMB: 1024, DiskMB: []int64{gb << 10}} }
+	big := &Job{ID: "big", Name: "big", Destination: "h", State: "provisioned", VM: &dest.VM{ID: "1"}, Spec: spec(16000)}
+	line := &Job{ID: "line", Name: "line", Destination: "h", State: "new", AutoStart: true, roomTaken: true, Spec: spec(9000)}
+	j := &Job{ID: "j", Name: "j", Destination: "h", State: "new", Spec: spec(500)}
+	m.Jobs["big"], m.Jobs["line"], m.Jobs["j"] = big, line, j
+	look := func() error {
+		j.roomTaken, j.RoomWait = false, nil
+		return m.checkRoom(j, &storeRoom{slowCreate{vcpuFree: 100}, "ARRAY-A", 3700 * g})
+	}
+	for name, put := range map[string]func(*Job){
+		"its target":             func(o *Job) { o.Target = &Target{Datastore: "ARRAY-B"} },
+		"its own setting":        func(o *Job) { o.Params = map[string]string{"storage": "ARRAY-B"} },
+		"where it was looked at": func(o *Job) { o.Store = "ARRAY-B" },
+	} {
+		for _, o := range []*Job{big, line} {
+			o.Target, o.Params, o.Store = nil, nil, ""
+			put(o)
+		}
+		if err := look(); err != nil {
+			t.Errorf("%s: held back by another datastore's VM: %v", name, err)
+		}
+	}
+	line.Target, line.Params, line.Store = &Target{Datastore: "ARRAY-B"}, nil, ""
+	big.Target, big.Params, big.Store = nil, nil, ""
+	if err := look(); err == nil || j.RoomWait == nil || j.RoomWait.ReservedVMs != 1 || j.RoomWait.Reserved != 16000*g || j.RoomWait.AheadVMs != 0 {
+		t.Errorf("on the same datastore it waits: %v %+v", err, j.RoomWait)
+	}
+}
+
+// What a new VM may still write shrinks while its first copy runs.
+func TestLeftToWrite(t *testing.T) {
+	const g = int64(1) << 30
+	j := &Job{State: "provisioned", Spec: &dest.VMSpec{DiskMB: []int64{60 << 10, 40 << 10}}}
+	for _, c := range []struct {
+		why, state string
+		p          *transfer.Progress
+		want       int64
+	}{
+		{"not started: the full size", "provisioned", nil, 100 * g},
+		{"half gone over", "syncing", &transfer.Progress{TotalSize: 100 * g, TotalDone: 50 * g}, 50 * g},
+		{"the platform says what was never written", "syncing", &transfer.Progress{TotalSize: 100 * g, TotalDone: 50 * g, ReadLeft: 5 * g}, 5 * g},
+		{"a plan of a part: not by its rest", "syncing", &transfer.Progress{TotalSize: 20 * g, TotalDone: 10 * g, ReadLeft: 5 * g}, 90 * g},
+		{"an old report of a pass that ended", "failed", &transfer.Progress{TotalSize: 100 * g, TotalDone: 50 * g}, 100 * g},
+	} {
+		j.State, j.Progress = c.state, c.p
+		if got := leftToWrite(j); got != c.want {
+			t.Errorf("%s: %d GiB, want %d", c.why, got/g, c.want/g)
+		}
 	}
 }
 

@@ -6691,6 +6691,7 @@ never in it. A job goes through these states (`state`):
 | `next_sync` | time | the next scheduled copy; absent when none |
 | `progress` | object | the running copy: `phase`, `disk`, `disks`, `scanned`, `total_done`, `total_size`, `sent_bytes`, `wire_bytes` (these four: all disks), `mode`, `secure`, … |
 | `stopping` | object | a stop was asked: `at`, `pass` |
+| `room_wait` | | why the new VM is not created yet, while `detail` begins with "waits for room": `kind` (`disk`, `memory`, `cpu`), `datastore`, `need`, `free`, `reserved` by `reserved_vms` new VMs whose first copy has not finished, `ahead` for `ahead_vms` machines before it (bytes, or vCPUs) |
 | `heard`, `link_trouble`, `cpu_bound`, `moved_at` | | a running copy that stands still (what was last heard), cannot reach the new VM, is held back by the sender's CPU; when it last moved data |
 | `passes` | array of [pass](#the-pass-object) | the last 50 copies |
 | `pass_no` | int | copies ever started |

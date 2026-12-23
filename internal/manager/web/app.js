@@ -369,7 +369,7 @@
       out.push(j.id, j.name, j.state, j.detail, j.destination, j.receiver, j.interval_min, j.next_sync, j.retry_at, j.retry_no, j.failed_step, j.queued_at, j.queued_behind,
         j.start_destination, j.not_adapted, j.keep_agent, j.auto_start, j.then_cutover, j.stopping, j.source_after, j.adapting, j.provisioned_at, j.limit_mbps, j.keep_mac, j.freeze, j.path,
         jsig(j.cutover_plan), j.plan_wait || '', jsig(j.plan_missed), jsig(j.cutover_forecast), jsig(j.target), jsig(j.scp), j.paused, j.wave, jsig(j.guest_cleanup), jsig(j.params), jsig(j.disks), jsig(j.disks_left), j.vm ? j.vm.id : '', ps.length, jsig(lp), j.progress ? j.progress.phase || '+' : '-', (j.log || []).length,
-        jsig(j.heard), jsig(j.claimed), jsig(j.unreadable), jsig(j.record_wrong), j.tools, j.tools_seen, jsig(j.old_tools));
+        jsig(j.heard), jsig(j.claimed), jsig(j.unreadable), jsig(j.record_wrong), j.tools, j.tools_seen, jsig(j.old_tools), jsig(j.room_wait));
     });
     (S.nodes || []).forEach(function (n) {
       out.push(n.id, n.name, n.kind, n.online, n.job_id, n.via, n.version, n.remote, n.wan, jsig(n.removal), jsig(n.ips), jsig(n.disk_mb), jsig(n.disk_data), jsig(n.status), n.machine ? n.machine.os : '', n.service, jsig(n.updating));
@@ -1000,7 +1000,19 @@
   // The platform a connection kind reads.
   function connPlatform(kind) { return { vsphere: 'vmware', hyperv: 'hyperv', nutanix: 'nutanix' }[kind] || kind; }
   function inSentence(s) { s = String(s || ''); return s.charAt(0).toLowerCase() + s.slice(1); }
+  // roomWait: the figures of a new VM that is held back until its
+  // destination has room (create.go RoomWait), only while the manager says so.
+  function roomWait(j) { return j && j.state === 'new' && j.room_wait && /^waits for room/.test(j.detail || '') ? j.room_wait : null; }
+  function roomStory(j, w) {
+    var amount = function (n) { return w.kind === 'cpu' ? t('room.cpus', { n: n || 0 }) : C.size(n); };
+    var out = [t('room.' + w.kind, { need: amount(w.need), free: amount(w.free), store: w.datastore || '', dest: destLabel(j.destination) })];
+    if (w.reserved_vms) out.push(t('room.reserved', { n: w.reserved_vms, size: amount(w.reserved) }));
+    if (w.ahead_vms) out.push(t('room.ahead', { n: w.ahead_vms, size: amount(w.ahead) }));
+    if (w.kind === 'disk') out.push(t('room.worst'));
+    return out.join(' ');
+  }
   function statusLabel(it) {
+    if (it.status === 'vm-starting' && roomWait(it.job)) return t('room.status');
     var s = t(it.claimed ? 'status.claimed' : it.status === 'done' && it.job && it.job.not_adapted === 'asked' ? 'status.done-asis' : it.status === 'done' && it.job && it.job.not_adapted ? 'status.done-unadapted' : it.retrying ? 'status.retrying' : it.planAt ? 'status.planned' : it.status === 'done' && it.job && it.job.scp && it.job.scp.state === 'done' ? 'status.done.scp' : 'status.' + it.status);
     // Cut over: what the check after it says, in the same words everywhere.
     var c = it.status === 'done' && it.job && it.job.check;
@@ -1081,6 +1093,8 @@
         // Save and start: the manager is creating the VM itself.
         if (j.state === 'new') { s.title = t('story.creating.title'); s.body = t('story.creating.body', { dest: destLabel(j.destination) }); }
         if (j.auto_start) s.extra = t('story.autoFirst');
+        var rw = roomWait(j);
+        if (rw) { s.title = t('room.title.' + rw.kind); s.body = roomStory(j, rw); s.extra = null; s.todo = t('room.todo.' + rw.kind); }
         break;
       case 'ready':
         s.title = t('story.ready.title');
@@ -2720,7 +2734,7 @@
   // again by itself: news, not an error.
   function calmLine(j, s) {
     var k = j && C.calmKind ? C.calmKind(j.detail) : '';
-    if (!k || (s && s.server === j.detail)) return null;
+    if (!k || roomWait(j) || (s && s.server === j.detail)) return null;
     return el('p', { class: 'plan-note calm-note', 'data-calm': k }, icon(k === 'retry' ? 'refresh' : 'clock'), el('span', { class: 'server-text' }, j.detail));
   }
   function actionsCard(it) {

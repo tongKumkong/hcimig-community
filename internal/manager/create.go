@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"hcimig/internal/dest"
@@ -223,11 +224,56 @@ type errNoRoom struct{ msg string }
 
 func (e errNoRoom) Error() string { return e.msg }
 
-// committedOn: what the new VMs on datastore key that exist but whose first
+// roomWaits: how the Detail of a machine held back for room begins. The
+// console knows it by these words too (app.js roomWait).
+const roomWaits = "waits for room"
+
+// RoomWait is why a new VM is not created yet. Bytes, or a number of vCPUs
+// for Kind "cpu". Need and Ahead of a disk are its full size, the most
+// it can take, not the data in it; Reserved is that less what is copied.
+type RoomWait struct {
+	Kind        string `json:"kind"` // disk | memory | cpu
+	Datastore   string `json:"datastore,omitempty"`
+	Need        int64  `json:"need"`
+	Free        int64  `json:"free"`
+	Reserved    int64  `json:"reserved,omitempty"` // new VMs whose first copy has not finished (disk)
+	ReservedVMs int    `json:"reserved_vms,omitempty"`
+	Ahead       int64  `json:"ahead,omitempty"` // machines created before this one
+	AheadVMs    int    `json:"ahead_vms,omitempty"`
+}
+
+// text says it in English, for the record, the API and the command line.
+func (w *RoomWait) text(dest string) string {
+	amount := humanBytes
+	if w.Kind == "cpu" {
+		amount = func(n int64) string { return fmt.Sprintf("%d vCPUs", n) }
+	}
+	var s string
+	switch w.Kind {
+	case "disk":
+		s = fmt.Sprintf("%s on %s: this VM may need up to %s, and datastore %s has %s free", roomWaits, dest, amount(w.Need), w.Datastore, amount(w.Free))
+		if w.ReservedVMs > 0 {
+			s += fmt.Sprintf(", but new VMs whose first copy has not finished (%d) may still write up to %s there", w.ReservedVMs, amount(w.Reserved))
+		}
+	case "memory":
+		s = fmt.Sprintf("%s on %s: this VM needs %s of memory, and the healthy nodes have %s left", roomWaits, dest, amount(w.Need), amount(w.Free))
+	default:
+		s = fmt.Sprintf("%s on %s: this VM needs %s, and the healthy nodes have %s left", roomWaits, dest, amount(w.Need), amount(w.Free))
+	}
+	if w.AheadVMs > 0 {
+		s += fmt.Sprintf("; machines ahead of it in the line (%d) need %s", w.AheadVMs, amount(w.Ahead))
+	}
+	if w.Kind == "disk" {
+		s += ". This counts full disk sizes, less what a running copy has done: the most the VMs can write. The real data is often less"
+	}
+	return s + ". Nothing has failed: the VM is created by itself once there is enough room"
+}
+
+// committedOn: what the new VMs on a datastore (same) that exist but whose first
 // copy has not finished may still write (MiB), other than j. m.mu held.
-func (m *Manager) committedOn(key string, j *Job) (mb int64, n int) {
+func (m *Manager) committedOn(same func(*Job) bool, j *Job) (mb int64, n int) {
 	for _, o := range m.Jobs {
-		if o == j || o.VM == nil || o.Spec == nil || o.State == "done" || m.storeKey(o) != key {
+		if o == j || o.VM == nil || o.Spec == nil || o.State == "done" || !same(o) {
 			continue
 		}
 		copied := false
@@ -240,12 +286,34 @@ func (m *Manager) committedOn(key string, j *Job) (mb int64, n int) {
 		if copied {
 			continue // its data is on the datastore already: in the free space
 		}
-		for _, d := range o.Spec.DiskMB {
-			mb += d
-		}
+		mb += (leftToWrite(o) + 1<<20 - 1) >> 20
 		n++
 	}
 	return mb, n
+}
+
+// leftToWrite: the most j's first copy may still write on its new disks, in
+// bytes. What the running pass has gone over is on the datastore already
+// (and so no longer in its free space): counting the full size until the
+// copy ended counted it twice. Where the source's platform says which areas
+// were never written (ReadLeft), only the rest can still come. Without a
+// running pass it is the full size: the safe side. m.mu held.
+func leftToWrite(j *Job) int64 {
+	full := diskOf(j.Spec) << 20
+	p := j.Progress
+	if p == nil || j.State != "syncing" || p.TotalSize <= 0 || p.TotalDone < 0 {
+		return full
+	}
+	left := full - p.TotalDone
+	// ReadLeft counts the disks after this one by the plan of the pass:
+	// of use only when that plan is the whole of the disks.
+	if p.ReadLeft > 0 && p.ReadLeft < left && p.TotalSize>>20 >= full>>20-int64(len(j.Spec.DiskMB))<<10 {
+		left = p.ReadLeft
+	}
+	if left < 0 {
+		left = 0
+	}
+	return left
 }
 
 // CapacityState is what a destination offered at the last look before a
@@ -337,7 +405,18 @@ func (m *Manager) checkRoom(j *Job, drv dest.Driver) error {
 	}
 	// Disks of VMs already created there but not yet copied are thin: what
 	// they will still write is not in the free space yet.
-	promised, created := m.committedOn(m.storeKey(j), j)
+	// Only what goes to the same datastore counts: machines of one
+	// destination can have datastores of their own.
+	j.Store = cs.Datastore
+	mine := m.storeKey(j)
+	j.roomTaken = true
+	named := m.storeKey(j) // the same place by the name the platform gave
+	j.roomTaken = false
+	same := func(o *Job) bool {
+		k := m.storeKey(o)
+		return o == j || strings.EqualFold(k, mine) || strings.EqualFold(k, named)
+	}
+	promised, created := m.committedOn(same, j)
 	freeDisk := cs.DiskFree - promised<<20
 	var freeCPU, freeMem int64
 	if cs.Cluster != nil {
@@ -346,13 +425,26 @@ func (m *Manager) checkRoom(j *Job, drv dest.Driver) error {
 	// Walk the machines in their order: those being created (this one among
 	// them) first, then the line. Each takes its share of the room.
 	var short string
-	jFits := true
+	jFits, before := true, true
+	var aheadCPU, aheadMem, aheadDisk int64
+	ahead, aheadHere := 0, 0
 	for _, o := range m.planned(j) {
 		cpu, mem, disk := int64(o.Spec.CPUs), o.Spec.MemoryMB<<20, diskOf(o.Spec)<<20
+		if !same(o) {
+			disk = 0 // on another datastore
+		}
 		cs.PlannedVMs++
 		cs.PlannedVCPU += cpu
 		cs.PlannedMemory += mem
 		cs.PlannedDisk += disk
+		if o == j {
+			before = false
+		} else if before {
+			ahead, aheadCPU, aheadMem, aheadDisk = ahead+1, aheadCPU+cpu, aheadMem+mem, aheadDisk+disk
+			if disk > 0 {
+				aheadHere++
+			}
+		}
 		if short != "" {
 			if o == j {
 				jFits = false
@@ -381,17 +473,22 @@ func (m *Manager) checkRoom(j *Job, drv dest.Driver) error {
 	}
 	if jFits {
 		j.roomTaken = true // until its creation ended (provision)
+		j.RoomWait = nil
+		if strings.HasPrefix(j.Detail, roomWaits) {
+			j.Detail = ""
+		}
 		return nil
 	}
-	var why string
+	w := &RoomWait{AheadVMs: ahead}
 	switch short {
 	case "datastore space":
-		why = fmt.Sprintf("datastore %s has %s free, and the %d new VMs already created there and not yet copied may still write %s", cs.Datastore, humanBytes(cs.DiskFree), created, humanBytes(promised<<20))
+		w.Kind, w.Datastore, w.Need, w.Free, w.Ahead = "disk", cs.Datastore, diskOf(j.Spec)<<20, cs.DiskFree, aheadDisk
+		w.Reserved, w.ReservedVMs, w.AheadVMs = promised<<20, created, aheadHere
 	case "memory":
-		why = fmt.Sprintf("its %d healthy nodes have %s of memory left to give", cs.Healthy, humanBytes(cs.MemTotal-cs.MemUsed))
+		w.Kind, w.Need, w.Free, w.Ahead = "memory", j.Spec.MemoryMB<<20, cs.MemTotal-cs.MemUsed, aheadMem
 	default:
-		why = fmt.Sprintf("its %d healthy nodes have %d vCPUs left to give", cs.Healthy, cs.VCPUTotal-cs.VCPUUsed)
+		w.Kind, w.Need, w.Free, w.Ahead = "cpu", int64(j.Spec.CPUs), cs.VCPUTotal-cs.VCPUUsed, aheadCPU
 	}
-	return errNoRoom{fmt.Sprintf("waits for room: %s has room for %d of the %d new VMs planned there (%s): %s. It is created by itself once there is room (copies finish, VMs are removed, or the ceiling is raised on the platform)",
-		j.Destination, cs.Fits, cs.PlannedVMs, short, why)}
+	j.RoomWait = w
+	return errNoRoom{w.text(j.Destination)}
 }

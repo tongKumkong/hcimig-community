@@ -2678,10 +2678,12 @@ side to see which operating systems go through end to end and where the others s
 #### Machines wait to be created
 
 - You see: "waits for its new VM to be created: place 12 of 300 in the line for hci-a, which takes 4
-  creations at once", or "waits for room: hci-a has room for 20 of the 300 new VMs planned there (...):
-  ... It is created by itself once there is room (copies finish, VMs are removed, or the ceiling is
-  raised on the platform)".
+  creations at once", or "waits for room on hci-a: this VM may need up to 500.0 GiB, and datastore
+  X has 3.7 TiB free, but new VMs whose first copy has not finished (2) may still write up to 16.8 TiB
+  there. ...". The machine's page says "Waiting for datastore space" (or memory, or vCPUs).
 - Why: the creation line, or the datastore or memory on HCI is full counting what is already promised.
+  Disks count with their full size, not with the data in them, less what a running first copy has done:
+  it is the worst case. Only VMs on the same datastore count. No setting of hcimig raises this limit.
 - What to do: free space on HCI, or split the wave. Cause `destination-full:hci-a`.
 
 #### Lines on a new VM that look like errors but are not

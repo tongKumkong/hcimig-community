@@ -2366,10 +2366,12 @@ bundle ทั้งสองแบบมี `os-results.jsonl`: หนึ่ง�
 #### เครื่องรอการสร้าง VM
 
 - สิ่งที่เห็น: "waits for its new VM to be created: place 12 of 300 in the line for hci-a, which takes 4
-  creations at once" หรือ "waits for room: hci-a has room for 20 of the 300 new VMs planned there (...):
-  ... It is created by itself once there is room (copies finish, VMs are removed, or the ceiling is raised
-  on the platform)"
+  creations at once" หรือ "waits for room on hci-a: this VM may need up to 500.0 GiB, and datastore
+  X has 3.7 TiB free, but new VMs whose first copy has not finished (2) may still write up to 16.8 TiB
+  there. ..." หน้าของเครื่องแสดง "รอพื้นที่ว่างบน datastore" (หรือ memory หรือ vCPU)
 - สาเหตุ: คิวการสร้าง หรือ datastore หรือ memory บน HCI เต็มเมื่อนับรวมสิ่งที่จองไว้แล้ว
+  ดิสก์นับตามขนาดเต็ม ไม่ใช่ตามข้อมูลจริง หักส่วนที่การคัดลอกครั้งแรกทำไปแล้ว คือคิดกรณีที่ใช้มากที่สุด
+  นับเฉพาะ VM ที่อยู่บน datastore เดียวกัน ไม่มีค่าใน hcimig ที่เพิ่มเพดานนี้ได้
 - ทำอย่างไร: เพิ่มพื้นที่บน HCI หรือแบ่ง wave cause คือ `destination-full:hci-a`
 
 #### บรรทัดบน VM ใหม่ที่ดูเหมือน error แต่ไม่ใช่

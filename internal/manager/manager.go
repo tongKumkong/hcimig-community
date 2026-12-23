@@ -759,6 +759,13 @@ type Job struct {
 	// then. roomTaken: it passed that check and is being created.
 	capHeldUntil time.Time
 	roomTaken    bool
+	// RoomWait: the figures behind "waits for room" in Detail, for a page
+	// to say it in its own language (create.go). Of use only while Detail
+	// says so.
+	RoomWait *RoomWait `json:"room_wait,omitempty"`
+	// Store: the datastore the platform named when the room for the new VM
+	// was looked at, just before it was created (create.go, storeOf).
+	Store string `json:"store,omitempty"`
 	// reimagedFor: the manager build for which the new VM was last
 	// restarted from the boot image (reimage.go).
 	reimagedFor string
