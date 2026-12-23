@@ -1260,7 +1260,10 @@ func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Comma
 	trace.Secret(cmd.Token)
 	if cmd.Final {
 		// The applications wait for this pass: normal priority (prio.go).
-		defer prioForFinal()()
+		defer prioNormal("the final pass")()
+	} else if cmd.NormalPriority {
+		// Chosen for this machine (its setting copy_priority).
+		defer prioNormal("this copy, as chosen for this machine")()
 	}
 	lt := tl().With(cmd.Job, cmd.Pass)
 	cs := lt.Step("connect", trace.F{"targets": cmd.Targets, "relay": cmd.Relay})

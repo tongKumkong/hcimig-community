@@ -147,6 +147,13 @@ func (f *Fake) Record(id string) map[string]interface{} {
 	return out
 }
 
+// SetNoPolicyList sets NoPolicyList while the fake is being asked.
+func (f *Fake) SetNoPolicyList(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.NoPolicyList = on
+}
+
 // SetTools sets a VM's vtool_installed (1 once the tools run in it).
 func (f *Fake) SetTools(id string, v int) {
 	f.mu.Lock()

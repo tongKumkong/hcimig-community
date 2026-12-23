@@ -38,6 +38,9 @@ import (
 //	tpm                source | on | off: whether the new VM gets a TPM 2.0
 //	                   (source: when the source has a TPM; job param tpm,
 //	                   absent = source). Until the new VM is made
+//	copy_priority      low | normal: how an agent on a running machine (or
+//	                   on a Hyper-V host) copies next to that machine's own
+//	                   programs (job param copy_priority, absent = low)
 //
 // All of them are read when a copy or the cutover starts, so a change
 // holds from the next copy. None can change once the cutover has started.
@@ -77,6 +80,25 @@ func checkCopyLimits(path string, limitMbps, intervalMin int) error {
 		return errIntervalMin
 	}
 	return nil
+}
+
+// copyPriority: the job's setting copy_priority (low when it has none).
+func copyPriority(j *Job) string {
+	if j != nil && j.Params["copy_priority"] == "normal" {
+		return "normal"
+	}
+	return "low"
+}
+
+// copyPriorityApplies: hcimig reads this source from within a running
+// machine that has other work: its own agent, or a Hyper-V host's. Other
+// readers run on a collector or the boot image, at normal priority always.
+func copyPriorityApplies(src *Node) bool {
+	if src == nil || src.Machine == nil || src.Machine.BootImage {
+		return false
+	}
+	p := src.Machine.Platform
+	return p == "linux" || p == "windows" || p == "hyperv"
 }
 
 func settingsBy(arg, by string) string {
@@ -274,6 +296,26 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 			}
 		}
 	}
+	prio := copyPriority(j)
+	wasPrio := prio
+	if raw, ok := in["copy_priority"]; ok {
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil || (v != "low" && v != "normal") {
+			return errors.New("copy_priority: low or normal")
+		}
+		if v == "normal" && !copyPriorityApplies(m.Nodes[j.SourceNode]) {
+			return errors.New("copy_priority: only for a running machine with the hcimig agent on its own system, or a VM read on its Hyper-V host (other sources are read at normal priority already)")
+		}
+		if v != prio {
+			prio = v
+			f["copy_priority"] = v
+			if v == "normal" {
+				said = append(said, "copies run at normal priority on the source, next to its own programs (an agent older than this setting stays at low priority until it is updated)")
+			} else {
+				said = append(said, "copies run at low priority on the source, below its own programs (the final copy at normal priority)")
+			}
+		}
+	}
 	// The display adapter after the cutover: it is set at the switch to the
 	// system's own disk, so it can be chosen until then.
 	display := j.Params["display"]
@@ -371,9 +413,9 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 	}
 	for k := range in {
 		switch k {
-		case "limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm", "display":
+		case "limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm", "display", "copy_priority":
 		default:
-			keys := []string{"limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm", "display"}
+			keys := []string{"limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm", "display", "copy_priority"}
 			sort.Strings(keys)
 			return fmt.Errorf("settings: %q cannot be changed here (these can: %s)", k, strings.Join(keys, ", "))
 		}
@@ -444,6 +486,16 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 				j.Params = map[string]string{}
 			}
 			j.Params["nutanix_pd"] = pd
+		}
+	}
+	if prio != wasPrio {
+		if prio == "low" {
+			delete(j.Params, "copy_priority")
+		} else {
+			if j.Params == nil {
+				j.Params = map[string]string{}
+			}
+			j.Params["copy_priority"] = prio
 		}
 	}
 	if display != wasDisplay {

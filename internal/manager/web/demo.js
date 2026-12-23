@@ -1943,7 +1943,7 @@
     var lp = j.passes.filter(function (p) { return p.ok; }).pop(), r = this.recordOf(j), notNow = '', cr = this.cutoverRoles(j);
     if (j.state === 'done' || j.state === 'cutover') notNow = 'the cutover has started or is over';
     else if (j.state === 'syncing') notNow = 'a copy is running';
-    else if (j.state !== 'synced' && j.state !== 'ready') notNow = 'the machine is not copied and ready (' + j.state + ')';
+    else if (j.state !== 'synced' && j.state !== 'ready' && j.state !== 'failed') notNow = 'the machine is not copied and ready (' + j.state + ')';
     var size = (j.progress && j.progress.total_size) || 64 * 1073741824, cmp = r.mode === 'checked' && !j.record_wrong;
     var fc = Object.assign({}, j.cutover_forecast || { reads: 'written', seconds: 90 }, { how: r.how, record: r.mode, record_proven: false, compare_first: cmp, compare_seconds: cmp ? Math.round(size / 180e6) : 0 });
     if (lp) { var end = Date.parse(lp.start) + (lp.seconds || 0) * 1000; fc.last_copy_at = iso(end); fc.last_copy_age_s = Math.max(0, Math.round((Date.now() - end) / 1000)); }
@@ -2093,7 +2093,7 @@
         if ('limit_mbps' in ch && !(ch.limit_mbps >= 0 && ch.limit_mbps <= 100000 && Math.floor(ch.limit_mbps) === ch.limit_mbps)) throw fail('limit_mbps: a whole number of Mbit/s, 0 for no limit');
         if ('keep_mac' in ch && !!ch.keep_mac !== !!j.keep_mac && j.vm && this.isManual(j)) throw fail('keep_mac: the new VM was made by hand with its cards: set their MAC addresses on the platform');
         Object.keys(ch).forEach(function (k) {
-          if (['limit_mbps', 'path', 'freeze', 'start_destination', 'keep_agent', 'keep_mac', 'virtio', 'cpus', 'memory_mb', 'nutanix_pd', 'pause_hold', 'stop_services', 'shadow_set', 'tpm', 'display'].indexOf(k) < 0) throw fail('settings: "' + k + '" cannot be changed here');
+          if (['limit_mbps', 'path', 'freeze', 'start_destination', 'keep_agent', 'keep_mac', 'virtio', 'cpus', 'memory_mb', 'nutanix_pd', 'pause_hold', 'stop_services', 'shadow_set', 'tpm', 'display', 'copy_priority'].indexOf(k) < 0) throw fail('settings: "' + k + '" cannot be changed here');
         });
         if ('virtio' in ch) { j.params = j.params || {}; if (ch.virtio) delete j.params.virtio; else j.params.virtio = 'off'; delete ch.virtio; }
         // A Linux agent only: the pause kept until the source is off the network (job param).
@@ -2117,6 +2117,13 @@
           j.params = Object.assign({}, j.params); if (names.length) j.params.stop_services = names.join(','); else delete j.params.stop_services; delete ch.stop_services;
         }
         if ('shadow_set' in ch) { j.params = Object.assign({}, j.params); if (ch.shadow_set) delete j.params.shadow_set; else j.params.shadow_set = 'off'; delete ch.shadow_set; }
+        // An agent on a running machine, or a Hyper-V host's: its priority there (job param).
+        if ('copy_priority' in ch) {
+          var pm = (this.nodes[j.source_node] || {}).machine || {};
+          if (ch.copy_priority !== 'low' && ch.copy_priority !== 'normal') throw fail('copy_priority: low or normal');
+          if (ch.copy_priority === 'normal' && (pm.boot_image || ['linux', 'windows', 'hyperv'].indexOf(pm.platform) < 0)) throw fail('copy_priority: only for a running machine with the hcimig agent on its own system, or a VM read on its Hyper-V host (other sources are read at normal priority already)');
+          j.params = Object.assign({}, j.params); if (ch.copy_priority === 'normal') j.params.copy_priority = 'normal'; else delete j.params.copy_priority; delete ch.copy_priority;
+        }
         // A Nutanix VM only: tracking through a protection domain (job param).
         if ('nutanix_pd' in ch) {
           var sn = this.nodes[j.source_node];

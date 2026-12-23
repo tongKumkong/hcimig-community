@@ -362,6 +362,7 @@
       var three = function (k) { return U.select(S, k, [['', t('fl.set.leave')], ['yes', t('common.yes')], ['no', t('common.no')]], { key: 'fl-set-' + k }); };
       return el('div', { class: 'stack', 'data-bulk-settings': '1' },
         U.field(t('setup.limit'), U.input(S, 'limit', { inputmode: 'numeric', key: 'fl-set-limit', placeholder: t('fl.set.leave') }), { hint: t('fl.set.limitHint'), optional: true }),
+        K.feat && K.feat('settings.copy-priority') ? U.field(t('setup.prio'), U.select(S, 'prio', [['', t('fl.set.leave')], ['low', t('prio.low')], ['normal', t('prio.normal')]], { key: 'fl-set-prio' }), { hint: t('prio.bulkHint') }) : null,
         U.field(t('setup.path'), U.select(S, 'path', [['', t('fl.set.leave')], ['auto', t('path.auto')], ['direct', t('path.direct')], ['relay', t('path.relay')]], { key: 'fl-set-path' })),
         SET3.filter(function (x) { return x[0] !== 'virtio' || (K.feat && K.feat('settings.virtio')); }).map(function (x) { return U.field(t(x[1]), three(x[0])); }));
     }
@@ -370,6 +371,7 @@
     function settingsOf(S) {
       var out = {}, lim = String(S.limit || '').trim();
       if (lim !== '') { if (!/^(0|[1-9]\d{0,5})$/.test(lim)) return null; out.limit_mbps = +lim; }
+      if (S.prio) out.copy_priority = S.prio;
       if (S.path) out.path = S.path;
       SET3.forEach(function (x) { var v = S[x[0]]; if (!v) return; if (x[0] === 'remove_agent') out.keep_agent = v === 'no'; else out[x[0]] = v === 'yes'; });
       return out;
@@ -447,7 +449,7 @@
         var at = U.input(form, 'at', { type: 'datetime-local', key: 'fl-at' });
         body = U.field(t('fl.planAt'), at, { hint: t('fl.planHint') });
       }
-      if (action === 'settings') { form.set = { limit: '', path: '' }; SET3.forEach(function (x) { form.set[x[0]] = ''; }); body = settingsBody(form.set); }
+      if (action === 'settings') { form.set = { limit: '', path: '', prio: '' }; SET3.forEach(function (x) { form.set[x[0]] = ''; }); body = settingsBody(form.set); }
       if (action === 'source-after') {
         // No default: "leave it as it is" is never changed unless chosen.
         body = el('div', null, el('p', { class: 'small' }, t('fl.afterIntro')),

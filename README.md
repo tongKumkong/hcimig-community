@@ -139,6 +139,7 @@ The manager also runs as a program on Linux, macOS or Windows:
 - The boot disk is always sent first and lands on the VM's first disk slot.
 - Agents run below the machine's own programs (CPU and disk priority) during copies; only the final copy
   runs at normal priority.
+  A machine whose copy is too slow that way can be set to normal priority (*Copy priority on the source*).
 - Older vCenter and ESXi that offer only old TLS settings (RSA cipher suites, TLS 1.0/1.1) are reached:
   hcimig steps down by itself, still checking the certificate, and says that it did.
 

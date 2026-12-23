@@ -60,7 +60,10 @@ func (m *Manager) cutoverNotNow(j *Job) (notNow string, scpAsked bool, scp strin
 		notNow = "the cutover has started or is over"
 	case j.State == "syncing":
 		notNow = "a copy is running"
-	case j.State != "synced" && j.State != "ready":
+	case j.State != "synced" && j.State != "ready" && j.State != "failed":
+		// "failed" can (cutoverCanStart): a cutover whose final copy failed is
+		// ordered again. Refused here, the dialog blocked "Run cutover again"
+		// (a site, 2026-12-23: a backup's snapshot was on the VMware VM).
 		notNow = "the machine is not copied and ready (" + j.State + ")"
 	case src == nil || !src.online():
 		notNow = "the source is not reporting in"

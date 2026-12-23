@@ -596,7 +596,8 @@ destination's settings:
   afterwards does not change this line, because the VM does not move.
 
 *Change settings* (the machine's page, under *Settings*) changes what was chosen at the set-up, until the
-cutover starts: the speed limit, the data path, pausing writes during the final copy, starting the new VM
+cutover starts: the speed limit, the copy priority on the source (an agent on a running machine, or a
+Hyper-V host: low, the default, or normal), the data path, pausing writes during the final copy, starting the new VM
 after the cutover, removing the agent, keeping the MAC addresses, the disk type the new VM starts from
 (VirtIO when its system has the driver, or IDE), and what is done to the source at cutover. Until the new VM is made, the same form has its size: CPU and memory (the source's values are
 shown; memory is rounded up to a multiple of 512 MB). Once the VM is made, change its size on the platform

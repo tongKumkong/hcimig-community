@@ -19,7 +19,7 @@ func TestPriorityLowAndFinal(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("going back to normal priority needs root, as the agent's service has")
 	}
-	defer func() { setLowPriority(false); prioOn, prioLow = false, false }()
+	defer func() { setLowPriority(false); prioOn, prioLow, prioRaised = false, false, 0 }()
 	prioLowAtStart()
 	if !prioOn {
 		t.Fatal("not lowered")
@@ -35,9 +35,14 @@ func TestPriorityLowAndFinal(t *testing.T) {
 		return
 	}
 	syscall.Setpriority(syscall.PRIO_PROCESS, 0, 10)
-	back := prioForFinal()
+	back := prioNormal("the final pass")
 	allNice(t, 0)
+	// A second pass at normal priority: the agent stays up until both are over.
+	back2 := prioNormal("this copy")
 	back()
+	prioRefresh()
+	allNice(t, 0)
+	back2()
 	allNice(t, 10)
 }
 

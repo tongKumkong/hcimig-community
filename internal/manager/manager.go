@@ -168,6 +168,11 @@ type Command struct {
 	// after the other, instead of one set of all volumes (the job's
 	// setting shadow_set=off).
 	NoShadowSet bool `json:"no_shadow_set,omitempty"`
+	// NormalPriority (sync, an agent on a running machine or a Hyper-V
+	// host): this copy runs at normal priority (the job's setting
+	// copy_priority=normal). A final copy always does. A reader that does
+	// not know the field stays at low priority.
+	NormalPriority bool `json:"normal_priority,omitempty"`
 }
 
 // Node is an enrolled agent (source) or receiver (destination VM).
@@ -4258,7 +4263,7 @@ func (m *Manager) startPass(j *Job, final bool) error {
 	c := Command{Cmd: "sync", Job: j.ID, Token: j.Token, Final: final, Compress: !j.NoCompress, LimitMbps: m.limitFor(j),
 		Disks: j.Disks, PlainDisks: j.Plain, PlainIDs: j.PlainIDs, Options: map[string]string{}, Pass: j.PassNo, Last: j.Memo, NoAlloc: j.NoAlloc,
 		Expect: j.SrcDisks, ExpectNames: diskNamesHold(src) && transfer.DisksNamed(j.SrcDisks),
-		NoShadowSet: j.Params["shadow_set"] == "off",
+		NoShadowSet: j.Params["shadow_set"] == "off", NormalPriority: copyPriority(j) == "normal" && copyPriorityApplies(src),
 	}
 	if src.Machine != nil && src.Machine.Platform == "nutanix" {
 		c.ProtectionDomain = nutanixPDMode(j)

@@ -14,7 +14,7 @@
   var H = 3600000, D = 24 * H;
   // The calls this demo knows, as an up-to-date manager would list them.
   // GET /api/capabilities, as docs/api.md lists them.
-  var FEATURES = ['after-check', 'notifications', 'hooks', 'accounts', 'accounts.sessions', 'archive', 'backup', 'batch', 'batch.selects', 'capabilities', 'machines.half-made', 'scp.deep-check', 'settings.virtio', 'destinations.rename', 'act.remove-with-vm', 'nodes.forget-stops-reader', 'collector.where', 'scp.route-policy-image', 'machines.no-tools', 'connections.server-name',
+  var FEATURES = ['after-check', 'notifications', 'hooks', 'accounts', 'accounts.sessions', 'archive', 'backup', 'batch', 'batch.selects', 'capabilities', 'machines.half-made', 'scp.deep-check', 'settings.virtio', 'destinations.rename', 'act.remove-with-vm', 'nodes.forget-stops-reader', 'collector.where', 'scp.route-policy-image', 'settings.copy-priority', 'machines.no-tools', 'connections.server-name',
     'connections.tree', 'connections.tree.folder', 'connections.vms', 'jobs.target', 'jobs.time-zone',
     'machines', 'machines.act', 'machines.act.operations', 'machines.apply-rules', 'machines.pipeline', 'machines.plan', 'manager.new-vm-key', 'options.ceilings', 'options.source-free', 'manager.network',
     'mappings', 'mappings.resolve', 'mappings.resolve.networks', 'mappings.scp-ids', 'scp',

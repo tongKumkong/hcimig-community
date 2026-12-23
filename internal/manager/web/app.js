@@ -2859,6 +2859,7 @@
         : j.raid_as_is ? [t('setup.raid'), el('span', { 'data-job-plain': '0' }, t('detail.raidAsIs'))] : null,
       (j.params || {}).adapt === 'off' ? [t('setup.asIs'), el('span', { 'data-job-asis': '1' }, t('common.yes'))] : null,
       [t('setup.limit'), j.limit_mbps ? t('setup.limitValue', { n: j.limit_mbps }) : t('setup.limitNone')],
+      hasPrio(it.src) ? [t('setup.prio'), el('span', { 'data-copy-priority': prioMode(j) }, t('prio.' + prioMode(j)))] : null,
       [t('setup.path'), t(path)],
       j.no_compress ? [t('detail.compress'), t('common.no')] : null,
       [t('rec.field'), el('span', { 'data-record-now': (j.params || {}).change_record || 'default' }, t('rec.mode.short.' + ((j.params || {}).change_record || 'default')))]
@@ -2872,7 +2873,7 @@
     A.forms.jset = { id: j.id, limit_mbps: j.limit_mbps ? String(j.limit_mbps) : '', path: j.path || 'auto', freeze: !!j.freeze, start_destination: !!j.start_destination,
       remove_agent: !j.keep_agent, keep_mac: !!j.keep_mac, virtio: (j.params || {}).virtio !== 'off', after: C.sourceAfter(j), err: null, limErr: null,
       cpus: String((j.spec || {}).cpus || ''), mem_gb: (j.spec || {}).memory_mb ? String(Math.round((j.spec.memory_mb / 1024) * 100) / 100) : '', sizeErr: null,
-      record: (j.params || {}).change_record || 'default', nutanix_pd: nxpdMode(j), tpm: tpmMode(j), display: displayMode(j) };
+      record: (j.params || {}).change_record || 'default', nutanix_pd: nxpdMode(j), tpm: tpmMode(j), display: displayMode(j), copy_priority: prioMode(j) };
     A.forms.retarget = null; A.forms.rewave = null; render();
   }
   function settingsForm(it, F) {
@@ -2893,6 +2894,7 @@
       if (canSize && F.tpm !== tpmMode(j)) ch.tpm = F.tpm;
       if (!it.manual && F.display !== displayMode(j)) ch.display = F.display;
       if ((lim ? +lim : 0) !== (j.limit_mbps || 0)) ch.limit_mbps = lim ? +lim : 0;
+      if (hasPrio(it.src) && F.copy_priority !== prioMode(j)) ch.copy_priority = F.copy_priority;
       if (F.path !== (j.path || 'auto')) ch.path = F.path;
       if (canFreeze(m) && F.freeze !== !!j.freeze) ch.freeze = F.freeze;
       if (!it.manual && F.start_destination !== !!j.start_destination) ch.start_destination = F.start_destination;
@@ -2915,6 +2917,7 @@
     };
     return el('div', { class: 'retarget', 'data-form': 'jset' }, el('p', { class: 'small muted' }, t('jset.intro')),
       U.field(t('setup.limit'), U.input(F, 'limit_mbps', { inputmode: 'numeric', placeholder: t('setup.limitNone'), key: 'js-limit' }), { hint: t('setup.limitHint'), error: F.limErr, optional: true }),
+      hasPrio(it.src) ? U.field(t('setup.prio'), U.select(F, 'copy_priority', [['low', t('prio.low')], ['normal', t('prio.normal')]], { key: 'js-prio' }), { hint: t('prio.hint') }) : null,
       U.field(t('setup.path'), U.select(F, 'path', [['auto', t('path.auto')], ['direct', t('path.direct')], ['relay', t('path.relay')]], { key: 'js-path' })),
       canFreeze(m) ? U.checkbox(F, 'freeze', t(m.platform === 'linux' ? 'setup.freeze.linux' : 'setup.freeze'), t(m.platform === 'vmware' ? 'setup.freezeHint.vmware' : 'setup.freezeHint.linux'), { key: 'js-freeze' }) : null,
       it.manual ? null : U.checkbox(F, 'start_destination', t('setup.start'), t('setup.startHint'), { key: 'js-start' }),
@@ -3511,6 +3514,11 @@
   // protection domain (job param nutanix_pd: auto, the default when unset;
   // existing; off).
   function isNutanix(n) { return !!n && (((n.machine || {}).platform || n.platform) === 'nutanix'); }
+  // hcimig reads it from within a running machine (its own agent, or the
+  // Hyper-V host's), so the copy's priority there is a choice (job param
+  // copy_priority: low, the default when unset; normal).
+  function hasPrio(n) { var m = (n && n.machine) || {}; return !m.boot_image && ['linux', 'windows', 'hyperv'].indexOf(m.platform) >= 0 && feat('settings.copy-priority'); }
+  function prioMode(j) { return ((j && j.params) || {}).copy_priority === 'normal' ? 'normal' : 'low'; }
   function nxpdMode(j) { var v = ((j && j.params) || {}).nutanix_pd; return v === 'existing' || v === 'off' ? v : 'auto'; }
   // nxpdHint: what the chosen value does for this VM; when the inventory
   // already knows the protection domain it is in, says so by name.

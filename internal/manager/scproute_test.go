@@ -372,7 +372,7 @@ func TestSCPRouteStoragePolicyAndImage(t *testing.T) {
 		t.Fatalf("cleared choices stay: %v", p)
 	}
 	// An SCP that lists no policies: the route still reads.
-	f.NoPolicyList = true
+	f.SetNoPolicyList(true)
 	if code, ch := scpRouteCall(t, m, "GET", scptest.PoolA, ""); code != 200 || strings.Contains(mustJSON(ch), "2_replica") {
 		t.Fatalf("without the policy list: %d %v", code, ch)
 	}

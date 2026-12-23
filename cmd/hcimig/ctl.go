@@ -115,6 +115,8 @@ Commands:
                                 after SERVICE_NAME, e.g. --set "stop_services=MSSQLSERVER;W3SVC".
                                 None by default. shadow_set=off: a shadow copy per volume instead of
                                 one set of all volumes with the applications' writers.
+                                copy_priority=normal: an agent on the running machine copies at
+                                normal priority instead of below the machine's own programs.
          --no-quiesce           writes on the source are not paused for the final copy. The pause
                                 exists for a Linux machine read by its agent (its file systems are
                                 frozen) and for a VMware VM (a quiesced snapshot); for every other

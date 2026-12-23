@@ -2286,6 +2286,7 @@ for a source, destination, wave and application group in its scope.
 | `answer_look` | `on`, `off` | after the cutover the manager looks whether the new VM answers on its address (a few TCP connects); without it the setting in Settings counts |
 | `catch_up` | `off` | no catch-up copy before the final copy of a cutover |
 | `change_record` | `off`, `checked`, `trusted` | how far the source's record of what changed is trusted ([Trust in a source's record](#trust-in-a-sources-record-of-what-changed)). `trusted` is for an admin only |
+| `copy_priority` | `low` (default), `normal` | an agent on a running machine, or a Hyper-V host's: its copies run below that machine's own programs (`low`) or at normal priority. A final copy always runs at normal priority; other sources are read at normal priority whatever this says |
 | `cpu` | a CPU model name | HCI: the CPU model of the new VM (default: the cluster's own) |
 | `disk_bus` | e.g. `virtio`, `ide` | the new VM's disk type while it copies |
 | `drop_dead_shadow_storage` | `on` (default), `off` | Windows: the unread stores of the source's shadow copies are deleted at the first start (`on`) or stay as files of zeros (`off`) |
@@ -3437,6 +3438,7 @@ before anything is changed. Capability `jobs.settings` (`virtio`:
 | `stop_services` | list of names, or one string | the param `stop_services`; `[]` for none |
 | `shadow_set` | bool | the param `shadow_set` as `on`/`off` |
 | `nutanix_pd` | string | `auto`, `existing`, `off` (a Nutanix VM only) |
+| `copy_priority` | string | `low`, `normal`: the param `copy_priority`; `normal` only for a running machine with the agent on its own system, or a VM read on its Hyper-V host |
 | `cpus` | int 1-512 | the size the new VM is made with; until it is made |
 | `memory_mb` | int | from 512; rounded up to a multiple of 512; until the VM is made |
 | `display` | string | `auto`, `cirrus`, `std`, `qxl`, `vmware`: the display adapter after the cutover; until the cutover |
@@ -3455,7 +3457,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST \
 | 200 | changed (the record says what: `settings changed, from the next copy: speed limit 200 Mbit/s; data path relay`) | |
 | 400 | not a JSON object | `settings: give a JSON object with what changes, e.g. {"limit_mbps": 200, "path": "relay"}` |
 | 400 | in or after the cutover | `the cutover has started or is over: these settings cannot change any more` |
-| 400 | another key | `settings: "disks" cannot be changed here (these can: cpus, freeze, keep_agent, keep_mac, limit_mbps, memory_mb, nutanix_pd, path, pause_hold, shadow_set, start_destination, stop_services, tpm, virtio)` |
+| 400 | another key | `settings: "disks" cannot be changed here (these can: copy_priority, cpus, display, freeze, keep_agent, keep_mac, limit_mbps, memory_mb, nutanix_pd, path, pause_hold, shadow_set, start_destination, stop_services, tpm, virtio)` |
 | 400 | a size after the VM is made | `cpus: the new VM is already made with 2 CPU: change it on the platform after the cutover, or make the new VM again (Change where it goes)` |
 | 400 | a value out of range | e.g. `limit_mbps: a whole number of Mbit/s, 0 for no limit`, `path: auto, direct or relay`, `keep_agent: true or false`, `cpus: a whole number from 1 to 512` |
 | 400 | a key for another kind of source | e.g. `pause_hold: only for a Linux machine with the hcimig agent on its own system`, `nutanix_pd: only for a VM read from a Nutanix AHV cluster` |

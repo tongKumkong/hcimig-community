@@ -2642,6 +2642,18 @@ function stateWith(jobs, extraNodes) {
     const txt = card.textContent;
     assert.ok(txt.indexOf(T('act.cutoverAgain')) >= 0 && txt.indexOf(T('act.cutoverAgain')) < txt.indexOf(T('cut.listTitle')), 'button first, then what it does');
     assert.ok(win.document.getElementById('main').textContent.indexOf(T('todo.srcOn', { src: by('pos-db').src.name })) >= 0, 'a failed cutover says the source still runs');
+    // The button works: the dialog does not say "not now", and the typed name starts the cutover.
+    const again = by('pos-db').job, ordered = []; const act0 = A.demo.world.action;
+    assert.strictEqual(again.state, 'failed');
+    A.demo.world.action = function (id, action) { ordered.push(action); return act0.apply(this, arguments); };
+    card.querySelectorAll('button').filter((b) => b.textContent.indexOf(T('act.cutoverAgain')) >= 0)[0].click(); await win.timers.advance(600);
+    const dlg = win.document.body.querySelector('dialog');
+    assert.ok(dlg && dlg.querySelector('[data-cutover-check]').getAttribute('data-cutover-check') === 'can', 'a failed cutover can be ordered again');
+    const typed = dlg.querySelectorAll('input').filter((i) => i.type !== 'checkbox' && i.type !== 'radio').slice(-1)[0];
+    typed.value = again.name; typed.dispatchEvent(mkEvent('input'));
+    dlg.querySelectorAll('button').filter((b) => b.textContent.indexOf(T('act.cutoverNow')) >= 0)[0].click(); await win.timers.advance(1000);
+    assert.ok(ordered.indexOf('cutover') >= 0, 'and is ordered: ' + ordered.join(','));
+    A.demo.world.action = act0;
     assert.ok(!card.querySelectorAll('button').some((b) => b.textContent.indexOf(T('act.schedule')) >= 0) || !(by('pos-db').job.passes || []).slice(-1)[0].finalized, 'no schedule after an adapted final copy');
     await visit(win, '#/machine/' + encodeURIComponent(by('fileserver').id));
     card = win.document.getElementById('main').querySelector('.card-actions-panel');
@@ -5700,6 +5712,36 @@ function stateWith(jobs, extraNodes) {
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
   });
 
+  await test('copy priority: one setting for a machine read by an agent on it, low unless changed; not offered for a VM read through its platform', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en');
+    const A = win.HC.app, w = A.demo.world;
+    const main = () => win.document.getElementById('main');
+    const plat = (x) => ((w.nodes[x.source_node] || {}).machine || {});
+    const jobs = Object.values(w.jobs).filter((x) => ['new', 'ready', 'synced'].indexOf(x.state) >= 0 && !x.then_cutover);
+    const j = jobs.filter((x) => /^(linux|windows)$/.test(plat(x).platform) && !plat(x).boot_image)[0];
+    const o = jobs.filter((x) => plat(x).platform === 'vmware')[0];
+    assert.ok(j && o, 'one of each');
+    const sent = []; const act = w.action;
+    w.action = function (id, action, arg) { if (action === 'settings') sent.push(JSON.parse(arg)); return act.apply(this, arguments); };
+    const open = async (id) => {
+      await visit(win, '#/machine/' + encodeURIComponent(id)); await win.timers.advance(1500);
+      r3k(main(), 'button', 'd-jset').click(); await win.timers.advance(200);
+      return r3k(main().querySelector('[data-form="jset"]'), 'select', 'js-prio');
+    };
+    for (const v of ['normal', 'low']) {
+      const sel = await open(j.id);
+      assert.ok(sel && sel.querySelectorAll('option').filter((x) => x.selected)[0].value === (v === 'normal' ? 'low' : 'normal'), 'as it is now');
+      sel.value = v; sel.dispatchEvent(mkEvent('change'));
+      r3k(main(), 'button', 'js-save').click(); await win.timers.advance(1500);
+      assert.deepStrictEqual(sent.pop(), { copy_priority: v }, 'only the setting is sent');
+      assert.strictEqual(main().querySelector('[data-copy-priority]').getAttribute('data-copy-priority'), v, 'and read back');
+    }
+    assert.ok(!(await open(o.id)), 'not offered for a VMware VM');
+    assert.throws(() => w.action(o.id, 'settings', JSON.stringify({ copy_priority: 'normal' })), /only for a running machine/);
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
   await test('a Nutanix VM: tracking through a protection domain is one setting (auto, existing, off), auto unless changed, sent as nutanix_pd; the hint names the domain the VM is in; no such setting for other sources', async () => {
     const win = await bootDemo('?demo=1&all=1', 'en');
     const A = win.HC.app, w = A.demo.world;
@@ -7281,7 +7323,7 @@ function stateWith(jobs, extraNodes) {
     const dlg = () => win.document.body.querySelector('dialog');
     const k = (key) => dlg().querySelectorAll('input,select').filter((x) => x.getAttribute('data-key') === key)[0];
     assert.ok(/Only what you choose here changes; each machine keeps the rest/.test(dlg().textContent), 'the dialog says only what is chosen changes');
-    ['fl-set-path', 'fl-set-freeze', 'fl-set-start_destination', 'fl-set-remove_agent', 'fl-set-keep_mac', 'fl-set-virtio'].forEach((x) => {
+    ['fl-set-prio', 'fl-set-path', 'fl-set-freeze', 'fl-set-start_destination', 'fl-set-remove_agent', 'fl-set-keep_mac', 'fl-set-virtio'].forEach((x) => {
       const o = k(x) && k(x).querySelectorAll('option')[0];
       assert.ok(o && o.selected && o.textContent === 'Leave as it is', x + ' starts at "leave as it is"');
     });

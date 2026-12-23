@@ -44,6 +44,7 @@ var apiFeatures = []string{
 	"act.remove-with-vm",        // POST /api/machines/act remove with arg "with-vm": an operation
 	"nodes.forget-stops-reader", // DELETE /api/nodes/{id} stops the reader of a VM read through its platform
 	"destinations.rename",       // POST /api/destinations/{name}/rename
+	"settings.copy-priority",    // action "settings" takes copy_priority (low, normal)
 	"settings.virtio",           // action "settings" takes virtio (the disk type after the cutover)
 	"scp.deep-check",            // POST /api/destinations/{scp destination}/check {"deep": true} makes and deletes a test VM through SCP
 	"machines.half-made",        // job.half_made_vm; action remove-half-made (arg "" or "gone"); provision is refused while one is on record

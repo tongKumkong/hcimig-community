@@ -129,6 +129,18 @@ func TestChangeRecordTrust(t *testing.T) {
 	if !cc.Can || strings.Join(cc.Steps, ",") != "compare,final" || cc.Record.Mode != RecordChecked || cc.Record.Proven {
 		t.Fatalf("cutover check: %+v", cc)
 	}
+	// The final copy of a cutover failed: it can be ordered again, and the
+	// dialog's check says so, as the order itself does.
+	m.mu.Lock()
+	j.State = "failed"
+	cc = m.cutoverCheckOf(j)
+	j.State = "new"
+	early := m.cutoverCheckOf(j)
+	j.State = "failed"
+	m.mu.Unlock()
+	if !cc.Can || cc.NotNow != "" || early.Can {
+		t.Fatalf("cutover check after a failed cutover: %+v; before any copy: %+v", cc, early)
+	}
 	if err := m.Action("j1", "cutover", ""); err != nil {
 		t.Fatal(err)
 	}

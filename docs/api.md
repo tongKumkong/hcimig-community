@@ -489,7 +489,7 @@ For many machines, `settings` on [POST /api/machines/act](api-reference.md#post-
 of what changes; for one, [POST /api/jobs/{id}/settings](api-reference.md#post-apijobsidsettings) with the same object
 in `arg`. The keys: `limit_mbps`, `path`, `freeze`, `stop_services`, `shadow_set`,
 `start_destination`, `keep_agent`, `keep_mac`, `virtio`, `pause_hold`, `cpus`, `memory_mb`,
-`nutanix_pd`, `tpm`. A change holds from the next copy; none can change once the cutover has started.
+`nutanix_pd`, `tpm`, `display`, `copy_priority`. A change holds from the next copy; none can change once the cutover has started.
 
 1. Many machines:
 
