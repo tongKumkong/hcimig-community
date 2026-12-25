@@ -3,6 +3,7 @@ package manager
 import (
 	"errors"
 	"net/http"
+	"time"
 )
 
 // cutoverCheck is GET /api/jobs/{id}/cutover-check: what a cutover chosen
@@ -40,6 +41,15 @@ type cutoverCheck struct {
 	// LiveHold: the last copy of a Windows machine read volumes without a
 	// shadow copy (shadowlive.go): refused as it is, or confirmed.
 	LiveHold *liveHoldView `json:"live_hold,omitempty"`
+	// MomentHold: a final copy of this running Linux machine would not show
+	// one moment, or the last one did not (onemoment.go).
+	MomentHold *momentHoldView `json:"moment_hold,omitempty"`
+	// NotAdapted: the system hcimig copies without being able to adapt it,
+	// by its name, or "?" when none was recognised on the copied disks.
+	NotAdapted string `json:"not_adapted,omitempty"`
+	// StayHold: disks the machine uses and no copy has (staybehind.go):
+	// refused until a person says that they stay behind on purpose.
+	StayHold *stayHoldView `json:"stay_hold,omitempty"`
 }
 
 type cutoverRecord struct {
@@ -64,13 +74,13 @@ func (m *Manager) cutoverNotNow(j *Job) (notNow string, scpAsked bool, scp strin
 		// "failed" can (cutoverCanStart): a cutover whose final copy failed is
 		// ordered again. Refused here, the dialog blocked "Run cutover again"
 		// (a site, 2026-12-23: a backup's snapshot was on the VMware VM).
-		notNow = "the machine is not copied and ready (" + j.State + ")"
+		notNow = "the machine is not copied and ready (it is " + stateWords(j.State) + ")"
 	case src == nil || !src.online():
 		notNow = "the source is not reporting in"
 	case rcv == nil || !rcv.online():
 		notNow = "the new VM is not reporting in"
 	case j.busy != "":
-		notNow = "busy: " + j.busy
+		notNow = errBusy(j.busy).Error()
 	}
 	// A machine going into an SCP pool: what the start of the cutover asks
 	// SCP is asked here, so that a quota or a network refusal is known
@@ -101,10 +111,14 @@ func (m *Manager) cutoverCheckOf(j *Job) *cutoverCheck {
 	c.Unreadable = j.Unreadable
 	c.Roles, c.RoleHold = m.cutoverRoles(j)
 	c.LiveHold = m.liveHoldOf(j)
-	if need, _ := m.compareFirst(j); need {
-		c.Steps = append(c.Steps, "compare")
-	} else if _, ok := m.catchUpFirst(j); ok {
-		c.Steps = append(c.Steps, "catch-up")
+	c.MomentHold = m.momentHoldOf(j)
+	c.NotAdapted = m.notAdaptedAhead(j)
+	c.StayHold = m.stayHoldOf(j)
+	now := time.Now()
+	if n := m.nextRound(j, now, time.Time{}, now); n.first {
+		c.Steps = append(c.Steps, "first")
+	} else if n.what != "" {
+		c.Steps = append(c.Steps, n.what)
 	}
 	c.Steps = append(c.Steps, "final")
 	return c

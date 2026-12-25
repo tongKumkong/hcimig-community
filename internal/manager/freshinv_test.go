@@ -37,14 +37,14 @@ func TestFreshInventoryReachesThePreflight(t *testing.T) {
 		t.Fatalf("the fresh inventory was not taken: %s", got)
 	}
 	pf := strings.Join(Preflight(m.Nodes[n.ID].Machine), "\n")
-	if !strings.Contains(pf, "faulty: vdd1") || strings.Contains(pf, "NOT among the disks") {
+	if !strings.Contains(pf, "faulty: vdd1") || strings.Contains(pf, "disks that are not in this migration") {
 		t.Fatalf("pre-check with every disk:\n%s", pf)
 	}
 	// The same machine with vdd left out of the migration: said first.
 	part := *m.Nodes[n.ID].Machine
 	part.Disks = disks[:2]
 	got := Preflight(&part)
-	if len(got) == 0 || !strings.HasPrefix(got[0], "md RAID set md9 (raid1) has parts on vdd, which is NOT among the disks of this migration (copied: vdc)") {
+	if len(got) == 0 || !strings.HasPrefix(got[0], "md RAID set md9 (raid1) has parts on disks that are not in this migration: vdd (copied: vdc)") {
 		t.Fatalf("a set's disk left out:\n%s", strings.Join(got, "\n"))
 	}
 }

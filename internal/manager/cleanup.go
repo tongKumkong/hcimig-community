@@ -46,6 +46,9 @@ type UninstallResult struct {
 	// ShutdownIn: in how many seconds the machine switches itself off, when
 	// Shutdown is "requested" (0: an agent older than this field).
 	ShutdownIn int `json:"shutdown_in_s,omitempty"`
+	// NetStays: its network, shut for the final copy, stays so until Windows is
+	// down (netshut.go).
+	NetStays bool `json:"net_stays,omitempty"`
 }
 
 // Removal is removing hcimig from one node's machine (Node.Removal).
@@ -55,6 +58,7 @@ type Removal struct {
 	State   string           `json:"state"`
 	Job     string           `json:"job,omitempty"`    // asked at the cutover of this job
 	Forget  bool             `json:"forget,omitempty"` // forget the node once it reports
+	Asked   bool             `json:"asked,omitempty"`  // a person's order, not a cutover's
 	At      time.Time        `json:"at"`
 	Detail  string           `json:"detail,omitempty"`
 	Result  *UninstallResult `json:"result,omitempty"`
@@ -130,7 +134,7 @@ func (m *Manager) startUninstall(n *Node, j *Job, then string, forget bool) {
 		lt, jobID, pass = m.jt(j), j.ID, j.PassNo
 	}
 	r := &Removal{State: "removing", Job: jobID, Forget: forget, At: m.now(), Command: ManualCommand(n.AgentFiles)}
-	n.Removal = r
+	n.Removal, n.removalTold = r, 0
 	// Sent even when the node is silent: it gets it if it comes back
 	// without enrolling again.
 	m.enqueue(n, Command{Cmd: "uninstall", Job: jobID, Pass: pass, Shutdown: shutdown, Disconnect: then == "disconnect"})
@@ -144,9 +148,9 @@ func (m *Manager) startUninstall(n *Node, j *Job, then string, forget bool) {
 	}
 	if !n.online() {
 		r.State = "unreachable"
-		r.Detail = fmt.Sprintf("%s is not reporting, so %s could not be removed from it", n.Name, what)
+		r.Detail = fmt.Sprintf("%s is not reporting in, so %s could not be removed from it", n.Name, what)
 		f["command"] = r.Command
-		lt.Log(trace.Event{Level: trace.Warn, Step: cleanupStep(n), Ph: trace.PhSkip, Msg: r.Detail + "; run this on it: " + r.Command, F: f})
+		lt.Log(trace.Event{Level: trace.Warn, Step: cleanupStep(n), Ph: trace.PhSkip, Msg: r.Detail + "; run this on it: " + r.Command, F: f, InJobLog: j != nil})
 		if j != nil {
 			j.addLog(r.Detail + "; run this on it: " + r.Command)
 		}
@@ -158,11 +162,83 @@ func (m *Manager) startUninstall(n *Node, j *Job, then string, forget bool) {
 	}
 }
 
+// removalTries is how often a node that goes on reporting is told to remove
+// itself before a person has to look.
+const removalTries = 3
+
+// removalAgain tells n once more to remove hcimig from its machine: it reports
+// in, so it is still there, although it was told to go. The order waits in the
+// manager's memory, which a restart empties, and an answer can be lost. The order
+// to switch the machine off that may have come with it is not repeated: a person
+// may have started that machine again since. Called at its poll. m.mu held.
+func (m *Manager) removalAgain(n *Node) {
+	r := n.Removal
+	if r == nil || r.State != "removing" && r.State != "unreachable" || m.removing(n) || n.ordered("uninstall") {
+		return
+	}
+	if j := m.jobOfSource(n.ID); j != nil {
+		own := r.Job == j.ID
+		// Its cutover is not over, or what failed came after its final copy: a
+		// person may still start the new VM from that.
+		open := svcWaits(j) || j.State == "failed" && finalOver(j) && !j.Passes[len(j.Passes)-1].GivenUp && !wentBackNow(j)
+		switch {
+		case own && (open || r.Asked && j.State == "syncing"):
+			return // that decides about it, or its copy ends first
+		case !own || !r.Asked:
+			// Its cutover did not happen, or a migration was set up with it since:
+			// it is still needed.
+			n.Removal = nil
+			m.save()
+			return
+		}
+	}
+	lt, pass := m.tr, 0
+	if j := m.Jobs[r.Job]; j != nil {
+		lt, pass = m.jt(j), j.PassNo
+	}
+	f := trace.F{"node": n.Name, "node_id": n.ID, "try": n.removalTold + 1}
+	if n.removalTold >= removalTries {
+		r.State, r.Detail = "refused", fmt.Sprintf("it was told %d times to remove itself, did not say that it did, and still reports", n.removalTold)
+		f["command"] = r.Command
+		lt.Log(trace.Event{Level: trace.Warn, Step: cleanupStep(n), Ph: trace.PhFail, Msg: fmt.Sprintf("%s did not remove hcimig: %s. Run this on it: %s", n.Name, r.Detail, r.Command), Err: "no answer", F: f})
+		m.save()
+		return
+	}
+	n.removalTold++
+	r.State, r.Detail, r.At = "removing", "", m.now()
+	m.enqueue(n, Command{Cmd: "uninstall", Job: r.Job, Pass: pass})
+	lt.Log(trace.Event{Level: trace.Info, Step: cleanupStep(n), Ph: trace.PhStart, Msg: n.Name + " reports in, and nothing confirmed that hcimig was removed from it: it is told again to remove itself", F: f})
+	m.save()
+}
+
+// removedByHand is the detail of a removal that a person ran on the machine.
+const removedByHand = "by hand, on that machine"
+
+// notRemoved takes back a removal by hand of a source that asks for work after
+// it. The command ends the agent before it reports: this one runs on another
+// machine, and the word came from a copy of its disks (a clone, a test VM, the
+// new VM), which has its id and secret. Called at its poll. m.mu held.
+func (m *Manager) notRemoved(n *Node) {
+	if r := n.Removal; r == nil || r.Result == nil || r.Result.Detail != removedByHand {
+		return
+	}
+	n.Removal = nil
+	msg := fmt.Sprintf("hcimig still runs on %s and reports in: it was removed by hand on a machine with a copy of its disks (a clone, a test VM, the new VM), or the removal did not end it. Nothing changes for this source", n.Name)
+	e := trace.Event{Level: trace.Info, Step: cleanupStep(n), Ph: trace.PhSkip, Msg: msg, F: trace.F{"node": n.Name, "node_id": n.ID}}
+	if j := m.Jobs[n.JobID]; j != nil {
+		m.logEvent(j, msg, e)
+	} else {
+		m.tr.Log(e)
+	}
+	m.save()
+}
+
 // uninstalled records a node's report that it removed itself. m.mu held.
 func (m *Manager) uninstalled(n *Node, res *UninstallResult) {
+	n.given = nil // the answer with that order arrived: not again for a program installed later
 	r := n.Removal
 	if r == nil {
-		r = &Removal{At: m.now(), Command: ManualCommand(n.AgentFiles)}
+		r = &Removal{Job: n.JobID, At: m.now(), Command: ManualCommand(n.AgentFiles)}
 		n.Removal = r
 	}
 	r.Result = res
@@ -173,6 +249,13 @@ func (m *Manager) uninstalled(n *Node, res *UninstallResult) {
 		r.State = "partial"
 	}
 	r.Detail = res.Detail
+	from := n.Name
+	if r.State == "removed" || r.State == "partial" {
+		n.offAt, n.wasOn = time.Now(), false // it ends now; the next lines say so
+		if res.Detail != "" {
+			from += " (" + res.Detail + ")"
+		}
+	}
 	lt := m.tr
 	j := m.Jobs[r.Job]
 	if j == nil {
@@ -183,7 +266,7 @@ func (m *Manager) uninstalled(n *Node, res *UninstallResult) {
 	}
 	f := trace.F{"node": n.Name, "node_id": n.ID, "state": res.State, "removed": res.Removed, "not_found": res.NotFound, "left": res.Left,
 		"program": res.Program, "shutdown": res.Shutdown}
-	msg := fmt.Sprintf("hcimig removed from %s", n.Name)
+	msg := "hcimig removed from " + from
 	switch r.State {
 	case "removed":
 		if res.Program == "after-exit" {
@@ -198,11 +281,11 @@ func (m *Manager) uninstalled(n *Node, res *UninstallResult) {
 		f["command"] = r.Command
 		lt.Log(trace.Event{Level: trace.Info, Step: cleanupStep(n), Ph: trace.PhOK, Msg: msg, F: f})
 	case "partial":
-		msg = fmt.Sprintf("hcimig removed from %s, but not everything: %s", n.Name, strings.Join(res.Left, "; "))
-		lt.Log(trace.Event{Level: trace.Warn, Step: cleanupStep(n), Ph: trace.PhOK, Msg: msg, F: f})
+		msg = fmt.Sprintf("hcimig removed from %s, but not everything: %s", from, strings.Join(res.Left, "; "))
+		lt.Log(trace.Event{Level: trace.Warn, Step: cleanupStep(n), Ph: trace.PhOK, Msg: msg, F: f, InJobLog: j != nil})
 	default:
 		msg = fmt.Sprintf("%s did not remove hcimig: %s", n.Name, res.Detail)
-		lt.Log(trace.Event{Level: trace.Warn, Step: cleanupStep(n), Ph: trace.PhFail, Msg: msg, Err: res.Detail, F: f})
+		lt.Log(trace.Event{Level: trace.Warn, Step: cleanupStep(n), Ph: trace.PhFail, Msg: msg, Err: res.Detail, F: f, InJobLog: j != nil})
 	}
 	if j != nil {
 		j.addLog(msg)
@@ -210,6 +293,7 @@ func (m *Manager) uninstalled(n *Node, res *UninstallResult) {
 		// the cutover waits for this word before it starts the new VM.
 		switch {
 		case res.Shutdown == "requested":
+			j.SrcNetStays = res.NetStays
 			m.sourceSaid(j, true, time.Duration(res.ShutdownIn)*time.Second)
 		case strings.HasPrefix(res.Shutdown, "failed"):
 			m.sourceSaid(j, false, 0)
@@ -225,6 +309,12 @@ func (m *Manager) uninstalled(n *Node, res *UninstallResult) {
 	if r.Forget && (n.JobID == "" || m.Jobs[n.JobID] == nil) {
 		delete(m.Nodes, n.ID)
 	}
+}
+
+// removed: hcimig said that it was removed from n's machine, and did not
+// report from it since. m.mu held.
+func (n *Node) removed() bool {
+	return n.Removal != nil && (n.Removal.State == "removed" || n.Removal.State == "partial") && !n.online()
 }
 
 // forgetHost forgets a Hyper-V host agent and its connection. m.mu held.
@@ -256,13 +346,13 @@ func (m *Manager) checkRemovals() {
 		}
 		r.State = "unreachable"
 		r.Detail = fmt.Sprintf("%s stopped reporting before it confirmed that hcimig was removed", n.Name)
-		lt := m.tr
+		said := r.Detail + "; to be sure, run this on it: " + r.Command
+		e := trace.Event{Level: trace.Warn, Step: cleanupStep(n), Ph: trace.PhFail, Msg: said, Err: "no answer", F: trace.F{"node": n.Name, "node_id": n.ID, "command": r.Command}}
 		if j := m.Jobs[r.Job]; j != nil {
-			lt = m.jt(j)
-			j.addLog(r.Detail + "; to be sure, run this on it: " + r.Command)
+			m.logEvent(j, said, e)
+		} else {
+			m.tr.Log(e)
 		}
-		lt.Log(trace.Event{Level: trace.Warn, Step: cleanupStep(n), Ph: trace.PhFail, Msg: r.Detail + "; to be sure, run this on it: " + r.Command,
-			Err: "no answer", F: trace.F{"node": n.Name, "node_id": n.ID, "command": r.Command}})
 		if n.Kind == "hyperv-host" {
 			m.forgetHost(n)
 		}
@@ -301,9 +391,10 @@ func (m *Manager) UninstallNode(id string, forget bool) (cmd string, err error) 
 		return "", errors.New("the agent is already removing itself")
 	}
 	if !n.online() {
-		return ManualCommand(n.AgentFiles), fmt.Errorf("the agent on %s is not reporting; run this on that machine instead: %s", n.Name, ManualCommand(n.AgentFiles))
+		return ManualCommand(n.AgentFiles), fmt.Errorf("the agent on %s is not reporting in: run this on that machine instead: %s", n.Name, ManualCommand(n.AgentFiles))
 	}
 	m.startUninstall(n, j, "", forget)
+	n.Removal.Asked = true
 	m.save()
 	return "", nil
 }
@@ -324,7 +415,7 @@ func (m *Manager) removeHost(c *Connection) (manual string, pending bool, err er
 		}
 	}
 	if n != nil && n.online() {
-		if n.Removal != nil && n.Removal.State == "removing" {
+		if m.removing(n) || n.ordered("uninstall") {
 			return "", true, nil
 		}
 		m.enqueue(n, Command{Cmd: "detach", Connection: c.Name})

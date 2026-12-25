@@ -17,8 +17,10 @@
 //   - REPORT LUNS, READ CAPACITY(16) with a READ CAPACITY(10) fallback,
 //     TEST UNIT READY and READ(16), pipelined up to Config.QueueDepth within
 //     the target's command window.
-//   - When the connection is lost, a command is retried once on a new login.
-//     Reads change nothing, so repeating one is safe.
+//   - When the connection is lost, the session logs in again for some
+//     minutes (Config.Relogin), because a storage cluster moves the target to
+//     another controller, and the command is repeated. Reads change nothing,
+//     so repeating one is safe.
 //
 // What it does not do:
 //
@@ -31,6 +33,6 @@
 //   - Multiple connections per session, digests and error recovery levels
 //     above 0.
 //
-// The package has been tested only against the fake target in its tests,
-// not yet against a real Nutanix cluster or any other real iSCSI target.
+// Run against one real Nutanix cluster (AOS 7.3, a volume group of one disk);
+// everything else only against the fake target of its tests.
 package iscsi

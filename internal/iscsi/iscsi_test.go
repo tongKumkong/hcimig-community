@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,6 +57,8 @@ func start(t *testing.T, size int, seed int64, cfg iscsitest.Config) (*iscsitest
 	}
 	return iscsitest.Start(t, cfg), data
 }
+
+func init() { reloginStep = 5 * time.Millisecond }
 
 func baseConfig(t *testing.T, f *iscsitest.Target) Config {
 	return Config{
@@ -577,12 +580,69 @@ func TestAsyncLogoutRequest(t *testing.T) {
 	}
 }
 
+// A controller restarts: its sessions are cut and for a while no login is
+// possible. The read that stands in it goes on when the target is back.
+func TestControllerAwayThenBack(t *testing.T) {
+	f, data := start(t, 4<<20, 77, iscsitest.Config{})
+	cfg := baseConfig(t, f)
+	var away, dials int32
+	cfg.Dial = func(ctx context.Context, addr string) (net.Conn, error) {
+		if atomic.LoadInt32(&away) > 0 {
+			atomic.AddInt32(&dials, 1)
+			atomic.AddInt32(&away, -1)
+			return nil, errors.New("connect: connection refused")
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", addr)
+	}
+	s := mustDial(t, cfg)
+	d := mustOpen(t, s, 0)
+	checkRead(t, d, data, 0, 1<<20)
+	atomic.StoreInt32(&away, 5)
+	f.DropConnections()
+	checkRead(t, d, data, 1<<20, 1<<20)
+	if n := atomic.LoadInt32(&dials); n != 5 {
+		t.Fatalf("%d logins refused, want 5", n)
+	}
+}
+
+// A session that is closed while it tries to log in again ends at once.
+func TestCloseEndsLoginAgain(t *testing.T) {
+	f, _ := start(t, 1<<20, 78, iscsitest.Config{LoginsAllowed: 1})
+	cfg := baseConfig(t, f)
+	cfg.Relogin = time.Hour
+	s := mustDial(t, cfg)
+	d := mustOpen(t, s, 0)
+	f.DropConnections()
+	got := make(chan error, 1)
+	go func() {
+		_, err := d.ReadAt(make([]byte, 512), 0)
+		got <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+	s.Close()
+	select {
+	case err := <-got:
+		if err == nil {
+			t.Fatal("a read on a closed session worked")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the read still waits after Close")
+	}
+}
+
 func TestReconnectFailureIsClear(t *testing.T) {
 	f, data := start(t, 1<<20, 19, iscsitest.Config{DropAtRead: 2, LoginsAllowed: 1})
-	s := mustDial(t, baseConfig(t, f))
+	cfg := baseConfig(t, f)
+	cfg.Relogin = 50 * time.Millisecond
+	s := mustDial(t, cfg)
 	d := mustOpen(t, s, 0)
 	checkRead(t, d, data, 0, 512)
 	_, err := d.ReadAt(make([]byte, 512), 512)
+	var lost *LostError
+	if !errors.As(err, &lost) {
+		t.Fatalf("not a LostError: %v", err)
+	}
 	if err == nil || !strings.Contains(err.Error(), "logging in again failed") || !strings.Contains(err.Error(), "unavailable") {
 		t.Fatalf("ReadAt after a drop with no new login possible = %v", err)
 	}

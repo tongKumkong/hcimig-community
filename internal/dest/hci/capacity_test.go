@@ -1,6 +1,7 @@
 package hci
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -43,7 +44,7 @@ func TestClusterRoomFromTheNodeList(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := dest.Cluster{Nodes: 4, Healthy: 3, VCPUTotal: 3 * 128, VCPUUsed: 3 * 40, MemTotal: 3 * 256 << 30, MemUsed: 3 * 100 << 30}
+	want := dest.Cluster{Nodes: 4, Healthy: 3, VCPUTotal: 3 * 128, VCPUUsed: 3 * 40, MemTotal: 3 * 256 << 30, MemUsed: 3 * 100 << 30, NodeCPU: dest.NodeCPU{Sockets: 2, Cores: 8}}
 	if *cl != want {
 		t.Fatalf("got %+v, want %+v", *cl, want)
 	}
@@ -60,6 +61,36 @@ func TestClusterRoomFromTheNodeList(t *testing.T) {
 	f.hosts = []map[string]interface{}{{"id": "host-1", "status": "1"}}
 	if _, err := d.Cluster(); err == nil {
 		t.Fatal("a node list without figures must say the room is unknown")
+	}
+}
+
+// HCI 6.12 says "cores" of the whole node for one node and of one processor for
+// others of the same cluster; the threads tell which it is.
+func TestProcessorsOfANode(t *testing.T) {
+	for _, c := range []struct {
+		sockets, cores, threads, vcores int
+		want                            dest.NodeCPU
+	}{
+		{2, 16, 32, 32, dest.NodeCPU{Sockets: 2, Cores: 8}},                                                                            // two of 8: the whole node
+		{2, 10, 40, 40, dest.NodeCPU{Sockets: 2, Cores: 10}},                                                                           // two of 10: one processor
+		{2, 10, 20, 40, dest.NodeCPU{Sockets: 2, Cores: 10}},                                                                           // the threads of one, too
+		{2, 20, 40, 40, dest.NodeCPU{Sockets: 2, Cores: 10}},                                                                           // both are possible: the smaller
+		{2, 16, 16, 16, dest.NodeCPU{Sockets: 2, Cores: 8}},                                                                            // without hyper-threading
+		{1, 16, 32, 32, dest.NodeCPU{Sockets: 1, Cores: 16}},                                                                           //
+		{4, 24, 192, 0, dest.NodeCPU{Sockets: 4, Cores: 24}},                                                                           //
+		{2, 10, 40, 160, dest.NodeCPU{Sockets: 2, Cores: 10}},                                                                          // the other figure is of something else
+		{2, 16, 0, 32, dest.NodeCPU{Sockets: 2, Cores: 8}},                                                                             // only the other figure
+		{2, 16, 0, 0, dest.NodeCPU{}},                                                                                                  // nothing tells which
+		{2, 4, 40, 40, dest.NodeCPU{}}, {2, 64, 32, 32, dest.NodeCPU{}}, {0, 16, 32, 32, dest.NodeCPU{}}, {4, 2, 4, 4, dest.NodeCPU{}}, // no sense
+	} {
+		var h hostEntry
+		body := fmt.Sprintf(`{"conf_cpu": {"total_cpu_vcore": %d}, "cpu_status": {"cores": %d, "sockets": "%d", "cpu_threads": "%d"}}`, c.vcores, c.cores, c.sockets, c.threads)
+		if err := json.Unmarshal([]byte(body), &h); err != nil {
+			t.Fatal(err)
+		}
+		if got := h.nodeCPU(); got != c.want {
+			t.Errorf("%s: %+v, want %+v", body, got, c.want)
+		}
 	}
 }
 

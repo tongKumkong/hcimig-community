@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"hcimig/internal/trace"
+	"hcimig/internal/transfer"
 )
 
 // fakeHV imitates one Hyper-V host with one VM through the Runner: it keeps
@@ -22,8 +23,9 @@ import (
 // the old file; Remove-VMSnapshot merges it back after a while).
 type fakeHV struct {
 	mu             sync.Mutex
-	reconnects     []string // the reconnect scripts, as sent
-	reconnectFails string   // one adapter the reconnect could not connect
+	reconnects     []string               // the reconnect scripts, as sent
+	reconnectFails string                 // one adapter the reconnect could not connect
+	disconnect     map[string]interface{} // the answer for "disconnect"; nil: one adapter, disconnected
 	t              *testing.T
 	vm             map[string]interface{} // inventory fields other than disks/checkpoints
 	state          string
@@ -48,13 +50,15 @@ type fakeHV struct {
 	staleDrives []interface{}
 	// merged: differencing files Hyper-V merged away (not on the host).
 	merged map[string]bool
+	busy   []string      // what Hyper-V is doing with the VM (OperationalStatus)
+	guests []interface{} // what the guests say of their systems (guest.go)
 }
 
 const vmID = "6f1c2a1e-0d6b-4d1e-9a51-1f2e3d4c5b6a"
 
 func newFake(t *testing.T, gen int, state string) *fakeHV {
 	f := &fakeHV{t: t, state: state, pending: map[string]int{}, parentOf: map[string]string{}, fail: map[string]error{}, mergePolls: 2,
-		vm: map[string]interface{}{"id": vmID, "name": "erp-hv", "generation": gen, "cpus": 4, "memory": 8 << 30, "dynamic_memory": false,
+		vm: map[string]interface{}{"id": vmID, "name": "erp-hv", "generation": gen, "cpus": 4, "memory": int64(8 << 30), "dynamic_memory": false,
 			"clustered": false, "replication": "Disabled", "checkpoint_type": "Production", "host": "HV01", "host_os": "Windows Server 2019 Datacenter",
 			"nics": []interface{}{map[string]interface{}{"name": "Network Adapter", "mac": "00155D0A0B0C", "switch": "vSwitch-LAN", "vlan_mode": "Access", "vlan": 20}}}}
 	if gen == 2 {
@@ -87,6 +91,22 @@ var (
 	reFilesP   = regexp.MustCompile(`\$p = @\(([^)]*)\)`)
 )
 
+// ownCheckpoints is what ownCheckpointsPS lists. f.mu held.
+func (f *fakeHV) ownCheckpoints() []interface{} {
+	cps := []interface{}{}
+	for _, c := range f.checkpoints {
+		if c["type"] != "Recovery" && !strings.HasPrefix(c["name"].(string), "hcimig-") {
+			continue
+		}
+		x := map[string]interface{}{"vm": strings.ToUpper(vmID), "vm_name": "erp-hv", "bytes": int64(12 << 30)}
+		for k, v := range c {
+			x[k] = v
+		}
+		cps = append(cps, x)
+	}
+	return cps
+}
+
 func (f *fakeHV) Run(ctx context.Context, op, script string) ([]byte, error) {
 	f.mu.Lock()
 	f.ops = append(f.ops, op)
@@ -114,15 +134,15 @@ func (f *fakeHV) Run(ctx context.Context, op, script string) ([]byte, error) {
 			return []byte(f.listRaw), nil
 		}
 		out = map[string]interface{}{"host": "HV01", "os": "Windows Server 2019", "vms": []interface{}{
-			map[string]interface{}{"id": vmID, "name": "erp-hv", "state": f.state, "generation": f.vm["generation"], "cpus": 4, "memory": 8 << 30, "disks": len(f.drives), "disk_bytes": 6 << 20, "checkpoints": len(f.checkpoints)},
+			map[string]interface{}{"id": vmID, "name": "erp-hv", "state": f.state, "generation": f.vm["generation"], "cpus": 4, "memory": int64(8 << 30), "disks": len(f.drives), "disk_bytes": 6 << 20, "checkpoints": len(f.checkpoints)},
 			map[string]interface{}{"id": "11111111-2222-3333-4444-555555555555", "name": "other", "state": "Off"},
-		}}
+		}, "guests": f.guests}
 	case "inventory":
 		v := map[string]interface{}{}
 		for k, x := range f.vm {
 			v[k] = x
 		}
-		v["state"], v["disks"], v["checkpoints"] = f.state, f.drives, f.checkpoints
+		v["state"], v["disks"], v["checkpoints"], v["guests"] = f.state, f.drives, f.checkpoints, f.guests
 		out = v
 	case "checkpoint":
 		name := reSnapName.FindStringSubmatch(script)[1]
@@ -192,7 +212,9 @@ func (f *fakeHV) Run(ctx context.Context, op, script string) ([]byte, error) {
 		if len(f.pending) > 0 {
 			status = "Merging disks (40%)"
 		}
-		out = map[string]interface{}{"state": f.state, "status": status, "drives": f.drives, "checkpoints": f.checkpoints}
+		out = map[string]interface{}{"state": f.state, "status": status, "ops": f.busy, "drives": f.drives, "checkpoints": f.checkpoints}
+	case "left-checkpoints":
+		out = map[string]interface{}{"checkpoints": f.ownCheckpoints()}
 	case "files-exist":
 		var ex []string
 		for _, q := range strings.Split(reFilesP.FindStringSubmatch(script)[1], ",") {
@@ -213,7 +235,10 @@ func (f *fakeHV) Run(ctx context.Context, op, script string) ([]byte, error) {
 		out = map[string]interface{}{"state": f.state}
 	case "disconnect":
 		// One adapter: ConvertTo-Json gives the list of one as a list (@()).
-		out = map[string]interface{}{"noted": true, "was": []map[string]string{{"id": `Microsoft:` + vmID + `\A1B2`, "name": "Network Adapter", "switch": "Prod vSwitch", "mac": "00155D010203", "vlan": "120"}}}
+		out = map[string]interface{}{"noted": true, "was": []map[string]string{{"id": `Microsoft:` + vmID + `\A1B2`, "name": "Network Adapter", "switch": "Prod vSwitch", "mac": "00155D010203", "vlan": "120"}}, "failed": ""}
+		if f.disconnect != nil {
+			out = f.disconnect
+		}
 	case "reconnect":
 		f.reconnects = append(f.reconnects, script)
 		if f.reconnectFails != "" {
@@ -239,10 +264,86 @@ type memDisk struct {
 	*bytes.Reader
 	path   string
 	closed bool
+	files  []string // the chain it is read from; nil: path alone
 }
+
+func (m *memDisk) Chain() []string { return m.files }
 
 func (m *memDisk) Size() int64  { return m.Reader.Size() }
 func (m *memDisk) Close() error { m.closed = true; return nil }
+
+// All adapters of a VM come off its network, or none: what Hyper-V refused is an
+// error with the adapter's name, and only those that could not be connected
+// again are returned, for whoever connects them later.
+func TestAdapterThatCannotBeDisconnected(t *testing.T) {
+	f := newFake(t, 2, "Running")
+	c, _ := client(f, &opener{})
+	off := []map[string]string{{"id": `Microsoft:` + vmID + `\A1B2`, "name": "LAN", "switch": "Prod vSwitch", "mac": "00155D010203", "vlan": "120"}}
+	for _, k := range []struct {
+		was   []map[string]string
+		noted bool
+		now   string
+	}{
+		{nil, false, "Every adapter is as it was before"},
+		{nil, true, "Every adapter is as it was before; only hcimig's line in the VM's notes, which calls them disconnected, could not be taken out"},
+		{off, true, "Look at the VM's adapters in Hyper-V Manager"},
+	} {
+		f.disconnect = map[string]interface{}{"was": k.was, "noted": k.noted, "failed": "DMZ (00155D010204): Access denied.\r\n"}
+		was, noted, err := c.DisconnectNICs(context.Background(), vmID)
+		if err == nil || err.Error() != "hyperv: a network adapter could not be disconnected: DMZ (00155D010204): Access denied. "+k.now || noted != k.noted || len(was) != len(k.was) {
+			t.Errorf("%v %v %v, want %q", was, noted, err, k.now)
+		}
+		if len(was) > 0 && (was[0].ID != off[0]["id"] || was[0].Switch != "Prod vSwitch") {
+			t.Errorf("not enough to connect it again: %+v", was[0])
+		}
+	}
+	// The script: after a refusal what came off is connected again, and only
+	// then the line goes out of the notes, or names those that are still off.
+	s, at := scriptDisconnect(vmID), 0
+	for _, w := range []string{"Set-VM -VM $vm -Notes ($old + $line)", "try { Disconnect-VMNetworkAdapter -VMNetworkAdapter $n; $came += $id } catch {", "$failed = [string]$n.Name", "-not $x.SwitchName){ $came += $id }", "break", "$came -notcontains $w.id", "Connect-VMNetworkAdapter -VMNetworkAdapter $n -SwitchName $w.switch", "$off += $w", "$now = @(Get-Line $off)", "if($_ -eq $line){ $now } else { $_ }", "$noted = $off.Count -gt 0", "failed=$failed"} {
+		i := strings.Index(s[at:], w)
+		if i < 0 {
+			t.Fatalf("%q is missing, or in the wrong place:\n%s", w, s)
+		}
+		at += i
+	}
+	if strings.Count(s, "{") != strings.Count(s, "}") || strings.Count(s, "(") != strings.Count(s, ")") {
+		t.Fatalf("unbalanced:\n%s", s)
+	}
+}
+
+// probedDisk is one whose file can be read past the host's cache.
+type probedDisk struct {
+	memDisk
+	probed int
+}
+
+func (d *probedDisk) ProbeRead(int64) (time.Duration, error) {
+	d.probed++
+	return time.Millisecond, nil
+}
+
+// The pace of a copy asks the disk how long a VM beside it waits before it
+// reads anything, begins with one small read, and takes the VMs to be at work.
+func TestACopyBeginsGentlyBesideTheVMs(t *testing.T) {
+	const size = 1 << 20
+	vd := &probedDisk{memDisk: memDisk{Reader: bytes.NewReader(make([]byte, size))}}
+	d := &Disk{vd: vd}
+	if l, ok := d.DiskLoad(); ok {
+		t.Errorf("the host's count is taken for that of the storage: %+v", l)
+	}
+	p := transfer.NewReadPace(transfer.PaceConfig{Disk: d, Size: size, Yield: true})
+	n := p.Begin(0)
+	p.End(n, time.Millisecond)
+	p.Close()
+	if n != 128<<10 || vd.probed < 5 {
+		t.Errorf("the first read asks for %d bytes, after %d small ones", n, vd.probed)
+	}
+	// A file without such reads is copied all the same.
+	p = transfer.NewReadPace(transfer.PaceConfig{Disk: &Disk{vd: &vd.memDisk}, Size: size, Yield: true})
+	p.End(p.Begin(0), time.Millisecond)
+	p.Close()
+}
 
 type opener struct {
 	mu     sync.Mutex
@@ -252,6 +353,7 @@ type opener struct {
 	// system: "windows" or "linux" puts one partition with an NTFS or an
 	// ext4 file system on each disk (what ProbeSystem looks at).
 	system string
+	chain  func(path string) []string // the files a disk is read from
 }
 
 // withSystem writes an MBR with one partition at sector 64 and the start
@@ -295,6 +397,9 @@ func (o *opener) open(p string) (VirtualDisk, error) {
 	copy(b, p)
 	withSystem(b, o.system)
 	d := &memDisk{Reader: bytes.NewReader(b), path: p}
+	if o.chain != nil {
+		d.files = o.chain(p)
+	}
 	o.disks = append(o.disks, d)
 	return d, nil
 }
@@ -389,6 +494,70 @@ func TestInventoryGeneration2PassThroughShared(t *testing.T) {
 	}
 	if len(o.opened) != 2 {
 		t.Fatalf("opened %v", o.opened)
+	}
+}
+
+// A database server that boots from a VHDX and has its data on a SAN behind a
+// virtual Fibre Channel adapter: Hyper-V does not list those disks, so nothing
+// said that they are not copied, and drive D: was missing after the cutover.
+func TestDisksBehindAVirtualFibreChannelAdapterAreSaid(t *testing.T) {
+	f := newFake(t, 2, "Off")
+	c, _ := client(f, &opener{})
+	notes := func() string {
+		m, err := c.Inventory(context.Background(), vmID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(m.Notes, "\n")
+	}
+	if n := notes(); strings.Contains(n, "Fibre Channel") {
+		t.Fatal(n)
+	}
+	f.vm["fc"] = true
+	if n := notes(); !strings.Contains(n, "virtual Fibre Channel adapter") || !strings.Contains(n, "are not copied") || !strings.Contains(n, "agent inside it") {
+		t.Fatal(n)
+	}
+	f.listRaw = `{"host":"HV01","vms":[{"id":"` + vmID + `","name":"erp-hv","state":"Off","notes":["fc"]}]}`
+	_, vms, err := c.ListVMs(context.Background())
+	if err != nil || len(vms) != 1 || len(vms[0].Notes) != 1 || !strings.Contains(vms[0].Notes[0], "virtual Fibre Channel adapter") {
+		t.Fatalf("%v %+v", err, vms)
+	}
+	for _, s := range []string{scriptList(), scriptInventory(vmID)} {
+		if !strings.Contains(s, "Get-VMFibreChannelHba -VM $vm") {
+			t.Fatalf("not asked:\n%s", s)
+		}
+	}
+}
+
+// A VM set to "always start" starts with its host also when it was off, so the
+// old server came back beside the new one at the host's next restart. A
+// shutdown takes that away, never without the line in the VM's notes that says
+// what it was, and a start gives it back.
+func TestAutomaticStartGoesWithTheShutdown(t *testing.T) {
+	sd, st := scriptShutdown(vmID), scriptStart(vmID)
+	if strings.Count(sd, "Set-VM ") != 1 || !strings.Contains(sd, "Set-VM -VM $vm -AutomaticStartAction Nothing -Notes ($old + $line)") ||
+		!strings.Contains(sd, "[string]$vm.State -eq 'Off' -and [string]$vm.AutomaticStartAction -eq 'Start'") || strings.Index(sd, "Stop-VM") > strings.Index(sd, "Set-VM") {
+		t.Fatalf("shutdown script:\n%s", sd)
+	}
+	if strings.Index(st, "-AutomaticStartAction Start") > strings.Index(st, "Start-VM -VM") || !strings.Contains(st, "-notlike 'hcimig *"+autoStartMark+"*'") || !strings.Contains(sd, autoStartMark) {
+		t.Fatalf("start script:\n%s", st)
+	}
+	f := newFake(t, 2, "Off")
+	c, _ := client(f, &opener{})
+	notes := func() string {
+		m, err := c.Inventory(context.Background(), vmID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(m.Notes, "\n")
+	}
+	f.vm["auto_start"] = "StartIfRunning"
+	if n := notes(); strings.Contains(n, "starts with its host") || strings.Contains(n, "ShutdownAction") {
+		t.Fatal(n)
+	}
+	f.vm["auto_start"], f.vm["clustered"], f.vm["cluster_restarts"] = "Start", true, true
+	if n := notes(); !strings.Contains(n, "starts with its host also when it was off") || !strings.Contains(n, "ShutdownAction is 1") {
+		t.Fatal(n)
 	}
 }
 
@@ -616,6 +785,37 @@ func TestMalformedAndPartialAnswers(t *testing.T) {
 	}
 }
 
+// A cluster moved the VM: said with the node that has it, and in words the
+// manager goes on by. And the list says which of two VMs with one id is the
+// copy that Hyper-V Replica keeps.
+func TestVMOnAnotherNodeIsNamed(t *testing.T) {
+	const gone = "22222222-2222-3333-4444-555555555555"
+	f := newFake(t, 2, "Running")
+	owner := "HV02"
+	c := New(Config{Trace: trace.New(trace.Options{Node: "HV01", Role: "source", Stderr: io.Discard}), Runner: RunnerFunc(func(ctx context.Context, op, script string) ([]byte, error) {
+		if op == "owner" {
+			if !strings.Contains(script, "Get-Owner '"+gone+"'") {
+				t.Errorf("asked for another VM:\n%s", script)
+			}
+			return []byte(`{"owner":"` + owner + `"}`), nil
+		}
+		return f.Run(ctx, op, script)
+	})})
+	_, err := c.Find(context.Background(), gone)
+	if err == nil || !transfer.IsMoved(err.Error()) || !strings.Contains(err.Error(), "its cluster runs it on HV02 now") {
+		t.Fatalf("a VM on another node: %v", err)
+	}
+	owner = "" // no cluster, or no such VM in it
+	if _, err := c.Find(context.Background(), gone); err == nil || transfer.IsMoved(err.Error()) || !strings.Contains(err.Error(), "no VM named") {
+		t.Fatalf("a VM nobody has: %v", err)
+	}
+	f.listRaw = `{"host":"DR01","os":"","vms":[{"id":"` + vmID + `","name":"erp-hv","state":"Off","replication":"Replicating","replica_mode":"Replica"},{"id":"` + gone + `","name":"app","state":"Off","replication":"Disabled","replica_mode":"None"}]}`
+	_, vms, err := c.ListVMs(context.Background())
+	if err != nil || len(vms) != 2 || vms[0].Name != "app" || vms[0].ReplicaMode != "" || vms[1].ReplicaMode != "Replica" {
+		t.Fatalf("%+v %v", vms, err)
+	}
+}
+
 func TestFindAndScripts(t *testing.T) {
 	f := newFake(t, 1, "Off")
 	c, _ := client(f, &opener{})
@@ -626,7 +826,7 @@ func TestFindAndScripts(t *testing.T) {
 	if _, err := c.Find(context.Background(), "nope"); err == nil {
 		t.Fatal("unknown VM found")
 	}
-	for _, s := range []string{scriptList(), scriptInventory(vmID), scriptCheckpoint(vmID, "hcimig-x-1"), scriptRemove(vmID, vmID), scriptStatus(vmID), scriptShutdown(vmID), scriptStart(vmID), scriptDisconnect(vmID)} {
+	for _, s := range []string{scriptList(), scriptInventory(vmID), scriptCheckpoint(vmID, "hcimig-x-1"), scriptRemove(vmID, vmID), scriptStatus(vmID), scriptShutdown(vmID), scriptStart(vmID), scriptDisconnect(vmID), scriptOwner(vmID)} {
 		if strings.Count(s, "{") != strings.Count(s, "}") || strings.Count(s, "(") != strings.Count(s, ")") {
 			t.Errorf("unbalanced script:\n%s", s)
 		}
@@ -640,7 +840,7 @@ func TestFindAndScripts(t *testing.T) {
 	if EncodeCommand("ab") != "YQBiAA==" {
 		t.Fatal(EncodeCommand("ab"))
 	}
-	if err := c.Shutdown(context.Background(), vmID); err != nil {
+	if _, err := c.Shutdown(context.Background(), vmID); err != nil {
 		t.Fatal(err)
 	}
 	// The way back for a source that was shut down before a final copy
@@ -649,13 +849,13 @@ func TestFindAndScripts(t *testing.T) {
 	if off, err := c.IsOff(context.Background(), vmID); err != nil || !off {
 		t.Fatalf("off after the shutdown: %v %v", off, err)
 	}
-	if err := c.Start(context.Background(), vmID); err != nil {
+	if _, err := c.Start(context.Background(), vmID); err != nil {
 		t.Fatal(err)
 	}
 	if off, err := c.IsOff(context.Background(), vmID); err != nil || off {
 		t.Fatalf("off after the start: %v %v", off, err)
 	}
-	if err := c.Start(context.Background(), vmID); err != nil {
+	if _, err := c.Start(context.Background(), vmID); err != nil {
 		t.Fatalf("starting a VM that runs: %v", err)
 	}
 	ss := scriptStart(vmID)

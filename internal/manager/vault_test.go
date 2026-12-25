@@ -218,13 +218,13 @@ func TestPassInterruptedByRestartContinues(t *testing.T) {
 
 	m2 := managerAt(t, dir, false)
 	a, b := m2.Jobs[j1.ID], m2.Jobs[j2.ID]
-	if a.State != "failed" || a.RetryAt == nil || a.RetryFinal || !strings.Contains(a.Detail, "continues by itself") {
+	if a.State != "failed" || a.RetryAt == nil || a.RetryFinal || !strings.Contains(a.Detail, "goes on by itself") {
 		t.Fatalf("interrupted copy: state %s retry %v detail %q", a.State, a.RetryAt, a.Detail)
 	}
 	if d := time.Until(*a.RetryAt); d < 30*time.Second || d > restartResumeAfter+time.Second {
 		t.Fatalf("continues in %s", d)
 	}
-	if b.State != "failed" || b.RetryAt != nil || !strings.Contains(b.Detail, "run it again") {
+	if b.State != "failed" || b.RetryAt != nil || !strings.Contains(b.Detail, "Cut over again") {
 		t.Fatalf("interrupted cutover must wait for a person: state %s retry %v detail %q", b.State, b.RetryAt, b.Detail)
 	}
 }

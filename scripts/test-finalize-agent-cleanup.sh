@@ -38,6 +38,9 @@ fact() { local s=$1 k=$2; shift 2; echo "##hcimig step=$s status=fact key=$k msg
 declare -A OPT
 opt()  { local v=${OPT[$1]:-}; echo "${v:-$2}"; }
 eval "$(sed -n '/^ci() {/,/^}/p' "$FIN")"
+# What writes a registry file (hcimig hive) has its own test: test-finalize-winwrite.sh.
+HCIMIG_BIN=$T/hcimig; printf '#!/bin/sh\ncase "$2" in settle) cp "$3" "$4"; echo clean ;; put) cat "$3" > "$4" ;; esac\n' > "$HCIMIG_BIN"; chmod +x "$HCIMIG_BIN"
+eval "$(sed -n '/^# BEGIN winwrite/,/^# END winwrite/p' "$FIN")"
 eval "$(sed -n '/^# BEGIN agent-cleanup/,/^# END agent-cleanup/p' "$FIN")"
 type agent_cleanup >/dev/null 2>&1 && ok "the agent-cleanup block loads on its own" || { fail "block not found"; exit 1; }
 
@@ -366,6 +369,54 @@ has 'agent cleanup: removed C:\Users\Admin\AppData\Local\Temp\HCIMIG\log-spool-c
 has 'agent cleanup: removed C:\Windows\TEMP\Hcimig\LOG-SPOOL-dddddddddddd'
 has 'agent cleanup: removed C:\Users\Eve\AppData\Local\hcimig'
 has '[finalize] RESULT agent-cleanup removed=12 not-found=0 refused=0 skipped=0'
+
+# ---------------------------------- the agent stays, not what it had noted
+# The final copy reads the agent's state folder while the services it stopped
+# for that copy are stopped: its copy on the new VM started them and told the
+# manager, as the source, that the source serves again (lab, 2026-12-25).
+fresh() { AC_REMOVED=0; AC_MISSING=0; AC_REFUSED=0; AC_SKIPPED=0; AGENT_CLEANUP_DONE=0; CUR=registry; }
+eval "step_end() { $(sed -n '/^if \[ "$AGENT_CLEANUP_DONE" != 1 \]; then/,/^fi/p' "$FIN")
+}"
+K=$T/kept; N=$K/var/lib/hcimig
+mkdir -p "$K/usr/local/sbin" "$K/etc/systemd/system" "$N/log-spool-777777777777" "$K/root/.cache/hcimig/log-spool-888888888888" "$K/var/tmp/hcimig/log-spool-999999999999" "$K/home/anna/.cache/hcimig/log-spool-666666666666"
+echo x > "$K/usr/local/sbin/hcimig"; echo unit > "$K/etc/systemd/system/hcimig-agent.service"; printf '%s\n' root:x:0:0:root:/root:/bin/sh anna:x:1000:1000::/home/anna:/bin/sh > "$K/etc/passwd"
+for f in node.json stopped-services.json stopped-services.json.new log-spool-777777777777/events.jsonl; do echo '{}' > "$N/$f"; done
+echo x > "$K/root/.cache/hcimig/log-spool-888888888888/events.jsonl"; echo host-1 > "$K/var/tmp/hcimig/log-spool-999999999999/reader-of-host"
+fresh; OPT=([agent_cleanup]=0)
+agent_cleanup "$K" linux > "$OUT" 2>&1; [ "$CUR" = registry ] && ok "agent kept: the step that runs goes on" || fail "agent kept: later warnings belong to step $CUR"
+step_end >> "$OUT" 2>&1
+gone "$N/stopped-services.json"; gone "$N/stopped-services.json.new"; gone "$N/log-spool-777777777777"; gone "$K/root/.cache/hcimig/log-spool-888888888888"
+there "$N/node.json"; there "$K/usr/local/sbin/hcimig"; there "$K/etc/systemd/system/hcimig-agent.service"; there "$K/var/tmp/hcimig/log-spool-999999999999/reader-of-host"; there "$K/home/anna/.cache/hcimig/log-spool-666666666666"
+has 'agent cleanup: removed /var/lib/hcimig/stopped-services.json'
+has '##hcimig step=agent-cleanup status=ok msg=the job keeps the agent, or nothing was installed on the source; what hcimig had noted there was removed from the copy: 4'
+[ "$(grep -c 'step=agent-cleanup status=\(ok\|skip\)' "$OUT")" = 1 ] && ! grep -q 'RESULT\|WARN\|holds other files' "$OUT" && ok "agent kept: the step ends once, with no result line of a removal" || fail "agent kept: $(cat "$OUT")"
+# Again, and on a system without anything of hcimig: nothing to say.
+fresh; agent_cleanup "$E" linux > "$OUT" 2>&1; rm -r "$K/var/tmp/hcimig"; agent_cleanup "$K" linux >> "$OUT" 2>&1
+[ ! -s "$OUT" ] && ok "nothing noted: nothing said" || fail "nothing noted: $(cat "$OUT")"
+step_end > "$OUT" 2>&1; has 'step=agent-cleanup status=skip msg=not asked'
+# A record or a folder that is a link is not hcimig's.
+echo victim > "$OUTSIDE/stopped-services.json"; ln -s "$OUTSIDE/stopped-services.json" "$N/stopped-services.json"
+mkdir -p "$T/linked/var/lib"; ln -s "$OUTSIDE" "$T/linked/var/lib/hcimig"
+agent_cleanup "$K" linux > "$OUT" 2>&1; agent_cleanup "$T/linked" linux >> "$OUT" 2>&1
+there "$OUTSIDE/stopped-services.json"; there "$N/stopped-services.json"
+[ ! -s "$OUT" ] && ok "links are left alone" || fail "links: $(cat "$OUT")"
+# The agent goes, and had not reported its state folder: the record goes too.
+rm "$N/stopped-services.json" "$N/node.json"; echo '{}' > "$N/stopped-services.json"
+fresh; OPT=([agent_cleanup]=1 [agent_os]=linux [agent_paths]='program	/usr/local/sbin/hcimig')
+agent_cleanup "$K" linux > "$OUT" 2>&1; gone "$N"; gone "$K/usr/local/sbin/hcimig"
+
+# Windows: also its notes on the kernel's trace and on shadow copies.
+KW=$T/keptwin; N=$KW/ProgramData/hcimig
+mkdir -p "$N" "$KW/$SP/log-spool-abababababab" "$KW/Users/Admin/AppData/Local/hcimig/log-spool-cdcdcdcdcdcd" "$KW/Windows/System32/Tasks" "$KW/Program Files/hcimig"
+echo x > "$KW/$SP/log-spool-abababababab/events.jsonl"; echo '<Task/>' > "$KW/Windows/System32/Tasks/hcimig-agent"; echo x > "$KW/Program Files/hcimig/hcimig.exe"
+for f in node.json agent.lock stopped-services.json kernel-logger-started shadowset-try.txt shadows.txt; do echo x > "$N/$f"; done
+fresh; OPT=([agent_cleanup]=0)
+agent_cleanup "$KW" windows > "$OUT" 2>&1; step_end >> "$OUT" 2>&1
+for f in stopped-services.json kernel-logger-started shadowset-try.txt shadows.txt; do gone "$N/$f"; done
+gone "$KW/$SP/log-spool-abababababab"
+there "$N/node.json"; there "$KW/Users/Admin/AppData/Local/hcimig/log-spool-cdcdcdcdcdcd"; there "$KW/Windows/System32/Tasks/hcimig-agent"; there "$KW/Program Files/hcimig/hcimig.exe"
+has 'agent cleanup: removed C:\ProgramData\hcimig\stopped-services.json'
+has 'was removed from the copy: 5'
 
 echo
 if [ "$FAILS" -gt 0 ]; then echo "$FAILS check(s) FAILED"; cat "$OUT"; exit 1; fi

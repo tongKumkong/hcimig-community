@@ -56,6 +56,14 @@ func TestAdaptWithoutACopy(t *testing.T) {
 		t.Fatalf("status %+v (flushed %d)", st, flushed)
 	}
 
+	// It pairs the source's cards with the new VM's by their order: a card
+	// the new VM has none for is not among them.
+	two := *mach
+	two.NICs = []inventory.NIC{{Name: "eno1", MAC: "02:00:00:00:00:01"}, {Name: "eno2", MAC: "02:00:00:00:00:02"}}
+	if ok, _, err := r.Adapt(tl, &two, map[string]string{OptCardsLeft: `["02:00:00:00:00:01 eno1"]`}); err != nil || !ok || len(gotM.NICs) != 1 || gotM.NICs[0].Name != "eno2" || len(two.NICs) != 2 {
+		t.Fatalf("a card left out: ok %v, err %v, cards %+v of %+v", ok, err, gotM.NICs, two.NICs)
+	}
+
 	// A failed adaptation is the status' failure, with its log.
 	fail = true
 	ok, log, err = r.Adapt(tl, mach, nil)

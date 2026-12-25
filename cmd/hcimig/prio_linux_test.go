@@ -7,6 +7,9 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
+
+	"hcimig/internal/ownthread"
 )
 
 // The agent lowers itself, a final pass raises it back and lowers it again
@@ -30,6 +33,21 @@ func TestPriorityLowAndFinal(t *testing.T) {
 	defer close(done)
 	prioRefresh() // as the agent does every 15 s
 	allNice(t, 10)
+	// But not a thread that must not wait behind the copy.
+	own, end := make(chan int), make(chan struct{})
+	ownthread.Go(func() { own <- syscall.Gettid(); <-end })
+	id := <-own
+	prioRefresh()
+	if v, err := syscall.Getpriority(syscall.PRIO_PROCESS, id); err != nil || (v != 20 && syscall.Setpriority(syscall.PRIO_PROCESS, id, 0) == nil) {
+		t.Errorf("a thread of its own has nice %d (%v), want 0", 20-v, err)
+	}
+	close(end)
+	for i := 0; keptOut(id); i++ {
+		if i > 1000 {
+			t.Fatal("the thread is kept out of the others after its work")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	if err := syscall.Setpriority(syscall.PRIO_PROCESS, 0, 5); err != nil {
 		t.Logf("raising priority is not allowed here (%v): the final pass stays low, with a warning", err)
 		return
@@ -44,6 +62,13 @@ func TestPriorityLowAndFinal(t *testing.T) {
 	allNice(t, 0)
 	back2()
 	allNice(t, 10)
+}
+
+func keptOut(tid int) bool {
+	_, err := os.Stat("/proc/self/task/" + strconv.Itoa(tid))
+	out := err == nil
+	ownthread.Others(func(o int) { out = out && o != tid })
+	return out
 }
 
 func allNice(t *testing.T, want int) {

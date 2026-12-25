@@ -29,6 +29,19 @@ type Seen struct {
 	mu    sync.Mutex
 	bs    int
 	disks map[int]*seenDisk
+	// outside: per disk, the offsets of the blocks this pass sent although
+	// the source's record did not name them (noteOutside).
+	outside map[int]map[int64]bool
+	// records: what this pass keeps of the source's records of writes
+	// (judgeRecords), for a pass that goes on from it.
+	records map[string]string
+	// parts: per disk, the blocks this pass sent in parts (parts.go). A later
+	// try compares them whole and finds them delivered.
+	parts map[int]*bitset
+	// lent: the disks of which blocks were taken over from a copy before this
+	// one on the source's word that they are still the same (goOn), with what
+	// that one had read in the blocks that test this word (readAgain).
+	lent map[int]map[int64][seenLen]byte
 }
 
 type seenDisk struct {
@@ -39,6 +52,10 @@ type seenDisk struct {
 
 const seenLen = 16
 
+func (d *seenDisk) has(b int64) bool {
+	return b >= 0 && b < int64(len(d.h)) && d.have[b/64]&(1<<uint(b%64)) != 0
+}
+
 // NewSeen returns an empty memory for one pass.
 func NewSeen() *Seen { return &Seen{disks: map[int]*seenDisk{}} }
 
@@ -47,7 +64,7 @@ func NewSeen() *Seen { return &Seen{disks: map[int]*seenDisk{}} }
 func (s *Seen) fit(bs int) {
 	s.mu.Lock()
 	if s.bs != bs {
-		s.bs, s.disks = bs, map[int]*seenDisk{}
+		s.bs, s.disks, s.outside, s.parts, s.lent = bs, map[int]*seenDisk{}, nil, nil, nil
 	}
 	s.mu.Unlock()
 }
@@ -57,7 +74,7 @@ func (s *Seen) get(disk int, size, b int64) (h [seenLen]byte, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := s.disks[disk]
-	if d == nil || d.size != size || b < 0 || b >= int64(len(d.h)) || d.have[b/64]&(1<<uint(b%64)) == 0 {
+	if d == nil || d.size != size || !d.has(b) {
 		return h, false
 	}
 	return d.h[b], true
@@ -77,6 +94,30 @@ func (s *Seen) put(disk int, size, n, b int64, hash proto.Hash) {
 	}
 	copy(d.h[b][:], hash[:seenLen])
 	d.have[b/64] |= 1 << uint(b%64)
+}
+
+func (s *Seen) noteParts(disk int, b int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.parts == nil {
+		s.parts = map[int]*bitset{}
+	}
+	if s.parts[disk] == nil {
+		s.parts[disk] = &bitset{}
+	}
+	s.parts[disk].set(b)
+	s.mu.Unlock()
+}
+
+func (s *Seen) hadParts(disk int, b int64) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.parts[disk] != nil && s.parts[disk].has(b)
 }
 
 // same reports whether a remembered hash is the beginning of h.

@@ -55,7 +55,7 @@ func TestSoftwareRAIDBecomesPlainDisksByDefault(t *testing.T) {
 			t.Errorf("the record lacks %q:\n%s", want, log)
 		}
 	}
-	if strings.Contains(log, "put together again by the system on the new VM") || strings.Contains(log, "NOT among the disks") {
+	if strings.Contains(log, "put together again by the system on the new VM") || strings.Contains(log, "disks that are not in this migration") {
 		t.Errorf("the record still speaks of the set as copied with its disks:\n%s", log)
 	}
 	// The source's own inventory is as it was.

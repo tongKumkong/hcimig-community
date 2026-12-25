@@ -37,7 +37,7 @@ const (
 
 // cpuWatch updates j.CPUBound from a progress report of node n. m.mu held.
 func (m *Manager) cpuWatch(j *Job, n *Node, p *transfer.Progress) {
-	total := p.ReadMS + p.WaitMS + p.PackMS + p.SendMS
+	total := p.WorkMS()
 	bound := total >= cpuBoundAfter.Milliseconds() && p.Limit() == "pack" && p.PackMS*100 >= total*cpuBoundPct
 	if !bound {
 		// The counters are the pass's own: a new pass, or another stage
@@ -72,6 +72,5 @@ func (m *Manager) cpuWatch(j *Job, n *Node, p *transfer.Progress) {
 		"source":      "the source machine's own CPU, which hashes and compresses while it keeps working",
 	}[who]
 	msg := fmt.Sprintf("this copy is held back by %s (hashing and compressing take %d%% of the sending side's time)", what, pct)
-	j.addLog(msg)
-	m.jt(j).Event(trace.Warn, "transfer.cpu", msg, trace.F{"who": who, "name": name, "pct": pct, "pass": j.PassNo})
+	m.logEvent(j, msg, trace.Event{Level: trace.Warn, Step: "transfer.cpu", Msg: msg, F: trace.F{"who": who, "name": name, "pct": pct, "pass": j.PassNo}})
 }

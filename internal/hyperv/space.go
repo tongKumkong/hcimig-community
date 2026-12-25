@@ -71,6 +71,36 @@ func (c *Client) volumes(files []string) ([]spaceguard.Store, error) {
 	return out, nil
 }
 
+// checkpointVolumes reads the volumes that a checkpoint of the running VM v
+// needs room on: those of its disk files, and, for a VM without change
+// tracking, that of its folder for checkpoint files. Such a VM gets a standard
+// checkpoint, and that writes the whole memory of the VM there at once: 64 GiB
+// for a database server, on the system drive of the host unless somebody moved
+// the folder. ("Production" falls back to a standard one when the guest does
+// not play along; only "ProductionOnly" never does.)
+func (c *Client) checkpointVolumes(v *psVMInfo, files []string) ([]spaceguard.Store, error) {
+	stores, err := c.volumes(files)
+	if err != nil || v.SnapshotPath == "" || rctUsable(v) || strings.EqualFold(v.CheckpointType, "ProductionOnly") {
+		return stores, err
+	}
+	at, err := c.volumes([]string{strings.TrimRight(v.SnapshotPath, `\/`) + `\memory`})
+	if err != nil || len(at) != 1 {
+		return stores, nil // the disks' volumes are known: that look counts
+	}
+	mem := int64(v.Memory)
+	if a := int64(v.Assigned); a > mem {
+		mem = a // dynamic memory
+	}
+	for i := range stores {
+		if strings.EqualFold(stores[i].Name, at[0].Name) {
+			stores[i].Memory = mem
+			return stores, nil
+		}
+	}
+	at[0].Memory = mem
+	return append(stores, at[0]), nil
+}
+
 func pathsOf(m map[string]string) []string {
 	var out []string
 	for _, p := range m {
@@ -109,7 +139,7 @@ func (c *Client) spaceNotes(v *psVMInfo, plans []diskPlan) []string {
 			files = append(files, p.d.Path)
 		}
 	}
-	stores, err := c.volumes(files)
+	stores, err := c.checkpointVolumes(v, files)
 	if err != nil {
 		return nil
 	}
@@ -138,7 +168,7 @@ func (c *Client) CheckSpace(ctx context.Context, id string, cfg spaceguard.Confi
 			files = append(files, p.d.Path)
 		}
 	}
-	stores, err := c.volumes(files)
+	stores, err := c.checkpointVolumes(v, files)
 	if err != nil {
 		return nil
 	}

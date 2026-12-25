@@ -18,11 +18,22 @@ package manager
 //     or the machine is copied powered off from the boot image (its disks
 //     are then read with Windows not running). hcimig cannot shut an agent
 //     source down before its final copy: the agent reads it from inside;
-//   - when only the final copy read a volume that way (the copies before
-//     were fine), the cutover is not stopped half way: the warning names
-//     the volume, and the check after the cutover says "needs a look".
+//   - a final copy does not read a volume that way when the copy before it
+//     had a shadow copy of it (Command.NeedShadow): nothing is half way at
+//     that point, so it ends before it reads, the services stopped for it are
+//     started again, and the cutover says that it did not happen and why. Only
+//     a backup making its own shadow copy is in the way: the cutover waits
+//     (held.go). Until 2026-12-24 the cutover went on with a warning, as it
+//     still does with an agent from before then; the check after the cutover
+//     then says "needs a look".
 //
 // An agent that sends no such list (older than 2026-12-11): nothing changes.
+//
+// A volume whose shadow copies Windows drops again and again, because its
+// storage area does not last through a copy of days, is read live until such
+// a copy got through (source/shadowloss.go) and holds no cutover: the final
+// copy is short and reads what was written since from a shadow copy
+// (ShadowNote.Later).
 
 import (
 	"errors"
@@ -62,38 +73,52 @@ func liveLabels(live []string) string {
 	return strings.Join(l, ", ")
 }
 
+// needShadow: the volumes a final copy must have a shadow copy of: those the
+// copy before it had one of, and those whose turn is the final copy (Later).
+func needShadow(j *Job) []string {
+	n := j.Shadow
+	if n == nil {
+		return nil
+	}
+	return append(append(append([]string(nil), n.Volumes...), n.Apart...), n.Later...)
+}
+
 // liveSaid takes a copy's word on the volumes it read live. m.mu held.
 func (m *Manager) liveSaid(j *Job, n *ShadowNote) {
 	if j.final {
 		if len(n.Live) > 0 {
-			j.logStep(trace.Warn, "source.vss", "", "the FINAL copy of this Windows machine "+liveWords(n.Live)+
+			j.logStep(trace.Warn, "source.vss", "", "the final copy of this Windows machine was "+liveWords(n.Live)+
 				" on the new VM. The cutover goes on; its check afterwards asks for a look: check the applications that keep data on "+liveLabels(n.Live)+" before the new VM takes over their work",
 				trace.F{"live": n.Live, "final": true})
 		}
 		return
 	}
-	old := j.ShadowLive
-	if len(n.Live) == 0 {
+	old, live := j.ShadowLive, n.holding()
+	if len(live) == 0 {
 		if old != nil {
-			j.logStep(trace.Info, "source.vss", trace.PhOK, "this copy read every volume from a shadow copy: a cutover is no longer held on the volumes the copy of "+old.At.UTC().Format(time.RFC3339)+" read without one", trace.F{"live": []string{}})
+			how := "this copy read every volume from a shadow copy"
+			if len(n.Later) > 0 {
+				how = "every volume can be read from a shadow copy again, and the final copy does so"
+			}
+			j.logStep(trace.Info, "source.vss", trace.PhOK, how+": a cutover is no longer held on the volumes the copy of "+old.At.UTC().Format(time.RFC3339)+" read without one", trace.F{"live": n.Live})
 			j.ShadowLive = nil
 		}
 		return
 	}
 	now := time.Now().UTC()
-	l := &ShadowLive{Volumes: n.Live, At: now, Pass: j.PassNo}
-	if old != nil && old.AcceptedAt != nil && liveLabels(old.Volumes) == liveLabels(n.Live) {
+	l := &ShadowLive{Volumes: live, At: now, Pass: j.PassNo}
+	if old != nil && old.AcceptedAt != nil && liveLabels(old.Volumes) == liveLabels(live) {
 		l.AcceptedAt, l.AcceptedBy = old.AcceptedAt, old.AcceptedBy // the same volumes: the word stands
 	}
 	j.ShadowLive = l
-	if old == nil || liveLabels(old.Volumes) != liveLabels(n.Live) {
-		msg := "this copy of the Windows machine " + liveWords(n.Live) + ". "
+	if old == nil || liveLabels(old.Volumes) != liveLabels(live) {
+		msg := "this copy of the Windows machine was " + liveWords(live) + ". "
 		if l.AcceptedAt != nil {
 			msg += "A person chose to cut over as it is"
 		} else {
 			msg += "A cutover is refused while the last copy reads a volume this way: " + liveWays()
 		}
-		j.logStep(trace.Warn, "source.vss", "", msg, trace.F{"live": n.Live})
+		j.logStep(trace.Warn, "source.vss", "", msg, trace.F{"live": live})
 	}
 }
 
@@ -129,33 +154,53 @@ func (m *Manager) liveHold(j *Job) string {
 
 // cutoverHold: why a cutover of j cannot start as it is set up ("" =
 // nothing in the way): a domain controller whose source runs on (roles.go),
-// volumes read without a shadow copy. m.mu held.
+// volumes read without a shadow copy, disks that no copy has (staybehind.go),
+// a running Linux machine whose writes are not recorded (onemoment.go).
+// m.mu held.
 func (m *Manager) cutoverHold(j *Job) string {
 	if why := m.dcHold(j); why != "" {
 		return why
 	}
-	return m.liveHold(j)
+	if why := m.liveHold(j); why != "" {
+		return why
+	}
+	if why := m.stayHold(j); why != "" {
+		return why
+	}
+	return m.momentHold(j)
 }
 
 // acceptLive is the job action accept-live: "yes" to cut over although
-// the last copy read volumes live, "no" (or "off") to take that back. Who
+// the last copy read volumes live, or although a final copy of a running Linux
+// machine may not show one moment, "pause" to have its writes paused although
+// that looks too short (onemoment.go), "no" (or "off") to take that back. Who
 // said it is added by the route (noteCutoverBy). m.mu held.
 func (m *Manager) acceptLive(j *Job, arg string) error {
 	if j.State == "cutover" || j.State == "done" {
 		return errors.New("the cutover has started or is over")
 	}
+	if arg == "off" {
+		arg = "no"
+	}
+	if arg == "pause" {
+		return m.acceptPause(j)
+	}
+	if j.ShadowLive == nil && (arg == "yes" || arg == "no") && m.acceptMoment(j, arg == "yes") {
+		m.save()
+		return nil
+	}
 	switch arg {
 	case "yes":
 		if j.ShadowLive == nil {
-			return errors.New("the last copy of this machine read every volume from a shadow copy: there is nothing to confirm")
+			return errNothingToAccept
 		}
 		now := time.Now().UTC()
 		j.ShadowLive.AcceptedAt, j.ShadowLive.AcceptedBy = &now, ""
-		j.logStep(trace.Warn, "source.vss-accepted", trace.PhOK, "a person chose to cut over this machine although its last copy read "+liveLabels(j.ShadowLive.Volumes)+" while Windows was running, without a shadow copy: theirs to have checked the applications that keep data there", trace.F{"live": j.ShadowLive.Volumes})
-	case "no", "off":
+		j.logStep(trace.Warn, "source.vss-accepted", trace.PhOK, "a person chose to cut over this machine although its last copy read "+liveLabels(j.ShadowLive.Volumes)+" while Windows was running, without a shadow copy. The applications that keep data there are to be checked on the new VM", trace.F{"live": j.ShadowLive.Volumes})
+	case "no":
 		if j.ShadowLive != nil && j.ShadowLive.AcceptedAt != nil {
 			j.ShadowLive.AcceptedAt, j.ShadowLive.AcceptedBy = nil, ""
-			j.logStep(trace.Info, "source.vss-accepted", trace.PhSkip, "the word to cut over with volumes read without a shadow copy was taken back", nil)
+			j.logStep(trace.Info, "source.vss-accepted", trace.PhSkip, "the choice to cut over with volumes read without a shadow copy was taken back", nil)
 		}
 	default:
 		return errors.New("arg: \"yes\" (go on with the volumes read without a shadow copy) or \"no\"")
@@ -202,6 +247,6 @@ func finalLive(j *Job) []string {
 // liveRowBegin puts the row into the check after the cutover. m.mu held.
 func (m *Manager) liveRowBegin(j *Job, now time.Time) {
 	if live := finalLive(j); len(live) > 0 {
-		j.Check.set(rowLive, rowLook, fmt.Sprintf("the final copy %s: check the applications that keep data on %s", liveWords(live), liveLabels(live)), now)
+		j.Check.set(rowLive, rowLook, fmt.Sprintf("the final copy was read while Windows was running, without a shadow copy: %s. What was being written at that time may not fit together. Check the applications that keep data on %s", strings.Join(live, "; "), liveLabels(live)), now)
 	}
 }

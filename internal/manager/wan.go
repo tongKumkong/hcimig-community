@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -119,11 +120,17 @@ func (c *JoinCode) has(node string) bool {
 	return false
 }
 
-// Limits of child codes (a collector asking for its readers).
+// Limits of child codes (a collector or Hyper-V host asking for its readers). They
+// count per VM: a host that starts again after its own update needs a code for every
+// VM at once, and the reader of a VM that is no longer there asks for another at every
+// try (after 5 s, doubling up to 5 min: some 18 in an hour). Until 2026-12-25 they
+// counted per host, 10 unused and 60 an hour: with four deleted VMs on its list a
+// Hyper-V host brought back one reader of six after its update (the lab), and one with
+// more VMs than 60 could have no more than that many back within the hour.
 const (
-	childTTL       = 10 * time.Minute
-	childActiveMax = 10 // unused, unexpired codes per parent
-	childPerHour   = 60
+	childTTL     = 10 * time.Minute
+	childPerVM   = 40   // codes for one VM in an hour
+	childPerHour = 5000 // codes for all VMs of one collector or host in an hour
 )
 
 // publicServer is the running public listener.
@@ -532,6 +539,7 @@ type enrolScope struct {
 	code    *JoinCode
 	match   func(e *Node) bool // nil: any agent found by name and addresses
 	job     *Job               // a receiver: the job whose new VM it is
+	node    *Node              // a receiver that comes back with its job's image (ownimage.go)
 	account string             // an agent: in this account's source scope
 }
 
@@ -585,10 +593,7 @@ func (m *Manager) enrolCredential(cred string, r *RegisterReq, remote string, pu
 		if r.Kind != "receiver" || j == nil || j.State == "done" {
 			return nil, errEnrol{"code-misuse", "this image is for the new VM of one migration only"}
 		}
-		if j.Receiver != "" && !c.has(j.Receiver) {
-			return nil, errEnrol{"code-used", "the new VM of this migration has reported in already"}
-		}
-		return &enrolScope{how: "code", code: c, job: j, match: func(e *Node) bool { return c.has(e.ID) }}, nil
+		return m.ownImageScope(c, j, r, remote)
 	}
 	if c.For != "child" {
 		if err := codeAdmits(c, r); err != nil {
@@ -661,7 +666,7 @@ func (m *Manager) hRegisterOn(public bool) http.HandlerFunc {
 		if public {
 			if d := m.guard.blocked(failEnroll, ip); d > 0 {
 				m.refuse(r.RemoteAddr, "locked-out", "public listener: enrolment refused: address locked out after failed enrolments", trace.F{"retry_after_s": int64(d.Seconds())})
-				tooMany(w, d)
+				tooManyWhy(w, d, m.guard.whyFor(failEnroll, ip, r.Header.Get("X-Hcimig-Enroll")))
 				return
 			}
 			// Nothing is read from a stranger before a credential checks out.
@@ -685,8 +690,10 @@ func (m *Manager) hRegisterOn(public bool) http.HandlerFunc {
 				if eq(strings.TrimSpace(cred), m.Enroll) {
 					reason, msg = "enroll-secret-on-public", "the enrollment secret is not accepted from the internet: use a join code"
 				}
+				var ee errEnrol
+				errors.As(m.setBack(id, secret, ip, nil, errEnrol{reason, msg}), &ee)
 				m.mu.Unlock()
-				m.enrolRefused(w, r, errEnrol{reason, msg})
+				m.enrolRefused(w, r, ee)
 				return
 			}
 			markAuthed(r)
@@ -708,6 +715,17 @@ func (m *Manager) hRegisterOn(public bool) http.HandlerFunc {
 		}
 		n, err := m.registerWith(&req, ip, r.Header.Get("X-Hcimig-Enroll"), public)
 		if err != nil {
+			var own errOwnImage
+			if errors.As(err, &own) {
+				own.answer(w)
+				return
+			}
+			var was errEarlier
+			if errors.As(err, &was) {
+				m.tr.Event(trace.Info, "enroll", fmt.Sprintf("%q (%s) waits: %s", req.Name, ip, was.msg), trace.F{"node_id": was.node, "node": req.Name, "remote": r.RemoteAddr})
+				askAgain(w, time.Until(was.until), was.msg)
+				return
+			}
 			var ee errEnrol
 			if errors.As(err, &ee) {
 				m.enrolRefused(w, r, ee)
@@ -716,8 +734,8 @@ func (m *Manager) hRegisterOn(public bool) http.HandlerFunc {
 			fail(w, 400, err)
 			return
 		}
+		m.guard.ok(failEnroll, ip)
 		if public {
-			m.guard.ok(failEnroll, ip)
 			m.mu.Lock()
 			m.WAN.LastRemote = m.now()
 			m.mu.Unlock()
@@ -726,9 +744,36 @@ func (m *Manager) hRegisterOn(public bool) http.HandlerFunc {
 	}
 }
 
+// askAgain answers a machine that is not taken now but may be after wait.
+func askAgain(w http.ResponseWriter, wait time.Duration, why string) {
+	s := int(math.Ceil(wait.Seconds()))
+	if s < 1 {
+		s = 1
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(s))
+	fail(w, http.StatusTooManyRequests, errors.New(why))
+}
+
 func (m *Manager) enrolRefused(w http.ResponseWriter, r *http.Request, e errEnrol) {
+	if e.reason == "set-back" || e.reason == "copied-agent" {
+		// No guess either (oldsecret.go and registerScoped, which have said it). It
+		// asks every two minutes, and a lockout would meet the install command that is
+		// the cure, and the other machines behind that address.
+		fail(w, http.StatusUnauthorized, e)
+		return
+	}
 	ip := hostOf(r.RemoteAddr)
-	d := m.guard.fail(failEnroll, ip)
+	var d time.Duration
+	if e.reason != "vm-claimed" && e.reason != "vm-restarting" {
+		// Those two hold the key and the network cards of a new VM and guess
+		// nothing. Locked out, a new VM came back up to a quarter of an hour
+		// after it was let in, and with it every machine behind its address.
+		// The reason stays in the answers of a lockout: what the first five
+		// tries were told is no secret at the sixth, and a machine's screen
+		// showed only "too many failed attempts" from then on (the lab,
+		// 2026-12-05 and 2026-12-25).
+		d = m.guard.failWhy(failEnroll, ip, r.Header.Get("X-Hcimig-Enroll"), e.msg)
+	}
 	msg := "enrolment refused from " + r.RemoteAddr + ": " + e.msg
 	f := trace.F{"remote": r.RemoteAddr, "reason": e.reason, "lockout_s": int64(d.Seconds())}
 	if isPublicReq(r) {
@@ -737,14 +782,7 @@ func (m *Manager) enrolRefused(w http.ResponseWriter, r *http.Request, e errEnro
 		m.tr.Event(trace.Warn, "enroll", msg, f)
 	}
 	if d > 0 {
-		if e.reason == "migrated-copy" {
-			// A refusal that no credential changes: the reason stays in
-			// the answer, or the agent on that VM shows only "too many
-			// attempts" from its sixth try on (the lab, 2026-12-05).
-			tooManyWhy(w, d, e.msg)
-			return
-		}
-		tooMany(w, d)
+		tooManyWhy(w, d, e.msg)
 		return
 	}
 	fail(w, http.StatusUnauthorized, errors.New(e.msg))
@@ -793,22 +831,20 @@ func (m *Manager) childCode(n *Node, vm string) (string, *JoinCode, error) {
 	}
 	now := m.now()
 	m.pruneCodes(now)
-	active, hour := 0, 0
+	mine, all := 0, 0 // in the last hour
 	for _, c := range m.Codes {
-		if c.For != "child" || c.Parent != n.ID {
+		if c.For != "child" || c.Parent != n.ID || now.Sub(c.Created) >= time.Hour {
 			continue
 		}
-		if c.state(now) == "active" {
-			active++
-		}
-		if now.Sub(c.Created) < time.Hour {
-			hour++
+		all++
+		if c.Note == vm {
+			mine++
 		}
 	}
-	if active >= childActiveMax || hour >= childPerHour {
-		m.tr.Event(trace.Warn, "wan.code", fmt.Sprintf("%s %q asked for too many reader codes (%d unused, %d in the last hour); refused", n.Kind, n.Name, active, hour),
-			trace.F{"node_id": n.ID, "active": active, "last_hour": hour})
-		return "", nil, fmt.Errorf("too many reader codes (%d unused, %d in the last hour); try again later", active, hour)
+	if mine >= childPerVM || all >= childPerHour {
+		m.tr.Event(trace.Warn, "wan.code", fmt.Sprintf("%s %q asked for too many reader codes (%d for VM %s in the last hour, %d for all its VMs); refused", n.Kind, n.Name, mine, vm, all),
+			trace.F{"node_id": n.ID, "vm": vm, "last_hour": mine, "last_hour_all": all})
+		return "", nil, fmt.Errorf("too many reader codes (%d for this VM in the last hour, %d for all VMs of %s); try again later", mine, all, n.Name)
 	}
 	code := proto.NewJoinCode()
 	trace.Secret(code, proto.NormJoinCode(code))
@@ -1117,8 +1153,8 @@ func (m *Manager) hWANCodes(w http.ResponseWriter, r *http.Request) {
 // that nobody edits: the manager picks the build (/dl/auto) from what the
 // machine reports. Two of each (the owner, 2026-12-15: the one line for
 // every system had become far too long): "linux", "windows" and "hyperv"
-// are short, for Linux whose curl can check the manager's key (7.39 or
-// newer) and for 64-bit Windows 10 / Server 2016 and newer; "linux_old", "windows_old" and "hyperv_old" are for older ones
+// are short, for Linux whose curl (7.39 or newer) or wget can check the
+// manager's key, and for 64-bit Windows 10 / Server 2016 and newer; "linux_old", "windows_old" and "hyperv_old" are for older ones
 // and carry the ways round what those cannot do. remote: for a machine at another site (public address, a
 // join code, and downloads whose TLS certificate is pinned because they
 // cross the internet). "run_linux"/"run_windows" are the second halves, for
@@ -1210,17 +1246,33 @@ func (m *Manager) enrollCommands(remote bool, cred string) map[string]string {
 	// installed (not root: the agent then runs from this very file) and
 	// when the command was run in the install folder itself. The line's
 	// result stays the install's.
-	tidyLinux := "; r=$?; [ \"$(pwd -P)\" = /usr/local/sbin ] || [ ! -x /usr/local/sbin/hcimig ] || rm -f hcimig; (exit $r)"
+	// 126: the server does not let this file run (a folder mounted noexec,
+	// fapolicyd, KYSEC). The system only says "permission denied", and the
+	// file is needed to allow it, so it stays.
+	const refused = "echo 'hcimig: programs may not run in this folder. Use /usr/local/sbin; fapolicyd, KYSEC: operations guide 12.3'"
+	tidyLinux := "; r=$?; [ $r != 126 ] || " + refused + "; [ \"$(pwd -P)\" = /usr/local/sbin ] || [ ! -x /usr/local/sbin/hcimig ] || rm -f hcimig; (exit $r)"
 	tidyWin := "; $d=$env:ProgramW6432; if(!$d){$d=$env:ProgramFiles}; if((Test-Path \"$d\\hcimig\\hcimig.exe\") -and ((Get-Location).Path -ne \"$d\\hcimig\")){Remove-Item .\\hcimig.exe -ErrorAction SilentlyContinue}"
 	// The short ones. Linux, and a Windows at another site: the connection
 	// is pinned to the manager's key, so the file needs no check of its own.
 	// Windows on the manager's own network: pinning a certificate takes half
 	// the line in PowerShell, so the file comes over plain HTTP
-	// (plainport.go) and Get-FileHash decides whether it is run. No script is fetched and run blind:
+	// (plainport.go) and Get-FileHash decides whether it is run. That line
+	// has only commands of Windows' own in it: where a company controls which
+	// programs run (App Control), PowerShell refuses New-Object and the calls
+	// of .NET (Constrained Language Mode), also to an administrator. Without
+	// its progress bar the download takes seconds, not minutes (PowerShell
+	// 5.1). A failed download does not end a line in PowerShell: the next
+	// statement looks whether a file came, so one that an interrupted attempt
+	// left behind goes first. No script is fetched and run blind:
 	// the line shows all it does, and security programs block that form.
 	// The file has another name than the installed program, so that it can
 	// be deleted afterwards wherever the line is run. "command -v sudo" is
 	// empty on a minimal system without sudo (run as root there).
+	// A short line that is run on a system it is not for says so, and what to
+	// do instead: the page asks for the system before it shows a line, but a
+	// line is also passed on by mail. Windows says its version in every
+	// language with a blank before it ("cmd /c ver"), and only a 64-bit one has
+	// ProgramW6432; both work in PowerShell 2.0 and under App Control.
 	old := map[string]string{
 		"linux":   linuxGet + runLinux + tidyLinux,
 		"windows": psGet("hcimig.exe") + runWin + tidyWin,
@@ -1229,19 +1281,30 @@ func (m *Manager) enrollCommands(remote bool, cred string) map[string]string {
 	now := old
 	winSum := strings.ToUpper(buildSumOf(filepath.Join(m.cfg.DistDir, "hcimig-windows-amd64.exe")))
 	if len(spkis) > 0 && len(fps) > 0 {
+		host, port, err := net.SplitHostPort(strings.TrimPrefix(base, "https://"))
+		if err != nil {
+			host, port = strings.TrimPrefix(base, "https://"), "443"
+		}
 		win := func(args string) string {
 			const file, q = "hcimig-agent.exe", "/dl/auto?os=windows&arch=amd64&ver=10.0"
-			run := "$env:HCIMIG_ENROLL='" + cred + "'; .\\" + file + " " + args + " --manager '" + u + "'"
+			nothing := "{'hcimig: no program came from " + host + ". Open TCP " + port + " from this machine to it, then run the line again'}"
+			run := "$env:HCIMIG_ENROLL='" + cred + "'; & $f " + args + " --manager '" + u + "'"
+			f := "$f=\"$PWD\\" + file + "\"; del $f -ea 0; "
+			const here = "if(!$env:ProgramW6432 -or \"$(cmd /c ver)\" -match ' 6\\.'){'hcimig: this line is for 64-bit Windows 10, Server 2016 and newer. Choose this Windows on the page and copy its line'}else{"
 			if !remote {
-				return "(New-Object Net.WebClient).DownloadFile('" + plain + q + "',\"$PWD\\" + file + "\"); " +
-					"if((Get-FileHash " + file + ").Hash -eq '" + winSum + "'){" + run + "}else{'hcimig: not the program of this manager, so it was not run. Copy the command again'}; del " + file
+				return here + f + "&{$ProgressPreference='SilentlyContinue'; iwr -UseBasicParsing '" + plain + q + "' -OutFile $f}; " +
+					"if(!(Test-Path $f))" + nothing + "elseif((Get-FileHash $f).Hash -eq '" + winSum + "'){" + run + "}else{'hcimig: not the program of this manager, so it was not run. Copy the command again'}; del $f -ea 0}"
 			}
-			return "$m=[Net.ServicePointManager]; $m::SecurityProtocol=3072; $m::ServerCertificateValidationCallback={'" + strings.Join(fps, "','") + "' -contains ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($args[1].GetRawCertData())) -replace '-')}; " +
-				"(New-Object Net.WebClient).DownloadFile('" + base + q + "',\"$PWD\\" + file + "\"); " + run + "; del " + file
+			return here + "$m=[Net.ServicePointManager]; $m::SecurityProtocol=3072; $m::ServerCertificateValidationCallback={'" + strings.Join(fps, "','") + "' -contains ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($args[1].GetRawCertData())) -replace '-')}; " +
+				f + "(New-Object Net.WebClient).DownloadFile('" + base + q + "',$f); if(Test-Path $f){" + run + "; del $f}else" + nothing + "}"
 		}
+		linuxNone := "{ r=$?; echo 'hcimig: the program did not come (see above). An older Linux? Choose it on the page and copy its line. No connection? Open TCP " + port + " from here to " + host + "'; (exit $r); }" // the exit code stays the download's
 		now = map[string]string{
-			"linux": fmt.Sprintf("curl -fk --pinnedpubkey 'sha256//%s' -o hcimig-agent \"%s/dl/auto?os=linux&arch=$(uname -m)&kernel=$(uname -r)\" && chmod +x hcimig-agent && "+
-				"$(command -v sudo) env HCIMIG_ENROLL=%s ./hcimig-agent agent --manager '%s'; rm -f hcimig-agent", strings.Join(spkis, ";sha256//"), base, cred, u),
+			// wget: a standard Debian and an Ubuntu desktop have no curl. It
+			// checks the same key. The line's result is the agent's own.
+			"linux": fmt.Sprintf("u=\"%s/dl/auto?os=linux&arch=$(uname -m)&kernel=$(uname -r)\"; k='sha256//%s'; "+
+				"{ curl -fk --pinnedpubkey \"$k\" -o hcimig-agent \"$u\" || wget --no-check-certificate --pinnedpubkey \"$k\" -O hcimig-agent \"$u\" || "+linuxNone+"; } && chmod +x hcimig-agent && "+
+				"$(command -v sudo) env HCIMIG_ENROLL=%s ./hcimig-agent agent --manager '%s'; r=$?; [ $r = 126 ] && "+refused+" || rm -f hcimig-agent; (exit $r)", base, strings.Join(spkis, ";sha256//"), cred, u),
 			"windows": win("agent"),
 			"hyperv":  win("hyperv-host"),
 		}

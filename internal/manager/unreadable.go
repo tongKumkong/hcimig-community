@@ -1,8 +1,9 @@
 package manager
 
 // Source ranges a copy could not read (round 10, data-path audit). They go
-// over as zeros, and a copy that met them leaves no memo (the next copy reads
-// everything again). A final pass that meets them refuses the cutover
+// over as zeros, and the copy's memo names them: the next copy reads them
+// again (everything, when there are too many to name, or the source runs an
+// older release). A final pass that meets them refuses the cutover
 // (transfer.UnreadableError): nothing is adapted or switched, the source
 // keeps running. An operator may choose to go on with zeros there
 // (POST /api/jobs/{id}/accept-unreadable?arg=yes, audited); the choice is
@@ -63,11 +64,14 @@ func (m *Manager) noteUnreadable(j *Job, p *Pass, errText string) {
 		}
 		u.Detail = errText
 		if !refused {
-			u.Detail = fmt.Sprintf("%s of the source could not be read in the copy of %s; it went over as zeros. The next copy reads the whole source again; a cutover is refused while this stays, unless you choose to go on",
-				unreadableAmount(u.Bytes), u.At.Format(time.RFC3339))
+			again := "the whole source"
+			if j.Memo != nil {
+				again = "these places"
+			}
+			u.Detail = fmt.Sprintf("the copy of %s wrote zeros there on the new VM. The next copy reads %s again", clockAt(u.At), again)
 		}
 	case errText == "" && j.Unreadable != nil && !p.Final:
-		// A copy that read everything again without an error.
+		// A copy that read all of it again without an error.
 		j.Unreadable = nil
 	}
 }

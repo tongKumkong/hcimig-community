@@ -170,6 +170,12 @@ func TestCollectorUpdateWhenIdle(t *testing.T) {
 	if oldISO != "hcimig/"+name+".iso" {
 		t.Fatalf("deployed ISO %q", oldISO)
 	}
+	f.mu.Lock()
+	if vm := f.vms[oldRef]; vm.cpus != "4" || vm.mem != "4096" || vm.card != "VirtualVmxnet3" {
+		t.Errorf("deployed VM %+v", vm)
+	}
+	f.vms[oldRef].cpus, f.vms[oldRef].mem = "6", "8192" // somebody gave it more in vSphere
+	f.mu.Unlock()
 	if code, out := api(t, m, srv, "POST", "/api/connections/esx/attach?vm=vm-1&name=web01", nil); code != 200 {
 		t.Fatalf("attach %d %v", code, out)
 	}
@@ -203,6 +209,9 @@ func TestCollectorUpdateWhenIdle(t *testing.T) {
 	col := colState(m, "esx")
 	if len(vms) != 1 || vms[0].power != "poweredOn" || vms[0].iso != "[big] "+u.NewISO || col.VMRef == oldRef || col.ISO != u.NewISO {
 		t.Fatalf("VMs %+v, collector %+v", vms, col)
+	}
+	if vms[0].cpus != "6" || vms[0].mem != "8192" {
+		t.Fatalf("the update did not keep the size set in vSphere: %+v", vms[0])
 	}
 	if !bytes.Contains(f.puts["/folder/"+u.NewISO+"?dcPath=ha-datacenter&dsName=big"], []byte(slotMarker)) {
 		t.Fatal("new ISO not uploaded")

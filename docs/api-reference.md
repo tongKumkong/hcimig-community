@@ -382,6 +382,7 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/capabilities"
 | `accounts.sessions` | `sessions` in [GET /api/accounts](#get-apiaccounts); [POST /api/accounts/{name}/signout](#post-apiaccountsnamesignout) |
 | `act.remove-with-vm` | `POST /api/machines/act` `remove` with arg `with-vm` runs as an operation |
 | `act.target-object` | the `set-target` arg of `POST /api/machines/act` may be an object |
+| `act.stop` | `POST /api/machines/act` takes `stop`; `cutover_waits` and `cutover_ordered` on a job and in the machine list; `took_back`, `plan_stays` and `said` in the answer to stop |
 | `after-check` | the job's `check` (the check after the cutover), `back` and the action `go-back`, a wave's hold (`release-hold`), checks in `/api/summary` |
 | `app-groups` | `/api/app-groups`: application groups and their cutover; `app_group`, `app_tier`, `group_wait` on a job |
 | `archive` | [GET /api/archive](#get-apiarchive), [POST /api/archive/run](#post-apiarchiverun) |
@@ -398,6 +399,7 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/capabilities"
 | `connections.tree.folder` | the tree `?by=folder` |
 | `connections.vms` | `GET /api/connections/{name}/vms` |
 | `destinations.rename` | `POST /api/destinations/{name}/rename` |
+| `enroll.hyperv-hosts` | `hyperv_hosts` in [GET /api/enroll](#get-apienroll); `hyperv_cluster`, and `uses` and `max_uses` in `hyperv_code`, in its answer |
 | `hooks` | `/api/hooks` (cutover hooks); `hook_hold` on a job; act `boot` with `without-hook` |
 | `jobs.plain-disks` | `plain` on a source machine; `raid_as_is` on `POST /api/jobs`; `plain_disks`, `plain_changes` on a job |
 | `jobs.settings` | `POST /api/jobs/{id}/settings` and act `settings`: settings after the set-up |
@@ -410,22 +412,34 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/capabilities"
 | `machines.half-made` | `half_made_vm` on a job; the action `remove-half-made`; `provision` refused while one is on record |
 | `machines.no-tools` | `vm.no_tools`: the platform's tools image is not in the new VM |
 | `machines.pipeline` | `interval`, `step`, `next_sync`, `queue_*` in rows; the `queued` and `paused` filters |
-| `machines.plan` | `plan` in rows, as a filter and a facet; `plans` in the summary; `plan_waiting` / `plan_missed` in a wave's counts |
+| `machines.plan` | `plan` in rows, as a filter and a facet; `plans` in the summary; `plan_held` / `plan_waiting` / `plan_missed` in a wave's counts |
 | `manager.network` | [/api/manager/network](#get-apimanagernetwork) |
 | `manager.new-vm-key` | `new_vm_key` in [GET /api/manager](#get-apimanager) |
 | `mappings` | `/api/mappings` |
 | `mappings.resolve` | `POST /api/mappings/resolve` |
 | `mappings.resolve.networks` | networks per card in the dry run |
 | `mappings.scp-ids` | SCP rule targets stored by id, `*_name` echoed, `scp` required with several SCPs |
+| `nodes.set-back` | `set_back` on a source's node, cause `source-set-back`; `record_lost.stray` on a job |
+| `nodes.signed-in` | `signed_in` on the node of an agent inside a Windows |
 | `nodes.forget-stops-reader` | `DELETE /api/nodes/{id}` stops the reader of a VM read through its platform |
 | `notifications` | `/api/notifications`: who is told when hcimig needs a person |
 | `options.ceilings` | `ceilings` in `GET /api/options` (value, default, max, set) |
 | `options.source-free` | `source_free_pct` / `source_free_gib` in `/api/options`; `retry_why` `space` and `failed_step` `source.space` on a job |
+| `jobs.source-held` | `retry_why` `held` and `failed_step` `source.held` on a job; `cause.wait.space` and `cause.wait.held` in the words of a cause |
+| `jobs.source-gone` | `retry_why` `gone` and `failed_step` `source.gone` on a job; `cause.wait.gone` in the words of a cause |
+| `jobs.stay-behind` | `stay_behind` on a source's `machine` (disks it uses that no copy has: `name`, `size`, `on`) and on a job, `stay_hold` in the cutover check, [accept-stay-behind](#post-apijobsidaccept-stay-behind) |
+| `jobs.host-clock` | `host_clock` and `failed_step` `source.clock` on a job whose first copy waits for a word on the clock of its VM's host; `cause.held.clock` in the words of a cause; [accept-clock](#post-apijobsidaccept-clock), also for many machines |
+| `jobs.one-moment` | `one_moment` on a job, `moment` on a pass, `moment_hold` in the cutover check, `retry_why` `record` and `failed_step` `source.moment`; `cause.wait.record` in the words of a cause; [accept-live](#post-apijobsidaccept-live) for them |
+| `jobs.source-silent` | `retry_why` `silent` and `failed_step` `source.silent` on a job whose source's SCP does not answer (an ordinary copy is not given up for it, and has no `retry_max`); `cause.wait.silent` in the words of a cause; `progress.phase` `opening` with `progress.opening` |
+| `jobs.source-moved` | `retry_why` `moved` and `failed_step` `source.moved` on a job whose VM is on another Hyper-V host now; `cause.wait.moved` in the words of a cause |
+| `jobs.new-vm-address` | `new_vm_back`, `new_vm_addr` and `claimed.ips` on a job, cause `vm-new-address`, [claim-take](#post-apijobsidclaim-take) |
+| `jobs.source-away` | `retry_why` `away` and `failed_step` `source.away` on a job that waits for its PC; `cause.wait.away` in the words of a cause |
 | `plans` | `/api/plans`: a list of machines imported, assessed, matched and applied |
 | `scp` | SCP as a destination |
 | `scp.deep-check` | `POST /api/destinations/{scp destination}/check` `{"deep": true}` makes and deletes a test VM through SCP |
 | `scp.route-policy-image` | storage policies per datastore and images in an SCP route; `storage_policy` and `image` saved |
 | `scp.tenants.quota` | quota left per pool in the tenant list |
+| `settings.net-shut` | the action `settings` takes `net_shut`; `net_shut` on a job |
 | `settings.virtio` | the action `settings` takes `virtio` (the disk type after the cutover) |
 | `state.lean` | `/api/state?jobs=0`, `?ids=a,b`; `GET /api/jobs/{id}` with `failed_step`, `adapting`, `cutover_forecast` |
 | `state.slim` | `/api/state?slim=1` |
@@ -688,8 +702,8 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X PUT "$M/api/accounts/
 
 Notes: audited as `account.change`. A change of role or scope applies to the account's next call;
 its open sessions stay. Disabling it or making it read-only also revokes the install and source image
-codes it made and cancels its running batches (their waiting machines are refused, "the batch was
-cancelled"); enabled again, it is shown a new install code.
+codes it made and cancels its running batches (their waiting machines are not added:
+"adding was stopped before this VM was added"); enabled again, it is shown a new install code.
 
 ### DELETE /api/accounts/{name}
 
@@ -836,9 +850,9 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/connecti
 
 The plain sentences for name and address problems (also in checks and other calls that reach a platform):
 
-- no DNS server, or it does not answer: `this manager cannot look up names (no DNS server is set, or it does not answer): set one in the manager's network settings (Settings > Network, PUT /api/manager/network, hcimig ctl network --dns, or key 2 on the manager's console screen), or use the address instead of the name`
-- an unknown name: `the DNS server of this manager does not know the name vc-b.example.com: check the name, or use the address instead`
-- an address that closes the connection: `192.0.2.40 closed the connection as soon as the secure (HTTPS) connection began, also when hcimig offered older TLS settings (RSA cipher suites, TLS 1.0/1.1). If it is behind a proxy it may only answer under its name: ...` (hcimig retries with older TLS settings by itself first; the proxy advice only for an address)
+- no DNS server, or it does not answer: `this manager cannot look up names (no DNS server is set, or it does not answer): set one in the manager's network settings (Settings > Network, PUT /api/manager/network, hcimig ctl network --dns, or key 2 on the manager's console screen), or use the IP address instead of the name`
+- an unknown name: `the DNS server of this manager does not know the name vc-b.example.com: check the name, or use the IP address instead`
+- an address that closes the connection: `192.0.2.40 closed the connection as soon as HTTPS began, also with older TLS settings. Behind a proxy it may answer only under its name: ...` (hcimig retries with older TLS settings (RSA cipher suites, TLS 1.0/1.1) by itself first; the proxy advice only for an IP address)
 
 Notes: the password or secret key is never returned and never written to a
 log. Signing in again under the same name keeps the collector, the VMs read
@@ -1079,7 +1093,7 @@ use this HCI or SCP are checked again with it, in the background. Admin.
 | `name` | path | string | | the connection's name |
 | `deep` | body | boolean | false | also try the writes, on a test object that is removed again |
 | `vm` | body | string | | a VM to try the reads on |
-| `remove_left_over` | body | boolean | false | Hyper-V only: also remove the reference points named `hcimig-<job>-<time>` that hcimig's record does not hold |
+| `remove_left_over` | body | boolean | false | Hyper-V only: also remove hcimig's checkpoints that no copy reads from any more, and the reference points named `hcimig-<job>-<time>` that hcimig's record does not hold |
 
 ```sh
 curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/connections/vc-b/check" -d '{"deep":false}'
@@ -1097,7 +1111,7 @@ until it is). The body may be empty.
 |---|---|---|
 | 200 | checked | |
 | 400 | a check runs already | `a check of this connection is already running; wait for it` |
-| 400 | `remove_left_over` for another kind | `only a Hyper-V host keeps reference points: removing those left over is asked of a Hyper-V connection` |
+| 400 | `remove_left_over` for another kind | `only a Hyper-V host keeps checkpoints and reference points: removing those left over is asked of a Hyper-V connection` |
 | 404 | no such connection | `no such connection` |
 
 ### POST /api/connections/{name}/certificate
@@ -1147,6 +1161,7 @@ to be read. Admin. Scripts that add many VMs use `POST /api/jobs/batch`.
 | `name` | path | string | | the connection's name |
 | `vm` | query | string | | the VM's `ref` |
 | `name` | query | string | | the VM's name, for the source |
+| `disk_may_move` | query | string | | only for an HCI VM: `yes` is the caller's word to start it although HCI may move its disk from VirtIO to IDE (status 409 below). Recorded with the account's name |
 
 ```sh
 curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/connections/vc-a/attach?vm=vm-104&name=mail01"
@@ -1163,8 +1178,9 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/connecti
 | 400 | no password in memory | `sign in to this connection again: this manager does not have its password any more` |
 | 400 | read already by the manager | `this VM is already added` |
 | 400 | the collector is being updated | `the collector hcimig-collector-vc-a is being updated; add the VM again when it reports in (a few minutes)` |
-| 400 | a Hyper-V host agent not reporting | `the hcimig host agent on hv-a is not reporting: run the command from Add a machine > Hyper-V VM on it again` |
+| 400 | a Hyper-V host agent not reporting | `the host agent on hv-a is not reporting in: check that the host is on and that the task hcimig-hyperv-host runs in its Task Scheduler. …` |
 | 404 | no such connection | `no such connection` |
+| 409 | an HCI VM with a Windows without HCI's tools, and no `disk_may_move=yes`: HCI does not tell what its disk is on. Nothing was changed | `{"code": "disk_may_move", "vm": "erp-app", "error": "VM erp-app is a Windows without HCI's tools, and HCI does not tell whether its disk is on VirtIO or on IDE. …"}` |
 | 501 | not in this build | `{"code": "not_available", …}` |
 
 ### POST /api/connections/{name}/detach
@@ -1210,12 +1226,13 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/connections/vc-a/places"
  "places": [{"name": "cl-1", "datacenter": "DC1", "cluster": "cl-1",
              "datastores": [{"name": "ds-1", "type": "VMFS", "free_bytes": 2199023255552}],
              "networks": [{"name": "VM Network", "distributed": false, "vms": 40}],
-             "default_datastore": "ds-1", "default_network": "VM Network"}]}
+             "default_datastore": "ds-1", "default_network": "VM Network", "default_cpus": 4}]}
 ```
 
 (Shape from the code; not run against a platform for this document.)
 `default_place` is the place with the datastore with most room;
-`default_network` the network with most VMs.
+`default_network` the network with most VMs; `default_cpus` is 4, or fewer
+when the hosts there have fewer.
 
 | Status | When | The error a caller sees |
 |---|---|---|
@@ -1301,6 +1318,8 @@ runs in the background; follow `collector.state` (`uploading`, `creating`,
 | `network` | body | string | the place's default | network (SCP: a classic network or "Edge/port group" of the admin project) |
 | `ip` | body | string | DHCP | address; `/24` is added without a prefix |
 | `gw`, `dns` | body | string | | gateway and DNS server with `ip` |
+| `cpus` | body | integer | the place's `default_cpus` | CPUs of the collector VM, 1 to 32 |
+| `memory_mb` | body | integer | 4096 | its memory, 2048 to 262144 in steps of 4; it limits how many VMs the collector reads at the same time (docs/operations.md 2.1) |
 | `remote` | body | boolean | false | the collector is at another site and reaches the manager on its public address |
 
 ```sh
@@ -1308,7 +1327,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/connecti
   -d '{"place":"cl-1","ip":"192.0.2.40/24","gw":"192.0.2.1","dns":"192.0.2.53"}'
 ```
 ```json
-{"name": "hcimig-collector-1a2b", "place": "cl-1", "datastore": "ds-1", "network": "VM Network", "remote": false, "join_expires": "…"}
+{"name": "hcimig-collector-1a2b", "place": "cl-1", "datastore": "ds-1", "network": "VM Network", "cpus": 4, "memory_mb": 4096, "remote": false, "join_expires": "…"}
 ```
 
 (Answer shape from the code; the fixture's connection already has one.)
@@ -1322,6 +1341,8 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/connecti
 | 400 | the check found a collector cannot work | the check's sentence |
 | 400 | unknown place | `no host or cluster named "cl-9"` (Nutanix: `this connection is the cluster …`; SCP: `SCP has no HCI resource pool named …`) |
 | 400 | unknown datastore or network | `cl-1 has no datastore "ds-9" or no network "VM Network"` |
+| 400 | `cpus` out of range | `cpus: 1 to 32 for a collector` |
+| 400 | `memory_mb` out of range | `memory_mb: 2048 to 262144 for a collector, in steps of 4` |
 | 400 | `remote` while other sites are off | `{"code": "wan_off", "error": "machines at other sites are not switched on: open Settings > Other sites (WAN), switch it on and give the public address"}` |
 | 404 | no such connection | `no such connection` |
 
@@ -1608,6 +1629,9 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/nodes?q=web01"
 ```
 
 With `count=1`: `{"total": 7, "kinds": {"agent": 4, "collector": 1, "receiver": 2}}`.
+With `free=1`, an admin also gets `fetched`: the addresses that fetched the program in the last quarter
+of an hour, the newest first: `[{"ip": "192.0.2.21", "at": "2026-12-11T09:00:00Z", "waits": true}]`
+(`waits`: an install command fetched it and no machine has signed in from that address since).
 `total` and `kinds` count every match, before `offset` and `limit`. Each
 row is a [node](#the-node-object).
 
@@ -1678,7 +1702,8 @@ A reader of a platform VM answers `{"ok": true, "reader_stopped": true}`.
 
 Asks an agent installed on its machine to remove itself (its service and
 files); the node is then forgotten. For an agent of a job, the job keeps
-going without it. Admin.
+going without it. An agent that does not answer is told again when it
+reports in, at most three times, also after a restart of the manager. Admin.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
@@ -1701,7 +1726,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/nodes/sf
 | 400 | `forget` on a job's source | `this source belongs to a migration; remove the agent from the machine page` |
 | 400 | a copy runs | `a copy of web01_20261211-0900 is running; remove the agent after it has finished` |
 | 400 | removing already | `the agent is already removing itself` |
-| 400 | not reporting | `{"command": "<what to run on the machine>", "error": "the agent on file01 is not reporting; run this on that machine instead: …"}` |
+| 400 | not reporting | `{"command": "<what to run on the machine>", "error": "the agent on file01 is not reporting in: run this on that machine instead: …"}` |
 | 404 | no such node | `no such node` |
 | 404 | a path under a node that names nothing | `there is no call /api/nodes/n1/dance: a node has GET and DELETE /api/nodes/{id} and POST .../uninstall` |
 | 405 | another method | `this call takes POST only` (`this call takes GET or DELETE only` on /api/nodes/{id}) |
@@ -1717,6 +1742,7 @@ VMs' key or any permanent secret.
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
 | `valid` | query | string | `24h` | how long the code works: `24h`, `7d` or `30d` |
+| `hyperv_hosts` | query | int | 1 | how many Hyper-V hosts the command in `hyperv` is good for, 1 to 64 |
 
 ```sh
 curl -sk -H "Authorization: Bearer $T" "$M/api/enroll?valid=7d"
@@ -1724,13 +1750,13 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/enroll?valid=7d"
 ```json
 {"manager_url": "https://192.0.2.5:8443#sha256=…",
  "linux": "case \"$(uname -r)\" in … HCIMIG_ENROLL=hj1-… ./hcimig agent --manager 'https://192.0.2.5:8443#sha256=…'; …",
- "windows": "(New-Object Net.WebClient).DownloadFile('http://…'); if((Get-FileHash hcimig-agent.exe).Hash -eq '…'){… .\\hcimig-agent.exe agent --manager '…'}…",
+ "windows": "$f=\"$PWD\\hcimig-agent.exe\"; … &{… iwr -UseBasicParsing 'http://…' -OutFile $f}; if(!(Test-Path $f)){…}elseif((Get-FileHash $f).Hash -eq '…'){… & $f agent --manager '…'}…",
  "linux_old": "…", "windows_old": "…",
  "run": {"linux": "chmod +x hcimig && …", "windows": "$env:HCIMIG_ENROLL='hj1-…'; .\\hcimig.exe agent --manager '…'"},
  "vmware": "export VSPHERE_USER='administrator@vsphere.local' VSPHERE_PASS='...' HCIMIG_ENROLL=hj1-…\n./hcimig agent --vsphere https://VCENTER-OR-ESXI --vm NAME --manager '…'",
  "nutanix": "export NUTANIX_USER='admin' NUTANIX_PASS='...' HCIMIG_ENROLL=hj1-…\n./hcimig agent --nutanix https://PRISM:9440 --vm NAME --manager '…'",
  "hyperv": "… .\\hcimig.exe hyperv-host --manager '…'",
- "hyperv_code": {"id": "e78af9e8", "expires": "2026-12-12T09:00:00Z", "account": ""},
+ "hyperv_code": {"id": "e78af9e8", "expires": "2026-12-12T09:00:00Z", "account": "", "uses": 0, "max_uses": 1},
  "install_code": {"id": "b1893419", "expires": "2026-12-18T09:00:00Z", "valid": "7d", "valid_choices": ["24h", "7d", "30d"], "uses": 0, "account": ""},
  "iso": "https://192.0.2.5:8443/dl/site.iso",
  "downloads": [{"id": "linux-amd64", "os": "linux", "label": "Linux 64-bit (x86_64) (kernel 3.2 or newer)", "url": "https://192.0.2.5:8443/dl/hcimig-linux-amd64"}, …]}
@@ -1745,7 +1771,10 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/enroll?valid=7d"
 - `install_code`: the code in the commands. It admits agents (sources)
   only, any number of machines, until `expires`.
 - `hyperv`, `hyperv_code`: the command for a Hyper-V host carries its own
-  code (one use, 24 hours); once it is used, the next call shows a new one.
+  code (one use, or `hyperv_hosts` uses; 24 hours); once it is used up, the
+  next call shows a new one. `hyperv_cluster`, only with `hyperv_hosts` above
+  1: the line that runs the command on every node of a failover cluster
+  through PowerShell remoting.
   Like the install code it belongs to the caller (`account`, `""` for an
   admin): an account's code enrols a host whose Hyper-V connection is in
   that account's scope, or a new host, whose connection is then that
@@ -1758,6 +1787,7 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/enroll?valid=7d"
 |---|---|---|
 | 200 | always | |
 | 400 | another `valid` | `valid: 24h, 7d or 30d` |
+| 400 | `hyperv_hosts` is no number from 1 to 64 | `hyperv_hosts: how many Hyper-V hosts one command is for, 1 to 64` |
 
 See [Install codes and the new VMs' key](#install-codes-and-the-new-vms-key).
 
@@ -1824,12 +1854,12 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/state"
 
 | Key | Meaning |
 |---|---|
-| `jobs` | every job as [the job object](#the-job-object), whole, oldest first, plus `failed_step` (while failed), `adapting`, `cutover_forecast`, `pause_hold`; never its token |
+| `jobs` | every job as [the job object](#the-job-object), whole, oldest first, plus `failed_step` (while failed), `adapting`, `cutover_forecast`, `pause_hold`, `net_shut`; never its token |
 | `nodes` | every node as [the node object](#the-node-object), by name, with `online` and `uninstall_command`; never its secret |
 | `destinations`, `connections` | as [GET /api/destinations](#get-apidestinations) and [GET /api/connections](#get-apiconnections) list them |
 | `options` | as [GET /api/options](#get-apioptions) |
 | `manager_url`, `relay`, `now`, `wan` | the address agents use (with the certificate's fingerprint), the relay address, the manager's clock, the state of the public listener |
-| `platforms`, `hci_sources`, `report_in`, `adapt_in`, `host_pace` | what the console's pages show about platforms, HCI sources, how long new VMs take to report in and to be adapted, and the measured copies per source host |
+| `platforms`, `hci_sources`, `report_in`, `adapt_in`, `host_pace` | what the console's pages show about platforms, HCI sources, how long new VMs take to report in and to be adapted, and the measured copies per source host or Nutanix cluster |
 
 | Status | When | The error a caller sees |
 |---|---|---|
@@ -1981,8 +2011,8 @@ data: {"t":1797002731270}
 
 Notes: the manager compares a fingerprint of the state once a second, and at once after any change
 made through the API. It covers each job's state, detail, last log line, passes, progress, schedule
-and new VM, each node's online state, addresses and job, the destinations and the connections; a
-node's last poll counts only to the minute. Several changes inside one second give one `changed`. A
+and new VM, each node's online state, addresses and job, the destinations and the connections. The
+polls of a node that is online are no change. Several changes inside one second give one `changed`. A
 client that is slow to read misses nothing: one pending `changed` stands for all. The stream ends at
 the first heartbeat after the caller's sign-in ended (signed out, password changed, account
 disabled). `retry: 3000` asks an `EventSource` to reconnect after 3 s.
@@ -2003,8 +2033,9 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/summary"
 {"total": 3,
  "groups": {"done": 0, "moving": 1, "problem": 0, "ready": 1, "to-start": 1},
  "turns": {"auto": 1, "done": 0, "you": 2},
+ "copying": 1,
  "problems": [],
- "plans": {"missed": 0, "planned": 0, "waiting": 0},
+ "plans": {"held": 0, "missed": 0, "planned": 0, "waiting": 0},
  "checks": {"checked": 0, "look": 0, "pending": 0},
  "test_vms": 0, "unseen_vms": 0,
  "connections_signin": {"count": 0, "names": []},
@@ -2016,17 +2047,18 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/summary"
 |---|---|
 | `total` | machines the caller sees (jobs and sources without a job) |
 | `groups`, `turns` | machines per group and per turn: see [Groups and problem causes of a machine](#groups-and-problem-causes-of-a-machine) |
-| `problems` | every cause with machines, most first: `{"cause", "text", "words", "count", "sample"}`; `text` in English, `words` the text key and its parameters (as `cause_words` in the list), `sample` up to 5 machine names. A cause can be on a machine outside group `problem` (for example `connection-locked` on one that waits to start) |
-| `plans` | planned cutovers: `planned`, `waiting` (past their time and not started yet), `missed` (did not start). The machines: `GET /api/machines?plan=missed` |
+| `copying` | machines with a copy that runs now (`status` `copying`, `copying-first` or `cutting-over`); the others of the group `moving` wait or go on by themselves |
+| `problems` | every cause with machines, most first: `{"cause", "text", "words", "count", "sample", "why"}`; `why`, when the machines of the cause share one reason, that reason (`why` of their rows, with names and numbers that differ left out as `…`); `text` in English, `words` the text key and its parameters (as `cause_words` in the list), `sample` up to 5 machine names. A cause can be on a machine outside group `problem` (for example `connection-locked` on one that waits to start) |
+| `plans` | planned cutovers: `planned`, `held` (they would be refused as the machine is now), `waiting` (past their time, or ordered for now, and not started yet), `missed` (did not start). The machines: `GET /api/machines?plan=missed` |
 | `checks` | over the machines that are cut over: the check after the cutover `checked`, `pending`, `look` (needs a person) |
 | `test_vms` | machines with a test VM on the platform |
 | `unseen_vms` | cut over and started, and the platform has not seen the system start for more than 20 minutes |
 | `connections_signin` | connections (not Hyper-V) whose password is not in memory: `{"count", "names"}`. A connection whose password the platform refused is not here |
 | `capacity` | destinations whose last capacity check fits fewer new VMs than wait to be created there: `[{"destination", "waiting", "fits", "note", "checked"}]` |
-| `waves` | waves with a cutover window still to come, soonest first: `[{"name", "window_start", "window_end", "state", "machines"}]` |
+| `waves` | waves with a cutover window still to come, soonest first: `[{"name", "window_start", "window_end", "state", "machines", "to_plan", "planned", "planned_at"}]` (`to_plan`: the machines not cut over yet; `planned`: those whose cutover is planned, the first at `planned_at`) |
 | `app_groups_held` | application groups whose cutover is held and waits for a person (at most 20): `[{"name", "since", "why", "machine", "text"}]` |
 | `record_missed` | per kind of source (`vmware`, `hyperv`, `nutanix`, `scp`, `linux`, `windows`, `image`): `{"machines", "blocks"}`, machines whose record of what changed was caught wrong and not repaired yet; `{}` when none |
-| `notices` | what the console says on every page until it passes: `[{"id", "text", "text_th", "until"}]`; for example `legacy-install`: until when install commands copied before an upgrade still work (7 days) |
+| `notices` | what the console says on every page until it passes: `[{"id", "text", "text_th", "until"}]`; `legacy-install`: until when install commands copied before an upgrade still work (7 days); `state-not-written`: the manager cannot write to its data disk, and orders that change a machine for good wait; `data-disk-low`: less than 1 GiB is free on it, on a disk under 5 GiB less than a fifth of it, although the oldest logs were deleted; the text says how to make it larger |
 | `version` | the manager's release |
 | `built_at`, `took_ms` | when the rows these counts come from were built, and how long this answer took |
 
@@ -2050,11 +2082,12 @@ only. Each row is [the machine row](#the-machine-row).
 | `group` | query | list | | `problem`, `ready`, `to-start`, `moving`, `done` |
 | `site`, `platform`, `connection`, `cluster`, `host`, `destination`, `pool`, `tenant`, `wave`, `rule`, `plan`, `cause` | query | list | | the exact value of that field of the row; an empty value (`cluster=`) matches rows without one |
 | `queued`, `paused`, `test`, `unseen`, `unchecked` | query | `yes` / `no` | | `yes` (also `1`, `true`): only rows that wait their turn / are paused / have a test VM / were started and not seen by the platform / are cut over and not checked yet; any other value: only the others |
-| `sort` | query | string | `name` | `name`, `activity`, `created`, `percent`, `size`, `status`, `last_pass`, or any filter name; `-` before it for descending |
+| `sort` | query | string | `name` | `name`, `activity`, `created`, `percent`, `left` (the time a running copy still takes; machines without one last), `size`, `status`, `last_pass`, or any filter name; `-` before it for descending |
 | `page` | query | number | 1 | from 1 |
 | `page_size` | query | number | 100 | 1 to 1000 |
 | `facets` | query | `0` | | leave the facets out (`facets` is `null`) |
 | `ref` | query | `1` | | see [GET /api/machines?ref=1](#get-apimachinesref1) |
+| `slim` | query | `1` | | see [GET /api/machines?slim=1](#get-apimachinesslim1) |
 
 Repeat a list parameter for several values (`site=a&site=b`): a row passes when it has one of them.
 Different parameters must all match.
@@ -2088,8 +2121,8 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/machines?page_size=2"
 | `page`, `page_size` | as asked (`page_size` 100 when not given) |
 | `machines` | this page of [machine rows](#the-machine-row); `[]` past the end |
 | `facets` | for every filter (`group`, `site`, …, `unchecked`): each value with the number of rows that pass all the *other* filters, most first; `""` counts rows without a value. `null` with `facets=0` |
-| `cause_text` | each cause of the facets and of the page, in English: `{"failed:copy.disk": "Failed at copy.disk"}` |
-| `cause_words` | the same as a text key and its parameters, for a page in another language: `{"failed:copy.disk": {"key": "cause.failed", "args": {"step": "copy.disk"}}}` |
+| `cause_text` | each cause of the facets and of the page, in English: `{"failed:provision.create": "Stopped at the step \"Create the new VM\""}` |
+| `cause_words` | the same as a text key and its parameters, for a page in another language: `{"failed:provision.create": {"key": "cause.failed", "args": {"step": "provision.create"}}}` |
 | `built_at` | when the rows were built (they are kept for a moment, see Notes) |
 | `took_ms` | how long the filtering, sorting and counting took |
 
@@ -2140,6 +2173,34 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/machines?q=web&ref=1&facets=0"
 
 Notes: `hcimig ctl machines` asks for it; its `--csv` has `source_ref` as its last column.
 
+### GET /api/machines?slim=1
+
+The same page for a list that is read again at every change, as the console's own list is: no row says
+anything twice, and what such a list does not show is left out. Any signed-in account (scope as above).
+
+| Name | In | Type | Default | Meaning |
+|---|---|---|---|---|
+| `slim` | query | `1` | | in each row `detail` is left out when `why` already says all of it, and `short_cutover` is there only when the cutover is not short, with `short`, `why` and `missed` |
+
+Every other parameter is as in [GET /api/machines](#get-apimachines), `ref` too.
+
+```sh
+curl -sk -H "Authorization: Bearer $T" "$M/api/machines?group=problem&slim=1&facets=0"
+```
+```json
+{"total": 1, "all": 3, "page": 1, "page_size": 100, "facets": null,
+ "machines": [{"id": "jdb01bbbbb", "kind": "job", "name": "db01_20261211-0900", "status": "failed", "group": "problem",
+   "turn": "you", "cause": "failed:pass.done", "why": "read sda at 4096: input/output error",
+   "short_cutover": {"short": false, "why": "…"}, …}], …}
+```
+
+| Status | When | The error a caller sees |
+|---|---|---|
+| 200 | always | |
+
+Notes: to say how a machine's cutover stays short, read its row without `slim`. A manager that does not
+know `slim` answers with whole rows.
+
 ### GET /api/options
 
 The manager's settings: switches, ceilings and the floor on a source datastore. Admin. The same
@@ -2181,7 +2242,7 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/options"
 | `ceilings` | list | each ceiling and the floor for a page: `{"key", "value", "default", "max", "set"}`; `set` says a person changed it. Capability `options.ceilings` |
 | `archive_after_days` | number | days before a finished machine is archived |
 | `time_zone` | string | the zone job names and times are shown in; `""`: the zone of whoever asks |
-| `change_record` | object | per kind of source (`vmware`, `hyperv`, `nutanix`, `scp`, `linux`, `windows`, `image`): `mode` in use (`off`, `checked`, `trusted`), `default`, `set`, and `mechs` (each record mechanism: `id`, `name`, `proven`, `note`) |
+| `change_record` | object | per kind of source (`vmware`, `hyperv`, `nutanix`, `scp`, `linux`, `windows`, `image`): `mode` in use (`off`, `checked`, `trusted`), `default`, `set`, and `mechs` (each record mechanism: `id`, `name`, `proven`: tested on a real system, `note`: one sentence, what it was tested with) |
 | `keep_signins` | bool | platform sign-ins are kept on the data disk |
 | `signins_kept` | bool | they really are (the switch is on and this manager's data survives a restart) |
 | `persistent` | bool | the manager keeps its data on disk |
@@ -2259,6 +2320,7 @@ for a source, destination, wave and application group in its scope.
 | `target` | body | object | none | where it goes when more than a destination is said: `destination`, `datastore`, `cards` (`[{"network", "ip"}]`, one per card in order), `networks` (source network → destination network, `"*"` for the rest); for SCP `pool` (required for SCP), `tenant` (id or name; empty: nothing is handed over), `group` (id or name; empty: the default group), `create_group`, `storage_class` (taken from the tenant's quota when it has one class in the pool, else required), `scp` (only with several SCP connections); `ip` in `cards` only for a VPC subnet. See [A job's target after creation](#a-jobs-target-after-creation) |
 | `name` | body | string | `mig_<source name>_<YYYYMMDD-HHMM>` | the new VM's name. The time is in the zone of Settings, else the zone in the header `X-Hcimig-TZ`, else UTC (capability `jobs.time-zone`) |
 | `disks` | body | array of string | all fixed disks | the source disks to copy, by name |
+| `cards` | body | array of string | the cards the source works with | the source's network cards that get a card on the new VM: names, or `<mac> <name>` where names repeat. Without it: those without a `left_out` in the source's `nics` |
 | `raid_as_is` | body | bool | false | copy software RAID sets as they are; false turns them into plain disks where the reader can ([Software RAID as plain disks](#software-raid-as-plain-disks)) |
 | `source_after` | body | string | `""` | what is done to the source at the cutover: `keep`, `disconnect` (its cards are disabled, it keeps running), `shutdown`; `""` = nothing chosen (nothing is done to it) |
 | `shutdown_source` | body | bool | false | older form of `source_after: "shutdown"`, used only when `source_after` is empty |
@@ -2284,7 +2346,7 @@ for a source, destination, wave and application group in its scope.
 | `address_check` | `hold` (default), `warn`, `off` | before the new VM starts, its boot image looks whether an address of the source answers on its network. `hold`: the cutover then waits for a person; `warn`: recorded, started all the same; `off`: no look |
 | `adapt` | `on`, `off` | `off`: the copied system is left as it is (no driver, ramdisk, name, network or tools change; software RAID is then copied as it is). `on`: adapted also on a destination that is a physical machine. Without it the system is adapted, except on a physical destination |
 | `answer_look` | `on`, `off` | after the cutover the manager looks whether the new VM answers on its address (a few TCP connects); without it the setting in Settings counts |
-| `catch_up` | `off` | no catch-up copy before the final copy of a cutover |
+| `catch_up` | `off` | no catch-up copies before the final copy of a cutover |
 | `change_record` | `off`, `checked`, `trusted` | how far the source's record of what changed is trusted ([Trust in a source's record](#trust-in-a-sources-record-of-what-changed)). `trusted` is for an admin only |
 | `copy_priority` | `low` (default), `normal` | an agent on a running machine, or a Hyper-V host's: its copies run below that machine's own programs (`low`) or at normal priority. A final copy always runs at normal priority; other sources are read at normal priority whatever this says |
 | `cpu` | a CPU model name | HCI: the CPU model of the new VM (default: the cluster's own) |
@@ -2292,19 +2354,20 @@ for a source, destination, wave and application group in its scope.
 | `drop_dead_shadow_storage` | `on` (default), `off` | Windows: the unread stores of the source's shadow copies are deleted at the first start (`on`) or stay as files of zeros (`off`) |
 | `firmware` | `bios`, `uefi` | only for a source that is a disk image file; refused for any other source |
 | `guest_tools` | `off` | the platform's guest tools are not scheduled to install themselves |
+| `net_shut` | `auto` (default), `on`, `off` | a Windows machine with the agent, with `shutdown` or `disconnect`: its network is shut for everything but hcimig from before the final copy until it is off (`on`), or it serves on until then (`off`). `auto`: as this release does it ([changes.md](changes.md), 2.5) |
 | `network`, `networks`, `storage`, `storage_policy`, `preallocate` | as on the destination | the destination's placement settings for this machine (a [target](#a-jobs-target-after-creation) is the usual way) |
 | `nic_model` | `virtio`, `e1000`, `rtl8139` | the model of the new VM's network cards while it copies and after the cutover. Without it: VirtIO while copying; after the cutover VirtIO when the system has the driver, else e1000 (RTL8139 for a Windows that knows only that card) |
 | `nutanix_pd` | `auto` (default), `existing`, `off` | a Nutanix VM: how changes are tracked through a protection domain |
 | `pause_hold` | `on`, `off` | a Linux machine with the agent, with `freeze` and `shutdown` or `disconnect`: keep the writes paused from the final copy until its cards are down. Without it: on where a database was found or the machine is in an application group |
 | `remove_old_tools` | `off`, `on` | `off`: the old platform's guest tools (VMware Tools, open-vm-tools) stay in the new VM as they were copied. Without it: the setting of [GET /api/options](#get-apioptions) |
 | `restore_ip` | `off` | a Windows system's fixed IP settings are not put back on the new VM |
-| `shadow_set` | `on` (default), `off` | a Windows agent reads all volumes from one shadow copy set (`on`) or one shadow copy per volume (`off`) |
-| `shutdown_order` | `after` | a VM read without an agent, with `shutdown` or `disconnect`: taken off after the cutover instead of before the final copy |
-| `stop_services` | names | a Windows machine with the agent on its own system only: services stopped right before the final copy (the names `sc query` shows; commas, semicolons or blanks between; at most 20) |
+| `shadow_set` | `on` (default), `read-only`, `off` | a Windows agent reads all volumes from one shadow copy set (`on`) or one shadow copy per volume (`off`). `read-only`, for a test: one set of shadow copies that nobody writes into, not even the applications' writers ([changes.md](changes.md)) |
+| `shutdown_order` | `after` | a VM read without an agent, with `shutdown` or `disconnect`: taken off after the cutover instead of before the final copy. A Windows machine with the agent, `net_shut` not chosen: its network stays open during the final copy |
+| `stop_services` | names | a machine with the agent on its own system only: services stopped for the final copy (Windows: right before it; Linux: when little of it is left to read; the names `sc query` or `systemctl` shows; commas, semicolons or blanks between; at most 20) |
 | `display` | `cirrus`, `std`, `qxl`, `vmware` | the new VM's display adapter after the cutover. Without it: Standard VGA for UEFI, for a Linux whose kernels that start have its driver (`bochs`) and for Windows 8, Server 2012 and later, else Cirrus. A UEFI VM never gets Cirrus |
 | `tpm` | `on`, `off` | the new VM gets a TPM 2.0 (`on`) or none. Without it: a TPM 2.0 when the source has a TPM |
 | `virtio` | `off` | keep the new VM on an IDE disk after the cutover (the same as the action [virtio](#post-apijobsidvirtio)) |
-| `fix_linux`, `fix_windows`, `fix_names`, `fix_uefi`, `fix_rebuild_ramdisk`, `fix_linkdelay`, `fix_disks_online` | `0`, `1` | switches of the adaptation: `0` leaves that part out. `fix_disks_online=0`: a migrated Windows keeps its new-disk policy and data disks may come up offline |
+| `fix_linux`, `fix_windows`, `fix_names`, `fix_uefi`, `fix_rebuild_ramdisk`, `fix_linkdelay`, `fix_cloud_init`, `fix_disks_online` | `0`, `1` | switches of the adaptation: `0` leaves that part out. `fix_disks_online=0`: a migrated Windows keeps its new-disk policy and data disks may come up offline |
 
 ```sh
 curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs" \
@@ -2325,13 +2388,14 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs" \
 | 400 | a `params` key starting with `_` | `a job may not set "_x": keys starting with _ are the manager's own` |
 | 400 | an unknown `params` key | `a job has no setting "colour"; the settings a job may have are adapt, address_check, …` |
 | 400 | a `params` value out of its list | e.g. `a job's setting "address_check" is hold (…), warn (…) or off (…), not "maybe"` |
-| 400 | `stop_services` on another kind of source | `stop_services: only for a Windows machine with the hcimig agent on its own system (a VM read through its platform is shut down or disconnected before the final copy instead: source_after)` |
+| 400 | `stop_services` on another kind of source | `stop_services: only for a machine with the hcimig agent on its own system (a VM read through its platform is shut down or disconnected before the final copy instead: source_after)` |
+| 400 | `stop_services` on a Linux machine whose agent cannot | `stop_services: the hcimig agent on this machine is older than this setting for Linux: update it first (hcimig updates an installed agent by itself)` |
 | 400 | `firmware` on a source that is not an image file | `this source says how it starts (bios) and its new VM is made the same way; the setting firmware=uefi is for a source that is a disk image file only` |
 | 400 | `source_after` not in its list | `the source at cutover: keep, disconnect or shutdown, not "reboot"` |
 | 400 | `path` not in its list | `path: auto, direct or relay` |
 | 400 | `limit_mbps` below 0 or over 100000 | `limit_mbps: a whole number of Mbit/s, 0 for no limit` |
 | 400 | `interval_min` below 0 or over 43200 (30 days) | `interval_min: the minutes between scheduled copies, a whole number from 1 to 43200 (30 days), or 0 for no scheduled copies` |
-| 400 | `disconnect` for a Nutanix VM | `a Nutanix VM cannot be taken off the network by hcimig yet: choose to shut it down, or to leave it and disconnect its cards in Prism` |
+| 400 | `disconnect` for a Nutanix VM whose reader is from an earlier release | `the reader of this Nutanix VM is from an earlier release and cannot take it off the network: update the collector that reads it, or choose to shut it down, or to leave it and disconnect its cards in Prism` |
 | 400 | `disks` names no disk of the source | `none of the selected disks exist on the source: asked for "Hard disk 9"; the source has "Hard disk 1" (120.0 GiB). Give the disks by these names` |
 | 400 | no destination given and several exist | `there are 2 destinations (hci-a, hci-b): say which one this machine goes to` |
 | 400 | `destination` and `target.destination` differ | `destination "hci-a" and target destination "hci-b" differ: give one` |
@@ -2362,8 +2426,9 @@ The same with `hcimig ctl create --source mail01 --destination hci-a --source-af
 ### GET /api/jobs/{id}
 
 One job, whole: the [job object](#the-job-object) with its whole log
-(`log`, up to the last 200 lines), its passes, the cutover forecast, `pause_hold` (as in
-[GET /api/state](#get-apistate)) and its two nodes (source and new VM), so that a page about one
+(`log`, up to the last 200 lines), its passes, the cutover forecast, `pause_hold` and `net_shut` (as in
+[GET /api/state](#get-apistate)), `vm_older` (the build of the boot image its new VM runs, only when
+that is older than this manager) and its two nodes (source and new VM), so that a page about one
 machine needs no other call. Any signed-in account for a job in its scope.
 
 | Name | In | Type | Default | Meaning |
@@ -2615,8 +2680,8 @@ their entries.
 
 | Purpose | Actions |
 |---|---|
-| copy | [sync](#post-apijobsidsync), [verify](#post-apijobsidverify), [start](#post-apijobsidstart), [stop](#post-apijobsidstop), [stop-retry](#post-apijobsidstop-retry), [pause](#post-apijobsidpause), [resume](#post-apijobsidresume), [provision](#post-apijobsidprovision), [bind](#post-apijobsidbind), [reimage](#post-apijobsidreimage), [remove-half-made](#post-apijobsidremove-half-made), [claim-keep / claim-recreate](#post-apijobsidclaim-keep), [takeover](#post-apijobsidtakeover), [test-start](#post-apijobsidtest-start), [test-end](#post-apijobsidtest-end) |
-| cutover | [cutover](#post-apijobsidcutover), [cutover-at](#post-apijobsidcutover-at), [accept-unreadable](#post-apijobsidaccept-unreadable), [accept-role](#post-apijobsidaccept-role), [accept-live](#post-apijobsidaccept-live), [boot](#post-apijobsidboot), [source-off](#post-apijobsidsource-off) |
+| copy | [sync](#post-apijobsidsync), [verify](#post-apijobsidverify), [start](#post-apijobsidstart), [stop](#post-apijobsidstop), [stop-retry](#post-apijobsidstop-retry), [pause](#post-apijobsidpause), [resume](#post-apijobsidresume), [provision](#post-apijobsidprovision), [bind](#post-apijobsidbind), [reimage](#post-apijobsidreimage), [remove-half-made](#post-apijobsidremove-half-made), [tidy-source](#post-apijobsidtidy-source), [accept-clock](#post-apijobsidaccept-clock), [claim-take / claim-keep / claim-recreate](#post-apijobsidclaim-take), [takeover](#post-apijobsidtakeover), [test-start](#post-apijobsidtest-start), [test-end](#post-apijobsidtest-end) |
+| cutover | [cutover](#post-apijobsidcutover), [cutover-at](#post-apijobsidcutover-at), [accept-unreadable](#post-apijobsidaccept-unreadable), [accept-role](#post-apijobsidaccept-role), [accept-live](#post-apijobsidaccept-live), [accept-stay-behind](#post-apijobsidaccept-stay-behind), [boot](#post-apijobsidboot), [source-off](#post-apijobsidsource-off) |
 | after the cutover | [start-vm](#post-apijobsidstart-vm), [handover](#post-apijobsidhandover), [start-anyway](#post-apijobsidstart-anyway), [go-back](#post-apijobsidgo-back) |
 | settings | [settings](#post-apijobsidsettings), [source-after](#post-apijobsidsource-after), [interval](#post-apijobsidinterval), [virtio](#post-apijobsidvirtio), [change-record](#post-apijobsidchange-record), [rename](#post-apijobsidrename), [set-wave](#post-apijobsidset-wave), [set-app-group](#post-apijobsidset-app-group) |
 | housekeeping | [delete](#post-apijobsiddelete) |
@@ -2625,7 +2690,7 @@ Refusals that apply to every action:
 
 | Status | When | The error a caller sees |
 |---|---|---|
-| 400 | the manager is asking the destination's platform for this job (10-20 s) | `the job is busy (starting the new VM); try again in a moment` |
+| 400 | the manager is asking the destination's platform for this job (10-20 s) | `hcimig is at work on this machine (starting the new VM): try again in a moment` |
 | 400 | the machine is in the running cutover of its application group (allowed there: `rename`, `test-end`, and `boot` / `source-off` for a new VM whose own start the group asked for and that is held or failed) | `this machine is in the cutover of application group shop, which is running: the group keeps the order. Use the group's page (try again, start the ones that are good, or give up)` |
 | 403 | a read-only account | `your account viewer1 (read-only) may not POST /api/jobs/japp01cccc/pause` |
 | 404 | no such job (removed meanwhile) | `no such job` |
@@ -2637,9 +2702,9 @@ Every action is written to the audit record (`job.<action>`, with `arg`)
 and to the job's trail. An order about the copy itself also ends a pending
 automatic retry; `cutover-at`, `virtio`, `settings`, `change-record`,
 `source-after`, `handover`, `start-anyway`, `set-wave`, `set-app-group`,
-`accept-unreadable`, `accept-role`, `accept-live`, `rename`, `test-start`
-and `test-end` do not. `sync`, `cutover`, `provision`, `resume` and `start`
-also end a pause.
+`accept-unreadable`, `accept-role`, `accept-live`, `accept-stay-behind`,
+`accept-clock`, `rename`, `test-start` and `test-end` do not. `sync`, `cutover`, `provision`, `resume`,
+`start` and `accept-clock` also end a pause.
 
 ### POST /api/jobs/{id}/sync
 
@@ -2650,6 +2715,7 @@ starts by itself (the job then shows `queued_at`, `queued_behind`,
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
 | `id` | path | string | | the job id |
+| `arg` | query | string | | `now`: this one copy does not wait its turn; also for a machine that stands in the line already. A final copy from the same host or site still comes first |
 
 ```sh
 curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jweb01aaaa/sync"
@@ -2658,20 +2724,24 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 {"ok": true}
 ```
 
+When the copy waits its turn the answer says so, here and for `verify` and `start`:
+`{"ok": true, "queued": true, "queue_for": "host esx-01.example.com", "queue_pos": 2, "queue_len": 5}`.
+
 | Status | When | The error a caller sees |
 |---|---|---|
 | 200 | started, or waiting its turn | |
-| 400 | not `ready`, `synced` or `failed` | `job is syncing: a pass can start when it is ready, synced or failed` |
-| 400 | two machines claim to be its new VM | `Two machines claim to be the new VM of this migration, so copying is paused. Choose: keep the new VM that reported first (if the other one is a mistake), or recreate the new VM (the copy starts again on a fresh VM).` |
-| 400 | no new VM is bound | `no destination VM is bound to this job yet` |
-| 400 | the new VM does not report | `the destination VM is not reporting in; is it still booted from the hcimig ISO?` |
+| 400 | not `ready`, `synced` or `failed` | `no copy can start now: this machine is copying` |
+| 400 | two machines claim to be its new VM | `Two machines say that they are the new VM of this migration: nothing is copied until you choose. Keep the first one, if you know the other (a clone, a test). If not, create the new VM again: then everything is copied again.` |
+| 400 | the new VM is silent and another address claims to be it | `The new VM (192.0.2.5) is not reporting in since 14:05, and a machine with its network cards and boot image reports from another IP address, 192.0.2.77. ...` ([claim-take](#post-apijobsidclaim-take)) |
+| 400 | no new VM is bound | `this machine has no new VM yet` |
+| 400 | the new VM does not report | `the new VM is not reporting in: check that it is on and was started from the hcimig boot image` |
 | 400 | the new VM is still switched to its own disk after a given-up cutover | `the new VM is not reporting in: it is still switched to its own disk from the cutover that was given up. Restart the new VM from the hcimig image first (on the machine's page: Start it from the boot image again), then copy or cut over again` |
 | 400 | the source's reader does not report | a sentence naming where its reader runs and what was asked of it |
 
 Notes: an agent that is updating itself, or a collector being updated, is
 waited for: the answer is 200 and `detail` says what the copy waits for.
 
-The same with `hcimig ctl sync web01`.
+The same with `hcimig ctl sync web01` (`hcimig ctl sync web01 now`).
 
 ### POST /api/jobs/{id}/verify
 
@@ -2696,7 +2766,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 |---|---|---|
 | 200 | started | |
 | 400 | in or after the cutover | `the cutover has started or is over` |
-| 400 | as for [sync](#post-apijobsidsync) | `job is syncing: a pass can start when it is ready, synced or failed`, … |
+| 400 | as for [sync](#post-apijobsidsync) | `no copy can start now: this machine is copying`, … |
 
 Notes: the job's `rehash_next` stays true until such a copy ends well; a
 person who stops it ends the wish. A refused verify changes nothing: ask again when the job can copy. The same with `hcimig ctl verify web01`.
@@ -2725,9 +2795,39 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 | 200 | started | |
 | 400 | not a VMware VM read through vSphere | `only the change tracking of a VMware VM that is read through vSphere can be reset` |
 | 400 | in or after the cutover | `the cutover has started or is over` |
-| 400 | as for [sync](#post-apijobsidsync) | `job is syncing: a pass can start when it is ready, synced or failed`, … |
+| 400 | as for [sync](#post-apijobsidsync) | `no copy can start now: this machine is copying`, … |
 
 The same with `hcimig ctl reset-tracking web01`.
+
+### POST /api/jobs/{id}/update-agent
+
+Updates the agent on the source to the manager's release now. An agent that
+runs as the service updates itself; while the copies of its machine go by the
+record of writes it holds in its memory, that waits until after the cutover
+(the node's `updating.put_off`), because the record ends with its program and
+the next copy then reads and compares every disk (about `updating.cost_s`
+seconds). This call does not wait. Admin; operator for a machine in its scope.
+
+| Name | In | Type | Default | Meaning |
+|---|---|---|---|---|
+| `id` | path | string | | the job id |
+
+```sh
+curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jweb01aaaa/update-agent"
+```
+```json
+{"ok": true}
+```
+
+| Status | When | The error a caller sees |
+|---|---|---|
+| 200 | the agent is asked at its next poll | |
+| 400 | the source is not read by an agent that runs as the service | `this machine is not read by an hcimig agent that runs as its service: …` |
+| 400 | the agent is not older than the manager | `the agent on web01 is not older than this manager (2026.12.24.0900)` |
+| 400 | it does not report now | `the agent on web01 does not report now: it can be updated when it does` |
+| 400 | a copy runs or is about to start, or a cutover runs or is near | `not now: a copy runs from this agent or is about to start, …` |
+
+The same with `hcimig ctl update-agent web01`.
 
 ### POST /api/jobs/{id}/start
 
@@ -2757,10 +2857,23 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jap
 ### POST /api/jobs/{id}/stop
 
 Stops the running copy: the source ends the pass and releases what it
-holds, the new VM drops the session; blocks already copied are kept. A
-cutover that waits for a person (held by its source, an address or a hook)
-is given up instead: nothing is started and the source is put back as it
-was before the cutover. Admin; operator for a machine in its scope.
+holds, the new VM drops the session; blocks already copied are kept. The
+cutover that was to follow that copy is taken back with it.
+
+Where no copy runs, all that would start by itself on the machine is taken
+back: a cutover that was ordered and waits before its first step (`cutover_waits`),
+one whose planned time has come, a copy that waits its turn or for its source,
+collector or reader, an automatic retry, the copy that was to go on after a
+pause, and the first copy of a new VM that has not reported in (`auto_start`).
+A cutover planned for a time to come and the schedule stay; a copy that was
+stopped is not ordered again ahead of that cutover, which makes it itself.
+
+A cutover that waits for a person (held by its source, an address or a hook,
+or because the platform did not start the new VM) is given up instead:
+nothing is started and the source is put back as it was before the
+cutover. A platform that did not start the new VM is asked first whether the
+VM runs after all, and has the VM ordered off, because that start may still be
+to come (through SCP this can take a few minutes). Admin; operator for a machine in its scope.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
@@ -2770,14 +2883,25 @@ was before the cutover. Admin; operator for a machine in its scope.
 curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jdb01bbbbb/stop"
 ```
 ```json
-{"ok": true}
+{"ok": true, "took_back": ["cutover"],
+ "said": "the cutover ordered at 05:02 UTC is taken back. It waited: the new VM still reads its new disks through where nothing was copied (900.0 GiB left, about 102 min). Nothing was done to the source"}
 ```
+
+| Key | Meaning |
+|---|---|
+| `took_back` | what was taken back besides a copy that ran, each where it applies: `cutover`, `copy` (one that waited), `first-copy`, `retry` |
+| `plan_stays` | the time of a planned cutover that stays; [cutover-at](#post-apijobsidcutover-at) with `off` takes it back |
+| `plan_group` | that plan is the one of this application group |
+| `said` | the same in words |
 
 | Status | When | The error a caller sees |
 |---|---|---|
-| 200 | asked (also when it was asked already), or a pending automatic retry was cancelled | |
-| 400 | nothing runs | `no copy is running on this machine` |
-| 400 | the new VM is adapting the copied system | `the copy cannot be stopped now: the new VM is adapting the copied system to start on HCI, and interrupting that could leave a system that starts on neither side; it takes a few minutes` |
+| 200 | asked (also when it was asked already), or a pending automatic retry was cancelled, or a copy that was given up because its source did not report is not taken up again | |
+| 400 | nothing runs or waits | `no copy is running or waiting on this machine, and no cutover of it waits to begin` (and the planned cutover that stays, where there is one) |
+| 400 | the new VM is adapting the copied system | `the copy cannot be stopped now: the copied system is being prepared to start on the new VM, and half of that would leave a system that does not start. It takes a few minutes; then the cutover goes on or can be given up` |
+| 400 | the cutover waits for another reason after the switch (`hook_hold`, `source_hold`, a hand-over to SCP that failed), and somebody started the new VM on the platform: nothing was done | `nothing was given up: the new VM runs. Somebody started it on the platform, not hcimig, …` |
+| 400 | `start_refused`, and the new VM runs after all: the job is `done` | `nothing was given up: the platform started the new VM after all, so the cutover is complete. …` |
+| 400 | `start_refused`, and the platform does not answer, or does not take the order to keep the new VM off: nothing was done. The same call within 10 minutes is taken as the word of a person who looked there | `it is not certain that the new VM is off and stays off (<reason>), and the source must not be started beside it. Look on the platform: if the new VM is off, ask for this once more` |
 
 Notes: the answer comes at once; the job shows `stopping` until the source
 confirms or the manager closes the pass by itself. `hcimig ctl stop web01`
@@ -2786,8 +2910,9 @@ waits until the job is usable again.
 ### POST /api/jobs/{id}/stop-retry
 
 Cancels a pending automatic retry after a lost connection (or a wait for
-free space on the source datastore). Always answers 200. Admin; operator
-for a machine in its scope.
+free space on the source datastore). A copy that was given up because its
+source did not report is not taken up again either, should it still run
+there. Always answers 200. Admin; operator for a machine in its scope.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
@@ -2809,7 +2934,10 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 Pauses one machine: nothing starts by itself (no scheduled copy, automatic
 creation, retry or planned cutover) until it is resumed or a person starts
 something on it. A copy under way is stopped, and the machine gives up its
-place in a line. Admin; operator for a machine in its scope.
+place in a line; both go on with [resume](#post-apijobsidresume). A cutover
+that was ordered and has not begun is taken back (`took_back` and `said` in
+the answer, as for [stop](#post-apijobsidstop)). Admin; operator for a machine
+in its scope.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
@@ -2830,9 +2958,11 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 
 ### POST /api/jobs/{id}/resume
 
-Ends a pause. A copy that remakes the new VM's record of its disks, which
-the pause stopped, is started again. Admin; operator for a machine in its
-scope.
+Ends a pause. The copy that the pause ended goes on, and so does one that
+waited for its turn, for its source or for its next automatic try: once,
+whoever had started it, and with what was asked of it (every block compared,
+the change tracking reset). The cutover that was to follow it is not
+started. Admin; operator for a machine in its scope.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
@@ -2932,11 +3062,14 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 | 400 | no new VM | `this machine has no new VM yet` |
 | 400 | not `provisioned`, `ready`, `synced` or `failed` | `the new VM cannot be restarted while the job is syncing` |
 | 400 | the platform is working on it | `the new VM is busy: starting the new VM` |
-| 400 | a destination a person operates | `hcimig does not operate this destination: restart the VM from the current hcimig ISO on the platform` |
+| 400 | a destination a person operates | `hcimig does not operate this destination: download its boot image again on the machine's page and start the VM from it on the platform. What was copied stays, and the next copy compares everything once` |
 | 400 | the platform refused | `the new VM could not be restarted from the current boot image: <reason>` |
+| 400 | the cutover waits after the switch, and the new VM runs; `start_refused`, and the platform does not answer | as for [stop](#post-apijobsidstop); the new VM is left as it is |
 
 Notes: the new VM loses its record of what is on its disks: the next copy
-(or a cutover's compare first) compares everything. The same with
+(or a cutover's compare first) compares everything. It is taken back when
+it reports in, also from another address (`new_vm_addr`); a claim that
+waited for a person while it was silent is settled by it. The same with
 `hcimig ctl reimage web01`.
 
 ### POST /api/jobs/{id}/remove-half-made
@@ -2968,6 +3101,60 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jap
 
 The same with `hcimig ctl remove-half-made app01 --yes [--gone]`.
 
+### POST /api/jobs/{id}/tidy-source
+
+Has the reader of the source try again now to remove what a copy could not remove from the source VM
+(`source_left` on the job: a snapshot, a checkpoint, on Nutanix also an image or a volume group). Only
+what the copy itself reported is removed, by its name or id. hcimig does this by itself as well: 5, 20 and
+50 minutes after the copy, then less often, at least every six hours, and with the next copy. When the
+reader finds nothing of it any more, `source_left` goes away. Operator for a machine in its scope.
+
+| Name | In | Type | Default | Meaning |
+|---|---|---|---|---|
+| `id` | path | string | | the job id |
+| `arg` | query | string | `""` | `""`: try again now; `gone`: it was removed by hand and the reader cannot look (it is gone too) |
+
+| Status | When | The error a caller sees |
+|---|---|---|
+| 200 | the reader was told; the answer shows in `source_left` | |
+| 400 | nothing is known to be left | `nothing of hcimig is known to be left on this source` |
+| 400 | a copy or a cutover runs | `a copy or another step runs on this machine: ...` |
+| 400 | the reader is silent, or older than this order | `the reader of this source is not reporting in: ...` |
+
+The same with `hcimig ctl tidy-source app01 [--gone]`.
+
+### POST /api/jobs/{id}/claim-take
+
+Something other than hcimig restarted this job's new VM, and it came back
+with another address: it is silent, a machine with its key and its network
+cards reports from `claimed.from`, and copying is paused. `claim-take` is a
+person's word that this is the same VM, after comparing the address with
+the one on the VM's console on the platform. It is bound with its next
+report from that address, within about two minutes, with what was copied;
+the next copy compares the disks once. A claim from yet another address is
+asked about again. Admin; operator for a machine in its scope. Capability
+`jobs.new-vm-address`.
+
+| Name | In | Type | Default | Meaning |
+|---|---|---|---|---|
+| `id` | path | string | | the job id |
+
+```sh
+curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jweb01aaaa/claim-take"
+```
+```json
+{"ok": true}
+```
+
+| Status | When | The error a caller sees |
+|---|---|---|
+| 200 | taken with its next report | |
+| 400 | no claim | `no other machine claims this job's new VM` |
+| 400 | the first one still reports: they are two | `the first new VM still reports in, so the machine at 192.0.2.77 is another one. ...` |
+
+The same with `hcimig ctl claimed web01 take --yes` (`keep`, `recreate --yes` for
+the two below).
+
 ### POST /api/jobs/{id}/claim-keep
 
 Two machines claimed to be this job's new VM, and copying is paused.
@@ -2989,6 +3176,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 |---|---|---|
 | 200 | kept | |
 | 400 | no claim | `no other machine claims this job's new VM` |
+| 400 | the first one is silent | `there is no running new VM to keep. ...` ([claim-take](#post-apijobsidclaim-take), or [reimage](#post-apijobsidreimage)) |
 
 ### POST /api/jobs/{id}/claim-recreate
 
@@ -3013,8 +3201,8 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 | 200 | deleted and made again | |
 | 400 | no claim | `no other machine claims this job's new VM` |
 | 400 | not `provisioned`, `ready`, `synced` or `failed` | `the new VM cannot be recreated while the job is syncing` |
-| 400 | the platform is working on it | `the job is busy: starting the new VM` |
-| 400 | a destination a person operates | `hcimig does not operate this destination: delete the new VM on the platform, create it again from a fresh image (the job's download), then choose keep` |
+| 400 | the platform is working on it | `hcimig is at work on this machine (starting the new VM): try again in a moment` |
+| 400 | a destination a person operates | `hcimig does not operate this destination: delete the new VM on the platform, create it again from a fresh boot image (the machine's page), then choose to keep it` |
 | 400 | the platform refused | `the new VM could not be deleted: <reason>`, or a refusal of [provision](#post-apijobsidprovision) |
 
 ### POST /api/jobs/{id}/takeover
@@ -3073,13 +3261,14 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 |---|---|---|
 | 200 | the test VM is being made (the job's `test` shows it) | |
 | 400 | another `arg` | `arg: empty, or "isolated" (the test VM's network cannot reach production: asked for a domain controller)` |
-| 400 | a domain controller without `isolated` | `this machine is a domain controller: a test copy of it that reaches the other domain controllers, or their clients, damages the directory. hcimig starts the test VM with its network cards disconnected; the test start is made only on your word that the test VM stays off every network production can reach (test-start with arg isolated)` |
+| 400 | a domain controller without `isolated` | `this machine is a domain controller: a test copy of it that reaches the other domain controllers, or their clients, damages the directory. hcimig starts the test VM without its network. Confirm that the test VM stays off every network that production can reach (test-start with arg isolated)` |
 | 400 | a test VM exists | `this machine has a test VM already (web01-test): end that test first` |
 | 400 | not `synced` | `a test start needs a finished copy and no copy running (the job is new): run a copy, then try again` |
 | 400 | no new VM | `this machine has no new VM on a platform` |
 | 400 | a destination that cannot clone | `a test start needs a destination hcimig can clone the new VM on (Sangfor HCI, signed in). On this destination: clone the new VM on the platform yourself while no copy runs, and note that the clone holds the copied system before its adaptation` |
 | 400 | the new VM was restarted since the last copy | `the new VM does not hold the description of the copied machine (it was restarted since the last copy): run a copy, then try again` |
 | 400 | no good copy yet | `no copy of this machine has ended well yet` |
+| 400 | the last copy was stopped or paused | `the last copy was stopped before its end, and parts of it are on the new VM's disks: a test VM would have data of two different times. Run a copy, then try again` |
 
 The same with `hcimig ctl test-start web01 [isolated]`.
 
@@ -3111,7 +3300,7 @@ The same with `hcimig ctl test-end web01`.
 
 ### POST /api/jobs/{id}/cutover
 
-Starts the cutover: a compare-everything copy or a catch-up copy first
+Starts the cutover: a compare-everything copy or catch-up copies first
 when needed (the source keeps running), then the final copy, the
 adaptation of the copied system, the switch of the new VM to its own disk,
 what was chosen for the source, and the start of the new VM. Read
@@ -3131,7 +3320,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 
 | Status | When | The error a caller sees |
 |---|---|---|
-| 200 | started (or it waits for an updating collector and starts by itself when it is back) | |
+| 200 | started, or ordered: it cannot begin yet and starts by itself as soon as it can. Then the answer has `cutover_waits` (what for: the new VM still reads its new disks, a collector or an agent updates itself, the source still ends another copy) and `until` (it is not started later than that) | |
 | 400 | a copy runs | `a copy of this machine is running: a cutover can be ordered when it has ended (or stop the copy first); nothing was changed` |
 | 400 | its catch-up copy runs already | `the cutover is already on its way: the copy before it is running, and the final copy follows by itself` |
 | 400 | any other state but `ready`, `synced`, `failed` | `this machine is new: a cutover can start when it is ready, copied or failed` |
@@ -3141,6 +3330,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 | 400 | the copy cannot start | as for [sync](#post-apijobsidsync) |
 
 Notes: a planned time is dropped. Nothing is changed when it is refused.
+[Stop](#post-apijobsidstop) takes back a cutover that waits.
 See [Why a cutover is refused](#why-a-cutover-is-refused). The same with
 `hcimig ctl cutover web01 --yes`.
 
@@ -3149,7 +3339,12 @@ See [Why a cutover is refused](#why-a-cutover-is-refused). The same with
 Plans the cutover for a time (a maintenance window), or drops the plan.
 At that time it starts by itself if the machine is copied and its source
 is online; if it cannot start within an hour of it, it is not started and
-the job shows `plan_missed`. Admin; operator for a machine in its scope.
+the job shows `plan_missed`. What comes up after this call and would refuse
+the cutover until a person has settled it (volumes read live, a domain
+controller, parts of the source that could not be read, …) is in the job's
+`plan_held` as soon as it is known, and the machine is among those that need
+somebody (cause `plan-held`). A cutover that broke off and is tried again by
+itself is put off to that time. Admin; operator for a machine in its scope.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
@@ -3174,7 +3369,12 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 
 Notes: with a record that is checked, the compare before the cutover
 starts by itself so that it ends 15 minutes before the planned time
-(`cutover_forecast.compare_at`). The same with
+(`cutover_forecast.compare_at`), and otherwise a copy of what was written
+since the last one when that will be more than an hour old by then
+(`cutover_forecast.copy_at`). A final copy that could not start within an
+hour of the planned time does not start by itself (`plan_missed`), nor does one
+that would compare the whole disks when that was not known at this call
+(`cutover_said`). The same with
 `hcimig ctl plan web01 "2026-12-13 22:00"` (local time) or `off`.
 
 ### POST /api/jobs/{id}/accept-unreadable
@@ -3232,14 +3432,21 @@ role. The same with `hcimig ctl accept-role web01 domain-controller|off`.
 
 ### POST /api/jobs/{id}/accept-live
 
-A person's word to cut over a Windows machine whose last copy read volumes
-while Windows ran, without a shadow copy (job field `shadow_live`). Kept
-with who and when. Admin; operator for a machine in its scope.
+A person's word to cut over a machine as it is although its copy may hold
+data of more than one point in time: a Windows machine whose last copy read
+volumes while Windows ran, without a shadow copy (job field `shadow_live`);
+a running Linux machine whose writes are not recorded and not paused, or
+whose last final copy did not come to one moment (job field `one_moment`).
+`pause` is another word, for a Linux machine whose writes are not recorded
+and are to be paused for its final copy, when all its copies after the first
+took longer than its agent lets a pause last: the pause is tried all the
+same. A final copy that is not through by then is not used.
+Kept with who and when. Admin; operator for a machine in its scope.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
 | `id` | path | string | | the job id |
-| `arg` | query | string | | `yes`, or `no` (also `off`) to take it back |
+| `arg` | query | string | | `yes`; `pause`; or `no` (also `off`) to take either back |
 
 ```sh
 curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jweb01aaaa/accept-live?arg=yes"
@@ -3251,27 +3458,101 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 | Status | When | The error a caller sees |
 |---|---|---|
 | 200 | recorded or taken back | |
-| 400 | nothing to confirm | `the last copy of this machine read every volume from a shadow copy: there is nothing to confirm` |
+| 400 | nothing to confirm | `the last copy of this machine read every volume from a shadow copy, or its writes are recorded: there is nothing to confirm` |
+| 400 | `pause`, and the pause is not known to be too short | `nothing says that a pause of this machine's writes would end before its final copy does: there is nothing to confirm` |
 | 400 | in or after the cutover | `the cutover has started or is over` |
 | 400 | another `arg` | `arg: "yes" (go on with the volumes read without a shadow copy) or "no"` |
 
 Notes: a later copy that reads the same volumes so keeps the word, one
 that reads others asks again, one that reads every volume from a shadow
-copy ends the hold. The same with `hcimig ctl accept-live web01 yes|no`.
+copy ends the hold. For a Linux machine the word stands until a copy finds
+the writes recorded again. `yes` does not stand for `pause`, nor the other
+way; `pause` is used up by a final copy during which the pause ran out. The
+same with `hcimig ctl accept-live web01 yes|no|pause`.
 
-### POST /api/jobs/{id}/boot
+### POST /api/jobs/{id}/accept-stay-behind
 
-Starts the new VM of a cutover that stopped before the start: held because
-the source was not confirmed off, because an address of the source
-answered on the new VM's network, because a cutover hook did not agree,
-or because the adaptation failed after a complete final copy (then on the
-person's word that it may not find its disks or network). Admin; operator
+A person's word that the disks a machine uses and no copy has stay behind
+on purpose (`stay_behind` of the source's `machine`: a Nutanix VM's disks on
+a volume group). Without it a cutover of such a machine is refused. Kept
+with which disks, who and when (job field `stay_behind`). Admin; operator
 for a machine in its scope.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
 | `id` | path | string | | the job id |
-| `arg` | query | string | `""` | `""`: start it on your word. For a cutover held by an address: `look` (look again; the cutover goes on by itself when nobody answers), `cards-off` (start it with its network cards disconnected). `without-hook`: start it although the cutover hook before the start did not agree (otherwise the hook is asked again). `source-confirmed` and `address-clear` are the manager's own |
+| `arg` | query | string | | `yes`, or `no` (also `off`) to take it back |
+
+```sh
+curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jweb01aaaa/accept-stay-behind?arg=yes"
+```
+```json
+{"ok": true}
+```
+
+| Status | When | The error a caller sees |
+|---|---|---|
+| 200 | recorded or taken back | |
+| 400 | nothing to confirm | `every disk this machine uses is copied: there is nothing to confirm` |
+| 400 | in or after the cutover | `the cutover has started or is over` |
+| 400 | another `arg` | `arg: "yes" (the disks that cannot be copied stay behind on purpose) or "no"` |
+
+Notes: the word is for the disks the source has when it is given; one more
+asks again. The same with `hcimig ctl accept-stay-behind web01 yes|no`.
+
+### POST /api/jobs/{id}/accept-clock
+
+A person's word to copy a running VMware VM although the clock of its ESXi
+host differs from hcimig's; the copy starts, or waits for its turn. VMware Tools can set
+the clock of a running VM to its host's time when a snapshot is taken and
+again when it is removed, and a copy does both. So the first copy of such a
+VM compares the two clocks before it does anything: more than a minute apart,
+it ends as `failed` with `failed_step` `source.clock` and `host_clock` on the
+job. Kept with who and when. Admin; operator for a machine in its scope.
+Capability `jobs.host-clock`.
+
+| Name | In | Type | Default | Meaning |
+|---|---|---|---|---|
+| `id` | path | string | | the job id |
+
+```sh
+curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jweb01aaaa/accept-clock"
+```
+```json
+{"ok": true}
+```
+
+| Status | When | The error a caller sees |
+|---|---|---|
+| 200 | recorded, and the copy starts | |
+| 400 | the machine does not wait for it | `this machine's first copy does not wait for a word on the clock of its host` |
+| 400 | the copy cannot start (as for [sync](#post-apijobsidsync)); nothing is recorded | `the new VM is not reporting in: check that it is on and was started from the hcimig boot image` |
+
+Notes: asked once for a machine: later copies and the cutover write a line
+in the record. After the clock was set right, [sync](#post-apijobsidsync)
+(or `start` for many machines) looks again. Many machines at once:
+[POST /api/machines/act](#post-apimachinesact) with `accept-clock` and the
+filter `cause=failed:source.clock`. The same with
+`hcimig ctl accept-clock web01`.
+
+### POST /api/jobs/{id}/boot
+
+Starts the new VM of a cutover that stopped before the start: held because
+the source was not confirmed off, because an address of the source
+answered on the new VM's network, because its copied system may not start
+there, because a cutover hook did not agree, because the platform did not
+start the new VM (`start_refused`), because the platform did not switch it
+to its own disk (the cutover then goes on from there: the switch, the
+source as chosen, the start), or because the adaptation failed after
+a complete final copy (then on the person's word that it may not find its
+disks or network). A new VM that the platform says runs already, from its
+own disk, is not switched or started again: the cutover is then finished.
+Admin; operator for a machine in its scope.
+
+| Name | In | Type | Default | Meaning |
+|---|---|---|---|---|
+| `id` | path | string | | the job id |
+| `arg` | query | string | `""` | `""`: start it on your word. For a cutover held by an address: `look` (look again; the cutover goes on by itself when nobody answers). For one held by an address or by its source: `cards-off` (start it with its network cards disconnected, where `source_hold.cards_off` says that this destination can; [connect-cards](#post-apijobsidconnect-cards) connects them). `without-hook`: start it although the cutover hook before the start did not agree (otherwise the hook is asked again). `source-confirmed` and `address-clear` are the manager's own |
 
 ```sh
 curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jweb01aaaa/boot"
@@ -3289,17 +3570,51 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 | 400 | the last copy is not a finished final copy | `the last copy was not a finished final copy: the new VM's disks may be behind the source or half written. Run cutover again` |
 | 400 | the person went back after the cutover | `a person went back after this machine's cutover, and its source went on working since: hcimig does not start the new VM from that copy again. Restart the new VM from the hcimig image and cut over again (the next copy compares everything and sends only what differs)` |
 | 400 | the cutover was given up after its final copy | `the cutover of this machine was given up after its final copy (by a person, or with its application group), and its source went on working after that copy: the new VM is not started from it. Cut over again (the machine alone, or its group)` |
-| 400 | `look`/`cards-off` without an address hold | `this machine's cutover does not wait because of an address that answered` |
+| 400 | `look` without an address hold, `cards-off` without any hold | `this machine's cutover does not wait because of an address that answered` |
+| 400 | `cards-off` for one held by its source, where that is not possible | `this new VM cannot be started with its network cards disconnected through hcimig: start it when the source is off` |
 | 400 | an address hold and another `arg` | `start the new VM of a cutover that waits for its address: look (…), cards-off (…) or nothing (start it), not "x"` |
 | 400 | `look` while the boot image does not report | `the new VM's boot image is not reporting, so it cannot look again. …` |
 | 400 | `look` while a look runs | `the new VM is already looking again: its answer comes within a minute` |
 | 400 | `cards-off` where the destination cannot | `this destination cannot start a VM with its network cards disconnected through hcimig: …` |
-| 400 | the source ran again after the final copy | e.g. `the source was started again outside hcimig (…) after the final copy, and it is not off now: the new VM is not started beside it. Shut the source down yourself, then start-held anyway again; or cut over again`; for a domain controller `the source of this machine, a domain controller, was started again after its final copy: the new VM is not started from that copy. Cut over again (a new final copy, with the source off first)` |
+| 400 | the services stopped for the final copy run again on the source; the same call once more starts the new VM from that copy | `the new VM was not started: the services stopped for the final copy run again on the source (…), and what they write is not on the new VM. … To start the new VM from this copy anyway, start it once more` |
+| 400 | a domain controller whose source has not confirmed that its directory service stays stopped | `the new VM was not started: the source has not confirmed that the services stopped on it for the final copy stay stopped. It is a domain controller, … so the new VM cannot be started by hand here: it starts by itself as soon as the source has confirmed. …` |
+| 400 | the platform did not switch the new VM, and the source worked on for more than 30 minutes after the final copy, or its writes or its network, held for that copy, were let go; the same call once more goes on from that copy | `the new VM was not started: the source was left running after the final copy, and it has worked on for 40 min since. What was written there since is not on the new VM. Cut over again: … To start the new VM from this copy anyway, start it once more` |
+| 400 | the source ran again after the final copy | e.g. `the source was started again, not by hcimig (…) after the final copy, and it is not off now: the new VM is not started beside it. Shut the source down yourself, then start the new VM once more; or cut over again`; for a domain controller `the source, a domain controller, was started again … after the final copy: the new VM is not started from that copy. Cut over again, with the source off before the final copy` |
 | 400 | the hook still does not agree | `<the hook's answer>. The new VM was not started` |
 
 Notes: the job's record says that it was a person's word. The same with
 `hcimig ctl boot web01 [--arg without-hook]` and
-`hcimig ctl start-held web01 look | anyway --yes | cards-off --yes`.
+`hcimig ctl start-held web01 look | anyway --yes | cards-off --yes`. With
+`cards-off` for a cutover held by its source the cutover goes on waiting
+(`state` stays `failed`, `vm_cards_off.runs` is true): the cards are
+connected, and the cutover ends, when the source is off or with
+[connect-cards](#post-apijobsidconnect-cards).
+
+### POST /api/jobs/{id}/connect-cards
+
+Connects the network cards of a new VM that hcimig started with its cards
+disconnected (`vm_cards_off`). A cutover that still waited for its source
+ends with it, on your word. Admin; operator for a machine in its scope.
+
+| Name | In | Type | Default | Meaning |
+|---|---|---|---|---|
+| `id` | path | string | | the job id |
+
+```sh
+curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jweb01aaaa/connect-cards"
+```
+```json
+{"ok": true}
+```
+
+| Status | When | The error a caller sees |
+|---|---|---|
+| 200 | the cards are connected | |
+| 400 | hcimig did not disconnect them | `hcimig did not disconnect the network cards of this new VM` |
+| 400 | a destination that cannot | `hcimig cannot connect network cards on this destination: connect them on the platform` |
+| 400 | the platform refused | `the network cards of the new VM could not be connected: <reason>` (`vm_cards_off.error` keeps it) |
+
+Notes: the same with `hcimig ctl start-held web01 connect --yes`.
 
 ### POST /api/jobs/{id}/source-off
 
@@ -3323,10 +3638,11 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 | 200 | the source is off and the new VM started | |
 | 400 | no such hold | `this machine does not wait for its source to go off` |
 | 400 | the hold is for an address | `this machine's cutover waits because an address of the source answered on the new VM's network, before anything was ordered of the source: take the machine that answers off the network yourself, then choose Look again and start (or cut over again)` |
+| 400 | the hold is for the services stopped on a source that is left at work | `this machine's cutover waits until its source has confirmed that the services stopped on it stay stopped, and goes on by itself then. The source is left at work, as chosen: there is nothing to tell it` |
 | 400 | the source cannot be told | `the source cannot be told again from here (it is not reporting, or hcimig was removed from it): shut it down or disconnect it by hand, then start the new VM` |
 | 400 | a destination a person operates | `hcimig does not operate this destination: start the VM on the platform` |
 | 400 | still not confirmed | `the source is still not confirmed off: the new VM was not started. Check the source by hand, then start the new VM` |
-| 400 | the platform refused the start | `the new VM could not be started: <reason>` |
+| 400 | the platform refused the start | `the new VM is switched to its own disk but could not be started: <reason>. …`; the job is then `failed` with `start_refused` |
 
 ### POST /api/jobs/{id}/start-vm
 
@@ -3378,6 +3694,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 | 400 | not cut over yet | `the hand-over to SCP happens at the cutover: this job is not cut over yet` |
 | 400 | the start is not possible | `the destination cannot start the new VM: start it on the platform` |
 | 400 | SCP refused | SCP's reason |
+| 400 | handed over, and the rest of the cutover stopped: the source runs again or is not confirmed off, a hook did not agree, the platform refused the start | the job's `detail`; it is then `failed` and waits as after any other cutover ([boot](#post-apijobsidboot), [stop](#post-apijobsidstop)) |
 
 Notes: the new VM holds the source as it was at its final copy; when that
 copy ended more than 10 minutes earlier and the source still reports in,
@@ -3406,7 +3723,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 | 200 | started | |
 | 400 | no failed hand-over waits | `only a cutover whose hand-over to SCP failed waits to be started` |
 | 400 | the start is not possible | `the destination cannot start the new VM: start it on the platform` |
-| 400 | the platform refused | the reason |
+| 400 | the rest of the cutover stopped, as for [handover](#post-apijobsidhandover) | the job's `detail`; it is then `failed` and waits |
 
 ### POST /api/jobs/{id}/go-back
 
@@ -3458,6 +3775,7 @@ before anything is changed. Capability `jobs.settings` (`virtio`:
 |---|---|---|
 | `limit_mbps` | int 0-100000 | speed limit (0: none) |
 | `path` | string | `auto`, `direct`, `relay` |
+| `no_compress` | bool | send blocks uncompressed |
 | `freeze` | bool | pause writes for the final copy (not set, and said, for a source hcimig cannot pause) |
 | `start_destination`, `keep_agent` | bool | as in [POST /api/jobs](#post-apijobs) |
 | `keep_mac` | bool | the new VM gets the source's MAC addresses (not for a VM a person made) |
@@ -3467,6 +3785,7 @@ before anything is changed. Capability `jobs.settings` (`virtio`:
 | `shadow_set` | bool | the param `shadow_set` as `on`/`off` |
 | `nutanix_pd` | string | `auto`, `existing`, `off` (a Nutanix VM only) |
 | `copy_priority` | string | `low`, `normal`: the param `copy_priority`; `normal` only for a running machine with the agent on its own system, or a VM read on its Hyper-V host |
+| `net_shut` | string | `auto`, `on`, `off`: the param `net_shut`; `on` only for a Windows machine with the agent on its own system |
 | `cpus` | int 1-512 | the size the new VM is made with; until it is made |
 | `memory_mb` | int | from 512; rounded up to a multiple of 512; until the VM is made |
 | `display` | string | `auto`, `cirrus`, `std`, `qxl`, `vmware`: the display adapter after the cutover; until the cutover |
@@ -3485,7 +3804,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST \
 | 200 | changed (the record says what: `settings changed, from the next copy: speed limit 200 Mbit/s; data path relay`) | |
 | 400 | not a JSON object | `settings: give a JSON object with what changes, e.g. {"limit_mbps": 200, "path": "relay"}` |
 | 400 | in or after the cutover | `the cutover has started or is over: these settings cannot change any more` |
-| 400 | another key | `settings: "disks" cannot be changed here (these can: copy_priority, cpus, display, freeze, keep_agent, keep_mac, limit_mbps, memory_mb, nutanix_pd, path, pause_hold, shadow_set, start_destination, stop_services, tpm, virtio)` |
+| 400 | another key | `settings: "disks" cannot be changed here (these can: copy_priority, cpus, display, freeze, keep_agent, keep_mac, limit_mbps, memory_mb, net_shut, no_compress, nutanix_pd, path, pause_hold, shadow_set, start_destination, stop_services, tpm, virtio)` |
 | 400 | a size after the VM is made | `cpus: the new VM is already made with 2 CPU: change it on the platform after the cutover, or make the new VM again (Change where it goes)` |
 | 400 | a value out of range | e.g. `limit_mbps: a whole number of Mbit/s, 0 for no limit`, `path: auto, direct or relay`, `keep_agent: true or false`, `cpus: a whole number from 1 to 512` |
 | 400 | a key for another kind of source | e.g. `pause_hold: only for a Linux machine with the hcimig agent on its own system`, `nutanix_pd: only for a VM read from a Nutanix AHV cluster` |
@@ -3517,7 +3836,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jwe
 | 200 | changed | |
 | 400 | another value | `the source at cutover: keep, disconnect or shutdown, not "reboot"` |
 | 400 | in or after the cutover | `the cutover has started or is over: what happens to the source can no longer be changed here` |
-| 400 | `disconnect` for a Nutanix VM | `a Nutanix VM cannot be taken off the network by hcimig yet: choose to shut it down, or to leave it and disconnect its cards in Prism` |
+| 400 | `disconnect` for a Nutanix VM whose reader is from an earlier release | `the reader of this Nutanix VM is from an earlier release and cannot take it off the network: update the collector that reads it, or choose to shut it down, or to leave it and disconnect its cards in Prism` |
 
 The same with `hcimig ctl source-after web01 shutdown`.
 
@@ -3710,8 +4029,9 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/jap
 | Status | When | The error a caller sees |
 |---|---|---|
 | 200 | removed | |
-| 400 | a copy or the cutover runs | `a pass is running; wait for it to finish` |
+| 400 | a copy or the cutover runs | `a copy of this machine is running: stop it first, or wait until it ends` |
 | 400 | a test VM exists | `this machine has a test VM (web01-test): end the test first, so that it does not stay on the platform unnoticed` |
+| 400 | the cutover waits after the switch, and the new VM runs; `start_refused`, and the platform does not answer | as for [stop](#post-apijobsidstop); nothing is removed |
 | 400 | another `arg` | `delete: no argument, or "with-vm" to delete the new VM hcimig made as well` |
 | 400 | `with-vm` on a finished migration | `this migration is finished: its new VM is the machine in use now, and hcimig does not delete it. Remove the machine from the list without it` |
 | 400 | `with-vm` and the VM cannot be deleted | `the new VM was not deleted (<reason>): remove the machine without it, and delete the VM on the platform` |
@@ -3749,12 +4069,14 @@ Give either `ids` or `filter`, not both.
 | `plan-cutover` | an RFC 3339 time (within 60 days), or `off` (or `""`) to drop the plan and clear a "missed" note | the cutover starts by itself then; a machine of an application group is refused a time here (plan the group, or that machine alone by its own call) | [POST /api/jobs/{id}/cutover-at](#post-apijobsidcutover-at) |
 | `source-after` | `keep`, `disconnect`, `shutdown`, or `""` to take the choice back | what is done to the source at the cutover | [POST /api/jobs/{id}/source-after](#post-apijobsidsource-after) |
 | `pause` | none | stops a copy under way or waiting its turn; nothing starts by itself (schedule, creation, retry, planned cutover) until resumed | [POST /api/jobs/{id}/pause](#post-apijobsidpause) |
-| `resume` | none | ends the pause (so does any start, copy or cutover a person orders) | [POST /api/jobs/{id}/resume](#post-apijobsidresume) |
+| `stop` | none | stops the copy that runs and takes back what waits and would start by itself; a planned cutover and the schedule stay (capability `act.stop`) | [POST /api/jobs/{id}/stop](#post-apijobsidstop) |
+| `resume` | none | ends the pause, and the copy that it ended goes on (any start, copy or cutover a person orders ends the pause too) | [POST /api/jobs/{id}/resume](#post-apijobsidresume) |
 | `remove` | none, or `with-vm` | removes the machine from hcimig; with `with-vm` also deletes the new VM hcimig made, and then runs as an operation (capability `act.remove-with-vm`) | [POST /api/jobs/{id}/delete](#post-apijobsiddelete) |
 | `set-wave` | the wave, or `""` to take the machine out | puts the machine in the wave | [POST /api/jobs/{id}/set-wave](#post-apijobsidset-wave) |
 | `set-app-group` | `<group>` or `<group>:<tier>`, or `""` to take it out | puts the machine in the application group | [POST /api/jobs/{id}/set-app-group](#post-apijobsidset-app-group) |
 | `handover` | none | SCP: hands the cut-over VM to its tenant, group and networks again; runs as an operation | [POST /api/jobs/{id}/handover](#post-apijobsidhandover) |
 | `start-anyway` | none | SCP: starts a VM whose hand-over failed where it is | [POST /api/jobs/{id}/start-anyway](#post-apijobsidstart-anyway) |
+| `accept-clock` | none | VMware: copies a machine whose first copy waits because its host's clock differs from hcimig's (capability `jobs.host-clock`) | [POST /api/jobs/{id}/accept-clock](#post-apijobsidaccept-clock) |
 | `set-target` | the target as JSON, see [the target](#the-target) | changes where the machine goes, until its cutover starts (capability `act.target-object` for an object) | [PUT /api/jobs/{id}/target](#put-apijobsidtarget) |
 | `verify` | none | a copy that reads and compares every block of the new VM's disks | [POST /api/jobs/{id}/verify](#post-apijobsidverify) |
 | `settings` | a JSON object with what changes | the machine's settings from its next copy (capability `jobs.settings`) | [POST /api/jobs/{id}/settings](#post-apijobsidsettings) |
@@ -3784,7 +4106,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/machines
 |---|---|
 | `action` | as sent |
 | `matched` | machines named or matched |
-| `done` | `[{"id", "name"}]`; `note` `"unchanged"` for `apply-rules` when the rules place the machine where it is |
+| `done` | `[{"id", "name"}]`; `note` `"unchanged"` for `apply-rules` when the rules place the machine where it is, and for `stop` when nothing of the machine was there to stop. For `stop` and `pause` else what was taken back, in words, with `took_back` and `plan_stays` as in the answer of [stop](#post-apijobsidstop) |
 | `refused` | `[{"id", "name", "reason"}]`: the reason is the sentence the same action on one job gives |
 
 For `handover`, and for `remove` with `with-vm`, the answer is `202` with
@@ -3796,7 +4118,7 @@ For `handover`, and for `remove` with `with-vm`, the answer is `202` with
 | 200 | the request was valid (each machine is in `done` or `refused`) | |
 | 202 | `handover`, or `remove` with `with-vm`: the operation started | |
 | 400 | body not JSON | the decoder's message |
-| 400 | unknown action | `action is one of: apply-rules, handover, pause, plan-cutover, remove, resume, set-app-group, set-target, set-wave, settings, source-after, start, start-anyway, verify` |
+| 400 | unknown action | `action is one of: accept-clock, apply-rules, handover, pause, plan-cutover, remove, resume, set-app-group, set-target, set-wave, settings, source-after, start, start-anyway, stop, verify` |
 | 400 | both or neither of `ids` and `filter` | `give either ids or a filter` |
 | 400 | `filter` without `expect` | `with a filter, say how many machines you expect it to match (expect)` |
 | 400 | `set-target` whose `arg` is not a target | `set-target: arg is the target as JSON, e.g. {"pool": "...", "tenant": "...", "cards": [{"network": "vpc:..."}]}` |
@@ -3810,11 +4132,11 @@ Notes:
   (`total` of [GET /api/machines](#get-apimachines)) and send that number. A filter key the list does
   not know is ignored, so a misspelt key matches more than meant: `expect` catches it.
 - Refusals seen per machine: `no such machine` (unknown or outside the scope), `this source has no
-  migration set up yet`, `the job is busy (cutover); try again in a moment`, `the cutover has started
+  migration set up yet`, `hcimig is at work on this machine (cutover): try again in a moment`, `the cutover has started
   or is over`, `give the time as 2006-01-02T15:04:05+07:00`, `that time is in the past`, `that time is
-  more than 60 days away`, `a pass is running; wait for it to finish`, `limit_mbps: a whole number of
+  more than 60 days away`, `a copy of this machine is running: stop it first, or wait until it ends`, `limit_mbps: a whole number of
   Mbit/s, 0 for no limit`, `where this machine goes was chosen for it, not by a rule: change it on the
-  machine's page (Change where it goes)`, `this job is not handed to SCP`, and the others of the
+  machine's page (Change where it goes)`, `this machine does not go to an SCP tenant: there is nothing to hand over`, and the others of the
   one-job actions.
 - Every machine acted on is in the audit record as `machines.<action>`, with `arg` and the machine's
   name; an operation's start is `machines.<action>.start`.
@@ -3836,8 +4158,8 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/machines/act/op5d1e0c9a"
 ```json
 {"id": "op5d1e0c9a", "action": "handover", "state": "done", "created": "2026-12-11T15:25:18Z", "finished": "2026-12-11T15:25:18Z",
  "matched": 2, "parallel": 1, "running": [], "waiting": 0, "done": [],
- "refused": [{"id": "japp01cccc", "name": "app01_20261211-0900", "reason": "this job is not handed to SCP"},
-             {"id": "jweb01aaaa", "name": "web01_20261211-0900", "reason": "this job is not handed to SCP"}],
+ "refused": [{"id": "japp01cccc", "name": "app01_20261211-0900", "reason": "this machine does not go to an SCP tenant: there is nothing to hand over"},
+             {"id": "jweb01aaaa", "name": "web01_20261211-0900", "reason": "this machine does not go to an SCP tenant: there is nothing to hand over"}],
  "done_count": 0, "refused_count": 2, "cursor": "0.2", "progress": "0 of 2 done, 2 refused"}
 ```
 
@@ -3869,7 +4191,7 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/machines/act/op5d1e0c9a?since=0.1
 ```json
 {"id": "op5d1e0c9a", "action": "handover", "state": "done", "changed_only": true, "cursor": "0.2",
  "done": [], "done_count": 0,
- "refused": [{"id": "jweb01aaaa", "name": "web01_20261211-0900", "reason": "this job is not handed to SCP"}], "refused_count": 2,
+ "refused": [{"id": "jweb01aaaa", "name": "web01_20261211-0900", "reason": "this machine does not go to an SCP tenant: there is nothing to hand over"}], "refused_count": 2,
  "running": [], "progress": "0 of 2 done, 2 refused", …}
 ```
 
@@ -3898,7 +4220,7 @@ may use).
 | `refs` | body | list | | the VMs by the platform's ref (`vm-101`) |
 | `select` | body | object | | one scope of the connection's list: `datacenter`, `cluster`, `host`, `folder` (that folder and below), `q`, `power` (as [GET /api/connections/{name}/vms](#get-apiconnectionsnamevms) filters), or `all: true` for every VM of the connection; one that names nothing is refused |
 | `selects` | body | list | | several such scopes (at most 500), each VM once |
-| `setup` | body | object | | the set-up of every job: `destination`, `target`, `params`, `path`, `interval_min`, `keep_mac`, `freeze`, `source_after`, `start_destination`, `limit_mbps`, `no_compress`, `auto_start`, as in [POST /api/jobs](#post-apijobs) |
+| `setup` | body | object | | the set-up of every job: `destination`, `target`, `params`, `path`, `interval_min`, `keep_mac`, `freeze`, `source_after`, `start_destination`, `limit_mbps`, `no_compress`, `auto_start`, as in [POST /api/jobs](#post-apijobs); and `disk_may_move` (bool) for the VMs of an HCI: the word that [attach](#post-apiconnectionsnameattach) asks for, without which such a VM is refused |
 | `use_mapping` | body | bool | false | the mapping rules decide per VM; then `setup` names no destination or target |
 | `wave` | body | string | | a wave that exists; every VM joins it |
 | `app_group`, `app_tier` | body | string, number | | the application group every VM goes into, and its tier |
@@ -3915,10 +4237,10 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/bat
 ```json
 {"id": "b7f3a9c01b", "key": "wave1-ops", "connection": "vc-a", "wave": "wave-1", "created": "2026-12-11T15:25:19Z",
  "state": "running", "total": 3, "added": 0, "skipped": 1, "refused": 1, "parallel": 4, "cursor": 3,
- "progress": "0 of 3 added (1 already there, 1 refused)",
+ "progress": "0 of 3 added (1 already there, 1 not added)",
  "items": [
    {"ref": "vm-101", "name": "web01", "state": "skipped", "job": "jweb01aaaa", "reason": "already added"},
-   {"ref": "vm-404", "name": "", "state": "refused", "reason": "not in the list of vc-a (refresh it if the VM is new)"},
+   {"ref": "vm-404", "name": "", "state": "refused", "reason": "not in the list of vc-a: list its VMs again if the VM is new"},
    {"ref": "vm-104", "name": "mail01", "state": "enrolling"}]}
 ```
 
@@ -3973,7 +4295,7 @@ put them in its lists without reading them again. Rights as above.
 curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/batch?rows=1" -d '{"key":"wave1-ops", …}'
 ```
 ```json
-{"id": "b7f3a9c01b", "state": "running", "progress": "0 of 3 added (1 already there, 1 refused)", "items": […],
+{"id": "b7f3a9c01b", "state": "running", "progress": "0 of 3 added (1 already there, 1 not added)", "items": […],
  "job_ids": [], "rows": [], …}
 ```
 
@@ -4001,7 +4323,7 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/jobs/batch"
 ```json
 {"batches": [
   {"id": "b7f3a9c01b", "key": "wave1-ops", "connection": "vc-a", "wave": "wave-1", "state": "done", "total": 3, "added": 1, "skipped": 1, "refused": 1,
-   "progress": "1 of 3 added (1 already there, 1 refused)", "parallel": 4, "cursor": 4, "created": "…", "finished": "…"},
+   "progress": "1 of 3 added (1 already there, 1 not added)", "parallel": 4, "cursor": 4, "created": "…", "finished": "…"},
   {"id": "b8469cca71", "connection": "vc-a", "state": "cancelled", "total": 1, "added": 0, "refused": 1, "progress": "0 of 1 added (cancelled)", …}]}
 ```
 
@@ -4026,10 +4348,10 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/jobs/batch/b7f3a9c01b"
 {"id": "b7f3a9c01b", "key": "wave1-ops", "connection": "vc-a", "wave": "wave-1", "state": "done",
  "created": "2026-12-11T15:25:19Z", "finished": "2026-12-11T15:25:19Z",
  "total": 3, "added": 1, "skipped": 1, "refused": 1, "parallel": 4, "cursor": 4,
- "progress": "1 of 3 added (1 already there, 1 refused)",
+ "progress": "1 of 3 added (1 already there, 1 not added)",
  "items": [
    {"ref": "vm-101", "name": "web01", "state": "skipped", "job": "jweb01aaaa", "reason": "already added"},
-   {"ref": "vm-404", "name": "", "state": "refused", "reason": "not in the list of vc-a (refresh it if the VM is new)"},
+   {"ref": "vm-404", "name": "", "state": "refused", "reason": "not in the list of vc-a: list its VMs again if the VM is new"},
    {"ref": "vm-104", "name": "mail01", "state": "added", "job": "jmail01dddd", "node": "smail010000"}]}
 ```
 
@@ -4055,7 +4377,7 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/jobs/batch/b7f3a9c01b?since=2"
 ```
 ```json
 {"id": "b7f3a9c01b", "state": "done", "changed_only": true, "cursor": 4, "added": 1, "skipped": 1, "refused": 1,
- "progress": "1 of 3 added (1 already there, 1 refused)",
+ "progress": "1 of 3 added (1 already there, 1 not added)",
  "items": [{"ref": "vm-104", "name": "mail01", "state": "added", "job": "jmail01dddd", "node": "smail010000"}], …}
 ```
 
@@ -4097,7 +4419,7 @@ Notes: about 600 bytes a row; the rows are built for this answer.
 
 ### POST /api/jobs/batch/{id}/cancel
 
-Cancels a running batch: the VMs not added yet are refused (`the batch was cancelled`), the batch
+Cancels a running batch: the VMs not added yet are refused (`adding was stopped before this VM was added`), the batch
 becomes `cancelled`. Readers already started keep running and show as sources without a job. Admin;
 operator for a batch it may see (its own, or of a connection in its scope).
 
@@ -4308,7 +4630,7 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/waves"
    "max_copies": 4, "limit_mbps": 500, "source_after": "keep", "created": "2026-12-11T15:20:07Z",
    "state": "copying",
    "counts": {"machines": 2, "new": 0, "copying": 1, "ready": 1, "cutting_over": 0, "done": 0,
-              "problems": 0, "paused": 0, "plan_waiting": 0, "plan_missed": 0}}
+              "problems": 0, "paused": 0, "to_start": 0, "planned": 0, "plan_held": 0, "plan_waiting": 0, "plan_missed": 0}}
 ]}
 ```
 
@@ -4316,8 +4638,10 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/waves"
 |---|---|---|
 | 200 | always | |
 
-Notes: each item is a [wave](#the-wave-object) with `state` and `counts`. `plan_waiting` and
-`plan_missed` need capability `machines.plan`.
+Notes: each item is a [wave](#the-wave-object) with `state` and `counts`. `to_start`: the machines
+[start-copies](#post-apiwaveswavestart-copies) is for. `planned`: the machines whose cutover is planned,
+by themselves or with their application group; `planned_at`: the first of those times. `plan_held`, `plan_waiting` and `plan_missed` need capability
+`machines.plan`.
 
 ### POST /api/waves
 
@@ -4380,7 +4704,7 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/waves/wave-1"
           "created": "2026-12-11T15:20:07Z"},
  "state": "copying",
  "counts": {"machines": 2, "new": 0, "copying": 1, "ready": 1, "cutting_over": 0, "done": 0, "problems": 0,
-            "paused": 0, "plan_waiting": 0, "plan_missed": 0},
+            "paused": 0, "to_start": 0, "planned": 0, "plan_held": 0, "plan_waiting": 0, "plan_missed": 0},
  "jobs": ["jdb01bbbbb", "jweb01aaaa"],
  "own": {"source_after": 0, "interval": 0, "own_source_after": 2, "own_interval": 0},
  "sources": {"keep": 2, "disconnect": 0, "shutdown": 0}}
@@ -4509,7 +4833,8 @@ record says so. Audit `wave.remove`.
 
 ### POST /api/waves/{wave}/start-copies
 
-Starts the copies of every machine of the wave. Admin; operator for a wave in its scope.
+Starts the copies of the machines of the wave that have something to start: one not copied yet, one
+with a problem, one paused. Admin; operator for a wave in its scope.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
@@ -4528,18 +4853,23 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/waves/wa
 | 200 | done, item by item | per item: the sentence of the job action `start` |
 | 404 | no such wave | `no such wave` |
 
-Notes: each machine gets the job action `start`, with its checks; copies wait their turn at the
-manager's gates and at the wave's `max_copies`. Audit `wave.start-copies`.
+Notes: each of them gets the job action `start`, with its checks; copies wait their turn at the
+manager's gates and at the wave's `max_copies`. A machine in sync, one whose copy runs, waits its turn
+or is tried again by itself, and one cut over are left alone: they are in neither `done` nor `refused`.
+`counts.to_start` of the wave is the number of machines this call is for. Audit `wave.start-copies`.
 
 ### POST /api/waves/{wave}/plan-cutover
 
 Plans the cutover of every machine of the wave that is not cut over, at the window's start or at a
-time inside the window. Admin; operator for a wave in its scope.
+time inside the window: also of a machine that is not in sync yet. Admin; operator for a wave in its
+scope.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
 | `wave` | path | string | | the wave's name |
 | `at` | body | RFC 3339 time | the window's start | when the cutovers start; not after the window's end |
+| `only_ready` | body | bool | false | plan only the machines in sync now; the others are left as they are |
+| `cancel` | body | bool | false | take the planned cutovers of the wave back instead, also those of its application groups; machines without one are in neither `done` nor `refused` |
 
 ```sh
 curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/waves/wave-1/plan-cutover" -d '{}'
@@ -4556,11 +4886,16 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/waves/wa
 | 400 | `at` after the window | `that time is after the wave's cutover window` |
 | 404 | no such wave | `no such wave` |
 
-Notes: a machine already cut over is skipped. A machine of an [application group](#application-groups)
+Notes: a machine already cut over, or whose cutover runs, is skipped, and with `only_ready` one that is
+not in sync: they are in neither `done` nor `refused`. A machine of an [application group](#application-groups)
 is not planned alone: the group's cutover is planned for that time, once, when every machine of the
 group still to cut over is in this wave; otherwise the machine is refused with `it is in application
 group shop, and db01_20261211-0900 of that group is not in this wave: plan the group's cutover on the
-group's page`. For an account that is not an admin, a machine of a group that has machines outside its
+group's page`. When one of them would be refused by `cutover-at` until a person has decided (a volume
+read without a shadow copy, for example), they are refused with `it is in application group shop, whose
+machines cut over together, and db01_20261211-0900 waits for a person: …`. With `only_ready`, the machines of a group that has one not in sync are refused with `it
+is in application group shop, whose machines cut over together, and db01_20261211-0900 is not in sync
+yet: plan the whole wave, or the group on its page`. For an account that is not an admin, a machine of a group that has machines outside its
 scope is refused with `it is in application group shop, which has machines outside your scope: an
 admin plans that group's cutover`, and neither the group's plan nor its machines' own plans change.
 `compares`: machines whose record is not proven compare everything before the cutover;
@@ -5033,6 +5368,7 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/app-grou
 | 400 | not held | `the group's cutover is not held: there is nothing to try again` |
 | 400 | the start of a new VM still fails | `the new VM of web01_20261211-0900 could still not be started: …` |
 | 400 | held for a source not confirmed off | `its new VM starts by itself when its source is confirmed off: check the source, or start the new VM on the machine's page` |
+| 400 | held for a source that has not confirmed that its stopped services stay stopped | `its new VM starts by itself when its source has confirmed that the services stopped on it stay stopped: check the source, or start the new VM on the machine's page` |
 | 400 | nothing can be tried at this point | `nothing can be tried again at this point of the cutover` |
 | 404 | no such group, or not seen | `no such application group` |
 
@@ -5071,7 +5407,10 @@ Notes: the machines left out are cut over on their own later; their records say 
 ### POST /api/app-groups/{group}/give-up
 
 Gives the group's cutover up before any new VM is started: what was done is taken back, the sources
-that were shut down or disconnected come back in start order. Admin; operator for a group it sees.
+that were shut down or disconnected come back in start order. A copy that was asked for this cutover
+and has not begun does not begin. With no cutover running, the group's planned cutover is taken back when
+its time has come and it waits for its machines; for a time to come, use `plan`. Admin; operator for a
+group it sees.
 
 | Name | In | Type | Default | Meaning |
 |---|---|---|---|---|
@@ -5089,8 +5428,9 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/app-grou
 | Status | When | The error a caller sees |
 |---|---|---|
 | 200 | given up (or already being given up) | |
-| 400 | no cutover runs | `the group is not cutting over` |
+| 400 | no cutover runs, and none whose planned time has come waits | `the group is not cutting over` |
 | 400 | new VMs are being started, or sources were told | `the new VMs are being started (or the sources were told): this cutover can no longer be given up by hcimig. To go back, see "Going back after a cutover" in the operations guide` |
+| 400 | somebody started new VMs of the group on the platform while they waited for it: nothing was done. A platform that does not answer is not waited for | `the platform says that these new VMs run, from their own disks, and hcimig did not start them: web01. Somebody started them there. …` |
 | 404 | no such group, or not seen | `no such application group` |
 
 Notes: allowed whether or not the cutover is held. In phase `copies-before` the cutover simply ends
@@ -5318,7 +5658,7 @@ curl -sk -H "Authorization: Bearer $T" "$M/api/plans/k3v9x2m1qa/preview?connecti
  "total": 5, "page": 1, "page_size": 100,
  "items": [
    {"key": "n:dc1/cl-9/old/ghost01", "name": "ghost01", "state": "unmatched", "wave": "wave-1", "verdict": "not-known",
-    "reason": "no VM of this name (or UUID) in the connection's list: refresh the list if the VM is new, or it belongs to another connection"},
+    "reason": "no VM of this name (or UUID) in the connection's list: list them again if the VM is new, or choose the connection that has it"},
    {"key": "n:dc1/cl-2/ops/mail01", "name": "mail01", "state": "add", "by": "name+place", "ref": "vm-104", "wave": "wave-3",
     "destination": "hci-a", "decided": "the list", "verdict": "not-known"},
    {"key": "n:dc1/cl-1/apps/web/web01", "name": "web01", "state": "update", "by": "name+place", "ref": "vm-101", "job": "jweb01aaaa",
@@ -6240,8 +6580,8 @@ Notes: audited as `archive.run`.
 
 ### GET /api/backup
 
-The whole manager as one JSON file: its id, state (jobs, nodes, destinations, connections, waves,
-settings, accounts), the archive and every job's log. Admin.
+The whole manager as one JSON file: its id, its certificate with the private key, state (jobs, nodes,
+destinations, connections, waves, settings, accounts), the archive and every job's log. Admin.
 
 No parameters.
 
@@ -6250,8 +6590,9 @@ curl -sk -H "Authorization: Bearer $T" -o hcimig-backup.json "$M/api/backup"
 ```
 ```json
 {"format": "hcimig-backup/1", "manager_id": "3f9c0a12", "created": "2026-12-11T15:18:15Z", "version": "2026.12.11.0900",
- "notice": "This file holds every job's token (it lets a copy connect to this manager), the connections' names, addresses and users, the accounts' password hashes and the archive of finished machines. Keep it like a password; only an admin may download it. It also holds the kept sign-ins (passwords of the connections) and the key that opens them.",
- "state": {…}, "archive": […], "signins": {…}, "job_logs": {"jweb01aaaa": ["…"]}}
+ "notice": "This file holds the manager's certificate with its private key and every job's token (with them a copy can stand in for this manager), the connections' names, addresses and users, the accounts' password hashes and the archive of finished machines. Keep it like a password; only an admin may download it. It also holds the kept sign-ins (passwords of the connections) and the key that opens them.",
+ "state": {…}, "archive": […], "signins": {…}, "job_logs": {"jweb01aaaa": ["…"]},
+ "certificate": {"cert": "-----BEGIN CERTIFICATE-----…", "key": "…"}}
 ```
 
 | Field | Meaning |
@@ -6263,6 +6604,7 @@ curl -sk -H "Authorization: Bearer $T" -o hcimig-backup.json "$M/api/backup"
 | `archive` | the archived machines (absent when none) |
 | `signins` | the kept platform passwords (encrypted) and their key; only when the manager keeps sign-ins (Settings, `keep_signins`) |
 | `job_logs` | each job's whole log by job id (absent when none) |
+| `certificate` | `cert`, `key`: the manager's own certificate and private key as PEM text, the only one its agents and boot images accept (absent in a file of an earlier release) |
 
 | Status | When | The error a caller sees |
 |---|---|---|
@@ -6285,7 +6627,7 @@ manager is not swapped under its copies). Admin.
 curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/restore" --data-binary @hcimig-backup.json
 ```
 ```json
-{"ok": true, "manager_id": "3f9c0a12", "jobs": 3, "archived": 1, "signins": true,
+{"ok": true, "manager_id": "3f9c0a12", "jobs": 3, "archived": 1, "signins": true, "certificate": true,
  "applies": "at the next start of the manager: restart it now"}
 ```
 
@@ -6295,10 +6637,13 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/restore"
 | 400 | not a backup | `this is not an hcimig backup file` |
 | 400 | its state is another manager's | `the backup's state does not belong to its manager id` |
 | 400 | a job, machine record or job log whose id is not a plain name (letters, digits, `-`, `_`) or is not the id its record holds | `the backup names a job "…" whose id is not usable (only letters, digits, - and _, as hcimig makes them): the file was changed or damaged and is refused as a whole` (also `a machine record "…"`, `the log of a job "…"`); nothing is staged |
+| 400 | its certificate and key do not belong together | `the backup's certificate cannot be used (…): the file was changed or damaged and is refused as a whole`; nothing is staged |
 | 405 | not POST | `this call takes POST only` |
 | 500 | it cannot be written | the system's message |
 
-Notes: at the next start the replaced `state.json`, `state/` folder, `archive.json` and job logs are
+Notes: `note` is there when the file is another manager's and does not hold its certificate (a file of an
+earlier release): that manager's agents refuse this one, and the note says what to do. At the next start
+the replaced `state.json`, `state/` folder, `archive.json`, job logs and certificate are
 kept as `*.before-restore-<time>`. The manager keeps its own admin token: a backup an earlier release
 made with a token in it does not bring that token back. A restore staged by an earlier release whose
 ids are not usable (as in the 400 above) is not applied at the start: it is kept as
@@ -6510,7 +6855,7 @@ The answer is the program, with headers `X-Hcimig-File` (its name) and
 so `curl -f` fails instead of saving a page as the program:
 
 ```
-hcimig: Linux 2.6.18: this system is older than the agent can run on (it needs Linux 2.6.32 or newer). Migrate it switched off instead: in the console choose Add a machine, Powered-off machine, and start the machine from the boot ISO
+hcimig: Linux 2.6.18: this system is older than the agent can run on (it needs Linux 2.6.32 or newer). A VM: in the console choose Add a machine and its platform, and it stays on while it is copied. Any other machine: Add a machine, Powered-off machine, and start it from the boot image
 ```
 
 | Status | When | The error a caller sees |
@@ -6534,7 +6879,8 @@ missing file, a name with `/` or `\`, or one starting with `.` answers 404.
 The boot image for powered-off source machines, with a source code valid
 30 days written into it: a machine started from it reports in as a source
 by itself. With `job`, the image for the VM a person made by hand for a job
-of a `manual` destination, with a one-use code for that job's new VM only.
+of a `manual` destination, with a code that admits one machine, for 7 days, as
+that job's new VM only ([what it admits](#install-codes-and-the-new-vms-key)).
 The image a destination boots new VMs from is never downloadable. Admin.
 
 | Name | In | Type | Default | Meaning |
@@ -6623,9 +6969,24 @@ the node's log), `POST /api/node/child-code` (a collector or Hyper-V host
 asks a code for one reader), `POST /api/node/role` (a boot image asks what
 it is), `GET /api/node/relay` (public listener: `Upgrade: hcimig-relay/1`,
 the copy's data through the manager), `GET /` and `GET /ui/{file}` (the
-web console). A wrong node credential answers 401
+web console). A register that answers 429 with `Retry-After` is not a
+refusal: the one that ran on that machine before may still run, and the
+machine asks again by itself then. A wrong node credential answers 401
 `unknown node: enroll again` (poll, report, install, public listener) or
 `unknown node` (child-code, relay).
+
+A poll sends `status` (what the node says of itself), `order` (the mark of
+the order it took last, `""` for none) and, from a source's reader, `runs`
+(`{"job", "pass"}` of the copy it runs, an empty `job` for none). An agent
+inside its machine also says `record`, there and when it registers: the
+session of the record of writes it holds in its memory, `""` for none; when
+it is not the one the last copy went by, the job's `record_lost` is set. The answer is
+`{"commands": [...]}`; each command has its mark in `order`. A new VM bound
+to a job also gets `over` (`{"job", "pass"}`): every copy of that job up to
+this number is over, and it takes no session of one. Commands after
+the one the node names are given again with the next answer. Without
+`order` each command is given once. The end of a copy that a reader could
+not begin (`the source is still busy ...`) carries the `order` it answers.
 
 `/api/node/role` answers only the new VMs' key or the live code of a
 manual destination's image; an install code or another join code is
@@ -6642,8 +7003,12 @@ The relay takes a job's token only while the job is not done and, for the
 new VM's side, while a new VM is bound to the job. The token is renewed
 whenever that new VM is replaced (deleted, made again, restarted from a
 fresh boot image, another machine bound in its place, or the migration
-taken back after its cutover), and a connection that waits with the old
-token is closed; a copy already joined goes on. Before a connection has
+taken back after its cutover), and when a copy that nobody ordered wrote to
+it (`record_lost` with `stray`). A connection that waits with the old
+token is closed; a copy already joined goes on. A source's session is
+handed on only when its first message names the copy that is under way (one
+that names none, of an older agent: while any is): else the source is told
+why, and the job's record too. Before a connection has
 proved the token, a frame may be at most 4 KiB, and the relay port holds
 at most 1024 such unfinished connections (128 from one address); a further
 one is closed and tries again.
@@ -6705,22 +7070,29 @@ never in it. A job goes through these states (`state`):
 | `nodes` | array | the source and the new VM as [`GET /api/nodes`](#get-apinodes) lists them, with `ips`, `macs`, `machine` (the inventory) and `status` (the new VM's last report) |
 | `origin`, `source_ref` | object, string | where the source comes from (connection, datacenter, cluster, host, folder, networks, datastores; `gone` when it left its platform) and its VM on that connection |
 | `destination`, `target` | string, object | where it goes; `target` as in [PUT /api/jobs/{id}/target](#put-apijobsidtarget), with `rule` (`given`, a rule's name, `the wave's target`, …) |
-| `spec` | object | the new VM's description: `name`, `cpus`, `memory_mb`, `disk_mb`, `firmware`, `os`, `disk_bus`, `nics` (`network`, `model`, `mac`, `connect`), `tpm`, `storage`, `iso` |
-| `vm` | object | the new VM on its platform: `id`, `name`, `macs`, `no_tools` (the platform's tools image is not in it); absent until it is made |
+| `spec` | object | the new VM's description: `name`, `cpus`, `memory_mb`, `disk_mb`, `firmware`, `os`, `disk_bus`, `nics` (`network`, `model`, `mac`, `connect`), `tpm`, `cpu_level` (the x86-64 level, 2 or 3, that the system is known to need of its CPU model; missing: none known), `storage`, `iso` |
+| `vm` | object | the new VM on its platform: `id`, `name`, `macs`, `cores` (of each processor) and `sockets` it was made with while it copies, `no_tools` (the platform's tools image is not in it), `own_disk` (switched to its own disk, and not restarted from the boot image since); absent until it is made |
 | `made` | object | what the new VM was made with: `at`, `storage` (empty: the destination chose), `networks` (one per card) |
 | `params` | object | the job's own settings ([POST /api/jobs](#post-apijobs)) |
+| `cards`, `cards_left` | array | the network cards chosen at set-up (absent: those the source works with); those without a card on the new VM, each `<mac> <name>` |
 | `disks`, `raid_as_is` | array, bool | the disks chosen at set-up (absent: all); RAID copied as it is |
 | `plain_disks`, `plain_changes`, `plain_dropped`, `plain_ids` | | software RAID turned into plain disks ([Software RAID as plain disks](#software-raid-as-plain-disks)) |
+| `disk_places` | object | what stays with each disk of a source read by its agent when a restart gives its name to another disk (Linux: the disk's own id, a VirtIO disk's serial number, else its controller and its address there; Windows: the id in its partition table), by the name it had at set-up; `""` for one of which that is not known (the disks are then read by name), absent when it is known of none |
+| `left_places` | object | the same of the disks that the migration leaves out: none of them is ever read under the name of a chosen one |
 | `disks_left`, `disks_later`, `disks_gone`, `disks_at_cutover`, `unused_disks`, `src_disks` | | source disks this migration does not copy (left out, or added since), the disks of the last final copy, new-VM disks no copy writes, the disks the first good copy read |
 | `source_after`, `shutdown_source` | string, bool | what is done to the source at the cutover (`keep`, `disconnect`, `shutdown`; empty: nothing chosen) |
 | `start_destination`, `keep_mac`, `keep_agent`, `freeze`, `path`, `limit_mbps`, `no_compress`, `interval_min`, `auto_start` | | the set-up choices ([POST /api/jobs](#post-apijobs)) |
 | `wave`, `wave_gave` | string, array | its wave; the settings it has from the wave (`interval`, `source_after`) |
 | `app_group`, `app_tier`, `group_wait` | | its application group, tier, and (during the group's cutover) that its new VM waits for the rest of the group |
 | `paused` | bool | a person paused it |
+| `paused_copy` | bool | the pause ended a copy, or kept one from beginning: it goes on when the machine is resumed |
 | `queued_at`, `queued_behind`, `queue_for`, `queue_pos`, `queue_len`, `wait_from` | | a copy waits its turn: since when, behind which machine, for what (a host, a datastore, …), its place |
+| `source_wait` | time | since when an ordered copy waits for its source to be free (`detail` says for what: it still ends a stopped copy, or its agent updates itself); absent otherwise |
+| `collector_wait`, `reader_wait` | time | the same for a copy that waits for the update of its collector (or Hyper-V host service), and for one that waits for its reader, which was started again; kept over a restart of the manager |
 | `next_sync` | time | the next scheduled copy; absent when none |
-| `progress` | object | the running copy: `phase`, `disk`, `disks`, `scanned`, `total_done`, `total_size`, `sent_bytes`, `wire_bytes` (these four: all disks), `mode`, `secure`, … |
-| `stopping` | object | a stop was asked: `at`, `pass` |
+| `progress` | object | the running copy: `phase`, `opening` (in that phase: what the opening of the source waits for, in words; the numbers are 0), `disk`, `disks`, `scanned`, `total_done`, `total_size`, `sent_bytes`, `wire_bytes` (these four: all disks), `mode`, `secure`, … |
+| `left_s` | number | the seconds the running copy still takes: what is left to read, at the speed of the last two minutes. Rounded up to 1 minute under ten, 5 minutes under two hours, 15 minutes above. Absent for the first half minute of a copy, and when no report came for a minute |
+| `stopping` | object | a stop was asked: `at`, `pass`; `paced` when the manager paused the copy itself |
 | `room_wait` | | why the new VM is not created yet, while `detail` begins with "waits for room": `kind` (`disk`, `memory`, `cpu`), `datastore`, `need`, `free`, `reserved` by `reserved_vms` new VMs whose first copy has not finished, `ahead` for `ahead_vms` machines before it (bytes, or vCPUs) |
 | `heard`, `link_trouble`, `cpu_bound`, `moved_at` | | a running copy that stands still (what was last heard), cannot reach the new VM, is held back by the sender's CPU; when it last moved data |
 | `passes` | array of [pass](#the-pass-object) | the last 50 copies |
@@ -6731,28 +7103,55 @@ never in it. A job goes through these states (`state`):
 | `adapting` | bool | the cutover's adaptation runs: it cannot be stopped |
 | `log` | array of string | the job's log, up to its last 200 lines (other answers carry the last 20) |
 | `log_lines` | int | lines logged in all (changes when a line is added) |
-| `retry_no`, `retry_max`, `retry_at`, `retry_final`, `retry_why` | | an automatic retry after a lost connection (`retry_why` `space`: the source datastore is short of free space) |
-| `cutover_plan`, `plan_wait`, `plan_missed`, `cutover_plan_by` | | a planned cutover, why it waits, a plan that did not start (`at`, `why`, `when`), who planned it |
+| `retry_no`, `retry_max`, `retry_at`, `retry_final`, `retry_why` | | an automatic retry after a lost connection (`retry_why` `space`: the source datastore is short of free space; `held`: another program, a backup as a rule, is at work on the source; `gone`: the snapshot or shadow copy it was read from went away, or its disk did not answer for a minute: the source is opened anew; `silent`: the SCP the source is read through did not answer, for which an ordinary copy is tried again without an end, and has no `retry_max`; `record`: a running Linux machine's record of its writes failed during a final copy: it is started anew; `moved`: the VM is on another Hyper-V host now; `away`: a Windows that is no server does not report in: the copy goes on when it does, and `retry_at` is not a time at which it is tried) |
+| `final_tries`, `final_why` | int, string | the automatic tries this cutover's final copy had had when a copy came before it once more (the source's record was lost, or the cutover waited long for another program), and what they waited for (`retry_why`): its next try of that kind counts on from there |
+| `cutover_plan`, `plan_wait`, `plan_held`, `plan_missed`, `cutover_plan_by` | | a planned cutover, why it waits, why it (or that of its application group) would not start as the machine is now, said as soon as it is known and until a person has settled it, a cutover that did not start (`at`, `why`, `when`; `asked` true: not planned, a person started it at `at` and the copy before its final copy took too long), who planned it |
+| `cutover_waits`, `cutover_ordered` | string, time | a cutover that was ordered, or whose planned time has come, and that has not begun: what it waits for; and since when, where it was ordered for now (`cutover_plan` is the same time then, not one that a person chose). Absent otherwise |
+| `not_ahead` | time | a person stopped the copy ahead of the cutover planned for this time: it is not ordered again before the cutover itself makes it |
 | `then_cutover`, `cutover_asked`, `cutover_by` | | the running copy is the one before a cutover; when and by whom the cutover was ordered |
-| `final_id`, `final_moment`, `final_let_go`, `writes_paused_since`, `source_ran_on` | | the last final copy: its id, when its view of the source was taken, when writes went on, how long the source ran after it |
-| `source_hold` | object | the cutover did not start the new VM because the source was not confirmed off (`why` `failed`, `silent`) or an address of the source answered on the new VM's network (`why` `address`, with `addrs`, `look`, `cards_off`): see [boot](#post-apijobsidboot), [source-off](#post-apijobsidsource-off) |
+| `cutover_for`, `cutover_until` | time | how long its final copy may still start by itself: the planned time it belongs to (one hour of grace, and the wave's window), or, for one a person started, the latest moment |
+| `final_id`, `final_moment`, `final_let_go`, `writes_paused_since`, `source_ran_on` | | the last final copy: its id, when its view of the source was taken, when writes went on, how long the source ran after it (`pause_kept`: it did not, its writes stayed paused; with `net_shut`: its network was shut, and with `net_open_at_end` not in the last seconds while Windows went down; `end_said`: nothing saw it off, `to` is the last that is known of it, and it ran on for longer) |
+| `net_shut` | bool | what the machine's setting `net_shut` comes to, `auto` as this release does it. It counts for a Windows source whose agent can shut its network, when the source goes off at the cutover |
+| `source_net_shut_since`, `source_net_shut_until_off`, `source_net_stays_shut` | | a Windows source: since when its network is shut for everything but hcimig, whether it was told to go off with it shut, and whether it said that the network stays shut until Windows is down |
+| `source_hold` | object | the cutover did not start the new VM because its source is not known to be off (`why` `failed`: the order failed; `silent`: no word in time; `answers`: it said that it goes off and is still on; `ran`: it ran after the final copy it had been switched off for) or because an address of the source answered on the new VM's network (`why` `address`, with `look` and `addrs`: `ip`, `mac`, `card`, `source`: a card of the source itself answered, `lease` `same`: the source has it from DHCP and the new VM would be given the same one), or because its copied system may not start there (`why` `adapt`, with `starts`: `no`, `unknown`, or `disks`, when it would start and see only some of its disks; and `reason`; nothing was switched), or because the source, which is left at work, has not confirmed that the services stopped on it stay stopped (`why` `services`; `reason`: what it said). `services`, `services_back`: these services, and when the source's agent starts them again unless it hears the manager before (also with the other reasons). `after`: what was ordered; `again`: the source can be told again; `cards_off`: the new VM can be started with its cards disconnected; `final`: the new VM holds the source as it was then; `untaken`: the order never reached the source and was taken back; `lost`: the order went out, and nothing says that the source got it (the way to it may have broken at that moment: its silence does not count as off); `taken`: it had fetched it; `same_network`: the source's own card was seen on the new VM's network; `watched`: the manager keeps asking the source's address, `answers` (`addr`, `port`, `how`, `at`): its last answer, `quiet_since`: silent since, `starts_at`: the cutover then goes on by itself if it stays silent; `seen_on`: its platform last said then that it runs; `too_late` (`off`, `seconds`): it is off now but worked on that long after the final copy, so a person decides: see [boot](#post-apijobsidboot), [source-off](#post-apijobsidsource-off) |
 | `hook_hold` | object | the cutover hook before the start did not agree: `at`, `point`, `why`, `answer`, … |
-| `source_off_first`, `source_net_off_first`, `source_net_cards`, `source_before_final`, `source_off_for_final`, `source_was_off`, `source_after_at_cutover`, `source_by_cutover`, `source_off_said`, `source_started_outside`, `source_back_asked`, `source_paused`, `given_up_switched`, `agent_removal_later`, `addr_source_seen`, `started_anyway`, `source_addrs_at_cutover`, `source_machine_id` | | what the cutover did to the source and found (shut down or taken off the network before the final copy, put back, started outside hcimig, …) |
+| `start_refused` | string | the platform did not start the new VM at the end of the cutover, in its words; or the manager was stopped while the new VM was being started, and the platform says that it is off; or its services ran again on the source (`source_services_again`), which had taken its order to go off before that was known. The new VM boots from its own disk and is off, the source is as the cutover left it: see [boot](#post-apijobsidboot), [stop](#post-apijobsidstop) |
+| `start_back` | bool | with `start_refused`: the source was started outside hcimig since (`source_started_outside`), and the platform has taken the order to keep the new VM off, so that the start it did not answer for does not come late, or it says that the new VM runs already, which is left as it is |
+| `image_again`, `image_tries` | time, number | with `given_up_switched`: when the restart of the new VM from the boot image, which failed after the cutover was given up, is tried again by itself, and how often it was |
+| `source_off_first`, `source_net_off_first`, `source_net_cards`, `source_before_final`, `source_off_for_final`, `source_on_for_final`, `source_was_off`, `source_after_at_cutover`, `source_by_cutover`, `source_off_said`, `source_started_outside`, `source_back_asked`, `source_down`, `source_off_order`, `source_paused`, `given_up_switched`, `agent_removal_later`, `addr_source_seen`, `net_apart`, `source_wait_since`, `started_anyway`, `source_addrs_at_cutover`, `source_machine_id` | | what the cutover did to the source and found (shut down or taken off the network before the final copy, put back, started outside hcimig, …). `net_apart`: the source's network and the new VM's do not meet (`look`: nobody answered for the source's addresses on the new VM's network while the source was on its own; `tenant`: the tenant's subnet does not contain them), so nothing is held back for the source. `source_wait_since`: the cutover waits for the source to go off since then |
+| `source_unsure` | object | the new VM was started although nothing had confirmed that the source is off: `at`, `text`, `on` (something said that it was still on), `person` (on a person's word), `off` (since when it is known to be off) |
+| `vm_cards_off` | object | hcimig disconnected the new VM's network cards for its start and they are not connected yet: `at`, `cards` (as the platform names them), `runs` (the platform took the start), `error` (what it said when it did not connect them): see [connect-cards](#post-apijobsidconnect-cards) |
+| `source_down` | object | the source is still off (`net`: off the network) after a cutover that did not happen, and a person should know: `at`, `net`, `wait` (its reader does not report; hcimig puts the source back when it does), `unsure` (nobody knows whether it went off), `said` (the sentence in `detail`). It goes when the source runs again |
 | `pause_hold_by`, `pause_hold_at` | | who set `pause_hold`, and when |
-| `source_services`, `source_services_stopped`, `source_services_heard`, `services_left_stopped`, `services_final_heard` | | services stopped on a Windows source for the final copy |
-| `shadow`, `shadow_live` | object | how a Windows agent held the volumes; volumes read without a shadow copy ([accept-live](#post-apijobsidaccept-live)) |
+| `source_services`, `source_services_stopped`, `source_services_heard`, `services_down_at`, `services_left_stopped`, `services_final_heard` | | services stopped on a source for the final copy, by its own agent; `services_down_at`: when it began to stop them |
+| `source_services_again` | string | why they run again on the source since that copy, before the new VM was started: it is not started from that copy |
+| `source_services_stay` | string | whether the source leaves them stopped also when it does not hear the manager any more: `asked`, `said` (confirmed); absent: not asked since the final copy |
+| `services_unsure` | object | the new VM was started without that confirmation: `at`, `services`, `back` (when the source's agent starts them again unless it hears the manager before), `said` (when it confirmed later), `ran` (why they run there again instead) |
+| `shadow`, `shadow_live` | object | how a Windows agent held the volumes (`later`: those of `live` that the final copy reads from a shadow copy; they hold no cutover; `left_out`: writers kept out of the set on purpose, Oracle's); volumes read without a shadow copy ([accept-live](#post-apijobsidaccept-live)) |
+| `one_moment` | object | a running Linux machine whose final copy would not show one moment, or did not: `why`, `disks` (those whose writes are not recorded, each as `sda (why)`; missing: the last final copy ended on it), `at`, `pass`, `paused` (that copy had the writes paused), `accepted_at`, `accepted_by` ([accept-live](#post-apijobsidaccept-live)), `used` (the word served for a final copy that ended well, and is asked for again), `pause_max` (after so many minutes its agent ends a pause of the writes), `pause_at`, `pause_by` (accept-live `pause`) |
+| `stay_behind` | object | a person's word that disks no copy has stay behind: `disks` (names), `accepted_at`, `accepted_by` ([accept-stay-behind](#post-apijobsidaccept-stay-behind)) |
+| `host_clock` | object | a running VMware VM whose first copy found the clock of its host wrong: `host`, `host_time` and `our_time` (the clocks of the host and of the reader at the same moment), `accepted_at`, `accepted_by` ([accept-clock](#post-apijobsidaccept-clock)) |
 | `unreadable` | object | source ranges a copy could not read: `bytes`, `at`, `final`, `detail`, `accepted`, `accepted_at` ([Unreadable source ranges](#unreadable-source-ranges)) |
-| `guest_roles`, `role_ack`, `roles_said`, `roles_blind` | | what the machine is used for (`at`, `from`, `roles`), a person's word for a domain controller (`kind`, `at`), roles already said, why roles could not be read ([Machines with a role](#machines-with-a-role-domain-controllers-and-database-servers)) |
-| `record_wrong` | object | the source's record of what changed was caught missing blocks: `at`, `pass`, `kind`, `mech`, `how`, `mode`, `audit` (found by a compare-everything copy, else by the sample), `repaired` (a copy ended well since: a fact, nothing left to do), `missed`, `writers`, `platform`, `agent`, `version`, `disks` (`disk`, `size`, `missed`, `missed_at` (first byte offsets), `areas` (-1: it said nothing changed), `sampled`, `where`) |
-| `no_memo`, `no_alloc`, `audit_next`, `rehash_next`, `rehash_asked`, `record_lost`, `final_left_no_record`, `memo` | | the record is no longer relied on, the platform's list of unused areas is no longer asked, the next copy compares everything, the next copy re-reads the new VM's disks (`rehash_asked`: a person's verify), the new VM lost its record of its disks, the record the last copy left ([Trust](#trust-in-a-sources-record-of-what-changed), [verify](#post-apijobsidverify)) |
-| `tracking_fail` | object | the source platform's record of writes gave the last copy no answer: `at`, `pass`, `count` (copies in a row), `dead` (the next copy will have none either, so the final copy compares whole disks), `error` |
+| `looked_at`, `look_said` | | when the new VM last looked at the copied disks, and what of it is in the check before starting ([Machines with a role](#machines-with-a-role-domain-controllers-and-database-servers)) |
+| `guest_roles`, `role_ack`, `roles_said`, `roles_blind`, `no_system` | | what the machine is used for (`at`, `from`, `roles`), a person's word for a domain controller (`kind`, `at`), roles already said, why roles could not be read, whether a look at the copied disks recognised no Linux or Windows ([Machines with a role](#machines-with-a-role-domain-controllers-and-database-servers)) |
+| `record_wrong` | object | the source's record of what changed was caught missing blocks: `at`, `pass`, `kind`, `mech`, `how`, `mode`, `audit` (found by a compare-everything copy, else by the sample), `repaired` (a copy ended well since: a fact, nothing left to do), `missed`, `writers`, `platform`, `agent`, `version`, `disks` (`disk`, `size`, `missed`, `missed_at` (first byte offsets), `areas` (-1: it said nothing changed), `sampled`, `zeros` (how many of `missed` read as zeros), `where`) |
+| `no_memo`, `no_alloc`, `audit_next`, `rehash_next`, `rehash_asked`, `record_lost`, `final_left_no_record`, `memo` | | the record is no longer relied on, the platform's list of unused areas is no longer asked, the next copy compares everything, the next copy re-reads the new VM's disks (`rehash_asked`: a person's verify), the record the next copy would have gone by is lost (`at`; `source` true: the one of what was written on the source, with `moved` because the VM is on another Hyper-V host now, else because its agent does not hold it any more; `stray` true: a copy that this manager did not order wrote to the new VM, so nothing is started from it before the next copy has ended well; neither: the new VM's of its disks), the record the last copy left ([Trust](#trust-in-a-sources-record-of-what-changed), [verify](#post-apijobsidverify)) |
+| `no_record` | number | so many good copies in a row left no record of what is written from then on, although the source keeps one: after the first, a cutover makes one more copy before its final copy; absent: the last copy left one |
+| `cutover_said` | string | what was known of the final copy when a person ordered or planned the cutover: `short` (it reads what was written since the copy before) or `whole` (it compares the whole disks). A final copy that became `whole` and takes longer than a cutover should does not start by itself (`plan_missed`) |
+| `tracking_fail` | object | the source platform's record of writes gave the last copy no answer: `at`, `pass`, `count` (copies in a row), `dead` (the next copy will have none either, so the final copy compares whole disks), `error`; `doubt`: the record answers and is not trusted, because it is known to leave writes out after `resized` (a disk), `reverted` (the VM, to a snapshot), `beside` (it was switched on while the VM had a snapshot), or on this `host` (an early ESXi 6.0; `host-was`: until it was updated) |
 | `reset_tracking` | bool | the next copy resets the source VM's change tracking ([reset-tracking](#post-apijobsidreset-tracking)) |
 | `check`, `answer_before`, `back` | object | the check after the cutover, the look at the source's address before it, a person's going back ([The check after a cutover](#the-check-after-a-cutover-and-going-back)); capability `after-check` |
 | `scp` | object | the hand-over to SCP at the cutover: `connection`, `state` (`waiting`, `running`, `done`, `failed`), `server_id`, `pending` (failed and waiting: [handover](#post-apijobsidhandover), [start-anyway](#post-apijobsidstart-anyway)), `verified`, `error`, … |
 | `test` | object | a test start: `vm`, `state`, `detail`, `started`, `data_as_of`, … |
-| `claimed` | object | another machine claimed to be the new VM ([claim-keep](#post-apijobsidclaim-keep)) |
+| `claimed` | object | another machine claimed to be the new VM: `at`, `from`, `name`, `macs`, `ips` (its own addresses; behind NAT not `from`). While the new VM reports they are two ([claim-keep](#post-apijobsidclaim-keep)); while it is silent it is probably that VM ([claim-take](#post-apijobsidclaim-take)) |
+| `new_vm_back` | object | the new VM was restarted and has not reported since: `at`, and `from` when a person said that the machine at this address is it |
+| `new_vm_addr` | object | the new VM's address changed when it was restarted, the last time it did: `at`, `from`, `to` |
+| `new_vm_refused` | object | a machine started from this job's own boot image asks to be its new VM and is not taken: `at` (its last try), `from`, `text` (why, and what to do; also in `detail`). Absent once a machine is taken, or 10 minutes after the last try |
 | `adopt` | array | managers this one took the machine over from ([takeover](#post-apijobsidtakeover)) |
 | `half_made_vm` | string | the platform id of a VM a failed creation may have left |
+| `source_left` | object | what a copy could not remove from the source VM: `names`, `left` (`[{"kind", "name", "id", "in"}]`), `why` (on VMware first the other VM that uses the disk, if there is one), `since`, `tries`, `next` (when it is tried again); absent when nothing is ([tidy-source](#post-apijobsidtidy-source)) |
+| `left_again` | object | a snapshot of the last copy that the platform (SCP) does not show, without saying that it is gone: the reader looks for it once more. `left` as in `source_left`, `looks` (how often it did), `next`. Nothing to do; absent otherwise |
+| `asked_vm` | object | a new VM that was asked for and whose creation nobody saw end (the platform did not answer, or the manager ended meanwhile): `name`, `id` when the platform said one, `macs` or `mark` to find it by, `at`, `destination`, `spec`, `made` (the datastore and networks it was asked for with). It is looked for before one is asked for again; absent otherwise |
 | `provisioned_at`, `report_in_seconds`, `adapt_seconds` | | when the new VM was made, how long it took to report in, how long the adaptation took |
 | `tools`, `tools_since`, `tools_seen`, `tools_restart`, `tools_report`, `tools_log`, `guest_cleanup` | | after the cutover: the platform's tools (`waiting`, `running`, `not-known`, `vm-gone`), whether this Windows needs one restart after them (Vista, Server 2008), the install's last report, what the adaptation removed of the agent |
 | `old_tools` | | after the cutover: the old platform's guest tools found in the copied system and what became of each ([POST /api/tools-report](#post-apitools-report)) |
@@ -6783,19 +7182,22 @@ One copy of a job (`passes[]`, `last_ok_pass`). Bytes unless named.
 | `read_errors` | int | source ranges that could not be read (zeros on the new VM) |
 | `compare_all` | bool | every block was read and compared |
 | `unchanged` | bool | the source had not changed since the last copy and was only checked |
-| `written`, `named`, `not_read`, `checked` | int | what the source's record named as written (whole blocks, and the bytes it named), what was not read because of it, and the sample read outside it |
+| `written`, `named`, `written_read`, `not_read`, `checked` | int | what the source's record named as written (whole blocks, and the bytes it named), what was read for it (less than the whole blocks where only a little of them was written), what was not read because of it, and the sample read outside it |
 | `whole`, `whole_disks` | int | of a copy that went by the record: bytes and number of disks compared in full all the same |
 | `unused`, `unused_read` | int | bytes the platform calls unused (zeros on its word), and of those the sample read all the same |
 | `fs_free`, `fs_files` | int | bytes a Windows agent did not read because the file system calls them free, or because they hold the page or hibernation file (zeros on the new VM) |
 | `audit`, `record_missed` | bool, int | a compare-everything copy that also asked the source's record; blocks the record did not report that differed |
 | `report_wrong` | bool | a check caught the source's record wrong; the copy then compared everything |
 | `written_during` | int | blocks of a running source that differed outside the record but were written while the copy ran |
+| `unnamed_zeros` | int | blocks of a Hyper-V VM that the record left out and that all read as zeros on the source: sent, the record stays in use |
 | `rehash` | bool | a copy that re-read the new VM's disks ([verify](#post-apijobsidverify)) |
 | `no_record` | string | why it had no record of the last good copy and compared everything |
 | `shadow` | string | how a Windows agent held the volumes: `writers`, `set`, `volumes` |
+| `moment` | object | the one moment the final copy of a running Linux machine shows: `at`, `exact` (every block is as it was then), else `span_ms` (parts are up to this much later) and `why`; `rounds` and `again_bytes` (how often, and how much of what was written meanwhile was read again), `paused_ms` (how long its writes were paused); `unwritten` (the source had not yet written out all that the services stopped for this copy had left in its memory) |
 | `virtio`, `virtio_net`, `tools`, `network` | | what the adaptation found or did: the system starts from a VirtIO disk, has the VirtIO network driver, the platform's tools are scheduled, what was done about a Windows system's fixed IP settings |
 | `cutover_seconds` | number | final copy: from the start of the cutover to the new VM on its own disk |
 | `held_seconds` | number | final copy: time the cutover waited for a person (not in `cutover_seconds`) |
+| `away_seconds` | number | final copy: how long the users were without the machine: from when the source stopped serving for the cutover (its services, its writes or the machine) to the first word that the new VM's system is up, waits included. Left out when the source was left running or was off before |
 | `ended` | time | final copy: when its cutover ended |
 | `given_up` | bool | a final copy whose cutover was given up (or gone back from): the new VM is not started from it |
 | `retry` | int | automatic try number after a lost connection |
@@ -6808,17 +7210,20 @@ The answer of [GET /api/jobs/{id}/cutover-check](#get-apijobsidcutover-check).
 | Field | Type | Meaning |
 |---|---|---|
 | `job` | string | the job id |
-| `can` | bool | a cutover can be chosen now. It does not include `role_hold`, `live_hold` or `unreadable`: those refuse it when it starts |
+| `can` | bool | a cutover can be chosen now. It does not include `role_hold`, `live_hold`, `moment_hold`, `stay_hold` or `unreadable`: those refuse it when it starts |
 | `not_now` | string | why not: `the cutover has started or is over`, `a copy is running`, `the machine is not copied and ready (new)`, `the source is not reporting in`, `the new VM is not reporting in`, `busy: <what>`, `SCP would not take the new VM: <reason>` |
-| `steps` | array | what runs, in order: `compare` (a compare-everything copy, the source keeps running), `catch-up` (a copy of what was written since the last copy, the source keeps running), `final` (always last) |
-| `forecast` | object | as the job's `cutover_forecast`: `reads` (`written`, `unchanged`, `all`), `seconds` (expected time from Cut over to the new VM on its own disk), `over_target`, `how`, `why`, `last_copy_at`, `last_copy_age_s`, `record`, `record_proven`, `compare_first`, `compare_seconds`, `compare_at` (a planned cutover: when its compare starts) |
+| `steps` | array | what runs, in order: `first` (no copy has ended well yet: the first one; the source keeps running), `compare` (a compare-everything copy, the source keeps running), `catch-up` (a copy of what was written since the last copy, repeated while that makes the final copy clearly shorter; the source keeps running), `final` (always last) |
+| `forecast` | object | as the job's `cutover_forecast`: `reads` (`written`, `unchanged`, `all`), `seconds` (expected time from Cut over to the new VM on its own disk), `up_seconds` (how much longer until its system is up, as the last new VMs of this destination took; left out until three are known), `over_target`, `how`, `why`, `last_copy_at`, `last_copy_age_s`, `record`, `record_proven`, `compare_first`, `compare_seconds`, `compare_at` (a planned cutover: when its compare starts), `copy_at` (a planned cutover whose last copy will have begun more than an hour before it: when the copy ahead of it starts) |
 | `short_cutover` | object | whether the final copy reads only what changed: `short`, `how`, `why`, `proven`, `reads`, `record`, `record_from`, `missed` |
 | `record` | object | the rule for this machine's record of what changed: `mode` (`off`, `checked`, `trusted`), `from` (`job`, `settings`, `default`), `proven`, `kind` (the kind of source), `note` |
 | `record_wrong` | object | the record was caught wrong: what it missed and where |
 | `unreadable` | object | as the job's `unreadable` |
-| `roles` | array | always there (`[]` for most): `kind`, `name` (SQL Server instance), `label`, `evidence`, `stop` (services or units to stop for a clean final copy), `note` (what it means for a cutover now) |
-| `role_hold` | object | a domain controller whose source is running: `kind`, `holds` (a cutover now is refused), `why`, `safe_after` (the choices for the source with which hcimig takes it off before the final copy), `accepted`, `accepted_at` |
+| `roles` | array | always there (`[]` for most): `kind`, `name` (SQL Server instance), `label`, `evidence`, `stop` (services or units to stop for a clean final copy), `copied` (`iscsi`: the disks on that storage are copied as well, and the new VM opens the originals too), `note` (what it means for a cutover now). One entry of kind `by-hand` stands for what the source runs now and does not start by itself (`label`: each thing with what to do about it) |
+| `role_hold` | object | a domain controller whose source is running: `kind`, `holds` (a cutover now is refused), `why`, `safe_after` (the choices for the source with which hcimig takes it off before the final copy), `safe_stop` (the services that, stopped for the final copy (`params.stop_services`) with `shutdown` or `disconnect` chosen, make it safe as well; left out when there are none), `accepted`, `accepted_at` |
 | `live_hold` | object | a Windows machine whose last copy read volumes without a shadow copy: `holds`, `why`, `volumes`, `at`, `accepted`, `accepted_at`, `accepted_by` |
+| `moment_hold` | object | a running Linux machine whose final copy would not show one moment, its writes not paused for it, or paused for too short a time: `holds` (a cutover now is refused), `tried` (the last final copy ended on it; the next one may do better, so it is not refused), `paused` (that copy had the writes paused already, and something wrote all the same), `why`, `at`, `accepted`, `accepted_at`, `accepted_by`; `pause_needs_s` (its shortest copy after the first, when its agent ends a pause of the writes sooner: with the pause chosen a cutover is refused too), `pause_max` (that limit, in minutes), `pause_accepted` |
+| `not_adapted` | string | the system is copied and will not be adapted at the cutover: its name as the source's platform says it (FreeBSD, Solaris and others that are neither Linux nor Windows), or `?` when a look at the copied disks recognised no system |
+| `stay_hold` | object | disks the machine uses and no copy has: `holds` (a cutover now is refused), `why`, `disks` (`name`, `size`, `on`), `accepted`, `accepted_at`, `accepted_by` |
 | `scp_asked`, `scp` | bool, string | the machine goes into an SCP pool and SCP's side was looked at; `scp`: why SCP would refuse it now (empty: it would take it) |
 
 ### The machine row
@@ -6838,8 +7243,9 @@ One row of [GET /api/machines](#get-apimachines): a job, or a source without a j
 | `turn` | string | `you` (a person acts next), `auto` (the manager does), `done`; always present |
 | `cause` | string | what holds the machine up, a stable key `kind` or `kind:value`: see the cause table below |
 | `note` | string | a quiet remark on a finished machine (`started without the hand-over to SCP: not yet in tenant finance`), or why the check after the cutover needs a look |
-| `actions` | list | the [POST /api/machines/act](#post-apimachinesact) actions that fix this row's problem: `["handover", "start-anyway"]` after a failed hand-over, `["handover"]` after a start outside the tenant |
-| `detail` | string | the job's detail line, at most 300 characters |
+| `actions` | list | the [POST /api/machines/act](#post-apimachinesact) actions that fix this row's problem: `["handover", "start-anyway"]` after a failed hand-over, `["handover"]` after a start outside the tenant, `["accept-clock"]` while a first copy waits for a word on its host's clock |
+| `detail` | string | the job's detail line, at most 300 characters; with the cause `plan-held` the planned time and the job's `plan_held` |
+| `why` | string | with a cause `failed:<step>` that does not wait for a person: what stopped the machine, the first sentence of its detail line (160 characters at most); with `plan-held` what keeps the planned cutover from starting |
 | `site` | string | the source's site; `local` when it has none. Always present |
 | `platform`, `connection`, `datacenter`, `cluster`, `host`, `folder` | string | where the source is, as its connection says |
 | `destination` | string | where it goes; for an SCP pool, the HCI behind the pool |
@@ -6852,12 +7258,14 @@ One row of [GET /api/machines](#get-apimachines): a job, or a source without a j
 | `ips` | list | the source's addresses |
 | `disk_bytes` | number | the source's disks in all |
 | `percent` | number | of the copy under way (while copying or cutting over) |
-| `phase` | string | of the copy under way: `hashing`, `syncing`, `finalizing` |
+| `left_s` | number | the seconds that copy still takes, as in the job; absent while it is not known |
+| `phase` | string | of the copy under way: `opening` (its source is being opened, told when that takes longer than 30 seconds), `hashing`, `syncing`, `finalizing` |
 | `source_online` | bool | the source (its agent or reader) reports in; always present |
 | `created` | time | when the job was made |
 | `last_pass` | time | when its latest pass started |
 | `cutover_plan` | time | the planned cutover |
-| `plan` | string | where the planned cutover stands: `planned`, `waiting` (its time has come and it could not start yet), `missed` (it did not start; until it is planned again, cut over or the plan is set `off`) |
+| `plan` | string | where the planned cutover stands: `planned`, `held` (it, or that of its application group, would be refused as the machine is now: a person settles that, cause `plan-held`), `waiting` (it was ordered, or its time has come, and it could not start yet), `missed` (it did not start; until it is planned again, cut over or the plan is set `off`) |
+| `cutover_waits`, `cutover_ordered` | string, time | as on the job: what such a cutover waits for, and since when, where it was ordered for now |
 | `retry_at` | time | when a failed copy is tried again by itself |
 | `interval_min` | number | minutes between scheduled copies |
 | `next_sync` | time | when the next scheduled copy starts (only with an interval) |
@@ -6901,25 +7309,31 @@ One row of [GET /api/machines](#get-apimachines): a job, or a source without a j
 |---|---|
 | `other-manager:<id>` | another manager (its 8-character id) is copying this VM |
 | `handover:<tenant>` | cut over, not yet in that tenant (`handover:admin`: not yet in its SCP group and networks) |
-| `collector-offline:<name>` | the collector or Hyper-V host that reads it is offline |
-| `source-offline:<site>` | the source itself is offline (`source-offline:local` for one without a site) |
+| `collector-offline:<name>` | the collector or Hyper-V host that reads it is not reporting in |
+| `source-offline:<site>` | the source itself is not reporting in (`source-offline:local` for one without a site) |
+| `source-set-back` | the source is offline, and a machine asks to sign in with a secret that the source has replaced since: it was set back to a snapshot or restored, or a copy of it was started |
 | `receiver-offline:<destination>` | the new VM does not report in |
 | `connection-locked:<connection>` | that connection (source or destination) needs its sign-in |
 | `destination-blocked:<destination>` | its check says VMs cannot be created there (a machine whose VM is not made yet) |
 | `destination-full:<destination>` | no room there now (a machine whose VM is not made yet) |
 | `vm-late:<destination>` | the new VM was started from the boot image and has not reported in for longer than allowed (twice the longest seen, at least 5 minutes): look at its console |
 | `went-back` | a person went back after the cutover: decide what is next |
+| `plan-held` | its planned cutover, or that of its application group, would not start as the machine is now (`plan_held`): a person settles it before its time |
+| `source-off` | a cutover that did not happen left the source off, or off the network (`source_down`): before what the cutover failed at |
 | `retrying:<step>` | failed at that step; the manager tries again by itself |
-| `failed:<step>` | failed at that step (`unknown` when not known); `failed:address.look`, `failed:hook.before-start` and `failed:power.source-off` are cutovers that wait for a person |
+| `failed:<step>` | failed at that step (`unknown` when not known); `failed:finalize.starts`, `failed:address.look`, `failed:hook.before-start` and `failed:power.source-off` are cutovers that wait for a person, `failed:source.services-stay` one that waits for its source's word on the stopped services, or for a person, `failed:source.clock` a first copy that does |
 | `pass-session-ended` | the new VM's session ended while the copy was thought to run; it is ended and tried again by itself |
 | `vm-claimed:<from>` | another machine (at that address) claimed to be its new VM; refused |
+| `vm-new-address:<from>` | the new VM is silent, and a machine at that address claims to be it: probably the same VM with another address ([claim-take](#post-apijobsidclaim-take)) |
 | `agent-service` | a source installed by the install command whose service never reached the manager |
 | `check-look` | a finished machine whose check after the cutover needs a person |
 
 `cause_text` and `cause_words` of the list (and `text`, `words` in the summary) say each key in
 words; `cause_words` keys are `cause.<kind>` with the value as a named argument (`{"key": "cause.failed",
-"args": {"step": "copy.disk"}}`), plus `cause.source-offline.local`, `cause.handover.admin` and
-`cause.held.address`, `cause.held.hook`, `cause.held.source` for the three held cutovers.
+"args": {"step": "provision.create"}}`), plus `cause.failed.copy` and `cause.retrying.copy` (step `pass.done`: the
+copy stopped and no step of its own is known), `cause.source-offline.local`, `cause.handover.admin` and
+`cause.held.adapt`, `cause.held.address`, `cause.held.hook`, `cause.held.source` for the held cutovers,
+`cause.held.clock` for a first copy that waits.
 
 ### The batch object
 
@@ -6938,7 +7352,7 @@ answer it; [GET /api/jobs/batch](#get-apijobsbatch) lists it without `items`.
 | `state` | string | `running`, `done`, `cancelled` |
 | `total` | number | VMs in the batch |
 | `added`, `skipped`, `refused` | number | VMs added, already there, refused |
-| `progress` | string | in words: `1 of 3 added (1 already there, 1 refused)` |
+| `progress` | string | in words: `1 of 3 added (1 already there, 1 not added)` |
 | `parallel` | number | readers being started at once now |
 | `items` | list | one per VM (see below); absent in the list of batches |
 | `cursor` | number | give it as `since` to get only the items changed after this answer |
@@ -7080,6 +7494,8 @@ gives it (there with `ips`, `macs`, `machine` and `status` as well).
 | `remote` | string | the address it reports from |
 | `version` | string | its build |
 | `last_seen` | time | its last report |
+| `reader_ended` | time | only for a VM read through its platform whose migration is finished: when hcimig ended its reader (`online` is false since). It is started again by itself when it is needed |
+| `records` | object | only in a job's `nodes` list and `GET /api/nodes/{id}`: hcimig's own notes on the source platform's records of writes (VMware's change tracking), by the record's name, for the next copy. Their form can change |
 | `job_id` | string | the job it belongs to; empty when free |
 | `via` | string | the collector or host agent that runs it; empty when it runs on its own |
 | `connection`, `vm_ref` | string | a VM read through its platform: the connection and the VM's ref |
@@ -7087,15 +7503,17 @@ gives it (there with `ips`, `macs`, `machine` and `status` as well).
 | `os` | string | the system it runs |
 | `disk_mb` | array of numbers | a receiver's disks, in MiB |
 | `origin` | object | where the machine comes from: [origin](#origin) |
-| `hardware` | object | only for a physical machine: maker, model, serial |
+| `hardware` | object | what a Linux machine or a new VM on the boot image runs on: `physical`, `vendor`, `model`, `hypervisor`, `cpu_level` (what its processor offers: 1 to 4 for x86-64-v1 to v4) |
 | `physical` | boolean | only when it is a physical machine |
 | `ips`, `macs` | arrays | its addresses and cards (job list, and the whole node) |
-| `machine` | object | its inventory: `hostname`, `platform`, `host`, `os`, `firmware`, `cpus`, `memory_mb`, `disks`, `nics`, … (job list, and the whole node) |
+| `machine` | object | its inventory: `hostname`, `platform`, `host`, `os`, `firmware`, `cpus`, `memory_mb`, `dynamic_memory` (as in the list of VMs), `disks`, `nics` (`name`, `mac`, `addrs`, `network`, `left_out`: why the new VM gets no card for it unless chosen), `domain` (a Windows with an agent: the short name of the domain it is a member of, `none` when it is in none), … (job list, and the whole node). `off_first` is `true` on a Nutanix VM whose reader can shut it down, or take it off the network, before the final copy (a reader of an earlier release cannot). A machine with the agent on its own system also has `used_mac` on a card in a bond (the bond's address, which it answers with), `stop_candidates` (services that `stop_services` may name), `listens` (the TCP ports it serves to other machines: `port`, `by` the program, `unit` the service or session it runs in, where known), `by_hand` (what runs now and does not start again by itself after a restart: `what`, and `fix`, what its administrator does about it) and, on Linux, `iscsi` (storage it is signed in to: `target`, `luns`, `auto`) and `writers`: what writes most now, each `program`, `service` (when a service runs it) and `per_sec` (bytes, as a step: 1K, 10K, 100K, …). A machine started from the boot image has `pci` on each card: its place and kind, `0000:02:05.0 8086:100f` |
 | `status` | object | its last status report (job list, and the whole node) |
 | `uninstall_command` | string | only in [`GET /api/nodes/{id}`](#get-apinodesid), for an agent installed on its machine |
 | `install` | object | the whole node, for an agent installed by its command: `at`, `how` (`systemd`, `rc.local`, `windows-task`), `state` (`waiting`, `installed`, `not-seen`, `failed`, `unconfirmed`, `installed-late`), `ok`, `seconds` (until the service was seen), `text` (reason and evidence on a failure), `program`, `replaced`, `env`, `service_seen`, `done`. A failed install, or a service not seen 15 minutes after the install began, makes the machine a problem with cause `agent-service` |
 | `service` | boolean | the whole node: the agent runs as the installed service |
-| `updating` | object | the whole node, while or after an agent updates itself: `at`, `from`, `to`, `tries`, `error` |
+| `set_back` | object | the whole node, for a source with the agent while it does not report: a machine asked to sign in as it with a secret that was replaced since. `at` (when it asked last), `from` (its address), `before` (when the first copy ended after the state that machine is in; absent: not known) |
+| `signed_in` | object | the whole node, for an agent inside a Windows while people are signed in there: `people` (how many) and `active_at` (when the last of them did something; absent when Windows does not say). No names |
+| `updating` | object | the whole node, while or after an agent updates itself: `at`, `from`, `to`, `tries`, `error`; `put_off` why the update waits, `cost_s` about how long the copy after it takes, which reads everything (0: not known): see [update-agent](#post-apijobsidupdate-agent) |
 | `account` | string | the whole node: the account whose install code enrolled it |
 | `test_of` | string | the whole node: this machine is the test copy of that job's new VM |
 | `migrated_from` | string | the whole node: an agent enrolling on a cut-over new VM that was admitted (a later install command): the earlier job's id |
@@ -7134,11 +7552,13 @@ One row of [`GET /api/connections/{name}/vms`](#get-apiconnectionsnamevms).
 | `ref` | string | the VM's id on the platform (vSphere `vm-101`, Hyper-V and Nutanix a UUID); what `attach?vm=` and a batch take |
 | `name` | string | the VM's name |
 | `power` | string | `poweredOn` or `poweredOff` |
-| `guest` | string | the guest OS the platform names |
-| `cpus`, `memory_mb` | number | its size |
+| `guest` | string | the guest OS the platform names; Hyper-V: the system as its running guest names it, else `Generation 1` or `Generation 2` |
+| `cpus`, `memory_mb` | number | its size (Hyper-V with dynamic memory: the most memory the VM was seen with) |
+| `dynamic_memory` | object | Hyper-V, only for a VM with dynamic memory: `startup_mb`, `maximum_mb` and `most_mb`, the most it was seen with (missing: never seen running) |
 | `disk_bytes`, `disks` | number | its disks: total size and how many |
 | `snapshots` | boolean | it has snapshots |
-| `notes` | array of strings | only when there is something to say about copying it (Hyper-V, HCI): for example `has a pass-through (physical) disk, which is not copied`. The VM's own notes are in `origin.notes` |
+| `notes` | array of strings | only when there is something to say about copying it (vSphere, Hyper-V, HCI): for example `has a pass-through (physical) disk, which is not copied`. The VM's own notes are in `origin.notes` |
+| `managed_by` | string | vSphere, only for a VM that another product made and looks after: the key that product has in vCenter (`notes` says what it means) |
 | `blocked` | string | only when it cannot be read this way: why |
 | `error` | string | only when reading its details failed |
 | `origin` | object | [origin](#origin) |
@@ -7158,12 +7578,12 @@ What `POST`/`PUT /api/waves` answer and `GET /api/waves/{wave}` has as `wave`. I
 | `max_copies` | integer | copies of the wave at a time, within the global limits; left out (0): no own limit |
 | `limit_mbps` | integer | Mbit/s per copy: a ceiling, the lower of the machine's own limit and this one, worked out when a copy starts; left out (0): none |
 | `target` | object | where its machines go when a job names no destination or target: after the mapping rules (a rule still wins), before the site defaults; a target as in a mapping rule (`destination`, `datastore`, `networks`, or `pool`, `tenant`, `cards`, ... for SCP). Left out when none |
-| `source_after` | string | what is done to its sources at cutover: `keep` (leave them running), `disconnect`, `shutdown`; given to each machine that joins and has no choice of its own. A source that cannot be taken off the network (a Nutanix VM, a VM read through SCP) is left as it is with `disconnect`, and its record says why |
+| `source_after` | string | what is done to its sources at cutover: `keep` (leave them running), `disconnect`, `shutdown`; given to each machine that joins and has no choice of its own. A source that cannot be taken off the network (a Nutanix VM whose reader is from an earlier release) is left as it is with `disconnect`, and its record says why |
 | `no_check_hold` | boolean | true: the wave is not held when one of its machines needs a look after its cutover; left out when false |
 | `hold` | object | only while the wave is held: `job` (id), `name` (machine), `why` (300 characters at most), `at`. Set by the manager only; see [The hold of a wave](#the-hold-of-a-wave) |
 | `created` | RFC 3339 time | when it was made |
 | `state` | string | lists only: `planned` (no machine, or none started), `copying`, `stopped` (nothing is copying and a machine failed or is paused), `ready` (every machine copied, or done), `cutting-over` (one is cutting over, or cut over and not yet handed to its SCP tenant), `done` (all cut over) |
-| `counts` | object | lists and `GET /api/waves/{wave}`: `machines`, `new`, `copying` (a copy runs, ran, or was started and waits its turn), `ready`, `cutting_over`, `done`, `problems` (failed, or the hand-over to SCP failed), `paused`, `plan_waiting` and `plan_missed` (planned cutovers waiting past their time, and not started; capability `machines.plan`) |
+| `counts` | object | lists and `GET /api/waves/{wave}`: `machines`, `new`, `copying` (a copy runs, ran, or was started and waits its turn), `ready`, `cutting_over`, `done`, `problems` (failed, or the hand-over to SCP failed), `paused`, `to_start`, `planned` and `planned_at`, `plan_held`, `plan_waiting` and `plan_missed` (planned cutovers that would be refused as the machine is now, waiting past their time or since they were ordered, and not started; capability `machines.plan`) |
 
 What a machine has from its wave (capability `waves.follow`): its job carries `wave` and
 `wave_gave`, the settings it has from the wave and not from a choice for the machine itself
@@ -7198,7 +7618,7 @@ A member, in `members` of `GET /api/app-groups/{group}`, by tier then name:
 | `tier` | integer | its place in the start order (1 starts first) |
 | `state` | string | the job's state |
 | `status` | string | its part in the running or last cutover: `""` (none), `waiting`, `copy-before`, `final-copy`, `ready` (final copy and adaptation good, new VM not started), `source-told`, `starting`, `started`, `up`, `failed`, `left-out`, `given-up`, `went-back` |
-| `note` | string | why it was left out, or why its cutover could not start |
+| `note` | string | why it was left out, or why its cutover could not start; before the group's final copies, what its copy waits for (its turn, its collector, its source), or that its new VM still reads its new disks through |
 | `started`, `up` | RFC 3339 time | when its new VM was started by the group's cutover, and when it counted as up; left out until then |
 | `up_how` | string | what "up" was decided from |
 | `skipped` | boolean | a person chose not to wait for it |
@@ -7208,7 +7628,8 @@ A member, in `members` of `GET /api/app-groups/{group}`, by tier then name:
 | `detail` | string | the job's line, 300 characters at most; left out when empty |
 | `pause_hold` | object | only for a Linux machine with the agent on its own system: whether its writes stay paused until it is off the network (`fits`, `on`, `chosen`, `by`, `at`, ...) |
 | `writes_paused_since` | RFC 3339 time | only while its writes are paused |
-| `moment`, `moment_how` | time, string | when its final copy's view of the source was taken in the cutover, and how (`writes paused`, `shadow copy made`, `snapshot made`, `source opened`) |
+| `moment`, `moment_how` | time, string | when its final copy's view of the source was taken in the cutover, and how (`writes paused`, `shadow copy made`, `snapshot made`, `source opened`, `read to one moment`) |
+| `moment_at_end` | bool | its final copy takes its moment at the end (a running Linux machine). That copy starts at once, whatever its tier, and waits with its moment for its turn; `detail` says so while it waits |
 
 The job itself carries `app_group` and `app_tier` (left out when it is in no group) and, while it waits
 for its group, `group_wait` (`since`, `run`, `switched`, `scp_seconds`: what the hand-over to SCP took, ...).
@@ -7230,7 +7651,7 @@ for its group, `group_wait` (`since`, `run`, `switched`, `scp_seconds`: what the
 | `decisions` | array of string or null | what people chose while it was held, each `<time> <who>: <what>` |
 | `holds` | array | every time it was held: `at`, `until` (absent while it is), `why`, `name`, `text`; left out when never held |
 | `machines`, `ready`, `started`, `up`, `failed`, `left_out`, `went_back` | integer | counts of the machines that take part |
-| `notes` | array of string | what a person should know now, machine by machine (writes paused since when, a copy that failed and when it is tried again, a copy that cannot reach its new VM) |
+| `notes` | array of string | what a person should know now, machine by machine (writes paused since when, a copy that failed and when it is tried again, a copy that cannot reach its new VM, another program at work on a source that the group waits for, a tier copied without the word of the tier behind it) |
 
 ### The plan (imported list) object
 
@@ -7339,6 +7760,7 @@ Made from what the manager recorded; nothing is guessed. Empty fields are left o
 | `source.server_id`, `source.vm_uuid`, `source.bios_uuid` | string | the platform's own id (a vCenter's instance UUID), VMware's instance UUID, the id the guest sees |
 | `source.site`, `source.connection`, `source.datacenter`, `source.cluster`, `source.host`, `source.folder` | string | where it was |
 | `source.cards[]` | array | `card` (1 = the first), `name`, `mac`, `network`, `addrs` |
+| `source.addrs` | array of string | a machine with several cards that was read from the hcimig image: the addresses set in its own system, whose card is not known. What the image itself held is not listed |
 | `source.notes`, `source.attributes`, `source.tags` | string, object, array | what people wrote about the VM on the source platform (notes up to 2000 characters) |
 | `source.after` | string | what the cutover does (did) to the source: `keep`, `disconnect`, `shutdown` |
 | `source.before_final` | string | `off` or `net-off` when it was shut down or taken off the network before the final copy |
@@ -7412,15 +7834,15 @@ A webhook message (the body POSTed; fields are only ever added):
 | `detail` | string | the machine's own line, when there is one machine |
 | `counts` | object | `wave.done` only: `machines`, `done`, `problems` |
 | `link` | string | the console page |
-| `held_back`, `limit_reached` | integer, boolean | the hourly limit: messages held back before this one; this is the last one of the hour |
+| `held_back`, `limit_reached` | integer, boolean | the hourly limit: how many messages before this one were not sent; this is the last one of the hour |
 | `test` | boolean | a test |
 
 ```json
 {"version": 1, "id": "c8c41df59283424b", "kind": "machine.failed", "category": "problem", "time": "2026-12-11T15:20:37Z",
  "manager": {"id": "m-7f3a9c"},
- "text": "2 machines (wave wave-1) need you: Failed at copy: web01_20261211-0900, db01_20261211-0900",
+ "text": "2 machines (wave wave-1) need you. Stopped at the step \"Compare and send changed blocks\". Machines: web01_20261211-0900, db01_20261211-0900",
  "count": 2, "machines": [{"id": "jweb01aaaa", "name": "web01_20261211-0900"}, {"id": "jdb01bbbbb", "name": "db01_20261211-0900"}],
- "wave": "wave-1", "cause": "failed:copy", "cause_text": "Failed at copy",
+ "wave": "wave-1", "cause": "failed:disk.send", "cause_text": "Stopped at the step \"Compare and send changed blocks\"",
  "link": "https://192.0.2.5:8443/#/machines?view=table&group=problem"}
 ```
 
@@ -7551,12 +7973,17 @@ is refused when:
   ([accept-role](#post-apijobsidaccept-role));
 - the last copy of a Windows machine read volumes without a shadow copy,
   and no person gave their word ([accept-live](#post-apijobsidaccept-live));
+- the machine uses disks that no copy has, and no person gave their word
+  ([accept-stay-behind](#post-apijobsidaccept-stay-behind));
+- a running Linux machine's writes are not recorded, they are not to be
+  paused for the final copy, and no person gave their word (the same);
 - SCP would not take the new VM (tenant, group, networks, quota);
 - the copy cannot start: two machines claim the new VM, no new VM is
   bound or it does not report, the source's reader does not report.
 
 [GET /api/jobs/{id}/cutover-check](#get-apijobsidcutover-check) says most
-of this before you ask (`can`, `not_now`, `role_hold`, `live_hold`, `scp`).
+of this before you ask (`can`, `not_now`, `role_hold`, `live_hold`,
+`moment_hold`, `stay_hold`, `scp`).
 Once started, a final copy can still stop the cutover: when it meets
 source ranges it cannot read ([Unreadable source ranges](#unreadable-source-ranges)),
 when the compare before it finds the source's record wrong, or when the
@@ -7564,7 +7991,9 @@ source must be shut down or taken off the network and that is not
 confirmed (the job is then `failed` with a `source_hold`). A planned
 cutover that cannot start within an hour of its time is not started
 (`plan_missed`). [cutover-at](#post-apijobsidcutover-at) refuses a time
-when a cutover then would be refused for a role or for volumes read live.
+when a cutover then would be refused for a role or for volumes read live;
+when that comes up later, or source ranges could not be read, the job's
+`plan_held` says so at once and the planned cutover does not start.
 
 ### Trust in a source's record of what changed
 
@@ -7586,7 +8015,8 @@ A record proven on real systems is `trusted` by default, any other
 Only an admin may set `trusted`. The cutover check's `record` says which
 rule applies and where it comes from (`job`, `settings`, `default`). For a
 planned cutover with `checked`, the compare starts by itself so that it
-ends 15 minutes before the planned time (`forecast.compare_at`). When a
+ends 15 minutes before the planned time of the machine or of its
+application group (`forecast.compare_at`). When a
 sample or a compare finds a block the record did not report, the copy
 repairs it, the job gets `record_wrong`, and every later copy of the job
 compares everything; if it was the compare before a cutover, the final
@@ -7625,24 +8055,40 @@ VM was made with, whatever changes later.
 
 hcimig reads what a machine is used for where that decides how it may be
 migrated: a domain controller, SQL Server, Exchange, a failover cluster
-node, PostgreSQL, MySQL, Oracle, MongoDB. An agent or the boot image says
+node, PostgreSQL, MySQL, Oracle, MongoDB, a Windows that shares folders
+(`file-server`, by an agent only), and a machine that replicates with
+others (`dfs-replication`, `etcd`). An agent or the boot image says
 it of the running or powered-off source; for a VM read through its
 platform the new VM's boot image looks at the copied disks after a copy.
 The job keeps it in `guest_roles` (`from`: `source`, `source-disks`,
 `copied-disks`), and the cutover check lists it in `roles` with what it
-means for a cutover now.
+means for a cutover now. The copied disks of every Windows are looked at,
+also with an agent, for what may keep it from its next start (a disk filter
+whose driver is gone, a nearly full system volume, hibernation), and those of
+a Linux for whether its programs run on the CPU model of the new VM (with an
+agent only when that model is below x86-64-v3): lines of the check before
+starting, noted in `look_said`; `looked_at` is the time of the last look.
 
 - **A domain controller** whose source keeps running on the network until
   after the final copy is refused for a cutover, a planned cutover and a
   final copy (`role_hold.holds`, with `why` and the ways to go on), because
   the new VM would start with a directory the others have moved past.
   Choosing `shutdown` or `disconnect` for a source that hcimig takes off
-  before the final copy (`role_hold.safe_after`) removes the hold; so does a
+  before the final copy (`role_hold.safe_after`) removes the hold; so does,
+  with the agent in Windows, stopping its directory service for the final copy
+  (`role_hold.safe_stop`) together with `shutdown` or `disconnect`; so does a
   person's word ([accept-role](#post-apijobsidaccept-role)). A test start
   of a domain controller needs `arg=isolated`.
 - **A database server** is not refused. Its `roles[].stop` names the
   services or units to stop for a clean final copy (`params.stop_services`
-  on a Windows agent), and `pause_hold` is on by default for it.
+  on a machine with the agent), and `pause_hold` is on by default for it.
+- **A file server** is not refused. What users save in its shared folders after
+  the final copy is lost, unless the source goes off at the cutover or the
+  service in `stop` is stopped for the final copy.
+- **A machine that replicates with others** (`roles[].partners` says what shows
+  it) is not refused either. What the others get from the source after the final
+  copy, the new VM does not have: stop the service named in `stop` for the final
+  copy, or have the source off or off the network first.
 
 ### Unreadable source ranges
 
@@ -7666,7 +8112,11 @@ them all the same (the first 16 blocks, then one in 64), a
 compare-everything copy one in 8, and one sampled block holding data
 stops trusting that list for the machine. Free space of a Windows agent's
 NTFS volumes, and its page and hibernation files, are not read in any
-copy: they are zeros on the new VM (`fs_free`, `fs_files` of a pass). The
+copy: they are zeros on the new VM (`fs_free`, `fs_files` of a pass). So is
+the free space of a running Linux machine's file systems and its swap
+(`fs_free`), where its agent can ask the kernel for it, and the free space
+of the NTFS volumes of a VM that is off, or of a machine started from the
+boot image, where Windows has closed them. The
 verify's line in the job's log says what was compared, what was repaired,
 and what was taken as zeros. In the [trail](#get-apijobsidtrail): step
 `source.vss` has one line per volume and the fields `volumes`,
@@ -7709,10 +8159,14 @@ the system is up) or `look` (a person should look), with `why`, `since`,
 `at`, `told`, `looks`, `closed`, and `rows`, one per statement: `started`,
 `up`, `answers` (the manager looks whether the new VM answers on the
 source's main address, compared with `answer_before`, the look before the
-cutover), `cards`, `disks`, and where they apply `addr`,
-`hook.after-cutover`, `live`, `report`. A row's `state` is `checked`
+cutover: `addr`, `port`, `how`, `at` and `open`, every port that accepted,
+each `port` and, where it is known, `by`, the program that held it),
+`cards`, `disks`, and where they apply `addr`, `source-off`, `services-stay`,
+`hook.after-cutover`, `live`, `moment`, `report`. A row's `state` is `checked`
 (something looked and it was right), `done` (hcimig did it, nothing
-looked), `look` or `unknown`; `text` says what it rests on. `params.answer_look`
+looked), `look` or `unknown`; `text` says what it rests on. `waits` is a
+sentence while ports that accepted before the cutover are still looked for:
+the state is `pending` then, although the system is up. `params.answer_look`
 `off` switches the look at the address off for one machine.
 
 hcimig never undoes a cutover by itself. A person may:
@@ -7750,7 +8204,7 @@ How to follow without load:
 - Keep [GET /api/events](#get-apievents) open and read again only on `changed`. The manager checks a
   fingerprint of the state once a second and at once after a change through the API, so `changed`
   comes at most about once a second. A copy in progress changes the state often (progress, log
-  lines); a quiet fleet does not (a node's last poll counts only to the minute). Without the stream,
+  lines); a quiet fleet does not (the polls of online nodes are no change). Without the stream,
   poll the summary or one list page every 5 to 10 seconds: the rows are built again at most once a
   second (at once after a change through the API) and at least every 5 seconds, so polling faster
   returns the same `built_at`.
@@ -7759,7 +8213,10 @@ How to follow without load:
 - Never poll the full state: it carries every job's log and passes and every node, and the manager
   holds its lock while encoding it. `slim=1` drops the history but still lists every job.
 - Ask for what you show: one page, the filter of what you watch (`group=problem`, `wave=wave-1`),
-  `facets=0` when you do not show counts.
+  `facets=0` when you do not show counts, [`slim=1`](#get-apimachinesslim1) for a list.
+- The lists, the summary and the state are packed (gzip) for a caller that sends
+  `Accept-Encoding: gzip`: a page of the list is then about a twentieth of its size. Browsers,
+  `hcimig ctl` and most HTTP libraries do this by themselves; with curl add `--compressed`.
 - A batch or an operation: ask every 2 to 5 seconds while `state` is `running`, with `since` set to
   the last `cursor`; `hcimig ctl` asks every 2 s.
 - The rows are built in chunks of 1000 machines per hold of the manager's lock, so building them does
@@ -7775,7 +8232,8 @@ by the manager from the job, its source and its new VM (the values are in
 - `done`: migrated.
 - `auto`: the manager does, by itself: the new VM is being made or started, the first copy is
   scheduled or waits its turn, a copy or the cutover runs, a planned cutover waits for its time, or a
-  failed copy is tried again by itself (`retry_at`).
+  failed copy is tried again by itself (`retry_at`). Not while the planned cutover would be refused as
+  the machine is now (`plan_held`): then it is `you`.
 - `you`: everything else.
 
 `group` follows:
@@ -7783,7 +8241,7 @@ by the manager from the job, its source and its new VM (the values are in
 | Group | Machines |
 |---|---|
 | `done` | migrated (also with a note, or a check that needs a look) |
-| `problem` | failed and not retried by itself, source or new VM offline, hand-over to SCP failed, a new VM started and not reporting in (`vm-late`), a copy session that ended (`pass-session-ended`), a claimed new VM (`vm-claimed`), a source whose service never came (`agent-service`), a source without a job that is offline |
+| `problem` | failed and not retried by itself, source or new VM offline, hand-over to SCP failed, a new VM started and not reporting in (`vm-late`), a copy session that ended (`pass-session-ended`), a claimed new VM (`vm-claimed`, `vm-new-address`), a source still off after a cutover that did not happen (`source-off`), a planned cutover that would be refused as the machine is now (`plan-held`), a source whose service never came (`agent-service`), a source without a job that is offline |
 | `moving` | the manager's turn (above) |
 | `ready` | copied (`synced`) and nothing planned |
 | `to-start` | the rest: a source without a job, a machine whose VM or first copy is not started, a paused one |
@@ -7796,11 +8254,14 @@ for every machine with that problem, so act on all of them at once: list with
 `GET /api/machines?cause=handover:finance`, then
 [POST /api/machines/act](#post-apimachinesact) with that filter and the `actions` the rows name.
 
-A cutover that waits for a person (an address of the source answered, the hook before the start did
-not agree, the source is not confirmed off) has state `failed` and cause `failed:address.look`,
-`failed:hook.before-start` or `failed:power.source-off`; its words are `cause.held.address`,
-`cause.held.hook`, `cause.held.source`, not a failure. The machine's own source being silent is then
-not reported as `src-offline`.
+A cutover that waits for a person (the copied system may not start, an address of the source answered,
+the hook before the start did not agree, the source is not confirmed off, or it has not confirmed that its
+stopped services stay stopped) has state `failed` and cause
+`failed:finalize.starts`, `failed:address.look`, `failed:hook.before-start`,
+`failed:power.source-off` or `failed:source.services-stay`; its words are `cause.held.adapt`, `cause.held.address`, `cause.held.hook`,
+`cause.held.source`, `cause.held.services`, not a failure. The machine's own source being silent is then
+not reported as `src-offline`. A first copy that waits for a word on the clock of its VM's host has cause
+`failed:source.clock` and the words `cause.held.clock`.
 
 ### How mapping rules place a machine
 
@@ -7887,7 +8348,9 @@ not a server that does not answer, a certificate or a missing right) is
 kept on the connection as `sign_in_refused`. Until its `retry_at` the
 manager does not use that sign-in by itself, so that the account is not
 locked out; one try after it clears the note or renews it (15 minutes each
-time). A sign-in a person enters is always tried. Machines read through
+time). A sign-in that Nutanix Prism took within the last hour is first tried
+again after 30 seconds and after 2 more minutes: the field is there only when
+it is refused then as well. A sign-in a person enters is always tried. Machines read through
 that connection have the cause `connection-locked:<connection>`. An SCP
 signed in with an access key pair is not covered (its refusals are per
 call).
@@ -7924,7 +8387,7 @@ A running pass (`syncing`, or `cutover` before the guest is adapted) is
 ended as failed by the manager when its reader cannot finish it:
 
 - the reader enrolls again (its program started anew): "the reader was
-  restarted while the pass ran (it enrolled again from <address>) …";
+  restarted while the copy ran (it reported in again from <address>) …";
 - the new VM says its session ended (failed or idle, after the pass
   began) and the reader has sent no progress for four times the longest
   pause between its reports in this pass (2 to 15 minutes): "the copy
@@ -7948,7 +8411,14 @@ acts. Trail step: `pass.lost`.
   one use, 24 hours.
 - The **source boot image** ([`GET /dl/site.iso`](#get-dlsiteiso)) carries
   a source code valid 30 days; the image for a job of a manual destination
-  carries a one-use code for that job's new VM, valid 7 days.
+  carries a code for that job's new VM, valid 7 days for one machine. That
+  machine (by its network cards) is taken back when it is started from the
+  same image again, also later than that, or from one downloaded since: 90
+  seconds after its last report, from the same network (/24, /64) with an
+  image that was used. What was copied stays. Another machine takes its place
+  only with an image downloaded after the earlier one went silent, and with
+  empty disks. Anything else is refused with the reason, to the machine and
+  as the job's `new_vm_refused`.
 - The **new VMs' key** is only in the boot image the manager puts on a
   destination. A new VM is admitted only with both the key of the image it
   was booted with and the MAC addresses of a new VM the manager made and
@@ -8050,7 +8520,9 @@ the group as such. Every hold is kept in `holds`, every answer in `decisions`.
 
 - `retry`: tries again what failed (a final copy, the start of a new VM; the start asks what the
   machine's own start asks first, the before-start hook too) or, for `too-long` and
-  `not-up`, waits longer (another `hold_after_minutes`).
+  `not-up`, waits longer (another `hold_after_minutes`). Not a choice (and refused) for a
+  `start-failed` machine whose stopped services have run again on its source since the final copy:
+  that copy misses what they wrote. `boot` on the machine's own job still starts it from there.
 - `start-good`: before any new VM is started, goes on without the machines that are not ready; they
   are left out (`left_out`, member `status: left-out`) and are cut over on their own later. After the
   start began, it goes on without waiting for the machine that is not up.
@@ -8092,13 +8564,17 @@ against the machine itself, when it is added; the assessment says so in `basis` 
 The manager looks at the same rows as `GET /api/machines` and tells when a machine starts to need a
 person; it does not repeat while that stays so, and does not tell what was already so when the first
 destination was added or the manager started. One stretch of trouble (until the machine is fine again
-or cut over) is told once per kind, also when its cause changes on the way. An event whose state is
-over when the gathered messages are sent is left out.
+or cut over) is told once per kind, also when its cause changes on the way; of a failure (cause
+`failed:<step>`) each step is told once. What a machine's job comes to after the manager started is told
+also when the machine was in trouble at that moment (the source that its cutover had just shut down was
+silent), and so is a cutover that this start itself stopped. A reader that had been silent for less than
+`offline_minutes` by then is told after that time as always. An event whose state is over when the
+gathered messages are sent is left out, and does not count as told.
 
 | `kind` | category | when |
 |---|---|---|
 | `machine.failed` | `problem` | a step failed and is not tried again by itself |
-| `machine.waiting` | `problem` | a machine waits for a person's decision for another reason |
+| `machine.waiting` | `problem` | a machine waits for a person's decision for another reason: its planned cutover would be refused as it is now (cause `plan-held`), another machine claims to be its new VM or that one came back with another address (`vm-claimed`, `vm-new-address`), its first copy waits under a wrong clock, and others |
 | `cutover.held` | `problem` | a new VM is ready but not started (source not confirmed off, the before-start hook did not agree) |
 | `cutover.missed` | `problem` | a planned cutover did not start |
 | `handover.failed` | `problem` | the hand-over to SCP failed |
@@ -8106,6 +8582,10 @@ over when the gathered messages are sent is left out.
 | `check.look` | `problem` | the check after a cutover says the machine needs a look |
 | `check.pending` | `problem` | the check after a cutover could not finish |
 | `check.wave-held` | `problem` | a wave is held for such a machine |
+| `source.left` | `problem` | a snapshot or checkpoint of hcimig is still on a source VM after several tries to remove it |
+| `manager.state-not-written` | `problem` | the manager cannot write to its data disk: cutovers wait |
+| `manager.state-written` | `problem` | it can again, and what waited goes on |
+| `manager.data-disk-low` | `problem` | less than 1 GiB (on a disk under 5 GiB: less than a fifth) is free on the manager's data disk, although the oldest logs were deleted |
 | `collector.offline`, `source.offline`, `new-vm.silent` | `offline` | silent for `offline_minutes` |
 | `destination.unusable` | `platform` | a destination is full or blocked, or a platform sign-in is needed |
 | `cutover.done` | `cutover-done` | a cutover finished |
@@ -8113,7 +8593,7 @@ over when the gathered messages are sent is left out.
 | `test` | `test` | a test |
 
 Events of one kind and cause within `gather_seconds` become one message. A destination gets at most
-`per_hour` messages an hour: the last says more are held back (`limit_reached`), the first after that
+`per_hour` messages an hour: the last says that no more come (`limit_reached`), the first after that
 says how many were (`held_back`). A message that fails is tried three times (at once, after 5 s, after
 30 s), then dropped, and the destination's `last` says why; a mail relay's permanent refusal (5xx) is
 not tried again. At most 5000 messages wait in all, 100 per destination; sending never holds up the

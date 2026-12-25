@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"time"
@@ -15,6 +16,15 @@ import (
 // enrolled with, over the same pinned connection, checks that the new
 // program runs, replaces itself and starts again; the manager sees the new
 // version when it reports in again.
+//
+// An agent inside its machine keeps the record of what was written since
+// the last copy in its memory (agentrecord.go), and a new program starts
+// without it: the next copy reads and compares every disk, which takes days
+// for a large file server. So an agent whose machine's copies go by that
+// record is not asked by itself. Its update is made when it costs nothing:
+// for a copy that reads everything anyway, or after the cutover; or when a
+// person orders it (updateAgentNow). Copies run on the older agent until
+// then.
 
 // AgentUpdate is the self-update of an agent the manager asked for.
 type AgentUpdate struct {
@@ -26,9 +36,13 @@ type AgentUpdate struct {
 	// report, or "it reported in again on <from>").
 	Error string `json:"error,omitempty"`
 	// PutOff: a Hyper-V host service's update waits for what needs the
-	// host (hostupdate.go); committed: the manager told it to stop its
-	// readers and put the new program in place (at committedAt).
-	PutOff      string `json:"put_off,omitempty"`
+	// host (hostupdate.go), an agent's for its record of what was written
+	// (recordInAgent); committed: the manager told a host service to stop
+	// its readers and put the new program in place (at committedAt).
+	PutOff string `json:"put_off,omitempty"`
+	// CostS: about how many seconds the copy after an agent's update takes,
+	// which reads everything (0: not known). Set with PutOff.
+	CostS       int64 `json:"cost_s,omitempty"`
 	committed   bool
 	committedAt time.Time
 }
@@ -52,13 +66,12 @@ func (m *Manager) agentOlder(n *Node) bool {
 	return n != nil && n.Kind == "agent" && buildVersion.MatchString(mv) && buildVersion.MatchString(n.Version) && n.Version < mv
 }
 
-// agentPassBusy: a copy runs from this agent, or one is about to start.
+// agentPassBusy: a copy runs from this agent, or one is about to start, or
+// one that was stopped still ends there.
 // m.mu held.
 func (m *Manager) agentPassBusy(n *Node) bool {
-	for _, c := range n.queue {
-		if c.Cmd == "sync" || c.Cmd == "uninstall" {
-			return true
-		}
+	if n.ordered("sync", "uninstall") {
+		return true
 	}
 	for _, j := range m.Jobs {
 		if j.SourceNode == n.ID && (j.State == "syncing" || j.State == "cutover") {
@@ -72,18 +85,93 @@ func (m *Manager) agentPassBusy(n *Node) bool {
 			// a first copy was asked to update itself.
 			return true
 		}
+		if j.SourceNode == n.ID && j.CutoverPlan != nil && j.CutoverPlan.Before(time.Now().Add(cutoverSoonWindow)) {
+			return true // its cutover waits or is near: that goes first
+		}
 	}
-	return n.Removal != nil
+	// It may still end a copy that was stopped: asked now, it says "not
+	// now", and the try is spent (sourcewait.go).
+	return m.removing(n) || m.sourceEnding(n)
+}
+
+// removing: n was told to remove itself and may still be at it. An agent that
+// reports longer after that was not removed: it refused, or its machine was off
+// the network when it was told. m.mu held.
+func (m *Manager) removing(n *Node) bool {
+	return n.Removal != nil && m.now().Sub(n.Removal.At) < removalWait
 }
 
 // autoUpdateAgent asks an older agent that runs as the service to update
-// itself, when no copy runs from it. Called at its poll. m.mu held.
+// itself, when no copy runs from it and nothing is lost by it. Called at its
+// poll. m.mu held.
 func (m *Manager) autoUpdateAgent(n *Node) {
-	if !n.Service || !m.agentOlder(n) || m.agentPassBusy(n) || m.Options.NoAgentAutoUpdate {
+	if !n.Service || !m.agentOlder(n) || m.Options.NoAgentAutoUpdate {
 		return
 	}
+	if j := m.recordInAgent(n); j != nil {
+		m.updateWaits(n, j)
+		return
+	}
+	if !m.agentPassBusy(n) {
+		m.askAgentUpdate(n, false)
+	}
+}
+
+// updateWaits notes that n's update waits because the copies of j go by the
+// record n's program holds. m.mu held.
+func (m *Manager) updateWaits(n *Node, j *Job) {
 	u := n.Updating
-	if u != nil && u.To == m.cfg.Version {
+	if u != nil && u.To == m.cfg.Version && (u.PutOff != "" || u.Tries > 0) {
+		return // said already, or a try was made (a person ordered it): how that went stays shown
+	}
+	dur := compareTime(j)
+	n.Updating = &AgentUpdate{At: time.Now(), From: n.Version, To: m.cfg.Version, CostS: int64(dur.Seconds()),
+		PutOff: "the copies of " + j.Name + " go by the record of what was written that this agent holds in its memory: a new program starts without it"}
+	m.tr.Event(trace.Info, "agent.update", fmt.Sprintf("the agent %s runs %s, the manager %s: its update waits, because %s, and the next copy would read and compare every disk (about %s). It is made for a copy that reads everything anyway, or after the cutover, or when a person orders it",
+		n.Name, n.Version, m.cfg.Version, n.Updating.PutOff, roundMin(dur)), trace.F{"node": n.Name, "node_id": n.ID, "from": n.Version, "to": m.cfg.Version, "waits": true})
+	m.save()
+}
+
+// updateBeforeFullCopy: a copy of n's machine that reads everything in any
+// case is about to start: an update that waits, or is due, costs nothing
+// now, and the copy waits for it (agentUpdateGate). m.mu held.
+func (m *Manager) updateBeforeFullCopy(n *Node) {
+	if n.Service && m.agentOlder(n) && !m.Options.NoAgentAutoUpdate && !m.agentPassBusy(n) {
+		m.askAgentUpdate(n, false)
+	}
+}
+
+// updateAgentNow is the job action update-agent: a person orders the update
+// that waits, or does not want to wait for the next try. m.mu held.
+func (m *Manager) updateAgentNow(j *Job) error {
+	n := m.Nodes[j.SourceNode]
+	switch {
+	case n == nil || n.Kind != "agent" || !n.Service:
+		return errors.New("this machine is not read by an hcimig agent that runs as its service: nothing here updates itself on an order. An agent in a terminal is updated by its install command, a reader with the program that runs it")
+	case !m.agentOlder(n):
+		return fmt.Errorf("the agent on %s is not older than this manager (%s)", n.Name, orUnknown(n.Version))
+	case !n.online():
+		return fmt.Errorf("the agent on %s does not report now: it can be updated when it does", n.Name)
+	case m.agentPassBusy(n):
+		return errors.New("not now: a copy runs from this agent or is about to start, or the cutover of its machine runs or is near. Nothing was changed")
+	}
+	if why, _ := m.agentUpdateGate(n); why != "" {
+		return errors.New(why)
+	}
+	line := "a person ordered the update of the agent from " + n.Version + " to " + m.cfg.Version
+	if m.recordInAgent(n) != nil {
+		line += ": its record of what was written ends with it, so the next copy reads and compares every disk (about " + roundMin(compareTime(j)) + "; what is on the new VM already is not sent again), and so does a cutover before that copy, with the source running"
+	}
+	m.askAgentUpdate(n, true)
+	j.logStep(trace.Info, "agent.update", trace.PhStart, line, trace.F{"from": n.Version, "to": m.cfg.Version})
+	return nil
+}
+
+// askAgentUpdate orders the update: agentUpdateTries times per version, an
+// hour apart (now: at once and in any case). m.mu held.
+func (m *Manager) askAgentUpdate(n *Node, now bool) {
+	u := n.Updating
+	if u != nil && u.To == m.cfg.Version && u.PutOff == "" && !now {
 		if u.Tries >= agentUpdateTries || time.Since(u.At) < agentUpdateGap {
 			return
 		}
@@ -126,20 +214,21 @@ func (m *Manager) agentUpdated(n *Node) {
 		n.Updating = nil
 		return
 	}
-	if time.Since(u.At) < agentUpdateWait && u.Error == "" {
+	if time.Since(u.At) < agentUpdateWait && u.Error == "" && u.PutOff == "" {
 		u.Error = "it reported in again on " + n.Version
 	}
 }
 
-// agentUpdateGate: a copy from an agent that is updating itself waits for
-// it (at most agentUpdateWait); "" when it may start. m.mu held.
-func (m *Manager) agentUpdateGate(src *Node) string {
+// agentUpdateGate: a copy or a cutover from an agent that is updating itself
+// waits for it (at most agentUpdateWait): it would refuse the order. why is
+// "" when it may start; then: when a copy does. m.mu held.
+func (m *Manager) agentUpdateGate(src *Node) (why, then string) {
 	u := src.Updating
-	if u == nil || u.Error != "" || !m.agentOlder(src) || time.Since(u.At) >= agentUpdateWait {
-		return ""
+	if u == nil || u.Error != "" || u.PutOff != "" || !m.agentOlder(src) || time.Since(u.At) >= agentUpdateWait {
+		return "", ""
 	}
-	return fmt.Sprintf("waits: the agent on %s is updating itself to %s (since %s); the copy starts when it is back, at the latest at %s on the old agent",
-		src.Name, u.To, clockAt(u.At), clockAt(u.At.Add(agentUpdateWait)))
+	return fmt.Sprintf("the agent on %s is updating itself to %s (since %s)", src.Name, u.To, clockAt(u.At)),
+		fmt.Sprintf("the copy starts when it is back, at the latest at %s on the old agent", clockAt(u.At.Add(agentUpdateWait)))
 }
 
 // agentOlderText: what a job says when its copy starts on an older agent.
@@ -148,7 +237,7 @@ func agentOlderText(src *Node, mv string) string {
 		// No agent and no install command there: the machine runs the
 		// image it was started from (the lab, 2026-12-05: told to run an
 		// install command that refuses that system).
-		return fmt.Sprintf("%s was started from an older hcimig boot image than this manager (%s, the manager %s): the copy runs on it. To bring it up to date, restart the machine from the current source boot ISO; nothing has to be done while this one works", src.Name, src.Version, mv)
+		return fmt.Sprintf("%s was started from an older hcimig boot image than this manager (%s, the manager %s): the copy runs on it. Nothing has to be done while it works. To bring it up to date, start the machine from the current boot image again", src.Name, src.Version, mv)
 	}
 	if src.Via != "" {
 		// A reader started by a collector or a Hyper-V host service runs
@@ -156,5 +245,5 @@ func agentOlderText(src *Node, mv string) string {
 		// collectorupdate.go), not on the source machine.
 		return fmt.Sprintf("the reader of %s runs the program of %s, which is older than the manager (%s, the manager %s): the copy runs on it; it comes up to date when %s is updated (by itself when no copy runs through it, or by running its install command again)", src.Name, src.Via, src.Version, mv, src.Via)
 	}
-	return fmt.Sprintf("the agent on %s is older than the manager (%s, the manager %s): the copy runs on it; it updates itself between copies when it runs as the service, otherwise run the install command again on that machine", src.Name, src.Version, mv)
+	return fmt.Sprintf("the agent on %s is older than the manager (%s, the manager %s): the copy runs on it; it updates itself when it runs as the service and nothing is lost by it (its page says when), otherwise run the install command again on that machine", src.Name, src.Version, mv)
 }

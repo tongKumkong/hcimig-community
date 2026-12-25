@@ -58,13 +58,24 @@ type ConfigSpec struct {
 	DatastoreID       string
 	GroupID           string // "" = none
 	Cores             int
-	MemoryMB          int64 // rounded up to whole GB: the call takes GB
-	DiskMB            []int64
-	VirtIO            bool // VirtIO disks (and VirtIO block on)
-	UEFI              bool
-	CDFirst           bool     // boot from the CD before the disk
-	CDs               []CDPath // in drive order: ide2, then the next free slots
-	Cards             []ConfigCard
+	// Sockets: as how many processors the VM shows its cores; 0: one.
+	Sockets int
+	// AsOnHCI: with what a VM made on HCI has and SCP leaves out unless it is
+	// asked: its cores and memory placed by the node's processors (NUMA), the
+	// KVM clock for a Linux system (without it its clock can run at another
+	// speed after a live migration), and Pause-Loop Exiting (a VM that waits
+	// for a lock gives its processor away). Allocation: how each disk's space
+	// is given out ("METADATA" dynamic, "OFF" thin, "FULL"); nil: SCP's own
+	// choice. From the 6.10 document, not yet seen taken by a real SCP.
+	AsOnHCI    bool
+	Allocation []string
+	MemoryMB   int64 // rounded up to whole GB: the call takes GB
+	DiskMB     []int64
+	VirtIO     bool // VirtIO disks (and VirtIO block on)
+	UEFI       bool
+	CDFirst    bool     // boot from the CD before the disk
+	CDs        []CDPath // in drive order: ide2, then the next free slots
+	Cards      []ConfigCard
 	// OS: the guest type while the VM is made; "" = Linux ("ubuntu"),
 	// what runs in it while hcimig's boot image copies.
 	OS GuestOS
@@ -73,6 +84,9 @@ type ConfigSpec struct {
 	StoragePolicyID string
 	// TPM: the VM gets a virtual TPM 2.0 (advanced_option.tpm_enabled 1).
 	TPM bool
+	// Named, when set, is told the VM's id as soon as SCP says it, before
+	// the VM is made.
+	Named func(id string)
 }
 
 // ConfigCard is a network card on a classic switch.
@@ -224,7 +238,11 @@ func (s ConfigSpec) configBody() (map[string]interface{}, error) {
 		if mb <= 0 {
 			return nil, fmt.Errorf("scp: disk %d has no size", i+1)
 		}
-		disks = append(disks, map[string]interface{}{"device_id": dIDs[i], "size_gb": (mb + 1023) / 1024, "adapter_type": adapter})
+		dm := map[string]interface{}{"device_id": dIDs[i], "size_gb": (mb + 1023) / 1024, "adapter_type": adapter}
+		if i < len(s.Allocation) {
+			dm["format_type"] = s.Allocation[i]
+		}
+		disks = append(disks, dm)
 	}
 	cds := []map[string]interface{}{}
 	for i, p := range s.CDs {
@@ -260,7 +278,14 @@ func (s ConfigSpec) configBody() (map[string]interface{}, error) {
 		bios["bios_type"] = "UEFI"
 	}
 	gb := (s.MemoryMB + 1023) / 1024
-	vblk, kvmclock, tpm := 0, 0, 0
+	sockets := s.Sockets
+	if sockets < 1 || s.Cores%sockets != 0 {
+		sockets = 1
+	}
+	vblk, kvmclock, tpm, numa, ple := 0, 0, 0, 0, 0
+	if s.AsOnHCI {
+		numa, kvmclock, ple = 1, 1, 1
+	}
 	if s.TPM {
 		tpm = 1
 	}
@@ -275,14 +300,14 @@ func (s ConfigSpec) configBody() (map[string]interface{}, error) {
 		"os_option": osv.body(),
 		"hardware_option": map[string]interface{}{
 			"bios":   bios,
-			"cpu":    map[string]interface{}{"cores": s.Cores, "sockets": 1, "exclusive_enabled": 0, "invtsc_enabled": 0, "hotplug_enabled": 0, "numa_enabled": 0, "cpu_reserve_enabled": 0},
+			"cpu":    map[string]interface{}{"cores": s.Cores / sockets, "sockets": sockets, "exclusive_enabled": 0, "invtsc_enabled": 0, "hotplug_enabled": 0, "numa_enabled": numa, "cpu_reserve_enabled": 0},
 			"memory": map[string]interface{}{"size_gb": gb, "huge_page_enabled": 0, "balloon_enabled": 0, "hotplug_enabled": 0},
 			"disks":  disks, "cdroms": cds, "network_adapters": cards, "usb_disks": []interface{}{},
 			"graphics": map[string]string{"graphics_type": "CIRRUS"}, "mouse_type": "PS2", "usb_type": "HCI", "keyboard_type": "en-us",
 		},
 		"advanced_option": map[string]interface{}{
 			"ha_enabled": 1, "abnormal_recovery_enabled": 1, "important": 0, "encrypted": 0, "fully_clone": 0, "kvm_clock_enabled": kvmclock,
-			"tpm_enabled": tpm, "board_type": "Q35", "file_filter_enabled": 0, "ple_enabled": 0, "network_affinity_enabled": 0, "sand_box_enabled": 0,
+			"tpm_enabled": tpm, "board_type": "Q35", "file_filter_enabled": 0, "ple_enabled": ple, "network_affinity_enabled": 0, "sand_box_enabled": 0,
 			"boot_with_host_enabled": 0, "timing_sync_vm_clock_enabled": 0, "l3_cache_enabled": 0, "dual_screen_enabled": 0,
 			"nested_virtualization_enabled": 0, "vd_agent_enabled": 0, "has_3d_fast_path": 0, "vmtools_install_state": "NOT_INSTALLED",
 			"turbo_mode_enabled": 0, "uuid": map[string]interface{}{"enable": 0, "uuid": randomUUID(), "only_2_qemu": 0},
@@ -314,7 +339,8 @@ func (s ConfigSpec) configBody() (map[string]interface{}, error) {
 // CreateFromConfig makes a VM (POST /janus/20180725/servers/config),
 // waits for SCP's task and reads the VM back. The call answers at once
 // with the VM's id; HCI's refusals (a wrong path, a setting it does not
-// allow) come in the task.
+// allow) come in the task. An error after SCP named the VM comes with its
+// id: SCP may keep what it began.
 func (c *Client) CreateFromConfig(ctx context.Context, spec ConfigSpec) (Server, error) {
 	body, err := spec.configBody()
 	if err != nil {
@@ -327,50 +353,91 @@ func (c *Client) CreateFromConfig(ctx context.Context, spec ConfigSpec) (Server,
 	if err := c.call(ctx, http.MethodPost, "/janus/20180725/servers/config", nil, body, &r); err != nil {
 		return Server{}, err
 	}
+	if spec.Named != nil && r.UUID != "" {
+		spec.Named(string(r.UUID))
+	}
 	if r.TaskID != "" {
-		if _, err := c.Wait(ctx, string(r.TaskID)); err != nil {
-			return Server{}, err
+		if _, err := c.follow(ctx, string(r.TaskID), c.vmMade(string(r.UUID), spec)); err != nil {
+			return Server{ID: string(r.UUID), Name: spec.Name}, err
 		}
 	}
 	if r.UUID == "" {
 		return Server{}, fmt.Errorf("SCP made VM %q but did not return its id: look for it with FindServer", spec.Name)
 	}
-	return c.Server(ctx, string(r.UUID))
+	s, err := c.Server(ctx, string(r.UUID))
+	if err != nil {
+		return Server{ID: string(r.UUID), Name: spec.Name}, err
+	}
+	return s, nil
+}
+
+// vmMade is the proof of a VM's creation: SCP names the VM before it makes it,
+// so it is there when it is off and has all that it was asked with.
+func (c *Client) vmMade(serverID string, spec ConfigSpec) *proof {
+	if serverID == "" {
+		return nil
+	}
+	there := c.vmShows(serverID, func(s Server) bool {
+		cards := 0
+		for _, cd := range s.Cards {
+			if cd.MAC != "" {
+				cards++
+			}
+		}
+		return s.Off() && len(s.Disks) >= len(spec.DiskMB) && cards >= len(spec.Cards) && (len(s.CDs) == 0 || len(s.CDs) >= len(spec.CDs))
+	})
+	there.still = c.settled()
+	return there
 }
 
 // SetOS gives a VM its guest type (PUT /janus/20180725/servers/{id}/config
-// with os_option alone; a Windows type with kvmclock on, which HCI wants).
+// with os_option; the KVM clock on, which HCI wants for a Windows type).
 // Seen on SCP 6.12: accepted for a stopped VM made as Linux with a VirtIO
 // disk and no tools, which then started.
 func (c *Client) SetOS(ctx context.Context, serverID string, g GuestOS) (string, error) {
 	if serverID == "" || g.Kernel == "" {
 		return "", errors.New("scp: SetOS needs the VM id and a guest type")
 	}
-	body := map[string]interface{}{"os_option": g.body()}
+	path := "/janus/20180725/servers/" + url.PathEscape(serverID) + "/config"
+	// Also for a VM made by an older hcimig, without them (AsOnHCI).
+	body := map[string]interface{}{"os_option": g.body(), "advanced_option": map[string]interface{}{"kvm_clock_enabled": 1, "ple_enabled": 1}}
+	// How the record names a type is SCP's own: another name than before the
+	// edit proves it, the same one nothing.
+	var there *proof
+	if was, err := c.Server(ctx, serverID); err == nil {
+		there = c.vmEdited(serverID, func(s Server) bool { return s.OSType != was.OSType || s.OSName != was.OSName })
+	}
+	said, err := c.runShown(ctx, http.MethodPut, path, body, there)
+	if err == nil || Unanswered(err) && !OwnError(err) || errors.As(err, new(*TaskStillError)) || ctx.Err() != nil {
+		return said, err
+	}
+	// Refused: the guest type is what matters, asked for as it was seen taken.
+	delete(body, "advanced_option")
 	if g.Windows() {
 		body["advanced_option"] = map[string]interface{}{"kvm_clock_enabled": 1}
 	}
-	return c.run(ctx, http.MethodPut, "/janus/20180725/servers/"+url.PathEscape(serverID)+"/config", body)
+	return c.runShown(ctx, http.MethodPut, path, body, there)
 }
 
-// SetCores gives a stopped VM its number of cores (one socket), by the
+// SetCores gives a stopped VM its number of cores, as so many sockets, by the
 // same call as SetOS with the cpu part of hardware_option alone, and reads
-// the VM back: the number must be there. NOT RUN ON SCP YET (written
-// 2026-12-06 from the shape of the create call): a caller treats a refusal
-// as something to tell the person, never as a reason to stop.
-func (c *Client) SetCores(ctx context.Context, serverID string, cores int) error {
-	if serverID == "" || cores < 1 {
+// the VM back: the number must be there. Taken by SCP 6.12 (the lab, 2026-12-25:
+// 4 cores as 2 sockets, in its record after 27 s, which says them as the total
+// and the sockets). A caller treats a refusal as something to tell the person,
+// never as a reason to stop.
+func (c *Client) SetCores(ctx context.Context, serverID string, cores, sockets int) error {
+	if serverID == "" || cores < 1 || sockets < 1 || cores%sockets != 0 {
 		return errors.New("scp: SetCores needs the VM id and a number of cores")
 	}
-	body := map[string]interface{}{"hardware_option": map[string]interface{}{"cpu": map[string]interface{}{"cores": cores, "sockets": 1}}}
-	if _, err := c.run(ctx, http.MethodPut, "/janus/20180725/servers/"+url.PathEscape(serverID)+"/config", body); err != nil {
+	body := map[string]interface{}{"hardware_option": map[string]interface{}{"cpu": map[string]interface{}{"cores": cores / sockets, "sockets": sockets}}}
+	if _, err := c.runShown(ctx, http.MethodPut, "/janus/20180725/servers/"+url.PathEscape(serverID)+"/config", body, c.vmEdited(serverID, func(s Server) bool { return s.Cores == cores })); err != nil && !Unanswered(err) && !errors.As(err, new(*TaskStillError)) {
 		return err
 	}
 	s, err := c.Server(ctx, serverID)
 	if err != nil {
-		return fmt.Errorf("the change was sent, but the VM could not be read back: %v", err)
+		return fmt.Errorf("the change was sent, but the VM could not be read back: %w", err)
 	}
-	if s.Cores != cores {
+	if s.Cores != cores && s.Cores != cores/sockets {
 		return fmt.Errorf("SCP took the change without an error, but the VM still has %d cores", s.Cores)
 	}
 	return nil
@@ -385,7 +452,14 @@ func (c *Client) SetCDImage(ctx context.Context, serverID, drive, imageID string
 		return "", errors.New("scp: SetCDImage needs the VM id, the drive and the image")
 	}
 	body := map[string]interface{}{"cdroms": []map[string]string{{"id": drive, "image_id": imageID}}}
-	return c.run(ctx, http.MethodPut, "/janus/20180725/servers/"+url.PathEscape(serverID), body)
+	return c.runShown(ctx, http.MethodPut, "/janus/20180725/servers/"+url.PathEscape(serverID), body, c.vmEdited(serverID, func(s Server) bool {
+		for _, cd := range s.CDs {
+			if cd.ID == drive {
+				return cd.ImageID == imageID
+			}
+		}
+		return false
+	}))
 }
 
 // Datastore is a datastore of a pool.

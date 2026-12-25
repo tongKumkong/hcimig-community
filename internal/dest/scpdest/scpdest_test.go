@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -33,7 +34,10 @@ func newDriver(t *testing.T, params map[string]string) (*Driver, *scptest.Fake) 
 	}
 	oldPoll := pollEvery
 	pollEvery = 2 * time.Millisecond
-	t.Cleanup(func() { pollEvery = oldPoll })
+	t.Cleanup(func() {
+		pollEvery = oldPoll
+		plainSCPs.Delete(d.key + "|" + d.pool()) // the port may come again
+	})
 	content := []byte("hcimig boot image " + strings.Repeat("x", 4096))
 	dest.SetSiteImage(func() (*dest.Image, error) {
 		return &dest.Image{Name: "hcimig-site-abc123.iso", Size: int64(len(content)), Open: func() (io.ReadCloser, error) {
@@ -674,6 +678,138 @@ func TestPowerOffRefusedBySCPIsAskedAgain(t *testing.T) {
 	}
 }
 
+// The disks are dynamic, and NUMA, the KVM clock and Pause-Loop Exiting are on,
+// as for a VM made on HCI; an SCP that refuses to be told makes it as before.
+func TestSettingsAsOnHCIThroughSCP(t *testing.T) {
+	for _, old := range []bool{false, true} {
+		d, f := newDriver(t, nil)
+		f.OldDisks = old
+		spec := lostSpec("Debian GNU/Linux 12")
+		spec.DiskMB = []int64{40 << 10, 20 << 20}
+		vm, err := d.Create(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, alloc := f.Record(vm.ID), ""
+		for _, x := range r["disks"].([]interface{}) {
+			alloc += fmt.Sprint(x.(map[string]interface{})["preallocate"], " ")
+		}
+		got := fmt.Sprint(alloc, r["_numa"], " ", r["_kvmclock"], " ", r["_ple"])
+		if want := map[bool]string{false: "metadata off 1 1 1", true: "off off 0 0 0"}[old]; got != want {
+			t.Errorf("old %v: %s, want %s", old, got, want)
+		}
+		// A VM made without them gets them at the switch.
+		if err := d.BootDisk(vm, dest.BootOptions{OS: "Debian GNU/Linux 12", Virtio: true}); err != nil {
+			t.Fatal(err)
+		}
+		if r = f.Record(vm.ID); fmt.Sprint(r["_kvmclock"], r["_ple"]) != "1 1" {
+			t.Errorf("old %v, after the switch: KVM clock %v, Pause-Loop Exiting %v", old, r["_kvmclock"], r["_ple"])
+		}
+	}
+}
+
+// An SCP that refuses these settings is asked without them after the second
+// VM, and after the first when it kept the VM it refused: a person deletes
+// that one and tries again, and must not get the same no for ever. One no
+// that had another reason is no reason to do without them.
+func TestSettingsRefused(t *testing.T) {
+	quickLost(t)
+	d, f := newDriver(t, nil)
+	spec := lostSpec("Debian GNU/Linux 12")
+	numa := ""
+	for i, old := range []bool{true, false, true, true, true} {
+		f.OldDisks, spec.Name = old, fmt.Sprint("app", i)
+		vm, err := d.Create(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		numa += fmt.Sprint(f.Record(vm.ID)["_numa"], " ")
+	}
+	if n := len(f.Calls("POST /janus/20180725/servers/config")); n != 8 || numa != "0 1 0 0 0 " {
+		t.Errorf("%d VMs asked for, NUMA %s; want 8 (2, 1, 2, 2 and 1) and 0 1 0 0 0", n, numa)
+	}
+	d, f = newDriver(t, nil)
+	f.OldDisks, f.KeepRefused = true, true
+	left, err := d.Create(spec)
+	if err == nil || left == nil || left.ID == "" {
+		t.Fatalf("a refused VM that SCP kept: %+v %v", left, err)
+	}
+	if gone, err := d.RemoveHalfMade(left.ID, spec.Name); gone || err != nil {
+		t.Fatal(gone, err)
+	}
+	for i := 0; i < 2; i++ {
+		spec.Name = fmt.Sprint("web", i)
+		if _, err := d.Create(spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(f.Calls("POST /janus/20180725/servers/config")); n != 3 {
+		t.Errorf("%d VMs asked for, want 3: one refused, two made", n)
+	}
+	d, f = newDriver(t, nil)
+	f.FailCreate = "No room."
+	if left, err := d.Create(spec); err == nil || left != nil {
+		t.Fatalf("no room: %+v %v", left, err)
+	}
+	f.FailCreate = ""
+	vm, err := d.Create(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := f.Record(vm.ID); fmt.Sprint(r["_numa"]) != "1" {
+		t.Errorf("after a no about the room: NUMA %v", r["_numa"])
+	}
+}
+
+// An SCP whose program fails on an order (HTTP 500, an exception as text) has said
+// no, when it does not show what was asked for either: what may be the reason is left
+// out then, as after a no in words. A VM that it never takes is a failure of that
+// machine: waited for, it would hold up every new VM after it.
+func TestAnErrorOfSCPsOwnThatIsItsNo(t *testing.T) {
+	quickLost(t)
+	d, f := newDriver(t, nil)
+	f.Chokes = "format_type"
+	spec := lostSpec("Microsoft Windows Server 2019 Standard")
+	vm, err := d.Create(spec)
+	if err != nil {
+		t.Fatalf("an SCP that fails on the disks' allocation: %v", err)
+	}
+	f.Chokes = "ple_enabled"
+	if err := d.BootDisk(vm, dest.BootOptions{OS: spec.OS, Virtio: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(f.Record(vm.ID)["_kernel"]); got != "windows" {
+		t.Errorf("an SCP that fails on Pause-Loop Exiting: the VM starts as a %s VM", got)
+	}
+	f.Chokes, spec.Name = "hardware_option", "web02"
+	if vm, err := d.Create(spec); err == nil || errors.Is(err, dest.ErrNoAnswer) || vm != nil || !strings.Contains(err.Error(), "exceptions.BaseException") {
+		t.Errorf("an SCP that fails on every new VM: %+v %v", vm, err)
+	}
+}
+
+// More cores than one processor of the pool's smallest running node has are
+// asked for as two processors.
+func TestVMLargerThanAProcessor(t *testing.T) {
+	d, f := newDriver(t, nil)
+	node := func(pool, status string, sockets, cores int) map[string]interface{} {
+		return map[string]interface{}{"id": fmt.Sprint(pool, status, cores), "az_id": pool, "status": status,
+			"cpu": map[string]interface{}{"socket_count": sockets, "cores_per_socket": cores, "core_count": sockets * cores}}
+	}
+	f.Hosts = []map[string]interface{}{node(scptest.PoolA, "running", 2, 32), node(scptest.PoolA, "running", 2, 8), node(scptest.PoolA, "offline", 1, 4), node(scptest.PoolB, "running", 1, 4)}
+	for cpus, want := range map[int]string{1: "1x1", 8: "1x8", 12: "2x6"} {
+		spec := lostSpec("Debian GNU/Linux 12")
+		spec.Name, spec.CPUs, spec.Firmware = fmt.Sprint("big", cpus), cpus, "bios"
+		vm, err := d.Create(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := f.Record(vm.ID)
+		if got := fmt.Sprintf("%vx%v", r["_sockets"], r["cores"]); got != want {
+			t.Errorf("%d cores: made as %s, want %s", cpus, got, want)
+		}
+	}
+}
+
 // A UEFI machine with one CPU copies with two cores (a UEFI VM with one
 // core does not start the boot image on HCI, which runs SCP's VMs; lab
 // 2026-12-06) and gets its one core at the switch to its own disk. SCP
@@ -776,4 +912,39 @@ func TestSCPRouteTPM(t *testing.T) {
 			t.Errorf("TPM %v: tpm_enabled sent %v", tpm, got)
 		}
 	}
+}
+
+// Through SCP too the cards go off the network and come back, on a VM that
+// runs: the driver names the cards it changed, and only those come back.
+func TestSCPRouteSetCards(t *testing.T) {
+	d, _ := newDriver(t, nil)
+	vm, err := d.Create(&dest.VMSpec{Name: "hcimig-mig-cards", CPUs: 2, MemoryMB: 2048, Firmware: "bios", DiskMB: []int64{10240}, DiskBus: "virtio",
+		OS: "Ubuntu 22.04", NICs: []dest.NICSpec{{Model: dest.CopyNICModel, Connect: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(vm); err != nil {
+		t.Fatal(err)
+	}
+	on := func() bool {
+		s, err := d.server(context.Background(), vm)
+		if err != nil || len(s.Cards) == 0 {
+			t.Fatalf("read back: %v %+v", err, s.Cards)
+		}
+		return s.Cards[0].Connected
+	}
+	if !on() {
+		t.Fatal("made with its card off")
+	}
+	off, err := d.SetCards(vm, false, nil)
+	if err != nil || len(off) != 1 || on() {
+		t.Fatalf("off: %v %v, on the network %v", off, err, on())
+	}
+	if again, err := d.SetCards(vm, false, nil); err != nil || again != nil {
+		t.Fatalf("asked twice: %v %v", again, err)
+	}
+	if back, err := d.SetCards(vm, true, off); err != nil || len(back) != 1 || !on() {
+		t.Fatalf("on: %v %v, on the network %v", back, err, on())
+	}
+	var _ dest.CardSwitcher = d
 }

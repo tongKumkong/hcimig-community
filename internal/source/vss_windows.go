@@ -15,7 +15,8 @@ package source
 //
 // COM wants its calls on a thread that joined an apartment. A goroutine
 // moves between threads, so a session keeps one thread of its own for its
-// whole life (run) and every method is carried out there.
+// whole life (run) and every method is carried out there, with a limit on its
+// time (shadowcall.go).
 
 import (
 	"errors"
@@ -70,6 +71,21 @@ const (
 	vssGetSnapshotProperties  = 42
 	vssDisableWriterClasses   = 45
 
+	// IVssExamineWriterMetadata
+	wmGetIdentity   = 3
+	wmGetFileCounts = 4
+	wmGetComponent  = 7
+	// IVssWMComponent
+	wmGetComponentInfo   = 3
+	wmFreeComponentInfo  = 4
+	wmGetFile            = 5
+	wmGetDatabaseFile    = 6
+	wmGetDatabaseLogFile = 7
+	// IVssWMFiledesc
+	wmGetPath      = 3
+	wmGetFilespec  = 4
+	wmGetRecursive = 5
+
 	asyncCancel      = 3
 	asyncWait        = 4
 	asyncQueryStatus = 5
@@ -83,8 +99,12 @@ const (
 
 	vssCtxBackup          = 0x00 // with writers; the set lives as long as the session
 	vssCtxFileShareBackup = 0x10 // the same without writers
-	vssBackupTypeCopy     = 5    // VSS_BT_COPY
-	vssObjectSnapshotSet  = 2    // VSS_OBJECT_SNAPSHOT_SET
+	// vssNoAutoRecovery (VSS_VOLSNAP_ATTR_NO_AUTORECOVERY, from Windows Vista
+	// on) beside a context asks for shadow copies that are read-only from the
+	// moment they are made, and is among the attributes of one that is.
+	vssNoAutoRecovery    = 0x2
+	vssBackupTypeCopy    = 5 // VSS_BT_COPY
+	vssObjectSnapshotSet = 2 // VSS_OBJECT_SNAPSHOT_SET
 
 	hrFalse            = 0x00000001
 	hrRPCTooLate       = 0x80010119
@@ -94,9 +114,9 @@ const (
 	hrVSSObjectMissing = 0x80042308
 )
 
-// How long each step may take. The freeze itself is limited by Windows (a
-// writer is thawed after 60 s at the latest); gathering and preparing have
-// no limit of their own there, and a machine with many databases takes its
+// How long the writers may take in each step. The freeze itself is limited by
+// Windows (a writer is thawed after 60 s at the latest); gathering and preparing
+// have no limit of their own there, and a machine with many databases takes its
 // time. First values, to be checked on real systems.
 var (
 	vssGatherLimit  = 10 * time.Minute
@@ -112,50 +132,18 @@ var (
 	vssEndLimit = 15 * time.Second
 )
 
-var vssErrors = map[uint32]string{
-	0x80070005: "access denied (hcimig must run as an administrator or as the system)",
-	0x80070057: "an argument was not accepted",
-	0x8007000E: "out of memory",
-	0x80040154: "the shadow copy service's interface is not registered on this Windows",
-	0x80042301: "the shadow copy service was not in the state for this step",
-	0x80042302: "the shadow copy service reported an unexpected error (see the Application event log, sources VSS and VolSnap)",
-	0x80042304: "the shadow copy provider is not registered",
-	0x80042306: "the shadow copy provider refused (see the Application event log, sources VSS and VolSnap)",
-	0x80042308: "the object was not found",
-	0x8004230C: "shadow copies are not supported for this volume",
-	0x8004230D: "the volume is already in the set",
-	0x8004230E: "no shadow copy provider supports this volume",
-	0x8004230F: "the shadow copy provider reported an unexpected error (see the Application event log)",
-	0x80042312: "the set holds as many volumes as Windows takes into one (64)",
-	0x80042313: "the volumes could not be flushed in time (the machine's disks are too busy)",
-	0x80042314: "the writes could not be held in time (the machine's disks are too busy)",
-	0x80042315: "a writer reported an unexpected error",
-	0x80042316: "another shadow copy is being made right now",
-	0x80042317: "the volume already has as many shadow copies as Windows keeps",
-	0x80042318: "the writers' infrastructure does not work (the services COM+ Event System and Volume Shadow Copy must be able to run)",
-	0x80042319: "a writer did not answer",
-	0x8004231F: "not enough free space on a volume for its shadow copy storage",
-	0x80042320: "no shadow copies could be imported",
-	0x80042325: "a shadow copy could not be reverted",
-	0x80042327: "Windows must be restarted before a shadow copy can be made",
-	0x800423F0: "the shadow copy set holds only a part of what the writer needs",
-	0x800423F1: "the writer ran out of memory or another resource",
-	0x800423F2: "the writer did not finish between freeze and thaw in time",
-	0x800423F3: "the writer failed for now and may do better at another try",
-	0x800423F4: "the writer failed for good (see the Application event log)",
-}
-
 func hrFailed(hr uint32) bool { return hr&0x80000000 != 0 }
-
-func hrError(what string, hr uint32) error {
-	if w := vssErrors[hr]; w != "" {
-		return fmt.Errorf("%s: %s (0x%08X)", what, w, hr)
-	}
-	return fmt.Errorf("%s: Windows answered 0x%08X", what, hr)
-}
 
 // comCall calls function n of the COM object obj. The object's first word
 // points to its table of functions.
+//
+// A variable whose address goes into a call as a number has to lie on the
+// heap: a goroutine's stack moves when it grows, the number does not follow,
+// and Windows would write its answer to where the variable was. The directive
+// sees to it for every address taken in the call itself; one that is put into
+// a list of arguments before the call comes from onHeap.
+//
+//go:uintptrescapes
 func comCall(obj unsafe.Pointer, n int, args ...uintptr) uint32 {
 	vt := *(*unsafe.Pointer)(obj)
 	fn := *(*uintptr)(unsafe.Add(vt, uintptr(n)*unsafe.Sizeof(uintptr(0))))
@@ -168,6 +156,8 @@ func comCall(obj unsafe.Pointer, n int, args ...uintptr) uint32 {
 
 // guidArg is a GUID passed by value: by the address of a copy where a
 // machine word has 64 bits, as four words on the stack where it has 32.
+//
+// g lies on the heap (onHeap, or a field of the session).
 func guidArg(g *syscall.GUID) []uintptr {
 	if unsafe.Sizeof(uintptr(0)) == 8 {
 		return []uintptr{uintptr(unsafe.Pointer(g))}
@@ -175,6 +165,12 @@ func guidArg(g *syscall.GUID) []uintptr {
 	w := (*[4]uint32)(unsafe.Pointer(g))
 	return []uintptr{uintptr(w[0]), uintptr(w[1]), uintptr(w[2]), uintptr(w[3])}
 }
+
+// onHeap is a new T on the heap: what a function that is not inlined hands
+// back does not lie on the stack of its caller.
+//
+//go:noinline
+func onHeap[T any]() *T { return new(T) }
 
 func guidString(g syscall.GUID) string {
 	return fmt.Sprintf("{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", g.Data1, g.Data2, g.Data3,
@@ -223,6 +219,15 @@ type vssSnapshotProp struct {
 	_                         [12]byte
 }
 
+// vssTime reads a VSS_TIMESTAMP: like a FILETIME, 100 ns steps since 1601 in UTC.
+func vssTime(t int64) time.Time {
+	if t <= 0 {
+		return time.Time{}
+	}
+	ft := syscall.Filetime{LowDateTime: uint32(t), HighDateTime: uint32(t >> 32)}
+	return time.Unix(0, ft.Nanoseconds())
+}
+
 // isWow64: this is a 32-bit program on a 64-bit Windows. The shadow copy
 // service takes a requester only from a program of Windows' own kind.
 func isWow64() bool {
@@ -239,25 +244,41 @@ func isWow64() bool {
 }
 
 // hyperVWriter is the class of "Microsoft Hyper-V VSS Writer":
-// {66841CD4-6DED-4F4B-8F17-FD23F8DDC3DE}.
+// {66841CD4-6DED-4F4B-8F17-FD23F8DDC3DE}. It is left out of every session: on
+// a machine that is a Hyper-V host it would make every running VM take a
+// snapshot inside itself for each copy of the host's own disks. Those VMs are
+// not what this copy is about (they are read through the host service).
 var hyperVWriter = syscall.GUID{Data1: 0x66841CD4, Data2: 0x6DED, Data3: 0x4F4B, Data4: [8]byte{0x8F, 0x17, 0xFD, 0x23, 0xF8, 0xDD, 0xC3, 0xDE}}
+
+// deletingWriter is the class of optimizationWriter:
+// {4DC3BDD4-AB48-4D07-ADB0-3BEE2926FD7F}. It is left out of every session too:
+// what it deletes inside a shadow copy would be missing on the new VM
+// (fnts.go).
+var deletingWriter = syscall.GUID{Data1: 0x4DC3BDD4, Data2: 0xAB48, Data3: 0x4D07, Data4: [8]byte{0xAD, 0xB0, 0x3B, 0xEE, 0x29, 0x26, 0xFD, 0x7F}}
 
 // vssCOM is one session (vssSession).
 type vssCOM struct {
-	calls   chan func()
-	done    chan struct{}  // closed when the session's thread has let everything go
+	shadowThread
 	bc      unsafe.Pointer // IVssBackupComponents
 	writers bool
-	setID   syscall.GUID
-	started bool // a set was started
-	made    bool // DoSnapshotSet succeeded
-	ended   bool // the writers were told the copy is over (End)
-	deleted bool
-	closed  bool
+	without []syscall.GUID // the classes of the writers left out
+	// readOnly: shadow copies that nobody writes into are asked for (readOnlySet).
+	readOnly bool
+	setID    syscall.GUID
+	started  bool // a set was started
+	made     bool // DoSnapshotSet succeeded
+	ended    bool // the writers were told the copy is over (End)
+	deleted  bool
 }
 
 // openVSS opens a backup session with the shadow copy service.
-func openVSS(writers bool) (vssSession, error) {
+func openVSS(writers bool) (vssSession, error) { return openSession(writers, false) }
+
+// openReadOnlyVSS: a session that asks for shadow copies that nobody writes
+// into (readOnlySet).
+func openReadOnlyVSS(writers bool) (vssSession, error) { return openSession(writers, true) }
+
+func openSession(writers, readOnly bool) (vssSession, error) {
 	// Only these two are "never possible" (errNoSession: no wait, no second
 	// try). Whatever Windows answers once a session is being opened (COM,
 	// InitializeForBackup, the context, the backup state) may be a matter of
@@ -273,10 +294,13 @@ func openVSS(writers bool) (vssSession, error) {
 			return nil, &errNoSession{fmt.Errorf("this Windows does not offer what a shadow copy set needs (%v)", err)}
 		}
 	}
-	v := &vssCOM{calls: make(chan func()), done: make(chan struct{}), writers: writers}
+	if err := shadowAnswers(); err != nil {
+		return nil, err
+	}
+	v := &vssCOM{shadowThread: newShadowThread(), writers: writers, readOnly: readOnly, without: []syscall.GUID{hyperVWriter, deletingWriter}}
 	ready := make(chan error, 1)
 	go v.run(ready)
-	if err := <-ready; err != nil {
+	if err := v.opened(ready, shadowCallMost); err != nil {
 		return nil, err
 	}
 	return v, nil
@@ -301,29 +325,43 @@ func (v *vssCOM) run(ready chan<- error) {
 		ready <- hrError("COM security could not be set for this program", uint32(hr))
 		return
 	}
-	hr, _, _ = procCreateVssBackupComponents.Call(uintptr(unsafe.Pointer(&v.bc)))
-	if hrFailed(uint32(hr)) || v.bc == nil {
-		ready <- hrError("the shadow copy service did not hand out its backup interface", uint32(hr))
-		return
-	}
-	defer comCall(v.bc, vtRelease)
+	defer v.release()
 	err := v.begin()
 	ready <- err
 	if err != nil {
 		return
 	}
-	for f := range v.calls {
-		f()
+	v.serve()
+	// A set that was begun and never made is given up (the writers are let
+	// go); one that was made and not deleted goes with the interface: it lives
+	// only as long as the session.
+	if v.started && !v.made {
+		comCall(v.bc, vssAbortBackup)
+	}
+}
+
+// release lets the interface go, if there is one.
+func (v *vssCOM) release() {
+	if v.bc != nil {
+		comCall(v.bc, vtRelease)
+		v.bc = nil
 	}
 }
 
 func (v *vssCOM) begin() error {
+	hr, _, _ := procCreateVssBackupComponents.Call(uintptr(unsafe.Pointer(&v.bc)))
+	if hrFailed(uint32(hr)) || v.bc == nil {
+		return hrError("the shadow copy service did not hand out its backup interface", uint32(hr))
+	}
 	if hr := comCall(v.bc, vssInitializeForBackup, 0); hrFailed(hr) {
 		return hrError("the shadow copy service did not start a backup session", hr)
 	}
 	ctx := uintptr(vssCtxBackup)
 	if !v.writers {
 		ctx = vssCtxFileShareBackup
+	}
+	if v.readOnly {
+		ctx |= vssNoAutoRecovery
 	}
 	if hr := comCall(v.bc, vssSetContext, ctx); hrFailed(hr) {
 		return hrError("the kind of shadow copy was not accepted", hr)
@@ -345,26 +383,17 @@ func (v *vssCOM) begin() error {
 		return hrError("the kind of backup was not accepted", hr)
 	}
 	if v.writers {
-		// The writer of Hyper-V is left out: on a machine that is a Hyper-V
-		// host it would make every running VM take a snapshot inside itself
-		// for each copy of the host's own disks. Those VMs are not what
-		// this copy is about (they are read through the host service).
-		hyperv := hyperVWriter
-		if hr := comCall(v.bc, vssDisableWriterClasses, uintptr(unsafe.Pointer(&hyperv)), 1); hrFailed(hr) {
-			return hrError("the Hyper-V writer could not be left out of the session", hr)
+		if hr := comCall(v.bc, vssDisableWriterClasses, uintptr(unsafe.Pointer(&v.without[0])), uintptr(len(v.without))); hrFailed(hr) {
+			return hrError("the writers that must have no part in a copy could not be left out of the session", hr)
 		}
 	}
 	return nil
 }
 
-// do carries f out on the session's thread.
-func (v *vssCOM) do(f func() error) error {
-	if v.closed {
-		return errors.New("the shadow copy session is closed")
-	}
-	ch := make(chan error, 1)
-	v.calls <- func() { ch <- f() }
-	return <-ch
+// do carries f out on the session's thread (onThread).
+func (v *vssCOM) do(most time.Duration, f func() error) error {
+	_, err := onThread(&v.shadowThread, most, func() (struct{}, error) { return struct{}{}, f() })
+	return err
 }
 
 // await waits for an IVssAsync to end and releases it.
@@ -400,18 +429,209 @@ func await(what string, async unsafe.Pointer, limit time.Duration) error {
 	}
 }
 
-func (v *vssCOM) GatherWriters() error {
-	return v.do(func() error {
-		var async unsafe.Pointer
-		if hr := comCall(v.bc, vssGatherWriterMetadata, uintptr(unsafe.Pointer(&async))); hrFailed(hr) {
-			return hrError("asking the writers to identify themselves", hr)
+func (v *vssCOM) GatherWriters() ([]string, error) {
+	return onThread(&v.shadowThread, 2*vssGatherLimit+shadowCallMost, func() ([]string, error) {
+		if err := v.gather(); err != nil {
+			return nil, err
 		}
-		return await("the writers identifying themselves", async, vssGatherLimit)
+		names, classes := v.toLeaveOut()
+		if len(names) == 0 {
+			return nil, nil
+		}
+		// Which writers stay out is said before the first of them is asked:
+		// once more from the beginning. So far they only said who they are.
+		comCall(v.bc, vssFreeWriterMetadata)
+		v.release()
+		v.without = append(v.without, classes...)
+		if err := v.begin(); err != nil {
+			return nil, err
+		}
+		if err := v.gather(); err != nil {
+			return nil, err
+		}
+		if still, _ := v.toLeaveOut(); len(still) > 0 {
+			return nil, nil
+		}
+		return names, nil
 	})
 }
 
+// gather: on the session's thread.
+func (v *vssCOM) gather() error {
+	var async unsafe.Pointer
+	if hr := comCall(v.bc, vssGatherWriterMetadata, uintptr(unsafe.Pointer(&async))); hrFailed(hr) {
+		return hrError("asking the writers to identify themselves", hr)
+	}
+	return await("the writers identifying themselves", async, vssGatherLimit)
+}
+
+// toLeaveOut: which of the gathered writers are to be left out (leaveOut),
+// and their classes. One that cannot be read is said by Recovering.
+func (v *vssCOM) toLeaveOut() (names []string, classes []syscall.GUID) {
+	var n uint32
+	if hr := comCall(v.bc, vssGetWriterMetadataCount, uintptr(unsafe.Pointer(&n))); hrFailed(hr) {
+		return nil, nil
+	}
+	for i := uint32(0); i < n && i < 1024; i++ {
+		var inst syscall.GUID
+		var meta unsafe.Pointer // IVssExamineWriterMetadata
+		if hr := comCall(v.bc, vssGetWriterMetadata, uintptr(i), uintptr(unsafe.Pointer(&inst)), uintptr(unsafe.Pointer(&meta))); hrFailed(hr) || meta == nil {
+			continue
+		}
+		name, class, hr := writerIdentity(meta)
+		comCall(meta, vtRelease)
+		if hrFailed(hr) || !leaveOut(name, guidString(class)) {
+			continue
+		}
+		names = append(names, name)
+		known := false // Oracle has a writer for each database, all of one class
+		for _, c := range classes {
+			known = known || c == class
+		}
+		if !known {
+			classes = append(classes, class)
+		}
+	}
+	return names, classes
+}
+
+// writerIdentity: a writer's name (its class, when it has none) and class.
+func writerIdentity(meta unsafe.Pointer) (name string, class syscall.GUID, hr uint32) {
+	var inst syscall.GUID
+	var words unsafe.Pointer // BSTR
+	var usage, source int32
+	if hr = comCall(meta, wmGetIdentity, uintptr(unsafe.Pointer(&inst)), uintptr(unsafe.Pointer(&class)), uintptr(unsafe.Pointer(&words)),
+		uintptr(unsafe.Pointer(&usage)), uintptr(unsafe.Pointer(&source))); hrFailed(hr) {
+		return "", class, hr
+	}
+	if name = takeBSTR(words); name == "" {
+		name = guidString(class)
+	}
+	return name, class, hr
+}
+
+// Recovering reads the writers' descriptions that GatherWriters left with the
+// session: of each component that is recovered inside the shadow copy, the
+// files. A writer that cannot be read does not keep the others from it.
+func (v *vssCOM) Recovering() ([]recovering, error) {
+	return onThread(&v.shadowThread, shadowCallMost, func() (out []recovering, first error) {
+		var n uint32
+		if hr := comCall(v.bc, vssGetWriterMetadataCount, uintptr(unsafe.Pointer(&n))); hrFailed(hr) {
+			return nil, hrError("counting the writers", hr)
+		}
+		for i := uint32(0); i < n && i < 1024; i++ {
+			var inst syscall.GUID
+			var meta unsafe.Pointer // IVssExamineWriterMetadata
+			hr := comCall(v.bc, vssGetWriterMetadata, uintptr(i), uintptr(unsafe.Pointer(&inst)), uintptr(unsafe.Pointer(&meta)))
+			if hrFailed(hr) || meta == nil {
+				if first == nil {
+					first = hrError(fmt.Sprintf("reading writer %d", i+1), hr)
+				}
+				continue
+			}
+			r, err := recoveringOf(meta)
+			comCall(meta, vtRelease)
+			if err != nil && first == nil {
+				first = err
+			}
+			if len(r.Files) > 0 {
+				r.Instance = guidString(inst)
+				out = append(out, r)
+			}
+		}
+		return out, first
+	})
+}
+
+// vssComponentInfo is VSS_COMPONENTINFO (vsbackup.h); its four flags are of one
+// byte each.
+type vssComponentInfo struct {
+	Type                                                     int32
+	LogicalPath, Name, Caption, Icon                         unsafe.Pointer
+	IconLen                                                  uint32
+	Restore, NotifyComplete, Selectable, SelectableToRestore uint8
+	Flags                                                    uint32
+	Files, Databases, Logs, Dependencies                     uint32
+}
+
+// recoveringOf reads one writer's description.
+func recoveringOf(meta unsafe.Pointer) (r recovering, err error) {
+	var hr uint32
+	if r.Writer, _, hr = writerIdentity(meta); hrFailed(hr) {
+		return r, hrError("reading a writer's name", hr)
+	}
+	var include, exclude, components uint32
+	if hr := comCall(meta, wmGetFileCounts, uintptr(unsafe.Pointer(&include)), uintptr(unsafe.Pointer(&exclude)), uintptr(unsafe.Pointer(&components))); hrFailed(hr) {
+		return r, hrError("counting the components of "+r.Writer, hr)
+	}
+	for i := uint32(0); i < components; i++ {
+		var c unsafe.Pointer // IVssWMComponent
+		if hr := comCall(meta, wmGetComponent, uintptr(i), uintptr(unsafe.Pointer(&c))); hrFailed(hr) || c == nil {
+			return r, hrError(fmt.Sprintf("reading component %d of %s", i+1, r.Writer), hr)
+		}
+		files, err := recoveringFiles(c)
+		comCall(c, vtRelease)
+		r.Files = append(r.Files, files...)
+		if err != nil {
+			return r, fmt.Errorf("component %d of %s: %w", i+1, r.Writer, err)
+		}
+	}
+	return r, nil
+}
+
+// recoveringFiles: the files of one component, none when it is not recovered
+// inside the shadow copy.
+func recoveringFiles(c unsafe.Pointer) (out []writerFile, err error) {
+	var info *vssComponentInfo
+	if hr := comCall(c, wmGetComponentInfo, uintptr(unsafe.Pointer(&info))); hrFailed(hr) || info == nil {
+		return nil, hrError("reading what it is", hr)
+	}
+	flags := info.Flags
+	kinds := []struct {
+		fn int
+		n  uint32
+	}{{wmGetFile, info.Files}, {wmGetDatabaseFile, info.Databases}, {wmGetDatabaseLogFile, info.Logs}}
+	comCall(c, wmFreeComponentInfo, uintptr(unsafe.Pointer(info)))
+	if !recoversInside(flags) {
+		return nil, nil
+	}
+	for _, k := range kinds {
+		for i := uint32(0); i < k.n; i++ {
+			var d unsafe.Pointer // IVssWMFiledesc
+			if hr := comCall(c, k.fn, uintptr(i), uintptr(unsafe.Pointer(&d))); hrFailed(hr) || d == nil {
+				return out, hrError("reading its files", hr)
+			}
+			var path, spec unsafe.Pointer // BSTR
+			var deep uint8
+			hr := comCall(d, wmGetPath, uintptr(unsafe.Pointer(&path)))
+			if !hrFailed(hr) {
+				hr = comCall(d, wmGetFilespec, uintptr(unsafe.Pointer(&spec)))
+			}
+			if !hrFailed(hr) {
+				hr = comCall(d, wmGetRecursive, uintptr(unsafe.Pointer(&deep)))
+			}
+			comCall(d, vtRelease)
+			f := writerFile{Path: takeBSTR(path), Spec: takeBSTR(spec), Deep: deep != 0}
+			if hrFailed(hr) {
+				return out, hrError("reading where its files are", hr)
+			}
+			out = append(out, f)
+		}
+	}
+	return out, nil
+}
+
+// takeBSTR is a string Windows handed out, which is given back.
+func takeBSTR(p unsafe.Pointer) string {
+	s := wideString(p)
+	if p != nil {
+		procSysFreeString.Call(uintptr(p))
+	}
+	return s
+}
+
 func (v *vssCOM) Start() error {
-	return v.do(func() error {
+	return v.do(shadowCallMost, func() error {
 		if hr := comCall(v.bc, vssStartSnapshotSet, uintptr(unsafe.Pointer(&v.setID))); hrFailed(hr) {
 			return hrError("starting a shadow copy set", hr)
 		}
@@ -420,33 +640,35 @@ func (v *vssCOM) Start() error {
 	})
 }
 
-func (v *vssCOM) Add(volume string) (string, error) {
-	var id syscall.GUID
-	err := v.do(func() error {
+func (v *vssCOM) Add(volume, provider string) (string, error) {
+	return onThread(&v.shadowThread, shadowCallMost, func() (string, error) {
 		name, err := syscall.UTF16PtrFromString(volume)
 		if err != nil {
-			return err
+			return "", err
 		}
-		var provider syscall.GUID // none named: Windows chooses
+		prov, ok := onHeap[syscall.GUID](), true // all zeros: none named
+		if provider != "" {
+			if *prov, ok = parseGUID(provider); !ok {
+				return "", fmt.Errorf("%q is not the id of a shadow copy provider", provider)
+			}
+		}
+		id := onHeap[syscall.GUID]()
 		args := []uintptr{uintptr(unsafe.Pointer(name))}
-		args = append(args, guidArg(&provider)...)
-		args = append(args, uintptr(unsafe.Pointer(&id)))
+		args = append(args, guidArg(prov)...)
+		args = append(args, uintptr(unsafe.Pointer(id)))
 		hr := comCall(v.bc, vssAddToSnapshotSet, args...)
 		runtime.KeepAlive(name)
-		runtime.KeepAlive(&provider)
+		runtime.KeepAlive(prov)
+		runtime.KeepAlive(id)
 		if hrFailed(hr) {
-			return hrError("adding the volume to the set", hr)
+			return "", hrError("adding the volume to the set", hr)
 		}
-		return nil
+		return guidString(*id), nil
 	})
-	if err != nil {
-		return "", err
-	}
-	return guidString(id), nil
 }
 
 func (v *vssCOM) Prepare() error {
-	return v.do(func() error {
+	return v.do(vssPrepareLimit+shadowCallMost, func() error {
 		var async unsafe.Pointer
 		if hr := comCall(v.bc, vssPrepareForBackup, uintptr(unsafe.Pointer(&async))); hrFailed(hr) {
 			return hrError("asking the writers to prepare", hr)
@@ -456,13 +678,7 @@ func (v *vssCOM) Prepare() error {
 }
 
 func (v *vssCOM) WriterStatus() ([]VSSWriter, error) {
-	var out []VSSWriter
-	err := v.do(func() error {
-		var err error
-		out, err = v.status(vssGatherLimit)
-		return err
-	})
-	return out, err
+	return onThread(&v.shadowThread, vssGatherLimit+shadowCallMost, func() ([]VSSWriter, error) { return v.status(vssGatherLimit) })
 }
 
 // status: GatherWriterStatus, waited for at most limit, each writer's
@@ -492,10 +708,7 @@ func (v *vssCOM) status(limit time.Duration) ([]VSSWriter, error) {
 			if hrFailed(hr) {
 				return hrError(fmt.Sprintf("reading the state of writer %d", i+1), hr)
 			}
-			w := VSSWriter{Name: wideString(name), Instance: guidString(inst), State: int(state)}
-			if name != nil {
-				procSysFreeString.Call(uintptr(name))
-			}
+			w := VSSWriter{Name: takeBSTR(name), Instance: guidString(inst), State: int(state)}
 			if w.Name == "" {
 				w.Name = guidString(writer)
 			}
@@ -519,48 +732,46 @@ func (v *vssCOM) status(limit time.Duration) ([]VSSWriter, error) {
 // GetWriterMetadata gives each one's instance id. Bounded by vssFreshLimit;
 // the interface is released at the end.
 func (v *vssCOM) WritersNow() ([]string, error) {
-	var ids []string
-	err := v.do(func() error {
+	return onThread(&v.shadowThread, vssFreshLimit+shadowCallMost, func() (ids []string, err error) {
 		var bc unsafe.Pointer
 		hr, _, _ := procCreateVssBackupComponents.Call(uintptr(unsafe.Pointer(&bc)))
 		if hrFailed(uint32(hr)) || bc == nil {
-			return hrError("a second session to ask the writers", uint32(hr))
+			return nil, hrError("a second session to ask the writers", uint32(hr))
 		}
 		defer comCall(bc, vtRelease)
 		if hr := comCall(bc, vssInitializeForBackup, 0); hrFailed(hr) {
-			return hrError("a second session to ask the writers", hr)
+			return nil, hrError("a second session to ask the writers", hr)
 		}
 		comCall(bc, vssSetBackupState, 0, 0, vssBackupTypeCopy, 0)
 		var async unsafe.Pointer
 		if hr := comCall(bc, vssGatherWriterMetadata, uintptr(unsafe.Pointer(&async))); hrFailed(hr) {
-			return hrError("asking the writers to identify themselves again", hr)
+			return nil, hrError("asking the writers to identify themselves again", hr)
 		}
 		if err := await("the writers identifying themselves again", async, vssFreshLimit); err != nil {
-			return err
+			return nil, err
 		}
 		defer comCall(bc, vssFreeWriterMetadata)
 		var n uint32
 		if hr := comCall(bc, vssGetWriterMetadataCount, uintptr(unsafe.Pointer(&n))); hrFailed(hr) {
-			return hrError("counting the writers", hr)
+			return nil, hrError("counting the writers", hr)
 		}
 		for i := uint32(0); i < n && i < 1024; i++ {
 			var inst syscall.GUID
 			var meta unsafe.Pointer // IVssExamineWriterMetadata: not read
 			if hr := comCall(bc, vssGetWriterMetadata, uintptr(i), uintptr(unsafe.Pointer(&inst)), uintptr(unsafe.Pointer(&meta))); hrFailed(hr) {
-				return hrError(fmt.Sprintf("reading writer %d", i+1), hr)
+				return nil, hrError(fmt.Sprintf("reading writer %d", i+1), hr)
 			}
 			if meta != nil {
 				comCall(meta, vtRelease)
 			}
 			ids = append(ids, guidString(inst))
 		}
-		return nil
+		return ids, nil
 	})
-	return ids, err
 }
 
 func (v *vssCOM) Do() error {
-	return v.do(func() error {
+	return v.do(vssDoLimit+shadowCallMost, func() error {
 		var async unsafe.Pointer
 		if hr := comCall(v.bc, vssDoSnapshotSet, uintptr(unsafe.Pointer(&async))); hrFailed(hr) {
 			return hrError("making the shadow copy set", hr)
@@ -573,28 +784,26 @@ func (v *vssCOM) Do() error {
 	})
 }
 
-func (v *vssCOM) Device(id string) (string, error) {
-	dev := ""
-	err := v.do(func() error {
-		g, ok := parseGUID(id)
-		if !ok {
-			return fmt.Errorf("%q is not the id of a shadow copy", id)
+func (v *vssCOM) Device(id string) (shadowProps, error) {
+	return onThread(&v.shadowThread, shadowCallMost, func() (m shadowProps, err error) {
+		g, ok := onHeap[syscall.GUID](), false
+		if *g, ok = parseGUID(id); !ok {
+			return m, fmt.Errorf("%q is not the id of a shadow copy", id)
 		}
 		var prop vssSnapshotProp
-		args := append(guidArg(&g), uintptr(unsafe.Pointer(&prop)))
+		args := append(guidArg(g), uintptr(unsafe.Pointer(&prop)))
 		hr := comCall(v.bc, vssGetSnapshotProperties, args...)
-		runtime.KeepAlive(&g)
+		runtime.KeepAlive(g)
 		if hrFailed(hr) {
-			return hrError("reading the shadow copy's properties", hr)
+			return m, hrError("reading the shadow copy's properties", hr)
 		}
-		dev = wideString(prop.DeviceObject)
+		m = shadowProps{dev: wideString(prop.DeviceObject), provider: guidString(prop.ProviderID), readOnly: prop.SnapshotAttributes&vssNoAutoRecovery != 0, at: vssTime(prop.CreationTimestamp)}
 		procVssFreeSnapshotProperties.Call(uintptr(unsafe.Pointer(&prop)))
-		if !shadowDevice.MatchString(dev) {
-			return fmt.Errorf("Windows named %q as the shadow copy's device, which is not one", clip(dev, 120))
+		if !shadowDevice.MatchString(m.dev) {
+			return m, fmt.Errorf("Windows named %q as the shadow copy's device, which is not one (made by the provider %s)", clip(m.dev, 120), m.provider)
 		}
-		return nil
+		return m, nil
 	})
-	return dev, err
 }
 
 // End tells the writers that the copy is over and that it was no backup of
@@ -608,55 +817,42 @@ func (v *vssCOM) Device(id string) (string, error) {
 // of the backup" after an abort is not known (the lab will see); it is
 // asked in any case, and its failure is only said.
 func (v *vssCOM) End() ([]VSSWriter, error) {
-	var ws []VSSWriter
-	err := v.do(func() error {
+	return onThread(&v.shadowThread, vssEndLimit+shadowCallMost, func() ([]VSSWriter, error) {
 		if !v.writers || !v.made || v.ended {
-			return nil
+			return nil, nil
 		}
 		v.ended = true
 		if hr := comCall(v.bc, vssAbortBackup); hrFailed(hr) {
-			return hrError("telling the writers that the copy is over", hr)
+			return nil, hrError("telling the writers that the copy is over", hr)
 		}
-		var err error
-		if ws, err = v.status(vssEndLimit); err != nil {
-			return fmt.Errorf("asking the writers their state at the end: %v", err)
+		ws, err := v.status(vssEndLimit)
+		if err != nil {
+			return ws, fmt.Errorf("asking the writers their state at the end: %v", err)
 		}
-		return nil
+		return ws, nil
 	})
-	return ws, err
 }
 
 func (v *vssCOM) Delete() error {
-	return v.do(func() error {
+	return v.do(shadowWorkMost, func() error {
 		if !v.made || v.deleted {
 			return nil
 		}
-		var deleted int32
-		var notDeleted syscall.GUID
-		args := append(guidArg(&v.setID), vssObjectSnapshotSet, 1, uintptr(unsafe.Pointer(&deleted)), uintptr(unsafe.Pointer(&notDeleted)))
+		deleted, notDeleted := onHeap[int32](), onHeap[syscall.GUID]()
+		args := append(guidArg(&v.setID), vssObjectSnapshotSet, 1, uintptr(unsafe.Pointer(deleted)), uintptr(unsafe.Pointer(notDeleted)))
 		hr := comCall(v.bc, vssDeleteSnapshots, args...)
+		runtime.KeepAlive(deleted)
+		runtime.KeepAlive(notDeleted)
 		if hrFailed(hr) && hr != hrVSSObjectMissing {
 			return hrError("deleting the shadow copy set", hr)
 		}
 		v.deleted = true
+		if hr == hrVSSObjectMissing {
+			return errShadowsGone
+		}
 		return nil
 	})
 }
 
-// Close ends the session. A set that was started and never made is given
-// up (the writers are let go); one that was made and not deleted goes when
-// the interface is released: it lives only as long as the session.
-func (v *vssCOM) Close() {
-	if v.closed {
-		return
-	}
-	v.do(func() error {
-		if v.started && !v.made {
-			comCall(v.bc, vssAbortBackup)
-		}
-		return nil
-	})
-	v.closed = true
-	close(v.calls)
-	<-v.done
-}
+// Close ends the session (run says what becomes of a set).
+func (v *vssCOM) Close() { v.close(shadowWorkMost) }

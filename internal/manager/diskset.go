@@ -18,6 +18,9 @@ package manager
 // and says the same, so the machine cannot be cut over from it.
 
 import (
+	"strings"
+	"time"
+
 	"hcimig/internal/inventory"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
@@ -33,6 +36,138 @@ import (
 // is held to as well, place by place (transfer.CheckDiskSet).
 func diskNamesHold(src *Node) bool {
 	return src != nil && src.Machine != nil && (src.Machine.Platform == "vmware" || src.Machine.Platform == "hyperv")
+}
+
+// diskPlaces: what stays with each of a migration's disks when a restart of its
+// source gives them other names, by their names now (Job.DiskPlaces); "" for one
+// of which that is not known: they are all read by name then. left: the same of
+// the others of all, so that none of them is read under the name of one of these.
+// A RAID set that becomes a plain disk is followed by its own id (PlainIDs).
+func diskPlaces(disks, all []inventory.Disk) (ours, left map[string]string) {
+	ours, left = map[string]string{}, map[string]string{}
+	known := false
+	for _, d := range disks {
+		if d.Plain == nil {
+			ours[d.Name] = d.Place
+			known = known || d.Place != ""
+		}
+	}
+	if !known {
+		return nil, nil
+	}
+	for _, d := range all {
+		if _, is := ours[d.Name]; !is && d.Plain == nil && d.Place != "" {
+			left[d.Name] = d.Place
+		}
+	}
+	return ours, left
+}
+
+// placesKept gives a migration that was set up with an earlier release, whose
+// agent did not say what stays with each disk, that of now: from here on its
+// disks are followed. When the machine has been running since before the
+// migration was set up (up: for how long; 0: not known), the names mean the
+// disks that they meant then. Otherwise nobody can say so, and the record asks
+// a person to look. Not when the earlier copies read other names or sizes: the
+// next copy says that (transfer.CheckDiskSet). m.mu held.
+func (m *Manager) placesKept(n *Node, up time.Duration) {
+	j := m.jobOfSource(n.ID)
+	if j == nil || j.DiskPlaces != nil || n.Machine == nil || j.State == "cutover" {
+		return
+	}
+	mc, all := jobMachine(j, n.Machine), n.Machine.Disks
+	if j.Plain && n.Machine.Plain != nil {
+		all = n.Machine.Plain.Disks
+	}
+	var ours []inventory.Disk
+	size := map[string]int64{}
+	for _, d := range mc.Disks {
+		if len(j.Disks) == 0 || contains(j.Disks, d.Name) {
+			ours = append(ours, d)
+			size[d.Name] = d.Size
+		}
+	}
+	for _, d := range j.SrcDisks {
+		if size[d.Name] < d.Size || d.Size <= 0 {
+			return
+		}
+	}
+	places, left := diskPlaces(ours, all)
+	if places == nil || len(all) < 2 {
+		return
+	}
+	j.DiskPlaces, j.LeftPlaces = places, left
+	list := func(l []inventory.Disk, which map[string]string) string {
+		var s []string
+		for _, d := range l {
+			if _, is := which[d.Name]; is {
+				s = append(s, d.Name+" ("+transfer.Human(d.Size)+")")
+			}
+		}
+		return strings.Join(s, ", ")
+	}
+	f := trace.F{"disk_places": places, "left_places": left, "up_s": int64(up / time.Second)}
+	if up > 0 && m.now().Add(-up).Before(j.Created) {
+		j.logStep(trace.Info, "source.disk-names", trace.PhOK, "this migration was set up with an earlier release of hcimig. From now on its disks are followed when a restart of the source gives them other names", f)
+		return
+	}
+	msg := "this migration was set up with an earlier release of hcimig, and its source was started again since, or may have been: a restart can give a disk's name to another disk, and nothing says whether that happened. The next copy reads " + list(ours, places)
+	if len(left) > 0 {
+		msg += "; not copied: " + list(all, left)
+	}
+	j.logStep(trace.Warn, "source.disk-names", "", msg+". Look on the source whether these are the disks you chose. When they are not, remove this migration and set it up again. From now on they are followed when a restart gives them other names", f)
+}
+
+// disksAsNamed is the machine with the names that its disks had when the
+// migration was set up, where a restart gave them to others since
+// (Job.DiskPlaces): its record pairs them with sizes. A disk that is not the
+// migration's and has one of these names now gets the one that this left free.
+// mc is not changed.
+func disksAsNamed(mc *inventory.Machine, places map[string]string) *inventory.Machine {
+	now := inventory.NamesNow(places, mc.Disks)
+	if now == nil {
+		return mc
+	}
+	then := map[string]string{}
+	for was, is := range now {
+		then[is] = was
+	}
+	name := func(n string) string {
+		if was, ours := then[n]; ours {
+			return was
+		}
+		for now[n] != "" {
+			n = now[n]
+		}
+		return n
+	}
+	named := func(disks []inventory.Disk) []inventory.Disk {
+		disks = append([]inventory.Disk(nil), disks...)
+		for i, d := range disks {
+			if d.Plain == nil {
+				disks[i].Name = name(d.Name)
+			}
+		}
+		return disks
+	}
+	c := *mc
+	c.Disks = named(mc.Disks)
+	c.Sets = append([]inventory.DiskSet(nil), mc.Sets...)
+	for i, s := range c.Sets {
+		c.Sets[i].Disks = append([]string(nil), s.Disks...)
+		for k, n := range s.Disks {
+			c.Sets[i].Disks[k] = name(n)
+		}
+	}
+	if mc.Plain != nil {
+		c.Plain = mc.Plain.Clone()
+		c.Plain.Disks = named(c.Plain.Disks)
+		c.Plain.Dropped = append([]string(nil), mc.Plain.Dropped...)
+		for i, n := range c.Plain.Dropped {
+			c.Plain.Dropped[i] = name(n)
+		}
+	}
+	return &c
 }
 
 // diskSetFitsAgain: a job whose copy was refused for its disks is told,

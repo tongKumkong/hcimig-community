@@ -150,3 +150,37 @@ func TestUnitExecForOldSystemd(t *testing.T) {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 }
+
+// The service runs with the flags on how the volumes are read, and how long
+// writes may be paused, that the install was given, and with nothing else of its
+// own: they were dropped until 2026-12-24.
+func TestServiceArgsKeepHowVolumesAreRead(t *testing.T) {
+	const mgr, nf = "https://192.0.2.1:8443#sha256=ab", "/var/lib/hcimig/node.json"
+	base := "agent --manager " + mgr + " --foreground --node-file " + nf
+	for _, c := range []struct {
+		a    agentFlags
+		want string
+	}{
+		{agentFlags{manager: mgr}, base},
+		{agentFlags{manager: mgr, name: "db1"}, base + " --name db1"},
+		{agentFlags{manager: mgr, noSnapshot: true}, base + " --no-snapshot"},
+		{agentFlags{manager: mgr, name: "db1", noShadowSet: true}, base + " --name db1 --no-shadow-set"},
+		{agentFlags{manager: mgr, freezeMax: 240}, base + " --freeze-max 240"},
+		{agentFlags{manager: mgr, freezeMax: freezeMinutes}, base},
+		{agentFlags{manager: mgr, name: "db1", disks: multi{"sda", "Disk 1"}, exclude: multi{"sdc"}}, base + " --name db1 --disk sda --disk Disk 1 --exclude sdc"},
+	} {
+		if got := strings.Join(serviceArgs(&c.a, nf), " "); got != c.want {
+			t.Errorf("got  %s\nwant %s", got, c.want)
+		}
+	}
+}
+
+// What the service does not go by is named when it is installed.
+func TestServiceSaysWhatItDoesNotKeep(t *testing.T) {
+	if l := notKept(&agentFlags{disks: multi{"sda"}, noSnapshot: true, blockKB: blockKBDefault, retries: retriesDefault, freezeMax: 90}); len(l) != 0 {
+		t.Errorf("named although it is kept, or was not given: %v", l)
+	}
+	if got := strings.Join(notKept(&agentFlags{limitMbps: 200, noComp: true, fixOpts: multi{"net=dhcp"}, blockKB: 512, retries: 3}), " "); got != "--limit-mbps --no-compress --fix --block-kb --retries" {
+		t.Errorf("got %s", got)
+	}
+}

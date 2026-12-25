@@ -33,18 +33,31 @@ var apiFeatures = []string{
 	"machines.act",              // POST /api/machines/act
 	"machines.act.operations",   // handover as an operation, GET /api/machines/act/{id}
 	"machines.apply-rules",      // act apply-rules; rule in rows, as a filter and a facet
-	"machines.plan",             // plan in rows, as a filter and a facet; plans in the summary; plan_waiting/plan_missed in a wave's counts
+	"machines.plan",             // plan in rows, as a filter and a facet; plans in the summary; plan_held/plan_waiting/plan_missed in a wave's counts
 	"options.ceilings",          // ceilings in GET /api/options: value, default, max, set
 	"options.source-free",       // source_free_pct / source_free_gib in /api/options; retry_why "space" and failed_step source.space on a job
+	"jobs.source-held",          // retry_why "held" and failed_step source.held on a job; cause.wait.space / cause.wait.held in the words of a cause
+	"jobs.source-gone",          // retry_why "gone" and failed_step source.gone on a job; cause.wait.gone in the words of a cause
+	"jobs.one-moment",           // one_moment on a job, moment on a pass, moment_hold in cutover-check, retry_why "record", failed_step source.moment
+	"jobs.source-silent",        // retry_why "silent" and failed_step source.silent on a job (retry_max absent: not given up); cause.wait.silent in the words of a cause; progress.phase "opening" with progress.opening
+	"jobs.source-moved",         // retry_why "moved" and failed_step source.moved on a job; cause.wait.moved in the words of a cause
+	"jobs.new-vm-address",       // new_vm_back and new_vm_addr on a job, cause vm-new-address, action claim-take
+	"jobs.source-away",          // retry_why "away" and failed_step source.away on a job; cause.wait.away in the words of a cause
+	"jobs.stay-behind",          // stay_behind on a source's machine and on a job, stay_hold in cutover-check, action accept-stay-behind
+	"jobs.host-clock",           // host_clock on a job, failed_step source.clock, cause.held.clock in the words of a cause, action accept-clock (act too)
 	"manager.new-vm-key",        // new_vm_key in GET /api/manager (generation and dates, never the key)
 	"accounts.sessions",         // sessions in GET /api/accounts; POST /api/accounts/{name}/signout
 	"collector.where",           // address and remote in a connection's collector
 	"scp.route-policy-image",    // policies per datastore and images in an SCP route; storage_policy and image saved
 	"machines.no-tools",         // vm.no_tools: the platform's tools image is not in the new VM
 	"act.remove-with-vm",        // POST /api/machines/act remove with arg "with-vm": an operation
+	"nodes.set-back",            // set_back on a node and cause source-set-back; record_lost.stray on a job
+	"nodes.signed-in",           // signed_in on the node of an agent inside a Windows: people, active_at
 	"nodes.forget-stops-reader", // DELETE /api/nodes/{id} stops the reader of a VM read through its platform
+	"enroll.hyperv-hosts",       // hyperv_hosts in GET /api/enroll; hyperv_cluster, and uses and max_uses in hyperv_code, in its answer
 	"destinations.rename",       // POST /api/destinations/{name}/rename
 	"settings.copy-priority",    // action "settings" takes copy_priority (low, normal)
+	"settings.net-shut",         // action "settings" takes net_shut (auto, on, off); net_shut on a job
 	"settings.virtio",           // action "settings" takes virtio (the disk type after the cutover)
 	"scp.deep-check",            // POST /api/destinations/{scp destination}/check {"deep": true} makes and deletes a test VM through SCP
 	"machines.half-made",        // job.half_made_vm; action remove-half-made (arg "" or "gone"); provision is refused while one is on record
@@ -66,6 +79,7 @@ var apiFeatures = []string{
 	"accounts.cookie",           // the account sign-in sets a cookie too
 	"me.abilities",              // /api/me accounts + abilities; /api/auth accounts
 	"act.target-object",         // set-target arg as an object
+	"act.stop",                  // POST /api/machines/act takes stop; cutover_waits and cutover_ordered on a job and a row; took_back, plan_stays and said in the answer to stop
 	"connections.inventory.own", // operators read vms / tree of connections in scope or their own
 	"summary",                   // GET /api/summary
 	"waves",                     // /api/waves

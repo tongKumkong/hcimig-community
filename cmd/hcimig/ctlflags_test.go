@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -85,7 +87,7 @@ func TestCtlCreateSet(t *testing.T) {
 	base := []string{"--manager", srv.URL, "--token-file", tok, "--json"}
 	ctlMain(append(base, "create", "--source", "web01", "--set", "guest_tools=off,fix_names=0", "--set", "drop_dead_shadow_storage=off"))
 	ctlMain(append(base, "create", "--source", "web01"))
-	ctlMain(append(base, "create", "--source", "web01", "--auto-start", "--wave", "w1"))
+	ctlMain(append(base, "create", "--source", "web01", "--auto-start", "--wave", "w1", "--source-cards", "eno1,eno2"))
 	if len(bodies) != 3 {
 		t.Fatalf("create sent %d requests", len(bodies))
 	}
@@ -101,6 +103,9 @@ func TestCtlCreateSet(t *testing.T) {
 	if _, has := bodies[1]["wave"]; has || bodies[1]["auto_start"] != false {
 		t.Errorf("a create without --auto-start and --wave sent: %v, %v", bodies[1]["auto_start"], bodies[1]["wave"])
 	}
+	if _, has := bodies[1]["cards"]; has || fmt.Sprint(bodies[2]["cards"]) != "[eno1 eno2]" {
+		t.Errorf("cards sent: %v without --source-cards, %v with it", bodies[1]["cards"], bodies[2]["cards"])
+	}
 	if bodies[2]["auto_start"] != true || bodies[2]["wave"] != "w1" {
 		t.Errorf("--auto-start --wave w1 sent: %v, %v", bodies[2]["auto_start"], bodies[2]["wave"])
 	}
@@ -109,5 +114,38 @@ func TestCtlCreateSet(t *testing.T) {
 	}
 	if _, err := setFlags([]string{"a=1", "a=2"}); err == nil {
 		t.Error("--set with one key twice was accepted")
+	}
+}
+
+// "enroll hyperv 3" asks for a command that three hosts can use and prints the
+// line for every node of a cluster; without a number it stays the one host's.
+func TestCtlEnrollHyperV(t *testing.T) {
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Method+" "+r.URL.RequestURI())
+		if r.URL.Query().Get("hyperv_hosts") == "3" {
+			w.Write([]byte(`{"hyperv":"GET-AND-RUN","hyperv_cluster":"ON-EVERY-NODE { GET-AND-RUN }","hyperv_code":{"id":"c1","expires":"2026-12-25T09:00:00Z","uses":1,"max_uses":3}}`))
+			return
+		}
+		w.Write([]byte(`{"hyperv":"GET-AND-RUN","hyperv_old":"THE-LONG-ONE","hyperv_code":{"id":"c0","expires":"2026-12-25T09:00:00Z"}}`))
+	}))
+	defer srv.Close()
+	tok := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tok, []byte("t\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := []string{"--manager", srv.URL, "--token-file", tok, "enroll", "hyperv"}
+	three := stdoutOf(t, func() { ctlMain(append(append([]string{}, base...), "3")) })
+	for _, want := range []string{"  GET-AND-RUN\n", "ON-EVERY-NODE { GET-AND-RUN }", "Works for 3 host(s) (1 of them done) until 2026-12-25"} {
+		if !strings.Contains(three, want) {
+			t.Errorf("for three hosts, no %q in:\n%s", want, three)
+		}
+	}
+	one := stdoutOf(t, func() { ctlMain(base) })
+	if !strings.Contains(one, "GET-AND-RUN") || !strings.Contains(one, "THE-LONG-ONE") || strings.Contains(one, "node") || strings.Contains(one, "Works for") {
+		t.Errorf("for one host:\n%s", one)
+	}
+	if got := strings.Join(seen, ", "); got != "GET /api/enroll?hyperv_hosts=3, GET /api/enroll" {
+		t.Errorf("asked: %s", got)
 	}
 }

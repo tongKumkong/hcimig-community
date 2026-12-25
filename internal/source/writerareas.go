@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"hcimig/internal/transfer"
 )
@@ -48,20 +49,20 @@ import (
 //   - the indexes of the folders that hold the stores below, and of System
 //     Volume Information: a database engine makes and removes files there
 //     while it recovers in the shadow copy;
-//   - the databases and logs of the writers known to recover into the
-//     shadow copy, where the registry names them (appStores): Active
-//     Directory (NTDS\Parameters), Certificate Services, the DHCP server;
-//     and, on every volume, the DFS Replication databases in System Volume
-//     Information\DFSR.
+//   - the databases and logs of every writer that says it recovers into the
+//     shadow copy (recovers.go);
+//   - those of the services known to do so, where the registry names them
+//     (appStores): Active Directory (NTDS\Parameters), AD LDS, Certificate
+//     Services, the DHCP server; and, on every volume, the DFS Replication
+//     databases in System Volume Information\DFSR.
 //
 // SQL Server is not among them: its writer does not write into the shadow
-// copy. A writer not named here that does (Exchange, an application's own
-// ESENT database) still leaves blocks the record cannot see: the compare
-// before the cutover then finds them as before and every later copy
-// compares everything, and the record says why (manager, recordMissed).
-// Reading these files again costs a read of them per copy (a large
-// directory database: its size per copy), never a wrong copy: anything that
-// cannot be found or opened is only said, and is left to that compare.
+// copy. Reading these files again costs a read of them per copy (a large
+// directory database: its size per copy). When one of them cannot be found or
+// opened, the whole volume is read at that copy and the next (wholeWhen): since
+// 2026-12-23 a Windows machine's record is trusted without a compare of the
+// whole disk before the cutover, so nothing else would find a block that is
+// missed.
 
 // ntfsRewritten: the NTFS metadata that a write into the shadow copy
 // changes, as paths from the volume's root.
@@ -77,23 +78,29 @@ var ntfsRewritten = []string{
 // (database_<id> folders below it).
 const dfsrDir = `\System Volume Information\DFSR`
 
-// appStore is a place the registry names for a writer's database: a file,
-// or a folder whose files are all taken (not its subfolders).
+// appStore is a place the registry or a writer names for a database: a
+// file, or a folder whose files are all taken.
 type appStore struct {
-	Path string // as the registry has it, environment variables expanded
+	Path string // environment variables expanded
 	Dir  bool
+	Spec string // the files a writer names there: they alone are taken from a folder with many
+	Deep bool   // the folders below it too
 	What string // whose (for the record)
 }
 
-// appStoreValues: the registry values that name the stores, under
+// storeValue is a registry value that names a store, under
 // HKLM\SYSTEM\CurrentControlSet\Services.
-var appStoreValues = []struct {
+type storeValue struct {
 	Key, Value, What string
 	Dir              bool
-}{
-	{`NTDS\Parameters`, "DSA Database file", "Active Directory", false},
-	{`NTDS\Parameters`, "Database log files path", "Active Directory", true},
-	{`NTDS\Parameters`, "DSA Working Directory", "Active Directory", true},
+}
+
+const ntdsParameters = `NTDS\Parameters`
+
+var appStoreValues = []storeValue{
+	{ntdsParameters, "DSA Database file", "Active Directory", false},
+	{ntdsParameters, "Database log files path", "Active Directory", true},
+	{ntdsParameters, "DSA Working Directory", "Active Directory", true},
 	{`CertSvc\Configuration`, "DBDirectory", "Certificate Services", true},
 	{`CertSvc\Configuration`, "DBLogDirectory", "Certificate Services", true},
 	{`DHCPServer\Parameters`, "DatabasePath", "DHCP server", true},
@@ -119,8 +126,7 @@ type rewriteResult struct {
 	Ext   []transfer.Extent // sorted, merged
 	Files int               // files and folder indexes placed
 	Bytes int64
-	// Failed: what could not be placed, with why; left to the compare
-	// before the cutover.
+	// Failed: what could not be placed, with why (unplacedLine).
 	Failed []string
 	// ByRecord: NTFS's own files whose name could not be opened on the
 	// shadow copy and that were placed from their file record instead.
@@ -227,11 +233,10 @@ func rewrittenAreas(open func(rel string) (retrievalPointers, func(), error), wa
 }
 
 // rewriteLine is the record's line for one volume: what is read at every
-// copy because the writers write into the shadow copy, which way NTFS's own
-// files were placed, and what could not be placed ("" when nothing was
-// found and nothing failed).
+// copy because the writers write into the shadow copy, and which way NTFS's
+// own files were placed ("" when nothing was found).
 func rewriteLine(label string, r rewriteResult, what []string) string {
-	if r.Files == 0 && len(r.Failed) == 0 {
+	if r.Files == 0 {
 		return ""
 	}
 	whose := "NTFS metadata"
@@ -241,9 +246,6 @@ func rewriteLine(label string, r rewriteResult, what []string) string {
 	l := label + " " + transfer.Human(r.Bytes) + " in " + strconv.Itoa(r.Files) + " file(s) and folder index(es) (" + whose + ") are read and compared at this copy and the next whatever the record of writes says: the applications' writers write into the shadow copy itself, which that record cannot see"
 	if len(r.ByRecord) > 0 {
 		l += ". " + strings.Join(r.ByRecord, ", ") + ": placed from their file records, as the shadow copy does not let them be opened by name"
-	}
-	if len(r.Failed) > 0 {
-		l += ". Not placed, so left to the compare before the cutover: " + strings.Join(r.Failed, "; ")
 	}
 	return l
 }
@@ -293,18 +295,77 @@ func onVolume(p, letter string) (string, bool) {
 }
 
 // dirLister lists a folder of a shadow copy (a path from the volume's root):
-// its plain files and its subfolders, names only.
-type dirLister func(rel string) (files, dirs []string)
+// its plain files, the last written first, and its subfolders, names only. A
+// folder that is not there is empty. err: what is there is not known, or not all
+// of it.
+type dirLister func(rel string) (files, dirs []string, err error)
 
-// rewrittenPaths: the files of one volume (drive letter letter, "" for none)
-// to read at every copy after a set with the writers, as paths from the
-// volume's root, each once (case ignored), in a fixed order: the NTFS
-// metadata, then the stores the registry names on this volume, then the
-// DFS Replication databases. dirs: the folders that hold them, whose
-// indexes change when a writer makes or removes a file in the shadow copy
+// folderEntry is one entry of a folder, as Windows lists them.
+type folderEntry struct {
+	name    string
+	attrs   uint32
+	written int64
+}
+
+// Two of Windows' marks of a file.
+const (
+	fileAttributeDirectory    = 0x0010
+	fileAttributeReparsePoint = 0x0400
+)
+
+// The errors with which Windows says that a folder is not there, and that a
+// list has ended (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+// ERROR_NO_MORE_FILES).
+const (
+	noFile      = syscall.Errno(2)
+	noPath      = syscall.Errno(3)
+	noMoreFiles = syscall.Errno(18)
+)
+
+// readFolder is a dirLister's answer from a folder's entries: next gives the
+// first, then each one after it (FindFirstFile, FindNextFile). Only what Windows
+// calls the end is the end: until 2026-12-25 any error was, and so was the
+// 65,536th entry. The files of a store in such a folder were then not read again,
+// nothing said so, and as a Windows machine's record is trusted nothing else
+// would have found it.
+func readFolder(next func() (folderEntry, error)) (files, dirs []string, err error) {
+	var plain []folderEntry
+	var failed error
+	for n := 0; ; n++ {
+		e, err := next()
+		if err == noMoreFiles || n == 0 && (err == noFile || err == noPath) {
+			break
+		}
+		if err != nil {
+			failed = fmt.Errorf("the folder cannot be listed to its end: %w", err)
+			break
+		}
+		switch {
+		case e.name == "." || e.name == "..":
+		case e.attrs&fileAttributeReparsePoint != 0:
+		case e.attrs&fileAttributeDirectory != 0:
+			dirs = append(dirs, e.name)
+		default:
+			plain = append(plain, e)
+		}
+	}
+	sort.SliceStable(plain, func(i, j int) bool { return plain[i].written > plain[j].written })
+	for _, e := range plain {
+		files = append(files, e.name)
+	}
+	return files, dirs, failed
+}
+
+// rewrittenPaths: the files of one volume (vol, that people know as label) to
+// read at every copy after a set with the writers, as paths from the volume's
+// root, each once (case ignored): the NTFS metadata, then the stores on this
+// volume, then the DFS Replication databases. dirs: the folders that hold them,
+// whose indexes change when a writer makes or removes a file in the shadow copy
 // (a database engine's temporary and check files), and System Volume
-// Information. what: whose stores were found, for the record.
-func rewrittenPaths(letter string, stores []appStore, list dirLister) (paths, dirs, what []string) {
+// Information. what: whose stores were found, for the record. left: what is not
+// among them because there is too much of it, or because its folder cannot be
+// listed.
+func rewrittenPaths(vol, label string, stores []appStore, list dirLister) (paths, dirs, what, left []string) {
 	seen := map[string]bool{}
 	add := func(p string) {
 		if k := strings.ToLower(p); !seen[k] {
@@ -324,23 +385,37 @@ func rewrittenPaths(letter string, stores []appStore, list dirLister) (paths, di
 	for _, p := range ntfsRewritten {
 		add(p)
 	}
-	const most = 512 // files of one folder: a log folder holds a few dozen
-	for _, s := range stores {
-		rel, ok := onVolume(s.Path, letter)
-		if !ok {
-			continue
+	// Files of one folder. A log folder holds a few dozen; the thousands of
+	// closed logs of a certificate server that no backup ever looked after are
+	// not all needed: what was written in the shadow copy is the newest there.
+	const most = 512
+	const mostDirs = 1024 // the folders below those that are named
+	below := 0
+	folder := func(rel, what string) (files, subs []string) {
+		files, subs, err := list(rel)
+		if err != nil && len(left) < 16 { // one is enough to read the volume whole
+			left = append(left, fmt.Sprintf("the files of %s in %s: %v", what, strings.TrimPrefix(rel, `\`)+`\`, err))
 		}
-		if !s.Dir {
-			add(rel)
-			if i := strings.LastIndexByte(rel, '\\'); i > 0 {
-				addDir(rel[:i])
-			}
-			whose[s.What] = true
-			continue
-		}
+		return files, subs
+	}
+	var take func(rel string, s appStore)
+	take = func(rel string, s appStore) {
 		addDir(rel)
-		files, _ := list(rel)
-		sort.Strings(files)
+		files, subs := folder(rel, s.What)
+		if s.Spec != "" && (rel == "" || len(files) > most) {
+			var named, others []string
+			for _, f := range files {
+				if specMatch(s.Spec, f) {
+					named = append(named, f)
+				} else {
+					others = append(others, f)
+				}
+			}
+			if rel == "" {
+				others = nil // the page file is there too
+			}
+			files = append(named, others...)
+		}
 		for i, f := range files {
 			if i == most {
 				break
@@ -348,28 +423,46 @@ func rewrittenPaths(letter string, stores []appStore, list dirLister) (paths, di
 			add(rel + `\` + f)
 			whose[s.What] = true
 		}
+		if !s.Deep {
+			return
+		}
+		for _, d := range subs {
+			if below == mostDirs {
+				left = append(left, s.What+": more than "+strconv.Itoa(mostDirs)+" folders")
+				below++
+			}
+			if below > mostDirs {
+				return
+			}
+			below++
+			take(rel+`\`+d, s)
+		}
 	}
-	_, dbs := list(dfsrDir)
-	sort.Strings(dbs)
+	for _, s := range stores {
+		rel, ok := storeOn(s.Path, vol, label)
+		switch {
+		case !ok:
+		case s.Dir:
+			take(rel, s)
+		case rel != "":
+			add(rel)
+			if i := strings.LastIndexByte(rel, '\\'); i > 0 {
+				addDir(rel[:i])
+			}
+			whose[s.What] = true
+		}
+	}
+	_, dbs := folder(dfsrDir, "DFS Replication")
 	for _, d := range dbs {
 		if !strings.HasPrefix(strings.ToLower(d), "database_") {
 			continue
 		}
 		addDir(dfsrDir)
-		addDir(dfsrDir + `\` + d)
-		files, _ := list(dfsrDir + `\` + d)
-		sort.Strings(files)
-		for i, f := range files {
-			if i == most {
-				break
-			}
-			add(dfsrDir + `\` + d + `\` + f)
-			whose["DFS Replication"] = true
-		}
+		take(dfsrDir+`\`+d, appStore{What: "DFS Replication"})
 	}
 	for w := range whose {
 		what = append(what, w)
 	}
 	sort.Strings(what)
-	return paths, dirs, what
+	return paths, dirs, what, left
 }

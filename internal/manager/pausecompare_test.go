@@ -22,7 +22,7 @@ func TestPausedCompareSaysItComparesAgain(t *testing.T) {
 	pause := func(j *Job) {
 		t.Helper()
 		j.pacePaused = "with 2 copies at once host esx01 answered 7.1 times slower than with one"
-		if err := m.stopPass(j, false); err != nil {
+		if err := m.stopPass(j); err != nil {
 			t.Fatal(err)
 		}
 		m.passStopped(j, true, "")

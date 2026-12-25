@@ -232,6 +232,10 @@ func TestReimageRenewsTheTokenAndAReportKeepsIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	go spc.WriteJSON(map[string]string{"block": "first"})
+	if got := readBlock(legit, lc); got != "first" {
+		t.Fatalf("the copy was not joined: %q", got)
+	}
 	m.mu.Lock()
 	m.newJobToken(j, "a test")
 	m.mu.Unlock()

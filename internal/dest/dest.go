@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"hcimig/internal/inventory"
 )
@@ -44,6 +45,14 @@ type VMSpec struct {
 	// tpm_enabled): the source has one, or the job asks for it. A new,
 	// empty TPM: the keys the source's TPM holds do not move.
 	TPM bool `json:"tpm,omitempty"`
+	// CPULevel: the x86-64 level the system is known to need of its CPU
+	// model (CPUNeed); 0: nothing says so.
+	CPULevel int `json:"cpu_level,omitempty"`
+	// Asked, when set, is told by Create what the new VM will be known by:
+	// its name and network addresses before the platform is asked for it,
+	// and its id as soon as the platform said it. A creation whose answer is
+	// lost, or whose manager ends meanwhile, is found by it (AskedFinder).
+	Asked func(VM) `json:"-"`
 }
 
 // VM identifies a created VM.
@@ -51,6 +60,14 @@ type VM struct {
 	ID   string   `json:"id"`
 	Name string   `json:"name"`
 	MACs []string `json:"macs,omitempty"`
+	// Mark: a word the driver put into the VM's description, by which it
+	// finds the VM again on a platform that says its addresses and its id
+	// only after it was asked for (VMSpec.Asked).
+	Mark string `json:"mark,omitempty"`
+	// Cores, Sockets: the cores of each processor hcimig gave the VM, and
+	// how many processors (cores.go). 0: a VM made before this was kept.
+	Cores   int `json:"cores,omitempty"`
+	Sockets int `json:"sockets,omitempty"`
 	// NoTools: the platform's guest tools image is not in the VM and the
 	// driver cannot put it there (a VM made through SCP with its boot image
 	// by id, or restarted from a newer boot image): the tools are not
@@ -72,6 +89,10 @@ type VM struct {
 	// take the model asked for (BootOptions.NICModel).
 	NICModel string `json:"nic_model,omitempty"`
 	NICNote  string `json:"nic_note,omitempty"`
+	// OwnDisk: the manager switched the VM to its own disk and has not
+	// restarted it from the boot image since: when it runs, the migrated
+	// system runs.
+	OwnDisk bool `json:"own_disk,omitempty"`
 }
 
 // ToolsDropper is a driver whose Reimage takes the platform's tools image
@@ -159,7 +180,7 @@ type BootOptions struct {
 	// worse than a wrong label.
 	MustVirtio bool
 	// CPUs: the number of cores the migrated system gets (the spec's),
-	// set by the manager only for a VM that copied with more (CopyCores):
+	// set by the manager only for a VM that copied with more (OtherCores):
 	// the driver sets it at this switch, while the VM is powered off.
 	// 0 = leave the VM's cores as they are.
 	CPUs int
@@ -199,6 +220,20 @@ type TestCloner interface {
 // answered on its network before the start (a person's choice).
 type CardDisconnecter interface {
 	DisconnectsCards() bool
+}
+
+// CardSwitcher is a driver that can take the network cards of a VM off the
+// network and put them back, whether the VM is off or runs. only names the
+// cards (nil: every card); changed are those that were not as asked before.
+// Read back: no error means that each of them is as asked. A card that is
+// already so is left alone, so asking twice is safe. The manager starts a
+// new VM with its cards disconnected when its source is not known to be
+// off, and connects them (the ones it had disconnected, not one that was
+// disconnected on the source too) when it is. A platform that refuses the
+// change on a VM that runs says so in the error; the same change on the VM
+// powered off is then what is left.
+type CardSwitcher interface {
+	SetCards(vm *VM, on bool, only []string) (changed []string, err error)
 }
 
 // MinCopyCoresUEFI: a VM with UEFI firmware has at least this many cores
@@ -249,6 +284,33 @@ type IDELimiter interface {
 // driver wraps it so that the manager stops asking about that VM.
 var ErrVMGone = errors.New("the VM is no longer on the platform")
 
+// AskedFinder is a driver that can look for a new VM whose creation was
+// asked for and whose end nobody saw (VMSpec.Asked), so that a second one
+// is never made beside it. vm nil: the platform does not have it. whole: it
+// is complete, with as many disks as it was asked for, and can be used.
+type AskedFinder interface {
+	FindAsked(asked *VM, disks int) (vm *VM, whole bool, err error)
+}
+
+// SlowToShow is an AskedFinder whose platform may show a new VM only long after
+// it was asked for it: until ShowsWithin has passed since the order, "the platform
+// does not have it" is not its last word, and no second one is asked for.
+type SlowToShow interface {
+	ShowsWithin() time.Duration
+}
+
+// ErrNoAnswer: the platform did not answer (the line to it dropped, its web
+// service restarts), which is not its no: whether what was asked for was
+// done is not known from the call. A driver wraps it after it asked again
+// and looked for itself; the caller waits and tries later instead of
+// calling it a failure of the machine.
+var ErrNoAnswer = errors.New("the platform did not answer")
+
+// ErrStillMaking: the platform accepted the order for a new VM and is still at
+// work on it, longer than it is waited for (DiskTime). The VM may yet be there:
+// before another one is asked for, this one is looked for (AskedFinder).
+var ErrStillMaking = errors.New("the platform is still making the VM")
+
 // ToolsReporter is a driver whose platform can say whether its guest tools
 // answer from inside a VM. The manager asks after a cutover that scheduled
 // the tools for the first start, so nobody has to look it up on the
@@ -272,6 +334,14 @@ type Starter interface {
 // as they are. A VM that is off already is no error.
 type Stopper interface {
 	Stop(vm *VM) error
+}
+
+// StartTaker is a Stopper whose platform may carry out a start minutes after it
+// was asked for, and shows the VM as off until then. TakeStartBack gives the order
+// to power the VM off whatever the platform shows, and returns nil when the
+// platform took it and shows the VM as off after it.
+type StartTaker interface {
+	TakeStartBack(vm *VM) error
 }
 
 // Reimager is a driver that can restart a VM of ours from the manager's
@@ -346,6 +416,8 @@ type Cluster struct {
 	VCPUUsed  int64 `json:"vcpu_used"`
 	MemTotal  int64 `json:"memory_total"`
 	MemUsed   int64 `json:"memory_used"`
+	// The processors of the smallest healthy node.
+	NodeCPU
 }
 
 // ClusterReporter is a driver that can say what its nodes offer.
@@ -395,6 +467,18 @@ func New(driver string, params map[string]string) (Driver, error) {
 	return f(params)
 }
 
+// MemoryFor is the memory of a new VM whose source has mb.
+func MemoryFor(mb int64) int64 {
+	// The boot image runs from RAM and needs about 1.5 GiB to unpack.
+	if mb < 2048 {
+		mb = 2048
+	}
+	// A size read inside the machine is never round (the kernel keeps some
+	// back), and the platforms take memory in 512 MB steps: HCI refused
+	// 3660 MB with "must be an integral multiple of 512" (lab, 2026-12-03).
+	return (mb + 511) / 512 * 512
+}
+
 // SpecFor derives the VM to create from the source inventory. The disks
 // and the network cards are VirtIO WHILE COPYING: the boot image has both
 // drivers, and on HCI an emulated IDE disk reads and writes at 15-20 MB/s
@@ -405,18 +489,11 @@ func New(driver string, params map[string]string) (Driver, error) {
 // whether it carries the VirtIO drivers (BootOptions.Virtio, NICModel):
 // without them, an IDE disk and e1000 cards.
 func SpecFor(m *inventory.Machine, name string, keepMAC bool) *VMSpec {
-	s := &VMSpec{Name: name, CPUs: m.CPUs, MemoryMB: m.MemoryMB, Firmware: m.Firmware, DiskBus: "virtio", OS: m.OS, TPM: m.HasTPM()}
+	s := &VMSpec{Name: name, CPUs: m.CPUs, Firmware: m.Firmware, DiskBus: "virtio", OS: m.OS, TPM: m.HasTPM(), CPULevel: CPUNeed(m)}
 	if s.CPUs < 1 {
 		s.CPUs = 2
 	}
-	// The boot image runs from RAM and needs about 1.5 GiB to unpack.
-	if s.MemoryMB < 2048 {
-		s.MemoryMB = 2048
-	}
-	// A size read inside the machine is never round (the kernel keeps some
-	// back), and the platforms take memory in 512 MB steps: HCI refused
-	// 3660 MB with "must be an integral multiple of 512" (lab, 2026-12-03).
-	s.MemoryMB = (s.MemoryMB + 511) / 512 * 512
+	s.MemoryMB = MemoryFor(m.MemoryMB)
 	if s.Firmware == "" {
 		s.Firmware = "bios"
 	}
@@ -522,7 +599,7 @@ func Instructions(s *VMSpec) string {
 	fmt.Fprintf(&b, "Create a VM named %q on the destination:\n", s.Name)
 	fmt.Fprintf(&b, "  CPU %d cores, memory %d MB, firmware %s\n", s.CPUs, s.MemoryMB, strings.ToUpper(s.Firmware))
 	if c := CopyCores(s); c != s.CPUs {
-		fmt.Fprintf(&b, "    (give it %d cores while it copies: on Sangfor HCI a UEFI VM with one core does not start the hcimig image,\n", c)
+		fmt.Fprintf(&b, "    (give it %d cores while it copies: on Sangfor HCI a UEFI VM with one core does not start the boot image,\n", c)
 		fmt.Fprintf(&b, "     the screen stays black. Set it back to %d after the cutover, before the system's first start)\n", s.CPUs)
 	}
 	if strings.EqualFold(s.Firmware, "uefi") {
@@ -553,7 +630,7 @@ func Instructions(s *VMSpec) string {
 	if s.TPM {
 		b.WriteString("  TPM: on (Sangfor HCI: Enable TPM 2.0). It is a new, empty TPM: keys the source's TPM holds do not move\n")
 	}
-	b.WriteString("  CD/DVD: the hcimig boot ISO; boot order: CD first\n")
+	b.WriteString("  CD/DVD: the hcimig boot image; boot order: CD first\n")
 	if windowsGuest(s.OS) && s.DiskBus != "ide" {
 		// Windows has no VirtIO disk driver of its own: the adaptation at
 		// cutover takes it from the platform's tools image when that is in
@@ -564,7 +641,7 @@ func Instructions(s *VMSpec) string {
 		b.WriteString("    before the cutover: Windows gets its VirtIO disk driver from it. Without it the migrated system starts only\n")
 		b.WriteString("    after you change the disk to IDE.\n")
 	}
-	b.WriteString("Power it on. It registers with this manager by itself.")
+	b.WriteString("Power it on. It reports in to this manager by itself.")
 	return b.String()
 }
 
@@ -577,12 +654,12 @@ func windowsGuest(os string) bool { return strings.Contains(strings.ToLower(os),
 func AfterCutover(s *VMSpec, virtio bool, nicModel string) string {
 	// The VM switches itself off after the final pass (the manager tells it
 	// to), so there is no "power off" step for the person.
-	t := fmt.Sprintf("VM %q switches itself off. Set its boot order to disk first (disk 1), or detach the hcimig ISO, then power it on.", s.Name)
+	t := fmt.Sprintf("The new VM %q switches itself off. Set it to boot from disk 1, or take the boot image out of its CD drive, then start it.", s.Name)
 	if !virtio {
-		t += " This system does not carry the VirtIO disk driver: if the VM's disk is VirtIO, change it to IDE first (on HCI: turn off \"Support VirtIO\" in the VM's advanced settings)."
+		t += " Its system has no VirtIO disk driver: if the VM's disk is VirtIO, change it to IDE first (on HCI: turn off \"Support VirtIO\" in the VM's advanced settings)."
 	}
 	if nicModel != "" && nicModel != CopyNICModel {
-		t += fmt.Sprintf(" Its network cards must be %s: change the model of each card to %s before you power it on (keep its MAC address and network); the system was not found to carry the VirtIO network driver.", nicModel, nicModel)
+		t += fmt.Sprintf(" Its network cards must be %s, because no VirtIO network driver was found in its system: change the model of each card to %s before you start it (keep its MAC address and network).", nicModel, nicModel)
 	}
 	return t
 }

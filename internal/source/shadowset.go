@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"hcimig/internal/inventory"
 )
 
 // One shadow copy set for all volumes of a Windows source.
@@ -73,7 +75,7 @@ import (
 // and the record says it (endWritersLine).
 //
 // A volume Windows does not take into a set is left out of it, said, and
-// gets a shadow copy of its own.
+// gets a shadow copy of its own. So is one without room for it (shadowroom.go).
 
 // How the volumes were held for a pass (ShadowNote.Mode).
 const (
@@ -93,6 +95,8 @@ type ShadowNote struct {
 	// each with the state it failed in.
 	Writers []string `json:"writers,omitempty"`
 	Failed  []string `json:"failed,omitempty"`
+	// LeftOut: writers that are kept out of the set on purpose (leaveOut).
+	LeftOut []string `json:"left_out,omitempty"`
 	// Why the step above was not taken ("" for mode writers with none failed).
 	Why string `json:"why,omitempty"`
 	// Live: volumes read while Windows was running, WITHOUT a shadow copy
@@ -101,10 +105,34 @@ type ShadowNote struct {
 	// written at that time may not fit together on the new VM. At most
 	// shadowLiveMax; an agent older than 2026-12-11 sends none.
 	Live []string `json:"live,omitempty"`
+	// Later: the volumes among Live that are read so only because their
+	// shadow copy does not last through a long copy (shadowloss.go): the
+	// final copy reads what was written since from one. By label ("D:").
+	Later []string `json:"later,omitempty"`
+	// At: when the first of its shadow copies was made, by this machine's
+	// clock. What was written here after it is on no shadow copy.
+	At time.Time `json:"-"`
+}
+
+// madeAt takes the moment of one more shadow copy. given: as Windows says
+// (zero: it did not), and only where that lies within the call that made it;
+// the beginning of that call otherwise, which is never too late.
+func (n *ShadowNote) madeAt(given, began, ended time.Time) {
+	if given.Before(began) || given.After(ended) {
+		given = began
+	}
+	if n.At.IsZero() || given.Before(n.At) {
+		n.At = given
+	}
 }
 
 // shadowLiveMax bounds ShadowNote.Live, as the manager bounds its lists.
 const shadowLiveMax = 64
+
+// errNoSnapshot is why no volume has a shadow copy when the agent runs with
+// --no-snapshot (Options.NoSnapshot): each is then read live and named in
+// ShadowNote.Live, like a volume no shadow copy can be made of.
+var errNoSnapshot = errors.New("shadow copies are switched off for this agent (--no-snapshot)")
 
 // readLive notes that a volume is read live: it is no longer counted among
 // the volumes with a shadow copy.
@@ -144,13 +172,21 @@ type VSSWriter struct {
 // deleted, lets Windows remove the set (it lives only as long as the
 // session).
 type vssSession interface {
-	GatherWriters() error // the writers identify themselves
-	Start() error         // a new, empty set
-	Add(volume string) (id string, err error)
+	// GatherWriters: the writers identify themselves. leftOut: those that
+	// are kept out of the session from here on (leaveOut).
+	GatherWriters() (leftOut []string, err error)
+	// Recovering: the writers among them that will write into the shadow copy
+	// after it was made, and where (recovers.go). What could be read is there
+	// with an error too.
+	Recovering() ([]recovering, error)
+	Start() error // a new, empty set
+	// Add: provider is the id of the shadow copy provider asked for, "" for
+	// the one Windows chooses.
+	Add(volume, provider string) (id string, err error)
 	Prepare() error                     // the writers prepare for the backup
 	WriterStatus() ([]VSSWriter, error) // what each writer says now
 	Do() error                          // the set is made: freeze, snapshot, thaw
-	Device(id string) (string, error)   // \\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN
+	Device(id string) (shadowProps, error)
 	// WritersNow: the instances (runs) of the writers that answer Windows
 	// now, asked in a session of their own (no snapshot): a writer whose
 	// program ended is not among them. The session of the set may still
@@ -164,6 +200,32 @@ type vssSession interface {
 	Close()
 }
 
+// shadowProps is what Windows says of a shadow copy that it made.
+type shadowProps struct {
+	dev      string // \\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN
+	provider string // the id of the provider that made it
+	readOnly bool   // since it was made (readOnlySet)
+	at       time.Time
+}
+
+// oracleWriter is the class of Oracle's writer ("Oracle VSS Writer - ORCL", one
+// for each database).
+const oracleWriter = "{26D02976-B909-43AD-AF7E-62A4F625E372}"
+
+// leaveOut: is this a writer that must have no part in a copy that is never
+// restored through it? Oracle's puts the data files into backup mode while the
+// set is prepared, and takes them out of it on the running database only. In
+// the shadow copy they stay in that mode until a restore calls the writer
+// (Oracle's guide: "imperative"), which nobody does on a new VM: Oracle then
+// mounts the database and does not open it (ORA-01113, ORA-10873). Without its
+// writer the database is on the copy as after a power cut, at one moment on all
+// volumes, and recovers from that by itself. Nor is a production database put
+// into backup mode for every copy, and one without archived logs, which that
+// writer refuses while it is open, no longer fails each set.
+func leaveOut(name, class string) bool {
+	return strings.EqualFold(class, oracleWriter) || strings.HasPrefix(name, "Oracle VSS Writer")
+}
+
 // vssOpener opens a session, with the writers or without.
 type vssOpener func(writers bool) (vssSession, error)
 
@@ -171,6 +233,9 @@ type vssOpener func(writers bool) (vssSession, error)
 type shadowVol struct {
 	name  string // \\?\Volume{...}\
 	label string // C: (for the record)
+	path  bool   // it has a drive letter or a folder
+	// size and free space; size 0: not known (shadowroom.go).
+	size, free int64
 }
 
 // madeShadow is one volume's shadow copy.
@@ -179,13 +244,30 @@ type madeShadow struct{ id, dev string }
 // shadowSet is the result: the set (nil session: none) and each volume's
 // shadow copy in it.
 type shadowSet struct {
-	note    ShadowNote
-	session vssSession
-	writers bool
-	by      map[string]madeShadow // by lower-case volume name
-	lines   []string              // for the pass's record, in order
-	warn    bool                  // the first line is a warning
-	times   *stepTimes            // how long its calls took (the debug record)
+	note          ShadowNote
+	session       vssSession
+	writers       bool
+	by            map[string]madeShadow // by lower-case volume name
+	recovers      []recovering          // the writers that wrote into its shadow copies
+	recoversKnown bool                  // every writer said whether it does
+	readOnly      bool                  // its shadow copies are read-only since they were made (readOnlySet)
+	lines         []string              // for the pass's record, in order
+	warn          bool                  // the first line is a warning
+	times         *stepTimes            // how long its calls took (the debug record)
+}
+
+// writtenInto: the applications' writers may have written into the set's
+// shadow copies, where no record of writes sees it (writerareas.go).
+func (s *shadowSet) writtenInto() bool { return s.note.Mode == ShadowWriters && !s.readOnly }
+
+// optimizationWriter is Windows' own writer that deletes files inside a shadow
+// copy (fnts.go), as Windows names it.
+const optimizationWriter = "Shadow Copy Optimization Writer"
+
+// emptied: that writer took part in the set, although every session leaves it
+// out.
+func (s *shadowSet) emptied() bool {
+	return s.writtenInto() && contains(s.note.Writers, optimizationWriter)
 }
 
 func (s *shadowSet) of(name string) (madeShadow, bool) {
@@ -209,6 +291,10 @@ func (s *shadowSet) ids() []string {
 	return out
 }
 
+// errShadowsGone: a set that is to be deleted, or a part of it, is no longer
+// there.
+var errShadowsGone = errors.New("Windows had removed it, or a part of it, before")
+
 // release ends the set after the pass: the writers are told the backup is
 // over, the set is deleted, the session closed. Safe on nil and twice.
 func (s *shadowSet) release() (said string) {
@@ -226,11 +312,17 @@ func (s *shadowSet) release() (said string) {
 		}
 		end = endWritersLine(ws)
 	}
-	if err := sess.Delete(); err != nil {
-		errs = append(errs, "deleting the set: "+err.Error()+" (Windows removes it when this program ends)")
+	said = "shadow copy set released"
+	if err := sess.Delete(); errors.Is(err, errShadowsGone) {
+		said += " (" + err.Error() + ")"
+	} else if err != nil {
+		gone := "when this program ends"
+		if noAnswer(err) {
+			gone = "when that call comes back, or " + gone
+		}
+		errs = append(errs, "deleting the set: "+err.Error()+" (Windows removes it "+gone+")")
 	}
 	sess.Close()
-	said = "shadow copy set released"
 	if len(errs) > 0 {
 		said += "; " + strings.Join(errs, "; ")
 	}
@@ -343,7 +435,7 @@ func writerKey(w VSSWriter) string {
 // is what they say after the snapshot, before what they said once they had
 // prepared (nil: not known; after alone decides then).
 func judgeWriters(before, after []VSSWriter) (ok, failed []string) {
-	okW, failed := judgeWritersW(before, after)
+	okW, failed := judgeWritersW(before, after, nil)
 	for _, w := range okW {
 		ok = append(ok, w.Name)
 	}
@@ -355,6 +447,38 @@ func judgeWriters(before, after []VSSWriter) (ok, failed []string) {
 // session says, and whose run no longer answers in a session of its own
 // (WritersNow).
 const writerGoneWords = " (its program ended during the copy: its data was not closed for it)"
+
+// failedLate tells the writers that did their part and failed after it: they
+// closed their data, held it closed while the snapshot was made and opened it
+// again (each of these has a failed state of its own), and only what they do
+// after it went wrong. SQL Server 2008 and 2008 R2 end so at every backup that
+// names no components, as this one, and every version does with a database
+// that closes itself (Microsoft KB 4504103, 4504104). Until 2026-12-24 such a
+// set was thrown away and made again, which froze every application twice, and
+// the record then said of whole data that it was as after a power cut.
+//
+// Not a writer that recovers its database inside the shadow copy: that is
+// what failed. Nor any writer when that could not be read. But every writer of
+// a set that nobody writes into: such a recovery is not wanted there.
+func (s *shadowSet) failedLate(w VSSWriter) bool {
+	if w.State != writerFailedPostSnapshot {
+		return false
+	}
+	if s.readOnly {
+		return true
+	}
+	if !s.recoversKnown {
+		return false
+	}
+	for _, r := range s.recovers {
+		if r.Writer == w.Name || (r.Instance != "" && strings.EqualFold(r.Instance, w.Instance)) {
+			return false
+		}
+	}
+	return true
+}
+
+const writerFailedPostSnapshot = 11 // VSS_WS_FAILED_AT_POST_SNAPSHOT
 
 // stillRunning checks the writers that took part (ok, as judgeWritersW
 // gives them) against the runs that answer Windows now (now, from
@@ -406,7 +530,10 @@ func anyInstance(ws []VSSWriter) bool {
 
 // judgeWritersW is judgeWriters with the writers that took part as Windows
 // named them (their runs, for stillRunning).
-func judgeWritersW(before, after []VSSWriter) (ok []VSSWriter, failed []string) {
+//
+// whole says of a writer that failed when the snapshot had been made that
+// nothing is missing for it (failedLate; nil: of none).
+func judgeWritersW(before, after []VSSWriter, whole func(VSSWriter) bool) (ok []VSSWriter, failed []string) {
 	prepared := map[string]int{}
 	for _, w := range before {
 		prepared[writerKey(w)]++
@@ -415,6 +542,8 @@ func judgeWritersW(before, after []VSSWriter) (ok []VSSWriter, failed []string) 
 	for _, w := range after {
 		k := writerKey(w)
 		switch {
+		case whole != nil && whole(w) && prepared[k] > 0:
+			ok = append(ok, w)
 		case writerFailed(w):
 			failed = append(failed, writerWords(w))
 		case !writerDone(w):
@@ -449,11 +578,6 @@ type errWritersFailed struct{ failed []string }
 func (e *errWritersFailed) Error() string {
 	return "these writers failed: " + strings.Join(e.failed, "; ")
 }
-
-// shadowRetryWait is how long a second try with the writers waits: a writer
-// that was busy (another backup, a freeze that ran out) is usually free a
-// moment later. Replaced in tests.
-var shadowRetryWait = 10 * time.Second
 
 // errNoSession: a session for a set is not possible on this machine at all
 // (a 32-bit program on a 64-bit Windows, a Windows without the calls).
@@ -493,7 +617,7 @@ type timedSession struct {
 	t *stepTimes
 }
 
-func (s timedSession) GatherWriters() error {
+func (s timedSession) GatherWriters() ([]string, error) {
 	t0 := time.Now()
 	defer s.t.took("gather", t0)
 	return s.vssSession.GatherWriters()
@@ -513,6 +637,10 @@ func (s timedSession) Do() error {
 	defer s.t.took("snapshot", t0)
 	return s.vssSession.Do()
 }
+func (s timedSession) Recovering() ([]recovering, error) {
+	defer s.t.took("the writers' descriptions", time.Now())
+	return s.vssSession.Recovering()
+}
 func (s timedSession) WritersNow() ([]string, error) {
 	t0 := time.Now()
 	defer s.t.took("writers asked again", t0)
@@ -526,8 +654,10 @@ func (s timedSession) End() ([]VSSWriter, error) {
 
 // tryShadowSet makes one set. keepFailed: a set that was made is kept
 // although writers failed (they are named in the result); otherwise it is
-// given up and the failure returned.
-func tryShadowSet(open vssOpener, vols []shadowVol, writers, keepFailed bool, times *stepTimes) (*shadowSet, error) {
+// given up and the failure returned. readOnly: open asks for shadow copies that
+// nobody writes into, and the set is given up unless Windows says that each is
+// one (readOnlySet).
+func tryShadowSet(open vssOpener, vols []shadowVol, writers, keepFailed, readOnly bool, times *stepTimes) (*shadowSet, error) {
 	t0 := time.Now()
 	sess, err := open(writers)
 	times.took("open", t0)
@@ -541,22 +671,41 @@ func tryShadowSet(open vssOpener, vols []shadowVol, writers, keepFailed bool, ti
 			sess.Close() // gives up whatever was begun
 		}
 	}()
+	set := &shadowSet{session: sess, writers: writers, readOnly: readOnly, by: map[string]madeShadow{}}
 	if writers {
-		if err := sess.GatherWriters(); err != nil {
-			return nil, fmt.Errorf("the applications' writers could not be gathered: %v", err)
+		left, err := sess.GatherWriters()
+		if err != nil {
+			return nil, fmt.Errorf("the applications' writers could not be gathered: %w", err)
+		}
+		if set.note.LeftOut = left; len(left) > 0 {
+			set.lines = append(set.lines, fmt.Sprintf("left out of the shadow copy set on purpose: %s. It would put the files of its database into backup mode, which only a restore through it ends, and Oracle on the new VM would not open the database. So the database is on the copy as after a power cut, of the same point in time as the other volumes of the set, and recovers by itself when it starts", strings.Join(left, ", ")))
+		}
+		set.recovers, err = sess.Recovering()
+		if set.recoversKnown = err == nil; err != nil {
+			set.lines = append(set.lines, fmt.Sprintf("not every writer's description could be read (%v): the databases that recover inside the shadow copy are also looked for where the registry names them", err))
 		}
 	}
 	if err := sess.Start(); err != nil {
-		return nil, fmt.Errorf("Windows did not start a shadow copy set: %v", err)
+		return nil, fmt.Errorf("Windows did not start a shadow copy set: %w", err)
 	}
-	set := &shadowSet{session: sess, writers: writers, by: map[string]madeShadow{}}
 	ids := map[string]string{}
 	var in []shadowVol
 	for _, v := range vols {
-		id, err := sess.Add(v.name)
+		// Windows' own provider by name. With none named Windows takes an
+		// array's first, then any other maker's (what a storage kit or a
+		// backup product left behind among them), and its own last; what
+		// hcimig knows of a shadow copy's free space and storage is true of
+		// its own.
+		id, err := sess.Add(v.name, msProvider)
+		if notThisProvider(err) {
+			id, err = sess.Add(v.name, "")
+		}
+		if shadowBusy(err) {
+			return nil, fmt.Errorf("Windows did not take volume %s into the set: %w", v.label, err)
+		}
 		if err != nil {
 			set.note.Apart = append(set.note.Apart, v.label)
-			set.lines = append(set.lines, fmt.Sprintf("WARNING: volume %s is not taken into the shadow copy set (%v): it gets a shadow copy of its own, from a moment of its own", v.label, err))
+			set.lines = append(set.lines, fmt.Sprintf("WARNING: volume %s is not taken into the shadow copy set (%v): it gets a shadow copy of its own, made at another time", v.label, err))
 			continue
 		}
 		ids[v.name] = id
@@ -568,7 +717,7 @@ func tryShadowSet(open vssOpener, vols []shadowVol, writers, keepFailed bool, ti
 	var prepared []VSSWriter
 	if writers {
 		if err := sess.Prepare(); err != nil {
-			return nil, fmt.Errorf("the applications' writers could not prepare for the copy: %v", err)
+			return nil, fmt.Errorf("the applications' writers could not prepare for the copy: %w", err)
 		}
 		ws, err := sess.WriterStatus()
 		if err != nil {
@@ -579,9 +728,11 @@ func tryShadowSet(open vssOpener, vols []shadowVol, writers, keepFailed bool, ti
 		}
 		prepared = append([]VSSWriter{}, ws...) // not nil: known, if empty
 	}
+	began := time.Now()
 	if err := sess.Do(); err != nil {
-		return nil, fmt.Errorf("the shadow copy set was not made: %v", err)
+		return nil, fmt.Errorf("the shadow copy set was not made: %w", err)
 	}
+	ended := time.Now()
 	if writers {
 		ws, err := sess.WriterStatus()
 		if err != nil {
@@ -590,7 +741,7 @@ func tryShadowSet(open vssOpener, vols []shadowVol, writers, keepFailed bool, ti
 			}
 			set.note.Failed = []string{"not known: the writers did not say how the snapshot went for them (" + err.Error() + ")"}
 		} else {
-			okW, failed := judgeWritersW(prepared, ws)
+			okW, failed := judgeWritersW(prepared, ws, set.failedLate)
 			if len(failed) > 0 && !keepFailed {
 				sess.Delete()
 				return nil, &errWritersFailed{failed}
@@ -613,6 +764,11 @@ func tryShadowSet(open vssOpener, vols []shadowVol, writers, keepFailed bool, ti
 			if note != "" {
 				set.lines = append(set.lines, note)
 			}
+			for _, w := range okW {
+				if set.failedLate(w) && contains(set.note.Writers, w.Name) {
+					set.lines = append(set.lines, "a failure from after the moment of the shadow copies is reported by "+writerWords(w)+". It had closed its data for that moment, so the data is whole on the copy. SQL Server 2008 and 2008 R2 report this at every copy of whole volumes, later versions when a database closes itself (AUTO_CLOSE)")
+				}
+			}
 			if len(set.note.Failed) > 0 && !keepFailed {
 				sess.Delete()
 				return nil, &errWritersFailed{set.note.Failed}
@@ -620,35 +776,98 @@ func tryShadowSet(open vssOpener, vols []shadowVol, writers, keepFailed bool, ti
 		}
 	}
 	for _, v := range in {
-		dev, err := sess.Device(ids[v.name])
-		if err != nil || dev == "" {
+		made, err := sess.Device(ids[v.name])
+		if err != nil || made.dev == "" {
 			// Without its device the copy of this volume cannot be read:
 			// the set is of no use as a set.
 			sess.Delete()
 			return nil, fmt.Errorf("Windows did not name the device of the shadow copy of %s (%v)", v.label, err)
 		}
-		set.by[strings.ToLower(v.name)] = madeShadow{id: ids[v.name], dev: dev}
+		if !isMSProvider(made.provider) {
+			set.lines = append(set.lines, fmt.Sprintf("the shadow copy of %s was made by another provider than Windows' own, which does not take this volume: %s (vssadmin list providers names it)", v.label, made.provider))
+		}
+		if readOnly && !made.readOnly {
+			sess.Delete()
+			return nil, fmt.Errorf("the shadow copy that Windows made of %s can be written into", v.label)
+		}
+		set.note.madeAt(made.at, began, ended)
+		set.by[strings.ToLower(v.name)] = madeShadow{id: ids[v.name], dev: made.dev}
 		set.note.Volumes = append(set.note.Volumes, v.label)
 	}
 	ok = true
 	return set, nil
 }
 
+// readOnlySet makes a set with the writers whose shadow copies are read-only
+// from the moment they are made (Options.ReadOnlySet; openRO opens a session
+// that asks for them). A writer then recovers no database in them and Windows
+// deletes no files in them: each is the disk as it was at the set's moment and
+// nothing else, so the record of writes names every difference between two of
+// them, and nothing has to be read again for what it cannot see
+// (writerareas.go). What an earlier copy read from shadow copies that were
+// written into is read once more by the first copy after it (freeHist).
+//
+// Only what Windows says of the finished shadow copies counts, not what was
+// asked for, and there is one try: when it does not come to that, the set is
+// made as always (open) and the record says why.
+//
+// Not the default, as two things are not known of real systems: whether every
+// writer keeps to it, and whether NTFS leaves such a shadow copy alone when it
+// is first opened.
+func readOnlySet(openRO, open vssOpener, vols []shadowVol, w *shadowWait) *shadowSet {
+	times := &stepTimes{prefix: "read-only: "}
+	set, err := tryShadowSet(openRO, vols, true, false, true, times)
+	if err != nil {
+		set = makeShadowSet(open, vols, "", w)
+		set.lines = append(set.lines, fmt.Sprintf("shadow copies that are read-only from the start were asked for (shadow_set=read-only) and are not used: %v", err))
+		return set
+	}
+	w.vain.Store(false)
+	set.note.Mode, set.times = ShadowWriters, times
+	set.lines = append([]string{writersLine(set.note)}, append(set.lines,
+		"these shadow copies are read-only since they were made (shadow_set=read-only): nobody has written into them, and nothing is read again for that")...)
+	return set
+}
+
+// noSetWhy says why no set is tried on this machine at all ("": it is). off: a
+// person switched it off. product, directory: what Windows calls itself, and
+// whether its directory service runs (1, 0; -1: not known, or none).
+//
+// While the directory service of a domain controller is stopped, Windows makes no
+// set there, with the writers or without (InitializeForBackup answers 0x80042301,
+// event 26 of the source VSS). A try would only cost the wait for what passes by
+// itself, with everything on the machine stopped. A shadow copy of a single
+// volume is made there all the same (Windows Server 2025, the lab, 2026-12-25).
+func noSetWhy(off bool, product string, directory int) string {
+	switch {
+	case off:
+		return "switched off for this machine (shadow_set=off)"
+	case directory == 0 && strings.EqualFold(strings.TrimSpace(product), "LanmanNT"):
+		return "this domain controller's directory service (" + inventory.DirectoryService + ") is stopped, and until it runs again Windows makes none and asks no application's writer"
+	}
+	return ""
+}
+
 // makeShadowSet takes the volumes into one shadow copy set, stepping down
 // as the comment at the top says. It never fails: a result without a
 // session means no set, and the caller makes a shadow copy per volume. off:
-// why no set is tried at all ("" to try).
-func makeShadowSet(open vssOpener, vols []shadowVol, off string) *shadowSet {
+// why no set is tried at all ("" to try). w: how long what passes by itself is
+// waited for; when it says that the copy was stopped, the result is of no use.
+func makeShadowSet(open vssOpener, vols []shadowVol, off string, w *shadowWait) *shadowSet {
+	all := vols
 	labels := func() []string {
 		var l []string
-		for _, v := range vols {
+		for _, v := range all {
 			l = append(l, v.label)
 		}
 		return l
 	}
 	none := func(why string) *shadowSet {
 		s := &shadowSet{note: ShadowNote{Mode: ShadowVolumes, Volumes: labels(), Why: why}, by: map[string]madeShadow{}}
-		s.lines = []string{perVolumeLine(len(vols), why)}
+		s.lines = []string{perVolumeLine(len(all), why)}
+		if shadowAnswers() != nil {
+			s.lines = []string{"WARNING: no shadow copy set could be made (" + why + "), nor any other shadow copy while that is so"}
+		}
 		s.warn = true
 		return s
 	}
@@ -663,46 +882,96 @@ func makeShadowSet(open vssOpener, vols []shadowVol, off string) *shadowSet {
 	}
 	var why []string
 	times := &stepTimes{}
-	var firstFailed []string // writers that failed at the first try
-	// (a) with the writers, twice.
-	for try := 1; try <= 2; try++ {
+	// busy: err is another program's shadow copy. The try it broke off never
+	// began and does not count: again says to make it anew.
+	busy := func(err error) (is, again bool) {
+		if !shadowBusy(err) {
+			return false, false
+		}
+		return true, !shadowBusy(w.free(err, func() error { return askShadow(open) }))
+	}
+	var full []shadowVol // left out for want of room (shadowroom.go)
+	leave := func(err error) bool {
+		f, rest := noRoom(err, vols)
+		full, vols = append(full, f...), rest
+		return len(f) > 0
+	}
+	var failedBefore []string // writers that failed at an earlier try
+	// (a) with the writers: twice, and once more on a machine that was too
+	// busy to make a shadow copy.
+	slow := false
+	for try, last := 1, 2; try <= last; try++ {
 		times.prefix = fmt.Sprintf("try %d: ", try)
-		set, err := tryShadowSet(open, vols, true, try == 2, times)
+		set, err := tryShadowSet(open, vols, true, try == last, false, times)
 		if err == nil {
+			w.vain.Store(false)
 			set.note.Mode = ShadowWriters
-			if try == 2 {
-				set.note.Why = "second try; the first: " + why[0]
-				set.note.Failed = append(set.note.Failed, missingWriters(firstFailed, set.note)...)
+			if try > 1 {
+				set.note.Why = nth(try) + " try; before: " + dedupe(why)
+				set.note.Failed = append(set.note.Failed, missingWriters(failedBefore, set.note)...)
 				sort.Strings(set.note.Failed)
 			}
 			set.lines = append([]string{writersLine(set.note)}, set.lines...)
+			set.leftOut(full)
 			set.warn = len(set.note.Failed) > 0
 			set.times = times
 			return set
 		}
+		if is, again := busy(err); again {
+			try--
+			continue
+		} else if is {
+			return none(err.Error())
+		}
+		if leave(err) {
+			try-- // at once, without them: that is another set
+			continue
+		}
 		why = append(why, err.Error())
 		var wf *errWritersFailed
-		if try == 1 && errors.As(err, &wf) {
-			firstFailed = wf.failed
+		if errors.As(err, &wf) {
+			failedBefore = append(failedBefore, wf.failed...)
 		}
 		var noSession *errNoSession
 		if errors.As(err, &noSession) {
 			break // not a matter of a moment: no wait, no second try
 		}
-		if try == 1 {
-			time.Sleep(shadowRetryWait)
+		wait := shadowRetryWait
+		if slow = shadowSlow(err); slow {
+			if d, ok := w.slowWait(try + 1); ok {
+				wait, last = d, try+1
+				w.say(fmt.Sprintf("%v. Tried again in %s: this passes when the machine has less to do", err, wait))
+			}
+		}
+		if try < last && !w.pause(wait) {
+			return none(err.Error())
 		}
 	}
 	// (b) without them.
 	times.prefix = "without writers: "
-	set, err := tryShadowSet(open, vols, false, false, times)
+	set, err := tryShadowSet(open, vols, false, false, false, times)
+	for err != nil {
+		is, again := busy(err)
+		if is && !again {
+			return none(err.Error())
+		}
+		if !is && !leave(err) {
+			break
+		}
+		set, err = tryShadowSet(open, vols, false, false, false, times)
+	}
 	if err == nil {
+		w.vain.Store(false)
 		set.note.Mode = ShadowSet
 		set.note.Why = dedupe(why)
 		set.lines = append([]string{noWritersLine(set.note)}, set.lines...)
+		set.leftOut(full)
 		set.warn = true
 		set.times = times
 		return set
+	}
+	if slow {
+		w.vain.Store(true)
 	}
 	// (c) volume by volume. The same reason both times (no session at all,
 	// as for the 32-bit program on a 64-bit Windows) is said once.
@@ -768,34 +1037,44 @@ func writerMeaning(name string) string {
 }
 
 func dedupe(why []string) string {
-	if len(why) == 2 && why[0] == why[1] {
+	for _, w := range why {
+		if w != why[0] {
+			return strings.Join(why, "; then: ")
+		}
+	}
+	switch len(why) {
+	case 0:
+		return ""
+	case 1:
+		return why[0]
+	case 2:
 		return why[0] + " (twice)"
 	}
-	return strings.Join(why, "; then: ")
+	return fmt.Sprintf("%s (%d times)", why[0], len(why))
 }
 
 func writersLine(n ShadowNote) string {
-	s := fmt.Sprintf("one shadow copy set of %s (%s), taken at one moment with the applications' writers", volCount(len(n.Volumes)), strings.Join(n.Volumes, ", "))
+	s := fmt.Sprintf("one shadow copy set of %s (%s), of one point in time, with the applications' writers", volCount(len(n.Volumes)), strings.Join(n.Volumes, ", "))
 	if len(n.Failed) == 0 {
-		return s + fmt.Sprintf(": %d writer(s) took part (%s). Every volume is on the copy as it was at that moment, with the data those applications had open closed as for a backup (a database that was not open, such as an idle one SQL Server Express closed, is on it as it lies on disk). The applications were told it is a copy, not their backup (backup type: copy), and at its end that no backup of theirs was made: no log is truncated, the base of their differential backups is as it was, and Active Directory is not told that it was backed up. An application may note the copy in its own history (SQL Server adds a row marked copy-only)",
+		return s + fmt.Sprintf(": %d writer(s) took part (%s). The data these applications had open is on the copy closed as for a backup (a database that was not open, such as an idle one SQL Server Express closed, is on it as it lies on disk). They were told that this is a copy, not their backup (backup type: copy): no log is truncated, their differential backups go on as before, and Active Directory does not count it as a backup. An application may note the copy in its own history (SQL Server adds a row marked copy-only)",
 			len(n.Writers), strings.Join(n.Writers, ", "))
 	}
-	return "WARNING: " + s + fmt.Sprintf(", but NOT all of them did their part: %s. %d other writer(s) took part (%s). Every volume is on the copy as it was at that one moment; what the failed writers keep is on it as after a power cut at that moment, and their application repairs it at its first start as it does after one",
+	return "WARNING: " + s + fmt.Sprintf(", but not all of them did their part: %s. %d other writer(s) took part (%s). What the failed writers keep is on the copy as after a power cut: their application repairs it at its first start",
 		strings.Join(n.Failed, "; "), len(n.Writers), strings.Join(n.Writers, ", "))
 }
 
 func noWritersLine(n ShadowNote) string {
-	return fmt.Sprintf("WARNING: one shadow copy set of %s (%s), taken at one moment WITHOUT the applications' writers (%s). Every volume is on the copy as it was at that one moment, as after a power cut at that moment: an application repairs its data at its first start as it does after one. "+
-		"For a copy with the applications' data closed, see why the writers failed (vssadmin list writers on this machine), or stop the applications for the final copy (this machine's setting \"Services to stop before the final copy\")",
+	return fmt.Sprintf("WARNING: one shadow copy set of %s (%s), of one point in time, but without the applications' writers (%s). The data is on the copy as after a power cut: an application repairs it at its first start. "+
+		"To have it closed as for a backup, see why the writers failed (vssadmin list writers on this machine), or stop the applications for the final copy (this machine's setting \"Services to stop for the final copy\")",
 		volCount(len(n.Volumes)), strings.Join(n.Volumes, ", "), n.Why)
 }
 
 func perVolumeLine(n int, why string) string {
 	if n <= 1 {
-		return fmt.Sprintf("WARNING: no shadow copy set with the applications' writers could be made (%s): the volume gets a plain shadow copy, without the writers. It is on the copy as after a power cut at that moment: an application repairs its data at its first start as it does after one", why)
+		return fmt.Sprintf("WARNING: no shadow copy set with the applications' writers could be made (%s): the volume gets a plain shadow copy, without the writers. The data is on the copy as after a power cut: an application repairs it at its first start", why)
 	}
-	return fmt.Sprintf("WARNING: no shadow copy set could be made (%s): each of the %d volumes gets a shadow copy of its own, one after the other, without the applications' writers. The volumes are on the copy from moments SECONDS APART. "+
-		"An application that keeps its data on more than one volume (a database with its log on another drive) may find them not fitting together on the new VM. Stop such applications on this machine for the final copy (this machine's setting \"Services to stop before the final copy\"), or shut the machine's applications down before the cutover",
+	return fmt.Sprintf("WARNING: no shadow copy set could be made (%s): each of the %d volumes gets a shadow copy of its own, one after the other, without the applications' writers. The volumes are seconds apart on the copy. "+
+		"The data of an application on more than one volume (a database with its log on another drive) may not fit together on the new VM. Stop such applications for the final copy (this machine's setting \"Services to stop for the final copy\"), or stop them yourself before the cutover",
 		why, n)
 }
 

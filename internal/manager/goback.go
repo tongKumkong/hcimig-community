@@ -78,7 +78,7 @@ func (m *Manager) goBackRefused(j *Job) error {
 	}
 	src := m.Nodes[j.SourceNode]
 	if src == nil {
-		return errors.New("hcimig no longer knows this machine's source (it was removed from hcimig): there is nothing it could bring back")
+		return errors.New("this machine's source was removed from hcimig: there is nothing that hcimig could bring back")
 	}
 	if j.Origin != nil && j.Origin.Gone {
 		return errors.New("the source VM is no longer on its platform: there is nothing to go back to")
@@ -99,10 +99,10 @@ func (m *Manager) goBack(j *Job, typed string) error {
 		named, dcWord = strings.TrimSpace(s), true
 	}
 	if named == j.Name && inventory.HasRole(rolesOf(j), inventory.RoleDC) && !dcWord && (j.RoleAck == nil || j.RoleAck.Kind != inventory.RoleDC) {
-		return fmt.Errorf("this machine is a domain controller: once its new VM has replicated with the others, starting the old one again damages the directory (USN rollback). Repair the new VM, or remove it from the domain and promote a new one. Only when it is the only domain controller, or the new VM never reached another one: give the name and the word %q as the argument (%s %s)", inventory.RoleDC, j.Name, inventory.RoleDC)
+		return fmt.Errorf("this machine is a domain controller. Once its new VM has replicated with the others, starting the old one again damages the directory (USN rollback): repair the new VM, or remove it from the domain and promote a new one. Only when it is the only domain controller, or its new VM never reached another one, type its name and the word %q (%s %s)", inventory.RoleDC, j.Name, inventory.RoleDC)
 	}
 	if named != j.Name {
-		return fmt.Errorf("going back changes production machines: give the machine's name (%s) as the argument to confirm", j.Name)
+		return fmt.Errorf("going back changes machines in use: type the machine's name (%s) to confirm", j.Name)
 	}
 	b := &WentBack{At: time.Now().UTC()}
 	if c := j.Check; c != nil {
@@ -119,7 +119,7 @@ func (m *Manager) goBack(j *Job, typed string) error {
 	case j.VM == nil:
 		b.VM = "hcimig knows no new VM of this machine: nothing was powered off"
 	case st == nil:
-		b.VM = fmt.Sprintf("hcimig does not operate the destination %s: the new VM was NOT powered off by hcimig. The person who went back was told to shut it down first", j.Destination)
+		b.VM = fmt.Sprintf("hcimig does not operate the destination %s and did not power the new VM off: whoever went back was told to shut it down first", j.Destination)
 	default:
 		m.traceDriver(drv, j)
 		if err := m.platform(j, "powering off the new VM", func() error { return st.Stop(j.VM) }); err != nil {
@@ -127,7 +127,7 @@ func (m *Manager) goBack(j *Job, typed string) error {
 			return fmt.Errorf("the new VM could not be powered off: %v. Nothing else was done and the source is left as it is. Shut the new VM down on the platform, then choose Go back again", err)
 		}
 		if j.State != "done" || j.VM == nil {
-			return errors.New("the machine changed while its new VM was powered off: look at its page")
+			return errors.New("something else happened to this machine while its new VM was powered off: look at its page")
 		}
 		b.VM = fmt.Sprintf("the new VM %q was powered off through its platform (not deleted; its disks are as they were at that moment)", j.VM.Name)
 	}
@@ -140,11 +140,15 @@ func (m *Manager) goBack(j *Job, typed string) error {
 	m.newJobToken(j, "the migration was undone after its cutover")
 	j.Detail = "went back after the cutover: " + b.VM + ". " + b.Source +
 		". " + goBackAgain + goBackCompare + ". Until then, what was written on the new VM since the cutover is on its disks only"
+	if s := domainTrust(j, m.Nodes[j.SourceNode], b.At); s != "" {
+		j.Detail += ". " + s
+	}
 	j.Tools, j.ToolsSince, j.ToolsSeen, j.toolsErr, j.toolsHinted = "", nil, nil, "", false
 	// The new VM is off: nothing is waited for from it, and what was found
 	// in it is found again by the next cutover's adaptation.
 	j.OldTools, j.OldToolsSince = nil, nil
-	j.ThenCutover, j.CutoverPlan, j.PlanWait = false, nil, ""
+	j.noCutoverAfter()
+	j.CutoverPlan, j.PlanWait = nil, ""
 	m.waveHoldFixed(j, "a person went back after its cutover")
 	j.Check, j.Back = nil, b
 	delete(m.checkOpen, j.ID)
@@ -157,6 +161,22 @@ func (m *Manager) goBack(j *Job, typed string) error {
 	return nil
 }
 
+// domainTrust: what may keep people from signing in on a Windows that comes
+// back after its new VM was the same computer of its domain for more than a
+// day, and the repair. "" for another system, a member of no domain, and a
+// domain controller (goBack has words of its own for it).
+func domainTrust(j *Job, src *Node, now time.Time) string {
+	if src == nil || src.Machine == nil || !strings.Contains(strings.ToLower(src.Machine.OS), "windows") || src.Machine.Domain == inventory.NoDomain ||
+		inventory.HasRole(rolesOf(j), inventory.RoleDC) || now.Sub(doneAt(j)) < 24*time.Hour {
+		return ""
+	}
+	said, dom := "If the source is a member of a domain, the new VM may have changed the password of the computer account they share there", "DOMAIN"
+	if d := src.Machine.Domain; d != "" {
+		said, dom = "The new VM may have changed the password of the computer account it shares with the source in the domain "+d, d
+	}
+	return said + ": if Windows on the source says that the trust relationship with the domain failed, sign in as a local administrator and run Test-ComputerSecureChannel -Repair -Credential " + dom + `\administrator in PowerShell`
+}
+
 // goBackSource brings the source back the way hcimig took it off, where
 // it can, and says what was done or what a person must do. after: what
 // the cutover was set to do to the source; lead: what the record's lines
@@ -167,61 +187,80 @@ func (m *Manager) goBackSource(j *Job, after, lead string) (said string, byHand 
 	if src == nil {
 		return "hcimig no longer knows the source: nothing was done to it", true
 	}
-	left := ""
+	left, leftHand := "", false
 	if l := svcLeftOnSource(j); len(l) > 0 {
-		left = "; the services that were stopped on it before the final copy stay stopped: start them by hand (" + strings.Join(l, ", ") + ")"
+		if src.AgentFiles != nil && !agentRemovedBy(src, j) && contains(src.Knows, KnowsServices) {
+			// Its agent is still there: it does it now, or as soon as it
+			// reports (noteServicesHeld).
+			src.svcOrder.due(j.ID, "start-services", m.now())
+			m.enqueue(src, Command{Cmd: "start-services", Job: j.ID, Services: l})
+			left = "; the services that were stopped on it before the final copy are started again by its agent (" + strings.Join(l, ", ") + ")"
+		} else {
+			left, leftHand = "; the services that were stopped on it before the final copy stay stopped: start them yourself ("+strings.Join(l, ", ")+")", true
+		}
 	}
 	switch {
+	case src.Machine != nil && src.Machine.BootImage && m.hciSourceOff(src) != "":
+		return m.hciSourceOff(src) + left, true
 	case src.Machine != nil && src.Machine.BootImage:
-		return "THE SOURCE MACHINE IS NOT RUNNING ITS OWN SYSTEM: it was started from the hcimig image for the copy. Start it from its own disk by hand" + left, true
+		return "The source does not run its own system: it was started from the hcimig boot image for the copy. Start it from its own disk" + left, true
 	case leftAloneFor(src) == leftAloneFiles:
 		return "the source is a disk image file: there is no machine to bring back", false
 	}
 	reader := src.VMRef != "" && src.AgentFiles == nil
+	if c := j.Check; after != "keep" && !reader && c != nil && src.online() && src.LastSeen.After(c.Since.Add(90*time.Second)) {
+		return srcReports + srcReportsLook + left, leftHand // it is on, and on the network, since before
+	}
 	switch after {
 	case "shutdown":
+		j.SrcNetOffFirst = len(j.SrcNetCards) > 0 // still off from the cutover before: they follow (srcBack)
 		switch {
 		case j.SrcWasOff:
 			// The lab, release 144: this said "the source, which was shut
 			// down for the cutover, is started again" of a source hcimig had
 			// found off and never shut down.
 			j.logStep(trace.Info, "power.source-on", trace.PhSkip, lead+": the source was off already before the final copy, and hcimig did not shut it down, so hcimig does not start it", trace.F{"source": src.Name, "was_off": true})
-			return leftOffSaid + left, left != ""
+			return leftOffSaid + left, leftHand
 		case reader && src.online():
 			m.enqueue(src, Command{Cmd: "start-source", Job: j.ID, Pass: j.PassNo})
-			j.logStep(trace.Info, "power.source-on", trace.PhStart, lead+": the source, which was shut down for the cutover, is asked to start again by its reader", trace.F{"source": src.Name})
-			said = "The source's reader was told to start the source VM again" + goBackAsked
-			m.srcBackAsked(j, lead, said, false)
+			j.logStep(trace.Info, "power.source-on", trace.PhStart, lead+": the source, which was told to shut down for the cutover, is asked to start again by its reader", trace.F{"source": src.Name})
+			said = "The source VM is started again through its platform" + goBackAsked
+			m.srcBackAsked(j, lead, said, false, nil)
 			return said + left, false
 		case reader:
-			return "THE SOURCE IS STILL OFF: its reader is not reporting, so hcimig cannot start it. Start it on its own platform by hand" + left, true
+			// The wish stays (srcback.go).
+			j.SrcOffFirst = true
+			m.srcDown(j, SrcDown{Wait: true, Said: srcBackOffWait})
+			return srcBackOffWait + left, true
 		}
-		return "THE SOURCE IS STILL OFF: it was shut down from inside for the cutover, and hcimig cannot start a machine that is off. Power it on by hand" + left, true
+		return stillOff + ": it was shut down from inside for the cutover, and hcimig cannot start a machine that is off. Start it yourself" + left, true
 	case "disconnect":
 		switch {
 		case reader && src.online() && len(j.SrcNetCards) > 0:
 			m.enqueue(src, Command{Cmd: "reconnect-source", Job: j.ID, Pass: j.PassNo, Cards: j.SrcNetCards})
 			j.logStep(trace.Info, "power.source-on", trace.PhStart, fmt.Sprintf(lead+": the source's %d network card(s) that were disconnected for the cutover are asked to be connected again by its reader", len(j.SrcNetCards)),
 				trace.F{"source": src.Name, "how": "reconnect", "cards": len(j.SrcNetCards)})
-			n := len(j.SrcNetCards)
+			cards := j.SrcNetCards
 			j.SrcNetCards = nil
-			said = fmt.Sprintf("The source's reader was told to connect again the %d network card(s) it had disconnected", n) + goBackAsked
-			m.srcBackAsked(j, lead, said, true)
+			said = fmt.Sprintf("The source's network cards that were disconnected (%d) are connected again through its platform", len(cards)) + goBackAsked
+			m.srcBackAsked(j, lead, said, true, cards)
 			return said + left, false
-		case reader && !src.online():
-			return "THE SOURCE IS STILL OFF THE NETWORK: its reader is not reporting, so hcimig cannot connect its network cards. Connect them on its own platform by hand" + left, true
+		case reader && len(j.SrcNetCards) > 0:
+			j.SrcNetOffFirst = true
+			m.srcDown(j, SrcDown{Net: true, Wait: true, Said: srcBackNetWait})
+			return srcBackNetWait + left, true
 		case reader:
-			return "THE SOURCE IS STILL OFF THE NETWORK: hcimig has no record of which of its network cards were disconnected. Connect them on its own platform by hand" + left, true
+			return stillOffNet + ": hcimig has no record of which of its network cards were disconnected. Connect them on its own platform" + left, true
 		}
-		return "THE SOURCE IS STILL OFF THE NETWORK: its network cards were disabled from inside for the cutover. Enable them on its own console by hand (Windows: Enable-NetAdapter -Name *; Linux: nmcli networking on, or restart it)" + left, true
+		return stillOffNet + ": its network cards were disabled from inside for the cutover. Enable them on its console (Windows: in Network Connections, ncpa.cpl, or with Enable-NetAdapter -Name *, which Windows 7 and Server 2008 R2 do not have; Linux with NetworkManager: nmcli networking on, a restart does not do it; another Linux: restart it)" + left, true
 	}
-	said = "Nothing was done to the source at the cutover: it is as it was. Check that its application answers and that nothing else took its address"
+	said = "Nothing was done to the source at the cutover: it is as it was. Check that its application answers and that nothing else took its IP address"
 	if agentRemovedBy(src, j) {
 		// Lab, 2026-12-10: "it is as it was" although hcimig had removed
 		// itself from it at that cutover.
-		said = "The source was left running at the cutover, and hcimig removed itself from it then: install hcimig on it again before the next copy (the same machine is taken as the same source). Check that its application answers and that nothing else took its address"
+		said = "The source was left running at the cutover, and hcimig removed itself from it then: install hcimig on it again before the next copy (the same machine is taken as the same source). Check that its application answers and that nothing else took its IP address"
 	}
-	return said + left, left != ""
+	return said + left, leftHand
 }
 
 // agentRemovedBy: hcimig was told to remove itself from src at job j's
@@ -255,30 +294,43 @@ func (m *Manager) backSourceEvent(j *Job, e *trace.Event) bool {
 		return false
 	}
 	b := j.Back
-	if b == nil || j.State != "failed" || j.FailedStep != stepGoBack {
+	if !wentBackNow(j) {
 		return m.givenUpSourceEvent(j, e)
 	}
+	net := cutAfter(j) == "disconnect"
+	if a := j.SrcBackAsk; a != nil {
+		net = a.Net
+	}
+	j.SrcBackAsk, j.SrcDown = nil, nil // answered
 	at := e.When().UTC().Format("15:04:05 MST")
-	what := "started the source VM again"
-	if cutAfter(j) == "disconnect" {
-		what = "connected the source's network cards again"
+	what := "The source VM was started again"
+	if net {
+		what = "The source's network cards were connected again"
 	}
 	old := b.Source
+	if e.Ph == trace.PhOK && cutAfter(j) == "shutdown" {
+		m.notePower(m.Nodes[j.SourceNode], false, time.Now())
+	}
 	switch {
 	case e.Ph == trace.PhOK && fieldTrue(e.F, "was_running"):
 		// The reader found it running: somebody started it outside
 		// hcimig (the lab, release 148). An older reader sends no field
 		// and keeps the sentence below.
-		b.Source, b.ByHand, b.SourceAt = "The source VM was running already when hcimig went back (started outside hcimig): nothing was started. Check that its application answers and that nothing else took its address", false, ptrTime(e.When().UTC())
+		said := "The source VM was running already when you went back, not started by hcimig: nothing was started"
+		if u := j.SrcUnsure; u != nil && u.Off == nil {
+			said = "The source VM runs: there was nothing to start" // nothing had said that it was off
+		}
+		b.Source, b.ByHand, b.SourceAt = said+". Check that its application answers and that nothing else took its IP address", false, ptrTime(e.When().UTC())
 	case e.Ph == trace.PhOK && fieldTrue(e.F, "already_connected"):
-		b.Source, b.ByHand, b.SourceAt = "The source's network cards were connected already when hcimig went back (connected outside hcimig): nothing was changed. Check that its application answers and that nothing else took its address", false, ptrTime(e.When().UTC())
+		b.Source, b.ByHand, b.SourceAt = "The source's network cards were connected already when you went back, not by hcimig: nothing was changed. Check that its application answers and that nothing else took its IP address", false, ptrTime(e.When().UTC())
 	case e.Ph == trace.PhOK:
-		b.Source, b.ByHand, b.SourceAt = "The source's reader "+what+" at "+at+". Check that its application answers and that nothing else took its address", false, ptrTime(e.When().UTC())
+		b.Source, b.ByHand, b.SourceAt = what+" at "+at+". Check that its application answers and that nothing else took its IP address", false, ptrTime(e.When().UTC())
 	default:
 		why := orText(e.Err, e.Msg)
-		b.Source, b.ByHand = "THE SOURCE WAS NOT BROUGHT BACK: its reader could not do it ("+why+"). Do it on its own platform by hand", true
+		b.Source, b.ByHand = "The source was not brought back ("+why+"). Do it on its own platform", true
+		m.srcDown(j, SrcDown{Net: net, Said: b.Source})
 	}
-	if i := strings.Index(old, "; the services that were stopped"); i >= 0 {
+	if i := strings.Index(old, svcLeftMark); i >= 0 {
 		b.Source += old[i:]
 	}
 	j.Detail = strings.Replace(j.Detail, old, b.Source, 1)
@@ -304,21 +356,28 @@ type SrcBackAsk struct {
 	Net  bool      `json:"net,omitempty"`
 	Lead string    `json:"lead,omitempty"`
 	Said string    `json:"said,omitempty"`
+	// Tries: how often the order was given again for want of an answer;
+	// Cards: what it names (Net), kept for that (srcback.go).
+	Tries int       `json:"tries,omitempty"`
+	Cards []NetCard `json:"cards,omitempty"`
+	// Silent: the reader did answer: the source's platform did not.
+	Silent bool `json:"silent,omitempty"`
 }
 
 // leadGoingBack: what the record's lines of going back begin with. Going
 // back takes the reader's answer into its own record (WentBack).
 const leadGoingBack = "going back"
 
+// svcLeftMark: what goBackSource adds to its sentence on the source when
+// services on it stay stopped begins so.
+const svcLeftMark = "; the services that were stopped"
+
 // srcBackAsked keeps that the reader was told to put the source back for
 // a cutover that did not happen, so that its answer reaches the record
-// and the machine's line (givenUpSourceEvent). m.mu held.
-func (m *Manager) srcBackAsked(j *Job, lead, said string, net bool) {
-	if lead == leadGoingBack {
-		j.SrcBackAsk = nil
-		return
-	}
-	j.SrcBackAsk = &SrcBackAsk{At: time.Now().UTC(), Pass: j.PassNo, Net: net, Lead: lead, Said: said}
+// and the machine's line (givenUpSourceEvent), and that it is told again
+// when no answer comes (srcback.go). m.mu held.
+func (m *Manager) srcBackAsked(j *Job, lead, said string, net bool, cards []NetCard) {
+	j.SrcBackAsk = &SrcBackAsk{At: m.now().UTC(), Pass: j.PassNo, Net: net, Lead: lead, Said: said, Cards: cards}
 }
 
 // givenUpSourceEvent takes the reader's answer to the order of
@@ -330,39 +389,48 @@ func (m *Manager) givenUpSourceEvent(j *Job, e *trace.Event) bool {
 	if a == nil || e.Pass != a.Pass {
 		return false
 	}
-	j.SrcBackAsk = nil
 	at := e.When().UTC().Format("15:04:05 MST")
 	var said string
 	byHand := false
+	if e.Ph == trace.PhOK {
+		j.lostGone() // the source works on from here
+		if !a.Net {
+			m.notePower(m.Nodes[j.SourceNode], false, time.Now())
+		}
+	}
 	switch {
 	case e.Ph == trace.PhOK && fieldTrue(e.F, "was_running"):
-		said = "The source VM was running already when its reader was to start it again (started outside hcimig): nothing was started. Check that its application answers"
-	case e.Ph == trace.PhOK && fieldTrue(e.F, "already_connected"):
-		said = "The source's network cards were connected already when its reader was to connect them again (connected outside hcimig): nothing was changed. Check that its application answers"
-	case e.Ph == trace.PhOK && a.Net:
-		said = "The source's reader connected the source's network cards again at " + at + ". Check that its application answers"
-	case e.Ph == trace.PhOK:
-		said = "The source's reader started the source VM again at " + at + ". Check that its application answers"
-	case a.Net:
-		said, byHand = "THE SOURCE'S NETWORK CARDS COULD NOT BE CONNECTED AGAIN: its reader could not do it ("+orText(e.Err, e.Msg)+"). Connect them on its own platform by hand", true
-	default:
-		said, byHand = "THE SOURCE COULD NOT BE STARTED AGAIN: its reader could not do it ("+orText(e.Err, e.Msg)+"). Start it on its own platform by hand", true
-	}
-	if a.Said != "" {
-		// The line may say it as a sentence or after a semicolon.
-		if strings.Contains(j.Detail, a.Said) {
-			in := said
-			if a.Said[0] >= 'a' && a.Said[0] <= 'z' && strings.HasPrefix(in, "The ") {
-				in = "the " + in[4:]
-			}
-			j.Detail = strings.Replace(j.Detail, a.Said, in, 1)
-		} else {
-			j.Detail = strings.Replace(j.Detail, sentenceStart(a.Said), said, 1)
+		said = "The source VM was running already, not started by hcimig: nothing was started. Check that its application answers"
+		if j.SrcOffFinal != "off" { // nothing had said so before the final copy: it may never have gone off
+			said = "The source VM runs: there was nothing to start. Check that its application answers"
 		}
+	case e.Ph == trace.PhOK && fieldTrue(e.F, "already_connected"):
+		said = "The source's network cards were connected already, not by hcimig: nothing was changed. Check that its application answers"
+	case e.Ph == trace.PhOK && a.Net:
+		said = "The source's network cards were connected again at " + at + ". Check that its application answers"
+	case e.Ph == trace.PhOK:
+		said = "The source VM was started again at " + at + ". Check that its application answers"
+	case a.Net:
+		said, byHand = stillOffNet+": its network cards could not be connected again ("+orText(e.Err, e.Msg)+"). Connect them on its own platform", true
+	default:
+		said, byHand = stillOff+": it could not be started again ("+orText(e.Err, e.Msg)+"). Start it on its own platform", true
+	}
+	// Where its platform did not answer, it may do so in some minutes, and at
+	// night nobody is there to do it by hand: the order is given again
+	// (srcBackAgainTick).
+	again := byHand && a.Tries+1 < srcBackTries && networkFailure(orText(e.Err, e.Msg))
+	if again {
+		said += ". hcimig has it tried again in a few minutes"
+	}
+	j.Detail, _ = putSaid(j.Detail, a.Said, said)
+	if j.SrcBackAsk, j.SrcDown = nil, nil; again {
+		a.At, a.Said, a.Silent = m.now().UTC(), said, true
+		j.SrcBackAsk = a
 	}
 	lvl := trace.Info
 	if byHand {
 		lvl = trace.Warn
+		m.srcDown(j, SrcDown{Net: a.Net, Said: said})
 	}
 	j.logStep(lvl, "", "", a.Lead+": "+said, trace.F{"by_hand": byHand})
 	return true
@@ -384,23 +452,31 @@ func cutAfter(j *Job) string {
 	return j.after()
 }
 
+// srcReports, srcReportsSince, srcReportsLook: a source whose own agent reports
+// after its cutover. Each is written out: the console's Thai texts go by them.
+const (
+	srcReports      = "The source is on again: hcimig's agent on it reports"
+	srcReportsSince = "The source is on again: hcimig's agent on it reports since "
+	srcReportsLook  = ". Check that its application answers and that nothing else took its IP address"
+)
+
 // backSourceSeen: the agent on a source that went back reports again, so
 // the source a person had to power on (or put back on the network) is on
 // again. The going back said "THE SOURCE IS STILL OFF" until then, and
 // kept saying it after the source was on and copied again (the lab,
 // release 141). m.mu held.
 func (m *Manager) backSourceSeen(n *Node) {
-	if n.Kind != "agent" || n.JobID == "" || n.Machine != nil && n.Machine.BootImage {
-		return
+	if n.Kind != "agent" || n.JobID == "" || n.Machine != nil && n.Machine.BootImage || n.VMRef != "" && n.AgentFiles == nil {
+		return // (a reader through the platform reports whether its VM is on or not)
 	}
 	j := m.Jobs[n.JobID]
-	if j == nil || j.SourceNode != n.ID || j.Back == nil || j.State != "failed" || j.FailedStep != stepGoBack || !strings.HasPrefix(j.Back.Source, "THE SOURCE IS STILL OFF") {
+	if j == nil || j.SourceNode != n.ID || j.Back == nil || j.State != "failed" || j.FailedStep != stepGoBack || !stillOffSaid(j.Back.Source) {
 		return
 	}
 	b, now := j.Back, time.Now().UTC()
 	old := b.Source
-	b.Source, b.ByHand, b.SourceAt = "The source is on again: hcimig's agent on it reports since "+clockAt(now)+". Check that its application answers and that nothing else took its address", false, &now
-	if i := strings.Index(old, "; the services that were stopped"); i >= 0 {
+	b.Source, b.ByHand, b.SourceAt = srcReportsSince+clockAt(now)+srcReportsLook, false, &now
+	if i := strings.Index(old, svcLeftMark); i >= 0 {
 		b.Source += old[i:]
 		b.ByHand = true
 	}
@@ -409,15 +485,21 @@ func (m *Manager) backSourceSeen(n *Node) {
 	m.save()
 }
 
+// stillOffSaid: s is the word that the source is still off, or off the network;
+// releases before this one wrote it in capitals.
+func stillOffSaid(s string) bool {
+	return strings.HasPrefix(s, stillOff) || strings.HasPrefix(s, strings.ToUpper(stillOff))
+}
+
 // goBackAgain: the step a machine that went back still needs, in its line.
-const goBackAgain = "To cut over again later: restart the new VM from the hcimig image (on this page), then copy and cut over"
+const goBackAgain = "To cut over again later: start the new VM from the boot image again (on this page), then copy and cut over"
 
 // goBackCompare follows goBackAgain in the line of a machine that went
 // back; goBackAsked: a reader was told to bring the source back and has
 // not said yet that it did.
 const (
 	goBackCompare = "; the next copy compares everything and sends only what differs"
-	goBackAsked   = " (the record says whether it did)"
+	goBackAsked   = " (the log says whether that worked)"
 )
 
 // backReimaged: the new VM of a machine that went back was restarted from
@@ -432,14 +514,14 @@ func (m *Manager) backReimaged(j *Job) {
 	}
 	now := time.Now().UTC()
 	b.Reimaged = &now
-	vm := "the new VM was powered off for going back and restarted from the hcimig image at " + clockAt(now) + ": it runs the boot image now and its disks are kept"
+	vm := "the new VM was powered off for going back and started from the boot image again at " + clockAt(now) + ": its disks are kept"
 	if j.VM != nil {
-		vm = fmt.Sprintf("the new VM %q was powered off for going back and restarted from the hcimig image at %s: it runs the boot image now and its disks are kept", j.VM.Name, clockAt(now))
+		vm = fmt.Sprintf("the new VM %q was powered off for going back and started from the boot image again at %s: its disks are kept", j.VM.Name, clockAt(now))
 	}
 	d := strings.Replace(j.Detail, b.VM, vm, 1)
 	// Said once (the lab, 2026-12-11: "the next copy compares everything
 	// and sends only what differs" twice, and a third time of the VM).
-	again := "To cut over again: copy and cut over (the next copy compares everything and sends only what differs; a cutover started before that copy runs it first, with the source on)"
+	again := "To cut over again: copy, then cut over (the next copy compares everything and sends only what differs)"
 	if strings.Contains(d, goBackAgain+goBackCompare) {
 		d = strings.Replace(d, goBackAgain+goBackCompare, again, 1)
 	} else {
@@ -448,7 +530,7 @@ func (m *Manager) backReimaged(j *Job) {
 	if b.SourceAt == nil && strings.Contains(b.Source, goBackAsked) {
 		// The reader has not said yet that it brought the source back:
 		// not left as a promise of a record line that may never come.
-		src := strings.Replace(b.Source, goBackAsked, "; it has not said yet that it did: look at the source on its platform", 1)
+		src := strings.Replace(b.Source, goBackAsked, "; that is not confirmed yet: look at the source on its platform", 1)
 		d = strings.Replace(d, b.Source, src, 1)
 		b.Source = src
 	}
@@ -499,10 +581,10 @@ func (m *Manager) waveHoldBy(j *Job, why string) {
 		return
 	}
 	w.Hold = &WaveHold{Job: j.ID, Name: j.Name, Why: truncRunes(why, 300), At: time.Now().UTC()}
-	text := fmt.Sprintf("wave %s is held: %s needs a look after its cutover, so the planned cutovers that are left in the wave wait (%d planned now, %d machines not cut over). Nothing that runs is stopped, and a cutover started by hand is not held. Release the hold on the wave's page, or fix this machine",
+	text := fmt.Sprintf("the planned cutovers of wave %s wait: %s needs a look after its cutover (%d planned now, %d machines not cut over). What runs is not stopped, and you can still start a cutover yourself. Fix this machine, or let the others go on (on the wave's page)",
 		w.Name, j.Name, planned, left)
 	j.logStep(trace.Warn, "check.wave-hold", trace.PhStart, text, trace.F{"wave": w.Name, "planned": planned, "left": left})
-	m.notify("problem", "check.wave-held", j, text)
+	m.notify("problem", "check.wave-held", j, fmt.Sprintf("it needs a look after its cutover, so the planned cutovers of its wave wait (%d planned now, %d machines not cut over). Fix it, or press Let the others go on on the wave's page", planned, left))
 }
 
 // waveHoldFixed: the machine that holds its wave is checked now, or was
@@ -533,9 +615,9 @@ func (m *Manager) waveHeld(j *Job) string {
 		// The text goes into j's own record (its wait reason, its log and a
 		// missed plan), which every account that sees j reads: it names the
 		// holder only when all of them see the holder too.
-		return fmt.Sprintf("wave %s is held: a machine of the wave needs a look after its cutover. The wave's page names it to an admin and to the accounts that see it; they release the hold there", w.Name)
+		return fmt.Sprintf("the planned cutovers of wave %s wait: one of its machines needs a look after its cutover. An admin, or whoever sees that machine, lets the others go on (on the wave's page)", w.Name)
 	}
-	return fmt.Sprintf("wave %s is held: %s needs a look after its cutover. Release the hold on the wave's page, or fix that machine", w.Name, w.Hold.Name)
+	return fmt.Sprintf("the planned cutovers of wave %s wait: %s needs a look after its cutover. Fix that machine, or let the others go on (on the wave's page)", w.Name, w.Hold.Name)
 }
 
 // holderHidden: an account that is not an admin sees j but not h, the

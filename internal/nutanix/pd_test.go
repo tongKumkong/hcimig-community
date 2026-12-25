@@ -179,6 +179,11 @@ func TestPDThreePasses(t *testing.T) {
 
 	// The last pass: 4 KiB on sata.0.
 	f.writeDisk(2, 512<<10, bytes.Repeat([]byte{0xcd}, 4096))
+	// The source was shut down for the cutover: the record serves a VM that is
+	// off as well.
+	f.mu.Lock()
+	f.vms[legacyUUID].power = "off"
+	f.mu.Unlock()
 	s3 := pdPass(t, c, dial, true)
 	for _, sd := range s3.Disks {
 		d := sd.(*Disk)
@@ -206,6 +211,68 @@ func TestPDThreePasses(t *testing.T) {
 		t.Fatalf("left after RemoveKept: %v", got)
 	}
 	checkClean(t, f)
+}
+
+// A backup product keeps its snapshot of the VM in the domain that the VM is in,
+// so in hcimig's. It is not hcimig's to delete, and Prism does not delete a domain
+// that holds one: the VM leaves the domain at once, and the domain goes when the
+// other snapshot has.
+func TestPDDomainWithSomebodyElsesSnapshot(t *testing.T) {
+	f, c, dial := pdFake(t)
+	name := pdName(legacyUUID, pdOwner)
+	tok := map[string]string{}
+	pass := func(c *Client, changed bool) {
+		t.Helper()
+		s := pdPass(t, c, dial, false)
+		for _, sd := range s.Disks {
+			d := sd.(*Disk)
+			if changed {
+				if _, err := d.ChangedSince(tok[d.key]); err != nil {
+					t.Fatalf("disk %s: %v", d.key, err)
+				}
+			}
+			tok[d.key] = d.ChangeToken()
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pass(c, false)
+	f.mu.Lock()
+	dom := f.pdst().doms[name]
+	// The hcimig before this one asked for seven days exactly.
+	dom.snaps[0].life = 7 * 24 * time.Hour
+	dom.snaps = append(dom.snaps, &fPDSnap{id: "70001", created: time.Now(), life: 30 * 24 * time.Hour, vms: []string{legacyUUID}})
+	f.mu.Unlock()
+	// Two copies by a reader that was started again: the older snapshot is
+	// known by the change token, and goes when it is not needed any more.
+	c = connectT(t, f, nil)
+	pass(c, true)
+	pass(c, true)
+	pass(c, true)
+	if got := strings.Join(f.pdInfo()[name], " "); !strings.Contains(got, "70001") || strings.Contains(got, "49864") || strings.Count(got, " ") != 2 {
+		t.Fatalf("the domain holds %s", got)
+	}
+
+	// The end, by the manager: another process.
+	c = connectT(t, f, nil)
+	err := c.RemoveKept(context.Background(), legacyUUID, pdOwner)
+	if err == nil || !strings.Contains(err.Error(), HeldText) || !strings.Contains(err.Error(), "until "+time.Now().Add(30*24*time.Hour).Format("2006-01-02")) {
+		t.Fatalf("said: %v", err)
+	}
+	f.mu.Lock()
+	vms := len(dom.vms)
+	f.mu.Unlock()
+	if got := f.pdInfo()[name]; vms != 0 || len(got) != 1 || got[0] != "70001" {
+		t.Fatalf("%d VMs in the domain, snapshots %v", vms, got)
+	}
+	// The backup product took its snapshot away.
+	f.mu.Lock()
+	dom.snaps = nil
+	f.mu.Unlock()
+	if err := c.RemoveKept(context.Background(), legacyUUID, pdOwner); err != nil || len(f.pdInfo()) != 0 {
+		t.Fatalf("%v, left: %v", err, f.pdInfo())
+	}
 }
 
 // A token of another route is refused: the whole disk is compared.
@@ -268,6 +335,7 @@ func TestPDFallsBack(t *testing.T) {
 		{"protect refused", "adding the VM to protection domain", func(f *fake) { f.pdst().refuse = "protect" }, false},
 		{"snapshot refused", "asking protection domain", func(f *fake) { f.pdst().refuse = "oob" }, false},
 		{"snapshot never shows", "was not available after", func(f *fake) { f.pdst().never = true }, false},
+		{"no alerts either", "was not available after", func(f *fake) { f.pdst().never, f.pdst().noAlerts = true, true }, false},
 		{"snapshot stays pending", "state PENDING", func(f *fake) { f.pdst().pending = 1000 }, false},
 		{"no cluster id", "did not report its id", func(f *fake) { f.noID = true }, false},
 		{"volume group refused", "reading the snapshot over iSCSI", func(f *fake) { f.vgFail = "kPermissionDenied" }, false},
@@ -324,6 +392,54 @@ func TestPDFallsBack(t *testing.T) {
 	}
 }
 
+// A cluster that cannot snapshot a VM through a protection domain says so in an
+// alert of the domain: that ends the waiting at once, an alert from before does
+// not, and the final copy does not ask again. A copy that got through ends that.
+func TestPDSnapshotCannotBeMade(t *testing.T) {
+	f, c, dial := pdFake(t)
+	st := f.pdst()
+	open := func(final bool) *Session {
+		t.Helper()
+		s, err := c.Open(legacyUUID, Options{Owner: pdOwner, ProtectionDomain: PDAuto, ISCSIDial: dial, LastPass: final, TaskTimeout: time.Minute})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	asked := func() int {
+		return f.count("POST " + v2Base + "/protection_domains/" + pdName(legacyUUID, pdOwner) + "/oob_schedules")
+	}
+	f.set(func() {
+		st.raise("an old one about {vm_name}", "web01")
+		st.never, st.alert = true, "{vm_name} has a virtual TPM"
+	})
+	t0 := time.Now()
+	s := open(false)
+	if n := strings.Join(s.Machine.Notes, "\n"); s.pdRoute || !strings.Contains(n, "raised an alert: Snapshot failed: web01 has a virtual TPM") || strings.Contains(n, "an old one") {
+		t.Fatalf("notes: %s", n)
+	}
+	if d := time.Since(t0); d > 20*time.Second {
+		t.Fatalf("waited %s", d)
+	}
+	if n := asked(); n != 1 {
+		t.Fatalf("asked for %d snapshots", n)
+	}
+	s = open(true)
+	if n := strings.Join(s.Machine.Notes, "\n"); asked() != 1 || !strings.Contains(n, "a final copy does not try again") {
+		t.Fatalf("the final copy asked again (%d); notes: %s", asked(), n)
+	}
+	f.set(func() { st.never, st.alert = false, "" })
+	if s = open(false); !s.pdRoute {
+		t.Fatalf("not tried again: %v", s.Machine.Notes)
+	}
+	if s = open(true); !s.pdRoute {
+		t.Fatalf("the final copy still skips it: %v", s.Machine.Notes)
+	}
+}
+
 // A changed-regions failure: that disk is compared whole, the pass goes on.
 func TestPDRegionsFail(t *testing.T) {
 	f, c, dial := pdFake(t)
@@ -337,7 +453,7 @@ func TestPDRegionsFail(t *testing.T) {
 		t.Fatal("a refused answer accepted")
 	}
 	// Live file paths are refused by the cluster, as seen.
-	if _, err := c.changedRegions(context.Background(), "/default-container/.acropolis/vmdisk/vd-scsi-0", "", 1<<20); err == nil || !IsStatus(err, 400) {
+	if _, _, err := c.changedRegions(context.Background(), "/default-container/.acropolis/vmdisk/vd-scsi-0", "", 1<<20); err == nil || !IsStatus(err, 400) {
 		t.Fatalf("a live path: %v", err)
 	}
 }

@@ -10,7 +10,7 @@
 set -e
 if [ "${1:-}" != --inside ]; then
   root=$(cd "$(dirname "$0")/.." && pwd)
-  exec docker run --rm -v "$root":/src:ro "${HCIMIG_TEST_IMAGE:-ubuntu:26.04}" bash /src/scripts/test-finalize-winvirtio.sh --inside
+  exec docker run --rm --tmpfs /small:size=36m -v "$root":/src:ro "${HCIMIG_TEST_IMAGE:-ubuntu:26.04}" bash /src/scripts/test-finalize-winvirtio.sh --inside
 fi
 need="jq hivexget hivexregedit python3"
 for c in $need; do command -v "$c" >/dev/null 2>&1 || miss=1; done
@@ -29,10 +29,13 @@ log()  { echo "[finalize] $*" >> "$T/log"; }
 warn() { echo "[finalize] WARN: $*" >> "$T/log"; }
 fact() { :; }
 eval "$(sed -n '/^ci() {/,/^}/p' "$FIN")"
-eval "$(sed -n '/^win_os_line() {/,/^}/p' "$FIN")"
+eval "$(sed -n '/^win_os_line() {/,/^}/p; /^free_bytes() {/,/^}/p; /^put_text() {/,/^}/p' "$FIN")"
 declare -A OPT
 opt()  { local v=${OPT[$1]:-}; echo "${v:-$2}"; }
 label_like() { :; }
+# What writes a registry file (hcimig hive) has its own test: test-finalize-winwrite.sh.
+HCIMIG_BIN=$T/hcimig; printf '#!/bin/sh\ncase "$2" in settle) cp "$3" "$4"; echo clean ;; put) cat "$3" > "$4" ;; esac\n' > "$HCIMIG_BIN"; chmod +x "$HCIMIG_BIN"
+eval "$(sed -n '/^# BEGIN winwrite/,/^# END winwrite/p' "$FIN")"
 eval "$(sed -n '/^# BEGIN winvirtio/,/^# END winvirtio/p' "$FIN")"
 eval "$(sed -n '/^# BEGIN guesttools/,/^# END guesttools/p' "$FIN")"
 type tools_firstboot_linux >/dev/null 2>&1 && ok "the guesttools block loads on its own" || { fail "guesttools block not found"; exit 1; }
@@ -105,7 +108,7 @@ apply() { # runs what fix_windows does around win_virtio
   fi
   if [ "$WIN_VIRTIO" = injected ]; then
     hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$H" "$REG" 2>"$T/merge.err" || fail "the generated registry lines do not merge: $(cat "$T/merge.err")"
-    win_device_path "$SW" || fail "DevicePath not set: $(cat /tmp/hivex-sw.log 2>/dev/null)"
+    win_device_path "$SW" || fail "DevicePath not set: $HIVE_WHY"
   fi
 }
 val() { hivexget "$1" "$2" "$3" 2>/dev/null | tr -d '\r'; }
@@ -157,11 +160,21 @@ grep -q 'VMOptimizationTools.exe /quiet >>' "$FBD/hcimig-run.cmd" && ! grep -q '
 RUN=$(tr -d '\r' < "$FBD/hcimig-run.cmd")
 lno() { printf '%s\n' "$RUN" | grep -n -F -- "$1" | head -1 | cut -d: -f1; }
 [ "$(lno 'pnputil /add-driver "%VIOSER%" /install')" -lt "$(lno 'VMOptimizationTools.exe /quiet >>')" ] && [ "$(lno 'pnputil -i -a "%VIOSER%"')" -lt "$(lno 'VMOptimizationTools.exe /quiet >>')" ] && [ "$(lno 'set VIOSER=%SystemRoot%\Drivers\hcimig-virtio\vioserial\vioser.inf')" -lt "$(lno 'pnputil /add-driver')" ] && ok "the driver of HCI's communication device is offered to Windows before the installer runs" || fail "no driver install before the installer"
-[ "$(lno 'if "%WLH%"=="1" for %%d in (viostor vioscsi netkvm balloon)')" -lt "$(lno 'VMOptimizationTools.exe /quiet >>')" ] && [ "$(lno 'ver | find "Version 6.0."')" -lt "$(lno 'if "%WLH%"=="1" for')" ] && ok "Vista / Server 2008: Windows is given the drivers before the installer, which cannot add them there" || fail "no drivers before the installer for Vista / Server 2008"
+[ "$(lno 'if "%WLH%"=="1" for %%d in (viostor vioscsi netkvm balloon)')" -lt "$(lno 'VMOptimizationTools.exe /quiet >>')" ] && [ "$(lno 'ver | find " 6.0."')" -lt "$(lno 'if "%WLH%"=="1" for')" ] && ok "Vista / Server 2008: Windows is given the drivers before the installer, which cannot add them there" || fail "no drivers before the installer for Vista / Server 2008"
 [ "$(lno 'ping -n 61')" -lt "$(lno 'VMOptimizationTools.exe /quiet >>')" ] && ok "it waits until Windows has finished starting before the installer runs" || fail "no wait before the installer"
 printf '%s\n' "$RUN" | grep -q 'if not exist "%RES%" goto installed' && printf '%s\n' "$RUN" | grep -q 'type "%RES%" >> "%LOG%"' && printf '%s\n' "$RUN" | grep -q 'if %TRY% GEQ 5 goto failed' && ok "the installer's failure file decides, its text goes to the log, and it is tried again" || fail "failure file not handled: $RUN"
 [ "$(lno 'if exist hcimig-started.flag goto interrupted')" -lt "$(lno 'echo x> hcimig-started.flag')" ] && [ "$(lno 'echo x> hcimig-started.flag')" -lt "$(lno ':again')" ] && ok "an installer that Windows restarted under is never started again" || fail "no guard against a second run after a restart"
 [ "$(lno 'ping -n 61')" -lt "$(lno 'set WAITRC=%ERRORLEVEL%')" ] && [ "$(lno 'if not "%WAITRC%"=="0" goto waitcut')" -lt "$(lno 'echo x> hcimig-started.flag')" ] && [ "$(printf '%s\n' "$RUN" | sed -n '/^:waitcut$/,/^:interrupted$/p' | grep -c -e '^exit /b 0$' -e 'goto remove' -e 'hcimig-started.flag')" = 1 ] && printf '%s\n' "$RUN" | sed -n '/^:waitcut$/,/^:interrupted$/p' | grep -q '^exit /b 0$' && ok "a wait that Windows cut short leaves no mark of a started installer and keeps the service for the next start" || fail "no guard for a wait that was cut short"
+# "ver" says the word before the number in Windows' own language (Dutch: "[versie 5.1.2600]").
+bad=""; n=0
+while IFS= read -r p; do
+  n=$((n+1))
+  for w in Version version versie Versione; do
+    hits=0; for v in 5.2.3790 6.0.6003 6.1.7601 10.0.20348; do [[ "Microsoft Windows [$w $v]" != *"$p"* ]] || hits=$((hits+1)); done
+    [ "$hits" = 1 ] || bad="$bad; \"$p\" fits $hits of 4 versions as \"[$w ...]\""
+  done
+done < <(sed -n 's/.*ver | find "\([^"]*\)".*/\1/p' "$FIN" | sort -u)
+[ "$n" = 3 ] && [ -z "$bad" ] && ok "the version of Windows is told by its number, whatever the language" || fail "$n text(s) looked for in the output of ver$bad"
 printf '%s\n' "$RUN" | grep -q 'if %N% GTR 5 goto toomany' && ok "starts of Windows that end before the installer ran are repeated, at most five times" || fail "no limit on repeated starts"
 [ "$(printf '%s\n' "$RUN" | tail -2 | head -1)" = 'reg delete "HKLM\SYSTEM\CurrentControlSet\Services\hcimig-vmtools" /f >nul 2>&1' ] && [ "$(printf '%s\n' "$RUN" | tail -1)" = 'rd /s /q "%FB%" >nul 2>&1' ] && [ "$(printf '%s\n' "$RUN" | grep -c '^goto remove$')" = 4 ] && ok "every ending removes the one-time service, also straight from the registry, and last the script's own folder" || fail "service removal: $(printf '%s\n' "$RUN" | tail -4)"
 printf '%s\n' "$RUN" | sed -n '/^:remove$/,$p' | grep -q '^cd /d "%SystemRoot%\\Temp"$' && ok "the removal starts outside the folders it removes" || fail "no cd before the removal"
@@ -183,7 +196,7 @@ echo x> hcimig-started.flag
 :again
 set VIOSER=%SystemRoot%\Drivers\hcimig-virtio\vioserial\vioser.inf
 set PNPNEW=0
-ver | find "Version 10." >nul && set PNPNEW=1
+ver | find " 10." >nul && set PNPNEW=1
 if exist "%VIOSER%" if "%PNPNEW%"=="1" pnputil /add-driver "%VIOSER%" /install >> "%LOG%" 2>&1
 if exist "%VIOSER%" if "%PNPNEW%"=="0" pnputil -i -a "%VIOSER%" >> "%LOG%" 2>&1
 VMOptimizationTools.exe /quiet >> "%LOG%" 2>&1
@@ -220,7 +233,7 @@ FBD="$R/Windows/Temp/hcimig-firstboot"
 PS1=$(tr -d '\r' < "$FBD/hcimig-report.ps1")
 printf '%s\n' "$PS1" | grep -q 'SecurityProtocol = 3072' && printf '%s\n' "$PS1" | grep -q 'ServerCertificateValidationCallback' && printf '%s\n' "$PS1" | grep -q 'Timeout = 10000' && ! printf '%s\n' "$PS1" | grep -qE 'Invoke-RestMethod|ConvertTo-Json|\[ordered\]|-Tail ' && ok "Windows: the reporter forces TLS 1.2, checks the certificate's fingerprint, ends every send after 10 s, and uses nothing newer than PowerShell 2.0" || fail "reporter content"
 OWN=$(printf '%s\n' "$PS1" | grep -n 'hcimig-report.exe' | head -1 | cut -d: -f1); NET=$(printf '%s\n' "$PS1" | grep -n 'HttpWebRequest' | head -1 | cut -d: -f1)
-[ -n "$OWN" ] && [ "$OWN" -lt "$NET" ] && printf '%s\n' "$PS1" | grep -q 'if ((0, 3) -contains \$st) { exit 0 }' && printf '%s\n' "$PS1" | grep -A3 '(0, 3, 4) -contains \$st' | grep -q '^      continue$' && ok "Windows: hcimig's own program is asked first, and its word is final (not sent: only the program again, after the wait)" || fail "Windows: the own program is not asked first"
+[ -n "$OWN" ] && [ "$OWN" -lt "$NET" ] && printf '%s\n' "$PS1" | grep -q 'if ((0, 3) -contains \$st) { Remove-Item \$mark; exit 0 }' && printf '%s\n' "$PS1" | grep -A3 '(0, 3, 4) -contains \$st' | grep -q '^      continue$' && ok "Windows: hcimig's own program is asked first, and its word is final (not sent: only the program again, after the wait)" || fail "Windows: the own program is not asked first"
 RUN=$(tr -d '\r' < "$FBD/hcimig-run.cmd")
 lno() { printf '%s\n' "$RUN" | grep -n -F -- "$1" | head -1 | cut -d: -f1; }
 [ "$(lno 'icacls "%FB%\report.conf" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F')" -lt "$(lno '%REP% start')" ] && printf '%s\n' "$RUN" | grep -q 'S-1-5-32-544:F >nul 2>&1 || del /f /q "%FB%\\report.conf"' && ok "Windows: the code is made readable by SYSTEM and Administrators only (by SID) before any report, and removed where that fails" || fail "ACL line: $RUN"
@@ -233,6 +246,12 @@ for s in ':installed' ':failed' ':interrupted' ':toomany'; do
   printf '%s\n' "$sec" | grep -q '^%REP% ' || fail "$s: no report before the removal"
 done; ok "Windows: every ending reports before the one-time folder (and with it the code) is removed"
 [ "$(printf '%s\n' "$RUN" | tail -1)" = 'rd /s /q "%FB%" >nul 2>&1' ] && ok "Windows: the code goes with the folder at every ending" || fail "last line"
+# A last report that reached nobody: asked for again as the last thing
+# before the removal, and a start of Windows in between goes back to it.
+LATE='"%FB%\hcimig-report.exe" later "%FB%" %REP% <nul >> "%LOG%" 2>&1'
+[ "$(lno ':remove')" -lt "$(lno ':late')" ] && [ "$(lno ':late')" -lt "$(lno "$LATE")" ] && [ "$(lno "$LATE")" -lt "$(lno 'sc config hcimig-vmtools start= disabled')" ] && ok "Windows: a last report that reached nobody is said again before anything is removed" || fail "no later report, or out of place: $RUN"
+[ "$(lno 'hcimig-report.ps1" set REP=')" -lt "$(lno 'if exist "%FB%\hcimig-late.flag" goto late')" ] && [ "$(lno 'if exist "%FB%\hcimig-late.flag" goto late')" -lt "$(lno '%REP% start')" ] && ok "Windows: a start in between goes on with that report, the installer does not run again" || fail "no way back to the later report"
+printf '%s\n' "$RUN" | grep -F "$LATE" | grep -q '^if not "%OWN%"=="failed" if exist "%FB%\\hcimig-late.flag" if exist "%FB%\\report.conf" ' && ok "Windows: not from a folder others may write to, and not without the report settings" || fail "the later report is not guarded"
 GOT=$(printf '%s\n' "$RUN" | grep -Fx -f <(printf '%s\n' "$PROVEN"))
 [ "$GOT" = "$PROVEN" ] && ok "Windows: with reports, the commands proven on the lab are still all there, in their order" || fail "proven commands changed: $GOT"
 if command -v pwsh >/dev/null 2>&1; then
@@ -311,11 +330,11 @@ is "$TOOLS_SCHEDULED" linux "Linux: tools scheduled for the first start"
 grep -q 'ExecStart=/bin/sh /var/lib/hcimig-tools/run-once.sh' "$L/etc/systemd/system/hcimig-vmtools.service" && grep -q 'Type=simple' "$L/etc/systemd/system/hcimig-vmtools.service" && ok "Linux: the unit runs the script once" || fail "unit content"
 grep -q 'install.sh -scmtinstall </dev/null' "$L/var/lib/hcimig-tools/run-once.sh" && ok "Linux: the installer runs unattended, with no terminal to ask" || fail "run-once.sh does not run the installer unattended"
 grep -q 'TimeoutStartSec=infinity' "$L/etc/systemd/system/hcimig-vmtools.service" && ! grep -q 'Type=oneshot' "$L/etc/systemd/system/hcimig-vmtools.service" && ok "Linux: no time limit on the installer, and the start of the system does not wait for it" || fail "the unit has a time limit or holds up the start"
-[ "$(grep -n 'systemctl disable\|install.sh -scmtinstall' "$L/var/lib/hcimig-tools/run-once.sh" | head -1 | grep -c scmtinstall)" = 1 ] && ok "Linux: the unit is removed only after the installer (a reload of systemd in between must not change how it runs)" || fail "the unit is removed before the installer ends"
+[ "$(grep -n '^finish "$rc"\|install.sh -scmtinstall' "$L/var/lib/hcimig-tools/run-once.sh" | head -1 | grep -c scmtinstall)" = 1 ] && [ "$(grep -c 'systemctl disable' "$L/var/lib/hcimig-tools/run-once.sh")" = 1 ] && sed -n '/^finish() {/,/^}/p' "$L/var/lib/hcimig-tools/run-once.sh" | grep -q 'systemctl disable' && ok "Linux: the unit is removed only after the installer (a reload of systemd in between must not change how it runs)" || fail "the unit is removed before the installer ends"
 [ -x "$L/var/lib/hcimig-tools/run-once.sh" ] && sh -n "$L/var/lib/hcimig-tools/run-once.sh" && ok "Linux: the script is executable and parses" || fail "run-once.sh not runnable"
 # run it for real against a stand-in installer: it removes itself after success
 RUNR=$T/runroot; rm -rf "$RUNR"; mkdir -p "$RUNR/var/lib/hcimig-tools" "$RUNR/var/log" "$RUNR/etc/systemd/system/multi-user.target.wants"
-sed "s#/var/lib/hcimig-tools#$RUNR/var/lib/hcimig-tools#g; s#/var/log/#$RUNR/var/log/#g; s#/etc/systemd/system#$RUNR/etc/systemd/system#g; s#^systemctl #true #" "$L/var/lib/hcimig-tools/run-once.sh" > "$RUNR/run.sh"
+sed "s#/var/lib/hcimig-tools#$RUNR/var/lib/hcimig-tools#g; s#/var/log/#$RUNR/var/log/#g; s#/etc/systemd/system#$RUNR/etc/systemd/system#g; s#^ *systemctl #true #" "$L/var/lib/hcimig-tools/run-once.sh" > "$RUNR/run.sh"
 printf '#!/bin/bash\necho "args: $*"; [ -e %s ] && echo "UNIT-STILL-THERE"; read -r x && echo "ASKED" ; exit 0\n' "$RUNR/etc/systemd/system/hcimig-vmtools.service" > "$RUNR/var/lib/hcimig-tools/install.sh"; : > "$RUNR/etc/systemd/system/hcimig-vmtools.service"
 sh "$RUNR/run.sh"
 grep -q UNIT-STILL-THERE "$RUNR/var/log/hcimig-vmtools.log" && ok "Linux: run for real, the unit's file is still there while the installer runs" || fail "the unit was gone while the installer ran"
@@ -382,7 +401,7 @@ rsetup() {
   rm -rf "$RR"; mkdir -p "$RR/var/lib/hcimig-tools" "$RR/var/log" "$RR/etc/systemd/system" "$RR/out"
   cp -p "$LD/report.conf" "$RR/var/lib/hcimig-tools/"
   sed "s#/var/lib/hcimig-tools#$RR/var/lib/hcimig-tools#g; s#/var/log/#$RR/var/log/#g" "$LD/report.sh" > "$RR/var/lib/hcimig-tools/report.sh"
-  sed "s#/var/lib/hcimig-tools#$RR/var/lib/hcimig-tools#g; s#/var/log/#$RR/var/log/#g; s#/etc/systemd/system#$RR/etc/systemd/system#g; s#^systemctl #true #" "$LD/run-once.sh" > "$RR/run.sh"
+  sed "s#/var/lib/hcimig-tools#$RR/var/lib/hcimig-tools#g; s#/var/log/#$RR/var/log/#g; s#/etc/systemd/system#$RR/etc/systemd/system#g; s#^ *systemctl #true #" "$LD/run-once.sh" > "$RR/run.sh"
   : > "$RR/etc/systemd/system/hcimig-vmtools.service"
 }
 rinst() { printf '#!/bin/bash\ndate +%%s > %s/out/inst-start\necho "unpacking VMOptimizationToolsLinux.tar.gz"\necho "dracut: FAILED to build /boot/initramfs-x.img"\nexit %s\n' "$RR" "$1" > "$RR/var/lib/hcimig-tools/install.sh"; }
@@ -466,6 +485,33 @@ rsetup; rinst 0; own 'exit 126'; rrun ok
 [ "$(ls "$RR"/out/req.*.args | wc -l)" = 2 ] && grep -q "cannot run here (status 126)" "$RR/var/log/hcimig-vmtools.log" && ok "Linux: where the program cannot run, curl sends" || fail "no fallback: $(cat "$RR/var/log/hcimig-vmtools.log")"
 rsetup; rinst 3; own 'exit 4'; rrun ok; rrun ok; rrun ok
 [ ! -e "$RR/var/lib/hcimig-tools/hcimig-report" ] && [ -e "$RR/var/lib/hcimig-tools/install.sh" ] && ok "Linux: after giving up the program is removed too" || fail "the program stayed"
+# g: a last report that reached nobody (a new VM started without its
+#    network): "hcimig-report later" is asked before anything is removed. A
+#    restart in between comes back to it and does not install again.
+late() { # WHAT the stand-in does first when it is asked for later
+  cat > "$RR/var/lib/hcimig-tools/hcimig-report" <<LATE
+#!/bin/sh
+if [ "\$1" != later ]; then
+  [ -n "\$HCIMIG_REP_LATE" ] || { echo "not sent to https://192.0.2.10:8443: no route to host"; exit 4; }
+  cat "\$2" >> $RR/out/late.json; echo "sent to https://192.0.2.10:8443 (HTTP 200)"; exit 0
+fi
+echo "\$@" >> $RR/out/late.args; ls $RR/etc/systemd/system >> $RR/out/late.args
+$1
+shift 2; IFS='
+'
+HCIMIG_REP_LATE=1 "\$@" \$(cat $RR/var/lib/hcimig-tools/later-ok)
+LATE
+  chmod 700 "$RR/var/lib/hcimig-tools/hcimig-report"
+}
+rsetup; rinst 0; late 'kill -9 $PPID; exit 1'; rrun ok 2>/dev/null
+RD=$RR/var/lib/hcimig-tools
+[ "$(sed -n '1p;2p;3p;6p' "$RD/later-ok" | tr '\n' ' ')" = "ok 1 0 done " ] && [ "$(cat "$RD/ended")" = 0 ] && [ -s "$RD/report.conf" ] && [ -e "$RR/etc/systemd/system/hcimig-vmtools.service" ] && ok "Linux: the last report is kept for later with its words; the unit and the files stay for it" || fail "later: $(ls -la "$RD"; cat "$RD/later-ok")"
+grep -qx "later $RD sh $RD/report.sh" "$RR/out/late.args" && ok "Linux: hcimig's own program is told the folder and the reporter" || fail "later: $(cat "$RR/out/late.args")"
+late :; rrun ok
+[ "$(grep -c 'installer ended' "$RR/var/log/hcimig-vmtools.log")" = 1 ] && [ ! -e "$RD" ] && [ ! -e "$RR/etc/systemd/system/hcimig-vmtools.service" ] && ok "Linux: after a restart the report is said, the installer does not run again, and everything is removed" || fail "after a restart: $(ls -la "$RD" 2>&1; cat "$RR/var/log/hcimig-vmtools.log")"
+is "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["event"], d["try"], d["exit"], d["wrapper"])' "$RR/out/late.json")" "ok 1 0 done" "Linux: the later report is the one that was lost"
+rsetup; rinst 0; late :; sed -i 's/^  \[ -n .*exit 4; }$//' "$RD/hcimig-report"; rrun ok
+[ ! -e "$RR/out/late.args" ] && [ ! -e "$RD" ] && ok "Linux: a report that arrived is not kept" || fail "later was asked for a report that arrived"
 # Which build is placed: by the system's own loader / SysWOW64.
 TOOLS_REPORT_PROGS=$T/progs; mkdir -p "$TOOLS_REPORT_PROGS"; for p in linux-386 linux-amd64 windows-386 windows-amd64; do echo $p > "$TOOLS_REPORT_PROGS/$p"; done
 placed() { local root=$T/pr; rm -rf "$root"; mkdir -p "$root/d" "$root/lib64" "$root/Windows"; [ -z "$2" ] || mkdir -p "$(dirname "$root/$2")"; [ -z "$2" ] || ln -sf /nowhere "$root/$2"; tools_report_prog "$root/d" "$1"; cat "$root"/d/* 2>/dev/null; }
@@ -512,11 +558,23 @@ HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"
 oldroot off; : > "$L/etc/debian_version"; printf '#!/bin/sh\nexit 0\n' > "$L/etc/rc.local"; chmod 644 "$L/etc/rc.local"
 : > "$T/log"; HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"
 [ -z "$TOOLS_SCHEDULED" ] && ! grep -q "$MARK" "$L/etc/rc.local" && [ ! -x "$L/etc/rc.local" ] && [ ! -e "$L/var/lib/hcimig-tools" ] && grep -q 'not set to run' "$T/log" && ok "an rc.local that is switched off is left alone, and the log says to install by hand" || fail "switched-off rc.local was touched: $(cat "$T/log")"
+# A system whose disk these copies would fill, and one whose rc.local cannot
+# be written: nothing is left in them, and the record says what is missing.
+roomfor() { # MB of the package: of the 36 MB in /var/lib 32 stay free
+  mkdir -p "$T/tools2/viostor"; cp "$TOOLS/install.sh" "$T/tools2/"; head -c "$1"M /dev/zero > "$T/tools2/VMOptimizationToolsLinux.tar.gz"
+  oldroot room; mkdir -p /small/lib; rmdir "$L/var/lib"; ln -s /small/lib "$L/var/lib"; : > "$L/etc/debian_version"; : > "$T/log"
+  HCIMIG_TOOLS_DIR=$T/tools2 tools_firstboot_linux "$L"
+}
+roomfor 8; [ -z "$TOOLS_SCHEDULED" ] && [ -z "$(ls -A /small/lib)" ] && [ ! -e "$L/etc/rc.local" ] && grep -q "WARN: guest tools: not installed by hcimig: their installer does not fit into /var/lib of this system (36 MB free)" "$T/log" && ok "a system without room for the installer: nothing is copied, and the record says so" || fail "no room: $(ls -A /small/lib; cat "$T/log")"
+roomfor 1; [ "$TOOLS_SCHEDULED" = linux ] && [ -s /small/lib/hcimig-tools/install.sh ] && ok "  with a smaller package it is placed" || fail "small package: $(cat "$T/log")"
+oldroot full; : > "$L/etc/debian_version"; printf '#!/bin/sh\nexit 0\n' > "$L/etc/rc.local"; chmod 755 "$L/etc/rc.local"; : > "$T/log"
+( free_bytes() { echo 0; }; HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"; echo "scheduled=$TOOLS_SCHEDULED" >> "$T/log" )
+grep -qx "scheduled=" "$T/log" && [ "$(cat "$L/etc/rc.local")" = "$(printf '#!/bin/sh\nexit 0')" ] && [ ! -e "$L/var/lib/hcimig-tools" ] && grep -q "WARN: guest tools: not installed by hcimig: /etc/rc.local, which would start" "$T/log" && ok "an rc.local that cannot be written keeps its text, and no copies are left" || fail "rc.local not written: $(cat "$T/log")"
 # The run itself, on the Red Hat 6 style root: the installer is called, the
 # lines go, everything else in rc.local stays, the link stays a link.
 L=$T/rh6; RUNR=$T/runroot2; rm -rf "$RUNR"; mkdir -p "$RUNR/var/lib/hcimig-tools" "$RUNR/var/log" "$RUNR/etc/rc.d" "$RUNR/etc/init.d"
 cp "$L/etc/rc.d/rc.local" "$RUNR/etc/rc.d/rc.local"; ln -s rc.d/rc.local "$RUNR/etc/rc.local"
-sed "s#/var/lib/hcimig-tools#$RUNR/var/lib/hcimig-tools#g; s#/var/log/#$RUNR/var/log/#g; s#/etc/systemd/system#$RUNR/etc/systemd/system#g; s#/etc/rc.d/rc.local#$RUNR/etc/rc.d/rc.local#g; s# /etc/rc.local# $RUNR/etc/rc.local#g; s#/etc/init.d/after.local#$RUNR/etc/init.d/after.local#g; s#^systemctl #true #" "$L/var/lib/hcimig-tools/run-once.sh" > "$RUNR/run-once.sh"
+sed "s#/var/lib/hcimig-tools#$RUNR/var/lib/hcimig-tools#g; s#/var/log/#$RUNR/var/log/#g; s#/etc/systemd/system#$RUNR/etc/systemd/system#g; s#/etc/rc.d/rc.local#$RUNR/etc/rc.d/rc.local#g; s# /etc/rc.local# $RUNR/etc/rc.local#g; s#/etc/init.d/after.local#$RUNR/etc/init.d/after.local#g; s#^ *systemctl #true #" "$L/var/lib/hcimig-tools/run-once.sh" > "$RUNR/run-once.sh"
 printf '#!/bin/bash\necho "args: $*"; exit 0\n' > "$RUNR/var/lib/hcimig-tools/install.sh"
 sh "$RUNR/run-once.sh"
 grep -q 'args: -scmtinstall' "$RUNR/var/log/hcimig-vmtools.log" && ! grep -q "$MARK" "$RUNR/etc/rc.d/rc.local" && grep -q 'touch /var/lock/subsys/local' "$RUNR/etc/rc.d/rc.local" && [ -L "$RUNR/etc/rc.local" ] && [ ! -e "$RUNR/var/lib/hcimig-tools" ] && ok "the run from rc.local installs once, removes its two lines and the copies, and keeps the rest" || { fail "run from rc.local left something wrong"; cat "$RUNR/etc/rc.d/rc.local" "$RUNR/var/log/hcimig-vmtools.log"; ls -la "$RUNR/etc"; }

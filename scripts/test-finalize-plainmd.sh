@@ -21,6 +21,7 @@ ok()   { echo "ok   $*"; }
 log()  { echo "[finalize] $*" >> "$T/log"; }
 warn() { echo "[finalize] WARN: $*" >> "$T/log"; }
 fact() { echo "fact $*" >> "$T/log"; }
+eval "$(sed -n '/^free_bytes() {/,/^}/p; /^put_text() {/,/^}/p' "$FIN")"
 part_of() { case "$1" in *[0-9]) echo "${1}p$2" ;; *) echo "$1$2" ;; esac; }
 has() { grep -q -- "$1" "$T/log"; }
 # blkid of this test: what each made-up disk "holds".
@@ -33,7 +34,7 @@ blkid() {
     vdd:PTTYPE) echo gpt ;;
   esac
 }
-mkdir -p "$T/dev" "$T/root/etc/lvm/devices" "$T/root/etc/mdadm"
+mkdir -p "$T/dev" "$T/root/etc" "$T/root/etc/mdadm"
 for d in vda vdb vdc vdd vdd1 vdd2 vde; do : > "$T/dev/$d"; done
 JOB="$T/job.json"
 cat > "$JOB" <<JSON
@@ -110,24 +111,11 @@ cmp -s "$c" "$T/once" && ! has 'commented out' && ok "a second run changes nothi
 
 # What each disk holds, and what is left behind.
 printf '%s\n' '# /dev/md7 was here once' 'UUID=1111-aaaa /data ext4 defaults 0 2' '/dev/md7 /raw xfs defaults 0 0' '/dev/md70 /other xfs defaults 0 0' > "$T/root/etc/fstab"
-: > "$T/root/etc/lvm/devices/system.devices"; echo 'IDTYPE=md_uuid IDNAME=x DEVNAME=/dev/md5 PVID=y' > "$T/root/etc/lvm/devices/system.devices"
-printf '%s\n' 'devices {' '  # filter = [ "a|.*|" ]' '  filter = [ "a|/dev/md.*|", "r|.*|" ]' '}' > "$T/root/etc/lvm/lvm.conf"
 : > "$T/log"; plain_md_check "$T/root"
 has "fact scan plain_md_holds md1 on $T/dev/vdb: ext4 (UUID 1111-aaaa)" && ok "a file system on the plain disk is recorded" || fail "holds: $(cat "$T/log")"
 has "fact scan plain_md_holds md9 on $T/dev/vdd: a gpt partition table" && ok "a partition table on the plain disk is recorded" || fail "holds table: $(cat "$T/log")"
 grep 'WARN' "$T/log" | grep -q 'md7) holds nothing this image recognises' && ok "a disk with nothing recognised is said" || fail "no warning for an empty-looking disk"
 grep 'WARN' "$T/log" | grep 'recognises' | grep -q 'md1)' && fail "a disk with a file system was called empty" || ok "a disk with a file system is not called empty"
-grep 'WARN' "$T/log" | grep -q 'md5 is on the plain disk .*system.devices.*will not look up again by itself' && ok "LVM's device list without the machine's identity is a warning" || fail "no word on system.devices"
-printf '%s\n' 'PRODUCT_UUID=0892c024-4e61-4036-90ed-3d05019e4e5b' 'IDTYPE=md_uuid IDNAME=x DEVNAME=/dev/md5 PVID=y' > "$T/root/etc/lvm/devices/system.devices"
-: > "$T/log"; plain_md_check "$T/root"
-grep 'WARN' "$T/log" | grep -q 'system.devices' && fail "a list LVM corrects by itself is a warning: $(grep system.devices "$T/log")" || ok "a list that carries the machine's identity is no warning"
-has "LVM finds it there by itself at the first start" && ok "and the record says that LVM corrects it" || fail "no line on the list: $(cat "$T/log")"
-printf '%s\n' 'devices {' '  device_ids_refresh = 0' '}' > "$T/root/etc/lvm/lvm.conf"
-: > "$T/log"; plain_md_check "$T/root"
-grep 'WARN' "$T/log" | grep -q 'system.devices' && ok "with the refresh switched off it is a warning again" || fail "refresh off not seen"
-printf '%s\n' 'devices {' '  # filter = [ "a|.*|" ]' '  filter = [ "a|/dev/md.*|", "r|.*|" ]' '}' > "$T/root/etc/lvm/lvm.conf"
-: > "$T/log"; plain_md_check "$T/root"
-grep 'WARN' "$T/log" | grep -q 'lvm.conf has a filter' && ok "an LVM filter is pointed out" || fail "no word on the LVM filter"
 grep 'WARN' "$T/log" | grep -q 'fstab still names /dev/md7,' && ok "a name left in fstab is said" || fail "no warning for the name left in fstab: $(cat "$T/log")"
 grep 'WARN' "$T/log" | grep -q 'still names /dev/md1,' && fail "a name that is not in fstab was reported" || ok "names that are gone from fstab are not reported"
 

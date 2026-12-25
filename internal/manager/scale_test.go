@@ -197,7 +197,7 @@ func scaleFill(m *Manager, n int) {
 				ps.Finalize = strings.Repeat("[finalize] Linux root on /dev/sda1: Ubuntu 22.04.5 LTS; initramfs rebuilt with virtio_blk virtio_pci; netplan ens160 -> ens18\n", 25)
 			}
 			if state == "failed" && p == passes-1 {
-				ps.OK, ps.Error = false, "the source stopped reporting during the pass; start its agent again and retry (already copied blocks are kept)"
+				ps.OK, ps.Error = false, "the source stopped reporting during the copy: check that it is on and that hcimig still runs on it (what was copied is kept)"
 			}
 			if state == "syncing" && p == passes-1 {
 				ps.OK, ps.Seconds = false, 0
@@ -212,7 +212,7 @@ func scaleFill(m *Manager, n int) {
 			j.Progress = &transfer.Progress{Disk: 0, Disks: 2, DiskSize: 60 << 30, Scanned: 20 << 30, SentBytes: 1 << 30, WireBytes: 512 << 20, TotalSize: 260 << 30, TotalDone: 20 << 30, Phase: "syncing", ReadMS: 120000, ReadBytes: 20 << 30, Mode: "direct", Secure: "TLS 1.3", Effort: 1}
 		}
 		if state == "failed" {
-			j.Detail, j.FailedStep = "the source stopped reporting during the pass; start its agent again and retry (already copied blocks are kept)", "pass.done"
+			j.Detail, j.FailedStep = "the source stopped reporting during the copy: check that it is on and that hcimig still runs on it (what was copied is kept)", "pass.done"
 		}
 		if state == "done" {
 			j.Detail = "the new VM runs on HCI; guest tools: running"

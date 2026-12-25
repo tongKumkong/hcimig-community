@@ -16,7 +16,8 @@ package manager
 //	        registers with Service set; the installer itself does not)
 //	done    how it ended: how the service was installed, whether it was
 //	        seen and after how long, and on failure the evidence
-//	uninstall       what "hcimig agent --uninstall" removed and left
+//	uninstall       what "hcimig agent --uninstall" removed and left: the
+//	                machine counts as silent from then on
 //	update-failed   why a self-update did not end on the new version
 //
 // Every text is untrusted, capped and masked like any log.
@@ -197,12 +198,20 @@ func (m *Manager) installReport(n *Node, in *InstallReport, now time.Time) (map[
 			}
 			return out
 		}
-		f["removed"], f["left"], f["not_found"] = lim(in.Removed), lim(in.Left), lim(in.NotFound)
+		res := &UninstallResult{State: "removed", Removed: lim(in.Removed), Left: lim(in.Left), NotFound: lim(in.NotFound), Detail: removedByHand}
+		f["removed"], f["left"], f["not_found"] = res.Removed, res.Left, res.NotFound
 		lvl, msg := trace.Info, fmt.Sprintf("hcimig agent --uninstall on %s removed %d item(s)", n.Name, len(in.Removed))
 		if len(in.Left) > 0 {
-			lvl, msg = trace.Warn, msg+fmt.Sprintf("; %d left: %s", len(in.Left), strings.Join(lim(in.Left), "; "))
+			res.State = "partial"
+			lvl, msg = trace.Warn, msg+fmt.Sprintf("; %d left: %s", len(in.Left), strings.Join(res.Left, "; "))
 		}
 		m.tr.Event(lvl, "agent.uninstall", msg, f)
+		n.switchedOff() // nothing runs there now (a Hyper-V host's too)
+		if n.Kind == "agent" {
+			m.uninstalled(n, res)
+			m.save()
+		}
+		n.poke() // said on a copy of its machine: the one that runs asks again at once
 		return map[string]interface{}{"ok": true}, nil
 	case "update-failed":
 		why := clean(in.Reason, 600, false)
@@ -212,6 +221,11 @@ func (m *Manager) installReport(n *Node, in *InstallReport, now time.Time) (map[
 				u.Error, u.committed = "the host service says: "+why, false
 			}
 			m.tr.Event(trace.Warn, "hyperv-host.update-failed", fmt.Sprintf("the Hyper-V host service on %s could not update itself to %s: %s; the old service goes on, and its readers are started again", n.Name, clean(in.Version, 40, false), why), f)
+			m.save()
+			return map[string]interface{}{"ok": true}, nil
+		}
+		if strings.HasPrefix(why, SourceBusy) {
+			m.updatePutOff(n, strings.TrimPrefix(strings.TrimPrefix(why, SourceBusy), ": "))
 			m.save()
 			return map[string]interface{}{"ok": true}, nil
 		}

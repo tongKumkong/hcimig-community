@@ -19,6 +19,23 @@ import (
 
 const scpMinVersion = scp.MinSourceVersion
 
+// scpSettle: for so long "Backing up" may still be the end of hcimig's own copy.
+// Shorter than the manager waits for a reader's answer.
+var scpSettle = 10 * time.Second
+
+// scpBack: a source that is off, or off its network, and is to be back is asked
+// for again for so long while SCP does not say that it did it, every scpAgain.
+// Shorter than the manager waits before it gives such an order again.
+var scpBack, scpAgain = 4 * time.Minute, 10 * time.Second
+
+func untilSaid(do func() error) error {
+	for end := time.Now().Add(scpBack); ; time.Sleep(scpAgain) {
+		if err := do(); !scp.Unsure(err) || !time.Now().Before(end) {
+			return err
+		}
+	}
+}
+
 // scpConfigFromFlags reads SCP's sign-in from the environment, or three
 // lines on standard input (never the command line): "keys" or "password",
 // then the access key or user name, then the secret key or password.
@@ -117,17 +134,29 @@ func scpSource(a *agentFlags) *passSource {
 	if n := vm.ProtectionNote(); n != "" {
 		logf("%s", n)
 	}
-	return &passSource{
+	var ps *passSource
+	ps = &passSource{
 		checkFirst: true,
 		name:       vm.Name,
 		platform:   "scp",
+		spaceCfg:   a.spaceDefault(),
 		inventory: func() (*inventory.Machine, error) {
+			cfg := ps.spaceCfg
+			c.SetSpace(&cfg)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
 			return c.SourceInventory(ctx, vm.ID)
 		},
+		// The free space of the datastores of the VM's disks, before anything is
+		// done to the source for a final copy (space.go).
+		spaceCheck: func() error {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			return c.CheckSpace(ctx, vm.ID, ps.spaceCfg, true)
+		},
 		open: func(lt *trace.Logger, quiesce bool, disks []string) (*inventory.Machine, []transfer.SourceDisk, func() error, error) {
 			supportEvent(lt, "scp")
+			ps.space, ps.spaceBefore, ps.spaceWord = nil, nil, "snapshot"
 			sp := lt.Step("source.snapshot", trace.F{"vm": vm.Name, "vm_ref": vm.ID, "server": a.scp, "enable_cbt": a.vsEnableCBT})
 			owner, _, _ := getReaderOwner()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
@@ -142,11 +171,36 @@ func scpSource(a *agentFlags) *passSource {
 					sp.Infof("the platform's snapshot of a running VM holds what is on its disks at that moment (crash-consistent): the guest is not quiesced through this route. For an application-consistent final copy, shut the VM down before the cutover.")
 				}
 			}
+			cfg := ps.spaceCfg
+			var busy time.Duration // as long as the package has it
+			if ps.final {
+				// A cutover waits by itself, with its source serving
+				// (manager/held.go); here the source may be off.
+				busy = time.Minute
+			}
 			s, err := c.OpenSource(ctx, vm.ID, scp.SourceOptions{EnableTracking: a.vsEnableCBT, NoTracking: a.vsNoCBT,
-				IgnoreAllocated: atomic.LoadInt32(&allocDistrust) == 1, Plain: a.scpPlain, Owner: owner, Logf: sp.Logf})
+				IgnoreAllocated: atomic.LoadInt32(&allocDistrust) == 1, Plain: a.scpPlain, Owner: owner, Logf: sp.Logf,
+				Disks: disks, Short: ps.short, Space: &cfg, Final: ps.final, BusyWait: busy, Stopped: ps.stopped,
+				Waits: func(what string) { ps.opening.Store(what) },
+				Found: func(d inventory.Disk) { ps.sawDisks(&inventory.Machine{Disks: []inventory.Disk{d}}) }})
+			if low := asSpaceLow(err); low != nil {
+				sp.Skip("no snapshot was taken: a datastore of the VM is short of free space")
+				return nil, nil, nil, lt.Step("source.space", spaceFields(low)).End(err)
+			}
 			if err != nil {
 				return nil, nil, nil, sp.End(err)
 			}
+			if before := s.SpaceBefore(); len(before) > 0 {
+				ps.space, ps.spaceBefore = s.Space, before
+				var free []string
+				for _, st := range before {
+					free = append(free, fmt.Sprintf("%s: %s free of %s (floor %s)", st.Name, transfer.Human(st.Free), transfer.Human(st.Capacity), transfer.Human(cfg.Floor(st.Capacity))))
+				}
+				sp.Set("datastores", free)
+			}
+			// Most disks are opened when the copy comes to them: until then an
+			// earlier copy's word on what lies encrypted there stands.
+			ps.withSeen(s.Machine)
 			for _, n := range s.Machine.Notes {
 				sp.Infof("note: %s", n)
 			}
@@ -154,12 +208,13 @@ func scpSource(a *agentFlags) *passSource {
 			sp.Set("notes", s.Machine.Notes)
 			sp.Set("encrypted", s.Encrypted)
 			sp.Set("tracking_enabled_now", s.Enabled)
-			sp.Set("ms", copyTimings(s.Timings))
+			sp.Set("ms", s.Timings())
 			sp.End(nil)
 			cleanup := func() error {
 				rs := lt.Step("source.snapshot-remove", trace.F{"snapshot": s.SnapshotName()})
 				err := s.Close()
-				rs.Set("ms", copyTimings(s.Timings))
+				ps.again = s.LookAgain()
+				rs.Set("ms", s.Timings())
 				return rs.End(err)
 			}
 			m, sd, perr := pickForJob(s.Machine, s.Disks, disks, cleanup)
@@ -168,13 +223,18 @@ func scpSource(a *agentFlags) *passSource {
 			}
 			return m, sd, cleanup, nil
 		},
+		refuses: func(finalAsk) error {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			return c.WouldRefuse(ctx, vm.ID)
+		},
 		// Only when the operator chose it: the guest is asked to shut down
 		// through the platform.
 		shutdown: func() error {
 			logf("shutting down source VM %q through SCP", vm.Name)
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 			defer cancel()
-			return c.Stop(ctx, vm.ID, false)
+			return c.ShutDown(ctx, vm.ID, 10*time.Minute)
 		},
 		isOff: func() (bool, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -201,11 +261,24 @@ func scpSource(a *agentFlags) *passSource {
 			}
 			return l, nil
 		},
+		tidy: func(sp *trace.Span, left []inventory.Left) ([]inventory.Left, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+			defer cancel()
+			return c.RemoveLeft(ctx, vm.ID, left)
+		},
 		start: func() error {
 			logf("starting source VM %q again through SCP", vm.Name)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 			defer cancel()
-			return c.Start(ctx, vm.ID)
+			return untilSaid(func() error {
+				err := c.Start(ctx, vm.ID)
+				if err != nil {
+					if s, e := c.Server(ctx, vm.ID); e == nil && !s.Off() {
+						return nil // it runs: this order, or one before it, was carried out
+					}
+				}
+				return err
+			})
 		},
 		// "Connect" is switched off on every network card; each card stays
 		// on its network with its MAC address and its address there.
@@ -214,17 +287,17 @@ func scpSource(a *agentFlags) *passSource {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 			defer cancel()
 			was, said, err := c.SetCardsConnected(ctx, vm.ID, false, nil)
-			if err != nil {
-				return "", nil, err
-			}
-			if len(was) == 0 {
-				return "no network card was connected", nil, nil
-			}
 			var parts []string
 			var cards []manager.NetCard
 			for _, w := range was {
 				parts = append(parts, fmt.Sprintf("%s (%s, %s)", w.VIFID, w.MAC, w.Where()))
 				cards = append(cards, manager.NetCard{ID: w.VIFID, Name: w.MAC, Net: w.Where()})
+			}
+			if err != nil {
+				return "", cards, err
+			}
+			if len(was) == 0 {
+				return "no network card was connected", nil, nil
 			}
 			return "disconnected, each still on its network: " + strings.Join(parts, "; ") + ". To go back: edit the VM in SCP and tick Connect on each card again" + scpSaid(said), cards, nil
 		},
@@ -239,7 +312,12 @@ func scpSource(a *agentFlags) *passSource {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 			defer cancel()
-			done, said, err := c.SetCardsConnected(ctx, vm.ID, true, only)
+			var done []scp.Card
+			var said string
+			err := untilSaid(func() (err error) {
+				done, said, err = c.SetCardsConnected(ctx, vm.ID, true, only)
+				return err
+			})
 			if err != nil {
 				return "", err
 			}
@@ -252,6 +330,20 @@ func scpSource(a *agentFlags) *passSource {
 			}
 			return "connected again: " + strings.Join(parts, ", ") + scpSaid(said), nil
 		},
+	}
+	ps.refuses = standing(ps.refuses, scpSettle)
+	return ps
+}
+
+// standing asks again for as long as settle: only a refusal that still stands
+// then counts.
+func standing(ask func(finalAsk) error, settle time.Duration) func(finalAsk) error {
+	return func(q finalAsk) error {
+		for end := time.Now().Add(settle); ; time.Sleep(settle / 5) {
+			if err := ask(q); err == nil || !time.Now().Before(end) {
+				return err
+			}
+		}
 	}
 }
 
@@ -268,12 +360,4 @@ func scpSaid(said string) string {
 		said = said[:600] + "..."
 	}
 	return ". SCP's own list of what this edit changed on the VM: " + said
-}
-
-func copyTimings(t map[string]int64) map[string]int64 {
-	out := make(map[string]int64, len(t))
-	for k, v := range t {
-		out[k] = v
-	}
-	return out
 }

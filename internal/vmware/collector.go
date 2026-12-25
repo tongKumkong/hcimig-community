@@ -49,6 +49,9 @@ type Place struct {
 	pool       moRef
 	vmFolder   moRef
 	hosts      []moRef // members of a cluster
+	// HostCPUs: the logical CPUs of one of its hosts (an average of them),
+	// 0 when not known. A VM with more does not start.
+	HostCPUs int
 }
 
 // view runs fn's property spec over every object of one type.
@@ -74,7 +77,7 @@ func (c *Client) view(ctx context.Context, typ string, paths ...string) ([]objCo
 func (c *Client) Places() ([]Place, error) {
 	ctx, cancel := ctxTimeout(5 * time.Minute)
 	defer cancel()
-	crs, err := c.view(ctx, "ComputeResource", "name", "resourcePool", "datastore", "network", "parent", "host")
+	crs, err := c.view(ctx, "ComputeResource", "name", "resourcePool", "datastore", "network", "parent", "host", "summary.numCpuThreads", "summary.numHosts")
 	if err != nil {
 		return nil, fmt.Errorf("vmware: listing hosts and clusters: %w", err)
 	}
@@ -112,6 +115,9 @@ func (c *Client) Places() ([]Place, error) {
 			for _, k := range l.Kids {
 				p.hosts = append(p.hosts, k.ref())
 			}
+		}
+		if n := cr.Props["summary.numHosts"].int64(); n > 0 {
+			p.HostCPUs = int(cr.Props["summary.numCpuThreads"].int64() / n)
 		}
 		// Walk up to the datacenter: its vmFolder is where VMs are created.
 		cur := cr.Props["parent"].ref()
@@ -260,7 +266,7 @@ func (c *Client) datacenterOf(ctx context.Context, r moRef) (moRef, error) {
 // CollectorSpec describes the VM to create.
 type CollectorSpec struct {
 	Name      string
-	CPUs      int   // default 2
+	CPUs      int   // default 4
 	MemoryMB  int64 // default 4096
 	Datastore string
 	Network   string
@@ -281,18 +287,23 @@ func collectorConfig(s CollectorSpec, n PlaceNetwork, dvsUUID, dvsPortgroupKey s
 	cd := `<deviceChange>` + tag("operation", "add") + `<device xsi:type="VirtualCdrom">` + tag("key", "-1") +
 		`<backing xsi:type="VirtualCdromIsoBackingInfo">` + tag("fileName", "["+s.Datastore+"] "+s.ISO) + `</backing>` +
 		connect + tag("controllerKey", "200") + tag("unitNumber", "0") + `</device></deviceChange>`
-	nic := `<deviceChange>` + tag("operation", "add") + `<device xsi:type="VirtualE1000">` + tag("key", "-2") +
+	// VMXNET3 (the image has its driver): an emulated E1000 costs the host
+	// CPU for every packet and is the slower one.
+	nic := `<deviceChange>` + tag("operation", "add") + `<device xsi:type="VirtualVmxnet3">` + tag("key", "-2") +
 		nicBacking + connect + tag("addressType", "generated") + `</device></deviceChange>`
+	// Where the host is short of CPU, the machines in production come before
+	// more CPUs of a collector: it weighs what two CPUs weigh by default.
+	shares := `<cpuAllocation><shares>` + tag("shares", "2000") + tag("level", "custom") + `</shares></cpuAllocation>`
 	return tag("name", s.Name) + tag("guestId", "ubuntu64Guest") + tag("annotation", CollectorNote) +
 		`<files>` + tag("vmPathName", "["+s.Datastore+"]") + `</files>` +
-		tag("numCPUs", fmt.Sprint(s.CPUs)) + tag("memoryMB", fmt.Sprint(s.MemoryMB)) + cd + nic
+		tag("numCPUs", fmt.Sprint(s.CPUs)) + tag("memoryMB", fmt.Sprint(s.MemoryMB)) + cd + nic + shares
 }
 
 // CreateCollector creates the VM (not started) and returns its reference.
 // It has no disk: the hcimig ISO runs from memory.
 func (c *Client) CreateCollector(p Place, s CollectorSpec) (string, error) {
 	if s.CPUs <= 0 {
-		s.CPUs = 2
+		s.CPUs = 4
 	}
 	if s.MemoryMB <= 0 {
 		s.MemoryMB = 4096
@@ -376,32 +387,34 @@ func (c *Client) pickHost(p Place, dsName string, n PlaceNetwork) (moRef, error)
 }
 
 // RemoveCollector powers a collector VM off and deletes it. It refuses any
-// VM that hcimig did not create.
-func (c *Client) RemoveCollector(vm string) error {
+// VM that hcimig did not create. It returns the size the VM had, 0 when it
+// was gone already.
+func (c *Client) RemoveCollector(vm string) (cpus, memMB int, err error) {
 	ctx, cancel := ctxTimeout(2 * time.Minute)
-	p, err := c.props(ctx, vmRef(vm), "config.annotation", "runtime.powerState", "name")
+	p, err := c.props(ctx, vmRef(vm), "config.annotation", "runtime.powerState", "name", "config.hardware.numCPU", "config.hardware.memoryMB")
 	cancel()
 	if IsFault(err, "ManagedObjectNotFound") {
-		return nil // already deleted in vSphere
+		return 0, 0, nil // already deleted in vSphere
 	}
 	if err != nil {
-		return fmt.Errorf("vmware: reading VM %s: %w", vm, err)
+		return 0, 0, fmt.Errorf("vmware: reading VM %s: %w", vm, err)
 	}
 	if p["name"].str() == "" {
-		return nil // already gone
+		return 0, 0, nil // already gone
 	}
 	if !strings.Contains(p["config.annotation"].str(), "hcimig collector") {
-		return fmt.Errorf("vmware: VM %s (%s) was not created by hcimig; not deleting it", vm, p["name"].str())
+		return 0, 0, fmt.Errorf("vmware: VM %s (%s) was not created by hcimig; not deleting it", vm, p["name"].str())
 	}
+	cpus, memMB = int(p["config.hardware.numCPU"].int64()), int(p["config.hardware.memoryMB"].int64())
 	if p["runtime.powerState"].str() != "poweredOff" {
 		if _, err := c.runTask("PowerOffVM_Task", vmRef(vm).xml("_this"), "powering off "+vm, 5*time.Minute); err != nil && !IsFault(err, "InvalidPowerState") {
-			return fmt.Errorf("vmware: %w", err)
+			return cpus, memMB, fmt.Errorf("vmware: %w", err)
 		}
 	}
 	if _, err := c.runTask("Destroy_Task", vmRef(vm).xml("_this"), "deleting "+vm, 5*time.Minute); err != nil {
-		return fmt.Errorf("vmware: %w", err)
+		return cpus, memMB, fmt.Errorf("vmware: %w", err)
 	}
-	return nil
+	return cpus, memMB, nil
 }
 
 // ISORemoval says what DeleteCollectorISO did.

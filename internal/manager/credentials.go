@@ -37,7 +37,7 @@ package manager
 //     powered-off sources carries an agent code valid sourceISOLife.
 //   - Job codes (For "receiver", Job): the image a person boots on the
 //     hand-made VM of a "manual" destination admits one receiver, for that
-//     job only.
+//     job only, and that one again after a restart (ownimage.go).
 //   - AgentKey: the manager's own local readers (agentless VMware VMs it
 //     reads itself) enrol with it; agents only, never shown, not accepted
 //     on the public listener.
@@ -56,6 +56,7 @@ import (
 	"strings"
 	"time"
 
+	"hcimig/internal/inventory"
 	"hcimig/internal/proto"
 	"hcimig/internal/trace"
 )
@@ -105,7 +106,7 @@ func (m *Manager) initCredentials(hadState bool) {
 			why = "upgrade"
 			m.LegacyUntil = now.Add(legacyGrace)
 			m.tr.Event(trace.Info, "enroll.upgrade", fmt.Sprintf("the shared enrollment secret is replaced: new VMs get a key of their own, install commands carry codes that expire. Old install commands still work until %s",
-				m.LegacyUntil.Local().Format("2006-01-02 15:04")), trace.F{"legacy_until": m.LegacyUntil})
+				m.LegacyUntil.UTC().Format("2006-01-02 15:04 UTC")), trace.F{"legacy_until": m.LegacyUntil})
 		}
 		m.ReceiverKeys = []*ReceiverKey{{Gen: 1, Key: proto.NewToken(), Created: now, Why: why}}
 	}
@@ -162,26 +163,26 @@ func (m *Manager) receiverJob(cred string, macs []string) *Job {
 // restartedReceiverJob: a new VM restarted (it runs from RAM and lost its
 // node secret): the same MACs as the job's bound receiver, the key of the
 // image generation the manager booted it with, the bound receiver silent,
-// AND the claim comes from the very address the bound receiver reported
-// from (remote). The new VM keeps its address over a restart: its MAC
-// addresses are the ones the manager gave it, so the platform's DHCP or
-// the image's fixed address gives it the same one. The key is in every
-// boot image and the MACs can be seen on the network, so neither tells a
-// stranger from the new VM; another machine would have to hold that very
-// address. A claim from any other address is a second machine: the job
-// pauses until a person chooses (receiverScope, claimProblem). Never by
-// name and address alone. m.mu held.
+// AND one of two: the claim comes from the very address the bound receiver
+// reported from (remote), or the new VM is expected back (Job.NewVMBack):
+// hcimig restarted it itself, or a person said that the machine at this
+// address is the new VM. The key is in every boot image and the MACs can be
+// seen on the network, so neither tells a stranger from the new VM; another
+// machine would have to hold that very address. A new VM that something else
+// restarted and that DHCP gave another address is therefore asked about:
+// the job pauses until a person chooses (receiverScope, claimProblem). Never
+// by name and address alone. m.mu held.
 func (m *Manager) restartedReceiverJob(cred string, macs []string, remote string) *Job {
 	for _, j := range m.Jobs {
 		if j.VM == nil || j.Receiver == "" || j.State == "done" || !overlap(j.VM.MACs, lowerAll(macs)) {
 			continue
 		}
 		rcv := m.Nodes[j.Receiver]
-		if rcv != nil && rcv.online() {
+		if !m.newVMSilent(j) || j.restarting() {
 			continue // the bound one still reports: a second claim (claimedBound)
 		}
-		if rcv != nil && (rcv.Remote == "" || !strings.EqualFold(hostOf(rcv.Remote), hostOf(remote))) {
-			continue // not where the bound new VM was: a second claim
+		if rcv != nil && !j.backAt(remote) && (rcv.Remote == "" || !sameHost(rcv.Remote, remote)) {
+			continue // not where the bound new VM was: a person is asked
 		}
 		if m.keyFitsJob(cred, j) {
 			return j
@@ -197,10 +198,18 @@ func (m *Manager) restartedReceiverJob(cred string, macs []string, remote string
 // was taken for a second machine, and its running copy was stopped until a
 // person chose. The claim is refused and waits; nothing is stopped. It is
 // a second machine after all (behind one NAT address, say) when the bound
-// receiver asks for work again after the claim came. m.mu held.
+// receiver asks for work again after the claim came. From any address while
+// the new VM is expected back (Job.NewVMBack): hcimig is restarting it now,
+// or was when the manager was stopped. m.mu held.
 func (m *Manager) maybeRestarted(cred string, j *Job, remote string) bool {
 	rcv := m.Nodes[j.Receiver]
-	if rcv == nil || !rcv.online() || rcv.Remote == "" || !strings.EqualFold(hostOf(rcv.Remote), hostOf(remote)) || !m.keyFitsJob(cred, j) {
+	if rcv == nil || !m.keyFitsJob(cred, j) {
+		return false
+	}
+	if j.restarting() {
+		return true
+	}
+	if !rcv.online() || !j.backAt(remote) && (rcv.Remote == "" || !sameHost(rcv.Remote, remote)) {
 		return false
 	}
 	if rcv.claimAt.IsZero() || time.Since(rcv.claimAt) > 10*time.Minute {
@@ -364,9 +373,13 @@ func (m *Manager) receiverScope(cred string, r *RegisterReq, remote string) (*en
 	for _, j := range m.Jobs {
 		if j.VM != nil && j.Receiver != "" && j.State != "done" && overlap(j.VM.MACs, lowerAll(r.MACs)) {
 			if m.maybeRestarted(cred, j, remote) {
-				return nil, errEnrol{"vm-restarting", "the new VM of " + j.Name + " reported from this address a moment ago: if it was restarted, it is taken back once that report is 90 seconds old. Trying again by itself"}
+				return nil, errEnrol{"vm-restarting", "the new VM of " + j.Name + " reported a moment ago, or is being restarted now: if this is that VM, it is taken back when its restart is done, or once that report is 90 seconds old. Trying again by itself"}
 			}
-			return nil, errClaimed{errEnrol{"vm-claimed", "another machine already reports as the new VM of " + j.Name}, j}
+			why := "another machine already reports as the new VM of " + j.Name
+			if m.newVMSilent(j) {
+				why = "the new VM of " + j.Name + " reported from another address before: a person is asked in hcimig whether this is the same VM. Trying again by itself"
+			}
+			return nil, errClaimed{errEnrol{"vm-claimed", why}, j}
 		}
 	}
 	return nil, errEnrol{"receiver-not-expected", "no new VM the manager created is waiting for a machine with these network addresses and this boot image"}
@@ -387,15 +400,15 @@ func (m *Manager) notices() []Notice {
 	out := []Notice{}
 	if m.legacyAgentOK() {
 		u := m.LegacyUntil
-		d := u.Local().Format("2006-01-02 15:04")
+		d := u.UTC().Format("2006-01-02 15:04 UTC")
 		out = append(out, Notice{ID: "legacy-install", Until: &u,
-			Text:   "Install commands copied before this update stop working on " + d + ". Machines already added are not affected; for new ones copy the command again from Add a machine.",
-			TextTH: "คำสั่งติดตั้งที่คัดลอกไว้ก่อนการอัปเดตนี้จะใช้ไม่ได้ตั้งแต่ " + d + " เครื่องที่เพิ่มไว้แล้วไม่ได้รับผลกระทบ สำหรับเครื่องใหม่ให้คัดลอกคำสั่งอีกครั้งจาก Add a machine"})
+			Text:   "Install commands copied before this update stop working on " + d + ". Machines already added are not affected. For a new one, copy the command again from Add a machine.",
+			TextTH: "คำสั่งติดตั้งที่คัดลอกไว้ก่อนอัปเดตนี้จะใช้ไม่ได้ตั้งแต่ " + d + " เครื่องที่เพิ่มไว้แล้วไม่ได้รับผลกระทบ สำหรับเครื่องใหม่ ให้คัดลอกคำสั่งอีกครั้งจากหน้า เพิ่มเครื่อง"})
 	}
 	if n := nicNotice(m.slowNIC); n != nil {
 		out = append(out, *n)
 	}
-	return out
+	return append(m.stateNotices(), out...)
 }
 
 // RenewResult: what renewing the new VMs' key did for one destination.
@@ -479,12 +492,23 @@ func (m *Manager) SourceISO() ([]byte, time.Time, error) {
 // migratedCopy: the job whose cut-over new VM an agent reports from: one
 // of its network cards has a MAC address the manager gave that new VM (not
 // one it shares with the source, which a job that keeps the source's
-// addresses has, and which the source itself still has). m.mu held.
+// addresses has, and which the source itself still has), or it says that it is the
+// source and has another hardware UUID. m.mu held.
+//
+// The lab, 2026-12-25: the agent on a new Windows had read its machine before the card
+// had its driver. With no card that told, it was taken for the source, and took the
+// source's new secret.
 func (m *Manager) migratedCopy(r *RegisterReq) *Job {
-	if r.Kind != "agent" || r.Machine == nil || len(r.Machine.NICs) == 0 {
+	if r.Kind != "agent" || r.Machine == nil {
 		return nil
 	}
-	mine := map[string]bool{}
+	mine, hw := map[string]bool{}, ""
+	if r.VMRef == "" && r.Via == "" && !r.Machine.BootImage {
+		hw = hardwareUUID(r.Machine)
+	}
+	for _, c := range r.Cards {
+		mine[strings.ToLower(c)] = true
+	}
 	for _, n := range r.Machine.NICs {
 		if n.MAC != "" {
 			mine[strings.ToLower(n.MAC)] = true
@@ -508,6 +532,9 @@ func (m *Manager) migratedCopy(r *RegisterReq) *Job {
 			for _, n := range s.Machine.NICs {
 				src[strings.ToLower(n.MAC)] = true
 			}
+			if was := hardwareUUID(s.Machine); r.ID == s.ID && hw != "" && was != "" && hw != was {
+				return j
+			}
 		}
 		for _, mac := range macs {
 			if mac = strings.ToLower(mac); mine[mac] && !src[mac] {
@@ -516,6 +543,31 @@ func (m *Manager) migratedCopy(r *RegisterReq) *Job {
 		}
 	}
 	return nil
+}
+
+// hardwareUUID is the firmware's UUID in a machine's identity ("": not known).
+func hardwareUUID(mc *inventory.Machine) string {
+	for _, f := range strings.Split(mc.MachineID, ";") {
+		if u := strings.TrimPrefix(f, "dmi="); u != f {
+			return strings.ToLower(u)
+		}
+	}
+	return ""
+}
+
+// copyWhy: why an agent on the new VM (or the test VM) of j is not taken. files: what
+// it says it has there.
+func copyWhy(j *Job, files *inventory.AgentFiles) string {
+	if j.State != "done" && j.State != "cutover" {
+		return fmt.Sprintf("this is the migrated copy of %s (the test VM of job %s): the agent that came over with the disks is not taken as the source, nor as a second one. The migration goes on without it", j.Name, j.ID)
+	}
+	remove := ManualCommand(files) // with the program's place, quoted for its system
+	if remove == "" {
+		remove = "hcimig agent --uninstall"
+	}
+	return fmt.Sprintf("this is the migrated copy of %s (the new VM of job %s): an agent on it is not taken as a second source with what it showed (the agent that came over with the disks, or an install command from before that cutover). "+
+		"If the agent came over with the disks, remove it there (%s). "+
+		"To migrate this VM onward as a source of its own, open Add a machine in the console now and run the install command it shows on this VM: a command made after that cutover is accepted", j.Name, j.ID, remove)
 }
 
 // onwardSource: an agent on the new VM of the finished migration j may
@@ -560,5 +612,5 @@ func (m *Manager) consoleURL() string {
 func (m *Manager) expiredText() string {
 	u := m.consoleURL()
 	return "This install command has expired. Copy a fresh one from the console (Add a machine) at " + u + " and run it again.\n" +
-		"คำสั่งติดตั้งนี้หมดอายุแล้ว คัดลอกคำสั่งใหม่จากคอนโซล (Add a machine) ที่ " + u + " แล้วรันอีกครั้ง"
+		"คำสั่งติดตั้งนี้หมดอายุแล้ว คัดลอกคำสั่งใหม่จาก console (หน้า เพิ่มเครื่อง) ที่ " + u + " แล้วรันอีกครั้ง"
 }

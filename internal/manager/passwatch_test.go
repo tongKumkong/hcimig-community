@@ -39,7 +39,7 @@ func TestPassWatchReaderRestarted(t *testing.T) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	log := strings.Join(j.Log, "\n")
-	if j.State != "failed" || j.RetryAt == nil || !j.RetryFinal || !strings.Contains(log, "reader was restarted") || !strings.Contains(log, "final pass is started again by itself") {
+	if j.State != "failed" || j.RetryAt == nil || !j.RetryFinal || !strings.Contains(log, "reader was restarted") || !strings.Contains(log, "the final copy is started again by itself") {
 		t.Fatalf("%s retry %v final %v\n%s", j.State, j.RetryAt, j.RetryFinal, log)
 	}
 }
@@ -156,5 +156,103 @@ func TestPassWatchStuckReaderThatStillReports(t *testing.T) {
 	m.passWatchTick()
 	if j.State != "failed" || j.RetryAt == nil || j.Heard != nil && j.Heard.SessionOver && passRunning(j) {
 		t.Fatalf("not ended and retried: %s %v", j.State, j.RetryAt)
+	}
+}
+
+// The lab, 2026-12-25: SCP did not close a disk's port for minutes after all of a
+// copy was on the new VM. The reader reports the end only after that, and the copy
+// was called lost and tried again, without end. (A snapshot that VMware takes long
+// to remove is the same.)
+func TestPassWatchLeavesAReaderThatGivesTheSourceFree(t *testing.T) {
+	m, j, src, rcv := watchSetup(t, false)
+	set := func(f func()) { m.mu.Lock(); defer m.mu.Unlock(); f() }
+	set(func() { j.Passes[len(j.Passes)-1].Start = time.Now().Add(-40 * time.Minute) })
+	says := func(p transfer.Progress) {
+		t.Helper()
+		if err := m.report(src.ID, src.Secret, &Report{Job: j.ID, Progress: &p, Pass: j.PassNo}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	whole := transfer.Progress{Disks: 1, TotalSize: 1 << 30, TotalDone: 1 << 30, Phase: "done"}
+	says(whole)
+	set(func() {
+		rcvSays(rcv, "idle", "")
+		j.progAt = time.Now().Add(-30 * time.Minute)
+		m.passWatchTick()
+		if h := j.Heard; j.State != "syncing" || h == nil || !h.Freeing || h.SessionOver || !strings.Contains(h.Text, "all of this copy is on the new VM") {
+			t.Fatalf("%s %+v", j.State, h)
+		}
+		if r := m.jobRow(j, m.rowContext()); r.Group == "problem" {
+			t.Fatalf("shown as a problem: %+v", r)
+		}
+	})
+	if err := m.report(src.ID, src.Secret, &Report{Job: j.ID, Done: true, Pass: j.PassNo, Result: &transfer.SendResult{}}); err != nil {
+		t.Fatal(err)
+	}
+	set(func() {
+		if j.State != "synced" || j.RetryAt != nil {
+			t.Fatalf("its end: %s, retry %v", j.State, j.RetryAt)
+		}
+	})
+	// The word of another copy, a session that failed after it, and a reader that
+	// never ends say nothing of the kind.
+	for what, f := range map[string]func(){
+		"an earlier copy":  func() { j.progPass-- },
+		"a failed session": func() { rcvSays(rcv, "failed", "EOF") },
+		"not all of it":    func() { j.Progress.Phase = "syncing" },
+		"stands for a day": func() { j.progAt = time.Now().Add(-24 * time.Hour) },
+		"an older new VM":  func() { rcv.Status = nil; rcvSays(rcv, "failed", "") },
+	} {
+		set(func() {
+			j.State, j.Heard, j.RetryAt = "synced", nil, nil
+			if err := m.startPass(j, false); err != nil {
+				t.Fatal(what, err)
+			}
+			j.Passes[len(j.Passes)-1].Start = time.Now().Add(-40 * time.Minute)
+		})
+		says(whole)
+		set(func() {
+			rcvSays(rcv, "idle", "")
+			j.progAt = time.Now().Add(-30 * time.Minute)
+			f()
+			m.passWatchTick()
+			if j.State != "failed" || j.RetryAt == nil {
+				t.Errorf("%s: %s, retry %v", what, j.State, j.RetryAt)
+			}
+		})
+	}
+}
+
+// The final copy is stored and adapted, and the source's platform still removes the
+// snapshot (the lab, 2026-12-25: ten minutes on an SCP): the page says so, and
+// a stop is refused for that reason, not for an adaptation that is over.
+func TestPassWatchSaysThatAFinalCopyWaitsForItsSource(t *testing.T) {
+	m, j, src, rcv := watchSetup(t, false)
+	m.mu.Lock()
+	j.State, j.final = "cutover", true
+	j.Passes[len(j.Passes)-1].Final = true
+	j.Passes[len(j.Passes)-1].Start = time.Now().Add(-40 * time.Minute)
+	m.mu.Unlock()
+	if err := m.report(src.ID, src.Secret, &Report{Job: j.ID, Progress: &transfer.Progress{Disks: 1, TotalSize: 1 << 30, TotalDone: 1 << 30, Phase: "finalizing"}, Pass: j.PassNo}); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j.progAt = time.Now().Add(-10 * time.Minute)
+	rcvSays(rcv, "finalizing", "")
+	m.passWatchTick()
+	if h := j.Heard; h == nil || h.Freeing {
+		t.Fatalf("while the system is adapted: %+v", h)
+	}
+	if err := m.stopPass(j); err != errAdapting {
+		t.Fatalf("a stop while the system is adapted: %v", err)
+	}
+	rcvSays(rcv, "finalized", "")
+	m.passWatchTick()
+	if h := j.Heard; j.State != "cutover" || h == nil || !h.Freeing {
+		t.Fatalf("%s %+v", j.State, h)
+	}
+	if err := m.stopPass(j); err != errReleasing || j.Stopping != nil {
+		t.Fatalf("a stop while the source is released: %v", err)
 	}
 }

@@ -21,7 +21,7 @@ var jobParamKeys = map[string]bool{
 	"storage": true, "storage_policy": true, "network": true, "networks": true, "preallocate": true, "cpu": true,
 	"drop_dead_shadow_storage": true, "adapt": true, "firmware": true, "nutanix_pd": true, "address_check": true,
 	"stop_services": true, "shadow_set": true, "answer_look": true, "tpm": true, "display": true,
-	"copy_priority": true,
+	"copy_priority": true, "net_shut": true,
 }
 
 // jobFixKeys are the switches of the adaptation a job may turn: each one
@@ -31,7 +31,7 @@ var jobParamKeys = map[string]bool{
 // that listed a job's settings (jobParamKeys) to this one the manager
 // refused them, because they were missing here.
 var jobFixKeys = map[string]bool{
-	"fix_linux": true, "fix_windows": true, "fix_names": true, "fix_uefi": true, "fix_rebuild_ramdisk": true, "fix_linkdelay": true,
+	"fix_linux": true, "fix_windows": true, "fix_names": true, "fix_uefi": true, "fix_rebuild_ramdisk": true, "fix_linkdelay": true, "fix_cloud_init": true,
 	"fix_disks_online": true,
 }
 
@@ -73,13 +73,16 @@ func checkJobParams(p map[string]string) error {
 		if k == "pause_hold" && p[k] != "on" && p[k] != "off" {
 			return fmt.Errorf("a job's setting %q is on (an agent on a Linux system whose writes are paused for the final copy keeps them paused until that machine is off the network, when it is to be shut down or disconnected) or off (the default: the pause ends when the new VM has every disk stored), not %q", k, p[k])
 		}
+		if k == "net_shut" && p[k] != "auto" && p[k] != "on" && p[k] != "off" {
+			return fmt.Errorf("a job's setting %q is on (a Windows machine read by its agent, when it is to be shut down or disconnected at the cutover: its network is shut for everything but hcimig from before the final copy until it is off), off (it serves on until it is off) or auto (the default: what this release does, docs/changes.md, 2.5), not %q", k, p[k])
+		}
 		if k == "stop_services" {
 			if _, err := parseStopServices(p[k]); err != nil {
 				return fmt.Errorf("a job's setting: %v", err)
 			}
 		}
-		if k == "shadow_set" && p[k] != "on" && p[k] != "off" {
-			return fmt.Errorf("a job's setting %q is on (the default, a Windows machine read by its agent: one shadow copy set of all its volumes, taken at one moment with the applications' writers) or off (a shadow copy per volume, one after the other, as hcimig did before it made sets), not %q", k, p[k])
+		if k == "shadow_set" && p[k] != "on" && p[k] != "read-only" && p[k] != "off" {
+			return fmt.Errorf("a job's setting %q is on (the default, a Windows machine read by its agent: one shadow copy set of all its volumes, of one point in time, with the applications' writers), read-only (the same with shadow copies that nobody writes into, for a test) or off (a shadow copy per volume, one after the other, as hcimig did before it made sets), not %q", k, p[k])
 		}
 		if k == "copy_priority" && p[k] != "low" && p[k] != "normal" {
 			return fmt.Errorf("a job's setting %q is low (the default: an agent on a running machine, or on a Hyper-V host, copies below that machine's own programs) or normal (it copies at normal priority), not %q; a final copy always runs at normal priority", k, p[k])

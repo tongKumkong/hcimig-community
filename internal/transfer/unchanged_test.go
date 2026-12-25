@@ -110,22 +110,34 @@ func TestUnchangedSourceIsNotReadAgain(t *testing.T) {
 	}
 
 	// 2. Same state, destination untouched: only the check blocks are read.
-	d = open("state-A")
-	o.Last = memo
-	res, _ = passDisks(t, r, []SourceDisk{d}, o)
-	if !res.SourceUnchanged || d.reads != unchangedCheck {
-		t.Fatalf("unchanged source: %d reads (want %d), unchanged=%v", d.reads, unchangedCheck, res.SourceUnchanged)
+	stale, before := memo, memo
+	for i := 0; i < 2; i++ {
+		before = memo
+		d = open("state-A")
+		o.Last = memo
+		res, _ = passDisks(t, r, []SourceDisk{d}, o)
+		if !res.SourceUnchanged || d.reads != unchangedCheck {
+			t.Fatalf("unchanged source: %d reads (want %d), unchanged=%v", d.reads, unchangedCheck, res.SourceUnchanged)
+		}
+		if st := res.Disks[0]; st.NotRead != blocks-unchangedCheck || st.SentBlocks != 0 || st.Unchanged != unchangedCheck {
+			t.Fatalf("unchanged source, stats: %+v", st)
+		}
+		if res.Memo == nil || res.Memo.Seal == memo.Seal {
+			t.Fatalf("the skipped pass must leave a new memo, got %+v (old seal %s)", res.Memo, memo.Seal)
+		}
+		memo = res.Memo
 	}
-	if st := res.Disks[0]; st.NotRead != blocks-unchangedCheck || st.SentBlocks != 0 || st.Unchanged != unchangedCheck {
-		t.Fatalf("unchanged source, stats: %+v", st)
-	}
-	if res.Memo == nil || res.Memo.Seal == memo.Seal {
-		t.Fatalf("the skipped pass must leave a new memo, got %+v (old seal %s)", res.Memo, memo.Seal)
-	}
-	stale := memo
-	memo = res.Memo
 
-	// 3. A memo whose seal the destination no longer holds: full compare.
+	// 3. The memo of the copy before the last one, as a source has it that never
+	//    got the last one's answer: the destination still knows what it wrote
+	//    since then (nothing), and no more than the check blocks are read. One
+	//    that is older than that says nothing to it any more: full compare.
+	d = open("state-A")
+	o.Last = before
+	res, _ = passDisks(t, r, []SourceDisk{d}, o)
+	if d.reads != unchangedCheck {
+		t.Fatalf("the last answer was lost: %d reads (want %d)", d.reads, unchangedCheck)
+	}
 	d = open("state-A")
 	o.Last = stale
 	res, _ = passDisks(t, r, []SourceDisk{d}, o)

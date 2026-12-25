@@ -74,7 +74,11 @@ const (
 	msgFeatures           = 55
 
 	clientVersion = 11 // what the reference sends; the host answers with its own
-	minVersion    = 2  // ESXi 6.7 answers 2 (NBD-0005)
+	// ESXi 6.7 answers 2 (NBD-0005). A real ESXi 6.5 answered 0: it has only
+	// the older way of reading, one request after the other, whose messages no
+	// public document describes. The asynchronous one came with vSphere 6.7
+	// (VMware's Virtual Disk Programming Guide).
+	minVersion = 2
 	// Connection data needs version 3 or later; to a host that answers 2 the
 	// reference sends none of the three messages below.
 	modernVersion = 3
@@ -139,6 +143,9 @@ var (
 	// ErrConnect: no TCP connection to the host's NFC port within
 	// ConnectTimeout, or refused (NBD-0028).
 	ErrConnect = errors.New("nfc: no connection to the host")
+	// ErrOldHost: the host took the ticket and speaks only a version before
+	// minVersion. Asking again, or asking for less, changes nothing.
+	ErrOldHost = errors.New("nfc: the host's NFC service is too old for this way of reading (ESXi 6.7 and later have it)")
 	// ErrSessionEnded: the host sent the classic SessionComplete message
 	// where an AIO reply was expected; it ended the session (NBD-0032,
 	// NBD-0033). Always wrapped together with ErrProtocol.
@@ -291,12 +298,14 @@ func dial(ctx context.Context, addr string, t Ticket, o Options, aes128 bool, st
 		reply = o.Timeout
 	}
 	c := &Conn{c: raw, timeout: o.Timeout, replyTimeout: reply, SSL: o.SSL, SkipZeros: o.SkipZeros}
-	if err := c.authenticate(addr, t, o.SSL, aes128, step); err != nil {
+	err = until(ctx, func() { raw.Close() }, func() error {
+		if err := c.authenticate(addr, t, o.SSL, aes128, step); err != nil {
+			return err
+		}
+		return c.handshake(o)
+	})
+	if err != nil {
 		raw.Close()
-		return nil, err
-	}
-	if err := c.handshake(o); err != nil {
-		c.c.Close()
 		return nil, err
 	}
 	n := o.InFlight
@@ -305,6 +314,24 @@ func dial(ctx context.Context, addr string, t Ticket, o Options, aes128 bool, st
 	}
 	c.start(n)
 	return c, nil
+}
+
+// until runs f. When ctx is over before f is, it calls end, which has to
+// make f return; never after f has returned.
+func until(ctx context.Context, end func(), f func() error) error {
+	done, gone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(gone)
+		select {
+		case <-ctx.Done():
+			end()
+		case <-done:
+		}
+	}()
+	err := f()
+	close(done)
+	<-gone
+	return err
 }
 
 func (c *Conn) deadline() { _ = c.c.SetDeadline(time.Now().Add(c.timeout)) }
@@ -477,7 +504,7 @@ func (c *Conn) handshake(o Options) error {
 	}
 	c.Version = binary.LittleEndian.Uint32(r[4:])
 	if c.Version < minVersion {
-		return fmt.Errorf("%w: host NFC version %d", ErrProtocol, c.Version)
+		return fmt.Errorf("%w: it answers version %d", ErrOldHost, c.Version)
 	}
 	modern := c.Version >= modernVersion
 	pooled := c.Version >= poolVersion

@@ -22,7 +22,8 @@
     function load() {
       var X = A.groups || (A.groups = { list: null, at: 0, loading: null, err: null });
       if (X.loading) return X.loading;
-      X.loading = K.api('/api/app-groups').then(function (r) { X.list = r.groups || []; X.at = Date.now(); X.err = null; X.loading = null; K.requestRender(); return X.list; },
+      X.of = A.changes;
+      X.loading = K.api('/api/app-groups').then(function (r) { X.at = Date.now(); X.loading = null; take(X, 'list', r.groups || []); return X.list; },
         function (e) { X.err = e; X.at = Date.now(); X.loading = null; K.requestRender(); return null; });
       return X.loading;
     }
@@ -36,10 +37,17 @@
       // A cutover that runs is read more often than a group at rest.
       var every = X.data && X.data.cutover && X.data.cutover.active ? 3000 : 8000;
       if (!X.loading && Date.now() - X.at > every) {
-        X.loading = K.api('/api/app-groups/' + enc(name)).then(function (d) { X.data = d; X.err = null; X.at = Date.now(); X.loading = null; K.requestRender(); },
+        X.of = A.changes;
+        X.loading = K.api('/api/app-groups/' + enc(name)).then(function (d) { X.at = Date.now(); X.loading = null; take(X, 'data', d); },
           function (e) { X.err = e; X.at = Date.now(); X.loading = null; K.requestRender(); });
       }
       return X;
+    }
+    // take: an answer that says what the last one said draws nothing.
+    function take(X, k, v) {
+      var text = JSON.stringify(v), same = text === X.text && !X.err;
+      X.text = text; X[k] = v; X.err = null;
+      if (!same) K.requestRender();
     }
     // stale: this page changed something; what is shown is read again.
     function stale() { if (A.groups) A.groups.at = 0; if (A.group) A.group.at = 0; }
@@ -58,6 +66,8 @@
       X.at = 0;
       if (r.name === 'groups') load(); else if (r.id && X.name === r.id) loadOne(r.id);
     }
+    // opened: read again when something has changed since it was read.
+    function opened(r) { var X = r.name === 'groups' ? A.groups : A.group; if (X && X.of !== A.changes) changed(r); }
     function localInput(iso) {
       var d = new Date(iso), p = function (n) { return (n < 10 ? '0' : '') + n; };
       return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' + p(d.getMinutes());
@@ -70,7 +80,7 @@
       if (cut.active) s += ' · ' + t('ag.progress', { ready: cut.ready || 0, n: cut.machines || 0, started: cut.started || 0, up: cut.up || 0 });
       return s;
     }
-    function holdText(h) { return (h.name ? h.name + ': ' : '') + h.text; }
+    function holdText(h) { return (h.name ? h.name + ': ' : '') + C.managerText(h.text); }
 
     // tabs: Waves | Application groups, on both lists.
     function tabs(now) {
@@ -175,7 +185,7 @@
       var box = U.callout('bad', t('ag.heldTitle'), el('div', null,
         el('p', { class: 'server-text', 'data-hold-text': '1' }, holdText(h)),
         el('p', { class: 'small' }, t(cut.started ? 'ag.heldSome' : 'ag.heldNone', { n: cut.started || 0 }), ' ', cutLine(cut)),
-        (cut.notes || []).length > 1 ? el('ul', { class: 'small ag-notes', 'data-group-notes': String(cut.notes.length) }, cut.notes.map(function (x) { return el('li', { class: 'server-text' }, x); })) : null,
+        (cut.notes || []).length > 1 ? el('ul', { class: 'small ag-notes', 'data-group-notes': String(cut.notes.length) }, cut.notes.map(function (x) { return el('li', { class: 'server-text' }, C.managerText(x)); })) : null,
         el('p', { class: 'small muted' }, t('ag.heldSince', { ago: C.ago(h.at, Date.now()) }))), { actions: btns.filter(Boolean), role: 'alert', cls: 'ag-hold' });
       box.setAttribute('data-group-hold', h.why);
       return box;
@@ -193,7 +203,7 @@
         el('div', { class: 'card-head' }, el('h2', { class: 'card-title' }, icon('next'), ' ', t('ag.state.cutting-over'))),
         el('p', { 'data-group-line': '1' }, cutLine(cut)),
         U.progress(pct, t('ag.state.cutting-over'), 'warn'),
-        (cut.notes || []).length ? el('ul', { class: 'small ag-notes', 'data-group-notes': String(cut.notes.length) }, cut.notes.map(function (x) { return el('li', { class: 'server-text' }, x); })) : null,
+        (cut.notes || []).length ? el('ul', { class: 'small ag-notes', 'data-group-notes': String(cut.notes.length) }, cut.notes.map(function (x) { return el('li', { class: 'server-text' }, C.managerText(x)); })) : null,
         el('p', { class: 'small muted' }, t(before ? 'ag.noneStartedYet' : cut.phase === 'giving-up' ? 'ag.givingUp' : 'ag.startingNote'), cut.by ? ' ' + t('ag.askedBy', { by: cut.by, ago: C.ago(cut.asked, Date.now()) }) : ''),
         before && K.canAct() ? el('div', { class: 'row' }, button(t('ag.do.giveUp'), { variant: 'quiet-danger', size: 'sm', key: 'ag-give-up', onClick: function () { return askGiveUp(g); } })) : null);
     }
@@ -202,8 +212,8 @@
       var ds = cut.decisions || [];
       return el('div', { class: 'ag-last small', 'data-group-last': cut.phase },
         el('p', { class: cut.phase === 'done' ? 'quiet-line' : 'quiet-line ag-last-bad' }, icon(cut.phase === 'done' ? 'check' : 'info'), ' ',
-          t('ag.last.' + cut.phase, { when: cut.ended ? C.when(cut.ended, Date.now()) : '' }), cut.why ? el('span', { class: 'muted server-text' }, ' (' + cut.why + ')') : null),
-        ds.length ? el('ul', { class: 'ag-decisions muted' }, ds.map(function (x) { return el('li', { class: 'server-text' }, x); })) : null);
+          t('ag.last.' + cut.phase, { when: cut.ended ? C.when(cut.ended, Date.now()) : '' }), cut.why ? el('span', { class: 'muted server-text' }, ' (' + C.managerText(cut.why) + ')') : null),
+        ds.length ? el('ul', { class: 'ag-decisions muted' }, ds.map(function (x) { return el('li', { class: 'server-text' }, C.managerText(x)); })) : null);
     }
     // actions: cut the group over now, or at a planned time; what is
     // missing is listed before anybody asks.
@@ -215,12 +225,12 @@
           button(t(g.cutover_plan ? 'ag.do.replan' : 'ag.do.plan'), { variant: 'secondary', icon: 'clock', key: 'ag-plan', onClick: function () { return askPlan(d); } }),
           g.cutover_plan ? button(t('ag.do.unplan'), { variant: 'quiet', key: 'ag-unplan', onClick: function () { return send(g, 'plan', {}); } }) : null),
         g.cutover_plan ? el('p', { class: 'small', 'data-group-plan': '1' }, icon('clock'), ' ', t('ag.plannedFor', { when: C.when(g.cutover_plan, Date.now()) }),
-          g.plan_wait ? el('span', { class: 'warn-text server-text' }, ' · ', t('ag.planWaits', { why: g.plan_wait })) : null) : null,
-        g.plan_missed ? el('p', { class: 'small warn-text server-text', 'data-group-plan-missed': '1' }, icon('alert'), ' ', t('ag.planMissed', { why: g.plan_missed.why || '' })) : null,
+          g.plan_wait ? el('span', { class: 'warn-text server-text' }, ' · ', t('ag.planWaits', { why: C.managerText(g.plan_wait) })) : null) : null,
+        g.plan_missed ? el('p', { class: 'small warn-text server-text', 'data-group-plan-missed': '1' }, icon('alert'), ' ', t('ag.planMissed', { why: C.managerText(g.plan_missed.why) })) : null,
         can ? el('p', { class: 'small muted' }, t('ag.cutHint')) : el('div', { class: 'small', 'data-group-not-ready': String(miss.length) },
           el('p', null, tn('ag.notReady', miss.length, { n: miss.length })),
           el('ul', { class: 'fl-refused' }, miss.slice(0, 50).map(function (x) {
-            return el('li', null, x.id ? el('a', { href: '#/machine/' + enc(x.id) }, x.name || x.id) : null, x.id ? ': ' : null, el('span', { class: 'muted server-text' }, x.reason));
+            return el('li', null, x.id ? el('a', { href: '#/machine/' + enc(x.id) }, x.name || x.id) : null, x.id ? ': ' : null, el('span', { class: 'muted server-text' }, C.managerText(x.reason)));
           }), miss.length > 50 ? el('li', { class: 'muted' }, t('fl.more', { n: miss.length - 50 })) : null)));
     }
     function askCutover(d) {
@@ -275,7 +285,7 @@
       return el('div', { class: 'fl-result callout tone-warn', role: 'status', 'data-group-result': r.action },
         el('p', null, t('ag.res', { done: (r.done || []).length, refused: refused.length })),
         el('ul', { class: 'fl-refused', 'data-refused': String(refused.length) }, refused.slice(0, 50).map(function (x) {
-          return el('li', null, x.name || x.id, ': ', el('span', { class: 'muted server-text' }, x.reason));
+          return el('li', null, x.name || x.id, ': ', el('span', { class: 'muted server-text' }, C.managerText(x.reason)));
         })),
         button(t('common.close'), { variant: 'quiet', size: 'sm', key: 'ag-res-close', onClick: function () { A.groupResult = null; K.render(); } }));
     }
@@ -304,8 +314,8 @@
     function memberRow(g, m, cut, edit, opts) {
       var h = { tier: String(m.tier) }, movable = edit && m.state !== 'done' && m.state !== 'cutover';
       var part = m.status ? el('span', { 'data-part': m.status }, U.badge(PART_TONE[m.status] || 'neutral', t('ag.part.' + m.status)),
-        m.note ? el('span', { class: 'small muted server-text' }, ' ', m.note) : null,
-        m.status === 'up' && m.up_how ? el('span', { class: 'small muted server-text' }, ' ', m.up_how) : null,
+        m.note ? el('span', { class: 'small muted server-text' }, ' ', C.managerText(m.note)) : null,
+        m.status === 'up' && m.up_how ? el('span', { class: 'small muted server-text' }, ' ', C.managerText(m.up_how)) : null,
         m.skipped ? el('span', { class: 'small warn-text' }, ' ', t('ag.skipped')) : null) : el('span', { class: 'muted' }, '—');
       return el('tr', { class: m.status === 'failed' ? 'is-bad' : '', 'data-member': m.id },
         el('td', null, el('a', { href: '#/machine/' + enc(m.id) }, m.name), m.wave ? el('span', { class: 'small muted' }, ' · ', m.wave) : null),
@@ -414,7 +424,7 @@
         el('div', { class: 'card-head' }, el('h2', { class: 'card-title', id: 'ag-today-t' }, icon('alert'), ' ', tn('ag.todayHeld', hs.length, { n: hs.length })), el('a', { class: 'small', href: '#/groups' }, t('ag.all'))),
         el('ul', { class: 'wv-next' }, hs.map(function (h) {
           return el('li', null, el('a', { href: '#/groups/' + enc(h.name), 'data-held-group': h.name },
-            el('span', { class: 'wv-name' }, h.name), el('span', { class: 'small server-text' }, (h.machine ? h.machine + ': ' : '') + h.text), el('span', { class: 'grow' }),
+            el('span', { class: 'wv-name' }, h.name), el('span', { class: 'small server-text' }, (h.machine ? h.machine + ': ' : '') + C.managerText(h.text)), el('span', { class: 'grow' }),
             el('span', { class: 'small muted' }, C.ago(h.since, Date.now()))));
         })));
     }
@@ -435,6 +445,6 @@
       return box;
     }
 
-    return { load: load, list: list, stale: stale, changed: changed, tabs: tabs, listScreen: listScreen, groupScreen: groupScreen, editScreen: editScreen, todayHeld: todayHeld, jobRow: jobRow, cutNote: cutNote };
+    return { load: load, list: list, stale: stale, changed: changed, opened: opened, tabs: tabs, listScreen: listScreen, groupScreen: groupScreen, editScreen: editScreen, todayHeld: todayHeld, jobRow: jobRow, cutNote: cutNote };
   } };
 })(typeof window !== 'undefined' ? window : globalThis);

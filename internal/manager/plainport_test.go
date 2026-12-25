@@ -43,7 +43,8 @@ func TestPlainPortServesOnlyTheAgentProgram(t *testing.T) {
 
 	get := func(method, url string) (int, string) {
 		t.Helper()
-		hc := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, DisableKeepAlives: true},
+		// (Not packed: with race the packing of the page takes longer than that.)
+		hc := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, DisableKeepAlives: true, DisableCompression: true},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		req, _ := http.NewRequest(method, url, nil)
 		req.Header.Set("X-Hcimig", "1")
@@ -205,18 +206,43 @@ func TestShortInstallCommands(t *testing.T) {
 	spki, fp := m.spki, strings.ToUpper(m.fp)
 	m.mu.Unlock()
 	for where, c := range map[string]map[string]string{"here": cmds, "another site": far} {
-		if !strings.Contains(c["linux"], "--pinnedpubkey 'sha256//"+spki+"'") {
+		if !strings.Contains(c["linux"], "k='sha256//"+spki+"'; ") || strings.Count(c["linux"], `--pinnedpubkey "$k"`) != 2 {
 			t.Errorf("%s, linux: the key is not pinned: %s", where, c["linux"])
 		}
 		for _, k := range []string{"windows", "hyperv"} {
-			if n := len(c[k]); n > 700 {
+			if n := len(c[k]); n > 900 {
 				t.Errorf("%s, %s: %d characters: %s", where, k, n, c[k])
+			}
+			// Run on a Windows it is not for (7 to 8.1, Server 2008 R2 to
+			// 2012 R2, 32-bit) it says so and does nothing else: before, it
+			// asked for an open port there (the owner, 2026-12-25: people
+			// copy what is shown and are stuck at the error).
+			guard, rest, ok := strings.Cut(c[k], "}else{")
+			if !ok || !strings.HasPrefix(guard, `if(!$env:ProgramW6432 -or "$(cmd /c ver)" -match ' 6\.'){'hcimig: `) || !strings.Contains(guard, "Choose this Windows on the page") || !strings.HasSuffix(rest, "}") {
+				t.Errorf("%s, %s: no word for a Windows it is not for: %s", where, k, c[k])
+			}
+			c[k] = strings.TrimSuffix(rest, "}")
+			// No file came: said with the port to open, before anything
+			// speaks of the file.
+			came, run := strings.Index(c[k], "Test-Path $f"), strings.Index(c[k], "JOIN-CODE")
+			// A file left by an interrupted attempt is not taken for it.
+			if old, get := strings.Index(c[k], "del $f"), strings.Index(c[k], "/dl/auto?"); old < 0 || get < old || came < get {
+				t.Errorf("%s, %s: a file left behind could be run: %s", where, k, c[k])
+			}
+			if run < came || !strings.Contains(c[k], "{'hcimig: no program came from ") || !strings.Contains(c[k], ". Open TCP ") {
+				t.Errorf("%s, %s: a closed port is not named: %s", where, k, c[k])
 			}
 			if where == "here" {
 				// Plain HTTP: run only inside the check of the file.
-				check, run := strings.Index(c[k], "if((Get-FileHash hcimig-agent.exe).Hash -eq '"+strings.ToUpper(hex.EncodeToString(sum[:]))+"'){"), strings.Index(c[k], "JOIN-CODE")
-				if check < 0 || run < check || strings.Index(c[k], "}else{") < run {
+				check := strings.Index(c[k], "elseif((Get-FileHash $f).Hash -eq '"+strings.ToUpper(hex.EncodeToString(sum[:]))+"'){")
+				if check < came || run < check || strings.Index(c[k], "}else{") < run {
 					t.Errorf("%s: run without the check of the file: %s", k, c[k])
+				}
+				// What PowerShell refuses where programs are controlled.
+				for _, no := range []string{"New-Object", "[", "::", ")."} {
+					if strings.Contains(strings.Replace(c[k], "(Get-FileHash $f).Hash", "", 1), no) {
+						t.Errorf("%s: %q does not run in Constrained Language Mode: %s", k, no, c[k])
+					}
 				}
 			} else if !strings.Contains(c[k], "Callback={'"+fp+"' -contains") || strings.Contains(c[k], "http://") {
 				t.Errorf("%s, %s: the certificate is not pinned: %s", where, k, c[k])
@@ -275,5 +301,23 @@ func TestShortInstallCommands(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, "hcimig-agent")); err == nil {
 			t.Error("the downloaded file stayed")
 		}
+	}
+	// An older Linux: its curl and wget do not know the option that pins the
+	// key. Nothing is run, and the line says which command to take.
+	bin, dir := t.TempDir(), t.TempDir()
+	for name, body := range map[string]string{"curl": "#!/bin/sh\necho 'curl: option --pinnedpubkey: is unknown' >&2\nexit 2\n", "wget": "#!/bin/sh\necho 'wget: unrecognized option' >&2\nexit 2\n",
+		"uname": "#!/bin/sh\ncase \"$1\" in -m) echo x86_64;; *) echo 3.10.0-1160.el7;; esac\n", "sudo": "#!/bin/sh\necho yes > used-sudo\n"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("sh", "-c", cmds["linux"])
+	cmd.Dir, cmd.Env = dir, []string{"PATH=" + bin + ":" + os.Getenv("PATH")}
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "An older Linux? Choose it on the page") || !strings.Contains(string(out), fmt.Sprintf("Open TCP %d from here to %s", m.cfg.HTTPPort, m.advertise())) {
+		t.Errorf("an older Linux: %v: %s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "used-sudo")); err == nil {
+		t.Error("something was run although nothing came")
 	}
 }

@@ -388,7 +388,7 @@ func (m *Manager) toolsReportIn(j *Job, in *toolsReportIn, now time.Time) {
 		msg = fmt.Sprintf("guest tools: %s reports try %d failed%s%s%s; it is tried again", vm, rep.Try, exitText(rep.Exit), stageText(rep.Stage), secsText(rep.Seconds))
 	case "gave-up":
 		step, lvl = "tools.gave-up", trace.Warn
-		msg = fmt.Sprintf("guest tools: %s reports the install did NOT succeed and is not tried again%s%s (%s). Install the tools by hand; the installer's output is in this event and in %s",
+		msg = fmt.Sprintf("guest tools: %s reports that the install failed and is not tried again%s%s (%s). Install the tools yourself; the installer's output is in this event and in %s",
 			vm, exitText(rep.Exit), stageText(rep.Stage), firstOf(rep.Wrapper, "after "+fmt.Sprint(rep.Try)+" tries"), m.toolsLogIn(j, env["system"]))
 	default:
 		msg = fmt.Sprintf("guest tools: %s sent a report of an unknown kind", vm)
@@ -424,6 +424,7 @@ func (m *Manager) toolsReportIn(j *Job, in *toolsReportIn, now time.Time) {
 	// Whatever it says of the tools: a system that reports is up.
 	m.checkUp(j, fmt.Sprintf("the new system itself reported to the manager at %s (its first-start script)", now.UTC().Format(checkTime)))
 	m.checkAddrsSaid(j)
+	m.answersKnown(j)
 	// The job's line: the platform's word wins for "installed".
 	if late {
 		m.save()
@@ -442,7 +443,7 @@ func (m *Manager) toolsReportIn(j *Job, in *toolsReportIn, now time.Time) {
 		case "failed":
 			j.Detail += fmt.Sprintf("; guest tools: try %d failed in the new VM; it is tried again", rep.Try)
 		case "gave-up":
-			j.Detail += "; guest tools: the install FAILED in the new VM: install them by hand (see the trail)"
+			j.Detail += "; guest tools: their install failed in the new VM. Install them yourself; the log says why"
 		default:
 			j.Detail += "; guest tools: the new VM reports the install running"
 		}
@@ -551,5 +552,6 @@ func (m *Manager) firstStartUp(j *Job, in *toolsReportIn, now time.Time) {
 	} else {
 		m.checkAddrsSaid(j)
 	}
+	m.answersKnown(j)
 	m.save()
 }

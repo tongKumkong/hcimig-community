@@ -25,19 +25,34 @@ package hyperv
 // is written in this host's ledger (Config.LedgerDir, one small file per VM
 // and job, never on the VM's storage): a reader that restarted still finds
 // it. Any doubt means "compare everything", said in the log: no ledger entry,
-// a disk whose size changed, a reference point Hyper-V no longer has, an
-// answer that does not cover the disk, any error.
+// a disk whose size changed or whose file is another one, a reference point
+// Hyper-V no longer has, an answer that does not cover the disk, any error.
 //
-// At most two reference points of good copies are kept per job (this
-// pass's and the one before, so that a pass that failed does not cost the
-// next one a full comparison). A copy that was paused or stopped part way,
+// The entry is on record as soon as the point is made, before the merge is
+// waited for: which of its change tracking ids belongs to which disk can
+// only be asked when the files are at rest, and a merge can outlast every
+// wait (a large differencing file, another product's checkpoint on top, a
+// reader that ends). The ids then stay on record as they came, and the next
+// copy matches them (Session.matchIDs). An id that no disk took is not the
+// end either: the changes since an OLDER good copy contain the changes
+// since the last one, so the next copy asks from the newest older point
+// that has an id for the disk (rctLedger.baseFor). Never from a newer one,
+// and not when the VM may have been set back to a checkpoint in between
+// (rctEntry.holdsSince).
+//
+// Two reference points of good copies are kept per job (this pass's and the
+// one before, so that a pass that failed does not cost the next one a full
+// comparison), and one more only while neither of the two has an id for
+// every disk. A copy that was paused, stopped or broken off part way (the
+// connection to the new VM was lost, the free-space watch ended it),
 // after it had compared whole blocks, keeps its checkpoint as one more
 // reference point, marked unfinished in the ledger: the next copy of the
 // same reader goes on from it (Disk.AskChangedSince, transfer's go-on)
 // instead of comparing from the first block. Such a point is never a good
 // copy's: it is no base for reading only what was written, it never
 // pushes out a good one, a newer one replaces it and the next good copy
-// destroys it. A copy that failed keeps nothing. Every point is destroyed
+// destroys it. A copy that was refused, or whose VM could not be read, keeps
+// nothing. Every point is destroyed
 // when the job's reader is detached (job deleted, or taken over by another
 // host), at the job's cutover and when hcimig is removed from the host;
 // the host check lists those it still keeps. Before a copy goes by a
@@ -131,15 +146,19 @@ func rctUsable(v *psVMInfo) bool { return rctTracking(v).Short }
 
 // rctDisk is one disk of a reference point.
 type rctDisk struct {
-	RCT  string `json:"rct"`  // the RCT id Hyper-V gave this disk
-	Size int64  `json:"size"` // the disk's size at that pass
-	Path string `json:"path"` // the file that was read
+	RCT  string `json:"rct"`            // the RCT id Hyper-V gave this disk
+	Size int64  `json:"size"`           // the disk's size at that pass
+	Path string `json:"path"`           // the file that was read
+	Base string `json:"base,omitempty"` // the file at the bottom of its chain
+	// Refused: a later copy asked with this point's ids and the disk knows
+	// none of them (matchIDs): it was set back to before this copy.
+	Refused bool `json:"refused,omitempty"`
 }
 
 // rctEntry is one reference point kept for a job.
 //
-// Unfinished marks the reference point of a copy that was paused or
-// stopped part way (Session.KeepUnfinished): it is kept only so that the
+// Unfinished marks the reference point of a copy that was paused, stopped or
+// broken off part way (Session.KeepUnfinished): it is kept only so that the
 // next copy of the same reader can go on from what that copy compared
 // (Disk.AskChangedSince). It is never a good copy: no copy that reads only
 // what was written goes by it (ChangedSince refuses it), it does not count
@@ -150,9 +169,74 @@ type rctEntry struct {
 	RefPoint   string             `json:"ref_point"`  // InstanceID of the reference point
 	Made       time.Time          `json:"made"`
 	Disks      map[string]rctDisk `json:"disks"` // by slot ("SCSI 0:0")
-	Unfinished bool               `json:"unfinished,omitempty"`
-	How        string             `json:"how,omitempty"`   // unfinished: "paused" or "stopped"
-	Reach      map[string]int64   `json:"reach,omitempty"` // unfinished: per slot, compared up to this byte
+	// IDs and DriveIDs: the point's change tracking ids and the drives it
+	// names for them, in the same order, as the conversion gave them, while
+	// they are not matched to the disks yet; both empty once they are.
+	IDs      []string `json:"ids,omitempty"`
+	DriveIDs []string `json:"drive_ids,omitempty"`
+	// Covers: the checkpoints of later good copies that left no point of
+	// their own (their conversion failed): what was written since this
+	// point contains what was written since them.
+	Covers []string `json:"covers,omitempty"`
+	// Others: the checkpoints the VM had when this copy took its own (nil:
+	// not known, a record of an earlier release). See holdsSince.
+	Others     []string         `json:"others"`
+	Unfinished bool             `json:"unfinished,omitempty"`
+	How        string           `json:"how,omitempty"`   // unfinished: "paused", "stopped" or "broken off"
+	Reach      map[string]int64 `json:"reach,omitempty"` // unfinished: per slot, compared up to this byte
+}
+
+// complete: the point has a change tracking id for each of its disks.
+func (e rctEntry) complete() bool {
+	for _, d := range e.Disks {
+		if d.RCT == "" {
+			return false
+		}
+	}
+	return len(e.Disks) > 0
+}
+
+// has: the point has an id for the disk at slot, or ids that are not
+// matched to the disks yet.
+func (e rctEntry) has(slot string) bool { return e.Disks[slot].RCT != "" || len(e.IDs) > 0 }
+
+// holdsSince: what was written since this point holds all that the disk at
+// slot differs in from a later good copy (its rctDisk, and the checkpoints the
+// VM had then).
+//
+// That is so only while the VM's history has no branch. A person who takes a
+// checkpoint between the two copies and goes back to it after the later one
+// (an update that went wrong) undoes what was written in between: the new VM
+// holds it, and Hyper-V's answer from the older point has no word of it. From
+// the later copy's own point Hyper-V refuses to answer then; so an older one is
+// asked only when the VM had no checkpoint at the later copy that is newer
+// than this point.
+func (e rctEntry) holdsSince(slot string, d rctDisk, others []string) bool {
+	mine, ok := e.Disks[slot]
+	if !ok || others == nil || d.Refused || mine.Size != d.Size || !sameChain(mine, d) {
+		return false
+	}
+	had := map[string]bool{}
+	for _, id := range e.Others {
+		had[strings.ToLower(id)] = true
+	}
+	for _, id := range others {
+		if !had[strings.ToLower(id)] {
+			return false
+		}
+	}
+	return true
+}
+
+// sameChain: two copies read the same disk, by the files (Disk.sameFile, for
+// two that are both on record).
+func sameChain(a, b rctDisk) bool {
+	for _, p := range []string{a.Path, a.Base} {
+		if p != "" && (strings.EqualFold(p, b.Path) || strings.EqualFold(p, b.Base)) {
+			return true
+		}
+	}
+	return false
 }
 
 // rctLedger is the record of one VM and one job.
@@ -163,13 +247,77 @@ type rctLedger struct {
 	Entries []rctEntry `json:"entries"`
 }
 
+// baseFor finds the good copy whose reference point answers, for the disk at
+// slot, for the copy that checkpoint cp belongs to: its own (own), or the
+// newest older one that use accepts. Entries are in the order their copies
+// were made, and an older point's answer contains a newer one's (holdsSince);
+// a newer point is never used: it would leave out what was written between the
+// two. found: cp is on record at all.
+func (l *rctLedger) baseFor(cp, slot string, use func(rctEntry) bool) (e *rctEntry, own, found bool) {
+	if l == nil {
+		return nil, false, false
+	}
+	at := -1
+	for i := range l.Entries {
+		x := &l.Entries[i]
+		if strings.EqualFold(x.Checkpoint, cp) {
+			at, own = i, true
+		} else if !x.Unfinished {
+			for _, c := range x.Covers {
+				if strings.EqualFold(c, cp) {
+					at, own = i, false
+				}
+			}
+		}
+	}
+	if at < 0 {
+		return nil, false, false
+	}
+	if own && l.Entries[at].Unfinished {
+		return &l.Entries[at], true, true // the caller says why not
+	}
+	last := &l.Entries[at]
+	for i := at; i >= 0; i-- {
+		if x := &l.Entries[i]; !x.Unfinished && use(*x) && (i == at || x.holdsSince(slot, last.Disks[slot], last.Others)) {
+			return x, own && i == at, true
+		}
+	}
+	return nil, false, true
+}
+
+// trim splits the entries of good copies (oldest first) into those that
+// stay and those that go: the newest rctKeep stay, and while none of these
+// has an id for every disk, the newest older one that has.
+func trim(good []rctEntry) (stay, gone []rctEntry) {
+	if len(good) <= rctKeep {
+		return good, nil
+	}
+	cut := len(good) - rctKeep
+	spare := cut
+	for i := len(good) - 1; i >= 0; i-- {
+		if good[i].complete() {
+			spare = i
+			break
+		}
+	}
+	for i, e := range good {
+		if i >= cut || i == spare {
+			stay = append(stay, e)
+		} else {
+			gone = append(gone, e)
+		}
+	}
+	return stay, gone
+}
+
 // ledgers keeps the ledgers in memory when no directory is set (tests,
 // rehearsals) and serializes access within this process.
 type ledgers struct {
 	mu     sync.Mutex
 	mem    map[string]*rctLedger
 	drop   map[string]bool
-	making map[string]string // markMaking without a directory
+	making map[string]string          // markMaking without a directory
+	asked  map[string]askedCheckpoint // asked.go without a directory
 }
 
 func ledgerName(vm, job string) string {
@@ -284,14 +432,29 @@ func (c *Client) ledgerAll() ([]*rctLedger, []string, error) {
 
 // wmiPrelude finds the services and defines Wait-HvJob, which waits for an
 // asynchronous WMI method (return value 4096) and fails on anything but
-// success.
+// success. A job is over from state 7 (completed) on; 32768 is completed as
+// well, with warnings (Microsoft's samples for these classes count it so):
+// taken for a failure, it made hcimig ask for a second checkpoint while the
+// first one stayed.
+//
+// The other two are for a checkpoint: Say-Job writes Hyper-V's job at once, so
+// that a call given up at its time limit leaves word of what goes on, and
+// Get-Made lists the settings objects (checkpoints) a job says it made.
 const wmiPrelude = `$ns = 'root\virtualization\v2'
+$jobWarn = New-Object Collections.ArrayList
 function Wait-HvJob($r, $what){
   if($r.ReturnValue -eq 4096){
     $j = [wmi]$r.Job
-    while($j.JobState -eq 3 -or $j.JobState -eq 4){ Start-Sleep -Milliseconds 500; $j = [wmi]$r.Job }
-    if($j.JobState -ne 7){ throw ($what + ' failed: ' + [string]$j.ErrorDescription + ' (' + [string]$j.ErrorCode + ')') }
+    while([int]$j.JobState -ge 2 -and [int]$j.JobState -lt 7){ Start-Sleep -Milliseconds 500; $j = [wmi]$r.Job }
+    if([int]$j.JobState -eq 32768){ [void]$jobWarn.Add($what + ' completed with a warning: ' + [string]$j.ErrorDescription) }
+    elseif([int]$j.JobState -ne 7){ throw ($what + ' failed: ' + [string]$j.ErrorDescription + ' (' + [string]$j.ErrorCode + ')') }
   } elseif($r.ReturnValue -ne 0){ throw ($what + ' failed with code ' + [string]$r.ReturnValue) }
+}
+function Say-Job($r){
+  try { $p = [string]([wmi]$r.Job).__RELPATH; if($p -and $p -notmatch '[{}]'){ [Console]::Out.WriteLine('hcimig-job ' + $p); [Console]::Out.Flush() } } catch {}
+}
+function Get-Made($j){
+  $j.GetRelated('Msvm_VirtualSystemSettingData','Msvm_AffectedJobElement',$null,$null,$null,$null,$false,$null) | ForEach-Object { [string]$_.InstanceID }
 }
 `
 
@@ -315,6 +478,11 @@ function Wait-HvJob($r, $what){
 // (guest_backup empty). A host that refuses the checkpoint with the
 // setting is asked once more without it (copy_refused keeps its reason),
 // before the try without the guest. Not yet run on a real host.
+//
+// Which checkpoint the call made: the one its answer names; else the new one
+// that Hyper-V's job names as made; else the only new one. Never the newest by
+// time: a backup product may have made that one. When it cannot be told, no
+// checkpoint is touched and the answer says which are new (unsure).
 func scriptRCTCheckpoint(id, name string) string {
 	return prelude + drivesPS + wmiPrelude + psVM(id) + `$w = @()
 $svc = Get-WmiObject -Namespace $ns -Class Msvm_VirtualSystemSnapshotService
@@ -326,30 +494,42 @@ $sd.IgnoreNonSnapshottableDisks = $true
 $backup = ''; $copyRefused = ''
 if($sd.PSObject.Properties['GuestBackupType']){ $sd.GuestBackupType = 2; $backup = 'copy' }
 $consistency = 'application'; $refused = ''
+function Get-Snaps(){ $cs.GetRelated('Msvm_VirtualSystemSettingData','Msvm_SnapshotOfVirtualSystem',$null,$null,$null,$null,$false,$null) }
+$had = @(Get-Snaps | ForEach-Object { [string]$_.InstanceID })
 $ok = $true
 $r = $svc.CreateSnapshot($cs, $sd.GetText(1), 32768)
+Say-Job $r
 try { Wait-HvJob $r 'CreateSnapshot' } catch { $ok = $false; $refused = [string]$_.Exception.Message }
 if(-not $ok -and $backup -eq 'copy'){
   $copyRefused = $refused; $refused = ''
   $sd.GuestBackupType = 0; $backup = ''
   $ok = $true
   $r = $svc.CreateSnapshot($cs, $sd.GetText(1), 32768)
+  Say-Job $r
   try { Wait-HvJob $r 'CreateSnapshot' } catch { $ok = $false; $refused = [string]$_.Exception.Message }
 }
 if(-not $ok){
   $sd.ConsistencyLevel = 2
   $consistency = 'crash'; $backup = ''
   $r = $svc.CreateSnapshot($cs, $sd.GetText(1), 32768)
+  Say-Job $r
   try { Wait-HvJob $r 'CreateSnapshot' } catch { throw ($refused + '; asked again without the guest''s help: ' + [string]$_.Exception.Message) }
 }
 $snap = $null
 if($r.ResultingSnapshot){ $snap = [wmi]$r.ResultingSnapshot }
-if(-not $snap){ $snap = @($cs.GetRelated('Msvm_VirtualSystemSettingData','Msvm_SnapshotOfVirtualSystem',$null,$null,$null,$null,$false,$null) | Sort-Object CreationTime)[-1] }
+if(-not $snap){
+  $new = @(Get-Snaps | Where-Object { $had -notcontains [string]$_.InstanceID })
+  $ids = @()
+  if($r.Job){ try { $ids = @(Get-Made ([wmi]$r.Job)) } catch {} }
+  $own = @($new | Where-Object { $ids -contains [string]$_.InstanceID })
+  if($own.Count -eq 1){ $snap = $own[0] } elseif($new.Count -eq 1){ $snap = $new[0] }
+  else { Out-Json @{ unsure=@($new | ForEach-Object { [string]$_.InstanceID -replace '^Microsoft:','' }) }; exit 0 }
+}
 $snap.ElementName = '` + name + `'
 $m = $vsms.ModifySystemSettings($snap.GetText(1))
 try { Wait-HvJob $m 'ModifySystemSettings' } catch { $w += ('the recovery checkpoint could not be named: ' + [string]$_.Exception.Message) }
 $found = @(Get-Checkpoints $vm | Where-Object { $_.name -eq '` + name + `' })
-Out-Json @{ checkpoint_id=([string]$snap.InstanceID -replace '^Microsoft:',''); checkpoint_type='Recovery'; consistency=$consistency; guest_backup=$backup; copy_refused=$copyRefused; refused=$refused; warnings=$w; found=$found; drives=@(Get-Drives $vm $true) }
+Out-Json @{ checkpoint_id=([string]$snap.InstanceID -replace '^Microsoft:',''); checkpoint_type='Recovery'; consistency=$consistency; guest_backup=$backup; copy_refused=$copyRefused; refused=$refused; warnings=@($w + @($jobWarn)); found=$found; drives=@(Get-Drives $vm $true) }
 `
 }
 
@@ -411,10 +591,22 @@ Out-Json @{ ref_point=[string]$rp.InstanceID; ids=@($ids | ForEach-Object { [str
 // "no change tracking data", 15268): with every id asked about every disk,
 // each copy of a VM with two disks left four of them there (the lab,
 // 2026-12-10). The answer 0 is still the only thing that makes a fit.
-func scriptRCTMatch(vm string, paths, ids, driveIDs []string) string {
+//
+// now: for a file that is held by a checkpoint, the file the drive writes to
+// meanwhile (the drive is found by that one); nil when the files are the
+// drives' own.
+func scriptRCTMatch(vm string, paths, ids, driveIDs []string, now map[string]string) string {
+	at := ""
+	for _, p := range paths {
+		if n := now[p]; n != "" {
+			at += `$at[` + psQuote(strings.ToLower(p)) + `] = ` + psQuote(strings.ToLower(n)) + "\n"
+		}
+	}
 	return prelude + wmiPrelude + psVM(vm) + `$ims = Get-WmiObject -Namespace $ns -Class Msvm_ImageManagementService
 $ids = @(` + psStrings(ids) + `)
 $dids = @(` + psStrings(driveIDs) + `)
+$at = @{}
+` + at + `
 function Fits($p, $x){ try {
     $in = $ims.GetMethodParameters('GetVirtualDiskChanges')
     $in.Path = $p
@@ -429,7 +621,8 @@ try { foreach($d in @(Get-VMHardDiskDrive -VM $vm)){ if($d.Path){ $place[([strin
 $disks = @()
 foreach($p in @(` + psStrings(paths) + `)){
   $ok = @(); $by = 'asked'; $tried = $null
-  $k = $place[([string]$p).ToLower()]
+  $f = ([string]$p).ToLower()
+  $k = $(if($at[$f]){ $place[$at[$f]] } else { $place[$f] })
   if($k -and $ids.Count -gt 0 -and $dids.Count -eq $ids.Count){
     $hit = @(0..($ids.Count - 1) | Where-Object { ((([string]$dids[$_]) -replace '\\[^\\]*$','') -ieq $k) })
     if($hit.Count -eq 1){ $tried = [string]$ids[$hit[0]]; if(Fits $p $tried){ $ok = @($tried); $by = 'drive' } }
@@ -720,45 +913,231 @@ func (d *Disk) ChangedSince(token string) ([]transfer.Extent, error) {
 	if why := d.s.refPointGone(cp); why != nil {
 		return nil, why // found for another disk of this pass
 	}
-	c := d.s.c
-	l, err := c.ledgerLoad(d.s.vm, d.s.job)
+	size := d.info.Size
+	e, own, err := d.s.baseOf(cp, slot)
 	if err != nil {
 		return nil, err
 	}
-	var e *rctEntry
-	if l != nil {
-		for i := range l.Entries {
-			if strings.EqualFold(l.Entries[i].Checkpoint, cp) {
-				e = &l.Entries[i]
-			}
-		}
-	}
-	if e == nil {
-		return nil, fmt.Errorf("no reference point is on record for the last pass (checkpoint %s): it was not converted, was removed, or this host's record was lost", cp)
-	}
-	if e.Unfinished {
-		return nil, fmt.Errorf("reference point %s is of a copy that was %s part way, not of a good copy: no copy that reads only what was written goes by it", e.RefPoint, e.How)
-	}
-	rd, ok := e.Disks[slot]
-	if !ok || rd.RCT == "" {
-		return nil, fmt.Errorf("Hyper-V gave no change tracking id for disk %s at the last pass", slot)
-	}
-	size := d.info.Size
+	rd := e.Disks[slot]
 	if rd.Size != size {
 		return nil, fmt.Errorf("disk %s was %d bytes at the last pass and is %d bytes now", slot, rd.Size, size)
 	}
+	if err := d.sameFile(rd); err != nil {
+		return nil, fmt.Errorf("%v at the last pass", err)
+	}
 	// Hyper-V was seen answering for a change tracking id whose reference
 	// point had been destroyed by hand: the answer alone is not trusted.
-	if err := d.s.refPointUsable(*e, "of the last good copy"); err != nil {
+	if err := d.s.refPointUsable(e, "of the last good copy"); err != nil {
 		return nil, err
 	}
+	if !own {
+		d.s.tl.Event(trace.Info, "source.refpoint", fmt.Sprintf("disk %s: the last copy's reference point has no change tracking id for it; Hyper-V is asked from the older reference point %s (%s) instead: its answer holds everything written since then, so a part of what the last copy read is read again", slot, e.RefPoint, e.Made.UTC().Format("2006-01-02 15:04 UTC")), trace.F{"slot": slot, "ref_point": e.RefPoint})
+	}
 	var r psRCTChanges
-	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.CallTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), d.s.c.cfg.CallTimeout)
 	defer cancel()
-	if err := c.run(ctx, d.s.tl, "rct-changes", scriptRCTChanges(d.file, rd.RCT, size), &r); err != nil {
+	if err := d.s.c.run(ctx, d.s.tl, "rct-changes", scriptRCTChanges(d.file, rd.RCT, size), &r); err != nil {
 		return nil, err
 	}
 	return rctExtents(r, size)
+}
+
+// baseOf finds the reference point from which Hyper-V can say what was
+// written to the disk at slot since the good copy of checkpoint cp: that
+// copy's own, or the newest older one with an id for this disk (own false).
+// Ids that were not matched to the disks when their copy ended are matched
+// first, on the files this pass holds.
+func (s *Session) baseOf(cp, slot string) (rctEntry, bool, error) {
+	for try := 0; ; try++ {
+		l, err := s.c.ledgerLoad(s.vm, s.job)
+		if err != nil {
+			return rctEntry{}, false, err
+		}
+		e, own, found := l.baseFor(cp, slot, func(x rctEntry) bool {
+			return x.Disks[slot].RCT != "" || (len(x.IDs) > 0 && !s.asked(x.RefPoint))
+		})
+		switch {
+		case !found:
+			return rctEntry{}, false, fmt.Errorf("no reference point is on record for the last pass (checkpoint %s): it was not converted, was removed, or this host's record was lost", cp)
+		case e == nil:
+			return rctEntry{}, false, l.whyNone(cp, slot)
+		case e.Unfinished:
+			return rctEntry{}, false, fmt.Errorf("reference point %s is of a copy that was %s part way, not of a good copy: no copy that reads only what was written goes by it", e.RefPoint, e.How)
+		case e.Disks[slot].RCT != "":
+			return *e, own, nil
+		}
+		s.matchIDs(*e)
+	}
+}
+
+// whyNone: the copy of checkpoint cp is on record, and no point can answer for
+// the disk at slot.
+func (l *rctLedger) whyNone(cp, slot string) error {
+	older := false
+	for _, x := range l.Entries {
+		if strings.EqualFold(x.Checkpoint, cp) {
+			if x.Disks[slot].Refused {
+				return fmt.Errorf("disk %s does not know the change tracking id that Hyper-V gave for it at the last pass: the VM was probably set back to a checkpoint, or its disk file restored, since then", slot)
+			}
+			break
+		}
+		older = older || !x.Unfinished && x.Disks[slot].RCT != ""
+	}
+	if older {
+		return fmt.Errorf("Hyper-V gave no change tracking id for disk %s at the last pass, and the older reference point on record cannot answer for it: the VM may have been set back to a checkpoint taken after that point, or the disk has another file since", slot)
+	}
+	return fmt.Errorf("Hyper-V gave no change tracking id for disk %s at the last pass, and no older reference point on record has one", slot)
+}
+
+// asked: this pass has asked for the ids of reference point id already.
+func (s *Session) asked(id string) bool {
+	s.matchMu.Lock()
+	defer s.matchMu.Unlock()
+	return s.matched[strings.ToLower(id)]
+}
+
+// matchIDs asks which of the change tracking ids of entry e belongs to which
+// disk, on the files this pass holds, and puts the answer on record. The ids
+// were not matched when their copy ended: the merge had not ended by then,
+// or the reader ended before it. Once per pass and point; a disk whose file
+// is another one than at that copy gets no id. A disk that knows none of them
+// is marked: it was set back to before that copy, and no older point may
+// answer for it either (holdsSince).
+func (s *Session) matchIDs(e rctEntry) {
+	s.matchMu.Lock()
+	defer s.matchMu.Unlock()
+	key := strings.ToLower(e.RefPoint)
+	if s.matched[key] {
+		return
+	}
+	if s.matched == nil {
+		s.matched = map[string]bool{}
+	}
+	s.matched[key] = true
+	var paths []string
+	now, slotOf := map[string]string{}, map[string]string{}
+	for _, d := range s.disks {
+		if rd, ok := e.Disks[d.slot]; ok && rd.RCT == "" && d.sameFile(rd) == nil {
+			paths = append(paths, d.file)
+			now[d.file] = s.diffs[d.slot]
+			slotOf[strings.ToLower(d.file)] = d.slot
+		}
+	}
+	if len(paths) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), s.c.cfg.CallTimeout)
+	defer cancel()
+	var r psRCTConvert
+	if err := s.c.run(ctx, s.tl, "rct-match", scriptRCTMatch(s.vm, paths, e.IDs, e.DriveIDs, now), &r); err != nil {
+		s.tl.Event(trace.Warn, "source.refpoint", "the change tracking ids of reference point "+e.RefPoint+" could not be asked about: "+err.Error(), nil)
+		return
+	}
+	n := 0
+	err := s.c.editEntry(s.vm, s.job, e.RefPoint, func(x *rctEntry) {
+		n = x.take(r, func(path string) string { return slotOf[strings.ToLower(path)] })
+		for _, slot := range slotOf {
+			if d := x.Disks[slot]; d.RCT == "" {
+				d.Refused = true
+				x.Disks[slot] = d
+			}
+		}
+	})
+	line := fmt.Sprintf("the change tracking ids of reference point %s were not matched to the disks when its copy ended; asked now: %d of %d disk(s) have theirs", e.RefPoint, n, len(e.Disks))
+	if err != nil {
+		line += "; this could not be written into this host's record of reference points (" + err.Error() + ")"
+	}
+	s.tl.Event(trace.Info, "source.refpoint", line, trace.F{"ref_point": e.RefPoint, "matched": n, "disks": len(e.Disks)})
+}
+
+// take puts Hyper-V's answer to scriptRCTMatch into the entry: the id of
+// each disk it names (slotOf: the slot of a file asked about, "" for none).
+// The ids have been asked about then and are not kept beside. Returns how
+// many disks of the entry have an id.
+func (e *rctEntry) take(r psRCTConvert, slotOf func(path string) string) int {
+	disks := map[string]rctDisk{}
+	n := 0
+	for slot, d := range e.Disks {
+		for _, x := range r.Disks {
+			if x.RCT != "" && slotOf(x.Path) == slot {
+				d.RCT = x.RCT
+			}
+		}
+		if d.RCT != "" {
+			n++
+		}
+		disks[slot] = d
+	}
+	e.Disks, e.IDs, e.DriveIDs = disks, nil, nil
+	return n
+}
+
+// editEntry changes the entry of one reference point on record. One that is
+// not on record any more (its job went meanwhile) is left out: it is never
+// put back.
+func (c *Client) editEntry(vm, job, refPoint string, edit func(*rctEntry)) error {
+	name := ledgerName(vm, job)
+	c.led.mu.Lock()
+	defer c.led.mu.Unlock()
+	l, err := c.ledgerLoadLocked(name)
+	if err != nil || l == nil {
+		return err
+	}
+	for i := range l.Entries {
+		if strings.EqualFold(l.Entries[i].RefPoint, refPoint) {
+			edit(&l.Entries[i])
+			return c.ledgerSaveLocked(l, name)
+		}
+	}
+	return nil
+}
+
+// sameFile: nil when this disk is read from the file that rd was read from.
+// Another name alone is no other disk: a checkpoint taken or merged since
+// puts a differencing file in front of it or takes one away, and the file
+// at the bottom of the chain stays. A disk whose file was moved, restored or
+// exchanged has another one there, and that Hyper-V's record covers what
+// happened to it meanwhile is not proven. The error ends in what is to be
+// said of the earlier copy.
+func (d *Disk) sameFile(rd rctDisk) error {
+	chain := d.chain()
+	for i, p := range chain {
+		if strings.EqualFold(p, rd.Path) || (i == len(chain)-1 && strings.EqualFold(p, rd.Base)) {
+			return nil
+		}
+	}
+	return fmt.Errorf("disk %s is read from %s now and was read from %s", d.slot, d.file, rd.Path)
+}
+
+// chain: the files this disk is read from, the one opened first, the one at
+// the bottom last.
+func (d *Disk) chain() []string {
+	if h, ok := d.vd.(interface{ Chain() []string }); ok {
+		if l := h.Chain(); len(l) > 0 {
+			return l
+		}
+	}
+	return []string{d.file}
+}
+
+func (d *Disk) base() string { l := d.chain(); return l[len(l)-1] }
+
+// RecordKept: Hyper-V can be asked what is written after the good copy that
+// token belongs to: its reference point, or an older one of the same job, has
+// a change tracking id for the disk or ids that the next copy matches. False:
+// the next copy compares this disk whole, and the copy's record must not say
+// otherwise (a cutover would shut the source down for it).
+func (c *Client) RecordKept(job, token string) bool {
+	vm, cp, slot, ok := parseRCTToken(token)
+	if !ok {
+		return false
+	}
+	l, err := c.ledgerLoad(vm, job)
+	if err != nil {
+		return false
+	}
+	e, _, _ := l.baseFor(cp, slot, func(x rctEntry) bool { return x.has(slot) })
+	return e != nil && !e.Unfinished
 }
 
 // rctExtents checks Hyper-V's answer and turns it into extents: the lists
@@ -786,10 +1165,19 @@ func rctExtents(r psRCTChanges, size int64) ([]transfer.Extent, error) {
 	return out, nil
 }
 
-var _ transfer.ChangeTracker = (*Disk)(nil)
+var (
+	_ transfer.ChangeTracker = (*Disk)(nil)
+	_ transfer.ZerosHinter   = (*Disk)(nil)
+)
+
+// LeavesOutZeros (transfer.ZerosHinter): after two checkpoints of a running
+// Windows Server 2022 were removed, blocks of its page file differed that
+// Hyper-V did not name, and all of them read as zeros. Why is not known. Space
+// that a Linux guest gave back (TRIM) was named whenever that was tried.
+func (d *Disk) LeavesOutZeros() bool { return d.change != "" }
 
 // AskChangedSince answers the question of a copy that goes on from one
-// that was paused or stopped part way (transfer.ChangeAsker): what was
+// that did not finish (transfer.ChangeAsker): what was
 // written between the moment that copy read from (token: its checkpoint and
 // this disk's slot) and the moment this pass reads. The copy's checkpoint
 // was kept as a reference point marked unfinished (KeepUnfinished), and
@@ -852,16 +1240,28 @@ func (s *Session) askSince(cp string) (map[string][]transfer.Extent, error) {
 	if err != nil {
 		return nil, fmt.Errorf("this host's record of reference points cannot be read (%v)", err)
 	}
-	var e *rctEntry
-	if l != nil {
+	pick := func() *rctEntry {
 		for i := range l.Entries {
 			if strings.EqualFold(l.Entries[i].Checkpoint, cp) {
-				e = &l.Entries[i]
+				return &l.Entries[i]
+			}
+		}
+		return nil
+	}
+	var e *rctEntry
+	if l != nil {
+		if e = pick(); e != nil && len(e.IDs) > 0 {
+			s.matchIDs(*e)
+			if l, err = c.ledgerLoad(s.vm, s.job); err != nil {
+				return nil, fmt.Errorf("this host's record of reference points cannot be read (%v)", err)
+			}
+			if e = nil; l != nil {
+				e = pick()
 			}
 		}
 	}
 	if e == nil {
-		return nil, fmt.Errorf("no reference point is on record for the copy that stopped (checkpoint %s): a copy that failed, or that stopped before it had compared a whole block, keeps none, and a later copy, a detach of the reader or the removal of hcimig from the host removes it", cp)
+		return nil, fmt.Errorf("no reference point is on record for the copy that stopped (checkpoint %s): a copy that was refused, whose VM could not be read, or that ended before it had compared a whole block, keeps none, and a later copy, a detach of the reader or the removal of hcimig from the host removes it", cp)
 	}
 	out := map[string][]transfer.Extent{}
 	for _, d := range s.disks {
@@ -871,8 +1271,9 @@ func (s *Session) askSince(cp string) (map[string][]transfer.Extent, error) {
 			return nil, fmt.Errorf("Hyper-V gave no change tracking id for disk %s when the copy stopped", d.slot)
 		case rd.Size != d.info.Size:
 			return nil, fmt.Errorf("disk %s was %d bytes when the copy stopped and is %d bytes now", d.slot, rd.Size, d.info.Size)
-		case !strings.EqualFold(rd.Path, d.file):
-			return nil, fmt.Errorf("disk %s was read from %s when the copy stopped and is read from %s now", d.slot, rd.Path, d.file)
+		}
+		if err := d.sameFile(rd); err != nil {
+			return nil, fmt.Errorf("%v when the copy stopped", err)
 		}
 	}
 	if err := s.refPointUsable(*e, "of the copy that stopped"); err != nil {
@@ -899,11 +1300,9 @@ func (s *Session) askSince(cp string) (map[string][]transfer.Extent, error) {
 // ---------------------------------------------------------------------------
 // After the pass.
 
-// convertOwn turns this pass's recovery checkpoint into a reference point,
-// waits for the merge like a removal, records it and destroys this job's
-// older reference points. When the conversion fails the checkpoint is
-// removed as usual: nothing is left behind, the next pass compares
-// everything.
+// convertOwn turns this pass's recovery checkpoint into a reference point and
+// puts it on record, then sees to the rest (settle). When the conversion
+// fails the checkpoint is removed as usual: nothing is left behind.
 func (s *Session) convertOwn(ctx context.Context) error {
 	c := s.c
 	if s.CheckpointID == "" {
@@ -912,7 +1311,7 @@ func (s *Session) convertOwn(ctx context.Context) error {
 	if s.nothing {
 		// Not "copied nothing": also said of a copy stopped after it had
 		// sent data (the lab, release 144: 6 MiB sent).
-		s.tl.Event(trace.Info, "source.refpoint", "this copy did not finish and leaves nothing for the next one to go on from (refused, failed, or paused or stopped before it had compared a whole block): its checkpoint is removed, not kept as a reference point; the reference point of the last good copy stays, and the next copy reads what was written since that one", nil)
+		s.tl.Event(trace.Info, "source.refpoint", "this copy did not finish and leaves nothing for the next one to go on from (refused, the VM could not be read, or it ended before it had compared a whole block): its checkpoint is removed, not kept as a reference point; the reference point of the last good copy stays, and the next copy reads what was written since that one", nil)
 		return s.removeOwn(ctx)
 	}
 	if c.dropRequested(s.vm) {
@@ -921,10 +1320,9 @@ func (s *Session) convertOwn(ctx context.Context) error {
 		c.dropVM(ctx, s.tl, s.vm, "")
 		return err
 	}
-	var paths, slots []string
+	var paths []string
 	for _, d := range s.disks {
 		paths = append(paths, d.file)
-		slots = append(slots, d.slot)
 	}
 	// Until it is on record, the point being made is not taken for one
 	// left over from an earlier copy.
@@ -945,138 +1343,263 @@ func (s *Session) convertOwn(ctx context.Context) error {
 		}
 	}
 	if err != nil {
-		s.tl.Event(trace.Warn, "source.refpoint", fmt.Sprintf("the checkpoint could not be kept as a reference point (%v): it is removed; the next copy compares the whole disks", err), nil)
+		next := "the next copy compares the whole disks"
+		if s.unfinished == nil && c.coverCopy(s.vm, s.job, s.CheckpointID, s.onRecord(), s.others()) {
+			next = "the next copy asks Hyper-V from the reference point of an earlier good copy, whose answer holds what is written after this one too"
+		}
+		s.tl.Event(trace.Warn, "source.refpoint", fmt.Sprintf("the checkpoint could not be kept as a reference point (%v): it is removed; %s", err, next), nil)
 		return s.removeOwn(ctx)
 	}
-	// The conversion merges the differencing files like a removal.
-	merged, err := c.waitMergedState(ctx, s.tl, s.vm, s.CheckpointID, s.before, s.diffs, sent)
-	if err != nil {
-		s.tl.Event(trace.Warn, "source.refpoint", "reference point made, but the merge could not be followed: "+err.Error(), nil)
-	}
-	// Which id is which disk's: asked when the files are at rest.
-	asked := false
-	if merged && err == nil && len(r.IDs) > 0 {
-		var mr psRCTConvert
-		if merr := c.run(ctx, s.tl, "rct-match", scriptRCTMatch(s.vm, paths, r.IDs, r.DriveIDs), &mr); merr != nil {
-			s.tl.Event(trace.Warn, "source.refpoint", "Hyper-V's change tracking ids could not be asked about: "+merr.Error(), nil)
-		} else {
-			r.Disks, asked = mr.Disks, true
-			byDrive := 0
-			for _, x := range mr.Disks {
-				if x.By == "drive" {
-					byDrive++
-				}
-			}
-			s.tl.Event(trace.Debug, "source.refpoint", fmt.Sprintf("change tracking ids: %d of %d disk(s) got the id the reference point names for their drive; for the others every id was asked about", byDrive, len(mr.Disks)), trace.F{"by_drive": byDrive, "disks": len(mr.Disks), "ids": len(r.IDs), "drive_ids": len(r.DriveIDs)})
-		}
-	} else if len(r.IDs) > 0 {
-		s.tl.Event(trace.Info, "source.refpoint", "the checkpoint's file is not merged yet: the change tracking ids are not asked about now (it would open the disk files); the next copy compares the disks whole", nil)
-	}
-	e := rctEntry{Checkpoint: s.CheckpointID, RefPoint: r.RefPoint, Made: time.Now().UTC(), Disks: map[string]rctDisk{}}
-	var missing []string
-	for i, d := range s.disks {
-		rd := rctDisk{Size: d.info.Size, Path: d.file}
-		for _, x := range r.Disks {
-			if strings.EqualFold(x.Path, d.file) {
-				rd.RCT = x.RCT
-			}
-		}
-		if rd.RCT == "" {
-			missing = append(missing, slots[i])
-		}
-		e.Disks[slots[i]] = rd
-	}
-	un := s.unfinished
-	if len(missing) > 0 && un != nil {
-		// A copy that goes on needs every disk's id (one disk without
-		// it and the whole copy compares from the first block): such a
-		// point is of no use, and it is not left on the VM.
-		s.tl.Event(trace.Info, "source.refpoint", fmt.Sprintf("this copy was %s part way; its checkpoint became reference point %s, but Hyper-V's change tracking id of disk(s) %s is not known (see above), so the next copy could not go on from it: it is removed now, and the next copy compares from the first block. The reference points of the last good copies stay as they were", un.how, r.RefPoint, strings.Join(missing, ", ")), trace.F{"ref_point": r.RefPoint})
-		c.destroyRefPoint(ctx, s.tl, r.RefPoint)
-		return nil
-	}
-	if len(missing) > 0 && asked {
-		// Only when they were asked about: a pass that did not ask has
-		// said why, one line above.
-		s.tl.Event(trace.Warn, "source.refpoint", fmt.Sprintf("Hyper-V's change tracking ids could not be matched to disk(s) %s: the next copy compares those disks whole", strings.Join(missing, ", ")), trace.F{"ids": len(r.IDs)})
-	}
-	if un != nil {
+	// On record before the merge is waited for, with the ids as Hyper-V
+	// gave them: a merge that outlasts the wait, or a reader that ends in
+	// it, then costs neither the point nor its ids.
+	e := rctEntry{Checkpoint: s.CheckpointID, RefPoint: r.RefPoint, Made: time.Now().UTC(), Disks: s.onRecord(), IDs: r.IDs, DriveIDs: r.DriveIDs, Others: s.others()}
+	if un := s.unfinished; un != nil {
 		e.Unfinished, e.How, e.Reach = true, un.how, map[string]int64{}
 		for k, v := range un.reach {
 			e.Reach[k] = v
 		}
 	}
-	name := ledgerName(s.vm, s.job)
-	c.led.mu.Lock()
-	l, lerr := c.ledgerLoadLocked(name)
-	if l == nil {
-		l = &rctLedger{VM: s.vm, Job: s.job}
-	}
-	l.VMName = s.vmName
-	// The good copies' points and the one of a copy that did not finish
-	// are kept apart: a point of the latter kind never pushes out a good
-	// one, at most one of it is kept (the newest), and a good copy
-	// destroys it.
-	var good, old []rctEntry
-	for _, x := range l.Entries {
-		if x.Unfinished {
-			old = append(old, x)
-		} else {
-			good = append(good, x)
-		}
-	}
-	if e.Unfinished {
-		l.Entries = append(good, e)
-	} else {
-		good = append(good, e)
-		if len(good) > rctKeep {
-			old = append(old, good[:len(good)-rctKeep]...)
-			good = good[len(good)-rctKeep:]
-		}
-		l.Entries = append([]rctEntry(nil), good...)
-	}
-	if lerr == nil {
-		lerr = c.ledgerSaveLocked(l, name)
-	}
-	c.led.mu.Unlock()
-	if lerr != nil {
+	if err := c.record(s.vm, s.vmName, s.job, e); err != nil {
 		// Without the record the reference point could not be found again
 		// (nor removed later): give it back now.
-		s.tl.Event(trace.Warn, "source.refpoint", "the record of reference points could not be written ("+lerr.Error()+"): the new one is removed; the next copy compares the whole disks", nil)
+		s.tl.Event(trace.Warn, "source.refpoint", "the record of reference points could not be written ("+err.Error()+"): the new one is removed; the next copy compares the whole disks", nil)
 		c.destroyRefPoint(ctx, s.tl, r.RefPoint)
 		return nil
 	}
-	if un != nil {
-		s.tl.Event(trace.Info, "source.refpoint", fmt.Sprintf("this copy was %s part way: its checkpoint is kept as reference point %s for the next copy to go on from (compared up to %s). It is not a good copy: no copy that reads only what was written goes by it, the reference points of the last good copies stay as they were, and the next good copy removes this one", un.how, r.RefPoint, reachWords(s.disks, un.reach)),
-			trace.F{"ref_point": r.RefPoint, "unfinished": un.how, "reach": un.reach})
+	if s.final {
+		// The new VM is started on this copy's report: the merge goes on
+		// beside the cutover, not in front of it.
+		s.tl.Event(trace.Info, "source.refpoint", "checkpoint converted to reference point "+r.RefPoint+"; Hyper-V merges its file while the cutover goes on", trace.F{"ref_point": r.RefPoint})
+		c.goOnLater(s.vm, func(ctx context.Context) { s.settle(ctx, e, sent) })
+		return nil
+	}
+	s.settle(ctx, e, sent)
+	return nil
+}
+
+// onRecord: this copy's disks as its entry names them, without ids.
+func (s *Session) onRecord() map[string]rctDisk {
+	out := map[string]rctDisk{}
+	for _, d := range s.disks {
+		out[d.slot] = rctDisk{Size: d.info.Size, Path: d.file, Base: d.base()}
+	}
+	return out
+}
+
+// others: the checkpoints the VM had when this copy took its own; never nil.
+func (s *Session) others() []string { return append([]string{}, s.own.Before...) }
+
+// record puts the reference point just made on this host's record.
+func (c *Client) record(vm, vmName, job string, e rctEntry) error {
+	name := ledgerName(vm, job)
+	c.led.mu.Lock()
+	defer c.led.mu.Unlock()
+	l, err := c.ledgerLoadLocked(name)
+	if err != nil {
+		return err
+	}
+	if l == nil {
+		l = &rctLedger{VM: vm, Job: job}
+	}
+	l.VMName = vmName
+	l.Entries = append(l.Entries, e)
+	return c.ledgerSaveLocked(l, name)
+}
+
+// coverKeep: how many copies without a point of their own an entry names.
+const coverKeep = 8
+
+// coverCopy notes, for a good copy that left no reference point of its own
+// (checkpoint cp, its disks, and the checkpoints the VM had), that the newest
+// one on record of a good copy of this job is older and answers for it too.
+// false: there is none, it does not (holdsSince), or it could not be written.
+func (c *Client) coverCopy(vm, job, cp string, disks map[string]rctDisk, others []string) bool {
+	name := ledgerName(vm, job)
+	c.led.mu.Lock()
+	defer c.led.mu.Unlock()
+	l, err := c.ledgerLoadLocked(name)
+	if err != nil || l == nil {
+		return false
+	}
+	for i := len(l.Entries) - 1; i >= 0; i-- {
+		if e := &l.Entries[i]; !e.Unfinished {
+			for slot, d := range disks {
+				if !e.holdsSince(slot, d, others) {
+					return false
+				}
+			}
+			e.Covers = append(append([]string(nil), e.Covers...), cp)
+			if n := len(e.Covers); n > coverKeep {
+				e.Covers = e.Covers[n-coverKeep:]
+			}
+			return c.ledgerSaveLocked(l, name) == nil
+		}
+	}
+	return false
+}
+
+// settle ends what the conversion began: it waits for the merge like a
+// removal, finds out which change tracking id belongs to which disk and
+// gives back the reference points that are not needed any more. When the
+// merge does not end in time (or ctx does: a new copy of the VM begins), the
+// ids stay on record as they are and the next copy matches them.
+func (s *Session) settle(ctx context.Context, e rctEntry, sent time.Time) {
+	c := s.c
+	merged, drive, err := c.waitMergedState(ctx, s.tl, s.vm, s.CheckpointID, s.before, s.diffs, sent)
+	if err != nil {
+		s.tl.Event(trace.Warn, "source.refpoint", "reference point made, but the merge could not be followed: "+err.Error(), nil)
+	}
+	ctx = context.Background() // what follows is short, and not cut off
+	// Which id is which disk's: asked when the files are at rest.
+	asked := false
+	switch {
+	case len(e.IDs) == 0:
+	case !merged || err != nil:
+		s.tl.Event(trace.Info, "source.refpoint", "the checkpoint's file is not merged yet: the change tracking ids are not asked about now (it would open the disk files); they stay on record, and the next copy asks which disk each belongs to", nil)
+	default:
+		var paths []string
+		slotOf, now := map[string]string{}, map[string]string{}
+		for _, d := range s.disks {
+			paths = append(paths, d.file)
+			slotOf[strings.ToLower(d.file)] = d.slot
+			if at := drive[d.slot]; at != "" && !strings.EqualFold(at, d.file) {
+				now[d.file] = at // another checkpoint lies on top
+			}
+		}
+		var mr psRCTConvert
+		if merr := c.run(ctx, s.tl, "rct-match", scriptRCTMatch(s.vm, paths, e.IDs, e.DriveIDs, now), &mr); merr != nil {
+			s.tl.Event(trace.Warn, "source.refpoint", "Hyper-V's change tracking ids could not be asked about: "+merr.Error()+"; they stay on record, and the next copy asks again", nil)
+			break
+		}
+		asked = true
+		byDrive := 0
+		for _, x := range mr.Disks {
+			if x.By == "drive" {
+				byDrive++
+			}
+		}
+		s.tl.Event(trace.Debug, "source.refpoint", fmt.Sprintf("change tracking ids: %d of %d disk(s) got the id the reference point names for their drive; for the others every id was asked about", byDrive, len(mr.Disks)), trace.F{"by_drive": byDrive, "disks": len(mr.Disks), "ids": len(e.IDs), "drive_ids": len(e.DriveIDs)})
+		e.take(mr, func(path string) string { return slotOf[strings.ToLower(path)] })
+		if werr := c.editEntry(s.vm, s.job, e.RefPoint, func(x *rctEntry) { x.Disks, x.IDs, x.DriveIDs = e.Disks, e.IDs, e.DriveIDs }); werr != nil {
+			s.tl.Event(trace.Warn, "source.refpoint", "which change tracking id belongs to which disk could not be written into this host's record of reference points ("+werr.Error()+"): the next copy asks again", nil)
+		}
+	}
+	var missing []string
+	if len(e.IDs) == 0 {
+		for _, d := range s.disks {
+			if e.Disks[d.slot].RCT == "" {
+				missing = append(missing, d.slot)
+			}
+		}
+	}
+	if e.Unfinished {
+		if len(missing) > 0 {
+			// A copy that goes on needs every disk's id (one disk without
+			// it and the whole copy compares from the first block): such a
+			// point is of no use, and it is not left on the VM.
+			s.tl.Event(trace.Info, "source.refpoint", fmt.Sprintf("this copy was %s part way; its checkpoint became reference point %s, but Hyper-V's change tracking id of disk(s) %s is not known (see above), so the next copy could not go on from it: it is removed now, and the next copy compares from the first block. The reference points of the last good copies stay as they were", e.How, e.RefPoint, strings.Join(missing, ", ")), trace.F{"ref_point": e.RefPoint})
+			if c.destroyRefPoint(ctx, s.tl, e.RefPoint) == nil {
+				c.forgetRefPoint(s.vm, s.job, e.RefPoint)
+			}
+			return
+		}
+		s.tl.Event(trace.Info, "source.refpoint", fmt.Sprintf("this copy was %s part way: its checkpoint is kept as reference point %s for the next copy to go on from (compared up to %s). It is not a good copy: no copy that reads only what was written goes by it, the reference points of the last good copies stay as they were, and the next good copy removes this one", e.How, e.RefPoint, reachWords(s.disks, e.Reach)),
+			trace.F{"ref_point": e.RefPoint, "unfinished": e.How, "reach": e.Reach})
 	} else {
+		// A disk without an id is not lost while an older point has one.
+		var older, whole []string
+		for _, slot := range missing {
+			if c.RecordKept(s.job, rctToken(s.vm, e.Checkpoint, slot)) {
+				older = append(older, slot)
+			} else {
+				whole = append(whole, slot)
+			}
+		}
+		if len(whole) > 0 && asked {
+			s.tl.Event(trace.Warn, "source.refpoint", fmt.Sprintf("Hyper-V's change tracking ids could not be matched to disk(s) %s: the next copy compares those disks whole", strings.Join(whole, ", ")), trace.F{"ids": len(e.Disks) - len(missing)})
+		}
+		if len(older) > 0 {
+			s.tl.Event(trace.Info, "source.refpoint", fmt.Sprintf("Hyper-V's change tracking ids could not be matched to disk(s) %s: for those the next copy asks from the reference point of an earlier good copy", strings.Join(older, ", ")), nil)
+		}
 		after := "the next copy reads only what is written from now on"
-		if len(missing) == len(s.disks) && len(missing) > 0 {
-			// Said one line above why (the ids were not asked about, or none
-			// matched): this line must not promise the opposite.
-			after = "the copy after the next one reads only what is written (the next one compares the disks whole, see above)"
-		} else if len(missing) > 0 {
+		if len(whole) == len(s.disks) && len(whole) > 0 {
+			// This line must not promise the opposite of the one above.
+			after = "the copy after the next one reads only what is written (the next one compares the disks whole)"
+		} else if len(whole) > 0 {
 			after = "the next copy reads only what is written on the disks whose ids are known, and compares the others whole"
 		}
-		s.tl.Event(trace.Info, "source.refpoint", fmt.Sprintf("checkpoint kept as reference point %s: %s", r.RefPoint, after), trace.F{"ref_point": r.RefPoint})
+		s.tl.Event(trace.Info, "source.refpoint", fmt.Sprintf("checkpoint kept as reference point %s: %s", e.RefPoint, after), trace.F{"ref_point": e.RefPoint})
 	}
-	var kept []rctEntry
-	for _, o := range old {
-		if err := c.destroyRefPoint(ctx, s.tl, o.RefPoint); err != nil {
-			kept = append(kept, o)
+	c.tidy(ctx, s.tl, s.vm, s.job)
+}
+
+// tidy gives back the reference points of a job that are not needed any
+// more, after the newest one was put on record: those of good copies beyond
+// trim, and that of a copy that did not finish once a good copy or a newer
+// unfinished one came after it. An unfinished one never pushes out a good
+// one. One that cannot be destroyed stays on record: the next copy, a detach
+// or the host check tries again.
+func (c *Client) tidy(ctx context.Context, tl *trace.Logger, vm, job string) {
+	l, err := c.ledgerLoad(vm, job)
+	if err != nil || l == nil {
+		return
+	}
+	var good, gone []rctEntry
+	for i, e := range l.Entries {
+		if !e.Unfinished {
+			good = append(good, e)
+		} else if i != len(l.Entries)-1 {
+			gone = append(gone, e)
 		}
 	}
-	if len(kept) > 0 {
-		// Kept on record so that the next pass, a detach or the host check
-		// tries again.
-		c.led.mu.Lock()
-		if l, _ := c.ledgerLoadLocked(name); l != nil {
-			l.Entries = append(kept, l.Entries...)
-			c.ledgerSaveLocked(l, name)
+	_, old := trim(good)
+	for _, e := range append(gone, old...) {
+		if c.destroyRefPoint(ctx, tl, e.RefPoint) == nil {
+			c.forgetRefPoint(vm, job, e.RefPoint)
 		}
-		c.led.mu.Unlock()
 	}
-	return nil
+}
+
+// later is what goes on for a VM after its session was closed.
+type later struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// goOnLater runs f beside the caller: the end of a final copy's merge, which
+// the cutover does not wait for. f's context ends when a new copy of the VM
+// begins (endLater).
+func (c *Client) goOnLater(vm string, f func(ctx context.Context)) {
+	ctx, cancel := context.WithCancel(context.Background())
+	w := &later{cancel: cancel, done: make(chan struct{})}
+	c.laterMu.Lock()
+	if c.laterOf == nil {
+		c.laterOf = map[string]*later{}
+	}
+	before := c.laterOf[strings.ToLower(vm)]
+	c.laterOf[strings.ToLower(vm)] = w
+	c.laterMu.Unlock()
+	go func() {
+		defer close(w.done)
+		defer cancel()
+		if before != nil {
+			<-before.done
+		}
+		f(ctx)
+	}()
+}
+
+// endLater ends the waiting of goOnLater for a VM and returns when what it
+// still had to do is done.
+func (c *Client) endLater(vm string) {
+	c.laterMu.Lock()
+	w := c.laterOf[strings.ToLower(vm)]
+	c.laterMu.Unlock()
+	if w != nil {
+		w.cancel()
+		<-w.done
+	}
 }
 
 // reachWords: "SCSI 0:0 up to 12 GiB of 40 GiB, SCSI 0:1 not begun".

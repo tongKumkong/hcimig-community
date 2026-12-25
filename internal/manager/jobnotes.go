@@ -26,9 +26,10 @@ type jobNotes struct {
 // jobNotesMax bounds the queue (a flood of warnings while nothing drains).
 const jobNotesMax = 1000
 
-// noteEvent queues a manager event of a job for its short log.
+// noteEvent queues a manager event of a job for its short log, unless the
+// code that recorded it has put it there itself (logStep, logEvent).
 func (n *jobNotes) noteEvent(e *trace.Event) {
-	if e.Job == "" || e.Ph == trace.PhProgress || (e.Ph != trace.PhFail && trace.LevelRank(e.Level) < 2) {
+	if e.Job == "" || e.InJobLog || e.Ph == trace.PhProgress || (e.Ph != trace.PhFail && trace.LevelRank(e.Level) < 2) {
 		return
 	}
 	line := e.Msg
@@ -42,9 +43,19 @@ func (n *jobNotes) noteEvent(e *trace.Event) {
 	n.mu.Unlock()
 }
 
-// applyJobNotes adds the queued lines to their jobs' logs (a line the job
-// logged itself just before is not repeated). The failed step is not taken
-// from them: a manager step can fail without stopping the job (the tools
+// logEvent puts one thing into j's short log, as line, and into its trail,
+// as e. The event says so: a warning would else come into the log a second
+// time from the trail, below what followed it and in the trail's wording (the
+// lab, 2026-12-25). m.mu held.
+func (m *Manager) logEvent(j *Job, line string, e trace.Event) {
+	j.addLog(line)
+	e.InJobLog = true
+	m.jt(j).Log(e)
+}
+
+// applyJobNotes adds the queued lines to their jobs' logs (a line that the
+// job logged by itself just before is not repeated). The failed step is not
+// taken from them: a manager step can fail without stopping the job (the tools
 // image, a power-on retried); where one stops it, the code says so
 // (provisionFailed, failStep). m.mu held.
 func (m *Manager) applyJobNotes() {

@@ -113,6 +113,9 @@ type HandoffSource struct {
 	Host       string        `json:"host,omitempty"`
 	Folder     string        `json:"folder,omitempty"`
 	Cards      []HandoffCard `json:"cards,omitempty"`
+	// Addrs: addresses set in its system whose card is not known (a machine
+	// with several cards, read from the hcimig image).
+	Addrs []string `json:"addrs,omitempty"`
 	// What people wrote about it on the source platform.
 	Notes string            `json:"notes,omitempty"`
 	Attrs map[string]string `json:"attributes,omitempty"`
@@ -331,17 +334,15 @@ func (m *Manager) handoffOf(j *Job) *Handoff {
 			if s.Host == "" {
 				s.Host = mc.Host
 			}
+			nets := cardNets(j, src, o)
+			addrs, rest := m.srcCardAddrs(j, mc) // what it had when the cutover started, not what it has now
+			s.Addrs = rest
 			for i, c := range mc.NICs {
 				nw := c.Network
 				if nw == "" {
-					nw = originNet(o, i)
+					nw = originNet(nets, i)
 				}
-				addrs := c.Addrs
-				if i < len(j.SrcAddrsCut) {
-					// What it had when the cutover started, not what it has now.
-					addrs = j.SrcAddrsCut[i]
-				}
-				s.Cards = append(s.Cards, HandoffCard{Card: i + 1, Name: c.Name, MAC: normMAC(c.MAC), Network: nw, Addrs: append([]string(nil), addrs...)})
+				s.Cards = append(s.Cards, HandoffCard{Card: i + 1, Name: c.Name, MAC: normMAC(c.MAC), Network: nw, Addrs: addrs[i]})
 				srcMACs = append(srcMACs, normMAC(c.MAC))
 			}
 			h.Disks, h.LeftOut = diskSplit(j, mc)
@@ -646,10 +647,12 @@ func whoOf(r *http.Request) string {
 // noteCutoverBy records, after an action on a job went through, who
 // ordered its cutover ("cutover") or set the time of a planned one
 // ("cutover-at"; arg "" or "off" takes the plan back), and who confirmed
-// a cutover with volumes read without a shadow copy ("accept-live"). Other actions:
-// nothing.
+// a cutover with volumes read without a shadow copy, or with a final copy that
+// may not show one moment ("accept-live"), that disks no copy has stay
+// behind ("accept-stay-behind"), or a copy under a wrong clock
+// ("accept-clock"). Other actions: nothing.
 func (m *Manager) noteCutoverBy(id, action, arg, who string) {
-	if action != "cutover" && action != "cutover-at" && action != "go-back" && action != "accept-live" {
+	if action != "cutover" && action != "cutover-at" && action != "go-back" && action != "accept-live" && action != "accept-stay-behind" && action != "accept-clock" {
 		return
 	}
 	m.mu.Lock()
@@ -662,6 +665,26 @@ func (m *Manager) noteCutoverBy(id, action, arg, who string) {
 		// Who confirmed a cutover with volumes read without a shadow copy.
 		if l := j.ShadowLive; l != nil && l.AcceptedAt != nil && arg == "yes" {
 			l.AcceptedBy = who
+			m.save()
+		} else if n := j.OneMoment; n != nil && n.AcceptedAt != nil && n.AcceptedBy == "" && arg == "yes" {
+			n.AcceptedBy = who
+			m.save()
+		} else if n != nil && n.PauseAt != nil && n.PauseBy == "" && arg == "pause" {
+			n.PauseBy = who
+			m.save()
+		}
+		return
+	}
+	if action == "accept-stay-behind" {
+		if j.StayBehind != nil && arg == "yes" {
+			j.StayBehind.AcceptedBy = who
+			m.save()
+		}
+		return
+	}
+	if action == "accept-clock" {
+		if j.HostClock.accepted() {
+			j.HostClock.AcceptedBy = who
 			m.save()
 		}
 		return

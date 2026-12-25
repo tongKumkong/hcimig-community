@@ -18,11 +18,13 @@ import (
 //
 //	limit_mbps         the speed limit of its copies, 0 = none
 //	path               auto | direct | relay
+//	no_compress        send the blocks as they are (false: compressed while
+//	                   that gets more data through)
 //	freeze             pause writes on the source for the final copy (kept
 //	                   only where hcimig can: a Linux agent, a VMware VM)
-//	stop_services      a Windows agent: the services stopped on the source
-//	                   right before the final copy (a list of names; job
-//	                   param stop_services)
+//	stop_services      an agent on a running machine: the services stopped
+//	                   there right before the final copy (a list of names;
+//	                   job param stop_services)
 //	shadow_set         a Windows agent: one shadow copy set of all volumes
 //	                   with the applications' writers (false: a shadow copy
 //	                   per volume; job param shadow_set=off)
@@ -41,6 +43,9 @@ import (
 //	copy_priority      low | normal: how an agent on a running machine (or
 //	                   on a Hyper-V host) copies next to that machine's own
 //	                   programs (job param copy_priority, absent = low)
+//	net_shut           a Windows agent: auto | on | off, whether the network
+//	                   of a source that goes off at the cutover is shut for
+//	                   the final copy (job param net_shut, absent = auto)
 //
 // All of them are read when a copy or the cutover starts, so a change
 // holds from the next copy. None can change once the cutover has started.
@@ -185,6 +190,9 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 			said = append(said, "data path "+v)
 		}
 	}
+	if err := flag("no_compress", &nj.NoCompress, "blocks are sent without compression", "blocks are compressed while that gets more data through"); err != nil {
+		return err
+	}
 	if err := flag("freeze", &nj.Freeze, "writes are paused on the source during the final copy", "writes are not paused during the final copy"); err != nil {
 		return err
 	}
@@ -194,11 +202,11 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 		nj.Freeze = false
 		delete(f, "freeze")
 		said = said[:len(said)-1]
-		said = append(said, "writes are NOT paused during the final copy, although that was asked: hcimig cannot pause the writes of this kind of source ("+freezeInstead(src)+")")
+		said = append(said, "writes are not paused during the final copy, although that was asked: hcimig cannot pause the writes of this kind of source ("+freezeInstead(j, src)+")")
 		f["freeze_refused"] = true
 	}
-	// Services to stop on a Windows source before the final copy, and the
-	// shadow copy set of its volumes (winsource.go).
+	// Services to stop on the source before the final copy, and the shadow
+	// copy set of a Windows machine's volumes (winsource.go).
 	stop, wasStop := j.Params["stop_services"], j.Params["stop_services"]
 	if raw, ok := in["stop_services"]; ok {
 		v, err := m.setStopServices(j, raw)
@@ -210,12 +218,16 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 			if stop == "" {
 				said = append(said, "no service is stopped on the source before the final copy")
 			} else {
-				said = append(said, "these services are stopped on the source right before the final copy (with the services that depend on them), started again if the cutover does not happen, and left stopped after it: "+strings.ReplaceAll(stop, ",", ", "))
+				when := "right before the final copy"
+				if stopsLate(j, m.Nodes[j.SourceNode]) {
+					when = "when little of the final copy is left to read"
+				}
+				said = append(said, "these services are stopped on the source "+when+" (with the services that depend on them), started again if the cutover does not happen, and left stopped after it: "+strings.ReplaceAll(stop, ",", ", "))
 			}
 		}
 	}
 	shadowSet, wasShadowSet := j.Params["shadow_set"] != "off", j.Params["shadow_set"] != "off"
-	if err := flag("shadow_set", &shadowSet, "a Windows agent reads all volumes from one shadow copy set taken at one moment, with the applications' writers", "a Windows agent makes a shadow copy per volume, one after the other, without the applications' writers"); err != nil {
+	if err := flag("shadow_set", &shadowSet, "a Windows agent reads all volumes from one shadow copy set of one point in time, with the applications' writers", "a Windows agent makes a shadow copy per volume, one after the other, without the applications' writers"); err != nil {
 		return err
 	}
 	if err := flag("start_destination", &nj.StartDest, "the new VM is started at the end of the cutover", "the new VM is left off at the end of the cutover"); err != nil {
@@ -241,11 +253,15 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 		nicMACs = make([]string, len(j.Spec.NICs))
 		if macs {
 			n := m.Nodes[j.SourceNode]
-			if n == nil || n.Machine == nil || len(n.Machine.NICs) < len(j.Spec.NICs) {
+			var cards []inventory.NIC
+			if n != nil && n.Machine != nil {
+				cards = jobMachine(j, n.Machine).NICs
+			}
+			if len(cards) < len(j.Spec.NICs) {
 				return errors.New("keep_mac: the source's network cards are not known now (it has not reported in): try again when it is online")
 			}
 			for i := range nicMACs {
-				if nicMACs[i] = n.Machine.NICs[i].MAC; nicMACs[i] == "" {
+				if nicMACs[i] = cards[i].MAC; nicMACs[i] == "" {
 					return fmt.Errorf("keep_mac: the source did not report the MAC address of its card %d", i+1)
 				}
 			}
@@ -313,6 +329,34 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 				said = append(said, "copies run at normal priority on the source, next to its own programs (an agent older than this setting stays at low priority until it is updated)")
 			} else {
 				said = append(said, "copies run at low priority on the source, below its own programs (the final copy at normal priority)")
+			}
+		}
+	}
+	// The network of a Windows source shut for the final copy (netshut.go).
+	netShut := j.Params["net_shut"]
+	if netShut == "" {
+		netShut = "auto"
+	}
+	wasNetShut := netShut
+	if raw, ok := in["net_shut"]; ok {
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil || (v != "auto" && v != "on" && v != "off") {
+			return errors.New("net_shut: auto, on or off")
+		}
+		src := m.Nodes[j.SourceNode]
+		if v == "on" && (!agentInside(src) || src.Machine.Platform != "windows") {
+			return errors.New("net_shut: only for a Windows machine with the hcimig agent on its own system")
+		}
+		if v != netShut {
+			netShut = v
+			f["net_shut"] = v
+			switch v {
+			case "on":
+				said = append(said, "the source's network is shut for everything but hcimig from before the final copy until the source is off, when it is to be shut down or taken off the network")
+			case "off":
+				said = append(said, "the source's network stays open during the final copy")
+			default:
+				said = append(said, "whether the source's network is shut for the final copy is left to hcimig (net_shut auto)")
 			}
 		}
 	}
@@ -413,9 +457,9 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 	}
 	for k := range in {
 		switch k {
-		case "limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm", "display", "copy_priority":
+		case "limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm", "display", "copy_priority", "net_shut", "no_compress":
 		default:
-			keys := []string{"limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm", "display", "copy_priority"}
+			keys := []string{"limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm", "display", "copy_priority", "net_shut", "no_compress"}
 			sort.Strings(keys)
 			return fmt.Errorf("settings: %q cannot be changed here (these can: %s)", k, strings.Join(keys, ", "))
 		}
@@ -423,7 +467,7 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 	if len(said) == 0 {
 		return nil // as it was
 	}
-	j.LimitMbps, j.Path, j.Freeze, j.StartDest, j.KeepAgent, j.KeepMAC = nj.LimitMbps, nj.Path, nj.Freeze, nj.StartDest, nj.KeepAgent, nj.KeepMAC
+	j.LimitMbps, j.Path, j.NoCompress, j.Freeze, j.StartDest, j.KeepAgent, j.KeepMAC = nj.LimitMbps, nj.Path, nj.NoCompress, nj.Freeze, nj.StartDest, nj.KeepAgent, nj.KeepMAC
 	for i, mac := range nicMACs {
 		j.Spec.NICs[i].MAC = mac
 	}
@@ -496,6 +540,16 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 				j.Params = map[string]string{}
 			}
 			j.Params["copy_priority"] = prio
+		}
+	}
+	if netShut != wasNetShut {
+		if netShut == "auto" {
+			delete(j.Params, "net_shut")
+		} else {
+			if j.Params == nil {
+				j.Params = map[string]string{}
+			}
+			j.Params["net_shut"] = netShut
 		}
 	}
 	if display != wasDisplay {

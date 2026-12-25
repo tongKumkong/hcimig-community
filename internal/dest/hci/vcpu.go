@@ -5,6 +5,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"hcimig/internal/dest"
 )
 
 // The CPU model of a new VM.
@@ -28,7 +30,7 @@ const fallbackCPU = "Haswell-noTSX"
 
 type cpuChoice struct {
 	Model     string   // what a new VM gets
-	From      string   // "destination" | "cluster" | "nodes" | "fallback"
+	From      string   // "destination" | "cluster" | "newer" | "nodes" | "fallback"
 	Cluster   string   // the cluster's own setting ("" = not told)
 	Supported []string // models every node runs (nil = not told)
 	Err       error    // why HCI did not tell (From is then "fallback", or "destination")
@@ -41,6 +43,8 @@ func (cc cpuChoice) why() string {
 		return "set in the destination"
 	case "cluster":
 		return "the cluster's own setting for new VMs"
+	case "newer":
+		return fmt.Sprintf("chosen instead of the cluster's own setting for new VMs, %s, which has no %s: current systems need it, and every node of the cluster runs this model", cc.Cluster, dest.CPULevelText(dest.CPULevel(cc.Cluster)+1))
 	case "nodes":
 		return "the newest model every node of the cluster runs (the cluster's own setting was not told)"
 	}
@@ -58,6 +62,12 @@ func (cc cpuChoice) ok() bool {
 		}
 	}
 	return false
+}
+
+// lacks: the model is known not to have what a system of that level needs.
+func (cc cpuChoice) lacks(level int) bool {
+	l := dest.CPULevel(cc.Model)
+	return l > 0 && l < level
 }
 
 type clusterCPU struct {
@@ -107,14 +117,56 @@ func (c *Client) clusterCPUs() (def string, all, supported []string, err error) 
 			cc.err = fmt.Errorf("HCI's answers name no vCPU type")
 		}
 	}
-	cc.at = time.Now()
+	if !silent(cc.err) {
+		cc.at = time.Now()
+	}
 	return cc.def, cc.all, cc.supported, cc.err
 }
 
+// newer is a model every node runs that has at least level: HCI's own
+// default of today when it is among them, else the newest. When none has it,
+// the best one above the level at hand; "" when there is none either.
+func newer(all, supported []string, level, above int) string {
+	runs := map[string]bool{}
+	for _, s := range supported {
+		runs[s] = true
+	}
+	order := supported
+	if len(all) > 0 {
+		order = nil // HCI lists all models oldest first
+		for _, m := range all {
+			if runs[m] {
+				order = append(order, m)
+			}
+		}
+	}
+	if runs[fallbackCPU] && dest.CPULevel(fallbackCPU) >= level {
+		return fallbackCPU
+	}
+	best := ""
+	for _, m := range order {
+		if l := dest.CPULevel(m); l >= level {
+			best, above = m, level
+		} else if l > above {
+			best, above = m, l
+		}
+	}
+	return best
+}
+
+// currentLevel: the level below which a cluster's setting is not taken for
+// any new VM when its nodes run a newer model. The defaults of older HCI
+// versions (core2duo, phenom) are below it, stay after an upgrade, and
+// current Windows and Linux systems do not start on them.
+const currentLevel = 2
+
 // cpuFor chooses the CPU model of a new VM: the destination's own setting
 // when it has one (an operator's decision), else the cluster's setting,
-// else the newest model every node runs, else the fallback.
-func (c *Client) cpuFor(set string) cpuChoice {
+// unless that is below what the VM's system needs (need, an x86-64 level)
+// while every node runs a newer one; else the newest model every node runs,
+// else the fallback. Every model it chooses runs on every node, so that the
+// VM can move between them.
+func (c *Client) cpuFor(set string, need int) cpuChoice {
 	def, all, supported, err := c.clusterCPUs()
 	cc := cpuChoice{Cluster: def, Supported: supported, Err: err}
 	switch {
@@ -122,6 +174,14 @@ func (c *Client) cpuFor(set string) cpuChoice {
 		cc.Model, cc.From = strings.TrimSpace(set), "destination"
 	case def != "":
 		cc.Model, cc.From = def, "cluster"
+		if need < currentLevel {
+			need = currentLevel
+		}
+		if l := dest.CPULevel(def); l > 0 && l < need {
+			if m := newer(all, supported, need, l); m != "" {
+				cc.Model, cc.From = m, "newer"
+			}
+		}
 	case len(supported) > 0:
 		cc.Model, cc.From = supported[len(supported)-1], "nodes"
 		// HCI lists the models oldest first: the last one every node runs.

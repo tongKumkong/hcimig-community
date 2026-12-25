@@ -10,8 +10,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"hcimig/internal/trace"
 )
 
 // Saving the state.
@@ -41,6 +39,11 @@ import (
 //     once the state that ordered it is on disk (poll).
 //
 // Concurrent callers share one write.
+//
+// A write can fail: the data disk is full, or gone. What was not written does
+// not count as written: whoever waits is told, the orders above stay where
+// they are, the pages say why, and the write is tried again by itself
+// (statefault.go).
 
 // saveEvery is the longest a change waits to be written.
 var saveEvery = time.Second
@@ -57,6 +60,11 @@ type saver struct {
 	saved  uint64 // the generation on disk
 	urgent bool   // someone waits: do not wait for saveEvery
 	last   time.Time
+	// fails: writes that failed so far; err: why the last one did (nil: it
+	// did not); since: when they began to fail.
+	fails  uint64
+	err    error
+	since  time.Time
 	closed bool          // Close: nothing more is written
 	every  time.Duration // saveEvery when the manager started (tests change the global)
 }
@@ -71,6 +79,7 @@ func (m *Manager) Close() {
 	m.Flush()
 	m.sv.mu.Lock()
 	m.sv.closed = true
+	m.sv.cond.Broadcast()
 	m.sv.mu.Unlock()
 	liveManagers.CompareAndDelete(m.cfg.DataDir, m)
 }
@@ -141,17 +150,35 @@ func (m *Manager) writeState() {
 	m.sv.mu.Lock()
 	closed := m.sv.closed
 	m.sv.mu.Unlock()
+	err := errStateClosed
 	if !closed {
-		m.saveFiles(false)
+		err = m.saveFiles(false)
 	}
 	m.sv.mu.Lock()
-	if gen > m.sv.saved {
-		m.sv.saved = gen
+	first, since := m.sv.err == nil, m.sv.since
+	if err == nil {
+		if gen > m.sv.saved {
+			m.sv.saved = gen
+		}
+		m.sv.since = time.Time{}
+	} else {
+		m.sv.fails++
+		if first {
+			m.sv.since = time.Now()
+		}
 	}
+	m.sv.err = err
 	m.sv.last = time.Now()
 	m.sv.urgent = false
 	m.sv.cond.Broadcast()
 	m.sv.mu.Unlock()
+	switch {
+	case closed:
+	case err != nil:
+		m.stateNotWritten(err, first)
+	case !first:
+		m.stateWrittenAgain(since)
+	}
 }
 
 // saveFiles writes what changed (statefiles.go) and the job logs. m.mu
@@ -168,9 +195,6 @@ func (m *Manager) saveFiles(all bool) error {
 	m.writeLogs(logs, gone)
 	m.logMu.Unlock()
 	err := m.writeFiles(files, index, marks, removed, &st)
-	if err != nil {
-		m.tr.Event(trace.Error, "state.write", "the state could not be written to the data disk: "+err.Error()+"; it is tried again at the next change", nil)
-	}
 	st.Took = time.Since(t0)
 	m.sf.last = st
 	atomic.AddInt64(&writeCount, 1)
@@ -178,11 +202,30 @@ func (m *Manager) saveFiles(all bool) error {
 }
 
 // flushWait returns once the state of generation gen (or later) is on
-// disk. m.mu NOT held.
-func (m *Manager) flushWait(gen uint64) {
+// disk, or with why it is not: the write failed, or it did not end within
+// flushLimit. m.mu NOT held.
+func (m *Manager) flushWait(gen uint64) error {
 	m.sv.mu.Lock()
 	defer m.sv.mu.Unlock()
+	if m.sv.saved >= gen {
+		return nil
+	}
+	fails, end := m.sv.fails, time.Now().Add(flushLimit)
+	t := time.AfterFunc(flushLimit, func() {
+		m.sv.mu.Lock()
+		m.sv.cond.Broadcast()
+		m.sv.mu.Unlock()
+	})
+	defer t.Stop()
 	for m.sv.saved < gen {
+		switch {
+		case m.sv.closed:
+			return errStateClosed
+		case m.sv.fails != fails:
+			return errStateWrite{m.sv.err}
+		case !time.Now().Before(end):
+			return errStateWrite{errStateSlow}
+		}
 		m.sv.urgent = true
 		select {
 		case m.sv.kick <- struct{}{}:
@@ -190,14 +233,16 @@ func (m *Manager) flushWait(gen uint64) {
 		}
 		m.sv.cond.Wait()
 	}
+	return nil
 }
 
-// Flush writes every change made so far and returns when it is on disk.
-func (m *Manager) Flush() {
+// Flush writes every change made so far and returns when it is on disk, or
+// with why it is not.
+func (m *Manager) Flush() error {
 	m.mu.Lock()
 	gen := m.gen
 	m.mu.Unlock()
-	m.flushWait(gen)
+	return m.flushWait(gen)
 }
 
 // onDisk reports whether everything up to the present generation is
@@ -209,7 +254,9 @@ func (m *Manager) onDisk() bool {
 }
 
 // durable writes the state now, before the job goes on: the lock is let go
-// meanwhile (like a platform call; the job is busy). m.mu held.
+// meanwhile (like a platform call; the job is busy). When it cannot be
+// written the job goes on all the same: what it did is done, and stopping
+// here would not write it down either. m.mu held.
 func (m *Manager) durable(j *Job) {
 	m.save()
 	gen := m.gen
@@ -228,7 +275,7 @@ func (m *Manager) durable(j *Job) {
 // only once the state that ordered them is on disk.
 func lasting(c Command) bool {
 	switch c.Cmd {
-	case "shutdown-source", "uninstall", "poweroff", "drop", CmdRekey:
+	case "shutdown-source", "disconnect-source", "uninstall", "poweroff", "drop", CmdRekey:
 		return true
 	case "sync":
 		return c.Final

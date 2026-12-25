@@ -10,7 +10,7 @@ import (
 
 // A cutover whose source was shut down before the final copy, and whose
 // hand-over to SCP then fails: both machines are off. That is said (it read
-// "the source was not touched"), the source is not forgotten, and giving
+// "nothing was done to the source"), the source is not forgotten, and giving
 // the cutover up brings it back without starting the new VM.
 func TestHandOverFailedWithTheSourceOff(t *testing.T) {
 	m, f := scpSetup(t, t.TempDir())
@@ -23,7 +23,8 @@ func TestHandOverFailedWithTheSourceOff(t *testing.T) {
 	}
 	f.FailAllocations(1, "Resource pool Pool-A: insufficient quota for CPU")
 	cutOver(t, m, f, j, 0)
-	if !handOverOpen(j) || !strings.Contains(j.Detail, "the source was not touched") {
+	// It works on, for hours perhaps: said before a person goes on from here.
+	if !handOverOpen(j) || !strings.Contains(j.Detail, "nothing was done to the source") || !strings.Contains(j.Detail, "What the source writes after the final copy is not on the new VM") {
 		t.Fatalf("a source that was left alone: %q", j.Detail)
 	}
 	m.mu.Lock()
@@ -33,7 +34,7 @@ func TestHandOverFailedWithTheSourceOff(t *testing.T) {
 	src.queue = nil
 	j.SrcOffFirst = true // what the final copy of "Shut it down" leaves
 	m.handOverFailed(j, errors.New("insufficient quota for CPU"))
-	if strings.Contains(j.Detail, "was not touched") || !strings.Contains(j.Detail, "THE SOURCE IS OFF") || !strings.Contains(j.Detail, "give the cutover up") {
+	if strings.Contains(j.Detail, "nothing was done") || !strings.Contains(j.Detail, "the source is off") || !strings.Contains(j.Detail, "give this cutover up") {
 		t.Fatalf("what is said: %q", j.Detail)
 	}
 	asked := func() (n int) {
@@ -87,7 +88,7 @@ func TestGroupMemberWhoseHandOverFails(t *testing.T) {
 		return h != nil && h.Why == "member-failed" && h.Name == "app"
 	})
 	for _, a := range []string{"handover", "start-anyway", "stop"} {
-		if err := f.m.Action("app", a, ""); err == nil || !strings.Contains(err.Error(), "the group keeps the order") {
+		if err := f.m.Action("app", a, ""); err == nil || !strings.Contains(err.Error(), "this machine is part of it") {
 			t.Fatalf("%s on the member alone, while its group cuts over: %v", a, err)
 		}
 	}
@@ -102,5 +103,47 @@ func TestGroupMemberWhoseHandOverFails(t *testing.T) {
 	})
 	if got := f.drv.did("start"); len(got) != 0 {
 		t.Fatalf("started: %v", got)
+	}
+}
+
+// The hand-over to SCP is tried again, and hcimig has lost the way to the
+// destination meanwhile (its sign-in is asked for again after a restart). The
+// new VM stays off by choice. The source is told nothing before the cutover can
+// end, and the cutover goes on waiting.
+func TestHandOverGoesOnWithItsDestinationOnly(t *testing.T) {
+	m, f := scpSetup(t, t.TempDir())
+	m.mu.Lock()
+	scpNode(m, "s1", "00:50:56:00:00:01")
+	m.mu.Unlock()
+	j, err := m.CreateJob(&Job{SourceNode: "s1", Target: &Target{Pool: scptest.PoolA, Tenant: scptest.Tenant1, Cards: []CardTarget{{Network: "vpc:sub-1"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.FailAllocations(1, "Resource pool Pool-A: insufficient quota for CPU")
+	cutOver(t, m, f, j, 0)
+	m.mu.Lock()
+	was := m.Dests[j.Destination]
+	j.StartDest = false
+	j.setAfter("shutdown")
+	m.Nodes["s1"].queue = nil
+	delete(m.Dests, j.Destination)
+	m.mu.Unlock()
+	again := func() (open bool, state, detail, told string, err error) {
+		err = m.Action(j.ID, "handover", "")
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for _, c := range m.Nodes["s1"].queue {
+			told += c.Cmd + " "
+		}
+		return handOverOpen(j), j.State, j.Detail, told, err
+	}
+	if open, st, d, told, err := again(); err == nil || !open || told != "" {
+		t.Fatalf("without its destination: %v; %s %q, waits %v, the source is told %q", err, st, d, open, told)
+	}
+	m.mu.Lock()
+	m.Dests[j.Destination] = was
+	m.mu.Unlock()
+	if open, st, d, told, err := again(); err != nil || open || st != "done" || told != "shutdown-source " {
+		t.Fatalf("with it: %v; %s %q, waits %v, the source is told %q", err, st, d, open, told)
 	}
 }

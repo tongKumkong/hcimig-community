@@ -1,6 +1,7 @@
 package source
 
 import (
+	"strings"
 	"testing"
 
 	"hcimig/internal/inventory"
@@ -44,8 +45,29 @@ func TestGuestIdentity(t *testing.T) {
 	if len(m.Roles) != 2 || m.Roles[0].Kind != inventory.RoleDC || m.Roles[1].Kind != inventory.RoleSQL || m.Roles[1].Name != "ERP" {
 		t.Fatalf("roles from the look expected, got %+v", m.Roles)
 	}
+	for said, want := range map[string]string{"virtio": "virtio", "ide": "ide", "scsi": "", "": ""} {
+		m = &inventory.Machine{Hostname: "hcimig", Platform: "linux"}
+		guestIdentity(m, env(map[string]string{"HCIMIG_BOOT_IMAGE": "1", "HCIMIG_GUEST_LOOK": `{"last_disk":"` + said + `"}`}))
+		if m.LastDisk != want {
+			t.Errorf("the disk it last ran on, %q: %q, want %q", said, m.LastDisk, want)
+		}
+	}
+	// What its disks say about its next start: notes, said before the copy.
 	m = &inventory.Machine{Hostname: "hcimig", Platform: "linux"}
-	guestIdentity(m, env(map[string]string{"HCIMIG_GUEST_LOOK": `not json`}))
+	guestIdentity(m, env(map[string]string{"HCIMIG_BOOT_IMAGE": "1", "HCIMIG_GUEST_PLATFORM": "windows",
+		"HCIMIG_GUEST_LOOK": `{"product_type":"WinNT","services":["OracleVssWriterERP"],"dead_filters":["disks: xyzflt"],"hibernated":true,"free_mb":3000}`}))
+	if len(m.Notes) != 2 || !strings.Contains(m.Notes[0], `"xyzflt"`) || !strings.Contains(m.Notes[1], "hibernated") {
+		t.Fatalf("notes from the look: %q", m.Notes)
+	}
+	m = &inventory.Machine{Hostname: "hcimig", Platform: "linux"}
+	guestIdentity(m, env(map[string]string{"HCIMIG_GUEST_LOOK": `not json`, "HCIMIG_GUEST_NOTES": `not json`}))
+	if len(m.Notes) != 0 {
+		t.Fatalf("no notes expected, got %q", m.Notes)
+	}
+	guestIdentity(m, env(map[string]string{"HCIMIG_GUEST_NOTES": `["the disks sda, sdb belong to a RAID set", " "]`}))
+	if len(m.Notes) != 1 || m.Notes[0] != "the disks sda, sdb belong to a RAID set" {
+		t.Fatalf("the image's notes on the disks expected, got %q", m.Notes)
+	}
 	if len(m.Roles) != 0 {
 		t.Fatalf("no roles from text that is not an answer, got %+v", m.Roles)
 	}

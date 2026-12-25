@@ -99,9 +99,14 @@ func (c reportCtx) fromRecord(msg string) string {
 }
 
 // sentenceStart: the line with a capital first letter, except where it
-// begins with the program's own name, which is written small.
+// begins with a name that is written small: the program's own, or one that
+// has a dot, a digit or the like in it (automation.example.internal, web-01).
 func sentenceStart(msg string) string {
-	if msg == "" || strings.HasPrefix(msg, "hcimig") {
+	first := msg
+	if i := strings.IndexByte(msg, ' '); i >= 0 {
+		first = msg[:i]
+	}
+	if msg == "" || msg[0] < 'a' || msg[0] > 'z' || strings.HasPrefix(msg, "hcimig") || strings.ContainsAny(strings.TrimRight(first, ".,:;"), "./_:0123456789") {
 		return msg
 	}
 	return strings.ToUpper(msg[:1]) + msg[1:]
@@ -135,6 +140,16 @@ func (r *reportMachine) after() string {
 	return "keep"
 }
 
+// stepName: a step of the cutover in the report's words ("": none). What was
+// done to the source in the end is said as it was: "Source shut down" stood
+// there for one that ran on without its network (the lab, 25 December 2026).
+func (r *reportMachine) stepName(w map[string]string, step string) string {
+	if step == "power.source-off" && r.after() == "disconnect" {
+		step += ".net"
+	}
+	return w["s."+step]
+}
+
 // offFirst: the source was shut down ("off") or taken off the network
 // ("net-off") before its final copy; "" = it was not, or nothing says so.
 func (r *reportMachine) offFirst() string {
@@ -160,10 +175,14 @@ func (c reportCtx) ranOutsideWords(r *reportMachine) string {
 	if s == nil {
 		return ""
 	}
-	if s.Since != nil {
-		return c.f("p.src.ranoutside", c.f("p.src.ranoutside.since", c.clock(*s.Since)))
+	says, when := "p.src.ranoutside", c.f("p.src.ranoutside.seen", c.clock(s.Seen))
+	if r.RanOffAfter {
+		says = "p.src.ranoutside.after"
 	}
-	return c.f("p.src.ranoutside", c.f("p.src.ranoutside.seen", c.clock(s.Seen)))
+	if s.Since != nil {
+		when = c.f("p.src.ranoutside.since", c.clock(*s.Since))
+	}
+	return c.f(says, when)
 }
 
 // unlookedAfterHold: the cutover was held by its before-start hook after
@@ -224,6 +243,14 @@ func (r *reportMachine) ranAgain() time.Time {
 	return time.Time{}
 }
 
+// holdNeed: the word for what a cutover that waits needs a person for.
+func (r *reportMachine) holdNeed() string {
+	if r.HoldLate {
+		return "p.need.hold.source.late"
+	}
+	return "p.need.hold." + r.Hold
+}
+
 func (r *reportMachine) finalCopy() *reportCopy {
 	for i := len(r.Copies) - 1; i >= 0; i-- {
 		if r.Copies[i].Final && r.Copies[i].Result == "ok" {
@@ -265,9 +292,12 @@ func (c reportCtx) checks(r *reportMachine) []reportRowGroup {
 		cp = append(cp, row("copy", rsNone, w["p.copy.norec"]))
 	default:
 		k, ev := rsOK, c.f("p.copy.all", transfer.Human(fc.Compared))
+		if fc.Free > 0 {
+			ev += " " + c.f("p.copy.free", transfer.Human(fc.Free))
+		}
 		wr := transfer.Human(fc.Written)
 		if fc.Named > 0 && fc.Named != fc.Written {
-			// What the record named and the whole blocks read for it.
+			// What the record named and what was read for it.
 			wr = c.f("p.copy.named", transfer.Human(fc.Named), transfer.Human(fc.Written))
 		}
 		switch {
@@ -282,6 +312,11 @@ func (c reportCtx) checks(r *reportMachine) []reportRowGroup {
 			}
 		case fc.Note == "unchanged":
 			ev = w["p.copy.unchanged"]
+		}
+		if r.ListWrong {
+			// Cured, and nothing to do: said beside the copy it is about,
+			// not among the things left to do.
+			ev += " " + w["p.copy.list"]
 		}
 		if !r.Verified.IsZero() {
 			ev += " " + c.f("p.copy.verify", c.short(r.Verified), transfer.Human(r.VerifyCompared), w["verifycompared"], w["verifyrepaired"], transfer.Human(r.VerifyRepaired))
@@ -321,8 +356,18 @@ func (c reportCtx) checks(r *reportMachine) []reportRowGroup {
 		cp = append(cp, row("source", rsOK, w["p.src.off"]))
 	case off == "net-off":
 		cp = append(cp, row("source", rsWarn, w["p.src.netoff"]))
+	case r.SrcIdle == "boot":
+		cp = append(cp, row("source", rsOK, w["p.src.boot"]))
+	case r.SrcIdle == "file":
+		cp = append(cp, row("source", rsNone, c.f("p.src.file", c.short(r.FinalStart))))
 	case !r.Done:
 		cp = append(cp, row("source", rsNone, w["p.src.notyet"]))
+	case r.Unsure != nil && r.Unsure.Off == nil:
+		k, t := rsWarn, "p.src.unsure"
+		if r.Unsure.On {
+			k, t = rsBad, "p.src.unsure.on"
+		}
+		cp = append(cp, row("source", k, c.f(t, w["after."+r.after()], c.short(r.Unsure.At))))
 	case r.after() == "keep":
 		since := r.FinalStart
 		if r.RanOn != nil && !r.RanOn.From.IsZero() {
@@ -336,11 +381,18 @@ func (c reportCtx) checks(r *reportMachine) []reportRowGroup {
 		switch ro := r.RanOn; {
 		case ro != nil && ro.Kept:
 			// The pause was kept until it was off (pausehold.go).
-			k, ev = rsOK, c.f("p.src.kept", c.clock(ro.From), w["after."+ro.How], c.clock(ro.To))
+			said := "p.src.kept"
+			if ro.Net {
+				said = "p.src.netshut"
+			}
+			k, ev = rsOK, c.f(said, c.clock(ro.From), orText(w["was."+ro.How], w["after."+ro.How]), c.clock(ro.To))
 		case ro != nil && !ro.To.IsZero():
 			// It ran on, measured (moments.go): with a database on it, a
 			// loss of confirmed work, not a line to tick.
-			ev = c.f("p.src.ranon", c.dur(ro.Seconds), c.clock(ro.From), c.clock(ro.To), w["after."+ro.How])
+			ev = c.f("p.src.ranon", c.dur(ro.Seconds), c.clock(ro.From), c.clock(notBefore(ro.To)), orText(w["was."+ro.How], w["after."+ro.How]))
+			if ro.Said {
+				ev = c.f("p.src.ranon.said", c.dur(ro.Seconds), c.clock(ro.From), c.clock(ro.To))
+			}
 			if ro.DB != "" {
 				k, ev = rsBad, ev+" "+c.f("p.src.ranon.db", ro.DB)
 				if a := w["p.src.ranon.adv."+ro.Advice]; ro.Advice != "" && a != "" {
@@ -371,6 +423,19 @@ func (c reportCtx) checks(r *reportMachine) []reportRowGroup {
 			ev += " " + c.f("p.live.accepted", orText(l.AcceptedBy, "—"), c.short(*l.AcceptedAt))
 		}
 		cp = append(cp, row("live", rsBad, ev))
+	}
+	if mm := r.Moment; mm != nil {
+		k, ev := rsOK, c.f("p.moment.exact", c.clock(mm.At))
+		if mm.Mixed() {
+			k, ev = rsBad, c.f("p.moment.mixed", c.dur(float64(mm.SpanMS)/1000))
+			if a := r.MomentWord; a != nil {
+				ev += " " + c.f("p.moment.accepted", orText(a.AcceptedBy, "—"), c.short(*a.AcceptedAt))
+			}
+		}
+		if mm.Again > 0 {
+			ev += " " + c.f("p.moment.again", transfer.Human(mm.Again))
+		}
+		cp = append(cp, row(rowMoment, k, ev))
 	}
 	if len(r.StopSvc) > 0 {
 		switch {
@@ -419,22 +484,26 @@ func (c reportCtx) checks(r *reportMachine) []reportRowGroup {
 	case f != nil && f.Ph == "skip" && strings.Contains(f.Msg, addrOnWord):
 		// The look found the source itself, and nothing looked again after
 		// it went off: done, not checked (lab, 2026-12-10: "Checked").
-		safe = append(safe, row("addr", rsWarn, c.f("p.addr.onword", r.AddrFound)))
+		safe = append(safe, row("addr", rsWarn, c.f("p.addr.onword", addrFoundText(r.AddrFound))))
 	case f != nil && w["p.fromrec"] != "":
 		// A page in another language: the look in its words, with the
 		// state the record gives.
 		k, ev := factState(f), c.fromRecord(f.Msg)
 		switch {
 		case k == rsOK && r.AddrLook == addrlook.Clear:
-			ev = c.f("p.addr.clear", r.AddrFound)
+			ev = c.f("p.addr.clear", addrFoundText(r.AddrFound))
+		case k == rsOK && r.AddrLook == addrlook.Answered && (strings.Contains(f.Msg, addrNoConflict) || strings.Contains(f.Msg, addrMayBeSame)):
+			ev = c.f("p.addr.nostop", addrFoundText(r.AddrFound))
 		case k == rsOK && r.AddrLook == addrlook.Answered:
-			ev = c.f("p.addr.expected", r.AddrFound)
+			ev = c.f("p.addr.expected", addrFoundText(r.AddrFound))
 		case k == rsBad && r.Hold == "address":
-			ev = c.f("p.addr.held", r.AddrFound)
+			ev = c.f("p.addr.held", addrFoundText(r.AddrFound))
 		case k == rsBad && (r.Done || r.Back != nil):
-			ev = c.f("p.addr.anyway", r.AddrFound)
+			ev = c.f("p.addr.anyway", addrFoundText(r.AddrFound))
+		case k == rsNone && r.AddrLook == addrlook.None:
+			ev = w["p.addr.none"]
 		case k == rsNone && r.AddrLook != "":
-			ev = c.f("p.addr.notknown", r.AddrFound)
+			ev = c.f("p.addr.notknown", addrFoundText(r.AddrFound))
 		}
 		safe = append(safe, row("addr", k, ev))
 	case f != nil:
@@ -442,13 +511,15 @@ func (c reportCtx) checks(r *reportMachine) []reportRowGroup {
 	case r.AddrMode == "off":
 		safe = append(safe, row("addr", rsNone, w["p.addr.off"]))
 	case r.AddrLook == addrlook.Clear:
-		safe = append(safe, row("addr", rsOK, c.f("p.addr.clear", r.AddrFound)))
+		safe = append(safe, row("addr", rsOK, c.f("p.addr.clear", addrFoundText(r.AddrFound))))
 	case r.AddrLook == addrlook.Answered && r.Hold == "address":
-		safe = append(safe, row("addr", rsBad, c.f("p.addr.held", r.AddrFound)))
+		safe = append(safe, row("addr", rsBad, c.f("p.addr.held", addrFoundText(r.AddrFound))))
 	case r.AddrLook == addrlook.Answered:
-		safe = append(safe, row("addr", rsBad, c.f("p.addr.answered", r.AddrFound)))
+		safe = append(safe, row("addr", rsBad, c.f("p.addr.answered", addrFoundText(r.AddrFound))))
+	case r.AddrLook == addrlook.None:
+		safe = append(safe, row("addr", rsNone, w["p.addr.none"]))
 	case r.AddrLook != "":
-		safe = append(safe, row("addr", rsNone, c.f("p.addr.notknown", r.AddrFound)))
+		safe = append(safe, row("addr", rsNone, c.f("p.addr.notknown", addrFoundText(r.AddrFound))))
 	default:
 		safe = append(safe, row("addr", rsNone, w["p.addr.nolook"]))
 	}
@@ -461,6 +532,8 @@ func (c reportCtx) checks(r *reportMachine) []reportRowGroup {
 			rw.K, rw.Ev = rsBad, c.f("p.role.ranagain", c.clock(ran))
 		case off == "off":
 			rw.K, rw.Ev = rsOK, w["p.role.off"]
+		case r.SrcIdle == "boot":
+			rw.K, rw.Ev = rsOK, w["p.src.boot"]
 		default:
 			rw.K, rw.Ev = rsNone, w["p.role.notsaid"]
 		}
@@ -526,7 +599,7 @@ func (c reportCtx) checks(r *reportMachine) []reportRowGroup {
 			}
 		}
 		for i := range r.Check.Rows {
-			if k := r.Check.Rows[i].Key; !seen[k] && !(k == rowAddr && hasKey(safe, "addr")) && !(k == rowHook && hasKey(safe, "hook.after-cutover")) && !(k == rowLive && hasKey(cp, "live")) {
+			if k := r.Check.Rows[i].Key; !seen[k] && !(k == rowAddr && hasKey(safe, "addr")) && !(k == rowHook && hasKey(safe, "hook.after-cutover")) && !(k == rowLive && hasKey(cp, "live")) && !(k == rowMoment && hasKey(cp, rowMoment)) {
 				add(&r.Check.Rows[i])
 			}
 		}
@@ -540,14 +613,54 @@ func (c reportCtx) checks(r *reportMachine) []reportRowGroup {
 	return []reportRowGroup{{w["p.g.copy"], cp}, {w["p.g.safe"], safe}, {w["p.g.up"], up}}
 }
 
-// adaptLines: the adaptation's results without the look for the source's
-// address, which has its own statement.
+// addrFoundText: what a look for the source's addresses found, for people:
+// the addresses, and the MAC address of each that answered. The record has
+// it as the boot image wrote it ("answered 192.0.2.10#0=00:50:56:aa:bb:01@eth0
+// 192.0.2.11=-"), and a report printed that.
+func addrFoundText(s string) string {
+	res, ok := addrlook.ParseResult(s)
+	if !ok || len(res.Found) == 0 {
+		return s
+	}
+	var l []string
+	for _, f := range res.Found {
+		switch {
+		case f.MAC != "":
+			l = append(l, f.IP+", MAC "+f.MAC)
+		case res.Verdict != addrlook.Answered:
+			l = append(l, f.IP)
+		}
+	}
+	t := strings.Join(l, "; ")
+	switch {
+	case res.Why == "":
+	case strings.Contains(res.Why, res.Found[0].IP):
+		t = res.Why // it names the addresses itself
+	default:
+		t += ": " + res.Why
+	}
+	return t
+}
+
+// adaptElsewhere: results of the adaptation that the report says in another
+// place, in words (the look for the source's address, the system, whether it
+// will start, the old platform's guest tools, the number of warnings), or that
+// are no change to the copied system (display).
+var adaptElsewhere = []string{"addr-probe=", "addrs=", "dhcp-addrs=", "os=", "starts=", "oldtools=", "warnings=", "display="}
+
+// adaptLines: the adaptation's results that say what it did in the copied
+// system. Without the filter a report listed "os=linux|ubuntu|22.04|..." and
+// "warnings=0" among what hcimig changed.
 func adaptLines(r *reportMachine) []string {
 	var out []string
+next:
 	for _, a := range r.Adaptation {
-		if !strings.HasPrefix(a, "addr-probe=") && !strings.HasPrefix(a, "addrs=") {
-			out = append(out, a)
+		for _, p := range adaptElsewhere {
+			if strings.HasPrefix(a, p) {
+				continue next
+			}
 		}
+		out = append(out, a)
 	}
 	return out
 }
@@ -820,7 +933,7 @@ func (c reportCtx) page(v reportView, solo bool) *reportPage {
 	case !r.Done && r.Back != nil:
 		p.Needs = append([]reportNeed{{K: rsBad, T: w[backNeed(r)], Why: c.fromRecord(r.Back.VM + ". " + sentenceStart(r.Back.Source))}}, p.Needs...)
 	case !r.Done && r.Hold != "" && r.Hold != "group":
-		n := reportNeed{K: rsBad, T: w["p.need.hold."+r.Hold], Why: orText(r.Detail, r.HoldText)}
+		n := reportNeed{K: rsBad, T: w[r.holdNeed()], Why: orText(r.Detail, r.HoldText)}
 		if r.Hold == "hook" && r.HoldText != "" {
 			n.Chips = []reportKV{{w["p.chip.hook"], clip(r.HoldText, 160)}}
 		}
@@ -863,7 +976,7 @@ func (c reportCtx) page(v reportView, solo bool) *reportPage {
 	case r.Back != nil:
 		p.Pill, p.H, p.P = w["p.res.back"], c.f("p.v.back", c.short(r.Back.At)), w[backNeed(r)]
 	case r.Hold != "" && r.Hold != "group":
-		p.Pill, p.H, p.P = w["p.res.held"], w["p.v.held"], w["p.need.hold."+r.Hold]
+		p.Pill, p.H, p.P = w["p.res.held"], w["p.v.held"], w[r.holdNeed()]
 	case r.State == "failed":
 		p.Pill, p.H, p.P = w["p.res.failed"], w["p.v.failed"], clip(r.Detail, 300)
 	case r.Problem != "":
@@ -899,7 +1012,9 @@ func (c reportCtx) page(v reportView, solo bool) *reportPage {
 		t1.D += " · " + c.f("p.t.held", c.dur(r.HeldSecs))
 	}
 	t2 := reportTile{K: w["copies"], V: numHTML(fmt.Sprint(len(r.Copies)), ""), D: c.f("p.t.copytime", c.dur(r.CopySeconds))}
-	if off, on := r.sourceOffAt(), r.step("power.dest-on"); r.Done && !off.IsZero() && on != nil && on.At.After(off) {
+	if r.AwaySecs > 0 {
+		t2 = reportTile{K: w["p.t.without"], V: c.durHTML(r.AwaySecs), D: w["p.t.without.up"]}
+	} else if off, on := r.sourceOffAt(), r.step("power.dest-on"); r.Done && !off.IsZero() && on != nil && on.At.After(off) {
 		// Only where the source went off first: otherwise both ran at once
 		// and there was no time without the machine.
 		t2 = reportTile{K: w["p.t.without"], V: c.durHTML(on.At.Sub(off).Seconds()), D: w["p.t.without.d"]}
@@ -1017,8 +1132,14 @@ func (c reportCtx) sourceNow(r *reportMachine) string {
 		// As its platform last listed it (lab, 2026-12-10: "runs" for VMs
 		// vCenter called powered off).
 		return c.w["p.now.off"]
+	case r.SrcIdle == "file":
+		return c.w["p.now.file"]
+	case r.SrcIdle == "boot" && (!r.Done || r.after() != "shutdown"):
+		return c.w["p.now.boot"]
 	case !r.Done:
 		return c.w["p.now.running"]
+	case r.step("power.source-wasoff") != nil:
+		return c.w["p.now.wasoff"]
 	case r.after() == "shutdown":
 		return c.w["p.now.shutdown"]
 	case r.after() == "disconnect":
@@ -1046,6 +1167,21 @@ func joinDot(l ...string) string {
 	return strings.Join(out, " · ")
 }
 
+// readThrough: what the source was read by, by its name ("" when the record
+// does not say).
+func (c reportCtx) readThrough(r *reportMachine) string {
+	switch {
+	case r.SrcIdle == "boot":
+		return c.w["plat.boot"]
+	case r.SrcIdle == "file":
+		return c.w["plat.file"]
+	}
+	if s := c.w["plat."+r.Platform]; s != "" {
+		return s
+	}
+	return r.Platform
+}
+
 // fromTo: the two machines side by side, their cards paired, the disks and
 // the ids a CMDB keeps.
 func (c reportCtx) fromTo(p *reportPage) {
@@ -1060,7 +1196,7 @@ func (c reportCtx) fromTo(p *reportPage) {
 	if h := r.Handoff; h != nil {
 		hs, hn = h.Source, h.New
 	}
-	plat := joinDot(r.Platform, r.Via)
+	plat := joinDot(c.readThrough(r), r.Via)
 	if !r.SourceKnown {
 		plat = joinDot(plat, w["sourcegone"])
 	}
@@ -1081,6 +1217,9 @@ func (c reportCtx) fromTo(p *reportPage) {
 	if r.Pool != "" {
 		kv(&p.Dst, "SCP", joinDot(r.Pool, r.Tenant, r.VMGroup))
 		kv(&p.Dst, w["handover"], w["ho_"+r.Handover])
+	}
+	if a := r.NewVMAddr; a != nil {
+		kv(&p.Dst, w["p.newaddr"], c.f("p.newaddr.v", a.To, a.From, c.short(a.At)))
 	}
 	if s := r.step("power.dest-on"); s != nil {
 		kv(&p.Dst, w["s.power.dest-on"], c.short(s.At))
@@ -1105,7 +1244,7 @@ func (c reportCtx) fromTo(p *reportPage) {
 	if r.AppGroup != "" {
 		kv(&p.Tags, w["g.group"], r.AppGroup+" · "+w["g.tier"]+" "+tierText(r))
 	}
-	kv(&p.Tags, "Wave", r.Wave)
+	kv(&p.Tags, w["wave"], r.Wave)
 	kv(&p.Tags, w["p.tag.carried"], strings.Join(hn.Carried, " · "))
 	kv(&p.Tags, w["p.tag.srctags"], strings.Join(hs.Tags, " · "))
 	if r.PlanList != "" {
@@ -1119,6 +1258,9 @@ func (c reportCtx) fromTo(p *reportPage) {
 	kept := 0
 	for i := 0; i < n && i < 64; i++ {
 		row := reportCard{No: i + 1, K: rsNone, Word: w["p.card.notyet"]}
+		if r.Back != nil && !r.BackCutAt.IsZero() {
+			row.Word = w["p.res.back"] // it was cut over, and taken back
+		}
 		var sa, na []string
 		if i < len(hs.Cards) {
 			sc := hs.Cards[i]
@@ -1130,6 +1272,9 @@ func (c reportCtx) fromTo(p *reportPage) {
 			if nc.MACKept {
 				kept++
 			}
+		}
+		if len(sa) == 0 && sameAddrs(na, hs.Addrs) {
+			sa = na // set in the source's system, only its card was not known
 		}
 		row.SrcAddrs, row.NewAddrs = strings.Join(sa, ", "), strings.Join(na, ", ")
 		switch {
@@ -1217,7 +1362,7 @@ func (c reportCtx) timeline(p *reportPage) {
 		if f.Step == "source.space" {
 			continue
 		}
-		name := w["s."+f.Step]
+		name := r.stepName(w, f.Step)
 		if name == "" {
 			name = f.Step
 		}
@@ -1261,6 +1406,8 @@ func (c reportCtx) changes(p *reportPage) {
 		switch {
 		case r.step("source.thaw") != nil:
 			add("p.w.src", w["p.chg.freeze"], w["p.chg.released"], false)
+		case r.step("power.source-off") != nil && r.after() == "disconnect":
+			add("p.w.src", w["p.chg.freeze"], w["p.chg.released.net"], false)
 		case r.step("power.source-off") != nil:
 			// A machine that went back after its cutover: the source was
 			// shut down, so nothing is held on it, though no release was
@@ -1280,11 +1427,13 @@ func (c reportCtx) changes(p *reportPage) {
 			add("p.w.src", c.f("p.chg.svc", strings.Join(r.SvcStopped, ", ")), "—", false)
 		}
 	}
-	if r.Done && r.step("power.source-wasoff") == nil { // a source off already was not shut down by hcimig
-		switch r.after() {
-		case "shutdown":
+	// A source off already was not shut down by hcimig; one that runs the
+	// boot image has no cards to disable, and an image file is no machine.
+	if r.Done && r.step("power.source-wasoff") == nil && r.SrcIdle != "file" {
+		switch a := r.after(); {
+		case a == "shutdown":
 			add("p.w.src", w["p.chg.off"], w["p.chg.off.still"], true)
-		case "disconnect":
+		case a == "disconnect" && r.SrcIdle == "":
 			add("p.w.src", w["p.chg.netoff"], w["p.chg.netoff.still"], true)
 		}
 	}
@@ -1449,7 +1598,7 @@ func (c reportCtx) summary(ms []*reportMachine, opt reportOptions) *reportSummar
 		gs := c.checks(r)
 		res := resultOf(r, gs)
 		k := resultKind(r, res)
-		row := reportSumRow{ID: r.ID, Name: r.Name, K: k, Word: w["p.res."+res], From: orText(r.Platform, r.Source), To: r.Destination, At: "—", SrcNow: c.sourceNow(r), at: r.Created}
+		row := reportSumRow{ID: r.ID, Name: r.Name, K: k, Word: w["p.res."+res], From: orText(c.readThrough(r), r.Source), To: r.Destination, At: "—", SrcNow: c.sourceNow(r), at: r.Created}
 		if r.Pool != "" {
 			row.To = joinDot("SCP", r.Tenant)
 		}
@@ -1509,7 +1658,7 @@ func (c reportCtx) summary(ms []*reportMachine, opt reportOptions) *reportSummar
 				addNeed(rsBad, w[backNeed(r)], "")
 			case r.Hold != "" && r.Hold != "group":
 				row.Word, row.Note = w["p.res.held"], ""
-				addNeed(rsBad, w["p.need.hold."+r.Hold], "")
+				addNeed(rsBad, w[r.holdNeed()], "")
 			case r.State == "failed":
 				row.Word, row.Note = w["p.res.failed"], ""
 				addNeed(rsBad, w["p.need.failed"], "")
@@ -1542,7 +1691,7 @@ func (c reportCtx) summary(ms []*reportMachine, opt reportOptions) *reportSummar
 			}
 			after[r.after()]++
 			for _, l := range r.todo(w) {
-				if l == w["do.warn"] || l == w["do.source"] || l == w["do.sourceoff"] || l == w["do.sourcenet"] {
+				if l == w["do.warn"] || l == w[r.sourceTodo()] {
 					continue // said for the machines they are about
 				}
 				if todo[l] == 0 {

@@ -27,7 +27,7 @@ import (
 )
 
 // Test listeners only on 127.0.0.1:28000-28999.
-var nextPort int32 = 28000 + int32(os.Getpid()%300)
+var nextPort int32 = 28000 + int32(os.Getpid()%16*30) // processes side by side have neighbouring numbers
 
 func localListen(t *testing.T) net.Listener {
 	t.Helper()
@@ -514,15 +514,18 @@ func TestChildCodesForCollectorReaders(t *testing.T) {
 	if child(cr["code"], "hcimig-collector-x1", "web02", "00:50:56:00:00:02") != 401 {
 		t.Fatal("child code used twice")
 	}
-	// Bounded: at most 10 unused at once.
+	// Bounded for one VM: a reader that ends at every try. The others go on.
 	n := 0
-	for i := 0; i < 15; i++ {
+	for i := 0; i < childPerVM+5; i++ {
 		if c, _, _ := w.do(t, "https://"+w.pub, "POST", "/api/node/child-code", auth, []byte(`{"vm":"v"}`)); c == 200 {
 			n++
 		}
 	}
-	if n != 10 {
-		t.Fatalf("%d child codes issued, want 10", n)
+	if n != childPerVM {
+		t.Fatalf("%d child codes issued for one VM, want %d", n, childPerVM)
+	}
+	if c, _, s := w.do(t, "https://"+w.pub, "POST", "/api/node/child-code", auth, []byte(`{"vm":"vm-43"}`)); c != 200 {
+		t.Fatalf("a VM whose reader never ran is refused because of another one: %d %s", c, s)
 	}
 	// An agent cannot ask.
 	jc, _, _ := w.m.NewJoinCode("linux", "", 0, 0, false)
@@ -535,6 +538,45 @@ func TestChildCodesForCollectorReaders(t *testing.T) {
 		if c["for"] == "child" {
 			t.Fatal("child code listed")
 		}
+	}
+}
+
+// A Hyper-V host starts again after its own update: every reader needs a code at
+// once, twice within the hour when it is updated again, and the readers of VMs that
+// were deleted on the host ask for one at every try.
+func TestEveryReaderOfAHostComesBackAfterItsUpdate(t *testing.T) {
+	m, _ := testManager(t)
+	now := time.Date(2026, 12, 25, 9, 24, 0, 0, time.UTC)
+	m.now = func() time.Time { return now }
+	hv := &Node{ID: "hv", Name: "hv01", Kind: "hyperv-host", LastSeen: now}
+	m.Nodes["hv"] = hv
+	for restart := 0; restart < 2; restart++ {
+		for gone := 0; gone < 12; gone++ {
+			for try := 0; try < 7; try++ { // the first ten minutes: 5, 10, 20, 40, 80, 160, 300 s
+				m.childCode(hv, fmt.Sprint("deleted-", gone))
+			}
+		}
+		for k := 0; k < 300; k++ {
+			if _, _, err := m.childCode(hv, fmt.Sprint("vm-", k)); err != nil {
+				t.Fatalf("restart %d, reader %d of 300: %v", restart, k, err)
+			}
+		}
+		now = now.Add(20 * time.Minute)
+	}
+	// Bounded all the same, whatever names a host makes up, and for an hour only.
+	n := 0
+	for k := 0; k < 2*childPerHour; k++ {
+		if _, _, err := m.childCode(hv, fmt.Sprint("made-up-", k)); err != nil {
+			break
+		}
+		n++
+	}
+	if n == 0 || n >= childPerHour {
+		t.Fatalf("%d more codes in the same hour", n)
+	}
+	now = now.Add(time.Hour)
+	if _, _, err := m.childCode(hv, "deleted-0"); err != nil {
+		t.Fatalf("an hour later: %v", err)
 	}
 }
 
@@ -602,7 +644,7 @@ func TestWANSecretsNowhere(t *testing.T) {
 		t.Fatalf("create code: %d %v", code, out)
 	}
 	jc := out["code"].(string)
-	if lin := out["linux"].(string); !strings.Contains(lin, jc) || !strings.Contains(lin, "--pinnedpubkey 'sha256//") || !strings.Contains(lin, "https://mgr.example.com:443/dl/auto?os=linux") {
+	if lin := out["linux"].(string); !strings.Contains(lin, jc) || !strings.Contains(lin, "k='sha256//") || strings.Count(lin, `--pinnedpubkey "$k"`) != 2 || !strings.Contains(lin, "https://mgr.example.com:443/dl/auto?os=linux") {
 		t.Fatalf("remote linux command: %s", lin)
 	}
 	if lin := out["linux_old"].(string); !strings.Contains(lin, jc) || !strings.Contains(lin, "--pinnedpubkey && p='sha256//") ||
@@ -780,8 +822,8 @@ func TestPickBuildTable(t *testing.T) {
 	// Older than the agent can run on (the legacy build stops at start on
 	// 2.6.18: lab, CentOS 5.4): no build, and words that say what to do.
 	for _, c := range [][2]string{{"i686", "2.6.18"}, {"x86_64", "2.6.18-164.el5"}, {"i686", "2.4.21-50.EL"}, {"x86_64", "2.6.31.14"}} {
-		if f, _, err := pickBuild("linux", c[0], c[1]); err == nil || !strings.Contains(err.Error(), "boot ISO") {
-			t.Errorf("linux/%s/%s: %q %v, want no build and the way of the boot ISO", c[0], c[1], f, err)
+		if f, _, err := pickBuild("linux", c[0], c[1]); err == nil || !strings.Contains(err.Error(), "boot image") {
+			t.Errorf("linux/%s/%s: %q %v, want no build and the way of the boot image", c[0], c[1], f, err)
 		}
 	}
 	for _, c := range [][2]string{{"linux", "mips"}, {"freebsd", "x86_64"}, {"", ""}, {"windows", "ARM64"}, {"linux", "x86_64; rm -rf /"}, {"<script>", "x"}} {
@@ -827,7 +869,7 @@ func TestAutoDownloadBothListeners(t *testing.T) {
 		// stops at start (seen on CentOS 5.4 with the legacy build).
 		for _, k := range []string{"2.6.18-164.el5", "2.4.21-50.EL", "2.6.31"} {
 			code, _, body = w.do(t, base, "GET", "/dl/auto?os=linux&arch=x86_64&kernel="+k, nil, nil)
-			if code != 404 || !strings.Contains(body, "older than the agent can run on") || !strings.Contains(body, "boot ISO") || strings.Count(strings.TrimSpace(body), "\n") != 0 {
+			if code != 404 || !strings.Contains(body, "older than the agent can run on") || !strings.Contains(body, "boot image") || strings.Count(strings.TrimSpace(body), "\n") != 0 {
 				t.Fatalf("%s kernel %s: %d %q", base, k, code, body)
 			}
 		}
@@ -850,7 +892,7 @@ func TestAutoDownloadBothListeners(t *testing.T) {
 			t.Errorf("%s command: %s", k, c)
 		}
 	}
-	if !strings.HasSuffix(out["linux"].(string), "; rm -f hcimig-agent") || out["windows"] != out["windows_old"] || // no current Windows build in this dist
+	if !strings.HasSuffix(out["linux"].(string), " || rm -f hcimig-agent; (exit $r)") || out["windows"] != out["windows_old"] || // no current Windows build in this dist
 		!strings.HasSuffix(out["linux_old"].(string), "|| rm -f hcimig; (exit $r)") || !strings.Contains(out["windows_old"].(string), `Remove-Item .\hcimig.exe`) ||
 		strings.Contains(fmt.Sprint(out["run_linux"]), "rm -f") || strings.Contains(fmt.Sprint(out["run_windows"]), "Remove-Item") {
 		t.Errorf("the downloaded file is removed after an install, and only by the whole command: %v / %v", out["linux"], out["windows"])
@@ -859,7 +901,7 @@ func TestAutoDownloadBothListeners(t *testing.T) {
 		t.Errorf("commands: %v / %v", out["linux"], out["windows"])
 	}
 	// The everyday ones stay short (the owner, 2026-12-15).
-	if n := len(out["linux"].(string)); n > 700 {
+	if n := len(out["linux"].(string)); n > 860 {
 		t.Errorf("linux: %d characters: %s", n, out["linux"])
 	}
 	if dl, _ := out["downloads"].([]interface{}); len(dl) != 7 {
@@ -872,20 +914,30 @@ func TestNetworkFailureClassification(t *testing.T) {
 		"giving up after 21 attempts: read tcp 10.0.0.5:5000->1.2.3.4:443: read: connection reset by peer",
 		"disk 0 (sda): connection closed by the receiver",
 		"cannot reach the destination VM at 10.0.0.9:7443 and the relay: dial tcp: i/o timeout",
-		"the source stopped reporting during the pass; start its agent again and retry (already copied blocks are kept)",
+		"the source stopped reporting during the copy: check that it is on and that hcimig still runs on it (what was copied is kept)",
+		"the reader of this VM stopped reporting during the copy (what was copied is kept)",
 		"giving up after 1 attempts: the manager refused the relay at mgr:443: 502 Bad Gateway",
 		"giving up after 3 attempts: proxy http://proxy:3128: dial tcp: connection refused",
 		"waiting for the destination to accept the disks: unexpected EOF",
-		"the source or destination VM is not reporting (connection lost): the source agent is not reporting in; start it again on the source",
+		"the source or the new VM is not reporting in (connection lost): the source is not reporting in: check that it is on and that hcimig runs on it, then try again",
 		// The new VM was restarted and is not taken back yet (the lab, 2026-12-15).
 		"handshake with 10.0.0.4:7443: handshake refused: unknown job",
+		// The platform that a VM is read from restarts its services, or cannot
+		// be reached, right when the copy wants its snapshot.
+		"vmware: creating snapshot \"hcimig-20261224-220000\": CreateSnapshot_Task: Post \"https://192.0.2.7/sdk\": dial tcp 192.0.2.7:443: connect: connection refused",
+		"nutanix: creating snapshot \"hcimig-20261224-220000\" of VM \"db01\": giving up after 4 attempts: dial tcp 192.0.2.8:9440: i/o timeout",
+		"taking the snapshot hcimig-m0a1b2c3d-20261224-220000: SCP did not answer POST /janus/20180725/servers/4f1c/snapshots: dial tcp 192.0.2.5:4430: connect: connection refused",
+		"the final copy did not begin: not known whether the source went off when it was told to shut down (SCP did not answer POST /janus/20180725/servers/4f1c/stop: HTTP 502), and its platform does not say (SCP did not answer GET /janus/20220725/servers/4f1c: HTTP 502)",
+		"VM db01, disk ide1: SCP did not answer POST /janus/20180725/backup-resources/disk-resources: HTTP 502 an answer that is not SCP's JSON (<html><h1>502 Bad Gateway</h1></html>): is the address that of SCP's console?",
 	}
 	hard := []string{
 		"handshake with mgr:443: handshake: the other end does not know the token (wrong token, wrong job, or the connection is being intercepted)",
 		"disk 0 (sda): the receiver reported 3 write errors: input/output error",
 		"waiting for the destination to accept the disks: receiver: no destination disk is large enough for source disk 0 (sda, 100 bytes)",
 		"source disk 0 is 107374182400 bytes, destination /dev/sda is only 1073741824",
+		"giving up after 1 attempts: waiting for the destination to accept the disks: receiver: " + transfer.OtherSectors + ": source disk PhysicalDrive1 has sectors of 4096 bytes",
 		"vSphere: creating the snapshot failed: InvalidPowerState",
+		"taking the snapshot hcimig-m0a1b2c3d-20261224-220000: SCP refused POST /janus/20180725/servers/4f1c/snapshots: the operation timed out (HTTP 500, code 1)",
 		// The lab, 2026-12-10: a refused disk set, wrapped by an older
 		// reader's 21 attempts, was scheduled as "connection lost (1 of 5)".
 		"giving up after 21 attempts in a row that brought nothing new: " + transfer.DiskSetChanged + " (new: Hard disk 2). Earlier: Hard disk 1 (60.0 GiB). Now: Hard disk 1 (60.0 GiB), Hard disk 2 (1.0 GiB). Nothing was copied this time",
@@ -1008,6 +1060,7 @@ func TestRetriedFinalPassFinalizesOnce(t *testing.T) {
 	m.mu.Lock() // the saver may be reading the job (race run)
 	j.Destination = "manual"
 	m.mu.Unlock()
+	atOnce(m, j)
 	if err := m.Action(j.ID, "cutover", ""); err != nil {
 		t.Fatal(err)
 	}

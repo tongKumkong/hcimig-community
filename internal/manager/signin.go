@@ -14,6 +14,12 @@ package manager
 //
 // Only a platform's own, unmistakable answer counts (signInRefused): a server
 // that does not answer, a certificate or a missing permission never does.
+//
+// Prism's answer is not unmistakable: it says 401 also when the directory (AD)
+// behind it did not answer in time. A sign-in that it took within the last
+// hour is therefore tried again by the manager alone, after 30 s and after 2
+// minutes (signInSoon); its readers wait, and only when it is refused to the
+// end a person is asked.
 
 import (
 	"errors"
@@ -32,6 +38,12 @@ import (
 // minutes stays under the usual ones (3 to 10 failures in 15 to 30 minutes).
 var signInRetry = 15 * time.Minute
 
+// signInSoon: the waits before the tries of a sign-in that Prism took within
+// signInFresh and refuses now.
+var signInSoon = []time.Duration{30 * time.Second, 2 * time.Minute}
+
+const signInFresh = time.Hour
+
 // SignInRefused is the note on a connection.
 type SignInRefused struct {
 	At   time.Time `json:"at"`       // the first refusal
@@ -42,6 +54,8 @@ type SignInRefused struct {
 	// Via: the collector whose readers met the refusal ("": the manager's
 	// own sign-in did).
 	Via string `json:"via,omitempty"`
+	// soon: the manager tries it again at Next, and nobody is asked yet.
+	soon bool
 }
 
 // collectorSignIn takes what a collector's readers say of their connections'
@@ -107,7 +121,8 @@ func signInRefused(err error) bool {
 	}
 	var h *hci.SignInRefused
 	var s *scp.SignInRefused
-	return vmware.IsFault(err, "InvalidLogin") || nutanix.IsStatus(err, 401) || errors.As(err, &h) || errors.As(err, &s)
+	var r *readerRefused // met by a reader the manager runs itself (localreaders.go)
+	return vmware.IsFault(err, "InvalidLogin") || nutanix.IsStatus(err, 401) || errors.As(err, &h) || errors.As(err, &s) || errors.As(err, &r)
 }
 
 // signInHeld: the connection's sign-in was refused and it is not yet time
@@ -153,28 +168,92 @@ func (m *Manager) signInNote(c *Connection, err error) {
 	if err != nil && !refused {
 		return
 	}
-	now := time.Now().UTC()
+	if !refused {
+		c.worked = time.Now()
+	}
 	switch {
 	case !refused && c.Refused != nil:
-		m.tr.Event(trace.Info, "connection", fmt.Sprintf("%s takes the manager's sign-in again (it was refused %d time(s) since %s)", name, c.Refused.N, c.Refused.At.Local().Format("15:04")),
+		m.tr.Event(trace.Info, "connection", fmt.Sprintf("%s takes the manager's sign-in again (it was refused %d time(s) since %s)", name, c.Refused.N, clockAt(c.Refused.At)),
 			trace.F{"connection": name})
 		c.Refused = nil
 		m.renewReaders(c, true)
+		go m.ResumeLocal(name) // its own readers that ended with the refusal
 		m.save()
 	case refused:
 		text := trace.Redact(err.Error())
 		if len(text) > 300 {
 			text = text[:300]
 		}
-		if c.Refused == nil {
-			c.Refused = &SignInRefused{At: now}
+		if m.refusedOnce(c, text, m.signInWorked(c)) {
 			m.tr.Event(trace.Error, "connection", fmt.Sprintf("%s refused the sign-in the manager holds: %s. Sign in again on its card; the manager tries the old one at most once in %s", name, text, signInRetry),
 				trace.F{"connection": name, "error": text})
-			m.holdReaders(c, nil)
 		}
-		c.Refused.Last, c.Refused.Next, c.Refused.Text = now, now.Add(signInRetry), text
-		c.Refused.N++
+		m.holdReaders(c, nil)
 		m.save()
+	}
+}
+
+// refusedOnce notes one refusal of c's sign-in and when it may be tried again.
+// worked: it was taken a short while ago. True: from now on a person is asked.
+// m.mu held.
+func (m *Manager) refusedOnce(c *Connection, text string, worked bool) bool {
+	now := time.Now().UTC()
+	first := c.Refused == nil
+	if first {
+		c.Refused = &SignInRefused{At: now, soon: worked && c.Kind == "nutanix"}
+	}
+	r := c.Refused
+	was := r.soon
+	r.Last, r.Text = now, text
+	r.N++
+	if r.soon = was && r.N <= len(signInSoon); r.soon {
+		name, wait := c.Name, signInSoon[r.N-1]
+		r.Next = now.Add(wait)
+		m.tr.Event(trace.Warn, "connection", fmt.Sprintf("%s refused a sign-in that it took before: %s. The manager tries it again in %s; until then none of the connection's readers uses it", name, text, wait),
+			trace.F{"connection": name, "error": text, "try": r.N})
+		time.AfterFunc(wait, func() { m.trySignIn(name, r) })
+		return false
+	}
+	r.Next = now.Add(signInRetry)
+	return first || was
+}
+
+// signInWorked: the platform took c's sign-in within signInFresh: from the
+// manager, or from a reader, which looks at its VM every few minutes and says a
+// refusal at once. m.mu held.
+func (m *Manager) signInWorked(c *Connection) bool {
+	if time.Since(c.worked) < signInFresh {
+		return true
+	}
+	for _, n := range m.readersOf(c) {
+		if n.online() && !n.looksHeld {
+			return true
+		}
+	}
+	return false
+}
+
+// trySignIn tries a sign-in again that was refused once (refusedOnce).
+func (m *Manager) trySignIn(name string, r *SignInRefused) {
+	m.mu.Lock()
+	c := m.Conns[name]
+	if c == nil || c.Refused != r || !r.soon {
+		m.mu.Unlock()
+		return
+	}
+	n := r.N
+	m.mu.Unlock()
+	cl, err := m.nutanixClient(c)
+	if err == nil {
+		cl.Close()
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.Conns[name] == c && c.Refused == r && r.N == n {
+		// Not reached. It counts as a try, or a manager whose collector alone
+		// reaches Prism would never ask a person.
+		m.signInNote(c, &readerRefused{r.Text})
 	}
 }
 
@@ -189,15 +268,18 @@ func (c *Connection) signInHoldText() string {
 	if r == nil || !time.Now().Before(r.Next) {
 		return ""
 	}
+	if r.soon {
+		return fmt.Sprintf("%s refused a sign-in that it took before (at %s): the manager tries it again at %s", c.Name, r.At.UTC().Format("15:04:05 UTC"), r.Next.UTC().Format("15:04:05 UTC"))
+	}
 	return fmt.Sprintf("%s refused the sign-in the manager holds (at %s): sign in again on the connection's card. The manager does not try the old sign-in again before %s, so that the account is not locked out",
-		c.Name, r.At.Local().Format("15:04"), r.Next.Local().Format("15:04"))
+		c.Name, clockAt(r.At), clockAt(r.Next))
 }
 
 // needsSignIn: the manager cannot use this connection until a person signs
 // in: it holds no password, or the platform refused the one it holds.
 // m.mu held.
 func (c *Connection) needsSignIn() bool {
-	return c.Kind != "hyperv" && (c.password == "" || c.Refused != nil)
+	return c.Kind != "hyperv" && (c.password == "" || c.Refused != nil && !c.Refused.soon)
 }
 
 // ---------------------------------------------------------------------------
@@ -286,10 +368,12 @@ func (m *Manager) noteReaderRefused(id, secret, words string) {
 		return
 	}
 	if c.Refused == nil {
+		// This reader was at work with it: it was taken until now.
 		text := clip(trace.Redact(words), 300)
-		c.Refused = &SignInRefused{At: now, Last: now, Next: now.Add(signInRetry), N: 1, Text: text}
-		m.tr.Event(trace.Error, "connection", fmt.Sprintf("%s refused the sign-in that the reader of %s uses: %s. None of the connection's readers uses it for a look any more. Sign in again on the connection's card; the manager tries the one it holds once in %s", c.Name, n.Name, text, signInRetry),
-			trace.F{"connection": c.Name, "node": n.Name, "error": text})
+		if m.refusedOnce(c, text, true) {
+			m.tr.Event(trace.Error, "connection", fmt.Sprintf("%s refused the sign-in that the reader of %s uses: %s. None of the connection's readers uses it for a look any more. Sign in again on the connection's card; the manager tries the one it holds once in %s", c.Name, n.Name, text, signInRetry),
+				trace.F{"connection": c.Name, "node": n.Name, "error": text})
+		}
 		m.save()
 	}
 	m.holdReaders(c, n)

@@ -28,6 +28,7 @@ func testManager(t *testing.T) (*Manager, *httptest.Server) {
 	t.Cleanup(m.Close)
 	srv := httptest.NewServer(m.Handler())
 	t.Cleanup(srv.Close)
+	letGo(t, m)
 	return m, srv
 }
 

@@ -40,6 +40,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"hcimig/internal/trace"
@@ -140,6 +141,16 @@ type Client struct {
 
 	readPace  pacer
 	writePace pacer
+
+	// leaves: SCP carried out the last order whose end is known and left its
+	// task on "waiting" (follow).
+	leaves atomic.Bool
+
+	// portSizes: disks whose port said another size than the platform's
+	// record (ports.go), by "<VM>/<disk>".
+	portSizes sync.Map
+
+	space atomic.Value // *spaceguard.Config, for the notes of SourceInventory (space.go)
 
 	now func() time.Time // the signing clock (tests fix it)
 }
@@ -295,6 +306,18 @@ func IsNotFound(err error) bool {
 	return errors.As(err, &e) && e.Status == http.StatusNotFound
 }
 
+// notThere: SCP does not have what it was asked for by its id: 404, or as 6.12 says
+// it of a disk port that was given back, HTTP 500 to a read and 400 to an order,
+// "The disk resource (...) does not exist." (2026-12-25).
+func notThere(err error) bool {
+	var e *Error
+	if !errors.As(err, &e) {
+		return false
+	}
+	said := strings.ToLower(e.Message)
+	return e.Status == http.StatusNotFound || (strings.Contains(said, "does not exist") || strings.Contains(said, "不存在")) && !strings.Contains(said, "matching query") && !busy(said)
+}
+
 // ---------------------------------------------------------------------------
 // Loosely typed numbers
 
@@ -444,6 +467,15 @@ func newClientToken() string {
 // times the number of the attempt. Var for tests.
 var transientUnit = time.Second
 
+// againUnit is transientUnit, or half a poll where the caller polls faster
+// than by default (tests).
+func (c *Client) againUnit() time.Duration {
+	if u := c.pollEvery / 2; u < transientUnit {
+		return u
+	}
+	return transientUnit
+}
+
 // envelope is SCP's common answer {code, message, data}.
 type envelope struct {
 	Code    num             `json:"code"`
@@ -468,6 +500,12 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 		clientToken = newClientToken()
 	}
 	reauthed, resent, blocks, transient := false, false, 0, 0
+	// How often a read is repeated by itself, and for how long at least.
+	repeats, stay, alone := 3, patience(ctx), ctx.Value(singlyKey{}) != nil
+	if alone {
+		repeats, stay = 0, 0
+	}
+	asked := time.Now()
 	for {
 		pace := &c.readPace
 		if write {
@@ -480,9 +518,15 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 		status, env, err := c.once(ctx, method, path, query, raw, clientToken)
 		// An attempt that is sent again by itself is a detail for the
 		// diagnostics, not a warning in the job's log: only the last word is.
-		again := ctx.Err() == nil && ((err != nil && !certificateError(err) && ((!write && transient < 3) || (write && !resent))) ||
-			(err == nil && status >= 500 && !write && transient < 3))
-		c.traceCall(method, path, status, env, err, time.Since(start), again)
+		// A sign-in that SCP refused is not tried again with the same
+		// password: a few more, and SCP locks the account.
+		var no *SignInRefused
+		refusedUser := errors.As(err, &no)
+		waits := !write && time.Since(asked) < stay
+		away := err == nil && (status >= 500 || silence(status, env))
+		again := ctx.Err() == nil && ((err != nil && !refusedUser && !certificateError(err) && ((!write && transient < repeats) || waits || (write && !resent))) ||
+			(away && !write && (transient < repeats || waits && silence(status, env))))
+		c.traceCall(method, path, status, env, err, time.Since(start), again || alone && !refusedUser && (err != nil || away))
 		switch {
 		case err != nil:
 			if ctx.Err() != nil {
@@ -491,20 +535,23 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 			// No answer. A read is repeated freely; a write once, with
 			// the same X-Client-Token, so SCP refuses it should the first
 			// one have arrived after all.
+			if refusedUser {
+				return err
+			}
 			if certificateError(err) {
 				return fmt.Errorf("SCP's certificate was not accepted for %s: %v", c.base, err)
 			}
-			if (!write && transient < 3) || (write && !resent) {
+			if (!write && (transient < repeats || time.Since(asked) < stay)) || (write && !resent) {
 				transient++
 				resent = resent || write
-				if err := sleep(ctx, time.Duration(transient)*transientUnit); err != nil {
+				if err := sleep(ctx, time.Duration(least(transient, 5))*c.againUnit()); err != nil {
 					return err
 				}
 				continue
 			}
-			return fmt.Errorf("SCP did not answer %s %s: %v", method, path, err)
+			return &NoAnswerError{Msg: fmt.Sprintf("SCP did not answer %s %s: %v", method, path, err)}
 		case status == http.StatusTooManyRequests && resent:
-			return fmt.Errorf("SCP refused the repeat of %s %s (HTTP 429): the first attempt was cut off and may have gone through: look in SCP's operation log before trying again", method, path)
+			return &NoAnswerError{Msg: fmt.Sprintf("SCP did not answer %s %s and refused its repeat (HTTP 429): the first one may have gone through: look in SCP's operation log before trying again", method, path)}
 		case status == http.StatusTooManyRequests:
 			// This address is over SCP's limit and blocked for about a
 			// minute. Wait it out and send again; a fresh client token
@@ -529,12 +576,22 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 			c.token = ""
 			c.authMu.Unlock()
 			continue
-		case status >= 500 && !write && transient < 3:
+		case away && !write && (transient < repeats || silence(status, env) && time.Since(asked) < stay):
 			transient++
-			if err := sleep(ctx, time.Duration(transient)*transientUnit); err != nil {
+			if err := sleep(ctx, time.Duration(least(transient, 5))*c.againUnit()); err != nil {
 				return err
 			}
 			continue
+		case silence(status, env):
+			// A server in front of SCP answers for it: SCP itself did not. Or
+			// SCP does not say what became of an order, or cannot say now what
+			// it was asked.
+			said := trace.Redact(strings.TrimSpace(string(env.Message)))
+			msg := strings.TrimSpace(fmt.Sprintf("SCP did not answer %s %s: HTTP %d %s", method, path, status, said))
+			if status < 500 {
+				msg += " (SCP may be overloaded; when every call ends like this, check this computer's clock: a signature is valid for 15 minutes)"
+			}
+			return &NoAnswerError{Msg: msg, Own: status >= 500 && (status < 502 || status > 504) && !busy(said)}
 		case status >= 300 || env.Code.Int() != 0:
 			return c.refusal(method, path, status, env)
 		}
@@ -546,6 +603,106 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 		}
 		return nil
 	}
+}
+
+// NoAnswerError: SCP did not answer a call, which is not its no. Whether a
+// change it was asked for was made is not known: a caller that can reads
+// the VM back.
+type NoAnswerError struct {
+	Msg string
+	Own bool // see OwnError
+}
+
+func (e *NoAnswerError) Error() string { return e.Msg }
+
+// Unanswered: what became of a call or of its task is not known: SCP did
+// not answer, or no longer shows the task.
+func Unanswered(err error) bool {
+	var na *NoAnswerError
+	var tl *TaskLostError
+	return errors.As(err, &na) || errors.As(err, &tl)
+}
+
+// OwnError: SCP answered an order with an error of its own making, most often an
+// exception of its program, and does not say that it is busy. It may have begun the
+// order. Where it shows nothing of it either, that was its no: the same order gets
+// the same answer.
+func OwnError(err error) bool {
+	var na *NoAnswerError
+	return errors.As(err, &na) && na.Own
+}
+
+// Unsure: after this error SCP may have done what it was asked to, or may still
+// do it. There was no answer, no word on the task, or an error of SCP's own
+// making (silence). Only its no, or a call that never reached it, is none.
+func Unsure(err error) bool {
+	switch {
+	case err == nil, errors.As(err, new(*Error)), errors.As(err, new(*TaskError)), errors.As(err, new(*SignInRefused)), certificateError(err):
+		return false
+	}
+	return true
+}
+
+// silence: an answer that does not say what became of the call. A server in
+// front of SCP says that SCP does not answer it (502 to 504), or the error is of
+// SCP's own making. An order may be under way all the same then: SCP 6.12
+// answered three power orders with HTTP 500 after half a minute, and their tasks
+// had begun before that (2026-12-25). Its text is an exception of its program,
+// or "Service is unavailable, possibly because system is busy". Only a text that
+// names why SCP will not do it is its no. The same night it answered an order with
+// HTTP 403 "Request timed out": no word about a permission either.
+func silence(status int, env envelope) bool {
+	said := strings.ToLower(string(env.Message))
+	if status < 500 {
+		return status == http.StatusRequestTimeout ||
+			status == http.StatusForbidden && (strings.Contains(said, "timed out") || strings.Contains(said, "timeout") || strings.Contains(said, "超时"))
+	}
+	for _, no := range []string{"does not exist", "is invalid", "not allowed", "not support", "insufficient", "quota", "不存在", "不允许", "不支持", "不足", "配额"} {
+		if strings.Contains(said, no) && !strings.Contains(said, "matching query") {
+			return status >= 502 && status <= 504
+		}
+	}
+	return true
+}
+
+// busy: SCP says that it has too much to do just now.
+func busy(said string) bool {
+	said = strings.ToLower(said)
+	for _, w := range []string{"busy", "unavailable", "timeout", "timed out", "try again later", "繁忙", "不可用", "超时", "稍后"} {
+		if strings.Contains(said, w) {
+			return true
+		}
+	}
+	return false
+}
+
+type singlyKey struct{}
+
+// singly makes call send a read once instead of repeating it: for who goes on
+// asking anyway, and has something else to look at in between.
+func singly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, singlyKey{}, true)
+}
+
+type patienceKey struct{}
+
+// Patient makes the questions asked with the context go on for d while SCP
+// does not answer them (its services restart, the line drops): for a step
+// that changes a VM, where giving up costs more than waiting.
+func Patient(ctx context.Context, d time.Duration) context.Context {
+	return context.WithValue(ctx, patienceKey{}, d)
+}
+
+func patience(ctx context.Context) time.Duration {
+	d, _ := ctx.Value(patienceKey{}).(time.Duration)
+	return d
+}
+
+func least(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // certificateError is a TLS refusal: sending again cannot help.

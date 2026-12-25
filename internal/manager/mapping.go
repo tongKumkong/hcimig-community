@@ -73,6 +73,44 @@ func (t *Target) clone() *Target {
 // errNeedsPool: see resolveTarget.
 var errNeedsPool = errors.New("a tenant or a VM group is a place in SCP and needs the resource pool as well: name the pool, or leave tenant and group out to make the VM on the HCI itself")
 
+// Words: where the target puts a machine, for the log and the command line.
+func (t *Target) Words() string {
+	if t == nil {
+		return ""
+	}
+	var p []string
+	add := func(what string, names ...string) {
+		for _, n := range names {
+			if n != "" {
+				p = append(p, what+n)
+				return
+			}
+		}
+	}
+	add("", t.Destination)
+	add("datastore ", t.Datastore)
+	add("resource pool ", t.PoolName, t.Pool)
+	add("tenant ", t.TenantName, t.Tenant)
+	add("VM group ", t.GroupName, t.Group)
+	add("storage class ", t.StorageClass)
+	for _, c := range t.Cards {
+		n := orUnknown(firstOf(c.Label, c.Network))
+		if c.IP != "" {
+			n += " with IP " + c.IP
+		}
+		p = append(p, "network "+n)
+	}
+	var from []string
+	for k := range t.Networks {
+		from = append(from, k)
+	}
+	sort.Strings(from)
+	for _, k := range from {
+		p = append(p, fmt.Sprintf("network %s for %s", firstOf(t.NetworkNames[k], t.Networks[k]), k))
+	}
+	return strings.Join(p, ", ")
+}
+
 func (t *Target) empty() bool {
 	return t == nil || (t.Destination == "" && t.Datastore == "" && t.Pool == "" && len(t.Networks) == 0 && len(t.Cards) == 0)
 }
@@ -912,7 +950,7 @@ func (m *Manager) hResolve(w http.ResponseWriter, r *http.Request) {
 		}
 		m.nodeOrigin(n)
 		// What the default gives: software RAID as plain disks.
-		spec := dest.SpecFor(jobMachine(&Job{Plain: n.Machine.Plain.HasChanges()}, n.Machine), n.Name, false)
+		spec := dest.SpecFor(jobMachine(&Job{Plain: n.Machine.Plain.HasChanges(), CardsLeft: cardsLeftOf(n.Machine)}, n.Machine), n.Name, false)
 		it := &resolveItem{Node: id, Name: n.Name, Origin: n.Origin.lean(), nics: spec.NICs, diskMB: spec.DiskMB,
 			Need: resolveNeed{CPUs: spec.CPUs, MemoryMB: spec.MemoryMB}}
 		for _, d := range spec.DiskMB {

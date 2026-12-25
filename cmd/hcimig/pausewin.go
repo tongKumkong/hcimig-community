@@ -43,6 +43,11 @@ import (
 // the writes go on at most about 30 s after the link went silent, not 30 s
 // after a 60 s idle time (the lab, release 141: 1 min 44 s).
 //
+// Only the new VM's own answer ends a window, not a connection: a relay takes
+// each one and passes the handshake, and gives up after 20 s when no new VM is
+// there. Until 2026-12-24 every such try began a window anew, and the writes
+// stayed paused through all twenty.
+//
 // No pause starts without a link (connectfirst.go): a final copy that
 // pauses the writes connects to the new VM and passes the handshake (a
 // round trip) first, and pauses only then.
@@ -85,8 +90,25 @@ var writesPaused int32
 func writesArePaused() bool { return atomic.LoadInt32(&writesPaused) > 0 }
 
 func newPauseWatch(release func()) *pauseWatch {
-	atomic.AddInt32(&writesPaused, 1)
-	return &pauseWatch{since: time.Now(), release: release}
+	p := &pauseWatch{release: release, released: true}
+	p.begin()
+	return p
+}
+
+// begin notes that the writes are paused from now on. The pause of a final
+// copy comes at its end where the writes are recorded until then
+// (settling.go): until then the watch only knows the connection.
+func (p *pauseWatch) begin() {
+	p.mu.Lock()
+	if p.released {
+		atomic.AddInt32(&writesPaused, 1)
+	}
+	p.released, p.since, p.lostAt, p.told = false, time.Now(), time.Time{}, false
+	c := p.conn
+	p.mu.Unlock()
+	if c != nil {
+		c.Tighten()
+	}
 }
 
 // paused: the writes are still paused by this pass.
@@ -165,12 +187,24 @@ func (p *pauseWatch) lost(lt *trace.Logger, target string, err error, brought bo
 	p.mu.Unlock()
 	if first {
 		lt.Event(trace.Warn, "connect", fmt.Sprintf("the connection to the new VM (%s) is refused or lost while this machine's writes are paused for the final copy (since %s): it is tried again for %s at most, counted from when the new VM was last heard (%s), then the writes are let go on and this final copy ends",
-			target, since.Format("15:04:05"), pausedReconnect, lostAt.Format("15:04:05")), trace.F{"target": target, "error": errText(err), "paused_since": since.UTC(), "last_heard": lostAt.UTC(), "window_s": int(pausedReconnect.Seconds())})
+			target, since.UTC().Format("15:04:05 UTC"), pausedReconnect, lostAt.UTC().Format("15:04:05 UTC")), trace.F{"target": target, "error": errText(err), "paused_since": since.UTC(), "last_heard": lostAt.UTC(), "window_s": int(pausedReconnect.Seconds())})
 	}
 	return pausedReconnect - now.Sub(lostAt)
 }
 
-// reached: an attempt got through; a later loss has its own window.
+// withinWindow: d, but not beyond the end of the window (zero: none). Never 0,
+// which would mean without a limit.
+func withinWindow(d time.Duration, ends time.Time) time.Duration {
+	if left := time.Until(ends); !ends.IsZero() && left < d {
+		if left < time.Millisecond {
+			left = time.Millisecond
+		}
+		return left
+	}
+	return d
+}
+
+// reached: the new VM answered an attempt; a later loss has its own window.
 func (p *pauseWatch) reached() {
 	if p == nil {
 		return
@@ -189,14 +223,14 @@ func (p *pauseWatch) letGo(lt *trace.Logger, lastErr error, stored bool) error {
 	p.mu.Unlock()
 	paused := time.Since(since).Round(time.Second)
 	if stored {
-		lt.Event(trace.Warn, "source.thaw", fmt.Sprintf("this machine's writes go on now (paused for %s): the connection to the new VM did not come back within %s. Every disk was stored before; the pause is NOT kept until this machine is off the network, and what is written here from now on is not on the new VM if the cutover goes on",
+		lt.Event(trace.Warn, "source.thaw", fmt.Sprintf("this machine's writes go on now (paused for %s): the connection to the new VM did not come back within %s. Every disk was stored before; the pause is not kept until this machine is off the network, and what is written here from now on is not on the new VM if the cutover goes on",
 			paused, pausedReconnect), trace.F{"paused_s": int(paused.Seconds()), "why": "connection lost while paused", "error": errText(lastErr)})
 		p.release()
 		p.gone()
 		return nil
 	}
 	err := fmt.Errorf("%s (%s) and did not come back within %s: the writes were let go on after %s and this final copy ends, nothing is adapted. A new final copy pauses them again: %v",
-		pausedLostText, since.Format("15:04:05"), pausedReconnect, paused, lastErr)
+		pausedLostText, since.UTC().Format("15:04:05 UTC"), pausedReconnect, paused, lastErr)
 	lt.Event(trace.Warn, "source.thaw", fmt.Sprintf("this machine's writes go on now (paused for %s): the connection to the new VM did not come back within %s, so this final copy ends", paused, pausedReconnect),
 		trace.F{"paused_s": int(paused.Seconds()), "why": "connection lost while paused", "error": errText(lastErr)})
 	p.release()

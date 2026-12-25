@@ -18,8 +18,8 @@ func TestCutoverNotes(t *testing.T) {
 	}{
 		{"", true, false, "runs", []string{"a source that runs keeps running"}},
 		{"keep", true, false, "runs", []string{"a source that runs keeps running"}},
-		{"keep", true, false, "image", []string{"started from the hcimig image, its own system off"}},
-		{"", true, true, "image", []string{"started from the hcimig image", "gets the source's MAC addresses"}},
+		{"keep", true, false, "image", []string{"started from the boot image, its own system off"}},
+		{"", true, true, "image", []string{"started from the boot image", "gets the source's MAC addresses"}},
 		{"disconnect", true, true, "image", []string{"gets the source's MAC addresses"}},
 		{"disconnect", true, true, "runs", nil},
 		{"shutdown", true, true, "runs", nil},
@@ -69,10 +69,10 @@ func TestNodeTable(t *testing.T) {
 // started although the address answers (lab r139, ops 9: the note said it
 // would not be).
 func TestCutoverNoteFollowsTheAddressCheck(t *testing.T) {
-	for mode, want := range map[string]string{"": "the new VM is NOT started", "hold": "the new VM is NOT started",
+	for mode, want := range map[string]string{"": "the new VM is not started", "hold": "the new VM is not started",
 		"warn": "the new VM is started all the same", "off": "does not look for the source's address"} {
 		got := cutoverNotes("web01", "keep", true, false, "runs", mode)
-		if len(got) != 1 || !strings.Contains(got[0], want) || mode == "warn" && strings.Contains(got[0], "NOT started") {
+		if len(got) != 1 || !strings.Contains(got[0], want) || mode == "warn" && strings.Contains(got[0], "is not started") {
 			t.Errorf("%q: %q", mode, got)
 		}
 	}

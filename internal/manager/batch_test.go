@@ -79,7 +79,7 @@ func TestBatchAddAndAct(t *testing.T) {
 		_, s := get(t, srv.URL+"/api/jobs/batch/"+b.ID, hdr)
 		json.Unmarshal([]byte(s), &b)
 	}
-	if b.State != "done" || b.Added != 18 || b.Refused != 2 || b.Progress != "18 of 20 added (0 already there, 2 refused)" {
+	if b.State != "done" || b.Added != 18 || b.Refused != 2 || b.Progress != "18 of 20 added (0 already there, 2 not added)" {
 		t.Fatalf("batch %+v", b)
 	}
 	for _, it := range b.Items {

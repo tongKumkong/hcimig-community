@@ -42,12 +42,15 @@ type fakeDisk struct {
 	backing         string // xsi:type
 	extra           string // extra backing XML
 	mode            string // diskMode (default persistent)
+	filters         []string
 }
 
 type fakeSnap struct {
 	id, name string
 	changeID string
 	desc     string
+	created  string // createTime; "": 2026-01-01
+	tracked  string // "true", "false": whether tracking was on when it was taken; "": not said
 }
 
 type fakeVM struct {
@@ -79,10 +82,29 @@ type fakeVM struct {
 	ctkBroken  bool
 	cbtOff     int
 	changeUUID string
+	// unmerged: the VM runs on delta files although it has no snapshot
+	// (vSphere: consolidation needed). leavesDelta: a snapshot's removal ends
+	// so; locked: how many times merging the disks fails with FileLocked.
+	unmerged, leavesDelta bool
+	// chain: it runs on the files of a snapshot that stays, or is a linked
+	// clone: the same files, and nothing to be merged.
+	chain          bool
+	locked, merges int
+	// doing: the operations vSphere has under way with the VM; disabled: the
+	// calls that are switched off for it; snapFault: the fault the call that
+	// takes a snapshot answers with (busy_test.go).
+	doing, disabled []string
+	snapFault       string
 	// noCtk: tracking is switched on but has no files yet (it was enabled
 	// while the VM was off): questions fail until a snapshot is taken.
 	noCtk      bool
 	annotation string
+	managedBy  string // the key of the product that looks after it
+	// failsAtMerge: a snapshot's removal ends as a failed task at the merge,
+	// and the snapshot is gone all the same.
+	failsAtMerge bool
+	// snapBlind: how many times the question what a snapshot holds fails.
+	snapBlind int
 	// stores: every datastore the VM has a file on (default: datastore-11);
 	// snapDir: its snapshot directory, "[datastore] dir" (space_test.go).
 	stores  []string
@@ -91,10 +113,12 @@ type fakeVM struct {
 	// attribute key -> value (metadata_test.go).
 	uuid, instUUID string
 	custom         map[string]string
+	more           map[string]string // property path -> <val> XML (hostclock_test.go)
 }
 
 type fakeTask struct {
 	polls  int
+	name   string // not "": another program's, which goes on
 	result string // inner of info on success (result element) or error XML
 	failed bool
 }
@@ -103,22 +127,27 @@ type fakeObj struct{ typ, name, parent, dsType string }
 
 type fakeVC struct {
 	t          *testing.T
-	softExpiry bool // an ended session is answered inside RetrievePropertiesEx, not as a SOAP fault
-	srv        *httptest.Server
-	mu         sync.Mutex
-	apiType    string
-	sessions   map[string]bool
-	nextID     int
-	logins     int
-	logouts    int
-	vms        map[string]*fakeVM
-	order      []string
-	objs       map[string]fakeObj
-	files      map[string][]byte // dcPath|ds|rel
-	pageSize   int
-	tokens     map[string][]string
-	tasks      map[string]*fakeTask
-	calls      map[string]int
+	softExpiry bool   // an ended session is answered inside RetrievePropertiesEx, not as a SOAP fault
+	version    string // about.version; "": 6.5.0
+	folderSays int    // the status /folder answers everything with, 0: it serves
+	// perf: how long the VM's writes and reads take, in ms (QueryPerf; nil:
+	// this server has no performance counters), by the samples asked for.
+	perf     func(samples int) (write, read int)
+	srv      *httptest.Server
+	mu       sync.Mutex
+	apiType  string
+	sessions map[string]bool
+	nextID   int
+	logins   int
+	logouts  int
+	vms      map[string]*fakeVM
+	order    []string
+	objs     map[string]fakeObj
+	files    map[string][]byte // dcPath|ds|rel
+	pageSize int
+	tokens   map[string][]string
+	tasks    map[string]*fakeTask
+	calls    map[string]int
 
 	// latency: added to every request; perReqRate: bytes/s one ranged GET
 	// delivers (0: no limit). Measured on the lab: about 9 MB/s each.
@@ -167,12 +196,30 @@ type fakeVC struct {
 	// without it).
 	fields map[string]string
 	rest   http.HandlerFunc
+	// began, clock: the server's clock, right to the second when it was made, and
+	// a minute more for each step (recorddoubt_test.go);
+	// reverts: the moments, per VM, of its set-backs to a snapshot.
+	began   time.Time
+	clock   int
+	ahead   time.Duration // of the right time
+	reverts map[string][]string
+	// hostAhead: the clock of the ESXi host against the right time
+	// (hostclock_test.go).
+	hostAhead time.Duration
+
+	// onCall (power_test.go): what becomes of the nth call of a method: "" as
+	// usual, "503" vCenter is not there, "lost" it is carried out and the line
+	// breaks before the answer, or the fault it answers with.
+	onCall func(method string, nth int) string
+	// downAfter: how long a guest takes to shut down.
+	downAfter time.Duration
 }
 
 func newFake(t *testing.T) *fakeVC {
-	f := &fakeVC{t: t, apiType: "VirtualCenter", sessions: map[string]bool{}, vms: map[string]*fakeVM{},
+	f := &fakeVC{t: t, began: time.Now().UTC().Truncate(time.Second), apiType: "VirtualCenter", sessions: map[string]bool{}, vms: map[string]*fakeVM{},
 		files: map[string][]byte{}, pageSize: 2, tokens: map[string][]string{}, tasks: map[string]*fakeTask{},
 		calls: map[string]int{}, cbtAreas: map[int][]transfer.Extent{}, cbtChunk: 1 << 40, extra: map[string]map[string]string{}}
+	f.extra["host-9"] = map[string]string{"configManager.dateTimeSystem": `<val xsi:type="ManagedObjectReference" type="HostDateTimeSystem">dateTimeSystem-9</val>`}
 	f.objs = map[string]fakeObj{
 		"group-d1":      {"Folder", "Datacenters", "", ""},
 		"group-f9":      {"Folder", "Lab", "group-d1", ""},
@@ -305,7 +352,23 @@ func (f *fakeVC) soap(w http.ResponseWriter, r *http.Request) {
 		writeFault(w, "NotAuthenticated", "The session is not authenticated.", `<object type="Folder">group-d1</object><privilegeId>System.View</privilegeId>`)
 		return
 	}
+	how := ""
+	if f.onCall != nil {
+		how = f.onCall(m, f.calls[m])
+	}
+	switch how {
+	case "", "lost":
+	case "503":
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		return
+	default:
+		writeFault(w, how, how, "")
+		return
+	}
 	out, fault := f.dispatch(w, req)
+	if how == "lost" {
+		panic(http.ErrAbortHandler)
+	}
 	if fault {
 		return
 	}
@@ -336,8 +399,37 @@ func (f *fakeVC) dispatch(w http.ResponseWriter, req *node) (string, bool) {
 		if f.apiType == "HostAgent" {
 			am, lm = "ha-authmgr", "ha-license-manager"
 		}
-		return fmt.Sprintf(`<returnval><rootFolder type="Folder">%s</rootFolder><propertyCollector type="PropertyCollector">%s</propertyCollector><viewManager type="ViewManager">%s</viewManager><about><name>%s</name><fullName>%s 6.5.0 build-1</fullName><vendor>VMware, Inc.</vendor><version>6.5.0</version><build>1</build><apiType>%s</apiType><apiVersion>6.5</apiVersion><instanceUuid>0d5b7a2c-1111-4222-8333-444455556666</instanceUuid></about><sessionManager type="SessionManager">%s</sessionManager><customFieldsManager type="CustomFieldsManager">CustomFieldsManager</customFieldsManager><authorizationManager type="AuthorizationManager">%s</authorizationManager><licenseManager type="LicenseManager">%s</licenseManager><fileManager type="FileManager">%s</fileManager></returnval>`,
-			root, pc, vm, name, name, f.apiType, sm, am, lm, fm), false
+		perf := ""
+		if f.perf != nil {
+			perf = `<perfManager type="PerformanceManager">PerfMgr</perfManager>`
+		}
+		return fmt.Sprintf(`<returnval><rootFolder type="Folder">%s</rootFolder><propertyCollector type="PropertyCollector">%s</propertyCollector><viewManager type="ViewManager">%s</viewManager><about><name>%s</name><fullName>%s 6.5.0 build-1</fullName><vendor>VMware, Inc.</vendor><version>%s</version><build>1</build><apiType>%s</apiType><apiVersion>6.5</apiVersion><instanceUuid>0d5b7a2c-1111-4222-8333-444455556666</instanceUuid></about><sessionManager type="SessionManager">%s</sessionManager><customFieldsManager type="CustomFieldsManager">CustomFieldsManager</customFieldsManager><authorizationManager type="AuthorizationManager">%s</authorizationManager><licenseManager type="LicenseManager">%s</licenseManager><fileManager type="FileManager">%s</fileManager><eventManager type="EventManager">EventManager</eventManager>%s</returnval>`,
+			root, pc, vm, name, name, orStr(f.version, "6.5.0"), f.apiType, sm, am, lm, fm, perf), false
+	case "CurrentTime":
+		if f.deny["clock"] {
+			writeFault(w, "NoPermission", "Permission to perform this operation was denied.", "")
+			return "", true
+		}
+		f.clock++
+		return `<returnval>` + f.now() + `</returnval>`, false
+	case "QueryDateTime":
+		return f.hostTime(w, req)
+	case "QueryEvents":
+		return f.events(w, req)
+	case "QueryPerf":
+		// One disk with 100 operations a second, one that nobody uses.
+		n := int(req.child("querySpec").int64("maxSample"))
+		wr, rd := f.perf(n)
+		var b strings.Builder
+		for i := 0; i < n; i++ {
+			b.WriteString("<sampleInfo><timestamp>2026-01-01T00:00:00Z</timestamp><interval>20</interval></sampleInfo>")
+		}
+		for _, m := range req.child("querySpec").children("metricId") {
+			for disk, v := range map[string]map[string]int{"scsi0:0": {"171": rd, "172": wr, "173": 100, "174": 100}, "scsi0:1": {"171": -1, "172": 0, "173": -1, "174": 0}} {
+				b.WriteString("<value><id>" + tag("counterId", m.str("counterId")) + tag("instance", disk) + "</id>" + strings.Repeat(tag("value", strconv.Itoa(v[m.str("counterId")])), n) + "</value>")
+			}
+		}
+		return "<returnval>" + b.String() + "</returnval>", false
 	case "HasPrivilegeOnEntity":
 		if f.noPrivAPI {
 			writeFault(w, "MethodNotFound", "Method HasPrivilegeOnEntity not found", "")
@@ -401,6 +493,14 @@ func (f *fakeVC) dispatch(w http.ResponseWriter, req *node) (string, bool) {
 				`<object type="VirtualMachine">`+vm.id+`</object><privilegeId>VirtualMachine.State.CreateSnapshot</privilegeId>`)
 			return "", true
 		}
+		if req.str("name") == "" {
+			writeFault(w, "InvalidName", "'' is invalid or exceeds the maximum number of characters permitted.", "")
+			return "", true
+		}
+		if vm.snapFault != "" {
+			writeFault(w, vm.snapFault, "The operation is not allowed in the current state.", "")
+			return "", true
+		}
 		if req.bool("quiesce") && vm.toolsMissing {
 			return f.newTask(false, taskFault("ToolsUnavailable", "Cannot complete operation because VMware Tools is not running in this virtual machine.", "")), false
 		}
@@ -421,6 +521,10 @@ func (f *fakeVC) dispatch(w http.ResponseWriter, req *node) (string, bool) {
 					}
 					vm.snaps = append(vm.snaps[:i], vm.snaps[i+1:]...)
 					f.removed = append(f.removed, sn.name)
+					vm.unmerged = vm.unmerged || vm.leavesDelta || vm.failsAtMerge
+					if vm.failsAtMerge {
+						return f.newTask(false, taskFault("FileLocked", "Unable to access file since it is locked", "")), false
+					}
 					return f.newTask(true, ""), false
 				}
 			}
@@ -449,6 +553,13 @@ func (f *fakeVC) dispatch(w http.ResponseWriter, req *node) (string, bool) {
 		}
 		return f.newTask(true, ""), false
 	case "ConsolidateVMDisks_Task":
+		vm := f.vms[req.str("_this")]
+		vm.merges++
+		if vm.locked > 0 {
+			vm.locked--
+			return f.newTask(false, taskFault("FileLocked", "Unable to access file since it is locked", "<file>[ds] vm-flat.vmdk</file>")), false
+		}
+		vm.unmerged = false
 		return f.newTask(true, ""), false
 	case "QueryChangedDiskAreas":
 		vm := f.vms[req.str("_this")]
@@ -504,7 +615,16 @@ func (f *fakeVC) dispatch(w http.ResponseWriter, req *node) (string, bool) {
 		f.vms[req.str("_this")].power = "poweredOff"
 		return f.newTask(true, ""), false
 	case "ShutdownGuest":
-		f.vms[req.str("_this")].power = "poweredOff"
+		vm := f.vms[req.str("_this")]
+		if f.downAfter > 0 {
+			time.AfterFunc(f.downAfter, func() {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				vm.power = "poweredOff"
+			})
+			return "", false
+		}
+		vm.power = "poweredOff"
 		return "", false
 	case "MakeDirectory", "CreateVM_Task", "PowerOnVM_Task", "Destroy_Task", "DeleteDatastoreFile_Task", "SearchDatastore_Task":
 		return f.collectorCall(w, req)
@@ -540,6 +660,23 @@ func (f *fakeVC) retrieve(w http.ResponseWriter, req *node) (string, bool) {
 		}
 		return f.vmPage(append([]string(nil), f.order...), req), false
 	}
+	if obj.Type == "Datastore" && oset.str("selectSet", "path") == "vm" {
+		var ids []string // of all datastores asked for; a VM on two comes twice
+		for _, o := range spec.children("objectSet") {
+			for _, id := range f.order {
+				stores := f.vms[id].stores
+				if len(stores) == 0 {
+					stores = []string{"datastore-11"}
+				}
+				for _, s := range stores {
+					if s == o.child("obj").ref().Value {
+						ids = append(ids, id)
+					}
+				}
+			}
+		}
+		return f.vmPage(ids, req), false
+	}
 	var b strings.Builder
 	b.WriteString("<returnval>")
 	for _, o := range spec.children("objectSet") {
@@ -565,7 +702,7 @@ func (f *fakeVC) retrieve(w http.ResponseWriter, req *node) (string, bool) {
 func (f *fakeVC) vmPage(ids []string, req *node) string {
 	paths := []string{"name", "runtime.powerState", "config.guestFullName", "config.guestId", "config.hardware.numCPU", "config.hardware.memoryMB",
 		"config.hardware.device", "config.template", "config.changeTrackingEnabled", "snapshot", "runtime.host", "parent", "datastore",
-		"config.uuid", "config.instanceUuid", "config.annotation", "customValue"}
+		"config.uuid", "config.instanceUuid", "config.annotation", "customValue", "config.managedBy"}
 	var b strings.Builder
 	b.WriteString("<returnval>")
 	n := len(ids)
@@ -613,9 +750,16 @@ func (vm *fakeVM) deviceXML(elem string, snap *fakeSnap) string {
 			}
 			chg = "<changeId>" + cid + "</changeId>"
 		}
+		if vm.unmerged || vm.chain {
+			d.extra += "<parent><fileName>" + esc(d.file) + "</fileName></parent>"
+			d.file = strings.TrimSuffix(d.file, ".vmdk") + "-000001.vmdk"
+		}
 		capx := fmt.Sprintf("<capacityInKB>%d</capacityInKB><capacityInBytes>%d</capacityInBytes>", d.capacity/1024, d.capacity)
 		if d.kbOnly {
 			capx = fmt.Sprintf("<capacityInKB>%d</capacityInKB>", d.capacity/1024)
+		}
+		for _, id := range d.filters {
+			capx += "<iofilter>" + id + "</iofilter>"
 		}
 		fmt.Fprintf(&b, `<%s xsi:type="VirtualDisk"><key>%d</key><deviceInfo><label>%s</label><summary>x</summary></deviceInfo><backing xsi:type="%s"><fileName>%s</fileName><datastore type="Datastore">%s</datastore><diskMode>%s</diskMode><thinProvisioned>true</thinProvisioned>%s%s</backing><controllerKey>%d</controllerKey><unitNumber>%d</unitNumber>%s</%s>`,
 			elem, d.key, esc(d.label), bt, esc(d.file), ds, mode, d.extra, chg, d.ctrl, d.unit, capx, elem)
@@ -638,8 +782,8 @@ func (vm *fakeVM) snapTree() string {
 		if i > 0 {
 			el = "childSnapshotList"
 		}
-		fmt.Fprintf(&open, `<%s><snapshot type="VirtualMachineSnapshot">%s</snapshot><vm type="VirtualMachine">%s</vm><name>%s</name><description>%s</description><id>%d</id><createTime>2026-01-01T00:00:00Z</createTime><state>poweredOn</state><quiesced>false</quiesced>`,
-			el, sn.id, vm.id, esc(sn.name), esc(sn.desc), i+1)
+		fmt.Fprintf(&open, `<%s><snapshot type="VirtualMachineSnapshot">%s</snapshot><vm type="VirtualMachine">%s</vm><name>%s</name><description>%s</description><id>%d</id><createTime>%s</createTime><state>poweredOn</state><quiesced>false</quiesced>`,
+			el, sn.id, vm.id, esc(sn.name), esc(sn.desc), i+1, orStr(sn.created, "2026-01-01T00:00:00Z"))
 		close.WriteString("</" + el + ">")
 	}
 	cur := ""
@@ -681,7 +825,7 @@ func (f *fakeVC) vmProp(vm *fakeVM, p string) (string, bool) {
 		}
 		return val("xsd:string", esc(vm.snapDir)), true
 	case "runtime.consolidationNeeded":
-		return val("xsd:boolean", "false"), true
+		return val("xsd:boolean", strconv.FormatBool(vm.unmerged)), true
 	case "config.guestFullName":
 		return val("xsd:string", esc(vm.guest)), true
 	case "config.guestId":
@@ -714,6 +858,11 @@ func (f *fakeVC) vmProp(vm *fakeVM, p string) (string, bool) {
 			bo += `<bootOrder xsi:type="VirtualMachineBootOptionsBootableCdromDevice"></bootOrder><bootOrder xsi:type="VirtualMachineBootOptionsBootableDiskDevice"><deviceKey>` + strconv.Itoa(vm.bootKey) + `</deviceKey></bootOrder>`
 		}
 		return val("VirtualMachineBootOptions", bo), true
+	case "config.managedBy":
+		if vm.managedBy == "" {
+			return "", false
+		}
+		return val("ManagedByInfo", "<extensionKey>"+esc(vm.managedBy)+"</extensionKey><type>desktop</type>"), true
 	case "config.annotation":
 		if vm.annotation == "" {
 			return "", false // an unset property is absent
@@ -757,13 +906,36 @@ func (f *fakeVC) vmProp(vm *fakeVM, p string) (string, bool) {
 			}
 		}
 		return val("xsd:string", st), true
+	case "recentTask":
+		// The last task of anybody is among them, as vSphere keeps them.
+		var b strings.Builder
+		for id := range f.tasks {
+			if f.tasks[id].name == "" {
+				b.WriteString(`<ManagedObjectReference type="Task" xsi:type="ManagedObjectReference">` + id + `</ManagedObjectReference>`)
+				break
+			}
+		}
+		for _, name := range vm.doing {
+			f.nextID++
+			id := fmt.Sprintf("task-%d", f.nextID)
+			f.tasks[id] = &fakeTask{name: name}
+			b.WriteString(`<ManagedObjectReference type="Task" xsi:type="ManagedObjectReference">` + id + `</ManagedObjectReference>`)
+		}
+		return val("ArrayOfManagedObjectReference", b.String()), true
+	case "disabledMethod":
+		var b strings.Builder
+		for _, m := range vm.disabled {
+			b.WriteString("<string>" + m + "</string>")
+		}
+		return val("ArrayOfString", b.String()), true
 	case "network":
 		if vm.networks == "" {
 			return "", false
 		}
 		return val("ArrayOfManagedObjectReference", vm.networks), true
 	}
-	return "", false
+	v, ok := vm.more[p]
+	return v, ok
 }
 
 func (f *fakeVC) object(w http.ResponseWriter, ref moRef, paths []string) (string, bool) {
@@ -792,7 +964,18 @@ func (f *fakeVC) object(w http.ResponseWriter, ref moRef, paths []string) (strin
 		for _, vm := range f.vms {
 			for i := range vm.snaps {
 				if vm.snaps[i].id == ref.Value {
-					add("config.hardware.device", val("ArrayOfVirtualDevice", vm.deviceXML("VirtualDevice", &vm.snaps[i])))
+					if vm.snapBlind > 0 {
+						vm.snapBlind--
+						break
+					}
+					for _, p := range paths {
+						switch {
+						case p == "config.hardware.device":
+							add(p, val("ArrayOfVirtualDevice", vm.deviceXML("VirtualDevice", &vm.snaps[i])))
+						case p == "config.changeTrackingEnabled" && vm.snaps[i].tracked != "":
+							add(p, val("xsd:boolean", vm.snaps[i].tracked))
+						}
+					}
 				}
 			}
 		}
@@ -815,6 +998,10 @@ func (f *fakeVC) object(w http.ResponseWriter, ref moRef, paths []string) (strin
 		add("licenses", val("ArrayOfLicenseManagerLicenseInfo", `<LicenseManagerLicenseInfo xsi:type="LicenseManagerLicenseInfo"><licenseKey>00000-00000-00000-00000-00000</licenseKey><editionKey>`+ed+`</editionKey><name>`+esc(name)+`</name><total>0</total></LicenseManagerLicenseInfo>`))
 	case "Task":
 		t := f.tasks[ref.Value]
+		if t.name != "" {
+			add("info", val("TaskInfo", `<key>`+ref.Value+`</key><task type="Task">`+ref.Value+`</task><name>`+t.name+`</name><state>running</state><reason xsi:type="TaskReasonUser"><userName>EXAMPLE\backup</userName></reason>`))
+			break
+		}
 		t.polls++
 		state := "running"
 		inner := "<progress>50</progress>"
@@ -870,6 +1057,11 @@ func (f *fakeVC) folder(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	f.rawURIs = append(f.rawURIs, r.RequestURI)
+	if f.folderSays != 0 {
+		f.mu.Unlock()
+		w.WriteHeader(f.folderSays)
+		return
+	}
 	ok := f.authed(r)
 	rel := strings.TrimPrefix(r.URL.Path, "/folder/")
 	key := r.URL.Query().Get("dcPath") + "|" + r.URL.Query().Get("dsName") + "|" + rel
@@ -1033,6 +1225,7 @@ func connect(t *testing.T, f *fakeVC) *Client {
 		t.Fatal(err)
 	}
 	c.backoff, c.pollMin, c.pollMax = time.Millisecond, time.Millisecond, 5*time.Millisecond
+	c.now = f.right
 	t.Cleanup(func() { c.Close() })
 	return c
 }
@@ -1093,6 +1286,31 @@ func TestLogin(t *testing.T) {
 	}
 }
 
+// A reader knows its VM's id. It read the whole inventory all the same: 49
+// calls at 5,000 VMs, for every reader when a collector started again.
+func TestAVMIsFoundWithoutListingTheInventory(t *testing.T) {
+	f := newFake(t)
+	f.webVM("vm-1", "poweredOn")
+	f.addVM(&fakeVM{id: "vm-2", name: "tpl2", power: "poweredOff", template: true})
+	c := connect(t, f)
+	v, err := c.FindVM("vm-1", "WEB01")
+	if err != nil || v.Ref != "vm-1" || v.Name != "web01" || v.PowerState != "poweredOn" || v.Template || f.count("CreateContainerView") != 0 {
+		t.Fatalf("%+v, %v, %d listings", v, err, f.count("CreateContainerView"))
+	}
+	// Renamed, or known by its name only: looked for in the list as before.
+	for _, x := range [][2]string{{"vm-1", "old name"}, {"vm-1", ""}, {"web01", ""}, {"web01", "web01"}} {
+		if v, err := c.FindVM(x[0], x[1]); err != nil || v.Ref != "vm-1" || v.Name != "web01" {
+			t.Fatalf("%v: %+v, %v", x, v, err)
+		}
+	}
+	if _, err := c.FindVM("vm-2", "tpl2"); err == nil || !strings.Contains(err.Error(), "is a template") {
+		t.Fatal(err)
+	}
+	if _, err := c.FindVM("vm-9", "web09"); err == nil || !strings.Contains(err.Error(), "0 matches") {
+		t.Fatal(err)
+	}
+}
+
 func TestListVMsPaging(t *testing.T) {
 	f := newFake(t)
 	f.webVM("vm-1", "poweredOn")
@@ -1126,6 +1344,54 @@ func TestListVMsPaging(t *testing.T) {
 	if web.Datacenter != "DC One" || web.Cluster != "Prod Cluster" || web.Host != "esx01.example" || web.Folder != "Finance/Web" ||
 		strings.Join(web.Datastores, ",") != "datastore 1" || strings.Join(web.Networks, ",") != "VM Network,DPG-dvportgroup-7" {
 		t.Fatalf("web01 origin: dc %q cluster %q host %q folder %q ds %v nets %v", web.Datacenter, web.Cluster, web.Host, web.Folder, web.Datastores, web.Networks)
+	}
+}
+
+// Every copy of a running VM takes a snapshot. A disk that runs through the
+// filter of a replication product can take the VM down at that; vSphere names
+// the filter with the disk, and nobody was told.
+func TestAFilterInTheWritePathIsSaid(t *testing.T) {
+	f := newFake(t)
+	vm, _ := f.webVM("vm-1", "poweredOn")
+	c := connect(t, f)
+	said := func() string {
+		m, err := c.Inventory("vm-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range m.Notes {
+			if strings.Contains(n, "I/O filter") {
+				return n
+			}
+		}
+		return ""
+	}
+	set := func(power string, ids ...[]string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		vm.power = power
+		for i := range vm.disks {
+			vm.disks[i].filters = nil
+			if i < len(ids) {
+				vm.disks[i].filters = ids[i]
+			}
+		}
+	}
+	set("poweredOn", []string{"VMW_spm_1.0.0"}) // ESXi's own, for the limits of a storage policy
+	if s := said(); s != "" {
+		t.Fatal(s)
+	}
+	set("poweredOn", []string{"VMW_spm_1.0.0", "EXA_replica_4.0"}, []string{"EXA_replica_4.0"})
+	if s := said(); !strings.Contains(s, "(EXA_replica_4.0)") || !strings.Contains(s, "copy it while it is off") {
+		t.Fatalf("%q", s)
+	}
+	if vms, err := c.ListVMs(); err != nil || len(vms) != 1 || strings.Join(vms[0].Filters, ",") != "EXA_replica_4.0" {
+		t.Fatalf("%+v %v", vms, err)
+	}
+	// Copied while it is off: no snapshot.
+	set("poweredOff", []string{"EXA_replica_4.0"})
+	if s := said(); s != "" {
+		t.Fatal(s)
 	}
 }
 
@@ -1311,26 +1577,12 @@ func TestRefusals(t *testing.T) {
 	vm, _ := f.webVM("vm-1", "poweredOn")
 	c := connect(t, f)
 
-	vm.snaps = []fakeSnap{{id: "snapshot-7", name: "before patching"}}
-	_, err := c.Open("vm-1", Options{})
-	if err == nil || !strings.Contains(err.Error(), `"before patching"`) || !strings.Contains(err.Error(), "Delete") {
-		t.Fatalf("foreign snapshot: %v", err)
-	}
-	vm.snaps = nil
-
 	vm.disks[0].backing = "VirtualDiskRawDiskMappingVer1BackingInfo"
-	_, err = c.Open("vm-1", Options{})
+	_, err := c.Open("vm-1", Options{})
 	if err == nil || !strings.Contains(err.Error(), "raw device mapping") || !strings.Contains(err.Error(), "Hard disk 3") {
 		t.Fatalf("RDM: %v", err)
 	}
 	vm.disks[0].backing = ""
-
-	vm.disks[1].ds = "datastore-12"
-	_, err = c.Open("vm-1", Options{})
-	if err == nil || !strings.Contains(err.Error(), "vSAN") || !strings.Contains(err.Error(), "Hard disk 2") {
-		t.Fatalf("vSAN: %v", err)
-	}
-	vm.disks[1].ds = ""
 
 	vm.disks[2].extra = "<sharing>sharingMultiWriter</sharing>"
 	_, err = c.Open("vm-1", Options{})

@@ -336,21 +336,22 @@ func TestLeftToWrite(t *testing.T) {
 	}
 }
 
-// The console's fingerprint does not change with every poll of an idle
-// node, but does when a node goes offline.
+// The console's fingerprint does not change with the polls of idle nodes,
+// whatever the clock says: with the minute of the last poll in it, sixty
+// idle machines changed it about once a second. It does change when a node
+// goes offline.
 func TestFingerprintIgnoresPolls(t *testing.T) {
-	m, js := gateRig(t, 1)
-	_ = js
+	m, _ := gateRig(t, 1)
 	m.mu.Lock()
 	n := m.Nodes["s-a"]
-	n.LastSeen = time.Now().Truncate(time.Minute).Add(5 * time.Second)
+	n.LastSeen = time.Now().Add(-70 * time.Second)
 	m.mu.Unlock()
 	a := m.stateSum()
 	m.mu.Lock()
-	n.LastSeen = n.LastSeen.Add(20 * time.Second)
+	n.LastSeen = time.Now() // 70 s later: another minute, however the clock stands
 	m.mu.Unlock()
 	if m.stateSum() != a {
-		t.Fatal("a poll within the minute changed the fingerprint")
+		t.Fatal("a poll of an idle node changed the fingerprint")
 	}
 	m.mu.Lock()
 	n.LastSeen = time.Now().Add(-time.Hour)

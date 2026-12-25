@@ -118,10 +118,10 @@ func TestHeldCutoverSourceStartedOutside(t *testing.T) {
 	stop := fakeLookReader(m, src, answer)
 	c.clear(j, rcv)
 	c.waitFor("the record of the source started outside", func() bool {
-		return j.SrcStarted != nil && strings.Contains(strings.Join(j.Log, "\n"), "domain controller, was started again outside hcimig")
+		return j.SrcStarted != nil && strings.Contains(strings.Join(j.Log, "\n"), "domain controller, was started again, not by hcimig")
 	})
 	l := c.log(j)
-	if j.State != "failed" || len(c.calls) != 0 || strings.Contains(l, "the source is off:") || !strings.Contains(l, "THE SOURCE WAS STARTED OUTSIDE HCIMIG") || told(src, "sync") != nil {
+	if j.State != "failed" || len(c.calls) != 0 || strings.Contains(l, "the source is off:") || !strings.Contains(l, "the source was started, not by hcimig") || told(src, "sync") != nil {
 		t.Fatalf("a domain controller started outside while held: state %q calls %v\n%s", j.State, c.calls, l)
 	}
 	if err := m.Action("ran-dc", "boot", ""); err == nil || !strings.Contains(err.Error(), "domain controller") || len(c.calls) != 0 {
@@ -138,7 +138,7 @@ func TestHeldCutoverSourceStartedOutside(t *testing.T) {
 	c.waitFor("the record of the source started outside", func() bool { return j.SrcStarted != nil })
 	l = c.log(j)
 	if j.State != "failed" || j.SourceHold == nil || len(c.calls) != 0 || told(src, "sync") != nil || told(src, "shutdown-source") != nil ||
-		!strings.Contains(l, "hcimig does not shut it down again by itself") || !strings.Contains(j.Detail, "THE SOURCE WAS STARTED OUTSIDE HCIMIG") || j.SrcOffFirst {
+		!strings.Contains(l, "hcimig does not shut it down again: ") || !strings.Contains(j.Detail, "the source was started, not by hcimig") || j.SrcOffFirst {
 		t.Fatalf("another machine started outside while held: state %q calls %v queue %+v detail %q\n%s", j.State, c.calls, src.queue, j.Detail, l)
 	}
 	// Anyway while it runs: refused, never beside it.
@@ -154,7 +154,7 @@ func TestHeldCutoverSourceStartedOutside(t *testing.T) {
 	if err := m.Action("ran", "boot", ""); err == nil || !strings.Contains(err.Error(), "cannot see that it is off now") || len(c.calls) != 0 {
 		t.Fatalf("anyway with a silent reader after the source ran: %v %v", err, c.calls)
 	}
-	if l := c.log(j); strings.Contains(l, "a person let the cutover go on") || !strings.Contains(l, "the new VM is NOT started") {
+	if l := c.log(j); strings.Contains(l, "a person let the cutover go on") || !strings.Contains(l, "the new VM is not started") {
 		t.Fatalf("a refused start is also written as let go on:\n%s", l)
 	}
 	// Shut down by the person: anyway starts it, and the record says what
@@ -166,8 +166,8 @@ func TestHeldCutoverSourceStartedOutside(t *testing.T) {
 		t.Fatal(err)
 	}
 	l = c.log(j)
-	if j.State != "done" || strings.Join(c.calls, ";") != "switch;start" || told(src, "shutdown-source") != nil || !strings.Contains(l, "a person started the new VM from the final copy although the source was started again outside hcimig") ||
-		!strings.Contains(l, "it ran after the final copy, started outside hcimig") || j.OffBeforeFinal != "" || j.SrcStarted == nil || j.SrcStarted.Since == nil {
+	if j.State != "done" || strings.Join(c.calls, ";") != "switch;start" || told(src, "shutdown-source") != nil || !strings.Contains(l, "a person started the new VM from the final copy although the source was started again, not by hcimig") ||
+		!strings.Contains(l, "it ran after the final copy, not started by hcimig") || j.OffBeforeFinal != "" || j.SrcStarted == nil || j.SrcStarted.Since == nil {
 		t.Fatalf("anyway after the source is off again: %q %v\n%s", j.State, c.calls, l)
 	}
 }
@@ -230,7 +230,7 @@ func TestWatchSeesSourceStartedWhileHeld(t *testing.T) {
 	}
 	c.waitFor("the warning", func() bool { return j.SrcStarted != nil })
 	l := c.log(j)
-	if !strings.Contains(l, "THE SOURCE WAS STARTED OUTSIDE HCIMIG (since about") || !strings.HasPrefix(j.Detail, "THE SOURCE WAS STARTED OUTSIDE HCIMIG") || j.State != "failed" || len(c.calls) != 0 {
+	if !strings.Contains(l, "the source was started, not by hcimig (since about") || !strings.HasPrefix(j.Detail, "the source was started, not by hcimig") || j.State != "failed" || len(c.calls) != 0 {
 		t.Fatalf("watch: %q %q\n%s", j.State, j.Detail, l)
 	}
 	// Given up: it runs, nothing to start again.
@@ -286,5 +286,82 @@ func TestLookBeforeAStartLongAfterTheCopy(t *testing.T) {
 	j.srcLooked, on = nil, true
 	if !m.srcLookBeforeStart(j, p, false) || j.SourceHold == nil || j.SourceHold.Why != "ran" || j.State != "failed" {
 		t.Fatalf("on: held as ran: %+v %q", j.SourceHold, j.State)
+	}
+}
+
+// The source was shut down, or taken off the network, before a final copy that
+// took long, and somebody put it back to work while that copy ran. Its reader had
+// seen it off when the copy began. It is asked once more before the new VM starts:
+// not beside a source at work. A platform that has no answer holds nothing back.
+func TestASourceStartedWhileItsLongFinalCopyRuns(t *testing.T) {
+	for _, c := range []struct {
+		name, after string
+		look        SourceLook
+		state       string
+	}{
+		{"started", "shutdown", SourceLook{On: true, State: "poweredOn"}, "failed"},
+		{"on the network", "disconnect", SourceLook{On: true, State: "poweredOn", Cards: true, CardsOn: []string{"Network adapter 1"}}, "failed"},
+		{"still off", "shutdown", SourceLook{State: "poweredOff"}, "done"},
+		{"no answer", "shutdown", SourceLook{Err: "connection refused"}, "done"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a := newAgain(t, "vmware")
+			a.with(func(*Manager) { a.j.setAfter(c.after) })
+			defer fakeLookReader(a.m, a.src, func() *SourceLook { l := c.look; return &l })()
+			a.do("cutover", "")
+			off := Report{SourceOff: true}
+			if c.after == "disconnect" {
+				off = Report{SourceNetOff: &NetOff{Cards: []NetCard{{ID: "4000"}}}}
+			}
+			a.says(off)
+			a.with(func(*Manager) {
+				p := &a.j.Passes[len(a.j.Passes)-1]
+				p.Start = p.Start.Add(-40 * time.Minute)
+			})
+			off.Done, off.Result, off.SourceDone = true, goodFinal(), map[bool]string{true: "off", false: "net-off"}[off.SourceOff]
+			a.says(off)
+			st, d := a.state()
+			if started := len(a.drv.did("start")); st != c.state || started != map[bool]int{true: 1}[st == "done"] {
+				t.Fatalf("%s %q; started %d times", st, d, started)
+			}
+			if st == "failed" && (a.j.SourceHold == nil || a.j.SourceHold.Why != "ran") {
+				t.Fatalf("nobody was told why: %q", d)
+			}
+		})
+	}
+}
+
+// A source that ran after the final copy: what a person is told to do then is
+// something the manager takes. The new VM was switched to its own disk by the
+// cutover that waits, so a new final copy cannot be ordered before that cutover is
+// given up: an order to cut over again says so.
+func TestTheWayToANewFinalCopyIsSaid(t *testing.T) {
+	a := newAgain(t, "vmware")
+	defer fakeLookReader(a.m, a.src, func() *SourceLook { return &SourceLook{On: true, State: "poweredOn"} })()
+	a.do("cutover", "")
+	a.says(Report{SourceOff: true})
+	a.with(func(*Manager) {
+		p := &a.j.Passes[len(a.j.Passes)-1]
+		p.Start = p.Start.Add(-40 * time.Minute)
+	})
+	a.says(Report{SourceOff: true, Done: true, Result: goodFinal(), SourceDone: "off"})
+	if st, d := a.state(); st != "failed" || !strings.Contains(d, "Give this cutover up and cut over again") {
+		t.Fatalf("%s %q", st, d)
+	}
+	a.with(func(*Manager) { a.rcv.LastSeen = time.Now().Add(-time.Hour) }) // it is off, on its own disk
+	if err := a.m.Action("db", "cutover", ""); err == nil || !strings.Contains(err.Error(), "Give that cutover up first") {
+		t.Fatalf("cut over again: %v", err)
+	}
+	a.with(func(*Manager) {
+		if a.j.SourceHold == nil {
+			t.Fatal("the refused order ended the wait")
+		}
+	})
+	a.do("stop", "")
+	waitUntil(t, a.m, "the new VM's restart from the image", func() bool { return !a.j.GivenUpSwitched && a.j.busy == "" })
+	a.with(func(*Manager) { a.rcv.LastSeen = time.Now() })
+	a.do("cutover", "")
+	if st, d := a.state(); st != "cutover" && !(st == "syncing" && a.j.ThenCutover) { // (the copy that compares comes first)
+		t.Fatalf("%s %q", st, d)
 	}
 }

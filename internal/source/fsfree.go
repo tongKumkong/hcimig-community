@@ -18,7 +18,8 @@ package source
 //   - The bitmap and the data come from the same shadow copy, that is the
 //     same point in time: a cluster the bitmap calls free holds nothing
 //     that any file or file-system structure of that point in time uses.
-//     The live volume's bitmap is never used.
+//     The running volume's bitmap is asked only for a volume that is read
+//     without a shadow copy, with rules of its own (livefree.go).
 //   - The file system's own metadata ($MFT and its mirror, $LogFile,
 //     $Bitmap, $Boot, $Secure, $UsnJrnl, ...) occupies allocated clusters:
 //     it is read and copied like any data. (The page and hibernation files
@@ -28,10 +29,9 @@ package source
 //     it is read.
 //   - Only clusters inside the file system's cluster count can be free. The
 //     rest of the volume, the partition table, the EFI system partition,
-//     gaps between partitions, volumes that are not NTFS (ReFS, FAT) and a
-//     volume read live because its shadow copy failed are always read
-//     whole. Any error while the bitmap is read leaves the whole volume to
-//     be read, and the trail says why.
+//     gaps between partitions and volumes that are not NTFS (ReFS, FAT) are
+//     always read whole. Any error while the bitmap is read leaves the whole
+//     volume to be read, and the trail says why.
 //   - Within a 1 MiB block that is only partly free, the used clusters are
 //     read and sent exactly; the free bytes count as zeros on both sides
 //     (the source sets them to zero after reading), so they cannot make
@@ -60,7 +60,7 @@ import (
 )
 
 // volumeBitmap is a file system that can say which of its clusters are in
-// use (on Windows: an NTFS shadow copy device).
+// use (on Windows: an NTFS shadow copy device, or a running volume).
 type volumeBitmap interface {
 	// Geometry: bytes per cluster and the number of clusters.
 	Geometry() (clusterSize, clusters int64, err error)
@@ -187,6 +187,26 @@ func readVolumeFree(vb volumeBitmap, base, limit int64) (*volumeFree, error) {
 		vf.FreeBytes += x.Length
 	}
 	return vf, nil
+}
+
+func extentBytes(l []transfer.Extent) (n int64) {
+	for _, e := range l {
+		n += e.Length
+	}
+	return n
+}
+
+// wholeBlocks is what of areas of a disk are whole blocks of a copy. A block that
+// is free only in part is read as it is: it stays the same on both sides, and
+// can test the record of writes.
+func wholeBlocks(l []transfer.Extent, bs int64) (out []transfer.Extent) {
+	for _, e := range mergeExtents(l) {
+		from, end := (e.Offset+bs-1)/bs*bs, (e.Offset+e.Length)/bs*bs
+		if from < end {
+			out = append(out, transfer.Extent{Offset: from, Length: end - from})
+		}
+	}
+	return out
 }
 
 // errNotNTFS: free space is learned only from NTFS.

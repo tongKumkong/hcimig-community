@@ -12,7 +12,7 @@ import (
 // Failures to reach a platform, said in one plain sentence (the raw error
 // goes to the log at debug level).
 
-const noDNSText = "this manager cannot look up names (no DNS server is set, or it does not answer): set one in the manager's network settings (Settings > Network, PUT /api/manager/network, hcimig ctl network --dns, or key 2 on the manager's console screen), or use the address instead of the name"
+const noDNSText = "this manager cannot look up names (no DNS server is set, or it does not answer): set one in the manager's network settings (Settings > Network, PUT /api/manager/network, hcimig ctl network --dns, or key 2 on the manager's console screen), or use the IP address instead of the name"
 
 // reachText: the sentence for err, and whether there is one.
 func reachText(err error, rawURL string) (string, bool) {
@@ -27,7 +27,7 @@ func reachText(err error, rawURL string) (string, bool) {
 	if strings.Contains(e, "lookup ") {
 		switch {
 		case strings.Contains(e, "no such host"):
-			return "the DNS server of this manager does not know the name " + host + ": check the name, or use the address instead", true
+			return "the DNS server of this manager does not know the name " + host + ": check the name, or use the IP address instead", true
 		case strings.Contains(e, ":53"), strings.Contains(e, "connection refused"), strings.Contains(e, "i/o timeout"),
 			strings.Contains(e, "server misbehaving"), strings.Contains(e, "no DNS"), strings.Contains(e, "network is unreachable"):
 			return noDNSText, true
@@ -36,11 +36,11 @@ func reachText(err error, rawURL string) (string, bool) {
 	if strings.Contains(e, "EOF") || strings.Contains(e, "connection reset") {
 		// Port open, then closed at the start of the secure connection,
 		// also with the older TLS settings (internal/tlscompat).
-		txt := host + " closed the connection as soon as the secure (HTTPS) connection began, also when hcimig offered older TLS settings (RSA cipher suites, TLS 1.0/1.1)."
+		txt := host + " closed the connection as soon as HTTPS began, also with older TLS settings."
 		if net.ParseIP(host) != nil {
-			txt += " If it is behind a proxy it may only answer under its name: use the name (and make sure this manager can look names up), or give the name as server_name on the connection."
+			txt += " Behind a proxy it may answer only under its name: use the name instead of the IP address."
 		}
-		return txt + " Otherwise something between this manager and " + host + " stops HTTPS from it (a firewall or IPS rule): open https://" + host + " in a browser on the same network and compare", true
+		return txt + " A firewall or IPS on the way may stop HTTPS: open https://" + host + " in a browser on this manager's network and compare", true
 	}
 	return "", false
 }

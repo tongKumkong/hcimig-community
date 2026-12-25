@@ -35,12 +35,12 @@ package source
 //     session to load). It is the state Windows itself leaves the file in
 //     after it has resumed. A running source can never be resumed from its
 //     hibernation file anyway: it is running. The guest adaptation
-//     (bootimg/rootfs/usr/lib/hcimig/finalize.sh) mounts the volume with
-//     ntfs3 and, when that refuses, with ntfs-3g's remove_hiberfile, which
-//     removes a hibernation file only when it holds a hibernated system: a
-//     zeroed one is the "not hibernated" case for both, so nothing there
-//     changes. Windows writes the file anew when it hibernates or shuts
-//     down with fast startup.
+//     (bootimg/rootfs/usr/lib/hcimig/finalize.sh) does the same to the first
+//     page of a file that does hold a hibernated system (a source that was
+//     read while it was off); ntfs-3g, used when ntfs3 refuses the volume,
+//     deletes such a file (remove_hiberfile). A zeroed one is the "not
+//     hibernated" case for both. Windows writes the file anew when it
+//     hibernates or shuts down with fast startup.
 //
 // The extents come from the shadow copy itself: the same point in time as
 // the data and the allocation bitmap. A file that grew after the shadow

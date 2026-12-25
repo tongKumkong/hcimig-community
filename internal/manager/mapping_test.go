@@ -190,3 +190,20 @@ func TestMappingAPIAndJobs(t *testing.T) {
 		t.Fatalf("networks: %d %s", code, b)
 	}
 }
+
+// The log and the command line name a target in words, not as JSON.
+func TestTargetInWords(t *testing.T) {
+	for _, c := range []struct {
+		t    *Target
+		want string
+	}{
+		{nil, ""},
+		{&Target{Destination: "hci-a", Datastore: "ds1", Networks: map[string]string{"VLAN 20": "net-b", "VLAN 10": "net-a"}}, "hci-a, datastore ds1, network net-a for VLAN 10, network net-b for VLAN 20"},
+		{&Target{Destination: "scp-1", Pool: "p1", PoolName: "Pool A", Tenant: "t1", TenantName: "Sales", Cards: []CardTarget{{Network: "vpc:1", Label: "vpc-web", IP: "192.0.2.9"}, {Network: "vpc:2"}}},
+			"scp-1, resource pool Pool A, tenant Sales, network vpc-web with IP 192.0.2.9, network vpc:2"},
+	} {
+		if got := c.t.Words(); got != c.want {
+			t.Errorf("%+v: %q, want %q", c.t, got, c.want)
+		}
+	}
+}

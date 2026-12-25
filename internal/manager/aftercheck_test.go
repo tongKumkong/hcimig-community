@@ -2,8 +2,9 @@ package manager
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
+	"net"
+	"os"
 	"strings"
 	"sync"
 	"syscall"
@@ -35,7 +36,7 @@ func init() {
 		case "refused":
 			return fmt.Errorf("dial tcp: %w", syscall.ECONNREFUSED)
 		}
-		return errors.New("dial tcp: i/o timeout")
+		return &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
 	}
 }
 
@@ -174,10 +175,10 @@ func TestCheckRowsAtCutover(t *testing.T) {
 	if j.Check.State != checkPending || j.Check.Told != "" || j.Check.Closed {
 		t.Fatalf("after the start: %+v", j.Check)
 	}
-	rowIs(t, j, rowStarted, rowDone, "took hcimig's order to start")
-	rowIs(t, j, rowUp, rowUnknown, "nothing")
-	rowIs(t, j, rowAnswers, rowUnknown, "hcimig knows no address")
-	rowIs(t, j, rowCards, rowUnknown, "keeps its own network configuration")
+	rowIs(t, j, rowStarted, rowDone, "the platform took the order to start")
+	rowIs(t, j, rowUp, rowUnknown, "hcimig cannot tell for this machine whether its system is up")
+	rowIs(t, j, rowAnswers, rowUnknown, "hcimig knows no IP address of this machine")
+	rowIs(t, j, rowCards, rowUnknown, "keeps its own network settings")
 	if j.Check.row(rowDisks) != nil {
 		t.Fatal("one disk: there is nothing to say of data disks")
 	}
@@ -187,7 +188,7 @@ func TestCheckRowsAtCutover(t *testing.T) {
 
 	// Left off, as chosen: nothing can be checked, and nobody is told.
 	j = r.cut(t, "off", "", func(j *Job) { j.StartDest = false })
-	rowIs(t, j, rowStarted, rowUnknown, "did NOT start the new VM")
+	rowIs(t, j, rowStarted, rowUnknown, "did not start the new VM")
 	if j.Check.State != checkPending || !j.Check.Closed || m.checkOpen["off"] {
 		t.Fatalf("a VM left off: %+v open %v", j.Check, m.checkOpen)
 	}
@@ -207,6 +208,8 @@ func TestCheckRowsAtCutover(t *testing.T) {
 
 	// The fixed IP settings.
 	j = r.cut(t, "sched", "[finalize] RESULT network=scheduled (Ethernet0: 192.0.2.10/24 gw 192.0.2.1)", nil)
+	rowIs(t, j, rowCards, rowUnknown, "does not report what it set: look at its network cards")
+	j = r.cut(t, "schedrep", "[finalize] first start: the new system reports to the manager (https://192.0.2.5:8443) when the new VM can reach it\n[finalize] RESULT network=scheduled (Ethernet0: 192.0.2.10/24 gw 192.0.2.1)", func(j *Job) { j.ToolsKey = &ToolsKey{} })
 	rowIs(t, j, rowCards, rowDone, "Ethernet0: 192.0.2.10/24")
 	j = r.cut(t, "dhcp", "[finalize] RESULT network=dhcp (nothing to restore)", nil)
 	rowIs(t, j, rowCards, rowDone, "DHCP")
@@ -214,8 +217,8 @@ func TestCheckRowsAtCutover(t *testing.T) {
 	rowIs(t, j, rowCards, rowUnknown, "switched off for this machine")
 	// Not given back: a finding at once. Told once, recorded once.
 	j = r.cut(t, "nonet", "[finalize] RESULT network=not-restored (the card could not be told apart)", nil)
-	rowIs(t, j, rowCards, rowLook, "NOT given back (the card could not be told apart)")
-	if j.Check.State != checkLook || j.Check.Told != checkLook || !strings.Contains(j.Check.Why, "NOT given back") || logCount(j, "LOOK AT THE NEW VM") != 1 {
+	rowIs(t, j, rowCards, rowLook, "were not given back (the card could not be told apart)")
+	if j.Check.State != checkLook || j.Check.Told != checkLook || !strings.Contains(j.Check.Why, "were not given back") || logCount(j, "look at the new VM") != 1 {
 		t.Fatalf("settings not given back: %+v %v", j.Check, j.Log)
 	}
 	if j.State != "done" {
@@ -225,9 +228,9 @@ func TestCheckRowsAtCutover(t *testing.T) {
 	// Data disks.
 	two := func(j *Job) { j.Spec.DiskMB = []int64{1000, 2000, 3000} }
 	j = r.cut(t, "disks", `[finalize] disks: this Windows brings a disk it meets in a new place online by its new-disk policy, which is "offline for shared buses" here. For the first start the policy is "online", so that they come up`, two)
-	rowIs(t, j, rowDisks, rowDone, "2 data disk(s) online at the first start; nothing has looked")
+	rowIs(t, j, rowDisks, rowDone, "brings its 2 data disk(s) online at its first start. hcimig has not looked since")
 	j = r.cut(t, "linuxdisks", "", two)
-	rowIs(t, j, rowDisks, rowUnknown, "nothing has looked inside")
+	rowIs(t, j, rowDisks, rowUnknown, "hcimig has not looked inside the system")
 	if j.Check.State != checkPending {
 		t.Fatalf("rows nothing looked at do not make a finding: %+v", j.Check)
 	}
@@ -298,7 +301,7 @@ func TestCheckUpEvidence(t *testing.T) {
 	// when the system names no addresses; with them the missing one is named.
 	j = r.cut(t, "bad1", "[finalize] RESULT network=scheduled (Ethernet0: 192.0.2.21/24 gw 192.0.2.1; Ethernet1: 192.0.2.22/24)", nil)
 	m.toolsReportIn(j, &toolsReportIn{Event: "up", Env: map[string]string{"network": "not all set: 1 of 2 card(s) have their settings"}}, time.Now())
-	rowIs(t, j, rowCards, rowLook, "only the count is known here, not which card")
+	rowIs(t, j, rowCards, rowLook, "not every fixed IP setting is in place on the new VM")
 	if j.Check.State != checkLook || j.Check.Told != checkLook {
 		t.Fatalf("not all set: %+v", j.Check)
 	}
@@ -316,7 +319,7 @@ func TestCheckUpEvidence(t *testing.T) {
 	j = r.cut(t, "bad3", "[finalize] RESULT network=scheduled (Ethernet0: 192.0.2.23/24 gw 192.0.2.1)", nil)
 	m.toolsReportIn(j, &toolsReportIn{Event: "up", Env: map[string]string{"network": "not all set: 1 of 1 card(s) have their fixed addresses, 1 other setting(s) FAILED, see above",
 		"addrs": "00:50:56:00:00:01=192.0.2.23/255.255.255.0"}}, time.Now())
-	rowIs(t, j, rowCards, rowLook, "a setting given back besides them is not in place")
+	rowIs(t, j, rowCards, rowLook, "but another network setting is missing")
 	if j.Check.State != checkLook {
 		t.Fatalf("a setting besides the addresses FAILED: %+v", j.Check)
 	}
@@ -326,11 +329,11 @@ func TestCheckUpEvidence(t *testing.T) {
 	r.source("src-lin", "192.0.2.30", true, "Ubuntu 22.04")
 	j = r.cut(t, "lin", "", nil)
 	m.toolsReportIn(j, &toolsReportIn{Event: "start", Env: map[string]string{"system": "linux", "addrs": "52:54:00:00:00:01=192.0.2.30/24"}}, time.Now())
-	rowIs(t, j, rowCards, rowChecked, "every address the source had: 192.0.2.30")
+	rowIs(t, j, rowCards, rowChecked, "every IP address the source had: 192.0.2.30")
 	r.source("src-lin2", "192.0.2.31", true, "Ubuntu 22.04")
 	j = r.cut(t, "lin2", "", nil)
 	m.toolsReportIn(j, &toolsReportIn{Event: "start", Env: map[string]string{"system": "linux", "addrs": "52:54:00:00:00:01=192.0.2.99/24"}}, time.Now())
-	rowIs(t, j, rowCards, rowUnknown, "it does not have 192.0.2.31")
+	rowIs(t, j, rowCards, rowUnknown, "It does not have 192.0.2.31, which the source had")
 	if j.Check.State != checkOK {
 		t.Fatalf("an address that may have been DHCP is not a finding: %+v", j.Check)
 	}
@@ -382,7 +385,7 @@ func TestCheckAnswersDecisions(t *testing.T) {
 	// The manager reached it before the cutover and does not now: a finding.
 	j.Check.Looks = last
 	m.answerSaid(j, res("none", 0), last)
-	rowIs(t, j, rowAnswers, rowLook, "before the cutover the manager reached 192.0.2.40 (port 3389 accepted")
+	rowIs(t, j, rowAnswers, rowLook, "the new VM does not answer at 192.0.2.40, as the source did before the cutover")
 	if j.Check.State != checkLook || j.Check.Told != checkLook || j.State != "done" {
 		t.Fatalf("answered before, silent after: %+v", j.Check)
 	}
@@ -395,7 +398,7 @@ func TestCheckAnswersDecisions(t *testing.T) {
 	rowIs(t, j, rowAnswers, rowUnknown, "no answer yet")
 	j.Check.Looks = last
 	m.answerSaid(j, res("refused", 445), last)
-	rowIs(t, j, rowAnswers, rowLook, "what answered there before does not")
+	rowIs(t, j, rowAnswers, rowLook, "does not accept connections on port 3389, as the source did before the cutover. It is on the network")
 
 	// The manager got no answer before either: it cannot reach that
 	// network. Not known, never a finding.
@@ -403,12 +406,12 @@ func TestCheckAnswersDecisions(t *testing.T) {
 	j.AnswerBefore = &AnswerLook{Addr: "192.0.2.40", How: "none", At: time.Now().Add(-10 * time.Minute).UTC()}
 	j.Check.Looks = last
 	m.answerSaid(j, res("none", 0), last)
-	rowIs(t, j, rowAnswers, rowUnknown, "it got none before the cutover either")
+	rowIs(t, j, rowAnswers, rowUnknown, "and got none before the cutover either")
 	// No look before at all.
 	j = mk("nobefore", "shutdown")
 	j.Check.Looks = last
 	m.answerSaid(j, res("none", 0), last)
-	rowIs(t, j, rowAnswers, rowUnknown, "no look from before the cutover to compare with")
+	rowIs(t, j, rowAnswers, rowUnknown, "and did not look before the cutover")
 	if j.Check.State != checkPending || logCount(j, "LOOK AT") != 0 {
 		t.Fatalf("a manager that cannot reach the machine: %+v", j.Check)
 	}
@@ -419,6 +422,13 @@ func TestCheckAnswersDecisions(t *testing.T) {
 	rowIs(t, j, rowAnswers, rowUnknown, "would not say which of the two machines")
 	if j.Check.answerOpen() {
 		t.Fatal("no look is made at an address the source still has")
+	}
+	// ... also of a new VM that is started when the source's reader was ended
+	// long ago (readerrest.go).
+	ended := time.Now()
+	m.Nodes[j.SourceNode].Rest = &ended
+	if a, why := m.answerTarget(j); a != "" || !strings.Contains(why, "would not say which of the two machines") {
+		t.Fatalf("its reader has ended: %q %q", a, why)
 	}
 	// ... unless the new system reported another address of its own.
 	m.toolsReportIn(j, &toolsReportIn{Event: "start", Env: map[string]string{"addrs": "52:54:00:00:00:02=192.0.2.77/24"}}, time.Now())
@@ -487,6 +497,10 @@ func TestCheckAnswerLooksRun(t *testing.T) {
 		t.Fatal("no look before its time")
 	}
 	m.mu.Unlock()
+	m.offWG.Wait() // the looks at the source while it went off are not counted here
+	dialMu.Lock()
+	dialCount = 0
+	dialMu.Unlock()
 	for n := 1; n <= len(answerAt); n++ {
 		m.mu.Lock()
 		j.Check.Since = time.Now().Add(-answerAt[n-1] - time.Second)
@@ -498,7 +512,7 @@ func TestCheckAnswerLooksRun(t *testing.T) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	rowIs(t, j, rowAnswers, rowLook, "has not answered in 6 looks")
+	rowIs(t, j, rowAnswers, rowLook, "hcimig looked 6 times in")
 	dialMu.Lock()
 	n := dialCount
 	dialMu.Unlock()
@@ -577,6 +591,22 @@ func TestCheckPendingToldOnce(t *testing.T) {
 		t.Fatalf("a late word: %+v", j.Check)
 	}
 
+	// A Windows that has more cards and cores than Sangfor's rule allows for
+	// its memory: where to look when its screen is black.
+	for id, gb := range map[string]int64{"black": 24, "enough": 32} {
+		j = r.cut(t, id, "", func(j *Job) {
+			j.Spec.OS, j.Spec.CPUs, j.Spec.MemoryMB, j.Spec.NICs = "Windows Server 2019 Standard", 8, gb<<10, make([]dest.NICSpec, 4)
+		})
+		j.Check.Since = time.Now().Add(-checkTellFirst - time.Minute)
+		m.checkTick()
+		m.mu.Unlock()
+		wait(j)
+		m.mu.Lock()
+		if n := logCount(j, "If its screen stays black: Sangfor's rule for Windows is not more network cards times cores than GB of memory (4 x 8 is more than 24). Turn the VM off there"); n != map[string]int{"black": 1}[id] {
+			t.Errorf("%s: said %d time(s): %v", id, n, j.Log)
+		}
+	}
+
 	// The platform says the VM is off: that is a finding.
 	r.power = "stopped"
 	j = r.cut(t, "offvm", "", nil)
@@ -586,7 +616,7 @@ func TestCheckPendingToldOnce(t *testing.T) {
 	wait(j)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	rowIs(t, j, rowStarted, rowLook, "the platform says the new VM is NOT running")
+	rowIs(t, j, rowStarted, rowLook, "the new VM is off, 21 min after hcimig started it")
 	if j.Check.State != checkLook || j.Check.Told != checkLook || logCount(j, "That is not a failure by itself") != 0 {
 		t.Fatalf("a VM that is off: %+v", j.Check)
 	}
@@ -606,7 +636,7 @@ func TestCheckInListsAndSummary(t *testing.T) {
 	cx := m.rowContext()
 	rl, rp, ro := m.jobRow(look, cx), m.jobRow(pend, cx), m.jobRow(okj, cx)
 	m.mu.Unlock()
-	if rl.Status != "done" || rl.Group != "done" || rl.Turn != "you" || rl.Cause != "check-look" || rl.Check != checkLook || !strings.Contains(rl.Note, "NOT given back") {
+	if rl.Status != "done" || rl.Group != "done" || rl.Turn != "you" || rl.Cause != "check-look" || rl.Check != checkLook || !strings.Contains(rl.Note, "were not given back") {
 		t.Fatalf("the row of a machine that needs a look: %+v", rl)
 	}
 	if rp.Turn != "done" || rp.Cause != "" || rp.Check != checkPending || rp.dim("unchecked") != "yes" {
@@ -670,10 +700,10 @@ func TestWaveHoldOnALook(t *testing.T) {
 	}
 	bad := r.cut(t, "bad", "[finalize] RESULT network=not-restored (no card found)", inWave("w1"))
 	h := m.Waves["w1"].Hold
-	if h == nil || h.Job != "bad" || !strings.Contains(h.Why, "NOT given back") || logCount(bad, "wave w1 is held") != 1 {
+	if h == nil || h.Job != "bad" || !strings.Contains(h.Why, "were not given back") || logCount(bad, "the planned cutovers of wave w1 wait") != 1 {
 		t.Fatalf("the wave is not held: %+v %v", h, bad.Log)
 	}
-	if why := m.waveHeld(rest); !strings.Contains(why, "wave w1 is held: bad needs a look") {
+	if why := m.waveHeld(rest); !strings.Contains(why, "the planned cutovers of wave w1 wait: bad needs a look") {
 		t.Fatalf("a planned cutover of the wave: %q", why)
 	}
 	// A second machine with a finding does not replace the hold.
@@ -739,7 +769,7 @@ func TestPlannedCutoverWaitsForItsWave(t *testing.T) {
 	m.Jobs["next"] = next
 	r.cut(t, "bad", "[finalize] RESULT network=not-restored (no card found)", func(j *Job) { j.Wave = "w" })
 	m.cutoverPlanTick()
-	if next.State != "synced" || next.CutoverPlan == nil || !strings.Contains(next.PlanWait, "wave w is held: bad needs a look") || logCount(next, "the planned cutover waits: wave w is held") != 1 {
+	if next.State != "synced" || next.CutoverPlan == nil || !strings.Contains(next.PlanWait, "the planned cutovers of wave w wait: bad needs a look") || logCount(next, "the planned cutover waits: the planned cutovers of wave w wait") != 1 {
 		t.Fatalf("a planned cutover in a held wave: state %s wait %q %v", next.State, next.PlanWait, next.Log)
 	}
 	m.cutoverPlanTick()
@@ -775,7 +805,7 @@ func TestMemberUpUsesTheCheck(t *testing.T) {
 	j = r.cut(t, "b", "[finalize] RESULT network=not-restored (no card found)", nil)
 	j.Tools = "running" // even with tools that answer
 	mem = &GroupMember{Started: &now}
-	if up, why := m.memberUp(g, j, mem, now); up || !strings.Contains(why, "needs a look: its fixed IP settings were NOT given back") {
+	if up, why := m.memberUp(g, j, mem, now); up || !strings.Contains(why, "needs a look: its fixed IP settings were not given back") {
 		t.Fatalf("needs a look: %v %q", up, why)
 	}
 }

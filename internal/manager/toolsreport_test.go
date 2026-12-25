@@ -110,13 +110,13 @@ func TestToolsReportCarriesTheNetworkResult(t *testing.T) {
 		t.Fatalf("start: %d %s", code, b)
 	}
 	d, lg := look()
-	if !strings.Contains(d, netBadSaid+"Ethernet: 192.0.2.10/24") || strings.Contains(d, netScheduled) || !strings.Contains(lg, "LOOK AT THE FIXED IP SETTINGS") || !strings.Contains(lg, bad) {
+	if !strings.Contains(d, netBadSaid+"Ethernet: 192.0.2.10/24") || strings.Contains(d, netScheduled) || !strings.Contains(lg, "look at the fixed IP settings on the new VM") || !strings.Contains(lg, bad) {
 		t.Fatalf("a first start that says not all set:\n%s\n%s", d, lg)
 	}
 	// The same words again change nothing and are not said twice.
 	w.post(w.code1, with("try", bad))
-	if _, lg2 := look(); strings.Count(lg2, "LOOK AT THE FIXED IP SETTINGS") != 1 {
-		t.Fatalf("said %d times", strings.Count(lg2, "LOOK AT THE FIXED IP SETTINGS"))
+	if _, lg2 := look(); strings.Count(lg2, "look at the fixed IP settings on the new VM") != 1 {
+		t.Fatalf("said %d times", strings.Count(lg2, "look at the fixed IP settings on the new VM"))
 	}
 	good := "set: 2 of 2 card(s) have their fixed settings"
 	if code, b := w.post(w.code1, with("ok", good)); code != 200 {
@@ -160,7 +160,7 @@ func TestToolsReportHappyPath(t *testing.T) {
 		rp.AfterStart == nil || *rp.AfterStart < 80 || strings.Contains(rp.Text, "\x01") || !strings.Contains(rp.Text, "dracut: FAILED to build") {
 		t.Fatalf("report: %+v", rp)
 	}
-	if !strings.Contains(detail, "guest tools: the install FAILED in the new VM") {
+	if !strings.Contains(detail, "guest tools: their install failed in the new VM") {
 		t.Fatalf("detail: %q", detail)
 	}
 	// The API shows tools_report and never the code's hash.
@@ -341,7 +341,7 @@ func TestToolsNoReportHint(t *testing.T) {
 	long := time.Now().Add(-2 * toolsWait)
 	w.j1.ToolsSince, w.j1.ToolsLog = &long, m.toolsLogOf(w.j1)
 	m.toolsAnswer(w.j1, false, nil)
-	if !strings.Contains(w.j1.Detail, "no report received from the new VM") || !strings.Contains(w.j1.Detail, "/var/log/hcimig-vmtools.log") {
+	if !strings.Contains(w.j1.Detail, "no report from the new VM either") || !strings.Contains(w.j1.Detail, "/var/log/hcimig-vmtools.log") {
 		t.Fatalf("detail: %q", w.j1.Detail)
 	}
 	// Guest tools switched off: the code is still issued, because the new
@@ -365,14 +365,14 @@ func TestReportToolsInstalledByOwnReport(t *testing.T) {
 	j := &Job{ID: "j1", Name: "w", State: "done", Tools: "waiting", Passes: []Pass{{OK: true, Final: true, Start: time.Now(), Tools: true}}}
 	has := func() bool {
 		for _, l := range m.reportOf(j).todo(reportWords["en"]) {
-			if l == reportWords["en"]["do.tools"] {
+			if strings.Contains(l, "vmTools") {
 				return true
 			}
 		}
 		return false
 	}
 	if !has() {
-		t.Fatal("tools not reported by anyone: installing them should be left to do")
+		t.Fatal("tools not reported by anyone: a look at them should be left to do")
 	}
 	j.ToolsReport = &ToolsReport{At: time.Now(), Event: "failed"}
 	if !has() {

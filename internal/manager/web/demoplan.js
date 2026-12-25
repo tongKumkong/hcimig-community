@@ -22,7 +22,7 @@
   var STATES = ['add', 'update', 'same', 'not-planned', 'skip', 'ambiguous', 'unmatched', 'refused'];
   var RANK = { refused: 0, ambiguous: 1, unmatched: 2, add: 3, update: 4, 'not-planned': 5, same: 6, skip: 7 };
 
-  var W2012 = 'run for Windows Server 2012 R2 sent as a disk image file; the agent inside 2012 R2 and Server 2012 without R2 are not run';
+  var W2012 = 'run with Windows Server 2012 R2 from a disk image file; the agent inside it, and Server 2012 without R2, have not been run';
 
   function systemOf(guest) {
     var g = String(guest || '');
@@ -124,8 +124,8 @@
       var it = { key: r.key, name: r.name, state: '', wave: r.wave || undefined, group: r.group || undefined, order: r.order || undefined, verdict: r.verdict || undefined };
       var c = byName[r.name.toLowerCase()] || [];
       if (r.route === 'skip') { it.state = 'skip'; it.reason = FLAG_TEXT.template; }
-      else if (!c.length) { it.state = 'unmatched'; it.reason = 'no VM of this name (or UUID) in the connection\'s list: refresh the list if the VM is new, or it belongs to another connection'; }
-      else if (c.length > 1) { it.state = 'ambiguous'; it.reason = c.length + ' VMs have this name: ' + c.map(function (v) { return v.name + ' (' + v.ref + ')'; }).join('; ') + '. Give the VM\'s UUID (or its place) in the list'; }
+      else if (!c.length) { it.state = 'unmatched'; it.reason = 'no VM of this name (or UUID) in the connection\'s list: list them again if the VM is new, or choose the connection that has it'; }
+      else if (c.length > 1) { it.state = 'ambiguous'; it.reason = c.length + ' VMs have this name: ' + c.map(function (v) { return v.name + ' (' + v.ref + ')'; }).join(', ') + '. Give the VM\'s UUID, or its datacenter, cluster and folder, in the list'; }
       else {
         var v = c[0];
         it.by = r.ref === v.ref ? 'id+name' : 'name'; it.ref = v.ref;

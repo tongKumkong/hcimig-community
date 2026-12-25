@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -9,6 +10,7 @@ import (
 
 	"hcimig/internal/dest"
 	"hcimig/internal/inventory"
+	"hcimig/internal/trace"
 )
 
 // giveUpDriver is a destination hcimig operates that can restart a new VM
@@ -65,7 +67,7 @@ func (c *giveUpCase) held(id, after string, set func(j *Job)) (*Job, *Node, *Nod
 	m := c.m
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	src := &Node{ID: "src-" + id, Name: id, Kind: "agent", LastSeen: time.Now(), wake: make(chan struct{}, 1), VMRef: "vm-" + id,
+	src := &Node{ID: "src-" + id, Name: id, Kind: "agent", LastSeen: time.Now(), tookAt: takesOrders, wake: make(chan struct{}, 1), VMRef: "vm-" + id,
 		Machine: &inventory.Machine{Platform: "vmware"}}
 	// The new VM is off, switched to its own disk: it does not report.
 	rcv := &Node{ID: "rcv-" + id, Name: "vm-" + id, Kind: "receiver", JobID: id, LastSeen: time.Now().Add(-time.Hour), wake: make(chan struct{}, 1)}
@@ -110,13 +112,13 @@ func TestHookHeldGiveUpPutsTheSourceBack(t *testing.T) {
 		set         func(j *Job)
 		want        want
 	}{
-		{"shutdown", "shutdown", nil, want{"start-source", "The source's reader was told to start the source VM again", "the source was shut down for this cutover and STAYS OFF while the cutover waits"}},
-		{"disconnect", "disconnect", nil, want{"", "THE SOURCE IS STILL OFF THE NETWORK: hcimig has no record of which of its network cards were disconnected", "the source was taken off the network for this cutover and STAYS OFF THE NETWORK"}},
+		{"shutdown", "shutdown", nil, want{"start-source", "The source VM is started again through its platform", "the source was shut down for this cutover and stays off while the cutover waits"}},
+		{"disconnect", "disconnect", nil, want{"", stillOffNet + ": hcimig has no record of which of its network cards were disconnected", "the source was taken off the network for this cutover and stays off it"}},
 		{"net-first", "disconnect", func(j *Job) {
 			j.SrcNetOffFirst, j.SrcOffFinal, j.SrcNetCards = true, "net-off", []NetCard{{ID: "4000", Name: "Network adapter 1"}}
-		}, want{"reconnect-source", "The source's reader was told to connect again the 1 network card(s) it had disconnected", "STAYS OFF THE NETWORK while the cutover waits"}},
-		{"shut-first", "shutdown", func(j *Job) { j.SrcOffFirst, j.SrcOffFinal = true, "off" }, want{"start-source", "The source's reader was told to start the source VM again", "Its platform is asked about once a minute"}},
-		{"was-off", "shutdown", func(j *Job) { j.SrcWasOff, j.SrcOffFinal = true, "off" }, want{"", "was off before the cutover and was left off", "the source was off already before the final copy (hcimig did not shut it down, and does not start it): it stays off while the cutover waits"}},
+		}, want{"reconnect-source", "The source's network cards that were disconnected (1) are connected again through its platform", "stays off it while the cutover waits"}},
+		{"shut-first", "shutdown", func(j *Job) { j.SrcOffFirst, j.SrcOffFinal = true, "off" }, want{"start-source", "The source VM is started again through its platform", "hcimig asks its platform about once a minute"}},
+		{"was-off", "shutdown", func(j *Job) { j.SrcWasOff, j.SrcOffFinal = true, "off" }, want{"", "was off before the cutover and was left off", "the source was off before the final copy already: hcimig leaves it off"}},
 	}
 	for _, k := range cases {
 		j, src, _ := c.held(k.name, k.after, k.set)
@@ -181,7 +183,7 @@ func TestAddressHeldGiveUpUnchanged(t *testing.T) {
 	}
 	sw := j.GivenUpSwitched
 	m.mu.Unlock()
-	if n != 1 || !strings.Contains(d, "the source, which was shut down before the final copy, is asked to start again") || sw || c.reimaged() != 0 {
+	if n != 1 || !strings.Contains(d, "The source, which was shut down before the final copy, is started again") || sw || c.reimaged() != 0 {
 		t.Fatalf("address hold given up: started %d, switched %v, reimaged %d: %q", n, sw, c.reimaged(), d)
 	}
 }
@@ -203,7 +205,7 @@ func TestHookHeldGiveUpRestartsTheNewVMFromTheImage(t *testing.T) {
 	m.mu.Lock()
 	d, sw := j.Detail, j.GivenUpSwitched
 	m.mu.Unlock()
-	if c.reimaged() != 1 || sw || !strings.Contains(d, "it is restarted from the hcimig image") || !strings.Contains(d, "Nothing was done to the source") {
+	if c.reimaged() != 1 || sw || !strings.Contains(d, "The new VM is started from the boot image again") || !strings.Contains(d, "Nothing was done to the source") {
 		t.Fatalf("given up: reimaged %d, still switched %v: %q", c.reimaged(), sw, d)
 	}
 
@@ -253,7 +255,7 @@ func TestHookHeldGroupGiveUpPutsTheSourceBack(t *testing.T) {
 	m.srcBackOnTick()
 	d, started := j.Detail, told(src, "start-source") != nil
 	m.mu.Unlock()
-	if !started || strings.Contains(d, "Nothing was done to the source") || !strings.Contains(d, "it is restarted from the hcimig image") {
+	if !started || strings.Contains(d, "Nothing was done to the source") || !strings.Contains(d, "The new VM is started from the boot image again") {
 		t.Fatalf("group give-up: started %v: %q", started, d)
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -262,5 +264,81 @@ func TestHookHeldGroupGiveUpPutsTheSourceBack(t *testing.T) {
 	}
 	if c.reimaged() != 1 {
 		t.Fatalf("the new VM was not restarted from the image: %d", c.reimaged())
+	}
+}
+
+// After the final copy the reader could not shut the source down, or could not take
+// every card off the network. The guest may go off yet, and the cards that came off
+// are off: the source is put back when the cutover is given up, or a copy ends it.
+func TestASourceThatWentOffHalfWayIsPutBack(t *testing.T) {
+	for _, k := range []struct{ name, after, cards, want, line string }{
+		{"shutdown", "shutdown", "", "start-source", "The source VM is started again through its platform"},
+		{"one-card", "disconnect", `[{"id": "vif1", "name": "02:00:00:00:00:01"}]`, "reconnect-source vif1", "network cards that were disconnected (1) are connected again"},
+		{"no-card", "disconnect", "null", "", "could not be taken off the network for this cutover: it works on"},
+	} {
+		for _, how := range []string{"stop", "sync"} {
+			t.Run(k.name+" "+how, func(t *testing.T) {
+				c := newGiveUpCase(t)
+				m := c.m
+				j, src, _ := c.held("db", k.after, nil)
+				m.mu.Lock()
+				f := trace.F{}
+				if k.cards != "" {
+					json.Unmarshal([]byte(`{"net_cards": `+k.cards+`}`), &f)
+				}
+				m.sourceOffEvent(j, &trace.Event{T: time.Now(), Step: "power.source-off", Role: "source", Ph: trace.PhFail, Pass: j.PassNo, F: f, Err: "no answer"})
+				j.HookHold, j.SourceHold, src.queue = nil, &SourceHold{At: time.Now(), Why: "failed", After: k.after, Again: true}, nil
+				if how == "stop" {
+					m.mu.Unlock()
+					c.stop("db")
+					m.mu.Lock()
+					if !strings.Contains(j.Detail, k.line) {
+						t.Errorf("the machine's line: %q", j.Detail)
+					}
+				} else {
+					m.heldOver(j) // a copy starts, and ends
+					j.State = "synced"
+				}
+				for i := 0; i < 2; i++ {
+					m.srcBackOnTick()
+				}
+				got := ""
+				for _, o := range src.queue {
+					if got += o.Cmd; len(o.Cards) > 0 {
+						got += " " + o.Cards[0].ID
+					}
+				}
+				m.mu.Unlock()
+				if got != k.want {
+					t.Errorf("orders to the reader: %q, want %q", got, k.want)
+				}
+			})
+		}
+	}
+}
+
+// The agent removed itself with the order to go off the network, and that
+// failed: its source works on, but for the services that were stopped for the
+// final copy, and nobody is there to start them. Whoever gives the cutover up is
+// told how.
+func TestGiveUpSaysWhichServicesStayStopped(t *testing.T) {
+	c := newGiveUpCase(t)
+	j, src, _ := c.held("db", "disconnect", nil)
+	c.m.mu.Lock()
+	src.VMRef, src.Machine.Platform, j.KeepAgent = "", "linux", false
+	src.Removal = &Removal{Job: "db", State: "removed"}
+	j.HookHold, j.SourceHold, j.CutSrc = nil, &SourceHold{At: time.Now(), Why: "failed", After: "disconnect"}, "net-off"
+	j.SrcServices, j.SrcSvcStopped = []string{"db"}, []string{"db.service"}
+	c.m.mu.Unlock()
+	c.stop("db")
+	waitUntil(t, c.m, "the new VM's restart from the image", func() bool { return j.busy == "" })
+	c.m.mu.Lock()
+	defer c.m.mu.Unlock()
+	src.LastSeen = time.Now().Add(-time.Hour)
+	for i := 0; i < 2; i++ {
+		c.m.srcServicesTick()
+	}
+	if !strings.Contains(j.Detail, "it works on") || strings.Count(j.Detail, "systemctl start db.service") != 1 || loggedIn(j, "as soon as the agent reports") {
+		t.Fatalf("the machine's line: %q, the record %q", j.Detail, j.Log)
 	}
 }

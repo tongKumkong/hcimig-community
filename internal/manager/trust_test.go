@@ -165,6 +165,26 @@ func TestChangeRecordTrust(t *testing.T) {
 	}
 	m.mu.Unlock()
 
+	// The compare finds only blocks of zeros that the record left out: said
+	// quietly, the cutover follows, and the record stays in use.
+	fresh(nil)
+	if err := m.Action("j1", "cutover", ""); err != nil {
+		t.Fatal(err)
+	}
+	one("compare that will find zeros")
+	done(&transfer.SendResult{Memo: tracked, Disks: []transfer.DiskStats{{Disk: 0, Size: 100 * gb, Audited: true, UnnamedZeros: 17, RecordAreas: 4}}})
+	if c := one("after a compare that found zeros"); !c.Final || c.Audit {
+		t.Fatalf("after a compare that found zeros: final %v, audit %v", c.Final, c.Audit)
+	}
+	if !strings.Contains(log(), "left out 17 block(s) that read as zeros on the source (17 on disk 0)") {
+		t.Fatalf("the log does not say what the compare found:\n%s", log())
+	}
+	m.mu.Lock()
+	if p := j.Passes[len(j.Passes)-2]; j.RecordWrong != nil || j.NoMemo || p.UnnamedZeros != 17 || p.RecordMissed != 0 {
+		t.Fatalf("after a compare that found zeros: wrong %v, no memo %v, %+v", j.RecordWrong, j.NoMemo, p)
+	}
+	m.mu.Unlock()
+
 	// 5. The compare catches the record wrong: no cutover, distrusted for
 	//    good, loud, counted per kind, in the bundle.
 	fresh(nil)
@@ -205,7 +225,7 @@ func TestChangeRecordTrust(t *testing.T) {
 	if open["hyperv"].Machines != 1 || open["hyperv"].Blocks != 3 || sc2.Missed != 3 {
 		t.Fatalf("not repaired yet: counts %+v, short_cutover %+v", open, sc2)
 	}
-	if l := log(); !strings.Contains(l, "missed 3 block(s)") || !strings.Contains(l, "short cutovers are off for this machine") || !strings.Contains(l, "the cutover was NOT started") {
+	if l := log(); !strings.Contains(l, "missed 3 block(s)") || !strings.Contains(l, "short cutovers are off for this machine") || !strings.Contains(l, "the cutover was not started: the copy before it found changes") {
 		t.Fatalf("the log does not say it loudly:\n%s", l)
 	}
 	tmp := t.TempDir()

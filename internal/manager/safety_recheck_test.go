@@ -157,7 +157,7 @@ func TestHeldWaveHoldsItsGroups(t *testing.T) {
 		past := time.Now().Add(-time.Minute)
 		g.Plan = &past
 		m.appGroupTick()
-		if g.Cut != nil || !strings.Contains(g.PlanWait, "wave night is held") {
+		if g.Cut != nil || !strings.Contains(g.PlanWait, "the planned cutovers of wave night wait") {
 			t.Fatalf("the group cut over although its wave is held: cut=%+v wait=%q", g.Cut, g.PlanWait)
 		}
 		// Released: it goes on.

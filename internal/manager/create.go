@@ -44,6 +44,9 @@ type createPace struct {
 	best    float64 // seconds of the fastest recent creation
 	good    int
 	running int
+	// silentUntil: the platform does not answer; when it is asked again
+	// (zero: it answers; askedvm.go).
+	silentUntil time.Time
 }
 
 // createKey: the platform the VM is created on (the HCI connection, or the
@@ -137,7 +140,7 @@ func (m *Manager) autoStartTick() {
 	for _, j := range line {
 		k := m.createKey(j)
 		cp := m.createPaceOf(k)
-		if now.Before(j.capHeldUntil) || cp.running >= cp.at(m.createCeil()) {
+		if now.Before(j.capHeldUntil) || now.Before(j.lookAgain) || now.Before(cp.silentUntil) || cp.running >= cp.at(m.createCeil()) {
 			if _, ok := waiting[k]; !ok {
 				order = append(order, k)
 			}
@@ -152,12 +155,22 @@ func (m *Manager) autoStartTick() {
 	for _, k := range order {
 		js := waiting[k]
 		cp := m.createPaceOf(k)
+		silent := !cp.silentUntil.IsZero()
 		for i, j := range js {
-			if j.QueuePos == i+1 && j.QueueLen == len(js) {
+			what := "the creation of new VMs on " + j.Destination
+			if silent {
+				what += ", which does not answer at the moment"
+			}
+			if j.QueuePos == i+1 && j.QueueLen == len(js) && j.QueueFor == what {
 				continue
 			}
-			j.QueueFor, j.QueuePos, j.QueueLen, j.queueKey = "the creation of new VMs on "+j.Destination, i+1, len(js), k
-			if now.After(j.capHeldUntil) {
+			j.QueueFor, j.QueuePos, j.QueueLen, j.queueKey = what, i+1, len(js), k
+			switch {
+			case strings.HasPrefix(j.Detail, silentWaits) && (silent || now.Before(j.lookAgain)):
+				// says it itself, with the platform's words
+			case silent:
+				j.Detail = fmt.Sprintf("waits for its new VM to be created: place %d of %d in the line for %s, which does not answer at the moment. Nothing has failed: it goes on by itself", i+1, len(js), j.Destination)
+			case now.After(j.capHeldUntil):
 				j.Detail = fmt.Sprintf("waits for its new VM to be created: place %d of %d in the line for %s, which takes %d creations at once", i+1, len(js), j.Destination, cp.at(m.createCeil()))
 			}
 			m.save()
@@ -196,10 +209,25 @@ func (m *Manager) autoProvision(id, key string) {
 		return
 	}
 	j.logStep(trace.Info, "job.auto-start", trace.PhStart, "Save and start: the new VM is created now, and the first copy starts when it reports in", nil)
-	if err := m.provision(j); err != nil {
+	err := m.provision(j)
+	if errors.Is(err, dest.ErrNoAnswer) && m.Jobs[id] == j && j.State == "new" {
+		counted = false
+		m.destSilent(j, cp, err)
+		m.save()
+		return
+	}
+	cp.silentUntil = time.Time{} // it answers
+	if err != nil {
 		if m.Jobs[id] != j {
 			counted = false
 			return // removed meanwhile
+		}
+		var late errNotShown
+		if errors.As(err, &late) {
+			counted = false
+			m.notShown(j, late)
+			m.save()
+			return
 		}
 		var room errNoRoom
 		if errors.As(err, &room) {

@@ -362,7 +362,7 @@ node id `smail010000`); the destination is `hci-a`.
     "record": {"mode": "trusted", "from": "default", "proven": true, "kind": "vmware"},
     "roles": []}
    ```
-   `can` false comes with `not_now`; a `role_hold` or `live_hold` with
+   `can` false comes with `not_now`; a `role_hold`, `live_hold` or `moment_hold` with
    `holds: true`, or an `unreadable` not accepted, refuses the cutover
    when it starts ([Why a cutover is refused](api-reference.md#why-a-cutover-is-refused)).
 
@@ -410,7 +410,7 @@ node id `smail010000`); the destination is `hci-a`.
    ```
    ```json
    {"id": "b7f3a9c01b", "key": "wave1-ops", "state": "running", "total": 3, "added": 0, "skipped": 1, "refused": 1, "cursor": 3,
-    "progress": "0 of 3 added (1 already there, 1 refused)", "items": […]}
+    "progress": "0 of 3 added (1 already there, 1 not added)", "items": […]}
    ```
    Status 202. The same request again answers 200 with this batch.
 
@@ -421,7 +421,7 @@ node id `smail010000`); the destination is `hci-a`.
    ```
    ```json
    {"id": "b7f3a9c01b", "state": "done", "changed_only": true, "cursor": 4, "added": 1, "skipped": 1, "refused": 1,
-    "progress": "1 of 3 added (1 already there, 1 refused)",
+    "progress": "1 of 3 added (1 already there, 1 not added)",
     "items": [{"ref": "vm-104", "name": "mail01", "state": "added", "job": "jmail01dddd", "node": "smail010000"}]}
    ```
 
@@ -452,7 +452,8 @@ The same with `hcimig ctl batch vc-a --refs vm-101,vm-404 --destination hci-a --
    {"action": "pause", "matched": 2,
     "done": [{"id": "jdb01bbbbb", "name": "db01_20261211-0900"}, {"id": "jweb01aaaa", "name": "web01_20261211-0900"}], "refused": []}
    ```
-   A pause stops a copy under way: there is no separate "stop" action for many machines.
+   A pause ends a copy under way, and `resume` lets it go on. The action `stop` ends it for good and takes
+   back what waits and would start by itself: a copy, a cutover that was ordered.
 
 3. Resume the paused ones:
 
@@ -489,7 +490,7 @@ For many machines, `settings` on [POST /api/machines/act](api-reference.md#post-
 of what changes; for one, [POST /api/jobs/{id}/settings](api-reference.md#post-apijobsidsettings) with the same object
 in `arg`. The keys: `limit_mbps`, `path`, `freeze`, `stop_services`, `shadow_set`,
 `start_destination`, `keep_agent`, `keep_mac`, `virtio`, `pause_hold`, `cpus`, `memory_mb`,
-`nutanix_pd`, `tpm`, `display`, `copy_priority`. A change holds from the next copy; none can change once the cutover has started.
+`nutanix_pd`, `tpm`, `display`, `copy_priority`, `net_shut`. A change holds from the next copy; none can change once the cutover has started.
 
 1. Many machines:
 
@@ -531,7 +532,7 @@ The same with `hcimig ctl act settings --ids jweb01aaaa --arg '{"limit_mbps":200
    ```
    ```json
    {"total": 3, "groups": {"done": 0, "moving": 1, "problem": 0, "ready": 1, "to-start": 1}, "turns": {"auto": 1, "done": 0, "you": 2},
-    "problems": [], "plans": {"missed": 0, "planned": 0, "waiting": 0}, "built_at": "2026-12-11T15:25:18Z", "took_ms": 0.092, …}
+    "problems": [], "plans": {"held": 0, "missed": 0, "planned": 0, "waiting": 0}, "built_at": "2026-12-11T15:25:18Z", "took_ms": 0.092, …}
    ```
 
 2. Keep the change stream open:
@@ -835,6 +836,7 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | GET | /api/summary | the Today counts: groups, turns, problems by cause, plans | any (scope) | [→](api-reference.md#get-apisummary) |
 | GET | /api/machines | one page of machines, filtered, sorted and counted | any (scope) | [→](api-reference.md#get-apimachines) |
 | GET | /api/machines?ref=1 | the same, with the source platform's ref of each VM | any (scope) | [→](api-reference.md#get-apimachinesref1) |
+| GET | /api/machines?slim=1 | the same for a list: rows without what it does not show | any (scope) | [→](api-reference.md#get-apimachinesslim1) |
 | GET | /api/options | the manager's settings, ceilings and floor | admin | [→](api-reference.md#get-apioptions) |
 | POST | /api/options | change settings, ceilings and floor | admin | [→](api-reference.md#post-apioptions) |
 | | **[Jobs](api-reference.md#jobs)** | | | |
@@ -850,7 +852,7 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | POST | /api/jobs/{id}/sync | start a copy now | operator (scope) | [→](api-reference.md#post-apijobsidsync) |
 | POST | /api/jobs/{id}/verify | a copy that compares every block | operator (scope) | [→](api-reference.md#post-apijobsidverify) |
 | POST | /api/jobs/{id}/start | make the new VM if needed, then copy | operator (scope) | [→](api-reference.md#post-apijobsidstart) |
-| POST | /api/jobs/{id}/stop | stop the running copy, or give up a held cutover | operator (scope) | [→](api-reference.md#post-apijobsidstop) |
+| POST | /api/jobs/{id}/stop | stop the running copy, take back what waits, or give up a held cutover | operator (scope) | [→](api-reference.md#post-apijobsidstop) |
 | POST | /api/jobs/{id}/stop-retry | cancel a pending automatic retry | operator (scope) | [→](api-reference.md#post-apijobsidstop-retry) |
 | POST | /api/jobs/{id}/pause | nothing starts by itself until resumed | operator (scope) | [→](api-reference.md#post-apijobsidpause) |
 | POST | /api/jobs/{id}/resume | end a pause | operator (scope) | [→](api-reference.md#post-apijobsidresume) |
@@ -858,6 +860,9 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | POST | /api/jobs/{id}/bind | use a booted VM as the new VM | operator (scope) | [→](api-reference.md#post-apijobsidbind) |
 | POST | /api/jobs/{id}/reimage | restart the new VM from the current boot image | operator (scope) | [→](api-reference.md#post-apijobsidreimage) |
 | POST | /api/jobs/{id}/remove-half-made | delete a VM a failed creation left | operator (scope) | [→](api-reference.md#post-apijobsidremove-half-made) |
+| POST | /api/jobs/{id}/tidy-source | try again to remove a snapshot a copy left on the source | operator (scope) | [→](api-reference.md#post-apijobsidtidy-source) |
+| POST | /api/jobs/{id}/accept-clock | a person's word to copy although the clock of the VM's host differs from hcimig's | operator (scope) | [→](api-reference.md#post-apijobsidaccept-clock) |
+| POST | /api/jobs/{id}/claim-take | the new VM came back with another address: take it | operator (scope) | [→](api-reference.md#post-apijobsidclaim-take) |
 | POST | /api/jobs/{id}/claim-keep | two claim the new VM: keep the first | operator (scope) | [→](api-reference.md#post-apijobsidclaim-keep) |
 | POST | /api/jobs/{id}/claim-recreate | two claim the new VM: make it again | operator (scope) | [→](api-reference.md#post-apijobsidclaim-recreate) |
 | POST | /api/jobs/{id}/takeover | remove a gone manager's snapshots of this machine | admin | [→](api-reference.md#post-apijobsidtakeover) |
@@ -867,7 +872,8 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | POST | /api/jobs/{id}/cutover-at | plan the cutover for a time, or drop the plan | operator (scope) | [→](api-reference.md#post-apijobsidcutover-at) |
 | POST | /api/jobs/{id}/accept-unreadable | cut over with zeros where the source could not be read | operator (scope) | [→](api-reference.md#post-apijobsidaccept-unreadable) |
 | POST | /api/jobs/{id}/accept-role | a person's word for a domain controller | operator (scope) | [→](api-reference.md#post-apijobsidaccept-role) |
-| POST | /api/jobs/{id}/accept-live | a person's word for volumes read without a shadow copy | operator (scope) | [→](api-reference.md#post-apijobsidaccept-live) |
+| POST | /api/jobs/{id}/accept-live | a person's word for a copy that may not be of one moment | operator (scope) | [→](api-reference.md#post-apijobsidaccept-live) |
+| POST | /api/jobs/{id}/accept-stay-behind | a person's word for disks that are not copied | operator (scope) | [→](api-reference.md#post-apijobsidaccept-stay-behind) |
 | POST | /api/jobs/{id}/boot | start the new VM of a cutover that stopped before the start | operator (scope) | [→](api-reference.md#post-apijobsidboot) |
 | POST | /api/jobs/{id}/source-off | tell the source again, then start the new VM | operator (scope) | [→](api-reference.md#post-apijobsidsource-off) |
 | POST | /api/jobs/{id}/start-vm | start the new VM of a finished migration | operator (scope) | [→](api-reference.md#post-apijobsidstart-vm) |

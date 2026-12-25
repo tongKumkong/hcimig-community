@@ -27,7 +27,7 @@ func signInSCP(t *testing.T, m *Manager, f *scptest.Fake) *Connection {
 }
 
 // The deploy button on an SCP connection: the ISO becomes a private image
-// of the admin project in the pool, the VM (2 cores, 4 GB, CD first) boots
+// of the admin project in the pool, the VM (4 cores, 4 GB, CD first) boots
 // from it on the admin project's classic network, it reports in, VMs are
 // read through it with the SCP keys, and removing it powers the VM off,
 // deletes it to SCP's recycle bin and deletes the image.
@@ -67,7 +67,7 @@ func TestSCPCollectorDeployAttachRemove(t *testing.T) {
 	if vm.ID == "" || col.VMRef != vm.ID || vm.Status != "running" || vm.CardNetwork != "classic:dvs-admin" {
 		t.Fatalf("VM %+v col %+v", vm, col)
 	}
-	if rec["cores"] != 2.0 || rec["memory_mb"] != 4096.0 || !strings.Contains(fmt.Sprint(rec["description"]), "hcimig collector") ||
+	if rec["cores"] != 4.0 || rec["memory_mb"] != 4096.0 || !strings.Contains(fmt.Sprint(rec["description"]), "hcimig collector") ||
 		!strings.Contains(fmt.Sprint(rec["cdroms"]), f.Images()[name]) || fmt.Sprint(rec["advance_param"].(map[string]interface{})["boot_order"]) != "cd" {
 		t.Fatalf("VM record %v", rec)
 	}

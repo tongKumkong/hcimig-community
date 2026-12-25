@@ -23,20 +23,40 @@ func TestSameWindowsMachineAgain(t *testing.T) {
 	if id != "guid=6f1e8b2a-1b2c-4d3e-9f40-112233445566" {
 		t.Fatalf("placeholder UUID: %q", id)
 	}
+	card := []inventory.NIC{{Name: "Ethernet0", MAC: srcMAC}}
 	old := &Node{ID: "oldw", Name: "sql1", Kind: "agent", LastSeen: time.Now().Add(-time.Hour), JobID: "jwin",
-		Machine: &inventory.Machine{Platform: "windows", MachineID: id}}
+		Machine: &inventory.Machine{Platform: "windows", MachineID: id, NICs: card}}
 	m.Nodes["oldw"] = old
 	m.Jobs["jwin"] = &Job{ID: "jwin", Name: "sql1", State: "failed", SourceNode: "oldw"}
-	r := &RegisterReq{Kind: "agent", Name: "sql1", Machine: &inventory.Machine{Platform: "windows", MachineID: id}}
+	r := &RegisterReq{Kind: "agent", Name: "sql1", Machine: &inventory.Machine{Platform: "windows", MachineID: id, NICs: card}}
 	if n := m.sameMachineAgain(r, &enrolScope{how: "code"}); n != old {
 		t.Fatalf("same Windows identity: %v", n)
 	}
+	m.machineAgain(old, r)
 	if !strings.Contains(strings.Join(m.Jobs["jwin"].Log, "\n"), "the id Windows gave itself at setup") {
 		t.Errorf("the record must say what the identity rests on:\n%s", strings.Join(m.Jobs["jwin"].Log, "\n"))
 	}
 	r.Machine.MachineID = "guid=00000000-1111-2222-3333-444444444444"
 	if n := m.sameMachineAgain(r, &enrolScope{how: "code"}); n != nil {
 		t.Fatal("another MachineGuid is another machine")
+	}
+}
+
+// A planned cutover that waited for a person's word until its hour was over:
+// the note that it did not start says what for, not only that it was late.
+func TestMissedPlanSaysWhatHeldIt(t *testing.T) {
+	m, j, src := winRig(t)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j.State = "synced"
+	j.ShadowLive = &ShadowLive{Volumes: []string{"D: (no shadow copy: no room)"}, At: time.Now()}
+	for _, ago := range []time.Duration{time.Minute, cutoverPlanGrace + time.Minute} {
+		at := time.Now().Add(-ago)
+		j.CutoverPlan, src.LastSeen = &at, time.Now()
+		m.cutoverPlanTick()
+	}
+	if j.State != "synced" || j.CutoverPlan != nil || j.PlanMissed == nil || !strings.Contains(j.PlanMissed.Why, "D: (no shadow copy: no room)") {
+		t.Fatalf("%s, planned %v, missed %+v", j.State, j.CutoverPlan, j.PlanMissed)
 	}
 }
 
@@ -119,12 +139,33 @@ func TestVolumesReadLive(t *testing.T) {
 		t.Errorf("not freed: %+v", j.ShadowLive)
 	}
 	m.mu.Unlock()
+	// A volume whose shadow copy does not last through a long copy is read
+	// from one in the final copy: it holds nothing. Another one beside it does.
+	drops := "D: (no shadow copy: Windows dropped its shadow copy during 2 copies)"
+	copyWith(false, &ShadowNote{Mode: "writers", Volumes: []string{"C:"}, Live: []string{drops}, Later: []string{"D:"}})
+	m.mu.Lock()
+	if j.ShadowLive != nil || m.cutoverHold(j) != "" || !strings.Contains(shadowWords(j.Shadow), "D:") {
+		t.Errorf("held on a volume the final copy reads from a shadow copy: %+v", j.ShadowLive)
+	}
+	m.mu.Unlock()
+	copyWith(false, &ShadowNote{Mode: "writers", Volumes: []string{"C:"}, Live: []string{drops, "E: (no room)"}, Later: []string{"D:"}})
+	m.mu.Lock()
+	if j.ShadowLive == nil || len(j.ShadowLive.Volumes) != 1 || !strings.HasPrefix(j.ShadowLive.Volumes[0], "E:") {
+		t.Errorf("held on: %+v", j.ShadowLive)
+	}
+	m.mu.Unlock()
+	copyWith(false, &ShadowNote{Mode: "writers", Volumes: []string{"C:"}, Live: []string{drops}, Later: []string{"D:"}})
+	m.mu.Lock()
+	if j.ShadowLive != nil {
+		t.Errorf("not freed: %+v", j.ShadowLive)
+	}
+	m.mu.Unlock()
 	// Only the final copy reads one live: the warning names it, the check
 	// after the cutover asks for a look, the report says it.
 	copyWith(true, &ShadowNote{Mode: "writers", Volumes: []string{"C:"}, Writers: []string{"Registry Writer"}, Live: []string{"F: (no shadow copy: no room)"}})
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !loggedIn(j, "the FINAL copy of this Windows machine read while Windows was running, without a shadow copy: F: (no shadow copy: no room)") {
+	if !loggedIn(j, "the final copy of this Windows machine was read while Windows was running, without a shadow copy: F: (no shadow copy: no room)") {
 		t.Fatalf("final warning: %v", j.Log)
 	}
 	if j.ShadowLive != nil {
@@ -180,6 +221,7 @@ func TestSystemNamedByItsCopiedDisks(t *testing.T) {
 	m.Dests["d"] = &Destination{Name: "d", Driver: "auto-test"}
 	n := mapNode(m, "src", "app-22", &Origin{Site: "local", Connection: "vc"})
 	n.Machine.OS, n.Secret = "Microsoft Windows Server 2016 or later (64-bit)", "reader-secret"
+	n.Machine.Notes = []string{"replication is on", inventory.NotNamed + ": its guest does not say it"}
 	m.mu.Unlock()
 	j, err := m.CreateJob(&Job{SourceNode: "src", Destination: "d"})
 	if err != nil {
@@ -203,17 +245,24 @@ func TestSystemNamedByItsCopiedDisks(t *testing.T) {
 	if r := m.reportOf(j); r.OS != "Windows Server 2022 Datacenter" {
 		t.Errorf("report: %q", r.OS)
 	}
+	if got := strings.Join(n.Machine.Notes, "|"); got != "replication is on" {
+		t.Errorf("a system with a name is still said to have none: %s", got)
+	}
 	secret := n.Secret
 	m.mu.Unlock()
 	// The reader looks at its VM again: the platform's words, a disk more.
 	fresh := *n.Machine
 	fresh.OS, fresh.PlatformOS = "Microsoft Windows Server 2016 or later (64-bit)", ""
+	fresh.Notes = []string{"replication is on", inventory.NotNamed + ": its guest does not say it"}
 	fresh.Disks = append(append([]inventory.Disk(nil), fresh.Disks...), inventory.Disk{Name: "sdb", Size: 1 << 30})
 	m.noteMachine("src", secret, &fresh)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if n.Machine.OS != "Windows Server 2022 Datacenter" || len(n.Machine.Disks) != 2 {
-		t.Fatalf("after the reader's look: %q, %d disks", n.Machine.OS, len(n.Machine.Disks))
+	if n.Machine.OS != "Windows Server 2022 Datacenter" || len(n.Machine.Disks) != 2 || len(n.Machine.Notes) != 1 {
+		t.Fatalf("after the reader's look: %q, %d disks, notes %v", n.Machine.OS, len(n.Machine.Disks), n.Machine.Notes)
+	}
+	if !loggedIn(j, "its disks are now") || loggedIn(j, "new: "+inventory.NotNamed) {
+		t.Errorf("the reader's look in the record: %v", j.Log)
 	}
 	// An agent in its machine says its own name: never replaced.
 	a := &Node{Machine: &inventory.Machine{Platform: "windows", OS: "Windows Server 2019 Standard"}, SeenOS: "Windows Server 2022"}
@@ -374,5 +423,70 @@ func TestOneVerdict(t *testing.T) {
 	defer m.mu.Unlock()
 	if j.Check.row(rowReport) != nil {
 		t.Error("the row stays")
+	}
+}
+
+// An agent run with --no-snapshot reads every volume live and says so (until
+// 2026-12-24 it said nothing): the cutover is held on it like on one volume
+// without a shadow copy, and freed by a person's word.
+func TestNoSnapshotAgentHoldsTheCutover(t *testing.T) {
+	m, j, src := winRig(t)
+	m.mu.Lock()
+	j.State = "synced"
+	if err := m.startPass(j, false); err != nil {
+		m.mu.Unlock()
+		t.Fatal(err)
+	}
+	m.mu.Unlock()
+	const why = " (no shadow copy: shadow copies are switched off for this agent (--no-snapshot))"
+	n := &ShadowNote{Mode: "volumes", Live: []string{"C:" + why, "D:" + why}}
+	if err := m.report(src.ID, src.Secret, &Report{Job: j.ID, Pass: j.PassNo, Done: true, Shadow: n}); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if h := m.cutoverHold(j); !strings.Contains(h, "--no-snapshot") || !strings.Contains(h, "C: (") || !strings.Contains(h, "D: (") {
+		t.Fatalf("not held: %q", h)
+	}
+	if l := liveLabels(j.ShadowLive.Volumes); l != "C:, D:" {
+		t.Errorf("labels: %q", l)
+	}
+	if w := shadowWords(j.Shadow); strings.Contains(w, "a shadow copy per volume") || !strings.HasPrefix(w, "read while Windows was running, without a shadow copy: C:") {
+		t.Errorf("words: %q", w)
+	}
+	j.State = "synced"
+	if err := m.acceptLive(j, "yes"); err != nil || m.cutoverHold(j) != "" {
+		t.Errorf("a person's word: %v, %q", err, m.cutoverHold(j))
+	}
+}
+
+// The final copy's order names the volumes the copy before had a shadow copy
+// of: without one now the agent reads nothing. A volume a person accepted as
+// it is, and an ordinary copy, need none.
+func TestTheFinalCopyNeedsTheShadowCopiesOfTheCopyBefore(t *testing.T) {
+	m, j, src := winRig(t)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	order := func(final bool, n *ShadowNote) []string {
+		j.Shadow, j.State = n, "synced"
+		if err := m.startPass(j, final); err != nil {
+			t.Fatal(err)
+		}
+		c := lastCmdLocked(src)
+		m.passDone(j, nil, "")
+		if c.Final != final {
+			t.Fatalf("%+v", c)
+		}
+		return c.NeedShadow
+	}
+	n := &ShadowNote{Mode: "writers", Volumes: []string{"C:", "D:"}, Apart: []string{"E:"}, Live: []string{"F: (its storage area)", "G: (no shadow copy)"}, Later: []string{"F:"}}
+	if got := order(true, n); strings.Join(got, " ") != "C: D: E: F:" {
+		t.Fatalf("%v", got)
+	}
+	if got := order(false, n); got != nil {
+		t.Fatalf("an ordinary copy: %v", got)
+	}
+	if got := order(true, nil); got != nil {
+		t.Fatalf("nothing known: %v", got)
 	}
 }

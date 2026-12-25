@@ -22,6 +22,30 @@ type Hardware struct {
 	// Vendor, Model: what the machine's firmware calls it (DMI).
 	Vendor string `json:"vendor,omitempty"`
 	Model  string `json:"model,omitempty"`
+	// CPULevel: the x86-64 level its processor has (cpuLevel): on a new VM,
+	// what the CPU model the platform gave it really offers.
+	CPULevel int `json:"cpu_level,omitempty"`
+}
+
+// cpuLevel is the x86-64 level of a processor by its flags in
+// /proc/cpuinfo: 1 every 64-bit one, 2 with SSE4.2 and POPCNT, 3 with AVX2
+// and BMI, 4 with AVX-512. 0: not a 64-bit x86 processor.
+func cpuLevel(flags string) int {
+	has := map[string]bool{}
+	for _, f := range strings.Fields(flags) {
+		has[f] = true
+	}
+	level := 0
+	for _, need := range []string{"lm sse2", "cx16 lahf_lm popcnt sse4_1 sse4_2 ssse3", "avx avx2 bmi1 bmi2 f16c fma abm movbe xsave",
+		"avx512f avx512bw avx512cd avx512dq avx512vl"} {
+		for _, f := range strings.Fields(need) {
+			if !has[f] {
+				return level
+			}
+		}
+		level++
+	}
+	return level
 }
 
 // Text is the machine in a few words: "Dell Inc. PowerEdge R740",
@@ -86,24 +110,37 @@ func ReadHardware(root string) *Hardware {
 		}
 		return s
 	}
-	h := &Hardware{Physical: !strings.Contains(flags, " hypervisor "), Vendor: dmi("sys_vendor"), Model: dmi("product_name")}
+	h := &Hardware{Physical: !strings.Contains(flags, " hypervisor "), Vendor: dmi("sys_vendor"), Model: dmi("product_name"), CPULevel: cpuLevel(flags)}
 	if t, _ := os.ReadFile(filepath.Join(root, "/sys/hypervisor/type")); strings.TrimSpace(string(t)) == "xen" {
 		h.Physical, h.Hypervisor = false, "Xen"
 		return h
 	}
-	low := strings.ToLower(h.Vendor + " " + h.Model)
+	if v := VirtualPlatform(h.Vendor + " " + h.Model); v != "" {
+		h.Physical, h.Hypervisor = false, v
+	}
+	return h
+}
+
+// VirtualPlatform: the platform whose VMs the firmware calls name (maker and
+// model); "" for a computer.
+func VirtualPlatform(name string) string {
+	low := strings.ToLower(name)
 	for _, k := range []struct{ in, name string }{
 		{"vmware", "VMware"}, {"microsoft corporation virtual machine", "Hyper-V"}, {"nutanix", "Nutanix AHV"},
 		{"sangfor", "Sangfor HCI"}, {"kvm", "KVM"}, {"qemu", "KVM"}, {"red hat", "KVM"}, {"ovirt", "KVM"}, {"openstack", "KVM"},
 		{"xen", "Xen"}, {"virtualbox", "VirtualBox"}, {"innotek", "VirtualBox"}, {"amazon ec2", "Amazon EC2"}, {"google", "Google Cloud"},
 	} {
 		if strings.Contains(low, k.in) {
-			h.Physical, h.Hypervisor = false, k.name
-			break
+			return k.name
 		}
 	}
-	return h
+	return ""
 }
+
+// ImageID begins Machine.MachineID of a source that is an image file: which file on which
+// computer, written when, with which disk in it. Readers before 2026-12-25 gave the
+// identity of the computer that sent the file.
+const ImageID = "img="
 
 // ReadMachineID reads Machine.MachineID from a Linux system under root: the
 // firmware's hardware UUID (/sys/class/dmi/id/product_uuid, readable by

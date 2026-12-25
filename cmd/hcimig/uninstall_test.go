@@ -376,8 +376,9 @@ func TestManagedAgentUninstallReportsToManager(t *testing.T) {
 
 	// A pass is running and does not end: refused, nothing removed.
 	st := &agentBusy{running: true}
+	c.leaving.Store(true) // (loop, when the order came)
 	res, exit := agentUninstall(c, st, f.files(), manager.Command{Cmd: "uninstall"}, nil, 300*time.Millisecond)
-	if exit || res.State != "refused" || !exists(f.program) || !exists(f.spool) || st.uninstalling {
+	if exit || res.State != "refused" || !exists(f.program) || !exists(f.spool) || st.uninstalling || c.leaving.Load() {
 		t.Fatalf("during a pass: exit=%v %+v", exit, res)
 	}
 	if n := nodeOf(); n == nil || n.Removal == nil || n.Removal.State != "refused" {

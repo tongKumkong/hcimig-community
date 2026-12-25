@@ -64,7 +64,7 @@ func (m *Manager) shortCutover(n *Node, j *Job) *ShortCutover {
 	s.Record, s.RecordFrom, s.Proven = t.Mode, t.From, t.Proven
 	if j == nil {
 		if t.Mode == RecordChecked && s.Short {
-			s.Why += ". " + checkedWords
+			s.Why += ". " + checkedWords(t)
 		}
 		return s
 	}
@@ -75,28 +75,30 @@ func (m *Manager) shortCutover(n *Node, j *Job) *ShortCutover {
 		if j.recordMissOpen() {
 			s.Missed = j.RecordWrong.Missed
 		}
-		s.Why = fmt.Sprintf("the change record of %s missed %d block(s) on %s: repaired; short cutovers are off for this machine, every copy compares the whole disks%s", orWord(s.How, t.Kind), j.RecordWrong.Missed, j.RecordWrong.At.Format("2006-01-02"), writersMissWords(j.RecordWrong))
+		s.Why = fmt.Sprintf("the change record of %s missed %d block(s) on %s: %s; short cutovers are off for this machine, every copy compares the whole disks%s", orWord(s.How, t.Kind), j.RecordWrong.Missed, j.RecordWrong.At.Format("2006-01-02"), missRepaired(!j.recordMissOpen()), writersMissWords(j.RecordWrong))
 		return s
 	case t.Mode == RecordOff:
 		s.Short = false
 		s.Why = "the source's record of what changed is switched off for this kind of source (Settings) or this machine: every copy compares the whole disks"
 		return s
 	case t.Mode == RecordChecked && s.Short:
-		s.Why += ". " + checkedWords
+		s.Why += ". " + checkedWords(t)
 	}
 	if f := forecast(j); f != nil {
 		s.Reads = f.Reads
 		switch {
 		case f.Reads == "all" && j.trackingDead():
 			s.Short = false
-			s.Why = trackingDeadWords(j) + ". " + trackingResetWords
+			s.Why = trackingDeadWords(j) + trackingResetWords(m.Nodes[j.SourceNode])
 		case f.Reads == "all" && j.RecordLost != nil:
-			// Not the source's tracking: the new VM lost its own record (the
+			// Not that the source has no tracking: a record was lost (the
 			// lab, 2026-12-11, said "VMware changed-block tracking was not
 			// available" after a reimage).
 			s.Why = recordLostWords(j) + ": the next copy compares the whole disks once while the source keeps running (a cutover started before that copy runs it first), and the cutovers after it are short again"
 		case f.Reads == "all" && m.attemptLeftNoRecord(j):
 			s.Why = attemptNoRecordWords + ": the next copy compares the whole disks once while the source keeps running (a cutover started before that copy runs it first), and the cutovers after it are short again"
+		case f.Reads == "all" && m.lastLeftNoRecord(j):
+			s.Why = lastNoRecordWords + ": the next copy compares the whole disks once while the source keeps running (a cutover started before that copy runs it first), and cutovers are short again when it leaves one"
 		case f.Reads == "all" && s.Short:
 			s.Short = false
 			s.Why = "the last copy left no record of what was written that the next one can use (" + s.How + " was not available to it; the copy's log says why): the final copy compares the whole disks. The next copy may restore it"
@@ -109,8 +111,15 @@ func (m *Manager) shortCutover(n *Node, j *Job) *ShortCutover {
 	return s
 }
 
-// checkedWords: why a record is checked (the trust rule's "checked").
-const checkedWords = "Not yet proven on real systems, so it is checked: each copy also compares a random sample outside what it reports, and before the cutover hcimig compares the whole disk while the machine keeps running"
+// checkedWords: why a record is checked (the trust rule's "checked"): it has
+// not been proven, or a person chose it.
+func checkedWords(t recordTrust) string {
+	why := "Not yet proven on real systems, so it is checked"
+	if t.Proven {
+		why = "It is checked, as chosen"
+	}
+	return why + ": each copy also compares a random sample outside what it reports, and before the cutover hcimig compares the whole disk while the machine keeps running"
+}
 
 // nutanixPDMode: the job's setting nutanix_pd (auto when it has none: also
 // a job set up before the setting existed; and for a source without a job).
@@ -212,19 +221,22 @@ func (m *Manager) forecastFor(j *Job) *CutoverForecast {
 	if s != nil {
 		f.Why, f.How = s.Why, s.How
 	}
+	if f.Seconds > 0 {
+		f.UpSeconds = m.upTookUsual(j.Destination).Seconds()
+	}
 	t := m.recordTrust(j)
 	f.Record, f.RecordProven = t.Mode, t.Proven
 	if need, dur := m.compareFirst(j); need {
 		f.CompareFirst, f.CompareSeconds = true, dur.Seconds()
 		shortAfter := f.Reads != "all"
-		if (j.RecordLost != nil || m.attemptLeftNoRecord(j)) && f.Reads == "all" && s != nil && s.Short {
+		if m.recordComesBack(j) && f.Reads == "all" && s != nil && s.Short {
 			// The new VM lost its record: the compare first, with the
 			// source running, leaves one, and the final copy after it
 			// reads only what the source's tracking names (the record says
 			// so: "the cutovers after it are short again"). Its time is a
 			// short copy's, not the last compare's (the lab, release 144:
 			// "the cutover itself then takes about" the compare + 60 s).
-			f.Seconds, f.OverTarget, shortAfter = lastShortSeconds(j), false, true
+			f.Seconds, f.OverTarget, shortAfter = finalSeconds(j, "written"), false, true
 			setOverhead(f)
 		}
 		then := "there is no estimate yet for the cutover itself"
@@ -238,10 +250,12 @@ func (m *Manager) forecastFor(j *Job) *CutoverForecast {
 		}
 		f.Why = fmt.Sprintf(m.notTrustedWhy(j)+": hcimig compares the whole disk first, about %s, %s; %s",
 			roundMin(dur), m.srcMeanwhile(j), then)
-		if j.CutoverPlan != nil {
-			if at, ok := m.compareStarts()[j.ID]; ok {
-				f.CompareAt = &at
-			}
+		if at, ok := m.compareStarts()[j.ID]; ok {
+			f.CompareAt = &at // its cutover, or its application group's, is planned
+		}
+	} else if need, _ := m.catchUpAhead(j); need {
+		if at, ok := m.compareStarts()[j.ID]; ok {
+			f.CopyAt = &at
 		}
 	}
 	return f

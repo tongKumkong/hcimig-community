@@ -64,6 +64,30 @@ type Msg struct {
 	// Stats.MissedAt) in disk_ack's Stats.MissedDiffs. A compare-everything
 	// copy asks it. An older receiver ignores the field and answers nothing.
 	Diffs bool `json:"diffs,omitempty"`
+	// Again (hello_ok): this receiver takes a disk a second time in a session,
+	// without saying once more what it holds, and data frames for parts of a
+	// block then; only a frame that is a whole block carries its hash.
+	// (disk_begin): it is such a time (settle.go).
+	Again bool `json:"again,omitempty"`
+	// Asked (hello_ok): this receiver gives the hashes of the blocks it is
+	// asked for only: those in Want (disk_begin), and then, as often as a
+	// message "hashes" asks for others, of those in its Want. Without a Want
+	// it is every block of the disk, the only answer there was before. Want
+	// names areas, whole blocks, at most sinceMost of them.
+	Asked bool      `json:"asked_hashes,omitempty"`
+	Want  *[]Extent `json:"want,omitempty"`
+	// Parts (hello_ok): this receiver takes frames that hold a part of a block,
+	// with the hash of that part, for any disk (parts.go); before, only for one
+	// that is sent again (Again).
+	Parts bool `json:"parts,omitempty"`
+	// Open (hello_ok): so many disks may be open at once in this session. 0, a
+	// receiver from before: one.
+	Open int `json:"open_disks,omitempty"`
+	// Rest (disk_end): this disk was the last one, and the moment that the
+	// copy shows is still to come (settle.go). What is left to read of new
+	// disks (blank.go) is read before the answer: read after that moment, it
+	// would add to what the source writes in vain.
+	Rest bool `json:"rest,omitempty"`
 
 	// finish / done
 	Final   bool              `json:"final,omitempty"`
@@ -71,8 +95,21 @@ type Msg struct {
 	OK      bool              `json:"ok,omitempty"`
 	Log     string            `json:"log,omitempty"`
 
-	// Seal (hello_ok, done): see PassMemo.
-	Seal string `json:"seal,omitempty"`
+	// Moment (finish, final; hello_ok with AlreadyFinal): which moment of the
+	// source the final copy shows. The receiver only keeps it, for a sender
+	// that comes for a lost answer.
+	Moment *Moment `json:"moment,omitempty"`
+
+	// Seal (hello_ok, done): see PassMemo. LastSeal (hello): the seal of the
+	// last good copy that the sender knows of (answerLost).
+	Seal     string `json:"seal,omitempty"`
+	LastSeal string `json:"last_seal,omitempty"`
+	// Outside (hello): the sender marks a block that it sends although its
+	// source's record of writes did not name it (proto.FlagOutside), when
+	// the receiver takes that (hello_ok). Good (hello_ok, without a Seal):
+	// what a copy that did not end left (since.go).
+	Outside bool      `json:"marks_outside,omitempty"`
+	Good    *GoodCopy `json:"good,omitempty"`
 }
 
 // LookOption: a finish of a pass that is not final carries this option set
@@ -124,11 +161,15 @@ type DiskStats struct {
 	// together with NotRead; 0 with NotRead > 0 means "nothing written".
 	Written int64 `json:"written,omitempty"`
 	// Named: the bytes the source platform named as written (the sum of its
-	// areas); Written counts the whole blocks that hold them, which were
-	// read. Two figures of one thing: said together, never one for the
-	// other (the lab, release 144: "45.4 MiB ... written" from the reader
-	// and "340.0 MiB were written" in the pass's line).
+	// areas); Written counts the blocks that hold them. Two figures of one
+	// thing: said together, never one for the other (the lab, release 144:
+	// "45.4 MiB ... written" from the reader and "340.0 MiB were written" in
+	// the pass's line).
 	Named int64 `json:"named,omitempty"`
+	// WrittenRead: the bytes read of the source for the blocks of Written,
+	// when of some only the written places were (parts.go). 0: they were read
+	// whole.
+	WrittenRead int64 `json:"written_read,omitempty"`
 	// Resumed: blocks an earlier attempt of this pass had read and
 	// delivered before its connection broke; not read again (Seen).
 	Resumed int64 `json:"resumed,omitempty"`
@@ -139,6 +180,12 @@ type DiskStats struct {
 	// not report them as written (or said nothing changed): the record is
 	// wrong. They were sent, so the copy is complete.
 	RecordMissed int64 `json:"record_missed,omitempty"`
+	// MissedZeros: those of RecordMissed that read as zeros on the source.
+	MissedZeros int64 `json:"missed_zeros,omitempty"`
+	// UnnamedZeros: blocks that differed outside the record, all of which read
+	// as zeros on a source whose record can leave such blocks out
+	// (ZerosHinter). Sent, and not called a fault of the record.
+	UnnamedZeros int64 `json:"unnamed_zeros,omitempty"`
 	// WrittenDuring: blocks of a running source that differed outside the
 	// old record but were written while this copy ran, as the record says
 	// when asked again after the disk was read (DuringTracker). Sent; not a
@@ -187,6 +234,10 @@ type DiskStats struct {
 	// either (ChangeProber), so the next pass will meet the same.
 	RecordUnanswered string `json:"record_unanswered,omitempty"`
 	RecordDead       string `json:"record_dead,omitempty"`
+	// RecordDoubt: the record answers and is not trusted (RecordJudge): the
+	// kind of the reason, whose words are in RecordDead. Alone: this pass did
+	// not need the record (the source was off and unchanged).
+	RecordDoubt string `json:"record_doubt,omitempty"`
 }
 
 // Progress is reported periodically by both ends.
@@ -199,8 +250,11 @@ type Progress struct {
 	WireBytes  int64  `json:"wire_bytes"`
 	TotalSize  int64  `json:"total_size"` // all disks
 	TotalDone  int64  `json:"total_done"` // bytes compared, all disks
-	Phase      string `json:"phase"`      // hashing | syncing | finalizing | done
+	Phase      string `json:"phase"`      // opening | hashing | syncing | finalizing | done
 	ReadErrors int64  `json:"read_errors"`
+	// Opening: in the phase "opening", which is only told once it takes long:
+	// what the opening of the source waits for.
+	Opening string `json:"opening,omitempty"`
 	// Where the sending side's time went on this disk so far, in
 	// milliseconds added up over its workers: reading the source, waiting
 	// for the destination to say what it already has, hashing and
@@ -208,6 +262,9 @@ type Progress struct {
 	// the network or the destination's disk is the slow side). The largest
 	// one is what limits the copy.
 	ReadMS int64 `json:"read_ms,omitempty"`
+	// TurnMS: waiting for the turn to read (ReadPace): the source's disk
+	// holds the copy back, or the programs that use it beside the copy.
+	TurnMS int64 `json:"turn_ms,omitempty"`
 	// ReadBytes: what was actually read from the source on this disk so
 	// far (areas that are skipped are compared without a read). With
 	// ReadMS it says how fast the source answers; the manager uses the two
@@ -227,16 +284,20 @@ type Progress struct {
 	Mode   string `json:"mode,omitempty"`
 	Secure string `json:"secure,omitempty"`
 	// Effort: the compression effort in use (1 light, 6 or 9 while sending
-	// is the slow part; 0 when blocks are not compressed).
+	// is the slow part; 0 when blocks are not compressed: chosen so, or
+	// because more gets through without).
 	Effort int `json:"effort,omitempty"`
 }
+
+// WorkMS: the time of all stages together.
+func (p Progress) WorkMS() int64 { return p.ReadMS + p.TurnMS + p.WaitMS + p.PackMS + p.SendMS }
 
 // Limit names the stage that took most of the sending side's time, or ""
 // when there is too little to judge: "read" (the source), "wait" (the
 // destination reading its own disk), "pack" (hashing and compressing: the
 // sending machine's CPU) or "send" (the network or the destination writing).
 func (p Progress) Limit() string {
-	total := p.ReadMS + p.WaitMS + p.PackMS + p.SendMS
+	total := p.WorkMS()
 	if total < 5000 {
 		return ""
 	}
@@ -244,7 +305,7 @@ func (p Progress) Limit() string {
 	for _, x := range []struct {
 		n string
 		v int64
-	}{{"read", p.ReadMS}, {"wait", p.WaitMS}, {"pack", p.PackMS}, {"send", p.SendMS}} {
+	}{{"read", p.ReadMS + p.TurnMS}, {"wait", p.WaitMS}, {"pack", p.PackMS}, {"send", p.SendMS}} {
 		if x.v > best {
 			best, name = x.v, x.n
 		}
@@ -299,10 +360,11 @@ type FullAllocHinter interface {
 //     zeros: when the destination holds anything else there, zeros are sent
 //     (one small frame), so the new VM's free space ends up clean and a later
 //     compare finds it equal (DiskStats.FSFree).
-//   - A block partly inside them is read whole, and the bytes inside the
-//     ranges are set to zero before it is hashed and sent. Its hash covers
-//     the used bytes and zeros in place of the free ones, so data that VSS
-//     does not keep stable in free clusters cannot make it look changed.
+//   - A block partly inside them is read whole (or its written places are,
+//     parts.go), and the bytes inside the ranges are set to zero before it is
+//     hashed and sent. Its hash covers the used bytes and zeros in place of
+//     the free ones, so data that VSS does not keep stable in free clusters
+//     cannot make it look changed.
 //   - A block that touches the ranges and differs from the destination is
 //     sent, but it is not taken as evidence against a record of what was
 //     written (a check block, RecordMissed): space freed since the last pass
@@ -412,10 +474,33 @@ type PlaceOwnerNamer interface {
 // back other data there without a write (zeros after a trim). So a block
 // that touches them and differs from the destination is sent, but it is
 // never evidence against the record (as for FreeSpaceHinter), and check
-// blocks are moved off them. LiveAreas returns sorted byte ranges of the
-// disk; nil means none.
+// blocks are moved off them. So it is with what a file system of a running
+// Linux has discarded (track/discard.go). LiveAreas returns sorted byte ranges
+// of the disk; nil means none.
 type LiveAreaHinter interface {
 	LiveAreas() []Extent
+}
+
+// FreeUnknownHinter is optionally implemented by a SourceDisk that reads some
+// ranges from a snapshot that does not keep free space, without knowing which
+// of their places are free (on Windows: a ReFS volume, or an NTFS volume whose
+// bitmap could not be read). Free places read as zeros there: a file deleted
+// since the last pass changes what is read at its places, and no write names
+// them. So a block there that differs from the destination and holds a piece
+// of zeros is sent, but it is no evidence against the record; one without any
+// is, as everywhere else. FreeUnknownAreas returns sorted byte ranges of the
+// disk; nil means none.
+type FreeUnknownHinter interface {
+	FreeUnknownAreas() []Extent
+}
+
+// ZerosHinter is optionally implemented by a ChangeTracker whose record was
+// seen to leave out blocks that read as zeros on the source and as something
+// else on the destination (Hyper-V). That one reads as zeros does not prove
+// that the record missed nothing else: the disk is compared whole. When all
+// that the record left out reads as zeros, it is not called wrong (judgeZeros).
+type ZerosHinter interface {
+	LeavesOutZeros() bool
 }
 
 // ClusterOwnerNamer is optionally implemented by a SourceDisk that can say
@@ -451,16 +536,49 @@ type ChangeTracker interface {
 	ChangeToken() string
 	// ChangedSince returns the areas written between the state named by
 	// token (an earlier pass's ChangeToken) and the state this pass reads.
-	// An error means "not known": everything is compared.
+	// A source that leaves free space out (FreeSpaceHinter) adds what was
+	// free then and is in use now, written or not: the new VM holds zeros
+	// there, and of a block of which little is named only that is copied
+	// (parts.go). It need not where nothing ever reads what was not written
+	// (the file systems of a Linux machine that runs). An error means "not
+	// known": everything is compared.
 	ChangedSince(token string) ([]Extent, error)
 }
 
 // ChangeAsker is optionally implemented by a ChangeTracker whose
-// ChangedSince also lays out the pass's reading for its answer (VMware: the
-// areas named become what the pass reads ahead). AskChangedSince only asks:
-// for a question that is not "what does this pass read" (goOn).
+// ChangedSince does more than ask, or asks in another way (Hyper-V: from
+// the point of a finished copy). AskChangedSince only asks: for a question
+// that is not "what does this pass read" (goOn).
 type ChangeAsker interface {
 	AskChangedSince(token string) ([]Extent, error)
+}
+
+// RecordJudge is optionally implemented by a ChangeTracker whose platform is
+// known to leave writes out of its record after certain events, and to answer
+// all the same. JudgeRecord looks for such an event since the last good copy
+// (was). With a doubt the record is not asked: the whole disk is compared.
+// kept goes into SendResult.Records, so that the doubt lasts until the record
+// is started anew, however many copies later. RecordID names the record that a
+// change token belongs to: a record started anew has another name, and a disk
+// keeps its record wherever it stands among the others.
+type RecordJudge interface {
+	RecordID(token string) string
+	JudgeRecord(was RecordPoint) (doubt RecordDoubt, kept string)
+}
+
+// RecordPoint is what the last good copy left of one disk: its change token
+// and size, and what JudgeRecord kept then ("" for a copy of a reader that
+// did not judge). Empty: there was no such copy.
+type RecordPoint struct {
+	Token string
+	Size  int64
+	Kept  string
+}
+
+// RecordDoubt is why a record is not trusted; Why "" when it is.
+type RecordDoubt struct {
+	Kind string // one word, for the pages: "resized", "reverted", "host"
+	Why  string
 }
 
 // ChangeProber is optionally implemented by a ChangeTracker that can test
@@ -499,6 +617,14 @@ type CacheDropper interface {
 	DropCache() error
 }
 
+// FlushError (from DropCache): the disk did not take to its storage what had
+// been written to it. The kernel says so once and then counts those pages as
+// clean: read again, they give what was written, not what the disk holds.
+type FlushError struct{ Err error }
+
+func (e *FlushError) Error() string { return "sync: " + e.Err.Error() }
+func (e *FlushError) Unwrap() error { return e.Err }
+
 // LiveReader is optionally implemented by a SourceDisk read while the
 // machine runs (no snapshot of all of it): a check block may then differ
 // because the guest wrote it after the pass's cut. Such a difference is
@@ -519,11 +645,37 @@ type DuringTracker interface {
 }
 
 // Prefetcher is optionally implemented by a SourceDisk read over a network
-// where one request is slow but several at once are not: it is told which
-// blocks the copy reads next, in that order, so that it can fetch several
-// at once (the check blocks of a pass that reads only what was written).
+// where one request is slow but several at once are not. A pass that reads
+// only what was written says what it reads, each area with one read and in
+// that order, so that the source fetches several at once and nothing around
+// them. No areas: the pass reads the whole disk (after all), and the source
+// reads ahead as it does for a first copy.
 type Prefetcher interface {
-	Prefetch(offsets []int64, n int64)
+	Prefetch(areas []Extent)
+}
+
+// AheadSkipper is optionally implemented by a Prefetcher. A copy that reads the
+// whole disk but goes on from an earlier one (Seen) says which areas it most likely
+// does not read again, in order, so that nothing is read ahead in there. Only a
+// hint: a block of them that the new VM does not hold any more is read all the same.
+type AheadSkipper interface {
+	SkipAhead(areas []Extent)
+}
+
+// ReadEnder is optionally implemented by a SourceDisk whose reading takes up
+// something that others wait for (SCP: one of the few disks that a cluster node
+// serves at once). EndRead says that the new VM has the disk whole: this pass
+// reads no more of it, unless it has to begin again after a lost connection.
+type ReadEnder interface {
+	EndRead()
+}
+
+// Ranger is optionally implemented by a SourceDisk that can turn out to be readable
+// from its start to its end only (Nutanix, where a server between ignores what part is
+// asked for). Every step back then reads all of it again up to there, so nothing but
+// the copy itself reads it.
+type Ranger interface {
+	Ranged() bool
 }
 
 // StrictReader is optionally implemented by a SourceDisk that is read over a
@@ -545,7 +697,8 @@ type StrictReader interface {
 //     start of the remembered pass (Stater), and
 //   - the destination: it presents the seal it handed out when that pass
 //     ended. The receiver drops its seal as soon as it writes a block or
-//     adapts the guest, and loses it when it restarts.
+//     adapts the guest, and loses it when it restarts. Blocks written by a
+//     copy that did not end are compared besides (GoodCopy).
 //
 // Even then the proof is checked: a few hundred blocks of each disk are
 // read and compared anyway (unchangedCheck); one difference and the whole
@@ -565,6 +718,12 @@ type PassMemo struct {
 	BlockSize int      `json:"block_size"`
 	Tokens    []string `json:"tokens"`
 	Sizes     []int64  `json:"sizes"`
+	// Disks: the disks that pass read, in the order of Sizes. A platform's
+	// "written since then" is about the disk that is in a place now, and not
+	// every token names its disk (SCP: one checkpoint for the whole VM).
+	// Another disk in that place is compared in full (exchanged). An older
+	// release leaves the list out.
+	Disks []DiskRef `json:"disks,omitempty"`
 	// Changes: each disk's ChangeToken at that pass ("" = not tracked).
 	Changes []string `json:"changes,omitempty"`
 	// Pending: per disk, the offsets of check blocks that differed in that
@@ -574,7 +733,33 @@ type PassMemo struct {
 	// (what was written since that cut) must name them, else the record is
 	// wrong and that pass compares everything before trusting it again.
 	Pending [][]int64 `json:"pending,omitempty"`
+	// Unread: per disk, the blocks with a place that could not be read in
+	// that pass: the new VM has zeros there. The next pass reads them again,
+	// whatever the record says. The seal is then in SealUnread and Seal is
+	// empty: a release that does not know this list must not take the disks
+	// for copied, and compares everything.
+	Unread     [][]Extent `json:"unread,omitempty"`
+	SealUnread string     `json:"seal_unread,omitempty"`
+	// LeftOut stands for what was free in that pass (SendOptions.Free;
+	// leftOutSum): the new VM can have zeros there. When something else is
+	// free now, or nobody can say what, the next pass compares everything:
+	// what is in use by now need not have been written since.
+	LeftOut string `json:"left_out,omitempty"`
 }
+
+// seal is what the new VM has to present for this memo to count; "" for a
+// memo that nothing can be built on.
+func (m *PassMemo) seal(disks int) string {
+	if m.Seal == "" && len(m.Unread) == disks {
+		return m.SealUnread
+	}
+	return m.Seal
+}
+
+// unreadMost is how many areas Unread names, on all disks together; a pass
+// with more leaves no memo. (A disk in that state is replaced, not copied
+// again and again.)
+const unreadMost = 1024
 
 // unchangedCheck is the number of blocks of each disk that are read and
 // compared although source and destination both say nothing changed.
@@ -618,7 +803,7 @@ func HoldsData(d io.ReaderAt, size int64) bool {
 			return false
 		}
 		buf := AlignedBuf(int(n))
-		if _, err := d.ReadAt(buf, off); err != nil && err != io.EOF {
+		if n, _ := d.ReadAt(buf, off); n < len(buf) {
 			return true
 		}
 		return !IsZero(buf)

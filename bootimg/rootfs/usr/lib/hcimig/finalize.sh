@@ -18,7 +18,9 @@
 #   keep_mac=1     destination NICs keep the source MAC addresses
 #   agent_cleanup=1 agent_os=linux|windows agent_system_drive=C:
 #   agent_paths=<kind TAB path, one per line>   remove the copy of the source
-#                  agent from the guest (see "agent-cleanup" below)
+#                  agent from the guest (see "agent-cleanup" below); without
+#                  agent_cleanup=1 the copy stays, without what it had noted
+#                  on the source
 #   nics=<json>    [{"name":"ens192","old_mac":"..","mac":".."}] new MAC per source NIC
 #   adapt=0        leave the copied system as it is (see "asis" below): for a
 #                  destination that is a physical machine, or a machine the
@@ -60,11 +62,46 @@ fact() { # step key value
 opt()  { local v; v=$(jq -r --arg k "$1" '.options[$k] // empty' "$JOB"); echo "${v:-$2}"; }
 
 # Edit a file without replacing its inode, so ownership, mode and SELinux
-# label of the guest file survive.
+# label of the guest file survive. Status 0: the file has the new text; 1:
+# there was nothing to change; 2: it could not be written, which is said,
+# and it has its old text.
 edit_inplace() { # file sed-args...
-  local f=$1 t; shift; t=$(mktemp)
-  if sed "$@" "$f" > "$t" && ! cmp -s "$t" "$f"; then cat "$t" > "$f"; fi
-  rm -f "$t"
+  local f=$1 t rc=1; shift; t=$(mktemp)
+  if sed "$@" "$f" > "$t" && ! cmp -s "$t" "$f"; then put_text "$t" "$f"; rc=$?; fi
+  rm -f "$t"; return $rc
+}
+# env_inplace FILE -e SCRIPT: the same for GRUB's environment block, where
+# release 8 of Red Hat's family keeps the kernel's options: lines of text, then
+# "#" up to a size that must stay as it is.
+env_inplace() {
+  local f=$1 t n rc=1; shift; t=$(mktemp)
+  if sed -e '$s/^##*$//' "$@" "$f" > "$t"; then
+    n=$(( $(stat -c %s "$f") - $(stat -c %s "$t") ))
+    if [ "$n" -lt 0 ]; then rc=2; warn "${f#"$R"} is full: the kernel's options in it still name a disk of the old machine. If the new VM does not find its root disk, give the new name (root=UUID=...) at the boot menu"
+    else head -c "$n" /dev/zero | tr '\0' '#' >> "$t"; cmp -s "$t" "$f" || { put_text "$t" "$f"; rc=$?; }; fi
+  fi
+  rm -f "$t"; return $rc
+}
+# free_bytes PATH: what can still be written on its file system from here.
+# ext4 keeps a twentieth for root, which df does not count as free, and a
+# little that nobody gets.
+free_bytes() {
+  stat -f -c '%T %a %f %b %S' "$1" 2>/dev/null | awk '{ n = $2; if ($1 ~ /^ext/) { r = int($4 / 50); n = $3 - (r > 4096 ? 4096 : r) } printf "%.0f\n", (n > 0 ? n * $5 : 0) }'
+}
+# put_text NEW FILE: the text of NEW into FILE, whole or not at all. A write
+# starts by emptying the file, and on a file system that is full nothing
+# could be put into it again: so the room is looked at first, and the old
+# text goes back when the new one does not arrive.
+put_text() {
+  local was free; was=$(mktemp)
+  free=$(free_bytes "$2")
+  if cat "$2" > "$was" && [ "${free:-0}" -gt $(( $(stat -c %s "$1") + 65536 )) ]; then
+    if cat "$1" > "$2" && cmp -s "$1" "$2"; then rm -f "$was"; return 0; fi
+    cmp -s "$was" "$2" || cat "$was" > "$2"
+  fi 2>/dev/null
+  if cmp -s "$was" "$2"; then warn "${2#"$R"} could not be changed (${free:-0} bytes free on its file system): it is as it was"
+  else warn "${2#"$R"} could not be changed and its old text could not be put back: copy this file from the source to the new VM before its first start"; fi
+  rm -f "$was"; return 2
 }
 # Give a file we created the SELinux label of a neighbour.
 label_like() { # new reference
@@ -86,6 +123,101 @@ fact detect disks "$NDISK"
 
 # --------------------------------------------------------------------------
 # 0. Partition tables
+# BEGIN sectors -----------------------------------------------------------------
+# A partition table counts in sectors. Made on a disk with sectors of 4096
+# bytes, its numbers are eight times too small for a disk with sectors of
+# 512, which the new VM has, and a GPT is looked for in another place: the
+# disk looks empty, though every byte of its partitions is there. The same
+# table is written in sectors of 512 (34 KB at most), worked out and checked
+# in an empty file of the disk's size first. The partitions themselves are
+# not touched: what Linux makes on such a disk (ext4, XFS, Btrfs, FAT, swap,
+# LVM, RAID members, LUKS) is found on one with smaller sectors. NTFS is
+# not, so a disk with Windows' partitions stays as it is and is named.
+peek() { dd if="$1" bs=1 skip="$2" count="$3" status=none 2>/dev/null | tr -d '\0'; } # DEVICE BYTE COUNT
+# table_4096 DEVICE NUMBER: gpt or dos when its table counts in 4096 bytes
+# and the disk does not. A GPT shows it by its place. An MBR has the same
+# place on both: the source must have had such sectors, and something must
+# begin where its numbers say then, and nothing where they say now. On a
+# disk that is one file system, what looks like a table is a left-over.
+table_4096() {
+  local s old=0 new=0
+  [ "$(blockdev --getss "$1" 2>/dev/null)" = 512 ] && [ "$(peek "$1" 512 8)" != "EFI PART" ] &&
+    [ -z "$(blkid -p -s TYPE -o value "$1" 2>/dev/null)" ] || return 1
+  [ "$(peek "$1" 4096 8)" != "EFI PART" ] || { echo gpt; return 0; }
+  [ "$(jq -r ".machine.disks[$2].sector_size // 0" "$JOB")" = 4096 ] || return 1
+  for s in $(sfdisk -d "$1" 2>/dev/null | sed -n 's/^[^ ]* : start= *\([0-9]*\),.*/\1/p'); do
+    [ -z "$(blkid -p -O $((s * 4096)) -s TYPE -o value "$1" 2>/dev/null)" ] || old=1
+    [ -z "$(blkid -p -O $((s * 512)) -s TYPE -o value "$1" 2>/dev/null)" ] || new=1
+  done
+  [ "$old$new" = 10 ] && echo dos
+}
+sectors_512() { # DEVICE gpt|dos
+  local dev=$1 d f was want s n=1 size why="its table could not be read"
+  size=$(blockdev --getsize64 "$dev"); d=$(mktemp -d); f=$d/disk
+  if truncate -s "$size" "$f" && dd if="$dev" of="$f" bs=4096 count=64 conv=notrunc status=none 2>/dev/null &&
+     was=$(sfdisk --sector-size 4096 -d "$f" 2>/dev/null) && [ -n "$was" ]; then
+    for s in $(printf '%s\n' "$was" | sed -n 's/^[^ ]* : start= *\([0-9]*\),.*/\1/p'); do
+      case "$(peek "$dev" $((s * 4096 + 3)) 8)" in NTFS*|-FVE-FS-|ReFS*)
+        rm -rf "$d"
+        warn "$dev was made with sectors of 4096 bytes and holds partitions of Windows, which cannot be used on the new VM's disk with sectors of 512: the disk looks empty there. It is copied whole and was not changed. Do not format it; copy its files from the source over the network"
+        return 1 ;;
+      esac
+    done
+    want=$(printf '%s\n' "$was" | perl -0777 -pe '
+      s/^(device|first-lba|last-lba|sector-size):.*\n//mg; my $n = /^table-length: *(\d+)/m ? $1 : 128;
+      s/^(label: gpt\n)/$1 . "first-lba: " . (2 + int(($n + 3) \/ 4)) . "\n"/me;
+      s/^(\S+ : start= *)(\d+)(, size= *)(\d+)/$1 . $2 * 8 . $3 . $4 * 8/mge')
+    [ "$2" = dos ] || n=$(printf '%s\n' "$want" | sed -n 's/^first-lba: //p')
+    why="it does not fit into a table for sectors of 512"
+    # Logical partitions of an MBR are described all over the disk.
+    if [ "$2" = dos ] && printf '%s\n' "$want" | grep -qE 'type=(5|f|85)(,|$)'; then why="it has an extended partition"
+    # The program that starts an old BIOS machine shares the first sector.
+    elif printf '%s\n' "$want" | sfdisk --no-reread --no-tell-kernel --wipe never --wipe-partitions never "$f" >/dev/null 2>&1 &&
+       dd if="$dev" of="$f" bs=440 count=1 conv=notrunc status=none 2>/dev/null && same_table "$f" "$want"; then
+      why="it could not be written"
+      if { [ "$2" = dos ] || dd if="$f" of="$dev" bs=512 skip=$((size / 512 - n + 1)) seek=$((size / 512 - n + 1)) count=$((n - 1)) conv=notrunc,fsync status=none 2>/dev/null; } &&
+         dd if="$f" of="$dev" bs=512 count="$n" conv=notrunc,fsync status=none 2>/dev/null && same_table "$dev" "$want"; then
+        rm -rf "$d"
+        log "$dev: its partition table was made for sectors of 4096 bytes and is now one for this disk's 512; the partitions are where they were"
+        fact partitions sectors "$dev: table written for sectors of 512 bytes instead of 4096"
+        return 0
+      fi
+    fi
+  fi
+  rm -rf "$d"
+  warn "$dev was made with sectors of 4096 bytes, and the new VM's disk has 512: its partitions are copied whole, but the new VM does not see them ($why). Do not format it; copy its files from the source over the network"
+  return 1
+}
+# same_table DEVICE WANT: it reads as WANT says (sfdisk's own text).
+same_table() {
+  local t='/^label/p; s/^[^ ]*[^0-9 ]\([0-9]* : start=\)/\1/; /^[0-9]* : start=/{s/  *//g; p}'
+  [ "$(sfdisk -d "$1" 2>/dev/null | sed -n "$t")" = "$(printf '%s\n' "$2" | sed -n "$t")" ]
+}
+# END sectors -------------------------------------------------------------------
+# BEGIN oldboot -----------------------------------------------------------------
+# The boot sector of a Windows of before Vista (XP, Server 2003) reads its disk
+# by cylinder, head and sector, worked out with the numbers the BIOS of its old
+# machine had for that disk (a Smart Array controller: 32 sectors per track, some
+# laptops: 240 heads). With other numbers in the new VM's BIOS it reads the
+# wrong sectors, and the VM stops before Windows begins. `hcimig bootsector`
+# knows what the BIOS of a QEMU virtual machine says (SeaBIOS; internal/bootgeo)
+# and writes it in their place, only on a disk that starts such a Windows and
+# only when the numbers do not fit. The BIOS of a physical machine says what it
+# likes, so nothing is done there.
+old_boot() { # DEVICE
+  local out
+  [ "$(opt adapt 1)" = 1 ] && [ "$(opt fix_windows 1)" = 1 ] && grep -qw hypervisor "${CPUINFO:-/proc/cpuinfo}" || return 0
+  if ! out=$("${HCIMIG_BIN:-/usr/bin/hcimig}" bootsector "$1" 2>&1); then
+    warn "$1: whether an old Windows (before Vista) on it finds its loader in the new VM could not be looked at (${out:-no answer}). If the new VM stops with \"A disk read error occurred\" or \"NTLDR is missing\", make the final copy again"
+    return 0
+  fi
+  case "$out" in
+    none*) return 0 ;;
+    set*) log "$1: the boot sector of this Windows read its disk with the numbers of its old machine's BIOS; it has the new VM's now: ${out#set }" ;;
+  esac
+  fact partitions boot_sector "$1: $out"
+}
+# END oldboot -------------------------------------------------------------------
 mark partitions start
 udevadm settle -t 20 2>/dev/null
 for i in $(seq 0 $((NDISK-1))); do
@@ -93,10 +225,12 @@ for i in $(seq 0 $((NDISK-1))); do
   ssize=$(jq -r ".machine.disks[$i].size" "$JOB"); tsize=$(jq -r ".targets[$i].size" "$JOB")
   table=$(jq -r ".machine.disks[$i].table // \"\"" "$JOB")
   fact partitions "disk$i" "$dev: table ${table:-none}, source $ssize bytes, destination $tsize bytes"
-  if [ "$table" = gpt ] && [ "$tsize" -gt "$ssize" ]; then
+  if t=$(table_4096 "$dev" "$i"); then sectors_512 "$dev" "$t"
+  elif [ "$table" = gpt ] && [ "$tsize" -gt "$ssize" ]; then
     # The destination disk is larger: move the backup GPT to the real end.
     sgdisk -e "$dev" >/dev/null 2>&1 && log "$dev: moved backup GPT header to the end of the disk" && fact partitions gpt_backup_moved "$dev"
   fi
+  old_boot "$dev"
   blockdev --flushbufs "$dev" 2>/dev/null
   partprobe "$dev" 2>/dev/null || blockdev --rereadpt "$dev" 2>/dev/null || partx -u "$dev" 2>/dev/null
 done
@@ -110,8 +244,9 @@ udevadm settle -t 30 2>/dev/null
 # the platform's tools, a boot entry): on a physical machine, and on a
 # machine the system may go back to, that is wrong or not wanted. Nothing
 # of it is done then. What is still done:
-#   - the partition tables are re-read, and a GPT's backup header is moved
-#     to the end of a larger disk (above): that belongs to the disk;
+#   - the partition tables are re-read, a GPT's backup header is moved to
+#     the end of a larger disk, and a table made for other sectors is
+#     written for this disk's (above): that belongs to the disk;
 #   - the copy of hcimig's own agent is removed, when the source had one
 #     and the migration does not keep it: left in, it would start on the
 #     destination and report as the source.
@@ -246,11 +381,20 @@ mark scan start
 fact scan block_devices "$(all_blockdevs | tr '\n' ' ')"
 
 # Map "source partition name" -> "destination device", e.g. sda2 -> /dev/sda2,
-# cciss/c0d0p1 -> /dev/sda1, nvme0n1p3 -> /dev/sda3.
+# cciss/c0d0p1 -> /dev/sda1, nvme0n1p3 -> /dev/sda3. A disk with several paths is
+# mapper/mpatha; the source's names for its partitions come with dev_aliases.
+# Only when an agent in the running system read the disks: a machine started
+# from the hcimig image was read under the names of the image's own kernel,
+# which can be others than the installed system's, and can stand for another
+# disk of it (guess_names finds those out).
 declare -A DEVMAP
+OWN_NAMES=$(jq -r 'if .machine.boot_image == true or ((.machine.platform // "linux") != "linux") then 0 else 1 end' "$JOB")
+IMAGE_DISKS=$(jq -r 'if .machine.boot_image == true then .machine.disks[]?.name else empty end' "$JOB")   # those names of the image's own kernel
 for i in $(seq 0 $((NDISK-1))); do
+  [ "$OWN_NAMES" = 1 ] || break
   sname=$(jq -r ".machine.disks[$i].name" "$JOB"); tdev=$(jq -r ".targets[$i].device" "$JOB")
-  case "$sname" in sd*|hd*|vd*|xvd*|nvme*|cciss/*|ida/*|mmcblk*) ;; *) continue ;; esac
+  case "$sname" in sd*|hd*|vd*|xvd*|nvme*|cciss/*|ida/*|mmcblk*|mapper/*) ;; *) continue ;; esac
+  [ -z "$(fstype_of "$tdev")" ] || DEVMAP["/dev/$sname"]=$tdev   # a file system on the whole disk
   for n in $(seq 1 64); do
     tp=$(part_of "$tdev" "$n"); [ -b "$tp" ] || continue
     DEVMAP["/dev/$(basename "$(part_of "/dev/$sname" "$n")")"]=$tp
@@ -392,7 +536,7 @@ plain_md_conf() {
       { buf[++nbuf] = $0; joined = joined " " $0 }
       END { flush(); print changed }' "$f")
     if [ "${n:-0}" -gt 0 ] && ! cmp -s "$t" "$f"; then
-      cat "$t" > "$f"
+      put_text "$t" "$f" || { rm -f "$t"; continue; }
       log "${f#$r}: $n ARRAY line(s) commented out: the RAID set(s) they name are plain disks on this VM"
       fact fstab change "${f#$r}: $n ARRAY line(s) of RAID sets that are plain disks here commented out"
     fi
@@ -440,23 +584,6 @@ plain_md_check() {
       "") warn "the plain disk $tdev (the source's RAID set ${sdev#/dev/}) holds nothing this image recognises: no file system, no LVM volume, no partition table. That is right for a set a database used raw; if it held a file system, check it on the new VM before use" ;;
       *linux_raid_member*) warn "the plain disk $tdev (the source's RAID set ${sdev#/dev/}) holds a member of another RAID set: the system puts that set together from it at its start" ;;
     esac
-    if [ "$t" = LVM2_member ] && [ -s "$r/etc/lvm/devices/system.devices" ]; then
-      # LVM's own list of the devices it may use still names the set. A
-      # list that carries the machine's identity (PRODUCT_UUID) is looked
-      # up again by LVM itself when that identity changed, which it has on
-      # a new VM: the volume group came up at the first start on the lab
-      # (lvm2 2.03.28, Rocky 9.6, 2026-12-06) and LVM rewrote the entry.
-      # Without that line, or with the refresh switched off, it does not.
-      if grep -q '^PRODUCT_UUID=' "$r/etc/lvm/devices/system.devices" && ! grep -qE '^[[:space:]]*device_ids_refresh[[:space:]]*=[[:space:]]*0' "$r/etc/lvm/lvm.conf" 2>/dev/null; then
-        log "LVM's list of devices (/etc/lvm/devices/system.devices) still names the source's RAID set ${sdev#/dev/}; its volume is on the plain disk $tdev now. LVM finds it there by itself at the first start and corrects the list (the list carries the machine's identity, which is new on this VM)"
-        fact scan plain_md_lvm "${sdev#/dev/} on $tdev: system.devices is corrected by LVM itself at the first start"
-      else
-        warn "the LVM volume of the source's RAID set ${sdev#/dev/} is on the plain disk $tdev now, and this system keeps a list of the devices LVM may use (/etc/lvm/devices/system.devices) that names the old one and that LVM will not look up again by itself (the list has no PRODUCT_UUID line, or device_ids_refresh is 0 in lvm.conf). If the volume group does not come up at the first start, run: vgimportdevices -a"
-      fi
-    fi
-    if [ "$t" = LVM2_member ]; then
-      grep -qE '^[[:space:]]*(global_)?filter[[:space:]]*=' "$r/etc/lvm/lvm.conf" 2>/dev/null && warn "the LVM volume of the source's RAID set ${sdev#/dev/} is on the plain disk $tdev now, and /etc/lvm/lvm.conf has a filter: check that it lets LVM look at the new disk (a filter that names /dev/md devices only does not)"
-    fi
   done
   for nm in $PLAIN_MD_DEVS; do
     for f in "$r/etc/fstab" "$r/etc/crypttab"; do
@@ -484,42 +611,66 @@ done < <(jq -r '(.machine.dev_aliases // {}) | to_entries[] | "\(.key)\t\(.value
 #    recorded. Then the name itself still says which partition number it is,
 #    and the destination disks say which disk has such a partition with the
 #    filesystem fstab expects. A name is mapped only when exactly one disk
-#    fits; otherwise it is left alone and reported.
+#    fits; otherwise it is left alone and reported. Where the agent did record
+#    them, a name that it does not know is on no disk of this copy.
+ALIASES_KNOWN=$(jq -r --arg own "$OWN_NAMES" '((.machine.dev_aliases // {}) | length) as $n | if $own == "1" and $n > 0 and $n < 4096 then 1 else 0 end' "$JOB" 2>/dev/null)
 TDISKS=$(for i in $(seq 0 $((NDISK-1))); do jq -r ".targets[$i].device" "$JOB"; done)
+SDISKS=$(jq -r '.machine.disks[]?.name' "$JOB")   # the same disks as the source calls them, one on a line
 has_part() { [ -b "$(part_of "$1" "$2")" ]; }
 declare -A ALIASDISK ALIASBAD
-guess_aliases() { # files that may contain such names
-  local files=$1 ref base n d ok cands want got f
+# alias_kind NAME: a disk can have a name of each kind (scsi-3..., ata-..., wwn-...,
+# one by its place); two names of one kind are two disks.
+alias_kind() { sed -E 's#.*/by-path/.*#path#; s#.*/by-id/(scsi-.|[^-]*).*#\1#' <<< "$1"; }
+guess_aliases() { # files that may contain such names [device opened as /: the files are fstab and crypttab]
+  local files=$1 root=${2:-} ref base n d ok cands f p used="" twin
+  local -A fits typ mp want
+  [ "$ALIASES_KNOWN" = 0 ] || return 0
   local refs; refs=$(for f in $files; do [ -f "$f" ] && grep -oh '/dev/disk/by-\(id\|path\)/[^][:space:]"'"'"',;)(]*-part[0-9]\+' "$f"; done 2>/dev/null | sort -u)
   [ -n "$refs" ] || return 0
+  # What fstab names by its UUID or label is not what another line means.
+  [ -z "$root" ] || used=$(awk '$1 ~ /^((UUID|LABEL|PARTUUID|PARTLABEL)=|\/dev\/disk\/by-)/ && $2 != "/" { print $1 }' "$R/etc/fstab" 2>/dev/null | while read -r ref; do resolve_spec "$ref"; done | tr '\n' ' ')
+  for base in $(printf '%s\n' "$refs" | sed 's/-part[0-9]*$//' | sort -u); do
+    [ -z "${ALIASDISK[$base]:-}${ALIASBAD[$base]:-}" ] || continue
+    # Every partition this name is used with must exist on the disk, and carry
+    # the filesystem fstab says it has; the one for / is the one opened here.
+    mp=(); want=()
+    for ref in $(printf '%s\n' "$refs" | grep -F -- "$base-part"); do
+      n=${ref##*-part}; read -r "mp[$n]" "want[$n]" < <(awk -v s="$ref" '$1 == s && (!n++ || $2 == "/") { m = $2 " " $3 } END { print m }' "$R/etc/fstab" 2>/dev/null)
+    done
+    for d in $TDISKS; do
+      ok=1
+      for n in "${!mp[@]}"; do
+        has_part "$d" "$n" || { ok=0; break; }
+        p=$(part_of "$d" "$n")
+        case "$root|${mp[$n]}|${want[$n]}" in
+          "|"*|*"||"*) ;;
+          *"|/|"*) [ "$p" = "$root" ] || { ok=0; break; } ;;
+          *"|btrfs") ;;   # one file system can have many folders
+          *) case " $root $used" in *" $p "*) ok=0; break ;; esac ;;
+        esac
+        [ -n "${typ[$p]+x}" ] || typ[$p]=$(fstype_of "$p")
+        type_fits "${want[$n]}" "${typ[$p]}" || { ok=0; break; }
+      done
+      [ "$ok" = 1 ] && fits[$base]="${fits[$base]:-} $d"
+    done
+  done
   for ref in $refs; do
     [ -n "${DEVMAP[$ref]:-}" ] && continue
     base=${ref%-part*}
     if [ -z "${ALIASDISK[$base]:-}" ]; then
-      cands=""
-      for d in $TDISKS; do
-        ok=1
-        # Every partition this name is used with must exist on the disk, and
-        # carry the filesystem fstab says it has.
-        for n in $(printf '%s\n' "$refs" | grep -F -- "$base-part" | sed 's/.*-part//' | sort -un); do
-          has_part "$d" "$n" || { ok=0; break; }
-          want=$(awk -v s="$base-part$n" '$1==s{print $3; exit}' "$R/etc/fstab" 2>/dev/null)
-          case "$want" in ""|auto|none) continue ;; esac
-          got=$(fstype_of "$(part_of "$d" "$n")")
-          [ "$got" = "$want" ] || { ok=0; break; }
-        done
-        [ "$ok" = 1 ] && cands="$cands $d"
-      done
+      [ -z "${ALIASBAD[$base]:-}" ] || continue
+      cands=${fits[$base]:-}; twin=""
+      # Two names and one disk for both: the disk of one was left out of the copy,
+      # and its folder would get the data of the other.
+      if [ -n "$root" ]; then for n in "${!fits[@]}"; do [ "$n" = "$base" ] || [ "${fits[$n]}" != "$cands" ] || [ "$(alias_kind "$n")" != "$(alias_kind "$base")" ] || twin=$n; done; fi
       set -- $cands
-      if [ $# -eq 1 ]; then
+      if [ $# -eq 1 ] && [ -z "$twin" ]; then
         ALIASDISK[$base]=$1
         log "$base is the disk $1 here (the only disk whose partitions fit)"
         fact fstab alias_disk "$base -> $1"
       else
-        if [ -z "${ALIASBAD[$base]:-}" ]; then
-          ALIASBAD[$base]=1
-          warn "cannot tell which disk $base was ($# disks fit): references to it are left unchanged; after the first boot replace them with UUID= in /etc/fstab and the boot loader"
-        fi
+        ALIASBAD[$base]="fit:$cands"
+        warn "cannot tell which disk $base was (disks that fit:${cands:- none}${twin:+; $twin fits the same}): references to it are left unchanged: write UUID= in their place, in /etc/fstab and the boot loader"
         continue
       fi
     fi
@@ -528,14 +679,259 @@ guess_aliases() { # files that may contain such names
   done
 }
 
-# Resolve an fstab spec to a device that exists here.
+# BEGIN guessnames ----------------------------------------------------------------
+# Plain names of disks (/dev/sdb1, /dev/hda2, /dev/cciss/c0d0p1) in a system
+# that was read from outside: by its platform, or by the hcimig image on the
+# powered-off machine. Nobody recorded which disk each name meant, so it is
+# worked out, disk by disk, from what is certain to what is likely:
+#   1. the line for / is the file system that is opened as / here;
+#   2. the system's own table of names and UUIDs (blkid.tab, on systems from
+#      before /run), when that UUID is on the partition with that number;
+#      after 1 and 2 a line that does not fit (its partition is gone, or holds
+#      something else) says nothing against the disk: it did not on the source;
+#   3. the only disk left whose partitions carry what the lines say, as long
+#      as every name can have a disk of its own: of two names for one disk, one
+#      was left out of the copy, and its folder would get the data of the other;
+#   4. of several, the one whose ext file system was last mounted at the
+#      folder the line names;
+#   5. the place the name says, when nothing found before speaks against it:
+#      the disk the boot image had under the same name on the source, else by
+#      the order of the disks. Where several disks fit it is said as a
+#      warning, because a person can know better.
+# What is still open is left as it is, and the first start waits for a
+# person (NAMES_OPEN).
+declare -A NAMEDISK
+GUESSED=""; NAMES_OPEN=""; NAME_REFS=""; NAME_USED=""; NAME_ROOT=""; NAME_IMAGE=""; NAME_ORDER=""   # NAME_ORDER: disks known by step 5 only
+name_disk() { case "$1" in /dev/[shvx]*) printf '%s' "$1" | sed -E 's/[0-9]+$//' ;; *) printf '%s' "$1" | sed -E 's/p[0-9]+$//' ;; esac; }
+name_part() { local b; b=$(name_disk "$1"); b=${1#"$b"}; echo "${b#p}"; }
+name_order() { # DISK NAME: the how-manieth disk it says it is, from 0
+  case "$1" in
+    /dev/*d[a-z]) printf '%d\n' $(( $(printf '%d' "'${1: -1}") - 97 )) ;;
+    /dev/cciss/c0d*|/dev/ida/c0d*|/dev/rd/c0d*) echo "${1##*d}" ;;
+    /dev/nvme*n1) echo "$1" | tr -cd '0-9\n' | sed 's/1$//' ;;
+    /dev/mmcblk*) echo "${1#/dev/mmcblk}" ;;
+  esac
+}
+# name_place DISK NAME: the disk here at the place it says. The boot image's
+# names (NAME_IMAGE) leave a gap where a disk was left out of the copy. The
+# order is that of the source: the copy puts the disk that the machine starts
+# from first, and its number there says which it was ("Hard disk 2").
+name_place() {
+  local i all=$TDISKS
+  if [ -n "$NAME_IMAGE" ]; then i=$(printf '%s\n' $NAME_IMAGE | grep -nxF -- "${1#/dev/}" | head -n 1 | cut -d: -f1)
+  else
+    i=$(name_order "$1"); i=${i:+$((i + 1))}
+    [ "$(sed -E 's/([0-9]+|[a-z])$//' <<< "$SDISKS" | sort -u | wc -l)" != 1 ] || all=$(paste -d' ' <(tr ' ' _ <<< "$SDISKS") <(printf '%s\n' $TDISKS) | sort -V | cut -d' ' -f2)
+  fi
+  [ -z "$i" ] || printf '%s\n' $all | sed -n "${i}p"
+}
+here() { if [ -z "$2" ]; then echo "$1"; else part_of "$1" "$2"; fi; } # DISK NUMBER
+# name_refs FILES: the plain names in them: NAME|FOLDER|TYPE|must (the start
+# waits for it). In the boot loader's files only partitions are looked for. In
+# crypttab the folder is the volume's name and the type "crypt", or "new": a
+# swap area or /tmp that is made anew, with a new key, at every start. A swap
+# area in fstab has "swap" for "must": SysV init and systemd start without it
+# (sysinit.target only wants swap.target); Upstart's mountall asks for it. And
+# "late" is a folder that start scripts go on without (rc.sysinit of Red Hat 5
+# and 6: a failed check stops the start, a failed mount does not): one that is
+# not checked first (the line's last number is 0) and that the system itself
+# does not need.
+name_refs() {
+  local f ask= sysv=
+  [ -e "$R/sbin/mountall" ] && [ ! -L "$R/sbin/init" ] && ask=1   # a link: systemd took over
+  [ -z "$ask" ] && [ -f "$R/sbin/init" ] && [ ! -L "$R/sbin/init" ] && sysv=1
+  local re='/dev/((s|h|v|xv)d[a-z]+[0-9]*|(cciss|ida|rd)/c[0-9]+d[0-9]+(p[0-9]+)?|(nvme[0-9]+n[0-9]+|mmcblk[0-9]+)(p[0-9]+)?)'
+  for f in $1; do
+    [ -f "$f" ] || continue
+    case "${f##*/}" in
+      fstab) awk -v re="^$re\$" -v ask="$ask" -v sysv="$sysv" '$1 ~ re && $3 !~ /^(iso9660|udf|iso9660,udf|udf,iso9660)$/ && $2 !~ /(cdrom|cdrw|dvd|floppy)/ { print $1 "|" $2 "|" $3 "|" ($4 ~ /(^|,)(noauto|nofail)(,|$)/ ? "" : ($3 == "swap" && !ask ? "swap" : (sysv && $6 + 0 == 0 && $2 !~ /^\/(boot|usr|var)?$/ ? "late" : "must"))) }' "$f" ;;
+      crypttab) awk -v re="^$re\$" '$2 ~ re { new = ($3 ~ /random$/ || $4 ~ /(^|,)(swap|tmp)/); print $2 "|" $1 "|" (new ? "new" : "crypt") "|" ($4 ~ /(^|,)(noauto|nofail|swap)(,|$)/ ? "" : "must") }' "$f" ;;
+      *) grep -oE "$re" "$f" | grep -E '(d[a-z]+|p)[0-9]+$' | sed 's/$/|||/' ;;
+    esac
+  done | awk '!s[$0]++'
+}
+line_fits() { # PARTITION HERE, FOLDER, TYPE: a line can mean it, and no other line does
+  local got=$1
+  [ -b "$got" ] || return 1
+  # The boot loader (no folder) names the same partitions as fstab.
+  [ -z "$2" ] || case " $NAME_USED " in *" $got "*) return 1 ;; esac
+  case "$2" in /?*|swap|none) [ "$got" != "$NAME_ROOT" ] || return 1 ;; esac
+  [ "$3" != new ] || return 0   # it carries no mark, and says nothing of its disk
+  [ -n "${fs[$1]+x}" ] || fs[$1]=$(fstype_of "$1")
+  got=${fs[$1]}; [ -n "$got" ] || [ "$3" = crypt ] || return 1
+  type_fits "$3" "$got"
+}
+type_fits() { # TYPE IN THE LINE, TYPE OF THE PARTITION
+  case "$1|$2" in "|"*|"auto|"*|"none|"*|ext[234]"|"ext[234]|"crypt|"|"crypt|crypto_LUKS"|"swap|swsuspend"|*ntfs*"|ntfs"|"msdos|vfat") ;; *) [ "$1" = "$2" ] ;; esac
+}
+# name_fits DISK_NAME DISK_HERE [FOLDER]: every line with this name fits this
+# disk; with a folder, the line for that one does. The disk with /boot is
+# always here, so what is left in fstab of an old partition must not keep
+# /boot closed.
+name_fits() {
+  local ref mp want must
+  while IFS='|' read -r ref mp want must; do
+    [ "${dsk[$ref]}" = "$1" ] && { [ -z "${3:-}" ] || [ "$mp" = "$3" ]; } || continue
+    line_fits "$(here "$2" "${num[$ref]}")" "$mp" "$want" || return 1
+  done <<< "$NAME_REFS"
+}
+name_is() { # DISK NAME, DISK HERE, WHY
+  NAMEDISK[$1]=$2
+  log "$1 of this system is the disk $2 here ($3)"
+  fact fstab alias_disk "$1 -> $2 ($3)"
+}
+own_disk() { # DISK NAME: one that it fits for itself alone; a name that has it moves to another
+  local d
+  for d in ${fit[$1]:-}; do
+    case " $seen " in *" $d "*) continue ;; esac; seen="$seen $d"
+    [ -z "${own[$d]:-}" ] || own_disk "${own[$d]}" && { own[$d]=$1; return 0; }
+  done
+  return 1
+}
+guess_names() { # FILES [DEVICE OPENED AS /]
+  local root=${2:-} ref mp want must b d n u t bases open cands left free i fits f seen short sys
+  local -A dsk num fs last all fit own
+  [ "$OWN_NAMES" = 1 ] && return 0
+  NAME_REFS=$(name_refs "$1"); [ -n "$NAME_REFS" ] || return 0
+  # A server can have thirty disks and as many lines: what a name consists of,
+  # what a partition holds (fs, last) and which disk fits (all) is asked once.
+  while IFS='|' read -r ref mp want must; do dsk[$ref]=$(name_disk "$ref"); num[$ref]=$(name_part "$ref"); done <<< "$NAME_REFS"
+  # What fstab names by its UUID or label is not what a plain name means.
+  NAME_ROOT=$root; NAME_USED=$(awk '$1 ~ /^((UUID|LABEL|PARTUUID|PARTLABEL)=|\/dev\/disk\/by-)/ && $2 != "/" { print $1 }' "$R/etc/fstab" 2>/dev/null | tr -d '"' | while read -r ref; do resolve_spec "$ref"; done | tr '\n' ' ')
+  # A disk that only a "new" volume names is not guessed at all: whatever is
+  # taken for such a volume is written over at the first start.
+  bases=$(printf '%s\n' "$NAME_REFS" | grep -v '|new|' | cut -d'|' -f1 | while read -r ref; do echo "${dsk[$ref]}"; done | sort -u)
+  # The boot image's names count where the system's are of the same kind (an
+  # older kernel says hda or cciss/c0d0 for what the image calls sda), and the
+  # first disk is among them: else the image's own USB stick can have that name.
+  NAME_IMAGE=""
+  for d in $IMAGE_DISKS; do [ "$(name_order "/dev/$d")" != 0 ] || NAME_IMAGE=$IMAGE_DISKS; done
+  for b in $bases; do
+    t=$(printf '%s' "${b#/dev/}" | sed -E 's/^(x?[a-z]d)[a-z]+$/\1/; s/[0-9/].*//')
+    printf '%s\n' $IMAGE_DISKS | grep -q "^$t" || NAME_IMAGE=""
+  done
+  # 1 and 2
+  while IFS='|' read -r ref mp want must; do
+    b=${dsk[$ref]}; n=${num[$ref]}; [ -z "${NAMEDISK[$b]:-}" ] || continue
+    if [ "$mp" = / ] || { [ -z "$mp" ] && grep -hsE "root=$ref([^0-9a-zA-Z]|\$)" $1 >/dev/null; }; then
+      for d in $TDISKS; do [ "$(here "$d" "$n")" = "$root" ] && { name_is "$b" "$d" "its system partition is number $n there"; break; }; done
+    fi
+    [ -z "${NAMEDISK[$b]:-}" ] || continue
+    u=$(cat "$R/etc/blkid/blkid.tab" "$R/etc/blkid.tab" 2>/dev/null | grep -F ">$ref<" | sed -n 's/.* UUID="\([^"]*\)".*/\1/p' | head -n 1)
+    [ -n "$u" ] && t=$(blkid -U "$u" 2>/dev/null) || continue
+    for d in $TDISKS; do [ "$(here "$d" "$n")" = "$t" ] && { name_is "$b" "$d" "by the UUID in the system's own table of names"; break; }; done
+  done <<< "$NAME_REFS"
+  # 3, 4 and 5, again as long as one of them finds something
+  sys=$(printf '%s\n' "$NAME_REFS" | sed -n 's#|/boot|.*##p' | head -n 1); sys=${sys:+${dsk[$sys]}}
+  for b in $bases; do
+    [ -z "${NAMEDISK[$b]:-}" ] || continue
+    for d in $TDISKS; do
+      name_fits "$b" "$d" && all[$b]="${all[$b]:-} $d"
+      [ "$b" = "$sys" ] && name_fits "$b" "$d" /boot && all[$b boot]="${all[$b boot]:-} $d"
+    done
+  done
+  while :; do
+    open=""; left=""
+    for b in $bases; do [ -n "${NAMEDISK[$b]:-}" ] || open="$open $b"; done
+    [ -n "$open" ] || break
+    free=""; for d in $TDISKS; do case " ${NAMEDISK[*]:-} " in *" $d "*) ;; *) free="$free $d" ;; esac; done
+    for b in $bases; do [ -z "${NAMEDISK[$b]:-}" ] || [ "$(name_place "$b")" = "${NAMEDISK[$b]}" ] || NAME_IMAGE=""; done
+    fit=()
+    for b in $open; do
+      for i in "" " boot"; do
+        for d in ${all[$b$i]:-}; do case "$free " in *" $d "*) fit[$b]="${fit[$b]:-} $d" ;; esac; done
+        [ -z "${fit[$b]:-}" ] || break
+      done
+    done
+    # The disks that more names fit than there are of them.
+    own=(); short=""; for b in $open; do seen=""; [ -z "${fit[$b]:-}" ] || own_disk "$b" || short="$short$seen"; done
+    for b in $open; do
+      cands=${fit[$b]:-}; [ -n "$cands" ] || continue
+      set -- "$1" "$root" $cands
+      # (Where the boot image saw no disk of that name, this one can be another's.)
+      [ $# = 3 ] && case "$short " in *" $3 "*) false ;; esac && { [ -z "$NAME_IMAGE" ] || [ "$b" = "$sys" ] || [ -n "$(name_place "$b")" ]; } &&
+        { name_is "$b" "$3" "the only disk left whose partitions fit"; left=again; break; }
+      fits=""
+      while IFS='|' read -r ref mp want must; do
+        [ "${dsk[$ref]}" = "$b" ] && case "$mp" in /?*) ;; *) false ;; esac || continue
+        for d in $cands; do
+          t=$(here "$d" "${num[$ref]}"); [ -n "${last[$t]+x}" ] || last[$t]=$(dumpe2fs -h "$t" 2>/dev/null | sed -n 's/^Last mounted on: *//p')
+          [ "${last[$t]}" = "$mp" ] && fits="$fits $d"
+        done
+      done <<< "$NAME_REFS"
+      fits=$(printf '%s\n' $fits | sort -u)
+      [ -n "$fits" ] && [ "$(printf '%s\n' "$fits" | wc -l)" = 1 ] && { name_is "$b" "$fits" "its file system was last mounted at the folder this system's line names"; left=again; break; }
+    done
+    [ -z "$left" ] || continue
+    fits=1; t=""
+    for b in $bases; do
+      d=$(name_place "$b")
+      case "$t " in *" $d "*) fits=0; break ;; esac; t="$t ${d:--}"   # hda and sda are both the first
+      if [ -z "$d" ]; then
+        # No disk at that place: it is gone when it fits none here either and,
+        # by the boot image's names, when the start does not wait for it. Else
+        # another can be the one that is missing: only /boot is sure to be here.
+        [ -z "${NAMEDISK[$b]:-}${fit[$b]:-}" ] && continue
+        [ -n "$NAME_IMAGE" ] && ! printf '%s\n' "$NAME_REFS" | grep -qE "^$b(p?[0-9]+)?\|.*\|must\$" && continue
+        [ "$(name_order "$sys")" = 0 ] || fits=0; open=" $sys"; continue
+      fi
+      if [ -n "${NAMEDISK[$b]:-}" ]; then [ "${NAMEDISK[$b]}" = "$d" ] || fits=0
+      else case "${fit[$b]:-} " in *" $d "*) ;; *) fits=0 ;; esac; fi
+    done
+    [ "$fits" = 1 ] || break
+    for b in $open; do
+      d=$(name_place "$b"); [ -n "$d" ] && [ -z "${NAMEDISK[$b]:-}" ] || continue
+      n="by the order of the disks"; [ -z "$NAME_IMAGE" ] || n="by the name the hcimig image had for it"
+      name_is "$b" "$d" "$n"; NAME_ORDER="$NAME_ORDER $b "
+      set -- "$1" "$root" ${fit[$b]}; [ $# -gt 3 ] || continue
+      t=$(printf '%s\n' "$NAME_REFS" | grep -E "^$b(p?[0-9]+)?\|[^|]" | cut -d'|' -f1,2 | tr '|\n' ' ,' | sed 's/,$//; s/ ,/,/g; s/,/, /g')
+      [ -z "$t" ] || warn "several disks fit $b of this system: it was taken for the disk $d $n. Check on the new VM that these folders hold what they should: $t"
+    done
+    break
+  done
+  while IFS='|' read -r ref mp want must; do
+    b=${dsk[$ref]}; d=${NAMEDISK[$b]:-}; t=${d:+$(here "$d" "${num[$ref]}")}
+    [ "$want" != new ] || case "$NAME_ORDER|$(fstype_of "$t")" in *" $b "*) t="" ;; *"|"|*"|swap") ;; *) t="" ;; esac
+    [ -z "$t" ] || [ "$mp" = / ] || line_fits "$t" "$mp" "$want" || t=""
+    if [ -n "$t" ]; then [ -n "${DEVMAP[$ref]:-}" ] || { DEVMAP["$ref"]=$t; GUESSED="$GUESSED $ref"; }; continue; fi
+    [ "$want|$must" != "new|" ] || warn "crypttab names $ref for $mp, a swap area with a new key at every start, and which partition of this VM that is cannot be told: the line is as it was, and the new VM starts without it. Write the partition's name in /dev/disk/by-partuuid there"
+    if [ "$must" = late ]; then   # it is asked about when it can be here
+      for f in ${d:-$TDISKS}; do
+        [ -n "$d" ] || case " ${NAMEDISK[*]:-} " in *" $f "*) continue ;; esac
+        t=$(here "$f" "${num[$ref]}"); [ -b "$t" ] || continue
+        line_fits "$t" "$mp" "$want" || [ -z "$(fstype_of "$t")" ] && must=must
+      done
+    fi
+    if [ "$must" = late ] || { [ "$must" != must ] && [ -n "$d" ] && [ -n "$mp" ] && [ "$want" != new ]; }; then
+      log "fstab or crypttab names $ref for $mp, and no partition here can be that one: the line is as it was, and this system starts without it"; continue
+    fi
+    [ "$must" != swap ] || warn "fstab names $ref as a swap area, and which partition of this VM that is cannot be told: the line is as it was, and the new VM starts without it (systemd first waits 90 seconds for it). On the new VM write the UUID of a swap area there, or take the line out"
+    [ "$must" = must ] || continue
+    case "$NAMES_OPEN" in *"$ref"*) continue ;; esac
+    cands=""; for f in ${all[$b]:-}; do case " ${NAMEDISK[*]:-} " in *" $f "*) ;; *) cands="$cands $f" ;; esac; done
+    NAMES_OPEN="$NAMES_OPEN${NAMES_OPEN:+, }$ref${mp:+ ($mp)}"
+    t="Write $([ "$want" = new ] && echo "the partition's name in /dev/disk/by-partuuid" || echo "the UUID of the file system") there on the source"
+    [ -n "$cands" ] || t="Was that disk left out of the copy? Then give the line the option nofail on the source, or take it out: the new VM would stop in its repair shell. If it was not: $t"
+    warn "$([ "$want" = crypt ] && echo crypttab || echo fstab) names $ref${mp:+ for $mp}, and which disk of this VM that is cannot be told (disks that fit:${cands:- none}): the line is as it was. $t, then cut over again"
+  done <<< "$NAME_REFS"
+  return 0
+}
+# END guessnames ------------------------------------------------------------------
+
+# Resolve an fstab spec to a device that exists here. A plain name counts
+# only when it is known which disk it means: that this image has a disk of
+# that name says nothing.
 resolve_spec() {
+  set -- "${1//[\"\']/}"   # mount and systemd take UUID="..." too, as blkid prints it
   case "$1" in
     UUID=*)      blkid -U "${1#UUID=}" 2>/dev/null ;;
     LABEL=*)     blkid -L "${1#LABEL=}" 2>/dev/null ;;
     PARTUUID=*)  blkid -t "PARTUUID=${1#PARTUUID=}" -o device 2>/dev/null | head -1 ;;
     PARTLABEL=*) blkid -t "PARTLABEL=${1#PARTLABEL=}" -o device 2>/dev/null | head -1 ;;
-    /dev/*)      if [ -n "${DEVMAP[$1]:-}" ]; then echo "${DEVMAP[$1]}"; elif [ -b "$1" ]; then echo "$1"; fi ;;
+    /dev/*)
+      if [ -n "${DEVMAP[$1]:-}" ]; then echo "${DEVMAP[$1]}"; return; fi
+      case "$1" in /dev/[shv]d[a-z]*|/dev/xvd*|/dev/cciss/*|/dev/ida/*|/dev/rd/*|/dev/nvme*|/dev/mmcblk*) return ;; esac
+      [ -b "$1" ] && echo "$1" ;;
   esac
 }
 for spec in "${!DEVMAP[@]}"; do fact scan devmap "$spec -> ${DEVMAP[$spec]}"; done
@@ -543,6 +939,142 @@ for dev in $(all_blockdevs); do
   t=$(fstype_of "$dev"); [ -n "$t" ] && fact scan filesystem "$dev: $t $(parttype_of "$dev")"
 done
 mark scan ok
+
+# BEGIN winwrite -----------------------------------------------------------------
+# What is written onto the volume of a copied Windows.
+#
+# Its registry files ("hives": SYSTEM, SOFTWARE), two things:
+# 1. A running Windows writes a change of its registry into a log beside the
+#    file first (SYSTEM.LOG1, SYSTEM.LOG2) and into the file up to an hour
+#    later; at its start it takes the logs over. The copy of a running machine
+#    is such a file. hivex, which edits it here, does not know the logs and
+#    marks the file as complete: Windows then leaves them out for good. So
+#    `hcimig hive settle` takes them over first, as Windows would.
+# 2. hivex writes by emptying the file and filling it again. On a volume that
+#    is full this leaves a cut registry, and a Windows that does not start. So
+#    the change is made in a work copy, that is checked, and only what differs
+#    is written into the file, in its place (`hcimig hive put`).
+HCIMIG_BIN=${HCIMIG_BIN:-/usr/bin/hcimig}
+HIVE_WHY=""    # why the last call failed
+HIVE_STATE=""  # what hive_load found (clean, applied, lost), or damaged
+WIN_DAMAGED="" # the registry file whose writing began and did not end (starts_result)
+
+# room_on PATH: free kilobytes of its file system.
+room_on() { df -Pk "$1" 2>/dev/null | awk 'NR==2{print $4}' | grep . || echo 0; }
+
+room_words() { echo "$(( $(room_on "$1") / 1024 )) MB are free on the volume"; }
+
+# win_room FOLDER FILE...: whether FILEs (or folders) fit into FOLDER with 32 MB
+# to spare, for what is more important and written after them, and for Windows'
+# own start. SPARE: another number of kilobytes, for what the new VM needs.
+win_room() {
+  local d=$1; shift
+  [ "$(room_on "$d")" -gt $(( $(du -ckL "$@" 2>/dev/null | awk 'END{print $1+0}') + ${SPARE:-32768} )) ]
+}
+
+# win_put SRC DST: a file onto the volume; one that did not arrive whole (no
+# room, an error of the disk) is taken away again, and an old DST stays.
+win_put() {
+  if cp -f "$1" "$2.hcimig-new" 2>/dev/null && cmp -s "$1" "$2.hcimig-new" && mv -f "$2.hcimig-new" "$2" 2>/dev/null; then return 0; fi
+  rm -f "$2.hcimig-new"; return 1
+}
+
+# win_put_dir SRC DST: the files of a driver package into a folder of its own,
+# all of them or none.
+win_put_dir() {
+  local f good=1
+  mkdir -p "$2" 2>/dev/null && SPARE=8192 win_room "$2" "$1" || good=0
+  for f in "$1"/*; do
+    [ "$good" = 1 ] && [ -f "$f" ] || continue
+    win_put "$f" "$2/${f##*/}" || good=0
+  done
+  [ "$good" = 1 ] && return 0
+  rm -rf -- "$2"; rmdir -p --ignore-fail-on-non-empty "$(dirname "$2")" 2>/dev/null
+  return 1
+}
+
+# hive_work HIVE: a name for a work copy, in memory or, when that is short,
+# beside the file.
+hive_work() {
+  local d
+  for d in /tmp "$(dirname "$1")"; do
+    win_room "$d" "$1" && { echo "$d/hcimig-work.hiv"; return 0; }
+  done
+  return 1
+}
+
+# hive_load HIVE NAME WORK: HIVE as Windows would have it at its next start.
+hive_load() {
+  local out
+  out=$("$HCIMIG_BIN" hive settle "$1" "$3" 2>&1) || { HIVE_WHY=${out:-it cannot be read}; return 1; }
+  HIVE_STATE=${out%% *}
+  case "$HIVE_STATE" in
+    applied)
+      log "registry $2: the copy was made while Windows ran; the last changes were only in the log beside the file and are taken over, as Windows does at its start ($out)"
+      fact registry "log_$2" "$out" ;;
+    lost) HIVE_WHY=${out#lost } ;;
+  esac
+}
+
+# hive_put WORK HIVE NAME
+hive_put() {
+  local out rc
+  out=$("$HCIMIG_BIN" hive put "$1" "$2" 2>&1); rc=$?
+  [ "$rc" = 0 ] && return 0
+  HIVE_WHY=$out
+  [ "$rc" = 1 ] || { HIVE_STATE=damaged; WIN_DAMAGED=$3; warn "Windows: the registry file $3 on the new disk is damaged ($out): this Windows will not start. Make the final copy again"; }
+  return 1
+}
+
+# hive_settle HIVE NAME: takes the log over at once, for all that reads HIVE
+# from here on. A log that cannot be taken over is left to hive_merge: a file
+# that is not changed here is still Windows' own business.
+hive_settle() {
+  local w
+  w=$(hive_work "$1") || return 0
+  hive_load "$1" "$2" "$w" && [ "$HIVE_STATE" = applied ] && hive_put "$w" "$1" "$2"
+  rm -f "$w"; return 0
+}
+
+# hive_merge HIVE NAME REGFILE: the lines of REGFILE into HIVE. When it fails,
+# HIVE is what it was and HIVE_WHY says why.
+hive_merge() {
+  local w out lost="" rc=1
+  w=$(hive_work "$1") || { HIVE_WHY="no room for a work copy, neither in memory nor on the volume"; return 1; }
+  if hive_load "$1" "$2" "$w"; then
+    [ "$HIVE_STATE" = lost ] && lost=$HIVE_WHY
+    if ! out=$(hivexregedit --merge --prefix "HKEY_LOCAL_MACHINE\\$2" "$w" "$3" 2>&1); then HIVE_WHY=$(printf '%s' "$out" | tail -1)
+    elif ! out=$("$HCIMIG_BIN" hive check "$w" 2>&1); then HIVE_WHY=$out
+    elif hive_put "$w" "$1" "$2"; then rc=0
+    fi
+  fi
+  rm -f "$w"
+  if [ "$rc" = 0 ] && [ -n "$lost" ]; then
+    warn "Windows: the copy was made while Windows ran, and the last changes of its registry ($2, up to about an hour) were only in a log that cannot be taken over: $lost. The new VM has the settings of before them. To have them all, shut the source down and copy once more"
+    fact registry "log_$2" "lost: $lost"
+  fi
+  return "$rc"
+}
+# win_hibernated ROOT: a Windows that was hibernated, or shut down with Fast
+# Startup (the default of a PC), keeps its kernel in hiberfil.sys and wakes it
+# up at the next start: on the new VM a kernel made on other hardware, which
+# still holds the state of a disk that was written here. The first page of
+# the file has the mark the boot manager looks for. It becomes zeros, as
+# Windows leaves it after it has woken up, and Windows starts afresh.
+# (ntfs-3g deletes such a file at the mount: remove_hiberfile.)
+win_hibernated() {
+  local f
+  f=$(ci "$1" hiberfil.sys) && [ -f "$f" ] && [ ! -L "$f" ] || return 0
+  case "$(head -c 4 "$f" 2>/dev/null | tr -d '\0')" in hibr|HIBR) ;; *) return 0 ;; esac
+  dd if=/dev/zero of="$f" bs=4096 count=1 conv=notrunc 2>/dev/null; sync "$f" 2>/dev/null
+  if [ -z "$(head -c 4096 "$f" 2>/dev/null | tr -d '\0')" ]; then
+    log "Windows was hibernated, or shut down with Fast Startup, when it was copied. That state belongs to the old hardware and is given up: the new VM starts Windows afresh"
+    fact mount hibernated "given up: Windows starts afresh"
+  else
+    warn "Windows was hibernated when it was copied, and that state could not be given up: the new VM would wake up a system made for the old hardware. If it stops or hangs at its first start, choose \"Delete restoration data\" on its console, or start the source, shut it down with \"shutdown /s /t 0\" and copy once more"
+  fi
+}
+# END winwrite -------------------------------------------------------------------
 
 # BEGIN agent-cleanup --------------------------------------------------------
 # The source's disks were copied block for block, so the hcimig agent that
@@ -622,6 +1154,7 @@ ac_task() {
   fi
   # Its registration in the offline registry.
   sw=$(ci "$win" System32 config SOFTWARE) || { [ -n "$did" ] || ac_report missing "task $name"; return 0; }
+  hive_settle "$sw" SOFTWARE
   if ! hivexget "$sw" "$AC_TASKROOT\\Tree\\hcimig-agent" >/dev/null 2>&1; then
     [ -n "$did" ] || ac_report missing "task $name"
     return 0
@@ -640,14 +1173,8 @@ ac_task() {
       ac_report refused "task registration $id" "its path is $path, not \\hcimig-agent"
     fi
   fi
-  cp -f "$sw" "$sw.hcimig-bak"
-  if hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$sw" "$reg" 2>/tmp/hivex-task.log; then
-    ac_report removed "task $name (its registration in the registry)"
-    rm -f "$sw.hcimig-bak"
-  else
-    cp -f "$sw.hcimig-bak" "$sw"; rm -f "$sw.hcimig-bak"
-    ac_report refused "task $name (its registration)" "the registry could not be changed: $(tail -1 /tmp/hivex-task.log 2>/dev/null)"
-  fi
+  if hive_merge "$sw" SOFTWARE "$reg"; then ac_report removed "task $name (its registration in the registry)"
+  else ac_report refused "task $name (its registration)" "the registry could not be changed: $HIVE_WHY"; fi
   rm -f "$reg"
   return 0
 }
@@ -748,15 +1275,17 @@ ac_one() { # root linux|windows system-drive kind path
 # In each folder named hcimig that is there: its log-spool-* folders (not a
 # link; one marked as a Hyper-V host reader's is left, as on the source),
 # then the folder itself when it is empty. Anything else in it stays and is
-# said. Nothing is said of a place that is not there.
+# said. Nothing is said of a place that is not there. With a fourth word the
+# agent stays: only spools go, and no user's folders are looked through (that
+# is asked of every machine, and a terminal server has thousands of users).
 ac_sweep() {
-  local root=$1 os=$2 sd=$3 ci=0 c gp full s shown users u h base
+  local root=$1 os=$2 sd=$3 stays=${4:-} ci=0 c gp full s shown users u h base
   local -a cands=()
   local -A seen=()
   if [ "$os" = windows ]; then
     ci=1
     cands+=(/Windows/System32/config/systemprofile/AppData/Local/hcimig /Windows/Temp/hcimig)
-    if users=$(ac_resolve "$root" /Users 1 2>/dev/null) && [ -d "$root$users" ] && [ ! -L "$root$users" ]; then
+    if [ -z "$stays" ] && users=$(ac_resolve "$root" /Users 1 2>/dev/null) && [ -d "$root$users" ] && [ ! -L "$root$users" ]; then
       while IFS= read -r u; do
         [ -n "$u" ] && [ ! -L "$u" ] || continue
         cands+=("$users/${u##*/}/AppData/Local/hcimig" "$users/${u##*/}/AppData/Local/Temp/hcimig")
@@ -764,7 +1293,7 @@ ac_sweep() {
     fi
   else
     cands+=(/tmp/hcimig /var/tmp/hcimig /root/.cache/hcimig /var/lib/hcimig)
-    if [ -f "$root/etc/passwd" ] && [ ! -L "$root/etc/passwd" ]; then
+    if [ -z "$stays" ] && [ -f "$root/etc/passwd" ] && [ ! -L "$root/etc/passwd" ]; then
       while IFS=: read -r _ _ _ _ _ h _; do
         case "$h" in /|"") continue ;; /*) ;; *) continue ;; esac
         case "$h" in *..*) continue ;; esac
@@ -794,6 +1323,7 @@ ac_sweep() {
       rm -rf --one-file-system -- "$s" 2>/dev/null
       if [ -e "$s" ]; then ac_report refused "$u" "could not be deleted completely"; else ac_report removed "$u"; fi
     done <<< "$(find "$full" -mindepth 1 -maxdepth 1 -type d -iname 'log-spool-*' 2>/dev/null)"
+    [ -z "$stays" ] || continue
     if [ -z "$(ls -A "$full" 2>/dev/null)" ]; then
       if rmdir -- "$full" 2>/dev/null; then ac_report removed "$shown"; else ac_report refused "$shown" "could not be deleted"; fi
     else
@@ -802,10 +1332,40 @@ ac_sweep() {
   done
   return 0
 }
+# ac_noted root linux|windows system-drive: what the agent had noted in its state
+# folder of the machine it ran on. The final copy reads that folder before it
+# ends, so the new VM has it as it was at that moment of the source:
+#   stopped-services.json   the services stopped for that very copy: a copied
+#       agent that is started takes the copy for broken off, starts them and
+#       tells the manager, in the source's name, that the source serves again
+#   kernel-logger-started   (Windows) that the NT Kernel Logger's session is
+#       hcimig's own: it would end the one of another program
+#   shadowset-try.txt, shadows.txt   (Windows) the shadow copies that were just
+#       being made on the source, which count here as a try that never ended
+ac_noted() {
+  local root=$1 os=$2 sd=$3 ci=0 dir=/var/lib/hcimig f u
+  local -a files=(stopped-services.json stopped-services.json.new)
+  [ "$os" != windows ] || { ci=1; dir=/ProgramData/hcimig; files+=(kernel-logger-started shadowset-try.txt shadows.txt); }
+  dir=$(ac_resolve "$root" "$dir" "$ci" 2>/dev/null) && [ -d "$root$dir" ] && [ ! -L "$root$dir" ] || return 0
+  for f in "${files[@]}"; do
+    [ -f "$root$dir/$f" ] && [ ! -L "$root$dir/$f" ] || continue
+    if [ "$os" = windows ]; then u="$sd$(printf '%s' "$dir/$f" | tr / '\\')"; else u=$dir/$f; fi
+    if rm -f -- "$root$dir/$f" 2>/dev/null && [ ! -e "$root$dir/$f" ]; then ac_report removed "$u"; else ac_report refused "$u" "could not be deleted"; fi
+  done
+}
 # agent_cleanup guest-root linux|windows: once, on the system the agent ran on.
+# An agent that the migration keeps stays in the copy too, but not what it had
+# noted on the source, nor its log spool: the lines in it are the source's, and
+# what this copy would add to it has the numbers of the source's next ones.
 agent_cleanup() {
   local root=$1 os=$2 sd kind p
-  [ "$(opt agent_cleanup 0)" = 1 ] && [ "$(opt agent_os "")" = "$os" ] && [ "$AGENT_CLEANUP_DONE" != 1 ] || return 0
+  if [ "$(opt agent_cleanup 0)" != 1 ]; then
+    local CUR=agent-cleanup
+    ac_noted "$root" "$os" C:
+    ac_sweep "$root" "$os" C: stays
+    return 0
+  fi
+  [ "$(opt agent_os "")" = "$os" ] && [ "$AGENT_CLEANUP_DONE" != 1 ] || return 0
   AGENT_CLEANUP_DONE=1
   mark agent-cleanup start
   sd=$(opt agent_system_drive C: | tr a-z A-Z)
@@ -813,6 +1373,7 @@ agent_cleanup() {
     [ -n "$kind" ] && [ -n "$p" ] || continue
     ac_one "$root" "$os" "$sd" "$kind" "$p"
   done <<< "$(opt agent_paths "")"
+  ac_noted "$root" "$os" "$sd"
   ac_sweep "$root" "$os" "$sd"
   sync
   log "RESULT agent-cleanup removed=$AC_REMOVED not-found=$AC_MISSING refused=$AC_REFUSED skipped=$AC_SKIPPED"
@@ -824,8 +1385,57 @@ agent_cleanup() {
 # --------------------------------------------------------------------------
 # Linux
 
+# BEGIN roroot -------------------------------------------------------------------
+# A system can keep its root read-only by itself: on SLE Micro, openSUSE
+# MicroOS and Leap Micro it is a Btrfs snapshot with that property. It mounts
+# for writing without a word, and then takes no change. The property is taken
+# off for the adaptation and set again at its end, as SUSE's own updater does.
+# On some of them /etc is an overlay whose upper layer is in /var: a file
+# there hides the one in the snapshot, so the changes are made through it.
+ROOT_WAS_RO=""; ETC_OVER=""
+root_open() { # DEVICE: fails when the root takes no change
+  local why
+  if [ "$(btrfs property get -ts "$R" ro 2>/dev/null)" = "ro=true" ] && btrfs property set -ts "$R" ro false 2>/dev/null; then
+    ROOT_WAS_RO=1; trap root_close EXIT
+    log "the root of this system is a read-only snapshot: it is writable while it is adapted, and read-only again afterwards"
+    fact mount root_readonly "yes: opened for the adaptation"
+  fi
+  if why=$( { : > "$R/etc/.hcimig-write"; } 2>&1 ); then rm -f "$R/etc/.hcimig-write"; return 0; fi
+  why=${why##*: }
+  # No room for one more file is no reason to leave a system as it is: what is
+  # there can still be changed, and each step says what it could not write.
+  [ "$why" != "No space left on device" ] || return 0
+  warn "the root file system $1 takes no change (${why:-no reason given}): nothing in this system was adapted"
+  starts_is unknown "its root file system $1 takes no change (${why:-no reason given}), so nothing in it was adapted"
+  return 1
+}
+etc_overlay() { # when /var is mounted
+  local o k v l="" u="" w=""
+  o=$(awk '$2 == "/etc" && $3 == "overlay" { print $4; exit }' "$R/etc/fstab" 2>/dev/null); [ -n "$o" ] || return 0
+  while IFS='=' read -r k v; do
+    case "$k" in lowerdir|upperdir|workdir) ;; *) continue ;; esac
+    v=$(printf '%s\n' "$v" | tr ':' '\n' | sed "s#^/sysroot/#/#; s#^#$R#" | tr '\n' ':'); v=${v%:}
+    case "$k" in lowerdir) l=$v ;; upperdir) u=$v ;; workdir) w=$v ;; esac
+  done < <(printf '%s\n' "$o" | tr ',' '\n')
+  if [ -d "$u" ] && mkdir -p "$w" && mount -t overlay overlay -o "lowerdir=$l,upperdir=$u,workdir=$w" "$R/etc" 2>/dev/null; then
+    ETC_OVER=1; fact mount etc_overlay "changes go to ${u#"$R"}"
+  else warn "the upper layer of /etc (${u#"$R"}) could not be opened: a file in it hides what is changed in the snapshot"; fi
+}
+root_close() {
+  if [ -n "$ETC_OVER" ]; then
+    # What mounts /etc at the start reads the fstab below it.
+    umount "$R/etc" 2>/dev/null || umount -l "$R/etc" 2>/dev/null; ETC_OVER=""
+    [ "$ADAPT" != 1 ] || [ "$(opt fix_names 1)" != 1 ] || fix_device_names fstab "$R/etc/fstab"
+  fi
+  [ -n "$ROOT_WAS_RO" ] || return 0
+  btrfs property set -ts "$R" ro true 2>/dev/null || warn "the root of this system could not be made read-only again: on the new VM run: btrfs property set -ts / ro true"
+  ROOT_WAS_RO=""; trap - EXIT
+}
+# END roroot ---------------------------------------------------------------------
+
 umount_root() {
   mark unmount start
+  root_close
   for m in dev/pts dev proc sys run; do umount -l "$R/$m" 2>/dev/null; done
   umount -R "$R" 2>/dev/null || umount -l "$R" 2>/dev/null
   mark unmount ok "Linux root unmounted"
@@ -882,7 +1492,7 @@ xen_menu() {
   # support virtio!" (SUSE 11 on the lab, 2026-12-15).
   [ -z "$plain" ] || log "this system also has a kernel for a Xen host (${xen# }): the platform's guest tools do not install while it is there. Remove that kernel package in the new VM (it cannot start here); the tools are tried again at the next start"
   if [ -z "$plain" ]; then
-    warn "every kernel of this system (${xen# }) runs only on a Xen host: the new VM will NOT start. Install the distribution's ordinary kernel on the source (SUSE: kernel-default; Red Hat: kernel), then cut over again"
+    warn "every kernel of this system (${xen# }) runs only on a Xen host: the new VM will not start. Install the distribution's ordinary kernel on the source (SUSE: kernel-default; Red Hat: kernel), then cut over again"
     return 0
   fi
   for f in "$R/boot/grub/grub.conf" "$R/boot/grub/menu.lst"; do
@@ -904,8 +1514,9 @@ xen_menu() {
       fine) continue ;;
       "") warn "${f#$R}: the entry this system starts by default needs a Xen host, and no entry starts an ordinary kernel (installed: ${plain# }): the new VM will not start by itself; add an entry for it on the source, then cut over again"; continue ;;
     esac
-    edit_inplace "$f" -E "s/^([[:space:]]*default[[:space:]=]+)([0-9]+|saved).*/\\1$new/"
-    grep -qE '^[[:space:]]*default[[:space:]=]' "$f" || { edit_inplace "$f" "1i default $new"; }
+    if grep -qE '^[[:space:]]*default[[:space:]=]' "$f"; then edit_inplace "$f" -E "s/^([[:space:]]*default[[:space:]=]+)([0-9]+|saved).*/\\1$new/"
+    else edit_inplace "$f" "1i default $new"; fi || {
+      warn "${f#$R}: the entry this system starts by default needs a Xen host, and the menu could not be changed: choose the entry with number $new (the first is 0) at the new VM's console at its first start"; continue; }
     log "${f#$R}: the default entry needs a Xen host and cannot start here: the menu now starts entry $new, with an ordinary kernel ($(awk -v w="$new" 'BEGIN { n = -1 } /^[ \t]*title[ \t=]/ { if (++n == w) { sub(/^[ \t]*title[ \t=]+/, ""); print; exit } }' "$f"))"
     fact grub default "${f#$R}: ${def:-0} -> $new (the entry before needs Xen)"
   done
@@ -924,11 +1535,16 @@ kernel_never_has() {
 # default), the one /boot/vmlinuz points at (Debian, Ubuntu), and one that
 # GRUB_DEFAULT or the saved entry (grubenv) names. When the default is a
 # number other than 0 or a name without a kernel version of this system,
-# which entry starts cannot be told: every kernel is printed.
+# which entry starts cannot be told: every kernel is printed. A kernel without
+# a ramdisk that no entry of the boot menu names is not one of them: an update
+# that found /boot full leaves it behind, and the system goes on with the
+# kernel before it.
 boot_kernels() {
-  local all k def="" saved="" e f out=""
+  local all k def="" saved="" e f out="" menu
   all=$(guest_kernels)
   [ -n "$all" ] || return 0
+  menu=$(printf '%s\n' "${BOOT_ENTRIES:-}" | awk -F'|' '$4 == "menu" { print $1 }')
+  [ -z "$menu" ] || all=$(for k in $all; do { printf '%s\n' "$menu" | grep -qxF -- "$k" || ramdisk_of "$k" >/dev/null; } && echo "$k"; done)
   def=$(sed -n 's/^[[:space:]]*GRUB_DEFAULT=//p' "$R/etc/default/grub" 2>/dev/null | tail -1 | tr -d "\"'")
   if [ "$def" = saved ]; then
     for e in "$R"/boot/grub/grubenv "$R"/boot/grub2/grubenv "$R"/boot/efi/EFI/*/grubenv; do
@@ -964,7 +1580,8 @@ left_out() {
 # refuses while such a kernel has a config and a ramdisk in /boot; field
 # 2026-12-21). Moved, not deleted; no package script runs, the boot menu
 # and the package database are not changed (owner 2026-12-21: automatic
-# when it is safe). Returns 1, moving nothing, when that cannot be told.
+# when it is safe). Returns 1, moving nothing, when that cannot be told or
+# there is no room for them.
 move_leftover() {
   local k=$1 f files="" dst="/var/backups/hcimig-leftover-kernel-$1"
   [ -d "$R/var/lib/dpkg/info" ] || return 1
@@ -975,6 +1592,9 @@ move_leftover() {
   done
   [ -n "$files" ] || return 1
   mkdir -p "$R$dst" || return 1
+  # From a /boot of its own they are copied: not when that fills the root.
+  # shellcheck disable=SC2086
+  [ "$(stat -c %d "$R/boot")" = "$(stat -c %d "$R$dst")" ] || ( cd "$R/boot" && win_room "$R$dst" $files ) || { rmdir "$R$dst" 2>/dev/null; return 1; }
   chmod 700 "$R$dst"
   for f in $files; do
     mv "$R/boot/$f" "$R$dst/" || { warn "moving /boot/$f aside failed: what was moved is in $dst"; return 1; }
@@ -1021,25 +1641,126 @@ leftover_hint() {
 # kernels would spend minutes of the cutover on it. The disks are a copy,
 # byte for byte, so nothing else the ramdisk holds has changed.
 RAMDISK_NEEDS="virtio_blk virtio_scsi virtio_pci ata_piix sd_mod"
-# ramdisk_list IMG: the names of the files in a ramdisk of the guest, by the
-# guest's own listing tool; a system that has none (Red Hat / CentOS 4 and
-# 5: mkinitrd only) has a plain compressed cpio archive, which is read from
-# here. Without this such a ramdisk counted as "lacks the VirtIO driver"
-# right after it had been rebuilt with it (seen on CentOS 5.4).
+# ramdisk_list IMG: the names of the files in a ramdisk of the guest. They are
+# read from here: the guest's own tool takes five times as long (Rocky Linux 9:
+# 3 s and more), each ramdisk is looked at several times in the cutover, and
+# some systems have no such tool (Red Hat / CentOS 4 and 5, Alpine). It is
+# asked where the list lacks the program that a start begins with: a ramdisk
+# packed in a way that is not known here. What it says needs that program too:
+# the tool of Ubuntu 14.04 and Debian 7 prints the file's name, and nothing more
+# of a ramdisk that has processor microcode in front. A ramdisk inside a unified
+# kernel image (one .efi file with the kernel) is always read from here.
 ramdisk_list() {
-  local img=$1 list c
-  list=$(chroot "$R" sh -c "lsinitramfs '$img' 2>/dev/null || lsinitrd '$img' 2>/dev/null || lsinitcpio '$img' 2>/dev/null" 2>/dev/null)
-  if [ -z "$list" ] && [ -f "$R$img" ]; then
-    for c in "gzip -dc" "xz -dc" "zstd -dc" "bzip2 -dc" "cat"; do
-      list=$($c "$R$img" 2>/dev/null | cpio -it 2>/dev/null)
-      [ -n "$list" ] && break
-    done
-  fi
+  local img=$1 list="" t start='(^|[ /])(init|linuxrc)( |$)'
+  case "$img" in
+    *.efi)
+      t=$(mktemp) && pe_section "$R$img" .initrd > "$t" && list=$(archive_list "$t"); rm -f "$t" ;;
+    *)
+      [ ! -f "$R$img" ] || list=$(archive_list "$R$img") || list=""
+      if ! printf '%s\n' "$list" | grep -qE "$start"; then
+        t=$(chroot "$R" sh -c "lsinitramfs '$img' 2>/dev/null || lsinitrd '$img' 2>/dev/null || lsinitcpio '$img' 2>/dev/null" 2>/dev/null)
+        { [ -z "$list" ] || printf '%s\n' "$t" | grep -qE "$start"; } && list=$t
+      fi ;;
+  esac
   [ -n "$list" ] && printf '%s\n' "$list"
 }
+# archive_list FILE: a ramdisk is one or more cpio archives, one behind the
+# other; those at its beginning are not compressed (processor microcode, on
+# newer Ubuntu the modules too), the last one mostly is.
+archive_list() {
+  local o
+  o=$(archive_main "$1" 3>&1 >/dev/null) || return 1   # the names are printed below
+  archive_main "$1" 3>/dev/null
+  [ -z "$o" ] || unpack_from "$1" "$o" | cpio -it 2>/dev/null
+}
+# archive_main FILE: prints the names in the uncompressed archives, and on
+# descriptor 3 where the compressed one begins (nothing: there is none).
+archive_main() {
+  perl -e '
+    open my $f, "<", $ARGV[0] or exit 1; binmode $f; open my $w, ">&=", 3;
+    my ($size, $o, $s) = (-s $f, 0, 0);
+    while ($o + 110 <= $size) {
+      my ($h, $n); seek $f, $o, 0; read $f, $h, 110;
+      if ($h !~ /^07070[12]/) { print $w "$o\n"; last }
+      my ($len, $nl) = (hex(substr $h, 54, 8), hex(substr $h, 94, 8));
+      exit 1 if $nl > 65536; read $f, $n, $nl; $n =~ s/\0.*//s;
+      $o = $s + (($o - $s + 110 + $nl + 3) & ~3); $o = $s + (($o - $s + $len + 3) & ~3);
+      if ($n ne "TRAILER!!!") { print "$n\n"; next }
+      my $b; seek $f, $o, 0;   # zeros fill the room up to the next archive
+      while (read $f, $b, 4096) { if ($b =~ /[^\0]/) { $o += $-[0]; last } $o += length $b }
+      $s = $o;
+    }' "$1"
+}
+unpack_from() { # FILE OFFSET: the compressed archive that begins there
+  local c
+  case "$(od -An -tx1 -j "$2" -N 6 "$1" | tr -d ' \n')" in
+    1f8b*) c="gzip -dc" ;; fd377a585a00) c="xz -dc" ;; 28b52ffd*) c="zstd -dc" ;; 425a68*) c="bzip2 -dc" ;;
+    5d0000*) c="xz --format=lzma -dc" ;; 02214c18*|04224d18*) c="lz4 -dc" ;; *) return 1 ;;
+  esac
+  tail -c +$(($2 + 1)) "$1" | $c 2>/dev/null
+}
+# pe_section FILE NAME: the content of a section of an EFI program.
+pe_section() {
+  perl -e '
+    my ($h, $b); open my $f, "<", $ARGV[0] or exit 1; binmode $f; binmode STDOUT;
+    read $f, $h, 4096; exit 1 if substr($h, 0, 2) ne "MZ";
+    my $p = unpack "V", substr $h, 60, 4; exit 1 if $p > 2048 || substr($h, $p, 4) ne "PE\0\0";
+    my ($n, $t) = (unpack("v", substr $h, $p + 6, 2), $p + 24 + unpack("v", substr $h, $p + 20, 2));
+    for my $i (0 .. $n - 1) {
+      my ($name, $vs, $va, $rs, $at) = unpack "Z8V4", substr $h, $t + 40 * $i, 24;
+      next if $name ne $ARGV[1]; $rs = $vs if $vs && $vs < $rs; seek $f, $at, 0;
+      while ($rs > 0) { my $k = read $f, $b, $rs > 1048576 ? 1048576 : $rs; last if !$k; print $b; $rs -= $k }
+      exit 0;
+    }
+    exit 1' "$1" "$2"
+}
 ramdisk_ready() {
-  local kver=$1 img=$2 list m
+  local re old
   [ "$(opt fix_rebuild_ramdisk 0)" = 1 ] && return 1
+  re=$(plain_md_args) && ramdisk_args "$2" | grep -qiE "$re" && { fact initramfs lacks "$2: it waits for a RAID set that is a plain disk here"; return 1; }
+  ramdisk_has "$1" "$2" || return 1
+  # LVM's settings in it are older than the system's own when those were
+  # changed since: just now for the new disks, or by the administrator.
+  [ -n "${LVM_CHANGED:-}" ] || [ -n "$(find "$R/etc/lvm" -maxdepth 1 -name 'lvm*.conf' -newercm "$R$2" 2>/dev/null)" ] || return 0
+  old=$(ramdisk_lvm "$2"); [ -z "$old" ] || { fact initramfs lacks "$2: the changed settings of LVM ($(echo $old))"; return 1; }
+}
+# ramdisk_lvm IMG [NAMES OF ITS FILES, ITS ARCHIVE UNPACKED]: the files in it
+# with settings of LVM that can keep it from the new disks: the list that was
+# moved aside (lvm_guest), or a copy of lvm.conf or lvmlocal.conf with a filter
+# that the system's own does not have, or no longer has. Most ramdisks have
+# neither, and LVM then uses every disk there. One that cannot be read counts
+# as having the filter that was changed.
+ramdisk_lvm() {
+  local names f o d was
+  [ -n "${LVM_CHANGED:-}${LVM_PVS:-}" ] || return 0
+  names=$(printf '%s\n' "${2:-$(ramdisk_list "$1")}" | grep -oE 'etc/lvm/[^ ]+$' | sort -u)
+  case "${LVM_CHANGED:-}" in *list*) printf '%s\n' "$names" | grep -xF "etc/lvm/$LVM_LIST" ;; esac
+  names=$(printf '%s\n' "$names" | grep -xE 'etc/lvm/lvm(local)?\.conf') || return 0
+  # Of two files with one name the later one counts, as at the start.
+  d=$(mktemp -d)
+  if [ -n "${3:-}" ]; then cat "$3"; elif o=$(archive_main "$R$1" 3>&1 >/dev/null) && [ -n "$o" ]; then unpack_from "$R$1" "$o"; fi |
+    ( cd "$d" && cpio -idu --quiet --no-absolute-filenames '*etc/lvm/lvm*.conf' ) 2>/dev/null
+  for f in $names; do
+    if [ -f "$d/$f" ]; then was=$(lvm_filter show "$d/$f"); [ -z "$was" ] || [ "$was" = "$(lvm_filter show "$R/$f" 2>/dev/null)" ] || echo "$f"
+    else case "${LVM_CHANGED:-}" in *filter*) echo "$f" ;; esac; fi
+  done
+  rm -rf "$d"
+}
+# ramdisk_args IMG: what dracut wrote into a ramdisk for the kernel's command
+# line. SUSE keeps there what to open before the root (LVM, RAID, encryption),
+# and the start waits for each of them for ever.
+ramdisk_args() {
+  local o
+  o=$(archive_main "$R$1" 3>&1 >/dev/null) && [ -n "$o" ] || return 0
+  unpack_from "$R$1" "$o" | cpio -i --quiet --to-stdout '*etc/cmdline.d/*' 2>/dev/null
+}
+# plain_md_args: a pattern for those that name a RAID set that is a plain disk
+# here; fails when there is no such set.
+plain_md_args() {
+  [ -n "${PLAIN_MD_UUIDS:-}" ] && echo "rd[._]md[._]uuid=($(printf '%s\n' $PLAIN_MD_UUIDS | sed 's/./&[:-]*/g' | paste -sd'|' -))"
+}
+ramdisk_has() { # KVER IMG: only the drivers
+  local kver=$1 img=$2 list m
   list=$(ramdisk_list "$img")
   [ -n "$list" ] || { fact initramfs unreadable "$img"; return 1; }
   for m in $RAMDISK_NEEDS; do
@@ -1074,155 +1795,632 @@ ramdisk_steps() {
   done | grep -oE 'vgscan|vgchange|raidautorun|mdadm|dm create|cryptsetup|mkrootdev' | sort -u
 }
 
+# A new ramdisk is never written over the one the system has. It is built
+# aside, looked through, and put in its place only when it is whole and
+# there is room for it: a /boot that is nearly full is common, and a tool
+# that writes straight into it leaves a ramdisk cut short, or none at all,
+# and ends without an error (seen with dracut 057).
+RAMDISK_ROOM=1048576   # bytes that must stay free beside a new ramdisk
+RAMDISK_DIR=""         # where new ones are built, as the guest sees it
+RAMDISK_WHY=""         # why put_ramdisk did not put one in place
+RAMDISK_DID=""         # what add_drivers did to one
+mib() { echo $(( ($1 + 1048575) / 1048576 )); }
+ramdisk_dir() {
+  local d n best="" most=-1
+  [ -z "$RAMDISK_DIR" ] || return 0
+  for d in /var/tmp /run /tmp; do
+    [ -d "$R$d" ] && [ ! -L "$R$d" ] || continue
+    n=$(free_bytes "$R$d"); n=${n:-0}
+    [ "$n" -gt "$most" ] && { most=$n; best=$d; }
+    [ "$most" -ge 1073741824 ] && break
+  done
+  RAMDISK_DIR=$(mktemp -d "$R$best/hcimig-ramdisk.XXXXXX" 2>/dev/null)
+  RAMDISK_DIR=${RAMDISK_DIR#"$R"}
+  [ -n "$RAMDISK_DIR" ]
+}
+# ramdisk_of KVER: the ramdisk file of a kernel, as the guest sees it: by
+# its name, else the one the boot menu starts it with.
+ramdisk_of() {
+  local c
+  for c in "/boot/initramfs-$1.img" "/boot/initrd.img-$1" "/boot/initrd-$1" "/boot/initrd-$1.img" "$(boot_entry "$1" 3)"; do
+    [ -n "$c" ] && [ -e "$R$c" ] && { echo "$c"; return 0; }
+  done
+  return 1
+}
+# kernel_file KVER: its kernel file; none: it cannot be what the system starts.
+kernel_file() {
+  local c t
+  for c in "/boot/vmlinuz-$1" "/boot/vmlinux-$1" "/boot/kernel-$1" "/boot/Image-$1" "/boot/bzImage-$1" "$(boot_entry "$1" 2)"; do
+    [ -n "$c" ] && [ -e "$R$c" ] && { echo "$c"; return 0; }
+  done
+  # By another name, and in no menu that is read here (Slackware:
+  # vmlinuz-huge-... and vmlinuz-generic-..., LILO): what /boot/vmlinuz
+  # points at is the one that starts.
+  t=$(readlink "$R/boot/vmlinuz" 2>/dev/null)
+  for c in "$R/boot/${t##*/}" "$R"/boot/vmlinuz* "$R"/boot/bzImage* "$R"/boot/kernel*; do
+    c=${c#"$R"}; case "$c" in *rescue*) continue ;; esac
+    [ -f "$R$c" ] && [ "$(kernel_version "$c" -)" = "$1" ] && { echo "$c"; return 0; }
+  done
+  return 1
+}
+# The kernels as the boot menu starts them, one line each, as the guest sees
+# the files: VERSION|KERNEL|RAMDISK|menu (the last: a menu names it, it is not
+# only a file in /boot). Many systems do not name the files by
+# the version: Arch takes the package's name, Alpine the flavour, GRUB2-BLS
+# and systemd-boot keep both in folders of the EFI partition, and a unified
+# kernel image is one file. read_boot_entries is called when /boot is
+# mounted, and again when the files may have changed.
+BOOT_ENTRIES=""
+read_boot_entries() { BOOT_ENTRIES=$(boot_entries); }
+boot_entry() { printf '%s\n' "$BOOT_ENTRIES" | awk -F'|' -v k="$1" -v n="$2" '$1 == k && $n != "" { print $n; exit }'; } # KVER FIELD
+boot_entries() {
+  local f v k r x n
+  { for f in "$R"/boot/loader/entries/*.conf "$R"/boot/efi/loader/entries/*.conf "$R"/efi/loader/entries/*.conf \
+      "$R"/boot/grub/grub.cfg "$R"/boot/grub2/grub.cfg "$R"/boot/efi/EFI/*/grub.cfg "$R"/efi/EFI/*/grub.cfg \
+      "$R"/boot/grub/menu.lst "$R"/boot/grub/grub.conf "$R"/boot/extlinux/extlinux.conf "$R"/boot/extlinux.conf; do
+      # Of each entry: the version it names, its kernel, its ramdisks.
+      [ -f "$f" ] && tr -d "\"'" < "$f" | awk '
+        function out() { if (k != "") print (v == "" ? "-" : v) "|" k "|" r; k = r = "" }
+        { key = tolower($1) }
+        key ~ /^(menuentry|title|label)$/ { out() }
+        key == "version" { v = $2 }
+        key ~ /^(linux|linux16|linuxefi|kernel)$/ { out(); for (i = 2; i <= NF && $i ~ /^--/; i++); k = $i }
+        key ~ /^(initrd|initrd16|initrdefi)$/ { for (i = 2; i <= NF; i++) r = r " " $i }
+        key == "append" { for (i = 2; i <= NF; i++) if ($i ~ /^initrd=/) r = r " " substr($i, 8) }
+        END { out() }'
+    done
+  } 2>/dev/null | while IFS='|' read -r v k r; do
+    case "$k$r" in *rescue*|*fallback*) continue ;; esac
+    k=$(boot_path "$k") && v=$(kernel_version "$k" "$v") || continue
+    n=; for x in ${r//,/ }; do case "$x" in *ucode*|*'$'*) ;; *) n=$(boot_path "$x") ;; esac; done
+    echo "$v|$k|$n|menu"
+  done
+  # What no menu here names: the files themselves, a ramdisk by the same ending.
+  for f in "$R"/boot/vmlinuz-*; do
+    [ -f "$f" ] && k=${f#"$R"} && case "$k" in *rescue*) false ;; esac && v=$(kernel_version "$k" -) || continue
+    x=${k#/boot/vmlinuz-}
+    for n in "/boot/initramfs-$x.img" "/boot/initramfs-$x" "/boot/initrd-$x" "/boot/initrd-$x.img" "/boot/initrd.img-$x"; do
+      [ -f "$R$n" ] && { echo "$v|$k|$n"; break; }
+    done
+  done
+  for f in "$R"/boot/EFI/Linux/*.efi "$R"/boot/efi/EFI/Linux/*.efi "$R"/efi/EFI/Linux/*.efi; do
+    [ -f "$f" ] && k=${f#"$R"} && case "$k" in *rescue*|*fallback*) false ;; esac || continue
+    v=$(kernel_version "$k" "$(pe_section "$f" .uname | tr -d '\0\n ')") && echo "$v|$k|$k"
+  done
+}
+# boot_path PATH: the file a boot menu means. It counts from the partition
+# the menu's loader reads, which can be /, /boot or the EFI partition; on
+# Btrfs the name of the subvolume can stand before it.
+boot_path() {
+  local p=${1#(*)} d q
+  p="/${p#/}"
+  for q in "$p" "/boot${p##*/boot}"; do
+    for d in "" /boot /boot/efi /efi; do [ -f "$R$d$q" ] && { echo "$d$q"; return 0; }; done
+  done
+  return 1
+}
+# kernel_version FILE HINT: which of the installed kernels this file is.
+kernel_version() {
+  local f=$1 k v all
+  all=$(guest_kernels)
+  for k in $all; do case "$f/" in *"-$k/"*|*"/$k/"*) echo "$k"; return 0 ;; esac; [ "$k" = "$2" ] && { echo "$k"; return 0; }; done
+  # The x86 kernel file says its version itself, behind the mark HdrS.
+  if [ "$(od -An -c -j 514 -N 4 "$R$f" 2>/dev/null | tr -d ' ')" = HdrS ]; then
+    v=$(od -An -tu2 -j 526 -N 2 "$R$f" | tr -d ' ')
+    v=$(tail -c +$((v + 513)) "$R$f" | head -c 200 | tr '\0' '\n' | head -n 1 | cut -d' ' -f1)
+    for k in $all; do [ "$k" = "$v" ] && { echo "$k"; return 0; }; done
+  fi
+  for k in $all; do
+    v=$(cat "$R/lib/modules/$k/pkgbase" 2>/dev/null) && [ -n "$v" ] && [ "${f##*/}" = "vmlinuz-$v" ] && { echo "$k"; return 0; }
+  done
+  [ -n "$all" ] && [ "$(printf '%s\n' "$all" | wc -l)" = 1 ] && echo "$all"
+}
+# put_ramdisk NEW IMG: NEW takes the place of IMG (both as the guest sees
+# them). Beside the old one where both fit, then renamed; where only the
+# room of the old one makes it fit, the old one is copied away and compared
+# first, and goes back when the new one does not arrive whole. What fits
+# neither way is not begun. Fails with the reason in RAMDISK_WHY.
+put_ramdisk() {
+  local new=$R$1 img=$R$2 need free old keep t
+  t=$(readlink "$img"); case "$t" in "") ;; /*) img=$R$t ;; *) img=${img%/*}/$t ;; esac
+  need=$(stat -c %s "$new" 2>/dev/null) && old=$(stat -c %s "$img" 2>/dev/null) && free=$(free_bytes "${img%/*}") || { RAMDISK_WHY="the files could not be read"; return 1; }
+  if [ "$free" -ge $((need + RAMDISK_ROOM)) ]; then
+    t="$img.hcimig-new"
+    if cp "$new" "$t" 2>/dev/null && sync -f "$t" 2>/dev/null && cmp -s "$new" "$t"; then
+      chown --reference="$img" "$t" 2>/dev/null; chmod --reference="$img" "$t" 2>/dev/null; label_like "$t" "$img"
+      mv -f "$t" "$img" && sync -f "$img" && return 0
+    fi
+    rm -f "$t"; RAMDISK_WHY="it could not be written to ${2%/*}"; return 1
+  fi
+  if [ $((free + old)) -lt $((need + RAMDISK_ROOM)) ]; then
+    RAMDISK_WHY="${2%/*} is too full for it (it needs $(mib "$need") MiB; $(mib "$free") MiB are free, and the one it replaces has $(mib "$old") MiB)"; return 1
+  fi
+  keep="$R$RAMDISK_DIR/keep"
+  cp "$img" "$keep" 2>/dev/null && sync -f "$keep" 2>/dev/null && cmp -s "$img" "$keep" || { rm -f "$keep"; RAMDISK_WHY="${2%/*} holds only one of the two, and there is no room elsewhere to keep the old one meanwhile"; return 1; }
+  : > "$img"; sync -f "$img"   # its room is free now
+  if cat "$new" > "$img" 2>/dev/null && sync -f "$img" && cmp -s "$new" "$img"; then rm -f "$keep"; return 0; fi
+  RAMDISK_WHY="it could not be written to ${2%/*}"
+  : > "$img"; sync -f "$img"; cat "$keep" > "$img" 2>/dev/null; sync -f "$img"
+  if cmp -s "$keep" "$img"; then rm -f "$keep"; return 1; fi
+  RAMDISK_WHY="$RAMDISK_WHY, and the old one could not be put back: $2 is broken, a good copy is ${keep#"$R"}"
+  RAMDISK_BROKEN=1
+  return 1
+}
+# ramdisk_lost OLD NEW: the programs that open a root disk (LVM, RAID,
+# encryption ...) that OLD carries and NEW does not.
+ramdisk_lost() {
+  comm -23 <(ramdisk_openers "$1") <(ramdisk_openers "$2") | tr '\n' ' '
+}
+ramdisk_openers() { ramdisk_list "$1" | grep -oE '/(lvm|mdadm|cryptsetup|systemd-cryptsetup|btrfs|zpool|iscsistart|clevis)( |$)' | tr -d '/ ' | sort -u; }
+# add_drivers KVER IMG NEW: NEW is IMG with the drivers it lacks, and what
+# they need, added from the system's own module tree. Seconds, where a new
+# build takes half a minute and more, and the file hardly grows: a build
+# that is not tied to the old hardware collects every driver there is. The
+# list of modules is made again by the system's own depmod, and udev in the
+# ramdisk then loads a driver by the hardware it sees. What it says of the old
+# disks is changed with it: a RAID set to wait for, a filter of LVM. Fails
+# without a word, and the full build follows, when
+#   - no udev is in it (systems before that name every driver in a script);
+#   - it waits for a disk by a name of the old hardware;
+#   - LVM's list of the old disks is in it: adding takes nothing out;
+#   - it is packed in a way that is not known here, or any check fails.
+add_drivers() {
+  local kver=$1 img=$2 new=$R$3 w="$R$RAMDISK_DIR/add" o c list base m p f d re old rc=1
+  [ "$(opt fix_rebuild_ramdisk 0)" != 1 ] && [ -s "$R$img" ] || return 1
+  o=$(archive_main "$R$img" 3>&1 >/dev/null) && [ -n "$o" ] || return 1
+  case "$(od -An -tx1 -j "$o" -N 6 "$R$img" | tr -d ' \n')" in
+    1f8b*) c="gzip -n -c" ;; fd377a585a00) c="xz --check=crc32 --lzma2=dict=1MiB -T0 -c" ;; 28b52ffd*) c="zstd -q -T0 -12 -c" ;; *) return 1 ;;
+  esac
+  rm -rf "$w"; mkdir -p "$w/t" || return 1
+  if unpack_from "$R$img" "$o" > "$w/main" && one_archive "$w/main"; then
+    list=$(archive_list "$R$img"); old=$(ramdisk_lvm "$img" "$list" "$w/main")
+    base=$(cpio -it --quiet < "$w/main" 2>/dev/null | grep -o -m 1 ".*lib/modules/$kver\(/\|\$\)"); base=${base%/}
+    if [ -n "$base" ] && [ "${old#*/devices/}" = "$old" ] && printf '%s\n' "$list" | grep -qE '/(systemd-)?udevd$' && ! printf '%s\n' "$list" | grep -qE 'by(-|\\x2d)(id|path)' &&
+       ( cd "$w/t" && cpio -idm --quiet --no-absolute-filenames "$base" "$base/*" '*etc/cmdline.d/*' '*etc/crypttab' '*cryptroot/crypttab' '*conf/conf.d/*' < ../main ) 2>/dev/null &&
+       ! grep -rqsE --exclude-dir=modules '/dev/disk/by-(id|path)|/dev/([sh]d[a-z]|cciss/|nvme[0-9]|mmcblk[0-9])' "$w/t"; then
+      d=${base#./}; mkdir -p "$w/t/usr"
+      case "$d" in usr/lib/*) [ -e "$w/t/lib" ] || ln -s usr/lib "$w/t/lib" ;; *) [ -e "$w/t/usr/lib" ] || ln -s ../lib "$w/t/usr/lib" ;; esac
+      : > "$w/added"   # each file with the folders above it, which the kernel wants first
+      for m in $RAMDISK_MODS; do
+        for f in $({ chroot "$R" modprobe -C /dev/null -S "$kver" --show-depends "$m" || modprobe -d "$R/" -C /dev/null -S "$kver" --show-depends "$m"; } 2>/dev/null | awk '$1 == "insmod" { print $2 }'); do
+          # Unpacked: what opens a packed module is not in every ramdisk.
+          f="$R/lib/modules/$kver/${f#*/lib/modules/"$kver"/}"; p=${f#"$R/lib/modules/$kver/"}; p=${p%.ko*}.ko
+          ls "$w/t/$d/$p"* >/dev/null 2>&1 && continue
+          mkdir -p "$w/t/$d/${p%/*}" && case "$f" in *.xz) xz -dc ;; *.zst) zstd -dc ;; *.gz) gzip -dc ;; *) cat ;; esac < "$f" > "$w/t/$d/$p" 2>/dev/null || break 2
+          while echo "$base/$p" >> "$w/added"; [ "$p" != "${p%/*}" ]; do p=${p%/*}; done
+        done
+      done
+      # A RAID set that is a plain disk here is no longer waited for.
+      re=$(plain_md_args) && for f in "$w"/t/etc/cmdline.d/*; do
+        grep -qsiE "$re" "$f" && sed -i -E "s/$re//gI" "$f" && echo "etc/cmdline.d/${f##*/}" >> "$w/added"
+      done
+      # Its copy of LVM's filter becomes as the system's own is: changed the same
+      # way, or put into comments where the system has none any more. The rest
+      # of the copy stays: dracut writes a setting of its own into it.
+      [ -z "$old" ] || ( cd "$w/t" && cpio -idu --quiet --no-absolute-filenames '*etc/lvm/lvm*.conf' < ../main ) 2>/dev/null
+      for f in $old; do
+        lvm_filter "$LVM_HOW" "$w/t/$f" > "$w/lvm" && [ "$(lvm_filter show "$w/lvm")" = "$(lvm_filter show "$R/$f" 2>/dev/null)" ] && cat "$w/lvm" > "$w/t/$f" && echo "$f" >> "$w/added"
+      done
+      if chroot "$R" depmod -b "$RAMDISK_DIR/add/t" "$kver" >/dev/null 2>&1 &&
+         ( cd "$w/t" && { cat ../added; find "$base" -maxdepth 1 -type f -name 'modules.*'; } | sort -u | cpio -o -H newc -R 0:0 --quiet --append -F ../main ) 2>/dev/null &&
+         { head -c "$o" "$R$img" && $c < "$w/main"; } > "$new" 2>/dev/null && unpack_from "$new" "$o" | cmp -s - "$w/main" &&
+         [ -z "$(comm -23 <(printf '%s\n' "$list" | sort -u) <(archive_list "$new" | sort -u))" ] && ramdisk_has "$kver" "$3" && { [ -z "$old" ] || [ -z "$(ramdisk_lvm "$3")" ]; }; then
+        rc=0; RAMDISK_DID="the settings for the old disks were changed in"
+        ! grep -q '\.ko$' "$w/added" || RAMDISK_DID="the missing drivers were added to"
+      fi
+    fi
+  fi
+  rm -rf "$w"; [ "$rc" = 0 ] || rm -f "$new"
+  return "$rc"
+}
+# one_archive FILE: it holds one archive and nothing behind it. What stands
+# behind the first one would be written over when files are added to it.
+one_archive() {
+  [ -z "$(archive_main "$1" 3>&1 >/dev/null)" ] && [ "$(archive_main "$1" 3>/dev/null | wc -l)" = "$(cpio -it --quiet < "$1" 2>/dev/null | wc -l)" ]
+}
+# dracut_conf LINE: hcimig's settings for dracut, for the ramdisks of this
+# system's later kernels too.
+dracut_conf() {
+  local f="$R/etc/dracut.conf.d/99-hcimig.conf" t
+  mkdir -p "${f%/*}"; t="$f.new"
+  if printf '# added by hcimig: the machine moved to new hardware\n%s\n' "$1" > "$t" 2>/dev/null && [ "$(tail -n 1 "$t")" = "$1" ] && mv -f "$t" "$f"; then label_like "$f" "$R/etc/dracut.conf"
+  else rm -f "$t"; warn "/etc/dracut.conf.d/99-hcimig.conf could not be written: a kernel update on the new VM may make a ramdisk without the drivers for a VirtIO disk"; fi
+}
+# build_ramdisk KVER FILE IMG: the guest's own tool makes a ramdisk in FILE, to
+# take the place of IMG.
+build_ramdisk() {
+  local kver=$1 out=$2 m with= args re
+  case "$INITRD_TOOL" in
+    none) echo "this system has none of dracut, update-initramfs, mkinitcpio, mkinitfs and mkinitrd"; return 1 ;;
+    dracut)
+      # Not only what the hardware here needs: the drivers for any hardware.
+      # Such a ramdisk opens only what it is told to: what the old one was.
+      re=$(plain_md_args) || re=' $'
+      args=$(ramdisk_args "$3" | tr -s ' ' '\n' | grep -E '^rd\.(lvm|md|luks|dm)\.' | grep -viE "$re" | sort -u | tr '\n' ' ')
+      if [ -n "$args" ]; then chroot "$R" env TMPDIR="$RAMDISK_DIR" dracut -f "$out" "$kver" --no-hostonly --kernel-cmdline "$args"
+      else
+        dracut_conf 'hostonly="no"'
+        chroot "$R" env TMPDIR="$RAMDISK_DIR" dracut -f "$out" "$kver"
+      fi ;;
+    update-initramfs) chroot "$R" env TMPDIR="$RAMDISK_DIR" mkinitramfs -o "$out" "$kver" ;;
+    mkinitrd)
+      for m in $RAMDISK_MODS; do
+        [ -n "$(find "$R/lib/modules/$kver" -name "$m.ko*" -print -quit 2>/dev/null)" ] && with="$with --with=$m"
+      done
+      # shellcheck disable=SC2086
+      chroot "$R" mkinitrd -f $with "$out" "$kver" ;;
+  esac
+}
+# new_ramdisk KVER IMG: a new ramdisk for this kernel, built aside with the
+# guest's own tool, checked, and put in place of IMG. IMG stays as it is
+# when any of it fails, and that is said.
+new_ramdisk() {
+  local kver=$1 img=$2 new="$RAMDISK_DIR/new-$1" t0=$SECONDS lost keep= added= t f
+  if add_drivers "$kver" "$img" "$new"; then added=1
+  elif ! build_ramdisk "$kver" "$new" "$img" >/tmp/ramdisk.log 2>&1 || [ ! -s "$R$new" ]; then
+    if [ "$INITRD_TOOL" = none ]; then warn "the ramdisk of kernel $kver lacks a driver for the new hardware, and no new one can be made: $(tail -1 /tmp/ramdisk.log); $img is as it was"
+    else warn "$INITRD_TOOL failed for kernel $kver: $(tail -2 /tmp/ramdisk.log | tr '\n' ' '); $img is as it was"; fi
+    rm -f "$R$new"; return 1
+  fi
+  # add_drivers has looked through its own already.
+  lost=$(if [ -n "$added" ]; then :; elif [ "$INITRD_TOOL" = mkinitrd ]; then comm -23 <(ramdisk_steps "$R$img") <(ramdisk_steps "$R$new") | tr '\n' ' '; else ramdisk_lost "$img" "$new"; fi)
+  if [ -n "${lost// /}" ]; then
+    rm -f "$R$new"; fact initramfs lost_steps "$img: $lost"
+    if kernel_has_ide "$kver"; then
+      log "ramdisk: the one $INITRD_TOOL built for $kver had lost what the system needs to find its root disk ($lost): it is not used, $img is as it was. The VM stays on an IDE disk, which this kernel finds by itself"
+      INITRD_KEPT=$((INITRD_KEPT+1)); return 0
+    fi
+    warn "the ramdisk $INITRD_TOOL built for $kver had lost what the system needs to find its root disk ($lost): it is not used, $img is as it was. If the system does not find its disk, rebuild the ramdisk from its rescue CD"
+    return 1
+  fi
+  if [ -z "$added" ] && ! ramdisk_has "$kver" "$new"; then
+    rm -f "$R$new"; warn "the ramdisk $INITRD_TOOL built for kernel $kver does not carry the disk drivers of the new hardware: it is not used, $img is as it was"
+    return 1
+  fi
+  if [ "$INITRD_TOOL" = mkinitrd ] && [ ! -e "$R$img.before-hcimig" ] && [ "$(free_bytes "$R${img%/*}")" -gt $(( $(stat -c %s "$R$img") + $(stat -c %s "$R$new") + RAMDISK_ROOM )) ]; then
+    # The one this system started with for years stays beside it, for a
+    # start that fails: boot the rescue CD and copy it back.
+    keep="$img.before-hcimig"; cp -p "$R$img" "$R$keep" 2>/dev/null && cmp -s "$R$img" "$R$keep" || { rm -f "$R$keep"; keep=; }
+  fi
+  if ! put_ramdisk "$new" "$img"; then
+    rm -f "$R$new"; [ -z "$keep" ] || rm -f "$R$keep"
+    warn "the new ramdisk of kernel $kver was not put in place: $RAMDISK_WHY$([ "$RAMDISK_BROKEN" = 1 ] || echo ". $img is as it was")"
+    return 1
+  fi
+  rm -f "$R$new"
+  if [ "$INITRD_TOOL" = update-initramfs ]; then
+    # The tool's own note of the ramdisk it made (some releases do not
+    # touch one that differs from it), and those that want to be told.
+    f="$R/var/lib/initramfs-tools/$kver"
+    [ ! -s "$f" ] || { t=$(mktemp); chroot "$R" sha1sum "$img" > "$t" 2>/dev/null && ! cmp -s "$t" "$f" && put_text "$t" "$f"; rm -f "$t"; }
+    [ ! -d "$R/etc/initramfs/post-update.d" ] || chroot "$R" run-parts --arg="$kver" --arg="$img" /etc/initramfs/post-update.d >/dev/null 2>&1
+  fi
+  if [ -n "$added" ]; then log "initramfs: $RAMDISK_DID $img ($((SECONDS - t0)) s)"; fact initramfs added "$img"
+  else log "initramfs rebuilt with $INITRD_TOOL: $img ($((SECONDS - t0)) s)${keep:+; the one it had is kept as $keep}"; fi
+  fact initramfs seconds "$kver: $((SECONDS - t0))"
+  [ -z "$keep" ] || fact initramfs before "$keep"
+  INITRD_REBUILT=$((INITRD_REBUILT+1))
+}
+# rebuild_in_place CMD...: a tool that writes all ramdisks itself, where
+# they are. Each is copied and compared first; one that is no good
+# afterwards goes back.
+rebuild_in_place() {
+  local kver img t0=$SECONDS bad="" n=0
+  for kver in $(guest_kernels); do
+    img=$(ramdisk_of "$kver") || continue
+    cp "$R$img" "$R$RAMDISK_DIR/was-$kver" 2>/dev/null && cmp -s "$R$img" "$R$RAMDISK_DIR/was-$kver" && continue
+    rm -f "$R$RAMDISK_DIR"/was-*; warn "$INITRD_TOOL was not run: there is no room to keep a copy of $img meanwhile. The ramdisks are as they were"
+    return 1
+  done
+  "$@" >/tmp/ramdisk.log 2>&1 || warn "$INITRD_TOOL failed: $(tail -2 /tmp/ramdisk.log | tr '\n' ' ')"
+  for kver in $(guest_kernels); do
+    img=$(ramdisk_of "$kver") || continue
+    if ramdisk_has "$kver" "$img" && { [ ! -e "$R$RAMDISK_DIR/was-$kver" ] || [ -z "$(ramdisk_lost "$RAMDISK_DIR/was-$kver" "$img")" ]; }; then n=$((n+1)); continue; fi
+    bad="$bad $kver"; [ -e "$R$RAMDISK_DIR/was-$kver" ] || continue
+    if put_ramdisk "$RAMDISK_DIR/was-$kver" "$img"; then warn "the ramdisk $INITRD_TOOL made for kernel $kver cannot be used: $img is as it was before"
+    else warn "the ramdisk $INITRD_TOOL made for kernel $kver cannot be used, and the one before could not be put back: $RAMDISK_WHY"; fi
+  done
+  rm -f "$R$RAMDISK_DIR"/was-*
+  RAMDISK_BAD="$RAMDISK_BAD$bad"
+  [ "$n" -gt 0 ] || return 1
+  log "initramfs rebuilt with $INITRD_TOOL: $n ($((SECONDS - t0)) s)"; INITRD_REBUILT=$((INITRD_REBUILT+n))
+}
+
 INITRD_OK=0; INITRD_TOOL=none; INITRD_KEPT=0; INITRD_REBUILT=0
+RAMDISK_BAD=""; RAMDISK_BROKEN=0   # kernels whose ramdisk is no good; one was damaged
+RAMDISK_MODS="virtio_blk virtio_scsi virtio_pci virtio_net ata_piix ahci sd_mod"
 rebuild_initramfs() {
-  local kvers kver img c t0 done=0 todo keep with lost mods="virtio_blk virtio_scsi virtio_pci virtio_net ata_piix ahci sd_mod"
-  INITRD_KEPT=0; INITRD_REBUILT=0
-  kvers=$(guest_kernels)
+  local kvers kver img t m todo="" none="" f
+  INITRD_KEPT=0; INITRD_REBUILT=0; RAMDISK_BAD=""; RAMDISK_BROKEN=0; INITRD_TOOL=none; INITRD_OK=0
+  kvers=$(guest_kernels); read_boot_entries
   fact initramfs kernels "$(echo $kvers)"
   [ -n "$kvers" ] || { warn "no kernel modules found under /lib/modules; initramfs not rebuilt"; return; }
-
-  if chroot "$R" sh -c 'command -v dracut' >/dev/null 2>&1; then
-    INITRD_TOOL=dracut
-    # Generic (non host-only) initramfs: contains the storage and network
-    # drivers for any hardware, including virtio and IDE.
-    mkdir -p "$R/etc/dracut.conf.d"
-    printf '# added by hcimig: the machine moved to new hardware\nhostonly="no"\n' > "$R/etc/dracut.conf.d/99-hcimig.conf"
-    label_like "$R/etc/dracut.conf.d/99-hcimig.conf" "$R/etc/dracut.conf"
-    for kver in $kvers; do
-      img=
-      for c in "/boot/initramfs-$kver.img" "/boot/initrd-$kver" "/boot/initrd.img-$kver" "/boot/initrd-$kver.img"; do
-        [ -e "$R$c" ] && { img=$c; break; }
-      done
-      [ -n "$img" ] || continue
-      t0=$SECONDS
-      if ramdisk_ready "$kver" "$img"; then
-        log "ramdisk kept, it already carries the disk drivers of the new hardware: $img"; done=1; INITRD_KEPT=$((INITRD_KEPT+1))
-      elif chroot "$R" dracut -f "$img" "$kver" >/tmp/dracut.log 2>&1; then
-        label_like "$R$img" "$R/boot/vmlinuz-$kver"
-        log "initramfs rebuilt with dracut: $img ($((SECONDS - t0)) s)"; done=1; INITRD_REBUILT=$((INITRD_REBUILT+1))
-        fact initramfs seconds "$kver: $((SECONDS - t0))"
-      else
-        warn "dracut failed for kernel $kver: $(tail -2 /tmp/dracut.log | tr '\n' ' ')"
-      fi
-    done
-  elif chroot "$R" sh -c 'command -v update-initramfs' >/dev/null 2>&1; then
-    INITRD_TOOL=update-initramfs
-    local mf="$R/etc/initramfs-tools/modules"
-    touch "$mf"
-    for m in $mods; do grep -qx "$m" "$mf" || echo "$m" >> "$mf"; done
-    [ -f "$R/etc/initramfs-tools/initramfs.conf" ] && edit_inplace "$R/etc/initramfs-tools/initramfs.conf" 's/^MODULES=dep/MODULES=most/'
-    todo=
-    for kver in $kvers; do
-      img="/boot/initrd.img-$kver"
-      [ -e "$R$img" ] || continue
-      if ramdisk_ready "$kver" "$img"; then
-        log "ramdisk kept, it already carries the disk drivers of the new hardware: $img"; done=1; INITRD_KEPT=$((INITRD_KEPT+1))
-      else
-        todo="$todo $kver"
-      fi
-    done
-    if [ -z "$todo" ] && [ "$INITRD_KEPT" -eq 0 ]; then
-      # No ramdisk was found under the usual name: as before, all of them.
-      if chroot "$R" update-initramfs -u -k all >/tmp/uir.log 2>&1; then
-        log "initramfs rebuilt with update-initramfs for all kernels"; done=1; INITRD_REBUILT=1
-      else
-        warn "update-initramfs failed: $(tail -2 /tmp/uir.log | tr '\n' ' ')"
-      fi
-    fi
-    for kver in $todo; do
-      t0=$SECONDS
-      if chroot "$R" update-initramfs -u -k "$kver" >/tmp/uir.log 2>&1; then
-        log "initramfs rebuilt with update-initramfs: $kver ($((SECONDS - t0)) s)"; done=1; INITRD_REBUILT=$((INITRD_REBUILT+1))
-        fact initramfs seconds "$kver: $((SECONDS - t0))"
-      else
-        warn "update-initramfs failed for kernel $kver: $(tail -2 /tmp/uir.log | tr '\n' ' ')"; done=0; break
-      fi
-    done
-  elif chroot "$R" sh -c 'command -v mkinitcpio' >/dev/null 2>&1; then
-    INITRD_TOOL=mkinitcpio
-    grep -q hcimig "$R/etc/mkinitcpio.conf" 2>/dev/null || printf '\n# added by hcimig\nMODULES+=(%s)\n' "$mods" >> "$R/etc/mkinitcpio.conf"
-    chroot "$R" mkinitcpio -P >/tmp/mkic.log 2>&1 && { log "initramfs rebuilt with mkinitcpio"; done=1; INITRD_REBUILT=1; } || warn "mkinitcpio failed: $(tail -2 /tmp/mkic.log | tr '\n' ' ')"
-  elif chroot "$R" sh -c 'command -v mkinitfs' >/dev/null 2>&1; then
-    INITRD_TOOL=mkinitfs
-    [ -f "$R/etc/mkinitfs/mkinitfs.conf" ] && edit_inplace "$R/etc/mkinitfs/mkinitfs.conf" '/^features=/{/virtio/!s/"$/ virtio scsi ata"/}'
-    for kver in $kvers; do chroot "$R" mkinitfs "$kver" >/dev/null 2>&1 && { log "initramfs rebuilt with mkinitfs: $kver"; done=1; INITRD_REBUILT=$((INITRD_REBUILT+1)); }; done
-  elif chroot "$R" sh -c 'command -v mkinitrd' >/dev/null 2>&1; then
-    INITRD_TOOL=mkinitrd
-    if [ -f "$R/etc/sysconfig/kernel" ] && grep -q '^INITRD_MODULES=' "$R/etc/sysconfig/kernel"; then
-      # SUSE style
-      for m in $mods; do
-        grep -q "^INITRD_MODULES=.*\b$m\b" "$R/etc/sysconfig/kernel" || edit_inplace "$R/etc/sysconfig/kernel" "s/^INITRD_MODULES=\"\(.*\)\"/INITRD_MODULES=\"\1 $m\"/"
-      done
-      chroot "$R" mkinitrd >/tmp/mkird.log 2>&1 && { log "initrd rebuilt with mkinitrd (SUSE)"; done=1; INITRD_REBUILT=1; } || warn "mkinitrd failed: $(tail -2 /tmp/mkird.log | tr '\n' ' ')"
-    else
-      # Red Hat 4/5 style
-      for kver in $kvers; do
-        img="/boot/initrd-$kver.img"; [ -e "$R$img" ] || continue
-        if ramdisk_ready "$kver" "$img"; then
-          log "ramdisk kept, it already carries the disk drivers of the new hardware: $img"; done=1; INITRD_KEPT=$((INITRD_KEPT+1))
-          continue
-        fi
-        # A system from before kernel 2.6.18 (Red Hat / CentOS 3 and 4): its
-        # ramdisk tool decides from the look of /dev what the ramdisk must
-        # do, and /dev here is not laid out as it knows it. Seen on CentOS
-        # 4.8: the rebuilt ramdisk had lost its LVM step and the system
-        # stopped with a kernel panic. Such a kernel has the IDE disk driver
-        # built in and finds the VM's IDE disk by itself, so the ramdisk the
-        # system has is left exactly as it is and the VM stays on IDE.
-        if kernel_before "$kver" 2.6.18 && kernel_has_ide "$kver" && [ "$(opt fix_rebuild_ramdisk 0)" != 1 ]; then
-          log "ramdisk left as it is: $img (kernel $kver has the IDE disk driver built in and finds the new VM's IDE disk by itself; the ramdisk tool of a system this old is not run from outside it). The VM stays on an IDE disk"
-          fact initramfs left "$img: kernel $kver reaches an IDE disk by itself"
-          done=1; INITRD_KEPT=$((INITRD_KEPT+1))
-          continue
-        fi
-        with=
-        for m in $mods; do
-          [ -n "$(find "$R/lib/modules/$kver" -name "$m.ko*" -print -quit 2>/dev/null)" ] && with="$with --with=$m"
+  for t in dracut update-initramfs mkinitcpio mkinitfs mkinitrd; do
+    chroot "$R" sh -c "command -v $t" >/dev/null 2>&1 && { INITRD_TOOL=$t; break; }
+  done
+  # The tool's settings, for this rebuild and the system's next one.
+  case "$INITRD_TOOL" in
+    dracut)
+      # dracut takes what the hardware it runs on needs. While the new VM is
+      # on an IDE disk that is no VirtIO driver, and a later kernel would
+      # not start when the disk is switched to VirtIO.
+      t=""; for m in $RAMDISK_MODS; do [ -z "$(find "$R/lib/modules/$(printf '%s\n' $kvers | sort -V | tail -n 1)" -name "$m.ko*" -print -quit 2>/dev/null)" ] || t="$t $m"; done
+      [ -z "$t" ] || dracut_conf "add_drivers+=\"$t \"" ;;
+    update-initramfs)
+      f="$R/etc/initramfs-tools/modules"; touch "$f"
+      t=$(mktemp); { cat "$f"; for m in $RAMDISK_MODS; do grep -qx "$m" "$f" || echo "$m"; done; } > "$t"
+      cmp -s "$t" "$f" || put_text "$t" "$f"; rm -f "$t"
+      [ -f "$R/etc/initramfs-tools/initramfs.conf" ] && edit_inplace "$R/etc/initramfs-tools/initramfs.conf" 's/^MODULES=dep/MODULES=most/' ;;
+    mkinitcpio)
+      f="$R/etc/mkinitcpio.conf"
+      if [ -f "$f" ] && ! grep -q hcimig "$f"; then
+        t=$(mktemp); { cat "$f"; printf '\n# added by hcimig\nMODULES+=(%s)\n' "$RAMDISK_MODS"; } > "$t"
+        put_text "$t" "$f"; rm -f "$t"
+      fi ;;
+    mkinitfs) [ -f "$R/etc/mkinitfs/mkinitfs.conf" ] && edit_inplace "$R/etc/mkinitfs/mkinitfs.conf" '/^features=/{/virtio/!s/"$/ virtio scsi ata"/}' ;;
+    mkinitrd)
+      if grep -qs '^INITRD_MODULES=' "$R/etc/sysconfig/kernel"; then
+        INITRD_TOOL="mkinitrd (SUSE)"
+        for m in $RAMDISK_MODS; do
+          grep -q "^INITRD_MODULES=.*\b$m\b" "$R/etc/sysconfig/kernel" || edit_inplace "$R/etc/sysconfig/kernel" "s/^INITRD_MODULES=\"\(.*\)\"/INITRD_MODULES=\"\1 $m\"/"
         done
-        # mkinitrd writes over the ramdisk the system started with for
-        # years, from a kernel that is not its own. The one it had is kept
-        # beside it (once; a later run does not replace that copy), for a
-        # start that fails: boot the rescue CD and copy it back.
-        keep="$img.before-hcimig"
-        [ -e "$R$keep" ] || cp -p "$R$img" "$R$keep" 2>/dev/null || { rm -f "$R$keep"; keep=; }
-        t0=$SECONDS
-        if chroot "$R" mkinitrd -f $with "$img" "$kver" >/tmp/mkird.log 2>&1; then
-          # The new ramdisk must still do everything the old one did to find
-          # the root disk. One that lost a step is not used.
-          lost=
-          [ -n "$keep" ] && lost=$(comm -23 <(ramdisk_steps "$R$keep") <(ramdisk_steps "$R$img") | tr '\n' ' ')
-          if [ -n "${lost// /}" ]; then
-            cp -p "$R$keep" "$R$img" && rm -f "$R$keep"
-            fact initramfs lost_steps "$img: $lost"
-            if kernel_has_ide "$kver"; then
-              log "initrd: the ramdisk mkinitrd built for $kver had lost what the system needs to find its root disk ($lost): the one it had is back in place, unchanged. The VM stays on an IDE disk, which this kernel finds by itself"
-              done=1; INITRD_KEPT=$((INITRD_KEPT+1))
-            else
-              warn "the ramdisk mkinitrd built for $kver had lost what the system needs to find its root disk ($lost): the one it had is back in place, unchanged. If the system does not find its disk, rebuild the ramdisk from its rescue CD"
-            fi
-            continue
-          fi
-          log "initrd rebuilt with mkinitrd: $img ($with ), $((SECONDS - t0)) s${keep:+; the one it had is kept as $keep}"; done=1; INITRD_REBUILT=$((INITRD_REBUILT+1))
-          fact initramfs seconds "$kver: $((SECONDS - t0))"
-          [ -n "$keep" ] && fact initramfs before "$keep"
-        else
-          warn "mkinitrd failed for $kver: $(tail -2 /tmp/mkird.log | tr '\n' ' ')"
-          # A failed run may have left a broken file: the one it had goes back.
-          [ -n "$keep" ] && cmp -s "$R$keep" "$R$img" || { [ -n "$keep" ] && cp -p "$R$keep" "$R$img" && log "initrd: $img put back as it was"; }
-          [ -n "$keep" ] && cmp -s "$R$keep" "$R$img" && rm -f "$R$keep"
-        fi
-      done
+      fi ;;
+  esac
+  for kver in $kvers; do
+    img=$(ramdisk_of "$kver") || { none="$none $kver"; continue; }
+    if ramdisk_ready "$kver" "$img"; then
+      log "ramdisk kept, it already carries the disk drivers of the new hardware: $img"; INITRD_KEPT=$((INITRD_KEPT+1))
+    # A system from before kernel 2.6.18 (Red Hat / CentOS 3 and 4): its
+    # ramdisk tool decides from the look of /dev what the ramdisk must
+    # do, and /dev here is not laid out as it knows it. Seen on CentOS
+    # 4.8: the rebuilt ramdisk had lost its LVM step and the system
+    # stopped with a kernel panic. Such a kernel has the IDE disk driver
+    # built in and finds the VM's IDE disk by itself, so the ramdisk the
+    # system has is left exactly as it is and the VM stays on IDE.
+    elif [ "$INITRD_TOOL" = mkinitrd ] && kernel_before "$kver" 2.6.18 && kernel_has_ide "$kver" && [ "$(opt fix_rebuild_ramdisk 0)" != 1 ]; then
+      log "ramdisk left as it is: $img (kernel $kver has the IDE disk driver built in and finds the new VM's IDE disk by itself; the ramdisk tool of a system this old is not run from outside it). The VM stays on an IDE disk"
+      fact initramfs left "$img: kernel $kver reaches an IDE disk by itself"
+      INITRD_KEPT=$((INITRD_KEPT+1))
+    else
+      todo="$todo $kver"
     fi
+  done
+  if [ -n "$todo$none" ] && ! ramdisk_dir; then
+    [ -z "$todo" ] || warn "no folder of this system can be written to build a ramdisk in (/var/tmp, /run, /tmp): the ramdisks are as they were"
+    RAMDISK_BAD=$todo
   else
-    warn "no initramfs tool found in the guest (dracut, update-initramfs, mkinitcpio, mkinitfs, mkinitrd)"
+    case "$INITRD_TOOL" in
+      none|dracut|update-initramfs|mkinitrd)
+        for kver in $todo; do
+          img=$(ramdisk_of "$kver")
+          case "$img" in *.efi)
+            warn "kernel $kver starts from one file that holds its ramdisk too ($img), and that ramdisk lacks a driver for the new hardware: hcimig does not make such a file anew. Make it on the source with the drivers $RAMDISK_MODS, then cut over again"
+            RAMDISK_BAD="$RAMDISK_BAD $kver"; continue ;;
+          esac
+          new_ramdisk "$kver" "$img" || RAMDISK_BAD="$RAMDISK_BAD $kver"
+        done ;;
+      mkinitcpio|mkinitfs)
+        # Also where no ramdisk was found at all: the tool knows its own names.
+        if [ -n "$todo" ] || [ "$INITRD_KEPT" = 0 ]; then
+          if [ "$INITRD_TOOL" = mkinitfs ]; then rebuild_in_place mkinitfs_all; else rebuild_in_place chroot "$R" mkinitcpio -P; fi
+        fi ;;
+      *) [ -z "$todo" ] || rebuild_in_place chroot "$R" mkinitrd ;;
+    esac
   fi
-  [ "$done" = 1 ] || warn "initramfs was NOT rebuilt; if the guest does not find its root disk, boot its rescue kernel entry"
-  INITRD_OK=$done
+  if [ -n "$RAMDISK_DIR" ]; then
+    [ "$RAMDISK_BROKEN" = 1 ] || rm -rf "${R:?}$RAMDISK_DIR"
+    RAMDISK_DIR=""
+  fi
+  # The kernels the system starts by itself decide: one of them without a
+  # good ramdisk is not made up for by another kernel that has one.
+  INITRD_OK=1
+  [ $((INITRD_KEPT + INITRD_REBUILT)) -gt 0 ] || INITRD_OK=0
+  for kver in $(boot_kernels); do
+    case " $RAMDISK_BAD " in *" $kver "*) INITRD_OK=0; continue ;; esac
+    case " $none " in *" $kver "*)
+      [ -n "$(kernel_file "$kver")" ] && ! grep -qs '/virtio_blk\.ko' "$R/lib/modules/$kver/modules.builtin" && ! kernel_has_ide "$kver" || continue
+      INITRD_OK=0; warn "kernel $kver, which this system starts by default, has no ramdisk that could be found" ;;
+    esac
+  done
+  [ "$INITRD_OK" = 1 ] || warn "the initramfs was not rebuilt. If the new VM does not find its root disk, start its rescue kernel entry"
   fact initramfs kept "$INITRD_KEPT"
   fact initramfs rebuilt "$INITRD_REBUILT"
 }
+mkinitfs_all() { local k rc=0; for k in $(guest_kernels); do chroot "$R" mkinitfs "$k" || rc=1; done; return $rc; }
 # END initramfs
+
+# BEGIN lvmguest -----------------------------------------------------------------
+# LVM's own settings can name the disks of the old machine, in two places:
+#   - its list of the disks it may use (/etc/lvm/devices/system.devices). An
+#     entry names a disk by the number its hardware reported, and the new
+#     VM's disk has none, or another. Some releases of LVM then refuse the
+#     disk, others find it by LVM's mark on it and correct the list;
+#   - a filter in lvm.conf that lets LVM look at /dev/sd* or
+#     /dev/mapper/mpath* only, where the new disk is /dev/vda.
+# The volume of / is opened in the ramdisk, mostly without the list, so the
+# new VM starts, waits for /home or /var and ends in the repair shell.
+#
+# No release is looked up for this: the system's own LVM is asked, in its
+# own root and with its own settings, which of the physical volumes here it
+# finds, by the names the disks have on VirtIO (vda) and on IDE (sda, hda).
+# It is asked with a copy of its settings, so a question changes nothing.
+# Only what makes it find a volume it did not find is then changed: the list
+# is moved aside (without one, LVM uses every disk), a filter is made to name
+# the new disks too, or put into comments where that is not enough. What the
+# source did not use either (not in the list, found by neither name, in no
+# start file) is no reason to change anything.
+LVM_CHANGED=""   # "list", "filter": what was changed
+LVM_HOW=""       # the filter: how (lvm_filter)
+LVM_LOST=""      # volume groups it needs and does not find on this VM
+disk_letters() { # N -> a, b ... z, aa, ab ...
+  local n=$1 s=""
+  while :; do s=$(printf "\\$(printf '%03o' $((97 + n % 26)))")$s; n=$((n / 26 - 1)); [ "$n" -ge 0 ] || break; done
+  echo "$s"
+}
+# lvm_ask PREFIX SETTINGS: the ids of the physical volumes this system's LVM
+# finds with these settings (a folder that stands for its /etc/lvm) when the
+# disks are called PREFIXa, PREFIXb ... Fails when it cannot be run.
+lvm_ask() {
+  local pre=$1 conf=$2 i=0 d n p nodes="" parts
+  for d in $TDISKS; do
+    n=$pre$(disk_letters $i); i=$((i+1)); nodes="$nodes $d:$n"
+    case "$d" in *[0-9]) parts=("$d"p[0-9]*) ;; *) parts=("$d"[0-9]*) ;; esac
+    for p in "${parts[@]}"; do [ -b "$p" ] && nodes="$nodes $p:$n${p##*[!0-9]}"; done
+  done
+  for p in /dev/md[0-9]*; do [ -b "$p" ] && nodes="$nodes $p:${p#/dev/}"; done
+  # shellcheck disable=SC2016,SC2086
+  unshare --mount bash -c '
+    r=$1; conf=$2; shift 2
+    mount -t tmpfs -o mode=0755 tmpfs "$r/dev" && mount --bind "$conf" "$r/etc/lvm" && mkdir "$r/dev/mapper" || exit 125
+    mknod "$r/dev/null" c 1 3; mknod "$r/dev/zero" c 1 5; mknod "$r/dev/random" c 1 8; mknod "$r/dev/urandom" c 1 9
+    n=$(awk "\$2 == \"device-mapper\" {print \$1}" /proc/misc); [ -z "$n" ] || mknod "$r/dev/mapper/control" c 10 "$n"
+    for n in "$@"; do m=$(stat -L -c %t "${n%:*}"); p=$(stat -L -c %T "${n%:*}"); mknod "$r/dev/${n##*:}" b $((16#$m)) $((16#$p)) || exit 125; done
+    out=$(DM_DISABLE_UDEV=1 LVM_SUPPRESS_FD_WARNINGS=1 timeout -k 5 60 chroot "$r" lvm pvs --noheadings -o pv_uuid,pv_name --config "devices{obtain_device_list_from_udev=0}") || [ $? = 5 ] || exit 125
+    printf "%s\n" "$out" | awk "\$2 ~ /^\\/dev\\// {print \$1}"' lvm_ask "$R" "$conf" $nodes </dev/null 2>/tmp/lvm-ask.log
+}
+# vg_needed GROUP: one of its volumes is in fstab, in crypttab or on the
+# line the system starts with, by name, UUID or label.
+vg_needed() {
+  local vg=$1 lv v
+  cat $(FSTAB_FILES) $(BOOT_FILES) 2>/dev/null | grep -v '^[[:space:]]*#' > /tmp/lvm-need
+  grep -qF -e "/dev/mapper/${vg//-/--}-" -e "/dev/$vg/" -e "lvm.lv=$vg/" -e "lvm.vg=$vg" /tmp/lvm-need && return 0
+  for lv in $(lvs --noheadings -o lv_path "$vg" 2>/dev/null); do
+    for v in UUID LABEL; do
+      v=$(blkid -p -s "$v" -o value "$lv" 2>/dev/null); [ -n "$v" ] && grep -qF -- "=$v" /tmp/lvm-need && return 0
+    done
+  done
+  return 1
+}
+# lvm_missing SETTINGS: the physical volumes (lines "ID GROUP") that this
+# system needs or used and that its LVM does not find by one of the names.
+lvm_missing() {
+  local old=sd a b id vg dev
+  for id in $(guest_kernels); do kernel_has_ide "$id" && old=hd; done
+  a=$(lvm_ask vd "$1") && b=$(lvm_ask "$old" "$1") || return 1
+  while read -r id vg dev; do
+    case " $(echo $a) " in *" $id "*) case " $(echo $b) " in *" $id "*) continue ;; esac ;; esac
+    case " $(echo $a $b) $LVM_USED " in *" $id "*) echo "$id $vg" ;; *) vg_needed "$vg" && ! below_drbd "$dev" && echo "$id $vg" ;; esac
+  done <<<"$LVM_PVS"
+  return 0
+}
+# below_drbd DEVICE: it carries DRBD's own mark at its end. The system reads
+# such a disk through DRBD, and its settings hide the disk itself from LVM.
+below_drbd() { [ "$(blkid -p -n drbd -s TYPE -o value "$1" 2>/dev/null)" = drbd ]; }
+# lvm_filter HOW FILE: LVM's settings with their filter, also one that goes on
+# over several lines, made to fit the new disks. names: where it names the old
+# machine's disks (sda) it means the new ones too (vda). What it hides on
+# purpose stays hidden so: LVM would take the disk below a DRBD device at the
+# start, and what is written there never reaches the other machine. show: only
+# the filters are printed. Else the whole filter is put into comments.
+lvm_filter() {
+  awk -v how="$1" '
+    !more && /^[ \t]*(devices\/)?(global_)?filter[ \t]*=/ { more = 1; open = 0 }
+    more {
+      s = $0; gsub(/"[^"]*"/, "", s); sub(/#.*/, "", s)
+      if (s ~ /\[/) open = 1
+      if (!open || s ~ /\]/) more = 0
+      if (how == "show") print
+      else if (how == "names") gsub(/x?[sv]d/, "x?[hsv]d")
+      else $0 = "# hcimig: it kept LVM from the disks of the new machine: " $0
+    }
+    how != "show" { print }' "$2"
+}
+# lvm_same_letters: the disks had the letters on the source that they have here
+# (sda is vda, sdb is vdb), as far as their names there are known.
+lvm_same_letters() {
+  local n i=0
+  while read -r n; do
+    case "$n" in sd*|vd*|xvd*) [ "${n#*d}" = "$(disk_letters $i)" ] || return 1 ;; esac
+    i=$((i+1))
+  done <<<"$SDISKS"
+}
+# lvm_without WHAT FROM TO: the settings of FROM in TO, without the list, with
+# the filter changed (lvm_filter), or both. Status 1: there is nothing to
+# change in a filter.
+lvm_without() {
+  local f rc=1
+  rm -rf "$3"; mkdir -p "$3"; cp -a "$2/." "$3/"
+  case "$1" in list*) rm -f "$3/$LVM_LIST" ;; esac
+  [ "$1" != list ] || return 0
+  for f in lvm.conf lvmlocal.conf; do
+    [ -f "$2/$f" ] || continue
+    lvm_filter "${1#list }" "$2/$f" > "$3/$f"; cmp -s "$2/$f" "$3/$f" || rc=0
+  done
+  return $rc
+}
+lvm_guest() { # ROOT
+  local r=$1 w f try miss rest id vg dev n best did="" vgs
+  LVM_CHANGED=""; LVM_LOST=""; LVM_LISTED=""; LVM_USED=""
+  [ -d "$r/etc/lvm" ] && [ ! -L "$r/etc/lvm" ] || return 0
+  LVM_PVS=$(pvs --noheadings -o pv_uuid,vg_name,pv_name 2>/dev/null | awk 'NF == 3 && $3 ~ /^\/dev\// {print $1, $2, $3}')
+  [ -n "$LVM_PVS" ] || return 0
+  LVM_LIST=$(sed -n -E 's/^[[:space:]]*(devices\/)?devicesfile[[:space:]]*=[[:space:]]*"([A-Za-z0-9_.-]+)".*/\2/p' "$r/etc/lvm/lvm.conf" 2>/dev/null | tail -1)
+  LVM_LIST="devices/${LVM_LIST:-system.devices}"
+  while read -r id vg dev; do   # what it has as a DRBD device is not the disk itself
+    grep -s "PVID=${id//-/}" "$r/etc/lvm/$LVM_LIST" | grep -qv '/dev/drbd' && LVM_LISTED="$LVM_LISTED $id"
+  done <<<"$LVM_PVS"
+  LVM_USED=$LVM_LISTED
+  w=$(mktemp -d); mkdir "$w/asis"; cp -a "$r/etc/lvm/." "$w/asis/"
+  if ! miss=$(lvm_missing "$w/asis"); then
+    fact scan lvm "this system's LVM could not be asked ($(tail -n 1 /tmp/lvm-ask.log 2>/dev/null | cut -c1-160))"
+    # Every disk here is one of this machine's, so without the list it finds
+    # at least what it found before.
+    [ -n "$LVM_LISTED" ] && did=list
+    grep -qsE '^[[:space:]]*(devices/)?(global_)?filter[[:space:]]*=' "$r/etc/lvm/lvm.conf" && warn "/etc/lvm/lvm.conf has a filter, and this system's own LVM could not be asked whether it finds its volumes on the new disks with it. A filter that names the old disks (/dev/sd*, multipath) has to let LVM look at the new ones (/dev/vd*): check it if a volume group does not come up at the first start"
+    miss=""
+  elif [ -n "$miss" ]; then
+    best=$(printf '%s\n' "$miss" | wc -l)
+    LVM_USED="$LVM_LISTED $(lvm_ask sd "$w/asis" | tr '\n' ' ')"   # what the source's LVM saw is not to be lost
+    for try in list names "list names" filter "list filter"; do
+      case "$try" in list*) [ -s "$r/etc/lvm/$LVM_LIST" ] || continue ;; esac
+      case "$try" in *names) lvm_same_letters || continue ;; esac
+      lvm_without "$try" "$w/asis" "$w/try" || continue
+      rest=$(lvm_missing "$w/try") || continue
+      n=$(printf '%s' "$rest" | grep -c .)
+      if [ "$n" -lt "$best" ]; then best=$n; did=$try; miss=$rest; fi
+      [ "$n" -gt 0 ] || break
+    done
+    [ -n "$did" ] || fact scan lvm "not found by this system's LVM, whatever its settings: $(printf '%s' "$miss" | tr '\n' ';')"
+  fi
+  vgs=$(printf '%s\n' "$LVM_PVS" | awk -v l=" $LVM_LISTED " 'index(l, " " $1 " ") {print $2}' | sort -u | tr '\n' ' ')
+  case "$did" in *list*)
+    f="$LVM_LIST.hcimig-$(date -u +%Y%m%d%H%M%S)"
+    if mv "$r/etc/lvm/$LVM_LIST" "$r/etc/lvm/$f" 2>/dev/null; then
+      LVM_CHANGED=list
+      log "/etc/lvm/$LVM_LIST, LVM's list of the disks it may use, names the old machine's disks: moved aside to /etc/lvm/$f, so that LVM finds the volume group(s) ${vgs}on the new ones. Without a list LVM uses every disk of the VM; to have one again, run on the new VM: vgimportdevices -a"
+      fact fstab change "/etc/lvm/$LVM_LIST -> /etc/lvm/$f (it named the old machine's disks)"
+    else
+      warn "/etc/lvm/$LVM_LIST, LVM's list of the disks it may use, names the old machine's disks and could not be moved aside: the volume group(s) ${vgs}will not come up at the first start until this is run in the repair shell: vgimportdevices -a"
+      miss=${miss:-$LVM_PVS}
+    fi ;;
+  esac
+  case "$did" in *filter|*names)
+    for f in lvm.conf lvmlocal.conf; do
+      [ -f "$r/etc/lvm/$f" ] || continue
+      lvm_filter "${did#list }" "$r/etc/lvm/$f" > "$w/new"
+      cmp -s "$w/new" "$r/etc/lvm/$f" && continue
+      put_text "$w/new" "$r/etc/lvm/$f" || { miss=${miss:-$LVM_PVS}; continue; }
+      LVM_CHANGED="$LVM_CHANGED filter"; LVM_HOW=${did#list }
+      case "$did" in
+        *names) log "/etc/lvm/$f: its filter names the old machine's disks (sda): it means the new ones (vda) too now, and hides what it hid"
+          fact fstab change "/etc/lvm/$f: its filter names the new disks too" ;;
+        *) log "/etc/lvm/$f: its filter let LVM look at the old machine's disks only: put into comments"
+          fact fstab change "/etc/lvm/$f: filter put into comments (it kept LVM from the new disks)" ;;
+      esac
+    done ;;
+  esac
+  # Without its list or its filter LVM may see a disk that they hid.
+  if [ -n "$LVM_CHANGED" ]; then
+    rm -rf "$w/now"; cp -a "$r/etc/lvm" "$w/now"; n=" $(lvm_ask vd "$w/now" | tr '\n' ' ') "
+    while read -r id vg dev; do
+      case "$n" in *" $id "*) case " $LVM_USED " in *" $id "*) ;; *) below_drbd "$dev" && warn "the volume group $vg is on a DRBD device, and this system's LVM now sees the disk below it too: it would use that disk by itself at the start, and what is written there does not reach the other machine of the pair. Before you start DRBD on the new VM, hide the disk from LVM again: a filter in the devices section of /etc/lvm/lvm.conf that refuses it" ;; esac ;; esac
+    done <<<"$LVM_PVS"
+  fi
+  LVM_LOST=$(printf '%s\n' "$miss" | awk 'NF {print $2}' | sort -u | tr '\n' ' '); LVM_LOST=${LVM_LOST% }
+  [ -z "$LVM_LOST" ] || warn "this system's own LVM does not find the volume group(s) $LVM_LOST on the disks of this VM: what is mounted from them is missing at the first start"
+  rm -rf "$w"
+}
+# END lvmguest -------------------------------------------------------------------
 
 # Can this guest start from a VirtIO disk? On Sangfor HCI the boot loader
 # reads an emulated IDE disk very slowly (minutes of black screen before the
@@ -1232,15 +2430,11 @@ rebuild_initramfs() {
 # nothing in fstab may still name the disk by its old /dev/sdX name.
 VIRTIO_OK=0
 check_virtio() {
-  local kver img c ok=1 n=0 list left=""
+  local kver img ok=1 n=0 list left=""
   VIRTIO_OK=0
   [ "$INITRD_OK" = 1 ] || { fact initramfs virtio "no: the ramdisk was not rebuilt"; return; }
   for kver in $(guest_kernels); do
-    img=
-    for c in "/boot/initrd.img-$kver" "/boot/initramfs-$kver.img" "/boot/initrd-$kver" "/boot/initrd-$kver.img"; do
-      [ -e "$R$c" ] && { img=$c; break; }
-    done
-    [ -n "$img" ] || continue
+    img=$(ramdisk_of "$kver") || continue
     grep -qs 'virtio_blk' "$R/lib/modules/$kver/modules.builtin" && { n=$((n+1)); continue; }
     list=$(ramdisk_list "$img")
     printf '%s\n' "$list" | grep -q 'virtio_blk' && { n=$((n+1)); continue; }
@@ -1259,13 +2453,108 @@ check_virtio() {
   fi
   if [ "$n" -eq 0 ]; then fact initramfs virtio "no: no kernel with a ramdisk was found"; return; fi
   if [ "$ok" != 1 ]; then fact initramfs virtio "no: a ramdisk lacks the virtio_blk driver"; return; fi
-  # A line for a CD or floppy drive, or one that is not mounted at the
-  # start (noauto), does not hold the system back: CentOS 4 has
+  # On IDE a name such as /dev/sda3 can still be right. /dev/cciss/... or
+  # /dev/nvme... is on no bus of the new VM, and on IDE a system sees three
+  # disks only. A line for a CD or floppy drive, or one the start does not
+  # wait for (noauto, nofail), does not hold the system back: CentOS 4 has
   # "/dev/hdc /media/cdrom auto ...,noauto,..." (the lab, 2026-12-05).
-  if awk '$1 ~ /^\/dev\/(sd|hd|xvd)[a-z]/ && $3 !~ /^(iso9660|udf|iso9660,udf|udf,iso9660)$/ && $4 !~ /(^|,)noauto(,|$)/ && $2 !~ /(cdrom|cdrw|dvd|floppy)/ {f=1} END{exit !f}' "$R/etc/fstab" 2>/dev/null; then fact initramfs virtio "no: /etc/fstab still names a disk by /dev/sdX"; return; fi
+  if awk '$1 ~ /^\/dev\/(sd|hd|xvd)[a-z]/ && $3 !~ /^(iso9660|udf|iso9660,udf|udf,iso9660)$/ && $4 !~ /(^|,)(noauto|nofail)(,|$)/ && $2 !~ /(cdrom|cdrw|dvd|floppy)/ {f=1} END{exit !f}' "$R/etc/fstab" 2>/dev/null; then fact initramfs virtio "no: /etc/fstab still names a disk by a name of the old hardware"; return; fi
   VIRTIO_OK=1
   fact initramfs virtio "yes: all $n ramdisk(s) carry virtio_blk"
 }
+
+# BEGIN diskrules ---------------------------------------------------------------
+# Rules of udev that know a disk by its serial number and give it a name and
+# an owner: database servers have them for Oracle ASM. The new disk has
+# another number, so no rule fits, and the database finds no disk. For each
+# partition such a rule meant (the source recorded which number was which
+# disk) the same is written into a file of hcimig's own, by the partition's
+# own identity, which came along with it. The system's files stay as they
+# are. A whole disk without partitions has nothing of that kind: its rule,
+# and one that cannot be read here, is named for a person. A disk that had
+# several paths there (multipath) was called /dev/mapper/NAME, and rules know
+# it by that name too: its partitions get the name back.
+disk_rules() {
+  local d k u new open f="$R/etc/udev/rules.d/99-hcimig-disks.rules"
+  grep -qsE 'RESULT|ID_(SERIAL|SCSI_SERIAL|WWN)|DM_(UUID|NAME)|[{](serial|wwid)[}]' "$R"/etc/udev/rules.d/*.rules || return 0
+  d=$(mktemp -d)
+  jq -r '(.machine.dev_aliases // {}) | to_entries[] | "\(.key)\t\(.value)"' "$JOB" > "$d/alias" 2>/dev/null
+  for k in "${!DEVMAP[@]}"; do
+    case "$k" in /dev/disk/*) continue ;; esac
+    # Read by the system's own program: its udev knows what that prints.
+    u=$(chroot "$R" blkid -p -o udev "${DEVMAP[$k]}" 2>/dev/null | sed -n 's/^ID_PART_ENTRY_UUID=//p')
+    [ -z "$u" ] || printf '%s\t%s\n' "${k#/dev/}" "$u"
+  done > "$d/parts"
+  perl -e '
+    my ($af, $pf, @files) = @ARGV; my (%dev, %uuid, %name, %dm);   # %name, %dm: of a disk with several paths, and of its partitions: NAME in /dev/mapper, udev knows it as DM_UUID
+    # One number, written in several ways: 36000c29..., 0x6000c29..., naa.6000c29...
+    sub norm { my $n = lc shift; $n =~ s/^(naa\.|0x)//; $n =~ s/^3(?=[0-9a-f]{16}(?:[0-9a-f]{16})?$)//; return $n }
+    sub fits { my ($pat, $n) = @_; for (split /\|/, $pat, -1) { my $p = quotemeta; $p =~ s/\\\*/.*/g; $p =~ s/\\\?/./g; $p =~ s/\\\[(.*?)\\\]/"[" . ($1 =~ s{\\(.)}{$1}gr) . "]"/ge; return 1 if $n =~ /^$p$/ } return 0 }
+    open my $a, "<", $af or exit; while (<$a>) { chomp; my ($l, $k) = split /\t/; $dev{norm($1)}{$k} = 1 if $l =~ m{^/dev/disk/by-id/(?!(?:dm|lvm|md)-)\w+-(.+?)(?:-part\d+)?$}; $name{$k} = $1 if $l =~ m{^/dev/mapper/(.+)$}; $dm{$k} = $1 if $l =~ m{^/dev/disk/by-id/dm-uuid-((?:part\d+-)?mpath-.+)$} }
+    open my $p, "<", $pf or exit; while (<$p>) { chomp; my ($k, $u) = split /\t/; $uuid{$k} = $u }
+    for my $file (@files) {
+      open my $f, "<", $file or next; my ($l, $no) = ("", 0);
+      while (<$f>) {
+        $no++; s/[\r\n]+$//; if (s/\\$//) { $l .= $_; next }
+        my $r = $l . $_; $l = ""; next if $r =~ /^\s*(#|$)/;
+        my (@cond, @set, %on, $odd);
+        while ($r =~ /\G[\s,]*([A-Za-z_]+(?:\{[^}]*\})?)\s*(==|!=|\+=|:=|-=|=)\s*"((?:[^"\\]|\\.)*)"/gc) {
+          my ($k, $o, $v) = ($1, $2, $3);
+          if ($o eq "==" && $k =~ /^(RESULT|ENV\{(ID_(SERIAL|SERIAL_SHORT|SCSI_SERIAL|WWN|WWN_WITH_EXTENSION))\}|ATTRS?\{(serial|wwid)\})$/) {
+            for my $n (map { norm($_) } split /\|/, $v) {
+              for my $id (keys %dev) { %on = (%on, %{$dev{$id}}) if $id eq $n && $k ne "RESULT" || length $n > 7 && ($id eq $n || $id =~ /_\Q$n\E$/) }
+            }
+          } elsif ($k =~ /^ENV\{DM_(NAME|UUID)\}$/) {
+            my $h = $1 eq "NAME" ? \%name : \%dm; push @cond, [$k, $o, $v, $h];
+            if ($o eq "==") { fits($v, $h->{$_}) and $on{$_} = 1 for keys %$h }
+          } elsif ($k eq "PROGRAM" || $k =~ /^IMPORT/) { }
+          elsif ($o eq "==" || $o eq "!=") { push @cond, [$k, $o, $v] }
+          elsif ($k =~ /^(SYMLINK|OWNER|GROUP|MODE|OPTIONS|RUN(\{\w+\})?)$/) { push @set, "$k$o\"$v\""; $odd = 1 if $v =~ /%c|\$result/ }
+          elsif ($k eq "NAME") { push @set, "SYMLINK+=\"$v\"" if $v ne "" }
+          else { $odd = 1 }
+        }
+        next if !%on || !@set; $odd = 1 if substr($r, pos($r) // 0) =~ /\S/;
+        my (@parts, @whole);
+        for my $k (sort keys %on) {
+          my $part = $name{$k} ? $k !~ m{^mapper/} : $k =~ /^(?:[a-z]+\d+|.*\dp\d+)$/ && $k !~ m{^(?:nvme\d+n\d+|mmcblk\d+|c\d+d\d+)$}; my $ok = 0;
+          # As udev meets it. A disk with several paths: as dm-N, and as each of its paths.
+          my @as = ([$k, $part ? "partition" : "disk"]);
+          @as = (["dm-0", "disk", 1], ["sda" . ($part && $k =~ /(\d+)$/ ? $1 : ""), $as[0][1]]) if $name{$k};
+          for my $as (@as) {
+            my $all = 1;
+            for (@cond) {
+              my ($c, $o, $v, $h) = @$_; my $is;
+              if ($h) { $is = $as->[2] ? fits($v, $h->{$k} // "") : 0 } elsif ($c eq "KERNEL") { $is = fits($v, $as->[0]) } elsif ($c eq "SUBSYSTEM") { $is = fits($v, "block") }
+              elsif ($c eq "ENV{DEVTYPE}") { $is = fits($v, $as->[1]) }
+              elsif ($c =~ /^(ACTION|BUS|SUBSYSTEMS)$/) { next } else { $odd = 1; next }
+              $all = 0 if $is != ($o eq "==");
+            }
+            $ok ||= $all;
+          }
+          push @{$part ? \@parts : \@whole}, $k if $ok;
+        }
+        next if !@parts && !@whole;
+        (my $where = $file) =~ s{.*/}{};
+        # A disk whose partitions the rule means as well is not named for itself.
+        @whole = grep { (my $b = $_) =~ s{^mapper/}{}; !grep { /^\Q$b\Ep?\d+$/ } @parts } @whole;
+        unshift @whole, splice @parts if $odd || grep { !$uuid{$_} } @parts;
+        print "D\t$where line $no (" . join(", ", map { $name{$_} ? "mapper/$name{$_}" : $_ } @whole) . ")\n" if @whole;
+        print "R\tSUBSYSTEM==\"block\", ENV{ID_PART_ENTRY_UUID}==\"$uuid{$_}\", " . join(", ", @set, $name{$_} ? "SYMLINK+=\"mapper/$name{$_}\"" : ()) . "\n" for @parts;
+      }
+    }' "$d/alias" "$d/parts" "$R"/etc/udev/rules.d/*.rules > "$d/out"
+  new=$(sed -n 's/^R\t//p' "$d/out" | awk '!s[$0]++'); open=$(sed -n 's/^D\t//p' "$d/out" | head -n 20 | paste -sd ';' - | sed 's/;/; /g')
+  if [ -n "$new" ]; then
+    { echo "# added by hcimig: the rules of this folder that know a partition by the serial number of its old disk,"; echo "# by the partition's own identity"; printf '%s\n' "$new"; } > "$d/new"
+    if cp "$d/new" "$f.new" 2>/dev/null && cmp -s "$d/new" "$f.new" && mv -f "$f.new" "$f"; then
+      label_like "$f" "$(ls "$R"/etc/udev/rules.d/*.rules | grep -v 99-hcimig-disks | head -n 1)"
+      log "$(printf '%s\n' "$new" | wc -l) rule(s) of udev that know a partition by its old disk's serial number: written by the partition's own identity too, in /etc/udev/rules.d/99-hcimig-disks.rules"
+      fact fstab disk_rules "$(printf '%s\n' "$new" | wc -l)"
+    else rm -f "$f.new"; warn "/etc/udev/rules.d/99-hcimig-disks.rules could not be written: the names and owners that rules of udev give to disks by their serial number are missing on the new VM"; fi
+  fi
+  [ -z "$open" ] || warn "udev gives these disks their names and owners by a serial number that the new VM's disks do not have (typical for Oracle ASM): /etc/udev/rules.d, $open. Change these rules on the new VM before the database starts"
+  rm -rf "$d"
+}
+# END diskrules -----------------------------------------------------------------
 
 # Replace /dev/<disk><n> references (and /dev/disk/by-id, by-path names) by
 # UUID= so they do not depend on whether the disk shows up as sda, vda or hda
@@ -1294,10 +2583,10 @@ old_boot_name() {
   [ "$ide" = 1 ] && echo "/dev/hda$num"
 }
 fix_device_names() { # step files
-  local f spec uuid changed files=$2 step=$1 before after n=0 to old live only
+  local f spec uuid changed files=$2 step=$1 before after n=0 to old live only part edit
   for spec in "${!DEVMAP[@]}"; do
     uuid=$(blkid -s UUID -o value "${DEVMAP[$spec]}" 2>/dev/null)
-    to=${uuid:+UUID=$uuid}
+    to=${uuid:+UUID=$uuid}; part=""
     if ! boot_knows_uuid; then
       # A system this old: a label or the IDE name is what all of it
       # understands (its boot program reads no UUID= at all, and its
@@ -1315,20 +2604,26 @@ fix_device_names() { # step files
       fi
       [ "$to" = "$spec" ] && continue
     fi
-    [ -n "$to" ] || continue
+    if [ -z "$to" ]; then
+      # An encrypted volume without a mark of its own (a swap area that gets a
+      # new key at every start): crypttab can name the partition itself.
+      part=$(blkid -p -s PART_ENTRY_UUID -o value "${DEVMAP[$spec]}" 2>/dev/null); [ -n "$part" ] && [ "$step" = fstab ] || continue
+      grep -hs 'disk/by-partuuid' "$R"/usr/lib/udev/rules.d/*.rules "$R"/lib/udev/rules.d/*.rules | grep -qv '"gpt"' || continue
+      to=/dev/disk/by-partuuid/$part
+    fi
     for f in $files; do
       [ -f "$f" ] && [ ! -L "$f" ] || continue
-      [ "$(basename "$f")" = grubenv ] && continue   # fixed-size file; leave it alone
+      [ -z "$part" ] || [ "${f##*/}" = crypttab ] || continue
       # In fstab and crypttab a comment line is only a note (an installer's
       # "# / was on /dev/vda2 during installation"): it is left as it is and
       # is no change for the record (seen on the lab, Ubuntu 24.04,
       # 2026-12-06). Not so in the boot loader's files: Debian's menu.lst
       # keeps real settings in comment lines ("# kopt=root=/dev/sda1").
-      live='.'; only=''
-      case "$(basename "$f")" in fstab|crypttab) live='^[[:space:]]*[^#[:space:]]'; only='/^[[:space:]]*#/!' ;; esac
+      live='.'; only=''; edit=edit_inplace
+      case "$(basename "$f")" in fstab|crypttab) live='^[[:space:]]*[^#[:space:]]'; only='/^[[:space:]]*#/!' ;; grubenv) edit=env_inplace ;; esac
       grep "$live" "$f" | grep -q "$spec\([^0-9a-zA-Z]\|$\)" || continue
       before=$(grep "$live" "$f" | grep "$spec\([^0-9a-zA-Z]\|$\)" | head -3 | tr '\n' '|')
-      edit_inplace "$f" "${only}s#$spec\([^0-9a-zA-Z]\|\$\)#$to\1#g"
+      $edit "$f" -e "${only}s#$spec\([^0-9a-zA-Z]\|\$\)#$to\1#g" || continue   # it said why
       after=$(grep "$live" "$f" | grep -F "$to" | head -3 | tr '\n' '|')
       log "${f#$R}: $spec -> $to"
       fact "$step" change "${f#$R}: ${before} -> ${after}"
@@ -1338,11 +2633,178 @@ fix_device_names() { # step files
   NAMES_CHANGED=$n
 }
 FSTAB_FILES() { echo "$R/etc/fstab $R/etc/crypttab"; }
+# BEGIN absent --------------------------------------------------------------------
+# Folders whose disk is not on this VM: it was left out of the copy, or taken out
+# of the source long ago. The start waits 90 seconds for such a disk and then
+# stops in the repair shell. So the line gets the option nofail here: the system
+# starts, the folder is empty, and a WARN line names it; when the disk is added to
+# the VM, the line works again as it is. Where the system itself cannot be without
+# the folder, nothing is changed and the cutover waits for a person (FOLDERS_LOST).
+# Plain names (/dev/sdb1) are not looked at: which disk they mean is asked above.
+FOLDERS_LOST=""
+declare -A CRYPT_IS   # name that crypttab or VDO makes under /dev/mapper -> state of what is below it
+# closed_here: what is on these disks and cannot be looked into here. A name that
+# is not found can be inside. (A disk of LVM that nothing is on yet holds nothing.)
+closed_here() {
+  local d t
+  for d in $(all_blockdevs); do
+    t=$(fstype_of "$d")
+    [ "$t" != LVM2_member ] || [ "$(pvs --noheadings --nosuffix --units b -o pv_used "$d" 2>/dev/null | tr -d ' ')" != 0 ] || continue
+    case "$t" in crypto_LUKS|BitLocker|LVM2_member|*_raid_member|zfs_member|bcache|stratis|vdo|drbd) lsblk -rpno NAME "$d" 2>/dev/null | grep -qvxF "$d" || echo "$d ($t)" ;; esac
+  done
+  # A volume that LVM knows and that is not open here, unless a disk of its group
+  # is missing or it is never opened by itself.
+  lvs --noheadings -o lv_path,lv_attr 2>/dev/null | awk 'NF == 2 && $2 !~ /^....a/ && $2 !~ /^........p/ && $2 !~ /^.........k/ { print $1 " (not active)" }'
+}
+# lv_state GROUP/VOLUME or GROUP-VOLUME (as in /dev/mapper, where a "-" in a name
+# is doubled): here; out, when a disk of its group is missing; nothing when LVM
+# does not know it.
+lv_state() {
+  lvs --noheadings -o vg_name,lv_name,lv_attr 2>/dev/null | awk -v n="$1" '{ v = $1; l = $2; gsub(/-/, "--", v); gsub(/-/, "--", l) }
+    n == $1 "/" $2 || n == v "-" l { print ($3 ~ /^........p/ ? "out" : "here"); exit }'
+}
+# disk_state NAME TYPE: is what fstab calls NAME on this VM? here; out: no; open: a
+# name of the old hardware that a disk here can have had; unseen, and path for the
+# name of a disk with several paths: not found, and whether it can be inside
+# something is not looked at. Nothing for no such name.
+disk_state() {
+  local s d c
+  s=$(printf '%b' "${1//[\"\']/}")   # "\040" is a space in fstab, "\x20" in a name under /dev/disk
+  case "$s" in
+    /dev/disk/by-uuid/*) s=UUID=${s##*/} ;; /dev/disk/by-label/*) s=LABEL=${s#/dev/disk/by-label/} ;;
+    /dev/disk/by-partuuid/*) s=PARTUUID=${s##*/} ;; /dev/disk/by-partlabel/*) s=PARTLABEL=${s#/dev/disk/by-partlabel/} ;;
+  esac
+  case "$s" in
+    UUID=*|LABEL=*|PARTUUID=*|PARTLABEL=*|/dev/mapper/*|/dev/md[0-9_/]*|/dev/disk/by-id/*|/dev/disk/by-path/*) ;;
+    /dev/*/*/*|/dev/cciss/*|/dev/ida/*|/dev/rd/*|/dev/block/*|/dev/loop/*) return ;;
+    /dev/*/*) ;;   # /dev/GROUP/VOLUME
+    *) return ;;
+  esac
+  d=$(resolve_spec "$s"); [ -z "$d" ] || { echo here; return; }
+  case "$s" in
+    UUID=*|PARTUUID=*) c=${s#*=}; for c in "${c,,}" "${c^^}"; do [ -z "$(resolve_spec "${s%%=*}=$c")" ] || { echo here; return; }; done ;;
+    /dev/mapper/*) c=${s#/dev/mapper/}
+      [ -z "${CRYPT_IS[$c]+x}" ] || { echo "${CRYPT_IS[$c]}"; return; }   # empty: made from a file or a plain name, which says nothing here
+      c=$(lv_state "$c"); [ -z "$c" ] || { echo "$c"; return; }
+      # No volume of LVM ("GROUP-VOLUME"): a disk with several paths, named by the old machine.
+      sed 's/--//g' <<< "${s#/dev/mapper/}" | grep -q - || [ "$ALIASES_KNOWN" = 1 ] || { echo path; return; } ;;
+    /dev/disk/*|/dev/md*) ;;
+    /dev/*/*) c=$(lv_state "${s#/dev/}"); [ -z "$c" ] || { echo "$c"; return; }
+      # A name that the system's own udev rules make: disk_rules looks after those.
+      c=${s#/dev/}; ! grep -qsE "(SYMLINK|NAME).*[\" ]${c%%/*}/" "$R"/etc/udev/rules.d/*.rules "$R"/lib/udev/rules.d/*.rules </dev/null || return ;;
+  esac
+  case "$s" in
+    # The image can have put a RAID set together under another name (/dev/md127).
+    # One that travelled as a plain disk is said by plain_md_check.
+    /dev/md*|/dev/disk/by-id/md-*) [ "$PLAIN_MD_N" = 0 ] || return; for d in $(all_blockdevs); do [ "$(fstype_of "$d")" != linux_raid_member ] || return; done ;;
+    /dev/disk/by-id/dm-*|/dev/disk/by-id/lvm-*) ;;
+    /dev/disk/by-id/*|/dev/disk/by-path/*)   # which disks fit: guess_aliases, or a file system on the whole disk
+      c=${ALIASBAD[${s%-part*}]:-}; c=${c#fit:}
+      [ "${s%-part[0-9]*}" != "$s" ] || for d in $TDISKS; do [ "$(fstype_of "$d")" != "$2" ] || c=$d; done
+      [ "$ALIASES_KNOWN" = 1 ] || [ -z "$c" ] && echo out || echo open; return ;;
+  esac
+  echo unseen
+}
+# is_absent NAME TYPE [what it is not looked for in]: sets ST to here, out or open,
+# or to closed, when it can be inside what CLOSED names. The disks are only looked
+# at for the first name that is not found. A disk with several paths is in no
+# volume of LVM; the name can be that of an encrypted one that a script opens.
+is_absent() {
+  local no=${3:-nothing}
+  ST=$(disk_state "$1" "$2"); case "$ST" in unseen) ;; path) no="$no|LVM2_member|not active" ;; *) return 0 ;; esac
+  [ -n "${CLOSED+x}" ] || CLOSED=$(closed_here)
+  if grep -vE "\\(($no)\\)\$" <<< "$CLOSED" | grep -q .; then ST=closed
+  elif [ "$ST" = path ]; then ST=open; else ST=out; fi
+}
+fix_absent() {
+  local f n s mp type opts ST o=nofail pass='' lines='' swaps='' lost='' names='' below='' more u unit
+  FOLDERS_LOST=""; CRYPT_IS=(); unset CLOSED
+  f=$R/etc/crypttab
+  if [ -f "$f" ] && [ ! -L "$f" ]; then
+    while read -r n mp s opts; do   # an encrypted partition is not looked for in another one
+      is_absent "$s" crypto_LUKS crypto_LUKS; CRYPT_IS[$mp]=$ST
+      [ "$ST" = out ] || continue
+      case ",$opts," in *,nofail,*|*,noauto,*) continue ;; esac
+      lines="$lines $n"; names="$names${names:+, }$mp ($s)"
+    done < <(awk '!/^[[:space:]]*(#|$)/ && NF > 1 {print NR, $1, $2, ($4 == "" ? "-" : $4)}' "$f")
+    if [ -n "$lines" ]; then
+      set --; for n in $lines; do set -- "$@" -e "${n}s/^([[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+)[[:space:]]*\$/\\1 none/" -e "${n}s/^(([[:space:]]*[^[:space:]]+){3})[[:space:]]*\$/\\1 nofail/;t" -e "${n}s/^(([[:space:]]*[^[:space:]]+[[:space:]]+){3}[^[:space:]]+)/\\1,nofail/"; done
+      edit_inplace "$f" -E "$@" && { log "crypttab: no disk of this VM has $names: the option nofail was added, the start does not wait for it"; fact fstab change "/etc/crypttab: nofail added for $names"; }
+    fi
+  fi
+  # A volume of VDO (RHEL 7 and 8) is made at the start from what VDO's own file
+  # names: LVM's volume is found there as before, a disk by a name of the old
+  # hardware is not.
+  while read -r mp s; do
+    case "$s" in /dev/disk/by-id/dm-*|/dev/disk/by-id/md-*) ;; /dev/disk/by-id/*|/dev/disk/by-path/*) continue ;; esac
+    is_absent "$s" vdo; CRYPT_IS[$mp]=$ST
+  done < <(awk '$2 == "!VDOService" {n = $1; gsub(/["\047]|:$/, "", n)} $1 == "device:" && n != "" {print n, $2; n = ""}' "$R/etc/vdoconf.yml" 2>/dev/null)
+  f=$R/etc/fstab; lines=""; names=""
+  [ -f "$f" ] && [ ! -L "$f" ] || f=/dev/null
+  if [ -f "$R/sbin/init" ] && [ ! -L "$R/sbin/init" ]; then   # not systemd
+    # Upstart's mountall has a word of its own. A check of the file systems that
+    # does not know nofail stops the start: then the line is not checked first.
+    if [ -e "$R/sbin/mountall" ]; then ! grep -qs nobootwait "$R/sbin/mountall" || o=nobootwait,nofail
+    elif ! grep -qs nofail "$R/sbin/fsck"; then pass=0; fi
+  fi
+  while read -r n s mp type opts; do
+    case ",$opts," in *,nofail,*|*,noauto,*|*,nobootwait,*|*,_netdev,*|*systemd.automount*) continue ;; esac
+    case "$type" in ext[234]|ext4dev|xfs|btrfs|jfs|reiserfs|f2fs|nilfs2|vfat|msdos|exfat|ntfs*|swap|auto) ;; *) continue ;; esac
+    [ "$mp" != / ] || continue
+    is_absent "$s" "$type"; mp=${mp%/}
+    case "$type|$ST|$mp" in
+      swap*"|out|"*) swaps="$swaps${swaps:+, }$s"; lines="$lines $n" ;;
+      swap*) ;;
+      *"|out|/boot"|*"|out|/boot/efi"|*"|out|/efi"|*"|out|/usr"|*"|out|/var") FOLDERS_LOST="$FOLDERS_LOST${FOLDERS_LOST:+, }$mp ($s)" ;;
+      *"|out|"*) lost="$lost $mp"; names="$names${names:+, }$mp ($s)"; lines="$lines $n" ;;
+      *"|open|"*) NAMES_OPEN="$NAMES_OPEN${NAMES_OPEN:+, }$s ($mp)"
+        warn "fstab names $s for $mp, a name of the old hardware, and which disk of this VM that is cannot be told: the line is as it was. Write the UUID of the file system there on the source (or, when its disk was left out of the copy, the option nofail), then cut over again" ;;
+      *"|closed|"*) warn "fstab mounts $s at $mp, and no file system seen here has that name. It can be inside $(paste -sd, - <<< "$CLOSED" | sed 's/,/, /g'), which is not opened here: then nothing is to be done. If it is on a disk that was left out of the copy, the new VM stops in its repair shell: give the line the option nofail on the source, then cut over again" ;;
+    esac
+  done < <(awk '!/^[[:space:]]*(#|$)/ && NF > 2 {print NR, $1, $2, $3, ($4 == "" ? "-" : $4)}' "$f")
+  # What is mounted below such a folder, or from it (a bind, an image file), fails
+  # with it and stops the start as well.
+  more=1
+  while [ -n "$lost" ] && [ -n "$more" ]; do
+    more=""
+    while read -r n s mp opts; do
+      case " $lines " in *" $n "*) continue ;; esac
+      case ",$opts," in *,nofail,*|*,noauto,*|*,nobootwait,*|*,_netdev,*) continue ;; esac
+      for u in $lost; do
+        case "$mp/|$s/" in "$u/"*"|"*|*"|$u/"*) lines="$lines $n"; lost="$lost $mp"; below="$below${below:+, }$mp"; more=1; break ;; esac
+      done
+    done < <(awk '!/^[[:space:]]*(#|$)/ && NF > 2 {print NR, $1, $2, ($4 == "" ? "-" : $4)}' "$f")
+  done
+  if [ -n "$lines" ]; then
+    set --; for n in $lines; do set -- "$@" -e "${n}s/^(([[:space:]]*[^[:space:]]+){3})[[:space:]]*\$/\\1 defaults/" -e "${n}s/^(([[:space:]]*[^[:space:]]+[[:space:]]+){3}[^[:space:]]+)/\\1,$o/" ${pass:+-e "${n}s/^(([[:space:]]*[^[:space:]]+[[:space:]]+){5})[0-9]+/\\1$pass/"}; done
+    if edit_inplace "$f" -E "$@"; then
+      fact fstab change "/etc/fstab: $o added for $names${below:+, $below}${swaps:+${names:+, }swap $swaps}"
+      [ -z "$swaps" ] || log "fstab: no disk of this VM has the swap area $swaps: the option $o was added, the start does not wait for it"
+      [ -z "$names" ] || warn "no disk of this VM has what fstab mounts at $names: the disk was left out of the copy, or the source had it no longer. So that the new VM starts without it, the option $o was added to the line on the new VM. The folder is empty there${below:+, and what belongs below it or comes from it is not mounted either ($below)}: see to it that no service works in it before its disk is added"
+    else FOLDERS_LOST="$FOLDERS_LOST${FOLDERS_LOST:+${names:+, }}$names"; fi
+  fi
+  # Mount units: only one that the start requires stops it.
+  for u in "$R"/etc/systemd/system/*.mount; do
+    [ -f "$u" ] && [ ! -L "$u" ] || continue
+    unit=${u##*/}; find "$R/etc/systemd/system" -path "*.wants/$unit" -o -path "*.requires/$unit" 2>/dev/null | grep -q . || continue
+    s=$(sed -n 's/^What=[[:space:]]*//p' "$u" | tail -n 1); mp=$(sed -n 's/^Where=[[:space:]]*//p' "$u" | tail -n 1); type=$(sed -n 's/^Type=[[:space:]]*//p' "$u" | tail -n 1)
+    is_absent "$s" "$type"; [ "$ST" = out ] || continue
+    n=$R/etc/systemd/system/local-fs.target
+    if [ -L "$n.requires/$unit" ]; then
+      mkdir -p "$n.wants" && mv "$n.requires/$unit" "$n.wants/$unit" && fact fstab change "/etc/systemd/system/local-fs.target.requires/$unit moved to local-fs.target.wants" || { FOLDERS_LOST="$FOLDERS_LOST${FOLDERS_LOST:+, }$mp ($s)"; continue; }
+    fi
+    warn "no disk of this VM has $s, which the unit $unit mounts at $mp: the disk was left out of the copy, or the source had it no longer. The new VM starts without it, and the folder is empty there: see to it that no service works in it before its disk is added"
+  done
+  [ -z "$FOLDERS_LOST" ] || warn "the system needs folders that no disk of this VM has: $FOLDERS_LOST. The new VM would stop in its repair shell. Copy that disk too (Disks to copy), or correct fstab on the source, then cut over again"
+  return 0
+}
+# END absent ----------------------------------------------------------------------
 BOOT_FILES() {
   echo "$R/etc/default/grub $R/etc/kernel/cmdline"
   ls "$R"/boot/grub/grub.conf "$R"/boot/grub/menu.lst "$R"/boot/grub/grub.cfg "$R"/boot/grub2/grub.cfg \
-     "$R"/boot/efi/EFI/*/grub.cfg "$R"/boot/efi/EFI/*/grub.conf "$R"/boot/loader/entries/*.conf \
-     "$R"/boot/grub2/grubenv "$R"/etc/sysconfig/grub 2>/dev/null
+     "$R"/boot/efi/EFI/*/grub.cfg "$R"/boot/efi/EFI/*/grub.conf "$R"/efi/EFI/*/grub.cfg "$R"/boot/loader/entries/*.conf \
+     "$R"/boot/efi/loader/entries/*.conf "$R"/efi/loader/entries/*.conf "$R"/boot/extlinux/extlinux.conf "$R"/boot/extlinux.conf \
+     "$R"/boot/grub2/grubenv "$R"/boot/efi/EFI/*/grubenv "$R"/etc/sysconfig/grub 2>/dev/null
 }
 
 # BEGIN nics ------------------------------------------------------------------
@@ -1427,64 +2889,302 @@ local_macs() {
   done | sort | awk '$2 != "" {print $2}'
 }
 
-# The names this system's own network settings use for its wired cards, in
-# natural order (ens160 before ens192, eth0 before eth1). They are the truth
-# about which names matter when the source was read from outside (a VM read
-# through its platform reports labels such as "Network adapter 1"; a
-# powered-off machine read from the boot image reports the image's names).
-guest_nic_names() {
-  local f n
-  {
-    for f in "$R"/etc/netplan/*.yaml "$R"/etc/netplan/*.yml; do
-      [ -f "$f" ] || continue
-      # Keys under "ethernets:"; a set-name inside an entry wins over its key.
-      awk '
-        function flush() { if (cur != "") print (setn != "" ? setn : cur); cur = ""; setn = "" }
-        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-        { match($0, /^ */); i = RLENGTH }
-        ineth && i <= ethi { flush(); ineth = 0 }
-        /^[[:space:]]*ethernets:[[:space:]]*$/ { ineth = 1; ethi = i; keyi = -1; next }
-        ineth {
-          if (keyi < 0) keyi = i
-          if (i == keyi) { flush(); k = $0; sub(/^ */, "", k); sub(/:.*/, "", k); gsub(/["\047]/, "", k); cur = k }
-          else if ($0 ~ /^[[:space:]]*set-name:/) { v = $0; sub(/^[^:]*:[[:space:]]*/, "", v); gsub(/["\047[:space:]]/, "", v); setn = v }
-        }
-        END { flush() }' "$f"
-    done
-    for f in "$R"/etc/sysconfig/network-scripts/ifcfg-* "$R"/etc/sysconfig/network/ifcfg-*; do
-      [ -f "$f" ] || continue
-      case "$f" in *.bak|*.orig|*.rpmsave|*.rpmnew|*~) continue ;; esac
-      n=$(sed -n 's/^DEVICE=//p' "$f" | tr -d "\"'" | head -1); [ -n "$n" ] || n=${f##*/ifcfg-}
-      printf '%s\n' "$n"
-    done
-    for f in "$R"/etc/NetworkManager/system-connections/*; do
-      [ -f "$f" ] && grep -Eq '^type=(ethernet|802-3-ethernet)' "$f" && sed -n 's/^interface-name=//p' "$f" | head -1
-    done
-    for f in "$R"/etc/network/interfaces "$R"/etc/network/interfaces.d/*; do
-      [ -f "$f" ] && awk '$1 == "iface" && $3 == "inet" { print $2 }' "$f"
-    done
-    for f in "$R"/etc/systemd/network/*.network; do
-      [ -f "$f" ] && sed -n 's/^Name=//p' "$f"
-    done
-  } 2>/dev/null | tr -d '\r' | grep -E '^[A-Za-z][A-Za-z0-9_-]{0,14}$' \
-    | grep -Ev '^(lo$|bond|br|team|vlan|virbr|docker|veth|tun|tap|wl|ww|dummy|ib|sit|gre|wg|vnet|ovs)' | sort -uV
+# What this system's own network settings ask of a wired card, one entry a
+# line: FILE|NAME|MAC|DRIVER. NAME is the name the card must have, or patterns
+# for it ("ens*"); MAC its address, in small letters; DRIVER its driver, or
+# "path:..." for its place in the old machine. What an entry does not ask for
+# is empty. The readers add a fifth: how the DHCP server knows this machine by
+# this entry (card, id or same: nic_leases), empty when it does not ask one for
+# an IPv4 address. This is the truth about names when the source was read from
+# outside: a VM read through its platform reports labels ("Network adapter 1",
+# "nic0", "net0"), a machine started from the boot image the image's names.
+#
+# In netplan the word above an entry is the card's name only when the entry
+# has no "match:"; with one it is a free label ("nics", "id0", "all-en"), and
+# a card with that name fits no entry at all.
+#
+# ini_get FILE SECTION KEY: the values of a key, in one line.
+ini_get() {
+  awk -v s="[$2]" -v k="$3" '
+    { sub(/\r$/, "") }
+    /^[[:space:]]*\[/ { t = $0; gsub(/[[:space:]]/, "", t); on = (t == s); next }
+    on && /^[[:space:]]*[A-Za-z]/ && index($0, "=") {
+      t = $0; sub(/=.*/, "", t); gsub(/[[:space:]]/, "", t); if (t != k) next
+      t = $0; sub(/^[^=]*=[[:space:]]*/, "", t); sub(/[[:space:]]*$/, "", t); v = (t == "") ? "" : v (v != "" ? " " : "") t
+    }
+    END { print v }' "$1" 2>/dev/null
 }
-
-# The hardware address the system's own settings tie a card name to (ifcfg
-# HWADDR, NetworkManager mac-address), lower case; nothing when none does.
-guest_mac_for() { # NAME
-  local f n
+# fits VALUE LIST: does the value fit a list of patterns ("ens* eth0"), read as
+# systemd reads it: a "!" before the list turns it round.
+fits() {
+  local v=$1 l=$2 no=1 p rc glob=1
+  case "$l" in '!'*) l=${l#!}; no=0 ;; esac
+  case $- in *f*) glob=0 ;; esac
+  rc=$no; set -f
+  [ -z "$v" ] || for p in $l; do case "$v" in $p) rc=$((1 - no)); break ;; esac; done
+  [ "$glob" = 0 ] || set +f
+  return $rc
+}
+# netplan_lines FILE...: netplan's YAML with one key in each line, also where
+# it is written in braces on one line; before each file a line "=FILE".
+netplan_lines() {
+  awk '
+    function out() { sub(/^[[:space:]]+/, "", tok); sub(/[[:space:]]+$/, "", tok); if (tok != "") print substr(pad, 1, ind + depth) tok; tok = "" }
+    BEGIN { pad = "                                                                                                                                " }
+    FNR == 1 { out(); depth = 0; sq = 0; print "=" FILENAME }
+    {
+      q = ""; if (depth == 0 && sq == 0) { match($0, /^ */); ind = RLENGTH }
+      for (i = 1; i <= length($0); i++) {
+        c = substr($0, i, 1)
+        if (q != "") { tok = tok c; if (c == q) q = ""; continue }
+        if (c == "\"" || c == "\047") { q = c; tok = tok c; continue }
+        if (c == "#" && (i == 1 || substr($0, i - 1, 1) ~ /[[:space:]]/)) break
+        if (c == "[") sq++
+        if (c == "]" && sq > 0) sq--
+        if (sq == 0 && c == "{") { out(); depth++; continue }
+        if (sq == 0 && depth > 0 && c == ",") { out(); continue }
+        if (sq == 0 && depth > 0 && c == "}") { out(); depth--; continue }
+        tok = tok c
+      }
+      if (depth == 0 && sq == 0) out(); else tok = tok " "
+    }
+    END { out() }' "$@"
+}
+netplan_rules() {
+  set -- "$R"/etc/netplan/*.yaml; [ -f "$1" ] || return 0
+  # An entry can be spread over several files: they are put together by its label.
+  netplan_lines "$@" | awk -v cut="${#R}" -v nm="$(nm_knows "")" '
+    function val(s) { sub(/^[^:]*:/, "", s); return words(s) }
+    function words(s) { gsub(/[]["\047,]/, " ", s); gsub(/[[:space:]]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s); return s }
+    # systemd-networkd asks, unless the file, its cards or this one say NetworkManager.
+    function how(id, r) { r = (id in rend) ? rend[id] : cards != "" ? cards : all_; return !dhcp[id] ? "" : r == "NetworkManager" ? nm : cid[id] == "mac" ? "card" : "id" }
+    /^=/ { file = substr($0, 2 + cut); eth = 0; topi = -1; next }
+    { match($0, /^ */); i = RLENGTH; k = substr($0, i + 1) }
+    k == "network:" { topi = -2; next }
+    topi == -2 { topi = i }
+    i == topi && k ~ /^renderer:/ { all_ = val(k); next }
+    eth && i <= ethi { eth = 0 }
+    !eth { if (k == "ethernets:") { eth = 1; ethi = i; keyi = -1; m = 0 } next }
+    keyi < 0 { keyi = i }
+    i == keyi && k ~ /^renderer:/ { cards = val(k); next }
+    i == keyi { id = k; sub(/:.*/, "", id); gsub(/["\047]/, "", id); if (!(id in at)) { all[++n] = id; at[id] = file } m = 0; next }
+    m && i <= mi { m = 0 }
+    k ~ /^set-name:/ { set[id] = val(k); next }
+    k ~ /^renderer:/ { rend[id] = val(k); next }
+    k ~ /^dhcp4:/ { dhcp[id] = (tolower(val(k)) ~ /^(true|yes|on|y)$/); next }
+    k ~ /^dhcp-identifier:/ { cid[id] = val(k); next }
+    k ~ /^match:/ { has[id] = 1; at[id] = file; m = 1; mi = i; list = 0; next }
+    !m { next }
+    k ~ /^name:/ { name[id] = val(k) }
+    k ~ /^macaddress:/ { mac[id] = tolower(val(k)) }
+    list && k ~ /^- / { drv[id] = drv[id] (drv[id] != "" ? " " : "") words(substr(k, 3)); next }
+    { list = 0 }
+    k ~ /^driver:/ { drv[id] = val(k); list = 1 }
+    END { for (j = 1; j <= n; j++) { id = all[j]; print at[id] "|" (set[id] != "" ? set[id] : (id in has) ? name[id] : id) "|" mac[id] "|" drv[id] "|" how(id) } }'
+}
+ifcfg_rules() {
+  local f n m
+  ifcfg_get() { sed -n "s/^[[:space:]]*$1=//p" "$f" | tr -d "\"' " | tail -n 1; }
+  for f in "$R"/etc/sysconfig/network-scripts/ifcfg-* "$R"/etc/sysconfig/network/ifcfg-*; do
+    [ -f "$f" ] || continue
+    # (ifcfg-eth0-range0: more addresses for eth0, no card.)
+    case "$f" in *.bak|*.orig|*.rpmsave|*.rpmnew|*~|*-range[0-9]*) continue ;; esac
+    # A team is no card, its ports are ("TeamPort").
+    case "$(ifcfg_get TYPE) $(ifcfg_get DEVICETYPE) $(ifcfg_get VLAN)" in *TeamPort*) ;; *[Bb]ond*|*[Bb]ridge*|*[Tt]eam*|*[Vv]lan*|*[Ww]ireless*|*" yes") continue ;; esac
+    n=$(ifcfg_get DEVICE); m=$(ifcfg_get HWADDR | tr A-Z a-z)
+    if [ -z "$n" ]; then
+      n=${f##*/ifcfg-}
+      case "$f:$n" in
+        # SUSE 9 and 10 name the file after the card's address or place.
+        *-id-??:??:??:??:??:??) m=$(printf '%s' "${n##*-id-}" | tr A-Z a-z); n="" ;;
+        *-bus-*) echo "${f#"$R"}|||path:${n##*-bus-}|$(ifcfg_knows "")"; continue ;;
+        # Red Hat: a profile without DEVICE is for the card with that address,
+        # or for any; the file's name is only the profile's.
+        */network-scripts/*:eth[0-9]*|*/network-scripts/*:en[sopx][0-9a-f]*|*/network-scripts/*:em[0-9]*|*/network-scripts/*:p[0-9]*) ;;
+        */network-scripts/*) n="" ;;
+      esac
+    fi
+    echo "${f#"$R"}|$n|$m||$(ifcfg_knows "$n")"
+  done
+}
+# ifcfg_knows NAME: for the file ifcfg_rules reads. SUSE's wicked has changed
+# its own default from the card's address to an identifier it keeps by the
+# card's name (/var/lib/wicked); which one it sends is in its last lease.
+ifcfg_knows() {
+  local id="" c
+  case "$(ifcfg_get BOOTPROTO | tr A-Z a-z)" in dhcp6*) return 0 ;; dhcp*|bootp) ;; *) return 0 ;; esac
+  case "$f" in
+    */network-scripts/*) nm_knows "$(ifcfg_get DHCP_CLIENT_ID)" ;;
+    *)
+      id=$(ifcfg_get DHCLIENT_CLIENT_ID)$(f="$R/etc/sysconfig/network/dhcp"; ifcfg_get DHCLIENT_CLIENT_ID)
+      c=$(sed -n 's/.*<client-id>\(..\).*/\1/p' "$R/var/lib/wicked/lease-$1-dhcp-ipv4.xml" | head -n 1)
+      if [ -n "$id" ]; then echo same
+      elif [ ! -d "$R/var/lib/wicked" ] || [ "$c" = 01 ]; then echo card
+      elif [ "$c" = ff ]; then echo same
+      else echo id; fi ;;
+  esac
+}
+# nm_knows ID: the same for NetworkManager (ID: "dhcp-client-id" of a profile),
+# which sends the card's address unless it is told otherwise there, for all
+# connections, or in the settings of dhclient, which some releases start.
+nm_knows() {
+  local id=$1
+  [ -n "$id" ] || id=$(cat "$R"/usr/lib/NetworkManager/conf.d/*.conf "$R"/etc/NetworkManager/NetworkManager.conf "$R"/etc/NetworkManager/conf.d/*.conf | sed -n 's/^[[:space:]]*ipv4\.dhcp-client-id[[:space:]]*=[[:space:]]*//p' | tail -n 1)
+  case "$id" in "") dhclient_knows ;; mac|perm-mac|none) echo card ;; *) echo same ;; esac
+}
+dhclient_knows() {
+  if cat "$R"/etc/dhcp/dhclient*.conf "$R"/etc/dhclient*.conf | grep -v '^[[:space:]]*#' | grep -E 'send[[:space:]]+dhcp-client-identifier' | grep -Eqv '=[[:space:]]*hardware'; then echo same; else echo card; fi
+}
+nm_rules() { # FOLDER
+  local f n m w
+  for f in "$1"/*; do
+    [ -f "$f" ] && grep -Eq '^type=(ethernet|802-3-ethernet)[[:space:]]*$' "$f" || continue
+    n=$(ini_get "$f" connection interface-name); [ -n "$n" ] || n=$(ini_get "$f" match interface-name | tr ';|&' '   ')
+    m=$(ini_get "$f" ethernet mac-address)$(ini_get "$f" 802-3-ethernet mac-address)
+    w=""; case "$(ini_get "$f" ipv4 method)" in auto) w=$(nm_knows "$(ini_get "$f" ipv4 dhcp-client-id)") ;; esac
+    echo "${f#"$R"}|$n|$(printf '%s' "$m" | tr A-Z a-z)|$(ini_get "$f" match driver | tr ';' ' ')|$w"
+  done
+}
+ifupdown_rules() {
+  local f
+  for f in "$R"/etc/network/interfaces "$R"/etc/network/interfaces.d/*; do
+    [ -f "$f" ] || continue
+    # A bridge, a bond or a VLAN is no card, whatever it is called (vmbr0). A
+    # member of a bond is one, and Debian has it repeat the mode of the bond.
+    awk -v f="${f#"$R"}" -v dhclient="$(dhclient_knows)" '
+      function flush() { if (cur != "" && (member || !other)) print f "|" cur "|||" how; cur = how = ""; member = other = 0 }
+      $1 == "iface" { flush(); if ($3 ~ /^inet6?$/ && $4 != "loopback") cur = $2; if ($3 == "inet" && $4 == "dhcp") how = dhclient; next }
+      $1 == "client" && how != "" { how = "same" }
+      $1 ~ /^(auto|allow-.*|mapping|source.*)$/ { flush(); next }
+      $1 ~ /^bond[-_]master$/ { member = 1 }
+      $1 ~ /^(bridge[-_](ports|stp|fd)|bond[-_](slaves|mode)|vlan[-_]raw[-_]device|ovs_type)$/ { other = 1 }
+      END { flush() }' "$f"
+  done | sort -u
+}
+networkd_rules() { # FOLDER...: of two files with one name the one in the first folder counts, as for systemd
+  local d f t w
+  for d in "$@"; do ls "$d"/*.network 2>/dev/null; done | awk -F/ '!s[$NF]++' | while IFS= read -r f; do
+    [ -s "$f" ] || continue   # empty, or a link to /dev/null: switched off
+    t=$(ini_get "$f" Match Type); [ -z "$t" ] || fits ether "$t" || continue
+    t=$(ini_get "$f" Match Kind); [ -z "$t" ] || fits "" "$t" || continue
+    # For containers, wireless cards, or cards systemd is to leave alone.
+    [ -z "$(ini_get "$f" Match Virtualization)$(ini_get "$f" Match WLANInterfaceType)$(ini_get "$f" Match SSID)" ] || continue
+    case "$(ini_get "$f" Link Unmanaged)" in yes|true|on|1) continue ;; esac
+    w=""; case "$(ini_get "$f" Network DHCP | tr A-Z a-z)" in yes|true|on|1|y|both|ipv4|v4)
+      w=id; case "$(ini_get "$f" DHCPv4 ClientIdentifier)$(ini_get "$f" DHCP ClientIdentifier)" in mac) w=card ;; esac ;; esac
+    t=$(ini_get "$f" Match Path)
+    d=$(ini_get "$f" Match PermanentMACAddress); [ -n "$d" ] || d=$(ini_get "$f" Match MACAddress)
+    echo "${f#"$R"}|$(ini_get "$f" Match Name)|$(printf '%s' "$d" | tr A-Z a-z)|${t:+path:$t}$([ -n "$t" ] || ini_get "$f" Match Driver)|$w"
+  done
+}
+networkd_on() { local l; for l in "$R"/etc/systemd/system/*.wants/systemd-networkd.service "$R"/usr/lib/systemd/system/*.wants/systemd-networkd.service; do [ -L "$l" ] || [ -e "$l" ] && return 0; done; return 1; }
+# card_rules [DIR] [how]: all of them. With DIR (netplan_made) what the system's
+# own netplan makes of its files is read instead of these. With "how" the fifth
+# word of an entry is there too.
+card_rules() {
   {
-    for f in "$R"/etc/sysconfig/network-scripts/ifcfg-* "$R"/etc/sysconfig/network/ifcfg-*; do
-      [ -f "$f" ] || continue
-      case "$f" in *.bak|*.orig|*.rpmsave|*.rpmnew|*~) continue ;; esac
-      n=$(sed -n 's/^DEVICE=//p' "$f" | tr -d "\"'" | head -1); [ -n "$n" ] || n=${f##*/ifcfg-}
-      [ "$n" = "$1" ] && sed -n 's/^HWADDR=//p' "$f" | tr -d "\"' "
+    if [ -n "${1:-}" ]; then networkd_rules "$1/run/systemd/network"; nm_rules "$1/run/NetworkManager/system-connections"; else netplan_rules; fi
+    ifcfg_rules; nm_rules "$R/etc/NetworkManager/system-connections"; ifupdown_rules
+    if networkd_on; then networkd_rules "$R/etc/systemd/network" "$R/usr/lib/systemd/network" "$R/lib/systemd/network"; else networkd_rules "$R/etc/systemd/network"; fi
+  } 2>/dev/null | tr -d '\r' | awk -F'|' -v how="${2:-}" '
+    $2 != "" && $2 !~ /[] *?[!]/ && ($2 !~ /^[A-Za-z][A-Za-z0-9_-]*$/ || length($2) > 15 ||
+      $2 ~ /^(lo$|bond|br|team|vlan|virbr|docker|veth|tun|tap|wl|ww|dummy|ib|sit|gre|wg|vnet|ovs)/) { next }
+    { l = $1 "|" $2 "|" $3 "|" $4 (how != "" ? "|" $5 : "") } !s[l]++ { print l }' | sort -t'|' -s -k2,2V
+}
+# The names these settings give their wired cards, in natural order (ens160
+# before ens192, eth0 before eth1).
+guest_nic_names() { card_rules | awk -F'|' '$2 != "" && $2 !~ /[] *?[!]/ && !s[$2]++ { print $2 }'; }
+# The hardware address they tie a name to; nothing when none does.
+guest_mac_for() { card_rules | awk -F'|' -v n="$1" '$2 == n && $3 ~ /^([0-9a-f][0-9a-f]:)+[0-9a-f][0-9a-f]$/ { print $3; exit }'; } # NAME
+# The name that this system's udev gives the card with one of these addresses:
+# systemd's .link files, the lists of older systems, and the rule of hcimig
+# itself (this script can run again on the same disks).
+udev_name_for() { # MAC...
+  local f m a
+  for a in "$@"; do
+    for f in "$R"/etc/systemd/network/*.link; do
+      [ -s "$f" ] || continue
+      m="$(ini_get "$f" Match PermanentMACAddress) $(ini_get "$f" Match MACAddress)"
+      fits "$a" "$(printf '%s' "$m" | tr A-Z a-z)" && ini_get "$f" Link Name
     done
-    for f in "$R"/etc/NetworkManager/system-connections/*; do
-      [ -f "$f" ] && grep -qx "interface-name=$1" "$f" && sed -n 's/^mac-address=//p' "$f"
+    for f in 70-persistent-net.rules 30-net_persistent_names.rules 70-hcimig-net.rules; do
+      grep -i "^[^#]*\"$a\"" "$R/etc/udev/rules.d/$f" | sed -n -e 's/.*NAME="\([^"%]*\)".*/\1/p' -e 's/.*rename_netiface %k \([^" ]*\)".*/\1/p'
     done
-  } 2>/dev/null | tr -d '\r' | tr A-Z a-z | grep -E '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' | head -1
+  done 2>/dev/null | grep -E '^[A-Za-z][A-Za-z0-9_-]{0,14}$' | tail -n 1
+}
+# fitting_name PATTERNS TAKEN [REPORTED]: a name for a card whose settings only
+# give a pattern ("ens*"), which is not one of TAKEN. First the reported one,
+# then one that something else in this system's /etc uses (a firewall,
+# keepalived), which then goes on working; else a usual one, else the pattern
+# with a number in place of its star.
+fitting_name() ( # in a subshell, for set -f
+  set -f
+  try() { printf '%s' "$1" | grep -Eq '^[A-Za-z][A-Za-z0-9_-]{0,14}$' && fits "$1" "$pat" && case "$taken" in *" $1 "*) return 1 ;; esac; }
+  pat=$1 taken=$2
+  for n in ${3:-} $(printf '%s\n' $pat | grep -v '[]*?[!]'); do try "$n" && { echo "$n"; return 0; }; done
+  used=$(timeout 20 grep -rIhsE '(eth|ens|eno|em|enp[0-9]+s)[0-9]' "$R/etc" | grep -vE '^[[:space:]]*[#;]' | grep -owE '(eth|ens|eno|em)[0-9]{1,3}|enp[0-9]{1,3}s[0-9]{1,3}(f[0-9]{1,2})?' | sort -uV)
+  for n in $used $(seq -f 'ens%g' 192 207) $(seq -f 'eth%g' 0 15) $(seq -f 'eno%g' 1 16) $(seq -f 'enp%gs0' 1 16); do
+    try "$n" && { echo "$n"; return 0; }
+  done
+  for p in $pat; do
+    for n in $(seq 0 15); do n=$(printf '%s' "$p" | sed -E "s/\[!?(.)[^]]*\]/\1/g; s/[*?]/$n/; s/\*//g; s/\?/0/g"); try "$n" && { echo "$n"; return 0; }; done
+  done
+  return 1
+)
+# card_driver MAC PLACE: the driver of this VM's card at the first start of the
+# copied system (PLACE: its line in local_macs, where no card has the address yet).
+card_driver() {
+  local fm ids; fm=$(nic_final_model)
+  case "$fm" in virtio) echo virtio_net; return ;; e1000) echo e1000; return ;; rtl8139) ids=$(nic_model_ids "$fm") ;; esac
+  [ -n "${ids:-}" ] || ids=$(local_nic_id "$1"); [ -n "$ids" ] || ids=$(local_nic_id "$(local_macs | sed -n "${2}p")")
+  case "$ids" in "") ;; 1af4*) echo virtio_net ;; *) guest_driver_for $ids ;; esac
+}
+# card_fits NAME MAC DRIVER, ENTRY-NAME ENTRY-MAC ENTRY-DRIVER: is this entry
+# for this card? An empty DRIVER is not known: nothing speaks against it.
+card_fits() {
+  { [ -z "$4" ] || fits "$1" "$4"; } && { [ -z "$5" ] || fits "$2" "$5"; } &&
+    case "$6" in "") ;; path:*) false ;; *) [ -z "$3" ] || fits "$3" "$6" ;; esac
+}
+# new_driver FILE OLD NEW: the entry of this file that asks for a card by the
+# old card's driver asks for the new card's. A file of the distribution stays
+# as it is: its copy in /etc counts instead, without the size of packets, which
+# was the old network's (9001 bytes on Amazon's).
+new_driver() {
+  local f=$R$1 to="/etc/systemd/network/${1##*/}" o t; o=$(printf '%s' "${2%% *}" | sed 's/[^A-Za-z0-9_-]/\\&/g')
+  case "$1" in
+    /etc/netplan/*) edit_inplace "$f" -E -e "s/(driver:[[:space:]]*\[?[[:space:]]*[\"']?)$o([\"',}[:space:]]|\]|\$)/\1$3\2/" -e "/driver:[[:space:]]*\$/{n;s/^([[:space:]]*-[[:space:]]*[\"']?)$o/\1$3/}" ;;
+    /etc/systemd/network/*) edit_inplace "$f" -E "s/^([[:space:]]*Driver[[:space:]]*=[[:space:]]*).*/\1$3/" ;;
+    /etc/NetworkManager/*) edit_inplace "$f" -E "s/^([[:space:]]*driver[[:space:]]*=[[:space:]]*).*/\1$3;/" ;;
+    *.network)
+      t=$(mktemp); mkdir -p "$R/etc/systemd/network" && : > "$R$to" || { rm -f "$t"; return 2; }
+      { echo "# written by hcimig: $1 for the network card of the new VM"; sed -E -e "s/^([[:space:]]*Driver[[:space:]]*=[[:space:]]*).*/\1$3/" -e 's/^[[:space:]]*MTUBytes[[:space:]]*=/#&/' "$f"; } > "$t"
+      if put_text "$t" "$R$to"; then chmod 644 "$R$to"; label_like "$R$to" "$R/etc/systemd/network"; else rm -f "$R$to"; fi
+      rm -f "$t"; [ -s "$R$to" ] && [ -f "$R$to" ] ;;
+    *) return 1 ;;
+  esac
+}
+# netplan_made: this system's own netplan writes, from a copy of its files, what
+# it would write at the start; the folder is in NETPLAN_MADE. Status 1: there is
+# none, or it does not run here; 2: it refuses the files (NETPLAN_SAID).
+# "configure" is the part that writes them since netplan 1.2.
+NETPLAN_MADE=""; NETPLAN_SAID=""
+netplan_made() {
+  local d=/run/hcimig-netplan g p="" l rc
+  [ -d "$R/run" ] && ls "$R"/etc/netplan/*.yaml >/dev/null 2>&1 || return 1
+  for g in /usr/libexec/netplan/configure /usr/libexec/netplan/generate /usr/lib/netplan/generate /lib/netplan/generate; do [ -x "$R$g" ] && { p=$g; break; }; done
+  [ -n "$p" ] || return 1
+  rm -rf "$R$d"
+  for l in etc/netplan usr/lib/netplan lib/netplan; do
+    ls "$R/$l"/*.yaml >/dev/null 2>&1 || continue
+    mkdir -p "$R$d/$l" && cp "$R/$l"/*.yaml "$R$d/$l/" && chmod 600 "$R$d/$l"/*.yaml || return 1
+  done 2>/dev/null
+  [ -n "$GUEST_ISO" ] || guest_run_probe >/dev/null   # here, for what it finds to be kept
+  NETPLAN_SAID=$(guest_run 60 "$p" --root-dir "$d" 2>&1); rc=$?
+  [ "$rc" != 0 ] || { NETPLAN_MADE=$R$d; return 0; }
+  rm -rf "$R$d"
+  # It can also fail for a reason of its own here; that says nothing of the files.
+  printf '%s' "$NETPLAN_SAID" | grep -qiE 'error in network definition|invalid yaml' && return 2
+  return 1
 }
 
 # guest_udev_old: this system's udev is older than version 098 (Red Hat /
@@ -1565,7 +3265,7 @@ kudzu_nic() {
       /^deviceId:/ && vid != "" { print "deviceId: " did; next }
       /^subVendorId:/ && vid != "" { print "subVendorId: " sv; next }
       /^subDeviceId:/ && vid != "" { print "subDeviceId: " sd; next }
-      { print }' "$f" > "$t"; then cat "$t" > "$f"; KUDZU_MACS="$KUDZU_MACS $new"; KUDZU_DONE=$((KUDZU_DONE+1)); fi
+      { print }' "$f" > "$t" && put_text "$t" "$f"; then KUDZU_MACS="$KUDZU_MACS $new"; KUDZU_DONE=$((KUDZU_DONE+1)); else rm -f "$t"; return 0; fi
   rm -f "$t"
   log "/etc/sysconfig/hwconf: the record of $name now describes this VM's card ($new${vid:+, $vid:$did}${drv:+, driver $drv}), so kudzu finds its list in order at the first start"
 }
@@ -1588,9 +3288,10 @@ kudzu_nics_rest() {
         { rec = rec $0 "\n" }
         /^class: NETWORK/ { net = 1 }
         /^network\.hwaddr:/ { hw = tolower($2) }
-        END { flush() }' "$f" > "$t"; then cat "$t" > "$f"; fi
+        END { flush() }' "$f" > "$t" && put_text "$t" "$f"; then
+      log "/etc/sysconfig/hwconf: $n network card record(s) of cards this VM does not have taken out (kudzu would take their settings away at the first start)"
+    else n=0; fi
     rm -f "$t"
-    log "/etc/sysconfig/hwconf: $n network card record(s) of cards this VM does not have taken out (kudzu would take their settings away at the first start)"
   fi
   [ "$((KUDZU_DONE + ${n:-0}))" -gt 0 ] && fact nics change "/etc/sysconfig/hwconf: $KUDZU_DONE network card record(s) rewritten for this VM's card(s), ${n:-0} taken out"
   return 0
@@ -1658,41 +3359,214 @@ guest_driver_for() {
 }
 
 NICS_SKIP=; NICS_DONE=
+# name_cards: what the cards of CARD_NAME are called in the copied system. The
+# agent in a running system reports the names they have: they are kept. For a
+# source read from outside the system's own settings say it: the entry for the
+# old card's address, else the next one; where they give a pattern, a name that
+# fits it. A card no entry gives a name to gets none: the system names it.
+CARD_NAME=(); CARD_OLD=(); CARD_NEW=(); CARD_DRV=()
+name_cards() { # RULES HOW: "image" (its cards are not known), "boot" (started from the boot image), "platform" or "inside"
+  local f n m d i k hit name taken=" " rn=() rm=() used=() said=() from
+  [ -z "$1" ] || while IFS='|' read -r f n m d; do rn+=("$n"); rm+=("$m"); used+=(""); done <<< "$1"
+  nc_pattern() { case "$1" in *[]\ \*\?\[!]*) return 0 ;; esac; return 1; }
+  nc_outside() { [ "$2" != inside ] || ! printf '%s' "${CARD_NAME[$1]}" | grep -Eq '^[A-Za-z][A-Za-z0-9_.-]{0,14}$'; }
+  nc_give() { # CARD ENTRY
+    local e
+    said[$1]=1; name=${rn[$2]}; [ -n "${CARD_OLD[$1]}" ] || CARD_OLD[$1]=${rm[$2]}
+    # An entry without a name: nothing speaks against the one the boot image saw.
+    [ -n "$name" ] || [ "$3" != boot ] || name=${CARD_NAME[$1]}
+    if nc_pattern "$name"; then
+      from=; [ "$3" != boot ] || from=${CARD_NAME[$1]}
+      name=$(fitting_name "${rn[$2]}" "$taken" "$from") || name=""
+      [ -z "$name" ] || { f="card $(($1+1)) gets the name \"$name\": the network settings of this system are for cards called \"${rn[$2]}\""; log "NICs: $f"; fact nics name "$f"; }
+    else
+      used[$2]=1
+      if [ "$3" = image ]; then f="card $(($1+1)) of this VM takes the name \"$name\" from the network settings of the system (the source reported no network cards)"
+      else f="card $(($1+1)) is \"$name\" in this system's own network settings (the source reported \"${CARD_NAME[$1]}\")"; fi
+      [ -z "$name" ] || [ "$name" = "${CARD_NAME[$1]}" ] || { log "NICs: $f"; fact nics name "$f"; }
+    fi
+    CARD_NAME[$1]=$name; taken="$taken$name "
+    # Other files can speak of the same card (a second profile, what an upgrade
+    # left behind): its name is not there for the next one.
+    [ -z "$name" ] || for e in "${!rn[@]}"; do [ "${rn[$e]}" != "$name" ] || used[$e]=1; done
+  }
+  # The cards that are known: by the address, or by the name reported.
+  for i in "${!CARD_NAME[@]}"; do
+    nc_outside "$i" "$2" || { taken="$taken${CARD_NAME[$i]} "; for k in "${!rn[@]}"; do [ "${rn[$k]}" != "${CARD_NAME[$i]}" ] || used[$k]=1; done; continue; }
+    hit=""
+    # (Its new address stands there when this script ran on these disks before.)
+    for k in "${!rn[@]}"; do [ -z "${used[$k]}" ] && { fits "${CARD_OLD[$i]}" "${rm[$k]}" || fits "${CARD_NEW[$i]}" "${rm[$k]}"; } && { hit=$k; break; }; done
+    if [ -z "$hit" ] && n=$(udev_name_for ${CARD_OLD[$i]} ${CARD_NEW[$i]}) && [ -n "$n" ]; then
+      # Only where the settings go by that name, or by none: a list can be
+      # left over from a release that named its cards otherwise.
+      name=""; hit=none
+      for k in "${!rn[@]}"; do
+        [ -n "${rn[$k]}" ] || continue; name=1
+        fits "$n" "${rn[$k]}" && [ -z "${used[$k]}" ] || continue
+        hit=""; nc_pattern "${rn[$k]}" || used[$k]=1
+      done
+      if [ "$hit" = none ] && [ -n "$name" ]; then hit=""
+      else rn+=("$n"); rm+=(""); used+=(""); hit=$((${#rn[@]} - 1)); fi
+    fi
+    [ -n "$hit" ] || for k in "${!rn[@]}"; do [ -n "${rn[$k]}" ] && [ "${rn[$k]}" = "${CARD_NAME[$i]}" ] && [ -z "${used[$k]}" ] && { hit=$k; break; }; done
+    [ -z "$hit" ] || nc_give "$i" "$hit" "$2"
+  done
+  # The others, in order: a name; an entry that only has an address (an image's
+  # card); a pattern, which can be for several cards; and last a name that is
+  # tied to an address this machine did not have.
+  for i in "${!CARD_NAME[@]}"; do
+    [ -z "${said[$i]:-}" ] && nc_outside "$i" "$2" || continue
+    hit=""
+    for f in plain address pattern other; do
+      for k in "${!rn[@]}"; do
+        n=${rn[$k]}; m=${rm[$k]}; [ -z "${used[$k]}" ] || continue
+        # An entry for the address of another card of the source is that one's.
+        case " ${CARD_OLD[*]} " in *" ${m:-none} "*) continue ;; esac
+        case "$f" in
+          plain) [ -n "$n" ] && ! nc_pattern "$n" && { [ -z "$m" ] || [ -z "${CARD_OLD[$i]}" ]; } ;;
+          address) [ -z "$n" ] && [ -n "$m" ] && [ -z "${CARD_OLD[$i]}" ] ;;
+          pattern) nc_pattern "$n" ;;
+          other) [ -n "$n" ] ;;
+        esac && { hit=$k; break 2; }
+      done
+    done
+    if [ -n "$hit" ]; then nc_give "$i" "$hit" "$2"
+    elif [ "$2" = boot ]; then taken="$taken${CARD_NAME[$i]} "   # nothing speaks against the name the boot image saw
+    else CARD_NAME[$i]=""; fi
+  done
+}
+# nic_leases HOW: which addresses of the source came from DHCP, and does the new
+# VM get another one there? The new VM is not started while an address of the
+# source answers on its network, because two machines must not hold one. For an
+# address from DHCP that would be wrong: the new VM's card has a MAC address of
+# its own and is given another one (the lab, 2026-12-25: a Linux left running
+# beside its copy was held for its lease). But a server goes by the identifier
+# a machine sends, and that can be copied with the system. So for each address
+# (GUEST_LEASES, "192.0.2.10=card"):
+#   card  the server knows the machine by the card's address: another address
+#   same  by an identifier the new VM has too: it gets the same address
+#   id    by one made of the machine-id, which is copied, and of the place of
+#         the card (systemd-networkd: the first of the names udev has for it by
+#         its slot): that can be the same. It is when the card of this VM has
+#         the name the source's has.
+# Nothing is said, and an address that answers holds the new VM as ever: when
+# the card has a second address (one of them may be a cluster's), when a file
+# fixes it, when no setting for the card says DHCP (it sits on a bond, a bridge
+# or a VLAN, or a script set it), when the new VM gets the source's MAC
+# addresses, and for the addresses of the boot image.
+LEASES_ASKED=0
+nic_leases() {
+  local i ip all w word f n m d now="" both=""
+  [ "$1" != boot ] && [ "$(opt keep_mac 0)" != 1 ] || return 0
+  all=$(card_rules "" how)
+  for i in "${!CARD_NAME[@]}"; do
+    ip=$(jq -r --argjson i "$i" --arg m "${CARD_OLD[$i]}" '(.machine.nics // [])[$i] // {} | select((.mac // "" | ascii_downcase) == $m) | [(.addrs // [])[] | split("/")[0] | select(test("^[0-9.]+$")) | select(test("^(127|169[.]254)[.]") | not)] | unique | select(length == 1) | .[0]' "$JOB")
+    [ -n "$ip" ] || continue
+    case " $GUEST_ADDRS " in *" $ip "*) continue ;; esac
+    word=none
+    while IFS='|' read -r f n m d w; do
+      [ -n "$f" ] && card_fits "${CARD_NAME[$i]}" "${CARD_OLD[$i]}" "" "$n" "$m" "" || continue
+      case "$word:$w" in none:*) word=$w ;; *:same|:*|card:id) word=$w ;; esac
+    done <<< "$all"
+    # No setting for this card: NetworkManager asks DHCP for it by itself.
+    [ "$word" != none ] || { word=""; nm_by_itself && word=$(nm_knows "" 2>/dev/null); }
+    [ -n "$word" ] || continue
+    n=$(local_name "${CARD_NEW[$i]}")
+    case "$word:$n" in id:en[ops][0-9]*) [ "$n" != "${CARD_NAME[$i]}" ] || word=same ;; esac
+    case "$word" in
+      card) w="the DHCP server knows it by its card's MAC address, and the new VM's card has another: it gets another address" ;;
+      same) w="it gives the DHCP server an identifier that was copied with the system: the new VM gets the same address" ;;
+      *) w="it gives the DHCP server an identifier made of the machine-id, which was copied with the system, and of the card's place: the new VM may get the same address" ;;
+    esac
+    log "NICs: card $((i+1))${CARD_NAME[$i]:+ (${CARD_NAME[$i]})} of the source has $ip from DHCP; $w"
+    now="$now $ip=$word"
+  done
+  # Two systems on these disks: which one starts is not decided here, so that
+  # only what is true of both is said.
+  if [ "$LEASES_ASKED" = 1 ]; then for w in $now; do case " $GUEST_LEASES " in *" $w "*) both="$both $w" ;; esac; done; now=$both; fi
+  GUEST_LEASES=${now# }; LEASES_ASKED=1
+}
+# The name the boot image gives the card of this VM with this address.
+# HCIMIG_LOCAL_NAMES="mac=name ..." replaces it in tests.
+local_name() { # MAC
+  local p
+  if [ -n "${HCIMIG_LOCAL_NAMES+x}" ]; then printf '%s\n' $HCIMIG_LOCAL_NAMES | sed -n "s/^$1=//p"; return; fi
+  for p in /sys/class/net/*; do [ -e "$p/device" ] && [ "$(cat "$p/address" 2>/dev/null)" = "$1" ] && echo "${p##*/}"; done
+}
+nm_by_itself() {
+  [ -n "$(ls -d "$R"/etc/systemd/system/*.wants/NetworkManager.service "$R"/etc/rc.d/rc[35].d/S*NetworkManager 2>/dev/null)" ] &&
+    ! cat "$R"/usr/lib/NetworkManager/conf.d/*.conf "$R"/etc/NetworkManager/NetworkManager.conf "$R"/etc/NetworkManager/conf.d/*.conf 2>/dev/null | grep -Eq '^[[:space:]]*no-auto-default[[:space:]]*='
+}
+# cards_fit RULES new|old: does one of these entries fit a card of this VM, or
+# (old) of the source, whatever driver and place it had there?
+cards_fit() {
+  local f n m d i
+  while IFS='|' read -r f n m d; do
+    for i in "${!CARD_NAME[@]}"; do
+      if [ "$2" = old ]; then card_fits "${CARD_NAME[$i]}" "${CARD_OLD[$i]}" "" "$n" "$m" "" && return 0
+      else card_fits "${CARD_NAME[$i]}" "${CARD_NEW[$i]}" "${CARD_DRV[$i]}" "$n" "$m" "$d" && return 0; fi
+    done
+  done <<< "$1"
+  return 1
+}
+# nics_drivers RULES: a card that no entry fits, because the one for it asks for
+# the old card's driver (cloud images: hv_netvsc, ena, vmxnet3).
+nics_drivers() {
+  local f n m d i drv
+  for i in "${!CARD_NAME[@]}"; do
+    drv=${CARD_DRV[$i]}; [ -n "$drv" ] || continue
+    while IFS='|' read -r f n m d; do card_fits "${CARD_NAME[$i]}" "${CARD_NEW[$i]}" "$drv" "$n" "$m" "$d" && continue 2; done <<< "$1"
+    while IFS='|' read -r f n m d; do
+      case "$d" in ""|'!'*|path:*) continue ;; esac
+      card_fits "${CARD_NAME[$i]}" "${CARD_NEW[$i]}" "" "$n" "$m" "" || continue
+      new_driver "$f" "$d" "$drv" || continue
+      log "$f: driver $d -> $drv (the driver of this VM's card)"; fact nics change "$f: driver $d -> $drv"
+    done <<< "$1"
+  done
+}
+# nics_judge WAS: with everything changed, do this system's settings find a
+# card of this VM? Its own netplan says what it makes of its files, where it
+# runs here. WAS is 1 when they were for a card of the source, or when that is
+# not known.
+nics_judge() {
+  local made="" rules asks
+  netplan_made
+  case $? in
+    0) made=$NETPLAN_MADE ;;
+    2) warn "NICs: this system's own netplan refuses its files, so the new VM starts without the network settings in them: $(printf '%s' "$NETPLAN_SAID" | sed 's|/run/hcimig-netplan||g' | grep -v '^$' | grep -v -i 'too open' | head -n 3 | tr -s '\r\n ' ' ' | cut -c1-240). Correct /etc/netplan on its console" ;;
+  esac
+  rules=$(card_rules "$made"); [ -z "$made" ] || rm -rf "$made"
+  [ -n "$rules" ] && [ "$1" = 1 ] && ! cards_fit "$rules" new || return 0
+  asks=$(printf '%s\n' "$rules" | awk -F'|' '{ s = ($2 != "" ? "name " $2 : ""); if ($3 != "") s = s (s != "" ? ", " : "") "address " $3; if ($4 != "") s = s (s != "" ? ", " : "") (sub(/^path:/, "", $4) ? "place " : "driver ") $4; if (!w[s]++) print s }' | head -n 6 | paste -sd ';' - | sed 's/;/; /g')
+  warn "NICs: none of this system's network settings is for a card of the new VM: it starts without them. They are for a card with: $asks. The new VM's card(s): ${CARD_NEW[*]}. Correct the settings on its console after the start"
+}
+
 fix_nics() {
   local n i name old new rules="$R/etc/udev/rules.d/70-hcimig-net.rules" body="" nics pinned="" moved=0 rule=write drv cur ids f fm fids
+  local how asked was=1 to
   NICS_SKIP=; NICS_DONE="interface names pinned to the new MAC addresses"
-  local gnames cold; gnames=$(guest_nic_names | tr '\n' ' ')
-  cold=$(jq -r '.machine.boot_image // false' "$JOB")
+  # Whose word counts for the names (name_cards).
+  how=$(jq -r 'if .machine.boot_image then "boot" elif .machine.platform == "image" then "image" elif (.machine.platform // "linux") == "linux" then "inside" else "platform" end' "$JOB")
+  asked=$(card_rules)
   nics=$(opt nics "")
   if [ -z "$nics" ] && [ "$(opt keep_mac 0)" = 1 ]; then
-    nics=$(jq -c '[.machine.nics[] | {name:.name, old_mac:.mac, mac:.mac}]' "$JOB")
+    nics=$(jq -c '[.machine.nics[]? | {name:.name, old_mac:.mac, mac:.mac}]' "$JOB")
   fi
   if [ -z "$nics" ]; then
     # This script runs on the new VM itself, so its network cards ARE the
     # cards the migrated system will see: pair them with the source's cards
     # in order (first with first). Works the same for a VM the manager
     # created and for one a person created by hand.
-    local mine; mine=$(local_macs | tr '\n' ' ')
+    local mine have want; mine=$(local_macs | tr '\n' ' ')
     nics=$(jq -c --arg m "$mine" '($m | split(" ") | map(select(length > 0))) as $d
       | [(.machine.nics // []) | to_entries[] | select(.key < ($d | length)) | {name: .value.name, old_mac: .value.mac, mac: $d[.key]}]' "$JOB")
-    # A card whose reported name the system's own settings do not know, on
-    # a source that was read from outside, takes the next name those
-    # settings do use: otherwise the settings would apply to no card and the
-    # system would start without network.
-    local have want
     have=$(echo "$mine" | wc -w); want=$(jq '(.machine.nics // []) | length' "$JOB")
-    if [ "$want" = 0 ] && [ -n "${gnames// /}" ] && [ "$have" -gt 0 ]; then
+    if [ "$want" = 0 ] && [ -n "$asked" ] && [ "$have" -gt 0 ]; then
       # The source reported no cards at all (an image file is sent; it has
-      # none). The system's own settings say which names it uses: this VM's
-      # cards take them, in order, or those settings would apply to no card.
-      nics=$(jq -nc --arg m "$mine" --arg g "$gnames" '($m | split(" ") | map(select(length > 0))) as $d
-        | ($g | split(" ") | map(select(length > 0))) as $G
-        | [range(0; [($d | length), ($G | length)] | min) as $i | {name: $G[$i], old_mac: "", mac: $d[$i]}]')
-      echo "$nics" | jq -r 'to_entries[] | "card \(.key + 1) of this VM takes the name \"\(.value.name)\" from the network settings of the system (the source reported no network cards)"' \
-        | while IFS= read -r n; do log "NICs: $n"; fact nics name "$n"; done
-      want=$have
-    fi
-    if [ "$want" = 0 ] && [ "$(jq -r '.machine.platform // ""' "$JOB")" = image ]; then
+      # none). The system's own settings say which it has: this VM's cards
+      # take them, in order, or those settings would apply to no card.
+      nics=$(jq -nc --arg m "$mine" '[$m | split(" ")[] | select(length > 0) | {name: "", old_mac: "", mac: .}]'); how=image
+    elif [ "$want" = 0 ] && [ "$how" = image ]; then
       # A disk image file has no cards to report: nothing to pair and
       # nothing to warn of (every image source ended with this one warning).
       log "NICs: this VM has $have network card(s); the source is a disk image file and reported none: the system's own network settings decide"
@@ -1702,31 +3576,19 @@ fix_nics() {
     fi
   fi
   # The names: whichever way the cards were paired (in order, by the
-  # manager's list, or with the same addresses), a name the system's own
-  # settings do not know is not kept for a source read from outside.
-  if [ -n "${gnames// /}" ]; then
-    nics=$(echo "$nics" | jq -c --arg g "$gnames" --arg cold "$cold" '
-      ($g | split(" ") | map(select(length > 0))) as $G
-      | . as $n
-      | ($G - [$n[].name]) as $free
-      | reduce range(0; $n | length) as $i ({out: [], free: $free};
-          $n[$i] as $c
-          | (($c.name // "") | test("^[A-Za-z][A-Za-z0-9_.-]{0,14}$")) as $valid
-          | if any($G[]; . == $c.name) then .out += [$c]
-            elif (($valid | not) or $cold == "true") and (.free | length) > 0
-              then .out += [$c + {name: .free[0], reported: $c.name}] | .free |= .[1:]
-            else .out += [$c] end)
-      | .out')
-    echo "$nics" | jq -r 'to_entries[] | select(.value.reported != null) | "card \(.key + 1) is \"\(.value.name)\" in this system\u0027s own network settings (the source reported \"\(.value.reported)\")"' \
-      | while IFS= read -r n; do log "NICs: $n"; fact nics name "$n"; done
-  fi
-  if [ -z "${gnames// /}" ] && [ "$(echo "$nics" | jq '[.[] | select((.name // "") | test("^[A-Za-z][A-Za-z0-9_.-]{0,14}$") | not)] | length')" != 0 ]; then
-    # Seen on the lab: a source whose own netplan was "ethernets: {}". It
-    # had no network before the migration either; say so instead of
-    # leaving a silent "names pinned: none".
-    log "NICs: this system's own network settings name no network card, and the source was read from outside: there is no name to keep. If it has no network after its start, it had no working network settings before the migration either (check its netplan / ifcfg / NetworkManager files)"
+  # manager's list, or with the same addresses).
+  CARD_NAME=(); CARD_OLD=(); CARD_NEW=(); CARD_DRV=()
+  while IFS='|' read -r name old new; do
+    CARD_NAME+=("$name"); CARD_OLD+=("$old"); CARD_NEW+=("$new"); CARD_DRV+=("$(card_driver "$new" "${#CARD_NEW[@]}")")
+  done < <(echo "$nics" | jq -r '.[] | [(.name // "" | gsub("[|\n]"; " ")), (.old_mac // "" | ascii_downcase), (.mac // "" | ascii_downcase)] | join("|")')
+  name_cards "$asked" "$how"
+  nic_leases "$how"
+  [ "$how" != inside ] || cards_fit "$asked" old || was=0
+  if [ "${#CARD_NAME[@]}" -gt 0 ] && [ -z "$(printf '%s' "${CARD_NAME[@]}")" ]; then
+    log "NICs: this system's own network settings name no network card, and the source was read from outside: there is no name to keep, the system names its cards itself$([ -n "$asked" ] || echo ". No settings for a wired card were found in it at all (netplan, ifcfg, NetworkManager, interfaces, systemd-networkd): give it its address on the console if it has none after its start")"
     fact nics name "the system's own settings name no card"
   fi
+  nics=$(for i in "${!CARD_NAME[@]}"; do printf '%s|%s|%s\n' "${CARD_NAME[$i]}" "${CARD_OLD[$i]}" "${CARD_NEW[$i]}"; done | jq -Rnc '[inputs | split("|") | {name: .[0], old_mac: .[1], mac: .[2]}]')
   KUDZU_MACS=; KUDZU_DONE=0
   n=$(echo "$nics" | jq 'length'); [ "$n" -gt 0 ] || { kudzu_nics_rest; NICS_SKIP="no network interfaces to pin"; return; }
   # With keep_mac the new VM gets the source's addresses: the files keep
@@ -1785,8 +3647,7 @@ fix_nics() {
         [ -n "$cur" ] || continue
         if [ -z "$drv" ]; then
           log "${f#$R}: \"alias $name $cur\" left as it is (no driver for this VM's card $ids found in this system's kernels: check it if the card does not come up)"
-        elif [ "$cur" != "$drv" ]; then
-          edit_inplace "$f" "s/^\(alias[[:space:]][[:space:]]*$name[[:space:]][[:space:]]*\)$cur[[:space:]]*$/\1$drv/"
+        elif [ "$cur" != "$drv" ] && edit_inplace "$f" "s/^\(alias[[:space:]][[:space:]]*$name[[:space:]][[:space:]]*\)$cur[[:space:]]*$/\1$drv/"; then
           log "${f#$R}: alias $name $cur -> $drv (the driver for this VM's card)"; fact nics change "${f#$R}: alias $name $cur -> $drv"
         fi
       done
@@ -1799,33 +3660,50 @@ fix_nics() {
                "$R"/etc/sysconfig/networking/devices/ifcfg-* "$R"/etc/sysconfig/networking/profiles/*/ifcfg-* \
                "$R"/etc/NetworkManager/system-connections/* "$R"/etc/network/interfaces "$R"/etc/network/interfaces.d/* \
                "$R"/etc/systemd/network/*; do
-        [ -f "$f" ] && grep -qi "$old" "$f" && { edit_inplace "$f" "s/$old/$new/Ig"; log "${f#$R}: MAC $old -> $new"; fact nics change "${f#$R}: $old -> $new"; moved=$((moved+1)); }
+        [ -f "$f" ] && grep -qi "$old" "$f" && edit_inplace "$f" "s/$old/$new/Ig" && { log "${f#$R}: MAC $old -> $new"; fact nics change "${f#$R}: $old -> $new"; moved=$((moved+1)); }
+      done
+      # SUSE 9 and 10 name the files after the address (ifcfg-eth-id-<address>,
+      # and ifroute-, ifservices- beside it).
+      for f in "$R"/etc/sysconfig/network/if*-id-*; do
+        case "$(printf '%s' "${f##*/}" | tr A-Z a-z)" in *-id-"$old") ;; *) continue ;; esac
+        to=${f%-*}-$new
+        [ ! -e "$to" ] && mv -- "$f" "$to" 2>/dev/null || { warn "${f#$R} is named after the old card's address and could not be renamed to ${to##*/}: this card has no address on the new VM until that is done"; continue; }
+        log "${f#$R}: renamed to ${to##*/} (the card's address on the new VM)"; fact nics change "${f#$R}: renamed to ${to##*/}"; moved=$((moved+1))
       done
       if [ "$rule" = old ]; then
         # An old udev keeps its own list of names by address: the address
         # is updated there, in the form that udev understands.
         for f in "$R/etc/udev/rules.d/70-persistent-net.rules" "$R/etc/udev/rules.d/30-net_persistent_names.rules"; do
-          [ -f "$f" ] && grep -qi "$old" "$f" && { edit_inplace "$f" "s/$old/$new/Ig"; log "${f#$R}: MAC $old -> $new"; fact nics change "${f#$R}: $old -> $new"; moved=$((moved+1)); }
+          [ -f "$f" ] && grep -qi "$old" "$f" && edit_inplace "$f" "s/$old/$new/Ig" && { log "${f#$R}: MAC $old -> $new"; fact nics change "${f#$R}: $old -> $new"; moved=$((moved+1)); }
         done
       fi
     fi
   done
   kudzu_nics_rest
   if [ "$rule" = write ]; then
-    # Old persistent-net rules were generated for the old hardware.
-    for f in "$R/etc/udev/rules.d/70-persistent-net.rules" "$R/etc/udev/rules.d/30-net_persistent_names.rules"; do
-      [ -f "$f" ] && { : > "$f"; log "${f#$R}: cleared (replaced by 70-hcimig-net.rules)"; }
-    done
     if [ -n "$body" ]; then
-      printf '# written by hcimig: keep the interface names the system had before migration\n%s' "$body" > "$rules"
-      label_like "$rules" "$R/etc/udev/rules.d"
+      f=$(mktemp); printf '# written by hcimig: keep the interface names the system had before migration\n%s' "$body" > "$f"; chmod 0644 "$f"
+      if win_put "$f" "$rules"; then label_like "$rules" "$R/etc/udev/rules.d"
+      else
+        warn "${rules#$R} could not be written ($(free_bytes "$R/etc") bytes free on its file system): the names of the network cards are not pinned. If the new VM has no network after its first start, compare the names its cards have with those in its network settings (names and addresses to pin:$pinned)"
+        pinned=; NICS_DONE="the names of the network cards could not be pinned"
+      fi
+      rm -f "$f"
     fi
+    # Old persistent-net rules were generated for the old hardware: they go,
+    # or they push this VM's cards to other names. Where nothing took their
+    # place and the cards have the source's addresses, they still fit.
+    for f in "$R/etc/udev/rules.d/70-persistent-net.rules" "$R/etc/udev/rules.d/30-net_persistent_names.rules"; do
+      [ -f "$f" ] && { [ -n "$pinned" ] || [ "$(opt keep_mac 0)" != 1 ]; } && { : > "$f"; log "${f#$R}: cleared (its rules are for the old hardware)"; }
+    done
     log "NICs: names pinned:${pinned:- none}; settings files updated to the new address: $moved"
   else
     # A rule of an earlier run of this script would be misread by this udev.
     [ -f "$rules" ] && grep -q 'written by hcimig' "$rules" && { rm -f "$rules"; log "${rules#$R}: removed (this system's udev would not understand it)"; }
     log "NICs: no naming rule for this system; settings files updated to the new address: $moved"
   fi
+  nics_drivers "$(card_rules)"
+  nics_judge "$was"
 }
 
 # Red Hat's own network service ("network", initscripts) waits five seconds
@@ -1842,7 +3720,7 @@ fix_nics() {
 # fix_linkdelay=0 leaves the files alone.
 LINKDELAY_SECONDS=30
 nic_linkdelay() {
-  local nf="$R/etc/sysconfig/network-scripts/network-functions" f n=0
+  local nf="$R/etc/sysconfig/network-scripts/network-functions" f t n=0
   [ "$(opt fix_linkdelay 1)" = 1 ] || { log "NICs: LINKDELAY not written (fix_linkdelay=0)"; return 0; }
   [ -f "$nf" ] || return 0   # no Red Hat network service here
   if ! grep -q 'LINKDELAY' "$nf"; then
@@ -1861,8 +3739,10 @@ nic_linkdelay() {
     case "${f##*/}" in ifcfg-bond*|ifcfg-br*|ifcfg-team*|ifcfg-*:*) continue ;; esac
     grep -qi "^[[:space:]]*\(BONDING_OPTS\|BONDING_MASTER\|MASTER\|SLAVE\|BRIDGE\|TEAM_\|DEVICETYPE\)=\|^[[:space:]]*TYPE=[\"']*\(Bond\|Bridge\|Team\|Vlan\)" "$f" && continue
     grep -q '^[[:space:]]*LINKDELAY=' "$f" && { log "${f#$R}: LINKDELAY is set already, left as it is"; continue; }
-    [ -z "$(tail -c1 "$f")" ] || echo >> "$f"
-    printf '# added by hcimig: seconds to wait for the link of the card at start (the default of 5 was too short for a card changed on the new platform)\nLINKDELAY=%s\n' "$LINKDELAY_SECONDS" >> "$f"
+    t=$(mktemp)
+    { cat "$f"; [ -z "$(tail -c1 "$f")" ] || echo
+      printf '# added by hcimig: seconds to wait for the link of the card at start (the default of 5 was too short for a card changed on the new platform)\nLINKDELAY=%s\n' "$LINKDELAY_SECONDS"; } > "$t"
+    if put_text "$t" "$f"; then rm -f "$t"; else rm -f "$t"; continue; fi
     log "${f#$R}: LINKDELAY=$LINKDELAY_SECONDS added (the network service waits up to that long for the card's link before it asks for an address; it waited 5 s)"
     fact nics change "${f#$R}: LINKDELAY=$LINKDELAY_SECONDS added"
     n=$((n+1))
@@ -1870,6 +3750,75 @@ nic_linkdelay() {
   return 0
 }
 # END nics --------------------------------------------------------------------
+
+# BEGIN cloudinit --------------------------------------------------------------
+# cloud-init set this machine up at its first start in a cloud, and looks at
+# every start whether it is still that machine: it asks the cloud. The new VM
+# has no such cloud. Most systems then leave cloud-init off by themselves,
+# because its first step (ds-identify) finds no cloud. Where that step is
+# missing, only reports (Ubuntu 16.04), or believes a list with one cloud in it
+# without a look (Amazon Linux, templates with a list of their own), cloud-init
+# takes the new VM for a new machine: DHCP in place of the fixed address, new
+# SSH host keys, the password of its first user locked, and minutes of waiting
+# for the cloud before the system goes on starting.
+#
+# There it is switched off, the way its own guide describes: the state the
+# other systems reach by themselves. (Its setting manual_cache_clean, "trust
+# what you know", keeps a machine too, but only until the system gets another
+# Python: cloud-init then throws away what it knows, and a release upgrade
+# months later would do the damage.) Only a system without systemd has no such
+# switch and gets that setting. fix_cloud_init=0 leaves cloud-init alone.
+fix_cloud_init() {
+  local i ds id="" rc f off=/etc/cloud/cloud-init.disabled keep=/etc/cloud/cloud.cfg.d/99-hcimig.cfg why boot=""
+  [ -f "$R/etc/cloud/cloud.cfg" ] && [ ! -e "$R$off" ] && [ ! -e "$R$keep" ] || return 0
+  # What set it up ("DataSourceAzure: DataSourceAzure [seed=/dev/sr0]").
+  # "instance" is a link, most often with a full path.
+  i=$(readlink "$R/var/lib/cloud/instance" 2>/dev/null) || return 0
+  case "$i" in /*) i=$R$i ;; *) i=$R/var/lib/cloud/$i ;; esac
+  ds=$(head -n 1 "$i/datasource" 2>/dev/null | sed 's/^[^:]*: *//; s/ \[.*//; s/^DataSource//')
+  # Never set up by a cloud, or from files that came along on the disks (the
+  # installer of Ubuntu does that): it finds the same again.
+  case "$ds" in ""|None) return 0 ;; esac
+  for f in "$R"/var/lib/cloud/seed/*/meta-data; do [ ! -f "$f" ] || return 0; done
+  for f in cidata CIDATA config-2 CONFIG-2; do [ -z "$(blkid -t "LABEL=$f" -o device 2>/dev/null)" ] || return 0; done
+  [ "$(opt fix_cloud_init 1)" = 1 ] || { log "cloud-init: left alone (fix_cloud_init=0), although the cloud that set this machine up ($ds) is not there on the new VM"; return 0; }
+  for f in /usr/libexec/cloud-init/ds-identify /usr/lib/cloud-init/ds-identify /lib/cloud-init/ds-identify; do [ -x "$R$f" ] && { id=$f; break; }; done
+  why="this system has no step that looks for the cloud first"
+  if [ -n "$id" ]; then
+    [ -n "$GUEST_ISO" ] || guest_run_probe >/dev/null
+    guest_run 60 "$id" --force >/dev/null 2>&1; rc=$?
+    rm -rf "$R/run/cloud-init"
+    case $rc in
+      0) why="its own first step ($id) would let it run" ;;
+      1|2) why="" ;;
+      *) why="its own first step ($id) could not be asked here" ;;
+    esac
+  fi
+  # What it does at every start on the source, it no longer does here.
+  ! ls "$R"/var/lib/cloud/scripts/per-boot/* >/dev/null 2>&1 || boot="the scripts in /var/lib/cloud/scripts/per-boot"
+  ! grep -qs '^bootcmd:' "$i/cloud-config.txt" || boot="${boot:+$boot and }the commands under \"bootcmd\" in its user data (/var/lib/cloud/instance/cloud-config.txt)"
+  if [ -z "$why" ]; then
+    log "cloud-init: the cloud that set this machine up ($ds) is not there on the new VM; it stays off by itself"
+  # (The generator puts the name together: "/etc/cloud/cloud-init." and "disabled".)
+  elif grep -qs '/etc/cloud/cloud-init\.' "$R"/lib/systemd/system-generators/cloud-init-generator "$R"/usr/lib/systemd/system-generators/cloud-init-generator "$R"/lib/systemd/system/cloud-init*.service "$R"/usr/lib/systemd/system/cloud-init*.service; then
+    if ! printf '# written by hcimig: the cloud that set this machine up (%s) is not there on the new VM.\n# cloud-init would take it for a new machine: other addresses, new SSH host keys.\n# Delete this file to let cloud-init run again.\n' "$ds" > "$R$off"; then
+      rm -f "$R$off"; warn "cloud-init could not be switched off ($off): at its first start the new VM may lose its fixed address and get new SSH host keys"; return 0
+    fi
+    label_like "$R$off" "$R/etc/cloud/cloud.cfg"
+    log "cloud-init: switched off by $off: the cloud that set this machine up ($ds) is not there on the new VM, and $why. Addresses, SSH host keys and passwords stay as they are. Delete the file to let it run again"
+    fact nics cloud_init "switched off ($off): the cloud that set this machine up is not there"
+  else
+    mkdir -p "$R/etc/cloud/cloud.cfg.d"
+    if ! printf '# written by hcimig: the cloud that set this machine up (%s) is not there on the new VM.\n# cloud-init trusts what it knows of this machine and does not look for the cloud.\n# Delete this file to let it look again.\nmanual_cache_clean: true\n' "$ds" > "$R$keep"; then
+      rm -f "$R$keep"; warn "cloud-init could not be told to keep this machine as it is ($keep): at its first start the new VM may lose its fixed address and get new SSH host keys"; return 0
+    fi
+    label_like "$R$keep" "$R/etc/cloud/cloud.cfg"; boot=""
+    log "cloud-init: told to keep what it knows ($keep): the cloud that set this machine up ($ds) is not there on the new VM, and $why. Delete the file to let it look for a cloud again"
+    fact nics cloud_init "told to keep what it knows ($keep): the cloud that set this machine up is not there"
+  fi
+  [ -z "$boot" ] || warn "cloud-init does not run on the new VM (its cloud, $ds, is not there), and on the source it ran $boot at every start. If they are still needed, start them another way on the new VM, for example by a systemd service"
+}
+# END cloudinit ----------------------------------------------------------------
 
 # os_line ROOT: id|version|name of a Linux system (os-release, or the
 # first line of an older release file), one line, no "|" inside.
@@ -1929,6 +3878,37 @@ fstab_subvol() {
 }
 # END fstabopts
 
+# BEGIN iscsi --------------------------------------------------------------------
+# A disk that came from iSCSI storage is a plain disk of this VM now. The
+# copied system would sign in to that storage again at its first start, by
+# the entry it keeps for it, and have the disk twice with one UUID: which of
+# them it mounts is chance, and the old server may be on the other. The
+# entry is set to manual where every disk of the target was copied. An entry
+# for disks that were not copied stays: the system needs it.
+fix_iscsi() {
+  local how t d f n auto='^(node\.(startup|conn\[[0-9]+\]\.startup)[[:space:]]*=[[:space:]]*)(automatic|onboot)[[:space:]]*$'
+  while IFS=$'\t' read -r how t; do
+    case "$t" in ""|*[!A-Za-z0-9.:_-]*) continue ;; esac
+    if [ "$how" != copied ]; then
+      log "iSCSI: this system signs in to $t by itself, for disks that were not copied: left so. The old server must stay off that storage"
+      fact fstab iscsi "still signs in to $t by itself (disks not copied)"
+      continue
+    fi
+    n=0
+    for d in "$R/var/lib/iscsi/nodes/$t" "$R/etc/iscsi/nodes/$t"; do
+      [ -d "$d" ] || continue
+      while IFS= read -r f; do
+        n=$((n+1)); grep -Eq "$auto" "$f" || continue   # manual already (this script ran before)
+        edit_inplace "$f" -E "s/$auto/\1manual/" || continue   # it said why
+        log "${f#$R}: node.startup -> manual (its disks are plain disks of this VM now)"; fact fstab change "${f#$R}: node.startup -> manual"
+      done < <(find "$d" -type f 2>/dev/null)
+    done
+    [ "$n" -gt 0 ] || warn "iSCSI: $t is signed in to by itself, and no entry for it was found: the new system may have its disks twice. Check with: iscsiadm -m session"
+  done < <(jq -r '[.machine.disks[]?.name] as $have | .machine.iscsi[]? | select(.auto)
+    | (if all(.luns[]; any(.[]; . as $d | $have | index($d) != null)) then "copied" else "left" end) + "\t" + .target' "$JOB" 2>/dev/null)
+}
+# END iscsi ----------------------------------------------------------------------
+
 # BEGIN selinux ------------------------------------------------------------------
 # The guest's programs that ran here (a package removal, VMware's own
 # uninstaller, the tool that makes the ramdisk) wrote files without a SELinux
@@ -1940,12 +3920,23 @@ fstab_subvol() {
 # here and has no label gets the one the guest's own policy names for it
 # (its matchpathcon, which only answers), or, where that cannot be asked or
 # names none, the label of its folder, as a running SELinux would have done.
-SEL_MARK=""
-selinux_mark() { SEL_MARK=$(mktemp) || SEL_MARK=""; }
+SEL_MARK=""; SEL_CLOCK=0
+selinux_mark() { SEL_MARK=$(mktemp) || SEL_MARK=""; SEL_CLOCK=$(sel_clock); }
+sel_clock() { echo $(($(date +%s) - $(cut -d. -f1 /proc/uptime))); } # another number once this VM's clock was set
 sel_label() { getfattr -h -n security.selinux --only-values "$1" 2>/dev/null | tr -d '\0'; } # FILE
 SEL_LABEL_RE='^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+(:[A-Za-z0-9_.,:-]+)?$'
+# sel_bare: of the paths it reads (a zero byte after each) those without a label. One
+# program for all: with one for each, a system whose clock was ahead, all of its files
+# newer than the mark, stood here for minutes with its source off (the lab, 2026-12-25).
+sel_bare() {
+  perl -e '
+    my $m = `uname -m`; chomp $m; $/ = "\0";
+    my ($nr, $of, $none) = ($m eq "x86_64" ? 192 : $m eq "aarch64" ? 9 : exit 3, "security.selinux", 0);   # lgetxattr
+    while (my $p = <STDIN>) { chomp $p; print "$p\0" if syscall($nr, $p, $of, $none, $none) <= 0 }'
+}
 selinux_labels() { # ROOT
-  local root=$1 mode d p l n=0 bad=0 rc dirs=() files=() asked=""
+  local root=$1 mode d p l n=0 bad=0 now="" clock dirs=() files=() ahead=() asked=""
+  local -A named=()
   [ -n "$SEL_MARK" ] && [ -e "$SEL_MARK" ] || return 0
   # A guest that labels its files: SELinux is not switched off in its
   # settings, and /etc itself carries a label.
@@ -1954,23 +3945,28 @@ selinux_labels() { # ROOT
   for d in etc usr boot opt root tmp var lib lib64 bin sbin; do
     [ -d "$root/$d" ] && [ ! -L "$root/$d" ] && dirs+=("$root/$d")
   done
+  # What is newer than this moment was not written here: the source's clock was ahead.
+  clock=$(($(sel_clock) - SEL_CLOCK)); now=$(mktemp) && [ "${clock#-}" -le 1 ] && ahead=(! -cnewer "$now")
   # The folders that may hold millions of files of the machine's own work
   # are not walked: nothing that runs here writes there.
   while IFS= read -r -d '' p; do
-    case "$p" in *$'\n'*) continue ;; esac
-    [ -n "$(sel_label "$p")" ] || files+=("$p")
+    case "$p" in *$'\n'*) ;; *) files+=("$p") ;; esac
   done < <(timeout 300 find "${dirs[@]}" \( -path "$root/var/lib/docker" -o -path "$root/var/lib/containers" -o -path "$root/var/lib/kubelet" \
       -o -path "$root/var/www" -o -path "$root/var/spool" -o -path "$root/var/lib/mysql" -o -path "$root/var/lib/pgsql" -o -path "$root/var/lib/libvirt/images" \) -prune \
-      -o \( -type f -o -type d -o -type l \) -cnewer "$SEL_MARK" -print0 2>/dev/null)
-  rm -f "$SEL_MARK"; SEL_MARK=""
+      -o \( -type f -o -type d -o -type l \) -cnewer "$SEL_MARK" ${ahead[@]+"${ahead[@]}"} -print0 2>/dev/null | sel_bare)
+  rm -f "$SEL_MARK" "$now"; SEL_MARK=""
   [ ${#files[@]} -gt 0 ] || { fact selinux files_without_label 0; return 0; }
+  [ ${#files[@]} -le 2000 ] || { bad=$((${#files[@]} - 2000)); files=("${files[@]:0:2000}"); }
+  # Asked once for all of them: each start reads the whole policy.
+  while IFS= read -r l; do
+    case "$l" in /*$'\t'*) named["${l%$'\t'*}"]=${l##*$'\t'} ;; esac
+  done < <(guest_run 120 matchpathcon "${files[@]#"$root"}" 2>/dev/null)
   # Folders before what is in them: a file may take its folder's label.
   while IFS= read -r p; do
-    l=$(guest_run 30 matchpathcon -n "${p#"$root"}" 2>/dev/null | head -n 1)
+    l=${named["${p#"$root"}"]:-}
     if printf '%s\n' "$l" | grep -qE "$SEL_LABEL_RE"; then asked=1; else l=$(sel_label "${p%/*}"); fi
     if [ -n "$l" ] && setfattr -h -n security.selinux -v "$l" "$p" 2>/dev/null && [ "$(sel_label "$p")" = "$l" ]; then n=$((n+1)); else bad=$((bad+1)); fi
-  done < <(printf '%s\n' "${files[@]}" | head -n 2000 | sort)
-  [ ${#files[@]} -le 2000 ] || bad=$((bad + ${#files[@]} - 2000))
+  done < <(printf '%s\n' "${files[@]}" | sort)
   log "SELinux: $n file(s) written here got their label ($([ -n "$asked" ] && echo "named by the system's own policy" || echo "from their folder"))"
   fact selinux labelled "$n"
   if [ "$bad" -gt 0 ]; then
@@ -1979,10 +3975,155 @@ selinux_labels() { # ROOT
 }
 # END selinux
 
+# BEGIN grubmemory ---------------------------------------------------------------
+# Debian and Ubuntu remember in debconf where their GRUB package installs
+# itself: a disk (BIOS) or the EFI partition (Ubuntu), by the name it had
+# when the system was installed. On the new VM that name does not exist, and
+# weeks later the package's next update fails, and every update after it. So
+# the memory gets the disk that has GRUB in its first sector here, by its
+# name on the new VM; for the EFI partition it is emptied, and the package
+# takes the one mounted at /boot/efi by itself.
+gm_get() { printf 'GET %s\n' "$2" | timeout 60 chroot "$1/" env DEBIAN_FRONTEND=noninteractive debconf-communicate 2>/dev/null | sed -n 's/^0 //p' | head -n 1; } # ROOT QUESTION
+grub_memory() { # ROOT, after it is known whether the disk is VirtIO or IDE
+  local r=$1 q=grub-pc/install_devices own=grub-pc cur d x n=0 p=sd names="" want="" gone=""
+  [ "$FIRMWARE" = uefi ] && { q=grub-efi/install_devices; own=grub-common; }
+  [ -s "$r/var/cache/debconf/config.dat" ] && chroot "$r/" sh -c 'command -v debconf-communicate && command -v debconf-set-selections' >/dev/null 2>&1 || return 0
+  cur=$(gm_get "$r" "$q"); [ -n "$cur" ] || return 0
+  [ "$VIRTIO_OK" = 1 ] && p=vd
+  for d in $TDISKS; do
+    n=$((n+1)); x=/dev/$p$(echo abcdefghijklmnopqrstuvwxyz | cut -c$n); names="$names $x "
+    head -c 440 "$d" 2>/dev/null | grep -aq GRUB && want="$want${want:+, }$x"
+  done
+  for x in ${cur//,/ }; do case "$names" in *" ${x%%[0-9]*} "*) ;; *) gone="$gone $x" ;; esac; done
+  [ -n "$gone" ] || return 0
+  if [ "$FIRMWARE" = uefi ]; then
+    want=""; echo "$own $q multiselect" | timeout 60 chroot "$r/" debconf-set-selections --unseen >/dev/null 2>&1
+    printf 'FSET %s seen false\n' "$q" | timeout 60 chroot "$r/" env DEBIAN_FRONTEND=noninteractive debconf-communicate >/dev/null 2>&1
+  else
+    want=${want:-/dev/${p}a}; echo "$own $q multiselect $want" | timeout 60 chroot "$r/" debconf-set-selections >/dev/null 2>&1
+  fi
+  if [ "$(gm_get "$r" "$q")" = "$want" ]; then
+    log "GRUB's own updates: the package installed itself to$gone, which this VM does not have; now to ${want:-the EFI partition mounted at /boot/efi}"
+    fact grub package_target "$cur -> ${want:-the mounted EFI partition}"
+  else
+    warn "the GRUB package of this system still installs itself to$gone, which this VM does not have: its next update will fail. On the new VM run: sudo dpkg-reconfigure $([ "$FIRMWARE" = uefi ] && echo grub-efi-amd64 || echo grub-pc)"
+  fi
+}
+# END grubmemory -----------------------------------------------------------------
+
+# BEGIN starts
+# Will the new VM start this system? One line tells the manager, which lets
+# a cutover wait for a person when the answer is no or not known, before the
+# source is switched off:
+#   RESULT starts=yes            it finds its disk, on VirtIO
+#   RESULT starts=ide            it finds its disk on IDE, where it stays
+#   RESULT starts=no|WHY         it does not
+#   RESULT starts=unknown|WHY    it could not be opened or changed here
+# Of several systems on the disks the best answer counts: which of them the
+# machine starts is not known here. Nothing is said for a system that was
+# left as it is on purpose, or that is on an encrypted volume.
+STARTS=""; STARTS_WHY=""
+UNOPENED=""   # file systems the boot image could not open: "/dev/vda2 (xfs)"
+starts_is() { # STATE [WHY]
+  local s rank=0 had=0 n=0
+  for s in no unknown ide yes; do n=$((n+1)); [ "$1" = "$s" ] && rank=$n; [ "$STARTS" = "$s" ] && had=$n; done
+  [ "$rank" -gt "$had" ] && { STARTS=$1; STARTS_WHY=${2:-}; }
+  return 0
+}
+starts_result() {
+  local why
+  if [ "$FOUND_OS" != 1 ]; then
+    [ -z "$ENC_BITLOCKER$ENC_LUKS" ] || return 0
+    if [ -n "$UNOPENED" ]; then starts_is unknown "no Linux or Windows system was found, and these file systems could not be opened: $UNOPENED"
+    else starts_is unknown "no Linux or Windows system was found on the copied disks"; fi
+  fi
+  # Begun and not finished (hive_put): whatever else went well.
+  [ -z "${WIN_DAMAGED:-}" ] || { STARTS=no; STARTS_WHY="the registry file $WIN_DAMAGED of its Windows was damaged while it was written (see the WARN lines): make the final copy again"; }
+  why=$(printf '%s' "$STARTS_WHY" | tr '\r\n|' '   ' | cut -c1-600)
+  log "RESULT starts=${STARTS:-unknown}${why:+|$why}"
+}
+# not_opened DEVICE FSTYPE WORDS: a file system the boot image cannot open,
+# with the kernel's own reason where it gave one.
+not_opened() {
+  local k
+  k=$(dmesg 2>/dev/null | grep -F "${1##*/}" | tail -n 1 | sed 's/^\[[^]]*\] *//')
+  k=$(printf '%s' "${k:-$3}" | tr '\r\n' '  ' | cut -c1-200)
+  case "$3" in *"unknown filesystem type"*)
+    # Whether that matters is known when a system was found or not.
+    log "the file system on $1 ($2) is copied whole, and the boot image has no driver to open it"
+    UNOPENED="$UNOPENED${UNOPENED:+, }$1 ($2, no driver for it in the boot image)"; return ;;
+  esac
+  warn "the file system on $1 ($2) cannot be opened by the boot image: ${k:-no reason given}"
+  UNOPENED="$UNOPENED${UNOPENED:+, }$1 ($2)"
+}
+# kernel_finds KVER: the disks this kernel finds at its start, with what is
+# built into it and what its ramdisk carries: "virtio", "ide", both, or none.
+kernel_finds() {
+  local kver=$1 img list="" out="" b="$R/lib/modules/$1/modules.builtin" c="$R/boot/config-$1"
+  img=$(ramdisk_of "$kver") && list=$(ramdisk_list "$img")
+  [ -f "$c" ] || { img=$(kernel_file "$kver"); c="$R/boot/config-${img##*/vmlinuz-}"; }
+  kf_has() { # MODULE CONFIG
+    grep -qs "/$1\.ko" "$b" || grep -qs "^CONFIG_$2=y" "$c" || printf '%s\n' "$list" | grep -qE "(^|[/ ])$1\.ko"
+  }
+  kf_has virtio_blk VIRTIO_BLK && kf_has virtio_pci VIRTIO_PCI && out=virtio
+  if kernel_has_ide "$kver" || { kf_has sd_mod BLK_DEV_SD && kf_has ata_piix ATA_PIIX; } || { kf_has piix BLK_DEV_PIIX && { kf_has ide-disk BLK_DEV_IDEDISK || kf_has ide-gd_mod IDE_GD; }; }; then out="$out ide"; fi
+  echo "${out# }"
+}
+starts_linux() { # after the ramdisks, the names and check_virtio
+  local k f n=0 ide=1 vio=1
+  if [ "$RAMDISK_BROKEN" = 1 ]; then starts_is no "a ramdisk of this system was damaged while it was replaced (see the WARN lines)"; return; fi
+  if [ -n "$LVM_LOST" ]; then starts_is no "its own LVM does not find the volume group(s) $LVM_LOST on the disks of this VM"; return; fi
+  if [ -n "$FOLDERS_LOST" ]; then starts_is no "it needs folders that no disk of this VM has: $FOLDERS_LOST"; return; fi
+  if [ -n "$NAMES_OPEN" ]; then starts_is unknown "its fstab names disks by names of the old machine, and which disks of this VM they are could not be told: $NAMES_OPEN"; return; fi
+  for k in $(boot_kernels); do
+    [ -n "$(kernel_file "$k")$(ramdisk_of "$k")" ] || continue
+    n=$((n+1)); f=" $(kernel_finds "$k") "
+    case "$f" in *" ide "*) ;; *) ide=0 ;; esac
+    case "$f" in *" virtio "*) ;; *) vio=0 ;; esac
+    [ "$f" = "  " ] || continue
+    # No ramdisk found: that it has none, and what is built in, is only known
+    # from a menu that is read here and from the kernel's own list.
+    if [ -n "$(ramdisk_of "$k")" ] || { [ -n "$(boot_entry "$k" 4)" ] && { [ -s "$R/lib/modules/$k/modules.builtin" ] || [ -f "$R/boot/config-$k" ]; }; }; then
+      starts_is no "kernel $k, which it starts by default, has a driver for the new VM's disk neither built in nor in its ramdisk"
+    else starts_is unknown "no ramdisk was found for kernel $k, which it starts by default, and whether a driver for the new VM's disk is built in could not be told"; fi
+    return
+  done
+  if [ "$VIRTIO_OK" = 1 ]; then starts_is yes
+  elif [ "$n" = 0 ]; then starts_is unknown "no kernel was found that this system starts"
+  elif [ "$ide" = 1 ]; then starts_is ide
+  elif [ "$vio" = 1 ]; then starts_is no "its disk stays on IDE (see the line \"initramfs virtio\"), and the kernel it starts by default has no driver for an IDE disk"
+  else starts_is unknown "its kernels do not all find the new VM's disk, and which of them it starts could not be told"; fi
+}
+# END starts
+
+# cpu_too_old ROOT: is this VM's CPU too old for the system's own programs?
+# Prints what one of them says about it, nothing when it runs. Newer systems
+# are compiled for newer CPUs (release 9 of Red Hat's family for x86-64-v2,
+# release 10 for v3), and the VM has the CPU model the platform gives it. A
+# program that is not there, or that fails for another reason, says nothing.
+# probe-guest asks the same after a copy (cpu_look), before the cutover.
+cpu_too_old() {
+  local p out rc
+  for p in /usr/bin/true /bin/true; do
+    out=$(ulimit -c 0; timeout -k 5 30 chroot "$1" "$p" 2>&1 </dev/null); rc=$?
+    case "$out" in *"CPU does not support"*) ot_line "$out" 80; return ;; esac
+    [ "$rc" != 132 ] || { echo "Illegal instruction"; return; }   # 128 + SIGILL
+  done
+}
+# cpu_wanted MESSAGE: which CPU models have the level it names.
+cpu_wanted() {
+  case "$1" in
+    *x86-64-v2*) echo "; x86-64-v2 needs Nehalem or newer" ;;
+    *x86-64-v3*) echo "; x86-64-v3 needs Haswell or newer" ;;
+    *x86-64-v4*) echo "; x86-64-v4 needs Skylake-Server or newer" ;;
+  esac
+}
+
 fix_linux_root() { # device [mount options]
   local dev=$1 mopts=${2:-} spec mp fstype rest d bl sub
   mark mount start
-  mount ${mopts:+-o "$mopts"} "$dev" "$R" 2>/dev/null || { warn "cannot mount Linux root $dev read-write"; mark mount fail "cannot mount Linux root $dev read-write"; return; }
+  mount ${mopts:+-o "$mopts"} "$dev" "$R" 2>/dev/null || { warn "cannot mount Linux root $dev read-write"; mark mount fail "cannot mount Linux root $dev read-write"; starts_is unknown "its root file system $dev could not be opened for writing, so nothing in it was adapted"; return; }
+  root_open "$dev" || { mark mount fail "the root file system $dev takes no change"; root_close; umount "$R"; return; }
   # The name as os-release gives it, or (systems before os-release, such
   # as RHEL/CentOS 3 to 6) the first line of the release file.
   local osname; osname=$(os_line "$R" | cut -d'|' -f3-); [ -n "$osname" ] || osname="unknown distribution"
@@ -1994,7 +4135,9 @@ fix_linux_root() { # device [mount options]
   log "RESULT os=linux|$(os_line "$R")"
   ga_linux "$R"   # read only: the addresses in its settings (guestaddrs)
   # Old-hardware names in fstab must be understood before fstab is followed.
-  CUR=mount; guess_aliases "$(FSTAB_FILES)"
+  CUR=mount; guess_aliases "$(FSTAB_FILES)" "$dev"
+  for d in $GUESSED; do unset "DEVMAP[$d]"; done; GUESSED=""; NAMES_OPEN=""; NAME_ORDER=""; NAMEDISK=()   # of another system on these disks
+  guess_names "$(FSTAB_FILES)" "$dev"
   # Mount what the chroot needs, following the guest's own fstab, and
   # /usr/local where it is a volume of its own (SLES and openSUSE keep it as
   # a Btrfs subvolume): the copy of the hcimig agent is in /usr/local/sbin,
@@ -2011,6 +4154,17 @@ fix_linux_root() { # device [mount options]
     sub=$(fstab_subvol "$fstype" "${rest%%[[:space:]]*}")
     mkdir -p "$R$mp"; if mount ${sub:+-o "$sub"} "$d" "$R$mp" 2>/dev/null; then with="$with${with:+, }$mp${sub:+ ($sub)}"; else warn "cannot mount $d on $mp${sub:+ ($sub)}"; fi
   done < <(awk '$2=="/boot"||$2=="/usr"||$2=="/var"{print} $2=="/boot/efi"||$2=="/efi"||$2=="/usr/local"{e=e"\n"$0} END{print e}' "$R/etc/fstab" 2>/dev/null)
+  etc_overlay
+  # systemd opens the EFI partition by its type, without a line in fstab, at
+  # /efi or at an empty /boot; the kernels can be there.
+  if [ -z "$(boot_entries)" ]; then
+    mp=; for m in /efi /boot; do [ -d "$R$m" ] && [ -z "$(ls -A "$R$m" 2>/dev/null)" ] && { mp=$m; break; }; done
+    for d in ${mp:+$(all_blockdevs)}; do
+      [ "$(fstype_of "$d")" = vfat ] && [ "$(parttype_of "$d")" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b ] && mount "$d" "$R$mp" 2>/dev/null || continue
+      [ -n "$(boot_entries)" ] && { with="$with${with:+, }$mp (the EFI partition, found by its type)"; break; }
+      umount "$R$mp"
+    done
+  fi
   for m in dev proc sys; do mount --bind "/$m" "$R/$m" 2>/dev/null; done
   mount --bind /dev/pts "$R/dev/pts" 2>/dev/null
   [ -d "$R/run" ] && mount -t tmpfs tmpfs "$R/run" 2>/dev/null
@@ -2019,6 +4173,7 @@ fix_linux_root() { # device [mount options]
   { [ -f "$R/boot/grub/menu.lst" ] || [ -f "$R/boot/grub/grub.conf" ]; } && bl=grub-legacy
   { [ -f "$R/boot/grub2/grub.cfg" ] || [ -f "$R/boot/grub/grub.cfg" ]; } && bl=grub2
   ls "$R"/boot/loader/entries/*.conf >/dev/null 2>&1 && bl="$bl+bls-entries"
+  ls "$R"/boot/efi/loader/entries/*.conf "$R"/efi/loader/entries/*.conf 2>/dev/null | grep -q . && bl="$bl+efi-bls-entries"
   [ -f "$R/boot/extlinux/extlinux.conf" ] && bl="$bl+extlinux"
   ls "$R"/boot/efi/EFI/*/grub*.cfg >/dev/null 2>&1 && bl="$bl+efi-grub.cfg"
   fact mount bootloader "$bl"
@@ -2036,35 +4191,51 @@ fix_linux_root() { # device [mount options]
     umount_root
     return
   fi
+  # Nothing is changed in a system whose programs do not run here: the
+  # adaptation needs them, and would read every failure as something missing.
+  local cpu; cpu=$(cpu_too_old "$R")
+  if [ -n "$cpu" ]; then
+    cpu="its programs do not run on the CPU model this VM has (\"$cpu\"), so nothing was adapted. Shut the new VM down on the platform, give it a newer CPU model (HCI: vCPU type$(cpu_wanted "$cpu")), start it again and cut over again"
+    warn "Linux system on $dev: $cpu"
+    fact mount cpu "$cpu"
+    starts_is no "$cpu"
+    umount_root
+    return
+  fi
   selinux_mark
   plain_md_names "$R"  # before its ARRAY lines are commented out
   plain_md_conf "$R"   # before the ramdisk is made again: it carries a copy of mdadm.conf
   plain_md_monitor "$R"
   # The old platform's tools, before the ramdisk is made again.
   linux_old_tools "$R"
+  lvm_guest "$R"       # before the ramdisk is made again: it can carry LVM's settings
   mark initramfs start
   rebuild_initramfs
   fact initramfs tool "$INITRD_TOOL"
   if [ "$INITRD_OK" = 1 ]; then log "RESULT initramfs=$INITRD_TOOL ok"; else log "RESULT initramfs=$INITRD_TOOL failed"; fi
   if [ "$INITRD_OK" = 1 ] && [ "$INITRD_REBUILT" = 0 ]; then mark initramfs ok "ramdisks kept: all $INITRD_KEPT need nothing more to find the disk of the new hardware"
-  elif [ "$INITRD_OK" = 1 ]; then mark initramfs ok "initramfs rebuilt with $INITRD_TOOL ($INITRD_REBUILT rebuilt, $INITRD_KEPT kept)"; else mark initramfs fail "initramfs was NOT rebuilt (tool: $INITRD_TOOL); see the WARN lines"; fi
+  elif [ "$INITRD_OK" = 1 ]; then mark initramfs ok "$INITRD_REBUILT ramdisk(s) made ready for the new hardware, $INITRD_KEPT kept (tool: $INITRD_TOOL)"; else mark initramfs fail "the initramfs was not rebuilt (tool: $INITRD_TOOL); see the WARN lines"; fi
   if [ "$(opt fix_names 1)" = 1 ]; then
-    CUR=grub; guess_aliases "$(BOOT_FILES)"   # /boot is mounted now: the boot loader may use such names too
-    NAMES_CHANGED=0; mark fstab start; fix_device_names fstab "$(FSTAB_FILES)"; mark fstab ok "$NAMES_CHANGED file(s) changed to names that fit the new hardware"
+    CUR=grub; guess_aliases "$(BOOT_FILES)"; guess_names "$(BOOT_FILES)" "$dev"   # /boot is mounted now: the boot loader may use such names too
+    NAMES_CHANGED=0; mark fstab start; fix_device_names fstab "$(FSTAB_FILES)"; fix_absent; disk_rules; mark fstab ok "$NAMES_CHANGED file(s) changed to names that fit the new hardware"
     NAMES_CHANGED=0; mark grub start;  fix_device_names grub "$(BOOT_FILES)"; xen_menu; mark grub ok "$NAMES_CHANGED boot loader file(s) changed to names that fit the new hardware"
   else
     mark fstab skip "fix_names=0"; mark grub skip "fix_names=0"
   fi
+  fix_iscsi
   plain_md_check "$R"
   check_virtio
   # One fixed line the manager looks for (it only gets this script's log).
   if [ "$VIRTIO_OK" = 1 ]; then log "RESULT virtio=yes (the guest can start from a VirtIO disk)"; else log "RESULT virtio=no (the disk stays on IDE)"; fi
+  starts_linux
+  grub_memory "$R"
   check_virtio_net
   if [ "$VIRTIO_NET_OK" = 1 ]; then log "RESULT virtio_net=yes ($VIRTIO_NET_WHY)"; else log "RESULT virtio_net=no ($VIRTIO_NET_WHY; the network cards stay e1000)"; fi
   log "RESULT display=$(display_drivers) (display adapters the kernel that starts has a driver for)"
   mark nics start
   fix_nics
   nic_linkdelay
+  fix_cloud_init
   ca_linux
   if [ -n "$NICS_SKIP" ]; then mark nics skip "$NICS_SKIP"; else mark nics ok "$NICS_DONE"; fi
   # The platform's tools, installed by themselves at the first start.
@@ -2209,14 +4380,20 @@ win_virtio() {
     WIN_VIRTIO_WHY="the tools image has no VirtIO disk driver for this Windows (version ${ver:-unknown}, $arch)"
     return
   fi
-  cp -f "$(ci "$src" viostor.sys)" "$drv/viostor.sys" || { WIN_VIRTIO_WHY="could not copy viostor.sys into the system"; return; }
   # The other VirtIO drivers go next to it, where Windows looks for drivers
   # when it meets new hardware (DevicePath, set by the caller): the complete
   # driver package is then installed by Windows itself at its first start.
+  # First of all the disk driver, and with it everything or nothing: without
+  # its package Windows does not finish the installation of the driver.
   dst="$(dirname "$(dirname "$drv")")/Drivers/hcimig-virtio"
-  for d in viostor vioscsi netkvm balloon vioserial; do
+  if ! win_put_dir "$src" "$dst/viostor" || ! win_put "$(ci "$src" viostor.sys)" "$drv/viostor.sys"; then
+    rm -rf -- "$dst"
+    WIN_VIRTIO_WHY="the VirtIO disk driver could not be copied into the system: $(room_words "$drv")"
+    return
+  fi
+  for d in vioscsi netkvm balloon vioserial; do
     f=$(ci "$tools" "$d" "$folder" "$arch") || continue
-    mkdir -p "$dst/$d" && cp -f "$f"/* "$dst/$d/" 2>/dev/null
+    win_put_dir "$f" "$dst/$d" || log "Windows: the driver package $d could not be copied into the system ($(room_words "$dst")); it comes with the platform's tools"
   done
   # Windows before Vista has no driver of its own for the platform's USB 3.0
   # controller (PCI 1033:0194), and the tools are not installed there by
@@ -2224,7 +4401,7 @@ win_virtio() {
   # for every Windows; it names that device and is signed by Microsoft), so
   # it goes next to the others and Windows installs it by itself.
   case "$ver" in
-    5.*) f=$(ci "$tools" nusb3 "$arch") && ci "$f" nusb3xhc.inf >/dev/null && mkdir -p "$dst/nusb3" && cp -f "$f"/* "$dst/nusb3/" 2>/dev/null &&
+    5.*) f=$(ci "$tools" nusb3 "$arch") && ci "$f" nusb3xhc.inf >/dev/null && win_put_dir "$f" "$dst/nusb3" &&
            log "Windows: USB 3.0 controller driver (nusb3, $arch) copied from the tools image; Windows installs it at its first start" ;;
   esac
   win_virtio_reg "$cs" "$ddb" >> "$reg"
@@ -2299,8 +4476,7 @@ win_virtio_net() {
       fi
       return
     fi
-    mkdir -p "$dst" && cp -f "$src"/* "$dst/" 2>/dev/null
-    ci "$dst" netkvm.inf >/dev/null 2>&1 || { WIN_NETKVM_WHY="could not copy the VirtIO network driver into the system"; return; }
+    win_put_dir "$src" "$dst" || { WIN_NETKVM_WHY="the VirtIO network driver could not be copied into the system: $(room_words "$win")"; return; }
     log "Windows: VirtIO network driver package (netkvm, $folder/$arch) copied from the tools image"
   fi
   WIN_NETKVM=staged; NETKVM_SCHEDULED=1
@@ -2329,7 +4505,7 @@ win_own_card() {
 
 # win_device_path SOFTWAREHIVE: let Windows find the copied driver packages.
 win_device_path() {
-  local sw=$1 reg cur
+  local sw=$1 reg cur rc
   cur=$(hivexget "$sw" '\Microsoft\Windows\CurrentVersion' DevicePath 2>/dev/null | tr -d '\r' | head -1)
   case "$cur" in *hcimig-virtio*) return 0 ;; esac
   [ -n "$cur" ] || cur='%SystemRoot%\inf'
@@ -2338,10 +4514,8 @@ win_device_path() {
   [ -d "$(dirname "$(dirname "$(dirname "$sw")")")/Drivers/hcimig-virtio/nusb3" ] && cur="$cur;%SystemRoot%\\Drivers\\hcimig-virtio\\nusb3"
   reg=$(mktemp)
   printf 'Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion]\r\n"DevicePath"=hex(2):%s,00,00\r\n\r\n' "$(utf16hex "$cur")" > "$reg"
-  cp -f "$sw" "$sw.hcimig-bak"
-  if hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$sw" "$reg" 2>/tmp/hivex-sw.log; then rm -f "$reg" "$sw.hcimig-bak"; return 0; fi
-  cp -f "$sw.hcimig-bak" "$sw"; rm -f "$reg" "$sw.hcimig-bak"
-  return 1
+  hive_merge "$sw" SOFTWARE "$reg"; rc=$?
+  rm -f "$reg"; return "$rc"
 }
 
 # win_trust_drivers SOFTWAREHIVE: let a Windows before 10 / Server 2016
@@ -2437,15 +4611,14 @@ CERTS
     log "driver signatures: the tools image does not carry the three certificates expected for this Windows; nothing is added, and Windows will ask for the copied drivers it cannot check"
     fact registry driver_trust "not added: certificates not found in the tools image"; return 0
   fi
-  cp -f "$sw" "$sw.hcimig-bak"
-  if hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$sw" "$reg" 2>/tmp/hivex-sw.log; then
-    rm -f "$reg" "$sw.hcimig-bak"; WIN_TRUST=1
+  if hive_merge "$sw" SOFTWARE "$reg"; then
+    rm -f "$reg"; WIN_TRUST=1
     log "driver signatures: this Windows (version $ver) cannot check the signature of the platform's drivers on its own (the roots of their authority are missing in a Windows of this age without root updates). The certificates the tools image carries for it are added to the machine's certificate stores, as the platform's installer does:$added${kept:+ (there already:$kept)}. Undo: certmgr.msc (Computer account), delete them there"
     fact registry driver_trust "added:$added"
     return 0
   fi
-  cp -f "$sw.hcimig-bak" "$sw"; rm -f "$reg" "$sw.hcimig-bak"
-  warn "driver signatures: the certificates could not be written ($(tail -1 /tmp/hivex-sw.log 2>/dev/null)); Windows will ask for the copied drivers it cannot check"
+  rm -f "$reg"
+  warn "driver signatures: the certificates could not be written ($HIVE_WHY); Windows will ask for the copied drivers it cannot check"
   return 1
 }
 # END winvirtio ----------------------------------------------------------------
@@ -2543,6 +4716,8 @@ win_fresh_dir() {
   tmp=$(ci "$win" Temp 2>/dev/null) || tmp="$win/Temp"
   [ ! -L "$tmp" ] || { warn "first start: the Temp folder of this Windows is a link; nothing is placed there"; return 1; }
   mkdir -p "$tmp" 2>/dev/null || return 1
+  # A script that is cut in the middle must never be there to run.
+  [ "$(room_on "$tmp")" -gt 16384 ] || { warn "first start: this Windows' volume is full ($(room_words "$tmp")): nothing is placed there for the first start"; return 1; }
   [ "${WIN_FRESH_SET:-}" = 1 ] || { declare -gA WIN_FRESH=(); WIN_FRESH_SET=1; }
   if [ -z "${WIN_FRESH[$tmp/$name]:-}" ]; then
     while IFS= read -r e; do
@@ -2570,6 +4745,8 @@ win_fresh_dir() {
 # folder inherits, and an entry of its own for somebody else (the driver's
 # "Everyone: full control") stayed, with icacls saying that all went well
 # (Windows 7 on the lab, 2026-12-14).
+# The version is looked for by its number alone: "ver" says the word before it
+# in Windows' own language ("versie 5.1.2600" in Dutch).
 # OFF says whether the adaptation had set the same rights offline and read
 # them back (win_lock_tree; firstboot_windows writes "ok" in once that is
 # so): then nobody else could ever open these files. OWN says how icacls
@@ -2583,7 +4760,7 @@ own_cmd_lines() { # [tools]: also the copy of the tools image
     'set OWN=ok' \
     'set OFF=no' \
     'set PARTS=1' \
-    'ver | find "Version 5." >nul && set OWN=none' \
+    'ver | find " 5." >nul && set OWN=none' \
     'if not exist "%SystemRoot%\System32\icacls.exe" set OWN=none' \
     'if "%OWN%"=="ok" icacls "%FB%" /setowner *S-1-5-32-544 /T /Q >> "%LOG%" 2>&1 || set OWN=failed' \
     'if "%OWN%"=="ok" icacls "%FB%" /reset /T /Q >> "%LOG%" 2>&1 || set OWN=failed' \
@@ -2599,7 +4776,7 @@ own_cmd_lines() { # [tools]: also the copy of the tools image
     'if "%OWN%"=="none" echo %DATE% %TIME% hcimig: first start: this Windows is older than Vista or has no icacls: the rights of %FB% stay as the adaptation left them (set offline: %OFF%) >> "%LOG%"' \
     'if "%OWN%"=="failed" echo %DATE% %TIME% hcimig: first start: the rights of %FB% could not be limited to the system account and the Administrators (icacls, see above; set offline: %OFF%). No guest tools install, no report to the manager, no uninstall of the old platform tools. Install the tools by hand >> "%LOG%"' \
     'if "%OWN%"=="failed" if "%OFF%"=="no" set PARTS=' \
-    'if not defined PARTS echo %DATE% %TIME% hcimig: first start: the rights were not set offline either, so nothing at all is run from %FB%: the fixed network settings, the disk policy, the shadow storage and the device settings are NOT done. Do them by hand >> "%LOG%"'
+    'if not defined PARTS echo %DATE% %TIME% hcimig: first start: the rights were not set offline either, so nothing at all is run from %FB%: the fixed network settings, the disk policy, the shadow storage and the device settings are not done. Do them by hand >> "%LOG%"'
 }
 
 # tools_report_prog DIR linux|windows: hcimig's own small program that makes
@@ -2681,6 +4858,7 @@ TOKEN=$(cf token); JOB=$(cf job); URLS=$(cf url); PIN=$(cf pin); LIMIT=$(cf limi
 case "$LIMIT" in ''|*[!0-9]*) LIMIT=15 ;; esac
 RETRY=$(cf retry); case "$RETRY" in *[!0-9\ ]*) RETRY="10 30" ;; esac
 grep -q '^retry=' "$C" || RETRY="10 30"
+[ -z "$HCIMIG_REP_LATE" ] || RETRY=""
 [ -n "$TOKEN" ] && [ -n "$URLS" ] || exit 0
 EV=${1:-start}; TRY=${2:-0}; STATUS=${3:-}; SECS=${4:-}; FROM=${5:-}; WRAP=${6:-}
 note() { echo "$(date) hcimig: report '$EV': $*" >> "$LOG"; }
@@ -2835,6 +5013,12 @@ for TOOL in $TOOLS; do
 done
 [ -n "$sent" ] || [ -n "$over" ] && break
 done
+# How the install ended has to arrive: left for hcimig-report later, which
+# runs this script again with these words (run-once.sh, finish).
+case "$EV" in ok|gave-up)
+  if [ -n "$sent" ] || [ -n "$over" ]; then rm -f "$D/later-$EV"
+  else printf '%s\n' "$EV" "$TRY" "$STATUS" "$SECS" "$FROM" "$WRAP" > "$D/later-$EV"; fi ;;
+esac
 rm -f "$RC" "$BF" "$TF"
 exit 0
 REP
@@ -2947,6 +5131,15 @@ $body = '{"job":' + (J $conf['job']) + ',"event":' + (J $Event) + ',"try":' + (N
   ',"wrapper":' + (J $wrap) + ',"stage":' + (J $stg) + ',"tls":' + (J $tls) + ',"tool":"powershell","installer":' + (J $inst) +
   ',"env":{' + [string]::Join(',', $ep) + '},"text":' + (J $text) + '}'
 $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+# How the first start ended has to arrive: written down before it is tried,
+# taken back when it did. What is left, hcimig-report later says again at the
+# end of the first-start script, by running this script with these words.
+$mark = Join-Path $fb ('later-' + $Event)
+if (('ok', 'gave-up', 'up', 'old-ok', 'old-left', 'old-failed') -contains $Event) {
+  $ml = @($Event, $Try, $Exit, $Stage, $Boot)
+  foreach ($k in @('HCIMIG_REP_LOG', 'HCIMIG_REP_SECS', 'HCIMIG_REP_INST')) { $v = [Environment]::GetEnvironmentVariable($k); if ($v) { $ml += 'env ' + $k + '=' + $v } }
+  Set-Content -Path $mark -Value $ml
+}
 # First hcimig's own program: it needs nothing of this Windows (the .NET 2.0
 # of a Windows 7 without updates never asks for TLS 1.2). 0 sent, 3 refused,
 # 4 not sent: its word is final. Anything else: it could not run here.
@@ -2958,6 +5151,7 @@ $own = Join-Path $fb 'hcimig-report.exe'
 $useOwn = Test-Path $own
 $waits = @(0)
 $rt = '10 30'; if ($conf.ContainsKey('retry')) { $rt = [string]$conf['retry'] }
+if ($env:HCIMIG_REP_LATE) { $rt = '' }
 foreach ($x in $rt.Split(' ')) { if ($x -match '^[0-9]{1,3}$') { $waits += [int]$x } }
 $first = $true
 foreach ($w in $waits) {
@@ -2975,7 +5169,7 @@ foreach ($w in $waits) {
     Remove-Item $bf
     if ((0, 3, 4) -contains $st) {
       foreach ($l in $o) { Note $l }
-      if ((0, 3) -contains $st) { exit 0 }
+      if ((0, 3) -contains $st) { Remove-Item $mark; exit 0 }
       continue
     }
     Note ("hcimig's own program cannot run here (status " + $st + '); trying with PowerShell')
@@ -3001,7 +5195,7 @@ foreach ($w in $waits) {
       Note ('not sent to ' + $u + ': ' + (Cut ([string]$_.Exception.Message) 200))
     }
   }
-  if ($done) { break }
+  if ($done) { Remove-Item $mark; break }
 }
 exit 0
 REP
@@ -3018,7 +5212,8 @@ guest_has_virtio_serial() { # ROOT
   return 1
 }
 tools_firstboot_linux() { # ROOT
-  local root=$1 tools dst unit f rc="" t
+  local root=$1 tools dst unit f rc="" t n
+  local -a files=()
   TOOLS_SCHEDULED=""
   [ "$(opt guest_tools 1)" = 1 ] || { log "guest tools: not asked for (switched off, in Settings or for this migration)"; return; }
   # Tools that came along with the copy (the source ran on this platform):
@@ -3073,12 +5268,18 @@ tools_firstboot_linux() { # ROOT
     fact tools state "not scheduled: no tools image"; return
   fi
   dst="$root/var/lib/hcimig-tools"
-  mkdir -p "$dst" || return
   for f in install.sh VMOptimizationToolsLinux.tar.gz busybox_x64 busybox_x86 sangfor-uos-ca-certificates.deb; do
-    [ -f "$tools/$f" ] && cp -f "$tools/$f" "$dst/"
+    [ -f "$tools/$f" ] && files+=("$tools/$f")
   done
   # Only systems with dpkg can take the .deb path of the installer.
-  { [ -e "$root/usr/bin/dpkg" ] || [ -e "$root/bin/dpkg" ]; } && [ -f "$tools/VMOptimizationTools.deb" ] && cp -f "$tools/VMOptimizationTools.deb" "$dst/"
+  { [ -e "$root/usr/bin/dpkg" ] || [ -e "$root/bin/dpkg" ]; } && [ -f "$tools/VMOptimizationTools.deb" ] && files+=("$tools/VMOptimizationTools.deb")
+  # A system started with a file system that these copies have filled misses
+  # more than the tools.
+  if ! mkdir -p "$dst" 2>/dev/null || ! win_room "$dst" "${files[@]}" || ! cp -f "${files[@]}" "$dst/" 2>/dev/null; then
+    rm -rf -- "$dst"
+    warn "guest tools: not installed by hcimig: their installer does not fit into /var/lib of this system ($(( $(room_on "$root/var/lib") / 1024 )) MB free). Make room on the new VM, then install the platform's tools by hand"
+    fact tools state "not scheduled: no room in /var/lib"; return
+  fi
   cat > "$dst/run-once.sh" <<'RUN'
 #!/bin/sh
 # Placed by hcimig at migration: installs the platform's guest tools.
@@ -3093,6 +5294,32 @@ D=/var/lib/hcimig-tools
 U=/etc/systemd/system/hcimig-vmtools.service
 LOG=/var/log/hcimig-vmtools.log
 cd "$D" || exit 0
+# finish: the install is over (its status is $1). A last report that reached
+# nobody is said again first, for a day at most (hcimig-report later): the
+# new VM may have been started without its network. Then everything hcimig
+# placed goes. The unit and the rc.local lines go only here: a restart in
+# between comes back to this, and while the installer runs the unit's file
+# has to stay: the installer reloads systemd, and a running unit whose file
+# is gone is left with systemd's defaults (on the lab its time limit became
+# 90 seconds and the installer was stopped in the middle, Rocky 9.6,
+# 2026-12-03).
+finish() {
+  if [ -x "$D/hcimig-report" ] && ls "$D"/later-* >/dev/null 2>&1; then
+    "$D/hcimig-report" later "$D" sh "$D/report.sh" </dev/null >> "$LOG" 2>&1
+  fi
+  systemctl disable hcimig-vmtools.service >/dev/null 2>&1
+  rm -f "$U" /etc/systemd/system/multi-user.target.wants/hcimig-vmtools.service
+  for f in /etc/rc.d/rc.local /etc/rc.local /etc/init.d/after.local; do
+    [ -f "$f" ] && [ ! -L "$f" ] && grep -q 'hcimig-vmtools' "$f" 2>/dev/null && sed -i '/hcimig-vmtools/d' "$f"
+  done
+  # The report code goes, whatever the result.
+  rm -f "$D/report.conf" "$D/report.sh" "$D/hcimig-report" "$D/ended" "$D"/.report-* "$D"/later*
+  # Installed: the copies are not needed any more. Failed three times: they
+  # stay, so the installer can be run by hand.
+  [ "$1" = 0 ] && cd / && rm -rf "$D"
+  exit 0
+}
+[ -f "$D/ended" ] && finish "$(cat "$D/ended")"
 n=$(cat "$D/attempts" 2>/dev/null); case "$n" in ''|*[!0-9]*) n=0 ;; esac
 n=$((n + 1)); echo "$n" > "$D/attempts"
 # Reports to the manager (report.sh, only when the migration arranged it):
@@ -3129,23 +5356,9 @@ if [ "$rc" != 0 ] && [ "$n" -lt 3 ]; then
   rep failed "$n" "$rc" "$secs" "$l0" retry-next-start
   exit 0
 fi
-# The unit and the rc.local lines go only now. While the installer runs the
-# unit's file has to stay: the installer reloads systemd, and a running unit
-# whose file is gone is left with systemd's defaults (on the lab its time
-# limit became 90 seconds and the installer was stopped in the middle, Rocky
-# 9.6, 2026-12-03).
-systemctl disable hcimig-vmtools.service >/dev/null 2>&1
-rm -f "$U" /etc/systemd/system/multi-user.target.wants/hcimig-vmtools.service
-for f in /etc/rc.d/rc.local /etc/rc.local /etc/init.d/after.local; do
-  [ -f "$f" ] && [ ! -L "$f" ] && grep -q 'hcimig-vmtools' "$f" 2>/dev/null && sed -i '/hcimig-vmtools/d' "$f"
-done
-# The last report; then the report code goes, whatever the result.
+echo "$rc" > "$D/ended"
 if [ "$rc" = 0 ]; then rep ok "$n" "$rc" "$secs" "$l0" done; else rep gave-up "$n" "$rc" "$secs" "$l0" left-for-a-run-by-hand; fi
-rm -f "$D/report.conf" "$D/report.sh" "$D/hcimig-report" "$D"/.report-*
-# Installed: the copies are not needed any more. Failed three times: they
-# stay, so the installer can be run by hand.
-[ "$rc" = 0 ] && cd / && rm -rf "$D"
-exit 0
+finish "$rc"
 RUN
   tools_report_place "$dst" linux
   chmod 0755 "$dst/run-once.sh" "$dst/install.sh" 2>/dev/null
@@ -3166,8 +5379,14 @@ RUN
           '[ -x /var/lib/hcimig-tools/run-once.sh ] && /bin/sh /var/lib/hcimig-tools/run-once.sh >/dev/null 2>&1 & # hcimig-vmtools'
       fi
     } > "$t"
-    if [ -f "$root/$rc" ]; then cat "$t" > "$root/$rc"; else cat "$t" > "$root/$rc" && chmod 0755 "$root/$rc"; fi
-    rm -f "$t"
+    if [ -f "$root/$rc" ]; then put_text "$t" "$root/$rc"
+    else { cat "$t" > "$root/$rc" && chmod 0755 "$root/$rc"; } 2>/dev/null || { rm -f "$root/$rc"; false; }; fi
+    n=$?; rm -f "$t"
+    if [ "$n" != 0 ]; then
+      rm -rf -- "$dst"
+      warn "guest tools: not installed by hcimig: /$rc, which would start their installer, could not be written. Install the platform's tools by hand after the first start"
+      fact tools state "not scheduled: /$rc could not be written"; return
+    fi
     label_like "$root/$rc" "$root/etc"
     label_like "$dst" "$root/var/lib"
     for f in "$dst"/*; do label_like "$f" "$root/var/lib"; done
@@ -3213,7 +5432,7 @@ UNIT
 # sets TOOLS_SCHEDULED; the one-time service that runs it is placed by
 # firstboot_windows (with the network settings, if there are any).
 tools_firstboot_windows() {
-  local root=$1 cs=$2 tools win dst e n hive
+  local root=$1 cs=$2 tools win dst e hive
   TOOLS_SCHEDULED=""
   [ "$(opt guest_tools 1)" = 1 ] || { log "guest tools: not asked for (switched off, in Settings or for this migration)"; return; }
   tools=$(tools_dir)
@@ -3248,17 +5467,24 @@ tools_firstboot_windows() {
     log "guest tools: this system already has Sangfor's service sftoolservice (an earlier install of the tools, possibly incomplete); the installer runs anyway"
     fact tools sftoolservice "present before the migration"
   }
+  # Everything of the image except the Linux packages.
+  local -a parts=()
+  for e in "$tools"/*; do
+    case "${e##*/}" in
+      *.deb|*.tar.gz|ModulesUpdate|busybox_*|install.sh|README*|LinuxUpdate.XML) ;;
+      *) parts+=("$e") ;;
+    esac
+  done
+  if ! win_room "$win" "${parts[@]}"; then
+    warn "guest tools: not installed by hcimig: the installer needs $(du -cmL "${parts[@]}" 2>/dev/null | awk 'END{print $1}') MB on this Windows' volume and $(room_words "$win"). Make room on the new VM, then install the platform's tools by hand"
+    fact tools state "not scheduled: no room on the volume"; return
+  fi
   win_fresh_dir "$win" hcimig-vmtools || { warn "guest tools: the folder for the installer could not be made new in the system; the tools are not installed by hcimig"; return; }
   dst=$WIN_DIR
-  # Everything of the image except the Linux packages.
-  for e in "$tools"/*; do
-    n=${e##*/}
-    case "$n" in
-      *.deb|*.tar.gz|ModulesUpdate|busybox_*|install.sh|README*|LinuxUpdate.XML) continue ;;
-    esac
-    cp -rf "$e" "$dst/" 2>/dev/null
-  done
-  [ -f "$dst/VMOptimizationTools.exe" ] || { warn "guest tools: the installer could not be copied into the system"; return; }
+  if ! cp -rf "${parts[@]}" "$dst/" 2>/dev/null || [ ! -f "$dst/VMOptimizationTools.exe" ]; then
+    rm -rf -- "$dst"
+    warn "guest tools: the installer could not be copied into the system; install the platform's tools by hand"; return
+  fi
   if win_lock_tree "$dst"; then fact tools folder_rights "set offline and read back ($WIN_LOCK)"
   else fact tools folder_rights "not set offline"; log "guest tools: the rights of the installer's folder could not be set offline; the first-start script sets them"; fi
   # The installer's mode. Learned on a real Windows Server 2022 on HCI 6.12
@@ -3346,14 +5572,14 @@ tools_cmd_lines() {
     'rem The version decides: the new form on an old Windows only prints its usage screen into the log (lab, Windows 7).' \
     'set VIOSER=%SystemRoot%\Drivers\hcimig-virtio\vioserial\vioser.inf' \
     'set PNPNEW=0' \
-    'ver | find "Version 10." >nul && set PNPNEW=1' \
+    'ver | find " 10." >nul && set PNPNEW=1' \
     'if exist "%VIOSER%" echo %DATE% %TIME% hcimig: adding the serial-port driver first; if Windows does not take it here, the installer below brings its own >> "%LOG%"' \
     'if exist "%VIOSER%" if "%PNPNEW%"=="1" pnputil /add-driver "%VIOSER%" /install >> "%LOG%" 2>&1' \
     'if exist "%VIOSER%" if "%PNPNEW%"=="0" pnputil -i -a "%VIOSER%" >> "%LOG%" 2>&1' \
     'rem Windows Vista / Server 2008: the installer is a 32-bit program there and, run by the system account, puts the disk driver' \
     'rem where the 64-bit Windows does not look for it ("Failed to install FastIO disk driver"). A driver Windows already has passes.' \
     'set WLH=0' \
-    'ver | find "Version 6.0." >nul && set WLH=1' \
+    'ver | find " 6.0." >nul && set WLH=1' \
     'if "%WLH%"=="1" for %%d in (viostor vioscsi netkvm balloon) do if exist "%SystemRoot%\Drivers\hcimig-virtio\%%d\%%d.inf" pnputil -i -a "%SystemRoot%\Drivers\hcimig-virtio\%%d\%%d.inf" >> "%LOG%" 2>&1' \
     'echo %DATE% %TIME% hcimig: VMOptimizationTools.exe /quiet (attempt %TRY%) >> "%LOG%"' \
     'VMOptimizationTools.exe /quiet >> "%LOG%" 2>&1' \
@@ -3509,6 +5735,56 @@ win_usb_pointer() {
   log "USB pointer: this Windows (build $bld) does not finish a shutdown or restart while it drives the USB pointer device that Sangfor HCI attaches whenever the web console of the VM is open (proven on the lab with Server 2003). That device is disabled in this Windows (ConfigFlags bit 1, as \"Disable\" in Device Manager): the web console's pointer works as a PS/2 mouse instead. Undo: Device Manager, \"Enable\" on the device, or usb_pointer_off=0 before the migration. On a board where the platform names the device differently, the first start disables the entries Windows has by then (%SystemRoot%\\Temp\\hcimig-hw.log), from the next start on: until then close the web console before a shutdown or restart"
   fact registry usb_pointer "disabled (build $bld; ConfigFlags $(printf '0x%x' "$new") on USB\\$USBPTR_ID\\$USBPTR_INST)"
 }
+# win_cpu_drivers ROOT HIVE CS REGFILE: the processor's own drivers of a
+# Windows before Vista / Server 2008 (intelppm.sys, processr.sys, AMD's). They
+# set the power states of a processor by its special registers. A virtual
+# processor may refuse that, or is of another make than the old one, and the
+# driver then stops Windows: at the start, soon after the desktop, or at a
+# shutdown (Microsoft about Virtual PC; Red Hat bug 737600, an XP from a
+# laptop on KVM). Without them such a Windows runs as before: a virtual
+# machine has no power states of its own to set.
+#
+# So every driver this Windows names for a processor it knew is switched off
+# (Start=4), and with them the two it takes by itself for a processor it meets
+# for the first time, Intelppm and Processor, also where they are not there
+# yet: in Red Hat's case Intelppm stood at 4, and Windows stopped in
+# processr.sys until there was a key Processor with Start=4 as well. Nothing is
+# deleted. Setting up the new processor may switch one on again, so the script
+# of the first start looks at them too.
+#
+# From Vista on they are left alone: switching them off there broke a Windows
+# 10 (Red Hat bug 1372668). So are they on a new machine that is a real one.
+CPU_CLASS='{50127DC3-0F36-415E-A6CC-4CB3BE910B65}'
+HW_CPU=""
+win_cpu_drivers() {
+  local root=$1 hive=$2 cs=$3 reg=$4 win swh bld key dev inst svc st names="Intelppm Processor" was=""
+  HW_CPU=""
+  grep -qw hypervisor "${CPUINFO:-/proc/cpuinfo}" || return 0
+  win=$(ci "$root" Windows) || win=$(ci "$root" WINNT) || return 0
+  swh=$(ci "$win" System32 config SOFTWARE 2>/dev/null) && bld=$(hivexget "$swh" '\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber 2>/dev/null | tr -dc '0-9')
+  [ -n "${bld:-}" ] && [ "$bld" -lt 6000 ] || return 0
+  key="\\$cs\\Enum\\ACPI"
+  while IFS= read -r dev; do
+    [ -n "$dev" ] || continue
+    while IFS= read -r inst; do
+      [ -n "$inst" ] || continue
+      st=$(hivexget "$hive" "$key\\$dev\\$inst" ClassGUID 2>/dev/null | tr -d '\r')
+      [ "${st^^}" = "$CPU_CLASS" ] || continue
+      svc=$(hivexget "$hive" "$key\\$dev\\$inst" Service 2>/dev/null | tr -d '\r')
+      # A name is a word here: the list and the script take it as one.
+      case "$svc" in ''|*[!A-Za-z0-9_.-]*) continue ;; esac
+      case " ${names,,} " in *" ${svc,,} "*) ;; *) names="$names $svc" ;; esac
+    done < <(printf 'cd %s\nls\n' "$key\\$dev" | hivexsh "$hive" 2>/dev/null | tr -d '\r')
+  done < <(printf 'cd %s\nls\n' "$key" | hivexsh "$hive" 2>/dev/null | tr -d '\r')
+  for svc in $names; do
+    st=$(hivexget "$hive" "\\$cs\\Services\\$svc" Start 2>/dev/null | tr -dc '0-9')
+    was="$was${was:+, }$svc (${st:-not there})"
+    [ "$st" = 4 ] || printf '[HKEY_LOCAL_MACHINE\\SYSTEM\\%s\\Services\\%s]\r\n"Start"=dword:00000004\r\n\r\n' "$cs" "$svc" >> "$reg"
+  done
+  HW_CPU=1; HW_SCHEDULED=1
+  log "processor drivers: switched off in this Windows (build $bld), which a driver made for a real processor can stop with a blue screen on a virtual one. Their Start value before: $was. The first start looks at them once more (%SystemRoot%\\Temp\\hcimig-hw.log). Undo: put the old Start value back under Services"
+  fact registry processor_drivers "off (Start=4), before: $was"
+}
 # hw_cmd_lines: the script for that, Windows line ends.
 hw_cmd_lines() {
   local id find=""
@@ -3525,6 +5801,7 @@ hw_cmd_lines() {
     'rem while the web console of the VM is open (USB\VID_0627&PID_0001): with it a Windows of' \
     'rem this age does not finish a shutdown or restart. ConfigFlags bit 1, what "Disable" in' \
     'rem Device Manager sets. Undo: Device Manager, "Enable" on the device.' \
+    'rem And it keeps the drivers of a real processor switched off (Services, Start 4).' \
     'set HWLOG=%SystemRoot%\Temp\hcimig-hw.log' \
     'echo %DATE% %TIME% hcimig: devices of the new platform >> "%HWLOG%"' \
     'call :all' \
@@ -3536,6 +5813,7 @@ hw_cmd_lines() {
     ':all'
   [ -n "${HW_QUIET:-}" ] && printf '%s\r\n' 'call :scan'
   [ -n "${HW_POINTER:-}" ] && printf '%s\r\n' 'call :pointer'
+  [ -n "${HW_CPU:-}" ] && printf '%s\r\n' 'call :cpu'
   printf '%s\r\n' \
     'goto :eof' \
     ':pointer' \
@@ -3548,6 +5826,22 @@ hw_cmd_lines() {
     'if "%BIT%"=="1" goto :eof' \
     'set /a "NEW=%CF% | 1"' \
     'reg add "%~1" /v ConfigFlags /t REG_DWORD /d %NEW% /f >nul 2>&1 && echo %DATE% %TIME% hcimig: the platform USB pointer device is disabled in Windows from its next start or the next time it is attached, until then close the web console of the VM before a shutdown or restart: "%~1" >> "%HWLOG%"' \
+    'goto :eof' \
+    ':cpu' \
+    'call :cpuoff Intelppm' \
+    'call :cpuoff Processor' \
+    "for /f \"delims=\" %%D in ('reg query \"HKLM\\SYSTEM\\CurrentControlSet\\Enum\\ACPI\" 2^>nul ^| findstr /i /b /c:\"HKEY_\"') do for /f \"delims=\" %%I in ('reg query \"%%D\" 2^>nul ^| findstr /i /b /c:\"HKEY_\"') do if /i not \"%%I\"==\"%%D\" call :cpudev \"%%I\"" \
+    'goto :eof' \
+    ':cpudev' \
+    "reg query \"%~1\" /v ClassGUID 2>nul | findstr /i /c:\"$CPU_CLASS\" >nul || goto :eof" \
+    "for /f \"tokens=3\" %%S in ('reg query \"%~1\" /v Service 2^>nul ^| findstr /i \"Service\"') do call :cpuoff \"%%S\"" \
+    'goto :eof' \
+    ':cpuoff' \
+    'set ST=' \
+    "for /f \"tokens=3\" %%S in ('reg query \"HKLM\\SYSTEM\\CurrentControlSet\\Services\\%~1\" /v Start 2^>nul ^| findstr /i \"Start\"') do set ST=%%S" \
+    'if not defined ST goto :eof' \
+    'if "%ST%"=="0x4" goto :eof' \
+    'reg add "HKLM\SYSTEM\CurrentControlSet\Services\%~1" /v Start /t REG_DWORD /d 4 /f >nul 2>&1 && echo %DATE% %TIME% hcimig: the processor driver %~1 is switched off from the next start of Windows on, it was Start %ST% >> "%HWLOG%"' \
     'goto :eof' \
     ':scan' \
     "for %%B in (PCI ACPI) do for /f \"delims=\" %%D in ('reg query \"HKLM\\SYSTEM\\CurrentControlSet\\Enum\\%%B\" 2^>nul ^| findstr /i$find') do for /f \"delims=\" %%I in ('reg query \"%%D\" 2^>nul ^| findstr /i /b /c:\"HKEY_\"') do if /i not \"%%I\"==\"%%D\" call :quiet \"%%I\"" \
@@ -3703,6 +5997,19 @@ win_disks_online() { # ROOT HIVE CS REGFILE
   log "disks: this Windows brings a disk it meets in a new place online by its new-disk policy, which is \"$(win_policy_name "$old")\" here, and the new VM's $((NDISK-1)) data disk(s) may be in new places. For the first start the policy is \"online\", so that they come up as they were; the first start then puts back what the source had (log %SystemRoot%\\Temp\\hcimig-disks.log). A disk that was held offline on the source may come online with them"
   fact registry new_disk_policy "online for the first start, then back to: $(win_policy_name "$old")"
 }
+
+# win_crash_screen HIVE CS: a Windows that stops at its first start restarts
+# by itself, and after the second time it shows its repair, which has no
+# driver for a VirtIO disk and finds no Windows. The stop code, the one line
+# that says why, is then gone. So the automatic restart is off until the first
+# start has ended well; the first-start script puts back what the source had.
+CRASH_SCHEDULED=""; CRASH_OLD=""
+win_crash_screen() {
+  CRASH_SCHEDULED=""
+  CRASH_OLD=$(hivexget "$1" "\\$2\\Control\\CrashControl" AutoReboot 2>/dev/null | tr -dc '0-9' | cut -c1-9)
+  [ "$CRASH_OLD" = 0 ] || CRASH_SCHEDULED=1
+}
+
 # disks_cmd_lines: the script that puts the policy back, Windows line ends.
 disks_cmd_lines() {
   local old=$DISKS_OLD san=""
@@ -3726,7 +6033,7 @@ disks_cmd_lines() {
     printf '%s\r\n' 'reg delete "%DKKEY%" /v SanPolicy /f >> "%DKLOG%" 2>&1'
   fi
   printf '%s\r\n' \
-    'if errorlevel 1 echo %DATE% %TIME% hcimig: the policy could NOT be put back: it stays online; set it with diskpart, command san >> "%DKLOG%"' \
+    'if errorlevel 1 echo %DATE% %TIME% hcimig: the policy could not be put back: it stays online; set it with diskpart, command san >> "%DKLOG%"' \
     'if not exist "%SystemRoot%\System32\diskpart.exe" goto dkend'
   # The running Windows too, where the value has a name diskpart knows.
   [ -n "$san" ] && printf '%s\r\n' 'echo san policy='"$san"'> "%DKTMP%"'
@@ -3742,7 +6049,8 @@ disks_cmd_lines() {
 # firstboot_windows ROOT CS REGFILE: ONE one-time service for what a
 # migrated Windows does by itself at its first start, placed when any part
 # is asked for: first the fixed network settings (NET_SCHEDULED, see
-# winnet), then the platform's tools (TOOLS_SCHEDULED), or, on a Windows
+# winnet), then the services stopped for the final copy (win_back_services),
+# then the platform's tools (TOOLS_SCHEDULED), or, on a Windows
 # before Vista, the devices without a driver (HW_SCHEDULED, win_quiet_hw);
 # the dead stores of shadow copies (VSS_SCHEDULED, win_dead_stores); the
 # new-disk policy put back (DISKS_SCHEDULED, win_disks_online); and, last of
@@ -3764,7 +6072,7 @@ disks_cmd_lines() {
 # hcimig-report.ps1, sent once at the end). That is what the check after
 # the cutover rests on where no guest tools answer. A manager that cannot
 # be reached is normal: the script ends the same way, a little later. A
-# Windows without PowerShell (before Vista) sends nothing.
+# Windows without PowerShell 2.0 sends with hcimig's own program alone.
 # win_ps_major SOFTWARE-HIVE: the major version of the PowerShell the copied
 # Windows carries, from its own registry (3.0 and newer say so under
 # PowerShell\3, 1.0 and 2.0 under PowerShell\1); nothing when it does not say.
@@ -3777,12 +6085,33 @@ win_ps_major() {
   printf '%s' "${v:0:3}"
 }
 
+# win_back_services HIVE CS: the services hcimig stopped on the source
+# before the final copy (option start_services, the agent's own list: a
+# service before those that depend on it). The first start starts them as
+# soon as the network is set. Left to Windows, one with "Automatic (Delayed
+# Start)", as SQL Server's setup makes it since 2022, came two minutes after
+# the others (the lab: 141 of 432 s without the service), and one that
+# somebody had started by hand did not come at all. How they start is not
+# changed. On a node of a failover cluster the cluster starts its own, which
+# are set to manual.
+win_back_services() {
+  local hive=$1 cs=$2 n out="" clus
+  clus=$(hivexget "$hive" "\\$cs\\Services\\ClusSvc" Start 2>/dev/null)
+  for n in $(opt start_services ''); do
+    case "$n" in *[!A-Za-z0-9_.\$-]*) continue ;; esac
+    case "$clus" in *2) case "$(hivexget "$hive" "\\$cs\\Services\\$n" Start 2>/dev/null)" in *3) continue ;; esac ;; esac
+    out="$out $n"
+  done
+  printf '%s' "${out# }"
+}
+
 FIRSTBOOT_PLACED=""
 firstboot_windows() {
-  local root=$1 cs=$2 reg=$3 win fb up="" psold="" swh bld="" K='HKEY_LOCAL_MACHINE\SYSTEM'
+  local root=$1 cs=$2 reg=$3 win fb up="" psold="" swh bld="" svcs="" n K='HKEY_LOCAL_MACHINE\SYSTEM'
   FIRSTBOOT_PLACED=""
-  [ -n "$TOOLS_SCHEDULED$NET_SCHEDULED${NETKVM_SCHEDULED:-}${HW_SCHEDULED:-}${VSS_SCHEDULED:-}${DISKS_SCHEDULED:-}${OLDTOOLS_SCHEDULED:-}" ] || return 0
   win=$(ci "$root" Windows) || win=$(ci "$root" WINNT) || return 0
+  [ -z "$(opt start_services '')" ] || svcs=$(win_back_services "$(ci "$win" System32 config SYSTEM)" "$cs")
+  [ -n "$TOOLS_SCHEDULED$NET_SCHEDULED${NETKVM_SCHEDULED:-}${HW_SCHEDULED:-}${VSS_SCHEDULED:-}${DISKS_SCHEDULED:-}${CRASH_SCHEDULED:-}${OLDTOOLS_SCHEDULED:-}$svcs" ] || return 0
   # The reporter script needs PowerShell 2.0. Vista has none, Server 2008
   # has 1.0 or none, a Server Core may have none: there hcimig's own program
   # writes the report too (hcimig-report self). Without that program such a
@@ -3791,11 +6120,16 @@ firstboot_windows() {
   swh=$(ci "$win" System32 config SOFTWARE 2>/dev/null) &&
     bld=$(hivexget "$swh" '\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber 2>/dev/null | tr -dc '0-9')
   [ -n "$bld" ] && [ "$bld" -lt 7600 ] && WIN_NT60=1
-  if ! ci "$win" System32 WindowsPowerShell v1.0 powershell.exe >/dev/null 2>&1; then psold=1
-  elif [ -n "$WIN_NT60" ] && { psold=$(win_ps_major "$swh"); [ "${psold:-0}" -lt 2 ]; }; then psold=1
+  if ! ci "$win" System32 WindowsPowerShell v1.0 powershell.exe >/dev/null 2>&1 ||
+     { [ -n "$WIN_NT60" ] && { psold=$(win_ps_major "$swh"); [ "${psold:-0}" -lt 2 ]; }; }; then
+    psold="this Windows has no PowerShell 2.0 or newer, which the reporter needs"
   else psold=""; fi
   if [ -n "$psold" ] && ls "$TOOLS_REPORT_PROGS/windows${WIN_NT60:+60}"-* >/dev/null 2>&1; then psold=""; WIN_OWN_REPORT=1; fi
   win_fresh_dir "$win" hcimig-firstboot && fb=$WIN_DIR || { warn "first start: could not create the folder for the one-time script${DISKS_SCHEDULED:+; the new-disk policy of this Windows stays \"online\" (set it back with diskpart, command san)}"; return 0; }
+  # A Windows before Vista cannot keep the report code from its other users
+  # itself (own_cmd_lines: no icacls): only one where the adaptation can gets it.
+  [ -z "$psold" ] && [ "${bld:-6000}" -lt 6000 ] && ! win_lock_tree "$fb" &&
+    psold="this Windows cannot keep the report code from its other users, and on this file system the adaptation cannot either"
   {
     printf '%s\r\n' \
       '@echo off' \
@@ -3810,30 +6144,36 @@ firstboot_windows() {
       printf '%s\r\n' 'set LOG=%SystemRoot%\Temp\hcimig-hw.log'
     elif [ -n "${VSS_SCHEDULED:-}" ]; then
       printf '%s\r\n' 'set LOG=%SystemRoot%\Temp\hcimig-vss.log'
-    elif [ -n "${DISKS_SCHEDULED:-}" ] || [ -z "${OLDTOOLS_SCHEDULED:-}" ]; then
+    elif [ -n "${DISKS_SCHEDULED:-}" ]; then
       printf '%s\r\n' 'set LOG=%SystemRoot%\Temp\hcimig-disks.log'
+    elif [ -n "$svcs" ]; then
+      printf '%s\r\n' 'set LOG=%SystemRoot%\Temp\hcimig-services.log'
     else
       printf '%s\r\n' 'set LOG=%SystemRoot%\Temp\hcimig-oldtools.log'
     fi
     printf '%s\r\n' 'set FB=%SystemRoot%\Temp\hcimig-firstboot'
     # The folder's owner and rights, before anything in it is called.
     if [ "$TOOLS_SCHEDULED" = windows ]; then own_cmd_lines tools; else own_cmd_lines; fi
-    # A start of Windows that comes while the old-tools part runs: the
-    # parts before it are done (oldtools_cmd_lines).
-    [ -n "${OLDTOOLS_SCHEDULED:-}" ] && printf '%s\r\n' 'if exist "%FB%\hcimig-parts-done.flag" goto remove'
     # up: no tools install, and the manager gave a report code.
     if [ "$TOOLS_SCHEDULED" != windows ] && [ -n "$(opt tools_report_token '')" ] && [ -n "$(opt tools_report_url '')" ] && [ -z "$psold" ]; then up=1; fi
     if [ "$TOOLS_SCHEDULED" = windows ] || [ -n "$up" ]; then
       # The report code: readable by SYSTEM and Administrators only (by
       # their SIDs, the same in every language of Windows). Where that
-      # cannot be set, the code is removed and nothing is reported.
+      # cannot be set, the code is removed and nothing is reported. Before
+      # Vista (OWN=none) it has these rights from the adaptation, or goes.
       printf '%s\r\n' \
         'set REP=rem' \
-        'if exist "%FB%\report.conf" icacls "%FB%\report.conf" /reset >nul 2>&1 || del /f /q "%FB%\report.conf" >nul 2>&1' \
-        'if exist "%FB%\report.conf" icacls "%FB%\report.conf" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F >nul 2>&1 || del /f /q "%FB%\report.conf" >nul 2>&1' \
+        'if "%OWN%"=="none" if not "%OFF%"=="ok" if exist "%FB%\report.conf" del /f /q "%FB%\report.conf" >nul 2>&1' \
+        'if not "%OWN%"=="none" if exist "%FB%\report.conf" icacls "%FB%\report.conf" /reset >nul 2>&1 || del /f /q "%FB%\report.conf" >nul 2>&1' \
+        'if not "%OWN%"=="none" if exist "%FB%\report.conf" icacls "%FB%\report.conf" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F >nul 2>&1 || del /f /q "%FB%\report.conf" >nul 2>&1' \
         "$(if [ -n "$WIN_OWN_REPORT" ]; then echo 'if not "%OWN%"=="failed" if exist "%FB%\report.conf" if exist "%FB%\hcimig-report.exe" set REP="%FB%\hcimig-report.exe" self'
            else echo 'if not "%OWN%"=="failed" if exist "%FB%\report.conf" if exist "%FB%\hcimig-report.ps1" set REP=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%FB%\hcimig-report.ps1"'; fi)"
+      # A start of Windows while the last report is still tried (:late).
+      printf '%s\r\n' 'if exist "%FB%\hcimig-late.flag" goto late'
     fi
+    # A start of Windows that comes while the old-tools part runs: the
+    # parts before it are done (oldtools_cmd_lines).
+    [ -n "${OLDTOOLS_SCHEDULED:-}" ] && printf '%s\r\n' 'if exist "%FB%\hcimig-parts-done.flag" goto remove'
     if [ -n "${NETKVM_SCHEDULED:-}" ]; then
       # The VirtIO network driver first (win_virtio_net): the new VM's
       # cards are VirtIO cards, and the network settings below wait for a
@@ -3844,7 +6184,7 @@ firstboot_windows() {
         'set NETKVM=%SystemRoot%\Drivers\hcimig-virtio\netkvm\netkvm.inf' \
         'set NKLOG=%SystemRoot%\Temp\hcimig-net.log' \
         'set NKNEW=0' \
-        'ver | find "Version 10." >nul && set NKNEW=1' \
+        'ver | find " 10." >nul && set NKNEW=1' \
         'if exist "%NETKVM%" echo %DATE% %TIME% hcimig: network: installing the VirtIO network driver (netkvm) for the new network cards >> "%NKLOG%"' \
         'if exist "%NETKVM%" if "%NKNEW%"=="1" pnputil /add-driver "%NETKVM%" /install >> "%NKLOG%" 2>&1' \
         'if exist "%NETKVM%" if "%NKNEW%"=="0" pnputil -i -a "%NETKVM%" >> "%NKLOG%" 2>&1' \
@@ -3860,6 +6200,14 @@ firstboot_windows() {
         'if defined NBAD if not "%NBAD%"=="0" if exist "%FB%\hcimig-net.cmd" copy /y "%FB%\hcimig-net.cmd" "%FB%\hcimig-net-again.cmd" >nul'
       printf '%s\r\n' \
         'if exist "%FB%\hcimig-net.cmd" del /f /q "%FB%\hcimig-net.cmd"'
+    fi
+    if [ -n "$svcs" ]; then
+      # "sc start" does not wait for the service. One that Windows has
+      # started already is said so (1056), nothing more.
+      printf '%s\r\n' "echo %DATE% %TIME% hcimig: starting the services that were stopped on the old machine before the final copy: $svcs >> \"%SystemRoot%\\Temp\\hcimig-services.log\""
+      for n in $svcs; do
+        printf '%s\r\n' "sc start \"$n\" >> \"%SystemRoot%\\Temp\\hcimig-services.log\" 2>&1"
+      done
     fi
     if [ -n "${VSS_SCHEDULED:-}" ]; then
       printf '%s\r\n' \
@@ -3888,8 +6236,22 @@ firstboot_windows() {
         "$([ -n "$WIN_OWN_REPORT" ] || printf '%s ' 'if exist "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"')"'%REP% up 0 na na na <nul >> "%LOG%" 2>&1'
     fi
     printf '%s\r\n' ':remove'
+    # This Windows has come up: a stop restarts it again (win_crash_screen).
+    [ -n "${CRASH_SCHEDULED:-}" ] && printf '%s\r\n' \
+      "$(if [ -n "$CRASH_OLD" ]; then echo 'reg add "HKLM\SYSTEM\CurrentControlSet\Control\CrashControl" /v AutoReboot /t REG_DWORD /d '"$CRASH_OLD"' /f >> "%LOG%" 2>&1'
+         else echo 'reg delete "HKLM\SYSTEM\CurrentControlSet\Control\CrashControl" /v AutoReboot /f >> "%LOG%" 2>&1'; fi)" \
+      'if errorlevel 1 echo %DATE% %TIME% hcimig: first start: the automatic restart after a stop of Windows could not be put back: set it in System Properties, Startup and Recovery >> "%LOG%"'
     # The old platform's tools, last of all (oldtools).
     [ -n "${OLDTOOLS_SCHEDULED:-}" ] && oldtools_cmd_lines
+    if [ "$TOOLS_SCHEDULED" = windows ] || [ -n "$up" ]; then
+      # A last report that reached nobody (the new VM may have been started
+      # without its network) is said again, for a day at most. Never from a
+      # folder that others may write to.
+      printf '%s\r\n' \
+        ':late' \
+        'if not "%OWN%"=="failed" if exist "%FB%\later-*" if exist "%FB%\hcimig-report.exe" echo late > "%FB%\hcimig-late.flag"' \
+        'if not "%OWN%"=="failed" if exist "%FB%\hcimig-late.flag" if exist "%FB%\report.conf" "%FB%\hcimig-report.exe" later "%FB%" %REP% <nul >> "%LOG%" 2>&1'
+    fi
     printf '%s\r\n' \
       'cd /d "%SystemRoot%\Temp"' \
       'sc config hcimig-vmtools start= disabled >> "%LOG%" 2>&1' \
@@ -3905,7 +6267,7 @@ firstboot_windows() {
     printf 'disabled=%s\r\n' "${OLDTOOLS_DISABLED:-}" > "$fb/hcimig-oldtools.conf"
   fi
   if [ "$TOOLS_SCHEDULED" = windows ]; then
-    if [ -n "$psold" ]; then log "guest tools: the install does not report to the manager (this Windows has no PowerShell 2.0 or newer, which the reporter needs); the result is in %SystemRoot%\\Temp\\hcimig-vmtools.log"
+    if [ -n "$psold" ]; then log "guest tools: the install does not report to the manager ($psold); the result is in %SystemRoot%\\Temp\\hcimig-vmtools.log"
     else tools_report_place "$fb" windows; fi
   fi
   [ -n "$up" ] && tools_report_place "$fb" windows "first start: the new system"
@@ -3916,6 +6278,9 @@ firstboot_windows() {
     local run; run=$(mktemp)
     sed 's/^set OFF=no\r*$/set OFF=ok\r/' "$fb/hcimig-run.cmd" > "$run" && cat "$run" > "$fb/hcimig-run.cmd"
     rm -f "$run"
+  elif [ "$(findmnt -n -o FSTYPE -T "$fb" 2>/dev/null | tail -n 1)" = vfat ]; then
+    fact registry folder_rights "none: FAT32"
+    log "first start: this Windows stands on FAT32, which has no rights: its users can change every file of it, the first-start script too"
   else
     fact registry folder_rights "not set offline"
     log "first start: the rights of the script's folder could not be set offline; the script sets them itself, before it runs anything else"
@@ -3928,7 +6293,14 @@ firstboot_windows() {
   regchain "$K" "$cs" Services hcimig-vmtools >> "$reg"
   printf '[%s\\%s\\Services\\hcimig-vmtools]\r\n"Type"=dword:00000010\r\n"Start"=dword:00000002\r\n"ErrorControl"=dword:00000000\r\n"ObjectName"="LocalSystem"\r\n"DisplayName"="hcimig: first start after the migration (network settings, platform guest tools), once"\r\n"ImagePath"=hex(2):%s,00,00\r\n\r\n' \
     "$K" "$cs" "$(utf16hex '%SystemRoot%\System32\cmd.exe /c start "hcimig" /min %SystemRoot%\System32\cmd.exe /c %SystemRoot%\Temp\hcimig-firstboot\hcimig-run.cmd')" >> "$reg"
+  if [ -n "${CRASH_SCHEDULED:-}" ]; then
+    regchain "$K" "$cs" Control CrashControl >> "$reg"
+    printf '[%s\\%s\\Control\\CrashControl]\r\n"AutoReboot"=dword:00000000\r\n\r\n' "$K" "$cs" >> "$reg"
+    log "first start: should this Windows stop with an error, the stop code stays on the console (no automatic restart); when the first start has ended well that is set back"
+    fact registry crash_screen "stays at the first start, then back to: ${CRASH_OLD:-no value}"
+  fi
   FIRSTBOOT_PLACED=1
+  [ -z "$svcs" ] || log "Windows: the first start starts the services that hcimig stopped before the final copy, as soon as the network is set: $svcs"
 }
 # END guesttools ---------------------------------------------------------------
 
@@ -4013,7 +6385,7 @@ ot_flush() {
     ot_say "$st" "$p" "$v" "$why"
   done
   if [ "${1:-}" = failed ] && [ -n "$OLDTOOLS_DISABLED" ]; then
-    log "old platform tools: the registry could not be changed, so the services named above are NOT disabled: they keep their automatic start ($OLDTOOLS_DISABLED)"
+    log "old platform tools: the registry could not be changed, so the services named above are not disabled: they keep their automatic start ($OLDTOOLS_DISABLED)"
   fi
   OT_QUEUE=()
 }
@@ -4258,7 +6630,7 @@ linux_old_tools() {
       grep -qE '^[[:space:]]*baseurl[[:space:]]*=[[:space:]]*https?://([^/]+\.)?vmware\.com/' "$f" || continue
       grep -E '^[[:space:]]*baseurl[[:space:]]*=' "$f" | grep -qvE 'https?://([^/]+\.)?vmware\.com/' && continue
       grep -qE '^[[:space:]]*enabled[[:space:]]*=[[:space:]]*1' "$f" || continue
-      edit_inplace "$f" -E 's/^([[:space:]]*enabled[[:space:]]*=[[:space:]]*)1/\10/'
+      edit_inplace "$f" -E 's/^([[:space:]]*enabled[[:space:]]*=[[:space:]]*)1/\10/' || continue
       log "old platform tools: package source ${f#"$root"} (vmware.com) switched off (enabled=0)"
       fact oldtools repo "${f#"$root"} switched off"
     done
@@ -4276,10 +6648,49 @@ linux_old_tools() {
 # regular expression (case ignored) ~ name in the record ~ what is done.
 OT_WIN_TABLE='^VMware Tools$~VMware Tools~uninstall
 ^Nutanix Guest Tools$~Nutanix Guest Tools~manual-nutanix
-^(Citrix (XenServer|VM|Hypervisor) |XenServer |XCP-ng ).*Tools~Xen guest tools (Citrix, XenServer, XCP-ng)~manual
+^(Citrix (XenServer|VM|Hypervisor) |XenServer |XCP-ng ).*(Tools|Management Agent|Guest Agent)~Xen guest tools (Citrix, XenServer, XCP-ng)~manual
+^AWS PV Drivers~AWS PV Drivers (Amazon EC2)~manual
 ^Oracle (VM )?VirtualBox Guest Additions~VirtualBox Guest Additions~manual
 ^(Parallels|Virtuozzo) Tools~Parallels Tools~manual'
-OT_VMW_SERVICES='VMTools VGAuthService vm3dservice GISvc VMwareCAFCommAmqpListener VMwareCAFManagementAgentHost'
+# The last two are of Tools up to 5.x (the time of XP, Server 2003 and 2008).
+OT_VMW_SERVICES=(VMTools VGAuthService vm3dservice GISvc VMwareCAFCommAmqpListener VMwareCAFManagementAgentHost VMUpgradeHelper "VMware Physical Disk Helper Service")
+
+# ot_signin WINDIR SOFTWAREHIVE: a library of VMware Tools in the sign-in
+# process of a Windows before Vista / Server 2008. Such a Windows loads
+# libraries that programs name under Winlogon\Notify into winlogon (Vista took
+# this away). VMware's, VMUpgradeAtShutdownWXP.dll, asks the VMware host at
+# each shutdown with an instruction only VMware answers: elsewhere winlogon
+# ends, and Windows stops with c000021a. Reported from KVM (Red Hat bug
+# 890497), Hyper-V and Proxmox; the services have no part in it. So its entry
+# goes from that list to a key beside it, with all it holds. The file stays:
+# VMware's uninstaller needs it.
+ot_signin() {
+  local win=$1 sw=$2 key='\Microsoft\Windows NT\CurrentVersion\Winlogon' K='HKEY_LOCAL_MACHINE\SOFTWARE' sub dll f reg out=""
+  reg=$(mktemp); printf 'Windows Registry Editor Version 5.00\r\n\r\n[%s%s\\hcimig-Notify]\r\n\r\n' "$K" "$key" > "$reg"
+  while IFS= read -r sub; do
+    case "$sub" in ''|*[!A-Za-z0-9_.\ -]*) continue ;; esac
+    dll=$(hivexget "$sw" "$key\\Notify\\$sub" DllName 2>/dev/null | tr -d '\r' | head -1)
+    dll=${dll##*[\\/]}
+    # VMware's by its name, or by what the file says of its maker.
+    case "${dll,,}" in
+      '') continue ;;
+      vmupgradeatshutdown*) ;;
+      *) f=$(ci "$win" System32 "$dll" 2>/dev/null) && [ -f "$f" ] && tr -d '\000' < "$f" 2>/dev/null | grep -qaF 'CompanyNameVMware' || continue ;;
+    esac
+    hivexregedit --export --prefix "$K" "$sw" "$key\\Notify\\$sub" 2>/dev/null | tr -d '\r' | grep '^[[@"]' | sed 's/^\(\[.*\\Winlogon\\\)Notify\\/\n\1hcimig-Notify\\/; s/$/\r/' >> "$reg"
+    printf '\r\n[-%s%s\\Notify\\%s]\r\n\r\n' "$K" "$key" "$sub" >> "$reg"
+    out="$out${out:+, }$sub ($(ot_line "$dll" 80))"
+  done < <(printf 'cd %s\nls\n' "$key\\Notify" | hivexsh "$sw" 2>/dev/null | tr -d '\r')
+  if [ -n "$out" ]; then
+    if hive_merge "$sw" SOFTWARE "$reg"; then
+      log "old platform tools: a library of VMware Tools is taken out of the sign-in process of this Windows, which it would stop with a blue screen at each shutdown off VMware: $out. Its entry was moved, with its values, from Winlogon\\Notify to Winlogon\\hcimig-Notify (SOFTWARE); the file stays, VMware's uninstaller needs it"
+      fact oldtools signin "taken out: $out"
+    else
+      warn "Windows: a library of VMware Tools in the sign-in process could not be taken out ($HIVE_WHY): $out. This Windows may stop with a blue screen at each shutdown. On the new VM, rename that file in System32 and restart"
+    fi
+  fi
+  rm -f "$reg"
+}
 
 # win_old_tools ROOT SYSTEMHIVE CS REGFILE: see the head of this block.
 # Sets OLDTOOLS_SCHEDULED (firstboot_windows then places the script) and
@@ -4292,6 +6703,7 @@ win_old_tools() {
   sw=$(ci "$win" System32 config SOFTWARE 2>/dev/null) || { log "old platform tools: the SOFTWARE hive was not found; nothing looked for"; return 0; }
   [ "$(opt remove_old_tools 1)" = 1 ] || off=1
   bld=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber 2>/dev/null | tr -dc '0-9')
+  [ -z "$off" ] && [ -n "$bld" ] && [ "$bld" -lt 6000 ] && ot_signin "$win" "$sw"
   inst=$( for k in '\Microsoft\Windows\CurrentVersion\Uninstall' '\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall'; do
             hivexregedit --export --unsafe-printable-strings --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$sw" "$k" 2>/dev/null
           done | tr -d '\r' | awk '
@@ -4316,17 +6728,17 @@ win_old_tools() {
       manual-nutanix) ot_queue manual "$prod" "$ver" "hcimig does not uninstall it: uninstall Nutanix Guest Tools at the new VM's console, and KEEP \"Nutanix VirtIO\" and \"Nutanix VM Mobility\" (Nutanix: a Windows no longer starts without their drivers)" ;;
       uninstall)
         # Its auto-start user-mode services: disabled. Never a driver.
-        for svc in $OT_VMW_SERVICES; do
+        for svc in "${OT_VMW_SERVICES[@]}"; do
           st=$(hivexget "$hive" "\\$cs\\Services\\$svc" Start 2>/dev/null | tr -dc '0-9')
           ty=$(hivexget "$hive" "\\$cs\\Services\\$svc" Type 2>/dev/null | tr -dc '0-9')
           [ "$st" = 2 ] || continue
           case "$ty" in 16|32|272|288) ;; *) continue ;; esac
           printf '[HKEY_LOCAL_MACHINE\\SYSTEM\\%s\\Services\\%s]\r\n"Start"=dword:00000004\r\n\r\n' "$cs" "$svc" >> "$reg"
-          OLDTOOLS_DISABLED="$OLDTOOLS_DISABLED${OLDTOOLS_DISABLED:+ }$svc"
+          OLDTOOLS_DISABLED="$OLDTOOLS_DISABLED${OLDTOOLS_DISABLED:+, }$svc"
         done
         [ -n "$OLDTOOLS_DISABLED" ] && { log "old platform tools: $prod: services set to disabled (they were automatic): $OLDTOOLS_DISABLED"; fact oldtools disabled "$OLDTOOLS_DISABLED"; }
         if [ -n "$bld" ] && [ "$bld" -lt 6000 ]; then
-          ot_queue manual "$prod" "$ver" "Windows older than Vista / Server 2008 (build $bld): hcimig uninstalls nothing there${OLDTOOLS_DISABLED:+; its services are set to disabled}: uninstall it at the new VM's console"
+          ot_queue manual "$prod" "$ver" "Windows older than Vista / Server 2008 (build $bld): hcimig uninstalls nothing there${OLDTOOLS_DISABLED:+; its services are set to disabled}: uninstall it at the new VM's console. Where VMware's uninstaller refuses to run off VMware, it can stay: nothing of it runs"
         elif ! ci "$win" System32 WindowsPowerShell v1.0 powershell.exe >/dev/null 2>&1; then
           ot_queue manual "$prod" "$ver" "this Windows has no PowerShell, which the uninstall at the first start needs${OLDTOOLS_DISABLED:+; its services are set to disabled}: uninstall it at the new VM's console"
         elif [ -n "$bld" ] && [ "$bld" -lt 7600 ] && { psv=$(win_ps_major "$sw"); [ "${psv:-0}" -lt 2 ]; }; then
@@ -4379,7 +6791,7 @@ $ps = Join-Path $root 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $t0 = [DateTime]::UtcNow
 $script:ver = ''
 $guid = '^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$'
-$known = @('VMTools', 'VGAuthService', 'vm3dservice', 'GISvc', 'VMwareCAFCommAmqpListener', 'VMwareCAFManagementAgentHost')
+$known = @('VMTools', 'VGAuthService', 'vm3dservice', 'GISvc', 'VMwareCAFCommAmqpListener', 'VMwareCAFManagementAgentHost', 'VMUpgradeHelper', 'VMware Physical Disk Helper Service')
 function Say([string]$t) { [Console]::Out.WriteLine((Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + ' hcimig: old tools: ' + $t); [Console]::Out.Flush() }
 # One report to the manager through the reporter of the first-start script
 # (when the manager gave this migration a report code). EVENT, the
@@ -4407,8 +6819,9 @@ function Find-Product {
 # start back: for a system that keeps its VMware Tools.
 function Restore-Services {
   $names = @()
-  try { foreach ($l in @(Get-Content (Join-Path $fb 'hcimig-oldtools.conf'))) { if ($l -match '^disabled=(.*)$') { $names = $Matches[1].Split(' ') } } } catch {}
+  try { foreach ($l in @(Get-Content (Join-Path $fb 'hcimig-oldtools.conf'))) { if ($l -match '^disabled=(.*)$') { $names = $Matches[1].Split(',') } } } catch {}
   foreach ($n in $names) {
+    $n = $n.Trim()
     if ($known -contains $n) { & sc.exe config $n start= auto | Out-Null; Say ('service ' + $n + ' has its automatic start back') }
   }
 }
@@ -4644,7 +7057,7 @@ if ($still -eq $null) {
   if (@(0, 3010, 1641, 1605) -notcontains $rc) { Say ('msiexec ended with status ' + $rc + ', but VMware Tools is no longer installed') }
   $stage = $method
   if ($rc -eq 3010 -or $rc -eq 1641) { $stage += ',restart' }
-  if ($lost.Count -gt 0) { $stage += ',net-changed'; Say ('LOOK AT THE NETWORK of this system: after the uninstall these addresses are no longer on their cards: ' + [string]::Join(' ', $lost)) }
+  if ($lost.Count -gt 0) { $stage += ',net-changed'; Say ('check the network of this system: after the uninstall these addresses are no longer on their cards: ' + [string]::Join(' ', $lost)) }
   # What stays, for the record, and whether a driver of it is running now.
   # An entry that names no file any more is an empty key: not a driver.
   $stay = @()
@@ -4672,6 +7085,51 @@ Say ('RESULT failed: VMware Tools ' + $script:ver + ' is still installed (msiexe
 Tell 'old-failed' ([string]$rc) ($method + ',msi')
 exit 0
 PS1
+}
+# win_xen_out HIVE CS REGFILE: a Windows with the drivers of XenServer or
+# XCP-ng. They put xenfilt (older ones scsifilt) in front of every device of
+# the classes System and IDE controllers, and xen.sys, which it needs, does not
+# start on a processor that does not say Xen. Windows then starts no device of
+# these classes, the disk's controller among them: stop 0x7B, with the right
+# disk driver in place. So on the new VM these names are taken out of the two
+# lists and the Xen services are disabled: the same classes, names and
+# services as XCP-ng's own repair of such a Windows (XenBootFix). Drivers and
+# programs stay; what was there goes into the record.
+XEN_FILTERS=" xenfilt scsifilt "
+XEN_SERVICES="xenagent xenbus xenbus_monitor xencons xencons_monitor xendisk xenfilt xenhid xeniface XenInstall xennet XenSvc xenvbd xenvif xenvkbd"
+XEN_OUT=""
+win_xen_out() {
+  local hive=$1 cs=$2 reg=$3 class label v key f st svc was="" off="" K='HKEY_LOCAL_MACHINE\SYSTEM'
+  local -a old=() left=()
+  XEN_OUT=""
+  grep -qi xen /sys/hypervisor/type 2>/dev/null && return 0   # the new machine is a Xen one itself
+  while read -r class label; do
+    key="\\$cs\\Control\\Class\\$class"
+    for v in UpperFilters LowerFilters; do
+      mapfile -t old < <(hivexget "$hive" "$key" "$v" 2>/dev/null | tr -d '\r' | grep .)
+      left=()
+      for f in "${old[@]}"; do case "$XEN_FILTERS" in *" ${f,,} "*) ;; *) left+=("$f") ;; esac; done
+      [ "${#left[@]}" = "${#old[@]}" ] && continue
+      was="$was${was:+; }$v of the class $label: ${old[*]}"
+      printf '[%s%s]\r\n"%s"=' "$K" "$key" "$v" >> "$reg"
+      if [ "${#left[@]}" = 0 ]; then printf -- '-\r\n\r\n' >> "$reg"
+      else printf 'hex(7):' >> "$reg"; for f in "${left[@]}"; do printf '%s,00,00,' "$(utf16hex "$f")"; done >> "$reg"; printf '00,00\r\n\r\n' >> "$reg"; fi
+    done
+  done <<'CLASSES'
+{4D36E96A-E325-11CE-BFC1-08002BE10318} hdc
+{4D36E97D-E325-11CE-BFC1-08002BE10318} System
+CLASSES
+  [ -n "$was" ] || return 0
+  for svc in $XEN_SERVICES; do
+    st=$(hivexget "$hive" "\\$cs\\Services\\$svc" Start 2>/dev/null | tr -dc '0-9')
+    [ -n "$st" ] && [ "$st" != 4 ] || continue
+    printf '[%s\\%s\\Services\\%s]\r\n"Start"=dword:00000004\r\n\r\n' "$K" "$cs" "$svc" >> "$reg"
+    off="$off${off:+, }$svc ($st)"
+  done
+  XEN_OUT=1
+  log "Windows: the drivers of XenServer / XCP-ng in this system stand in front of its disk controllers and do not start outside Xen: Windows would stop with 0x7B. On the new VM they are taken out of these lists (what was there: $was)${off:+ and these services are disabled (their old Start value): $off}. Uninstall the Xen tools when the new VM runs well"
+  fact registry xen_filters "taken out: $was"
+  [ -z "$off" ] || fact registry xen_services "disabled, with the old Start value: $off"
 }
 # END oldtools -----------------------------------------------------------------
 
@@ -4739,17 +7197,22 @@ ca_linux() {
 #   1. the source's own agent saw the addresses per card (a Windows agent
 #      inside the running source): a card is found by its address, and the
 #      source's card N is the new VM's card N (as for Linux, nics block);
-#   2. otherwise only when the new VM has exactly one card and the registry
+#   2. otherwise when the new VM has exactly one card and the registry
 #      holds exactly one fixed configuration (the same settings on several
 #      interfaces, an old adapter and its successor, count as one);
-#   3. otherwise nothing is applied and the record names every fixed
+#   3. otherwise, for a machine read from the boot image, by the place of
+#      each card on its PCI bus, when that is clear for all (wn_places);
+#   4. otherwise nothing is applied and the record names every fixed
 #      configuration, for the engineer to type.
-# Besides IPv4 the same script gives back, each checked afterwards (from
-# Vista / Server 2008 on; see wn_read and wn_more_cmd): IPv6 DNS servers,
+# Besides IPv4 the same script gives back, each checked afterwards (see
+# wn_read and wn_more_cmd): IPv6 DNS servers (from Vista / Server 2008 on),
 # WINS servers, the connection's DNS suffix, NetBIOS over TCP/IP on or off,
 # and DNS registration set by hand. Not given back, only named: a fixed
 # IPv6 address (found, not read whole: wn_ip6_static), a VLAN id set in the
 # card's driver, adapters that are not a card (teams, virtual switches).
+# Before Vista netsh has other words for all of it: "interface ip" for
+# "interface ipv4", addr= for address=, dns and wins for dnsservers and
+# winsservers, show address for show addresses (WN_OLD).
 #
 # Option restore_ip=0 switches this off. NET_SCHEDULED is set when the
 # script is placed; NET_RESULT is the text of the record's RESULT line.
@@ -4893,12 +7356,14 @@ wn_old() {
 #   WN_IFM   the interface metric when one is set by hand, else empty
 #   WN_NOTE  what is set there but is not given back ("; " separated):
 #            a fixed IPv6 address, a VLAN id of the card's driver, a virtual
-#            adapter, and on Windows before Vista the settings of WN_GIVE
+#            adapter, and on Windows before Vista IPv6 DNS servers
 #   WN_GIVE  the settings besides IPv4 that the first start gives back
 #            (in words): WN_WINS WINS servers, WN_SUFFIX the connection's
 #            DNS suffix, WN_DNS6 IPv6 DNS servers, WN_NBT NetBIOS over
-#            TCP/IP (1 on, 2 off), WN_DREG DNS registration (off|suffix)
-#   WN_VIRT  1: the adapter is not a card (team, virtual switch, VPN)
+#            TCP/IP (1 on, 2 off), WN_DREG DNS registration (off|suffix);
+#            before Vista also WN_IFM, for which its netsh has no word
+#   WN_VIRT  the adapter's id when it is not a card (team, virtual switch,
+#            VPN), else empty
 #   WN_SIG   the settings in one string, to see two that are the same
 wn_read() {
   local hive=$1 cs=$2 key g ips masks i ip m p addr gw gwm ifm dns name pnp note give v d cls sub
@@ -4938,9 +7403,7 @@ wn_read() {
     pnp=$(wn_raw "$hive" "\\$cs\\Control\\Network\\$WIN_NETCLASS\\$g\\Connection" PnPInstanceId | head -1 | tr a-z A-Z)
     note=""; give=""
     WN_WINS[$WN_N]=""; WN_SUFFIX[$WN_N]=""; WN_DNS6[$WN_N]=""; WN_NBT[$WN_N]=""; WN_DREG[$WN_N]=""
-    # Given back at the first start (wn_more_cmd) from Vista / Server 2008
-    # on; on an older Windows named for a person, as before (its netsh has
-    # no "interface ipv4" / "ipv6 ... dnsservers").
+    # Given back at the first start (wn_more_cmd).
     v=$(wn_vals "$hive" "\\$cs\\Services\\NetBT\\Parameters\\Interfaces\\Tcpip_$g" NameServerList | tr '\n' ' '); v=${v% }
     [ -n "$v" ] && { WN_WINS[$WN_N]=$v; give="$give; WINS servers $v"; }
     v=$(wn_raw "$hive" "$key\\$g" Domain | head -1 | tr -cd 'A-Za-z0-9.-' | cut -c1-200)
@@ -4950,7 +7413,8 @@ wn_read() {
       d=$(wn_ip6 "$d") || { log "network: \"$d\" in the IPv6 DNS servers of interface $g is not an IPv6 address; left out"; continue; }
       v="$v $d"
     done; v=${v# }
-    [ -n "$v" ] && { WN_DNS6[$WN_N]=$v; give="$give; IPv6 DNS servers $v"; }
+    if [ -n "$v" ] && [ "${WN_OLD:-0}" = 1 ]; then note="$note; IPv6 DNS servers $v (type them by hand: Windows older than Vista / Server 2008)"
+    elif [ -n "$v" ]; then WN_DNS6[$WN_N]=$v; give="$give; IPv6 DNS servers $v"; fi
     # NetBIOS over TCP/IP: 1 on, 2 off (0, the default: as DHCP says, on for fixed settings).
     v=$(wn_raw "$hive" "\\$cs\\Services\\NetBT\\Parameters\\Interfaces\\Tcpip_$g" NetbiosOptions | head -1 | tr -cd '0-9')
     case "$v" in 1) WN_NBT[$WN_N]=1; give="$give; NetBIOS over TCP/IP on" ;; 2) WN_NBT[$WN_N]=2; give="$give; NetBIOS over TCP/IP off" ;; esac
@@ -4960,10 +7424,7 @@ wn_read() {
     [ -z "${WN_DREG[$WN_N]}" ] && [ "$(wn_raw "$hive" "$key\\$g" RegisterAdapterName | head -1)" = 1 ] && { WN_DREG[$WN_N]=suffix; give="$give; registered in DNS also under the connection's suffix"; }
     v=${WN_IP6[$(printf '%s' "$g" | tr a-z A-Z)]:-}
     [ -n "$v" ] && note="$note; fixed IPv6 address(es) $v: not given back (the prefix length and an IPv6 gateway are not read): type them on the new card (netsh interface ipv6 add address)"
-    if [ "${WN_OLD:-0}" = 1 ] && [ -n "$give" ]; then
-      note="$note; type these by hand, Windows older than Vista / Server 2008:${give#;}"
-      give=""; WN_WINS[$WN_N]=""; WN_SUFFIX[$WN_N]=""; WN_DNS6[$WN_N]=""; WN_NBT[$WN_N]=""; WN_DREG[$WN_N]=""
-    fi
+    [ "${WN_OLD:-0}" = 1 ] && [ -n "$ifm" ] && give="$give; interface metric $ifm"
     WN_GIVE[$WN_N]=${give#; }
     # A VLAN id is a setting of the card's driver (its class key).
     if [ "${#CLASSOF[@]}" = 0 ]; then
@@ -4977,15 +7438,59 @@ wn_read() {
     if [ -n "$sub" ]; then
       v=$(wn_raw "$hive" "$cls\\$sub" VlanID | head -1 | tr -cd '0-9'); [ -n "$v" ] && [ "$v" != 0 ] && note="$note; VLAN id $v was set in the old card's driver and the new card does not carry it: put the new VM's card on a network with VLAN $v on the platform (HCI: the virtual network or port the card is connected to), or set VLAN id $v in the new card's driver if its port passes tagged traffic"
     fi
-    WN_VIRT[$WN_N]=0
+    WN_VIRT[$WN_N]=""
     case "$pnp" in
-      ""|PCI\\*|VMBUS\\*) ;;
-      *) WN_VIRT[$WN_N]=1; note="$note; not a network card but a virtual adapter (${pnp%%\\*}: a team, a virtual switch or a VPN)" ;;
+      ""|PCI\\*|VMBUS\\*|XENVIF\\*|XENBUS\\*) ;;
+      *) WN_VIRT[$WN_N]=$pnp ;;
     esac
     WN_GUID[$WN_N]=$g; WN_NAME[$WN_N]=${name:-$g}; WN_ADDR[$WN_N]=$addr; WN_GW[$WN_N]=$gw; WN_DNS[$WN_N]=$dns
     WN_GWM[$WN_N]=$gwm; WN_IFM[$WN_N]=$ifm
     WN_NOTE[$WN_N]=${note#; }; WN_SIG[$WN_N]="$addr|$gw|$dns"
     WN_N=$((WN_N+1))
+  done
+}
+
+# wn_place HIVE CS K: where the card of interface K sat and what it is, as
+# the boot image writes it ("0000:02:05.0 8086:100f"); nothing when Windows
+# does not say it. The place is in LocationInformation of the device: from
+# Vista on it ends in "(bus,device,function)", before that it is a sentence in
+# the language of the system with these three numbers and no other.
+wn_place() {
+  local pnp loc
+  pnp=$(wn_raw "$1" "\\$2\\Control\\Network\\$WIN_NETCLASS\\${WN_GUID[$3]}\\Connection" PnPInstanceId | head -1)
+  loc=$(wn_raw "$1" "\\$2\\Enum\\$pnp" LocationInformation | head -1)
+  [[ $loc =~ \(([0-9]+),([0-9]+),([0-9]+)\)$ ]] || [[ $loc =~ ^[^0-9]*([0-9]+)[^0-9]+([0-9]+)[^0-9]+([0-9]+)[^0-9]*$ ]] || return 0
+  loc=$(printf '0000:%02x:%02x.%x' "$((10#${BASH_REMATCH[1]}))" "$((10#${BASH_REMATCH[2]}))" "$((10#${BASH_REMATCH[3]}))")
+  [[ ${pnp,,} =~ ^pci\\ven_([0-9a-f]{4})\&dev_([0-9a-f]{4}) ]] && echo "$loc ${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"
+}
+# wn_places HIVE CS K...: which card of a machine read from the boot image
+# does each configuration K belong to? The image knows the cards' addresses
+# and places (.nics[].pci) and not their settings, Windows the settings and
+# places and not the addresses. PLACED[K] becomes the number of the card.
+# Fails, with the reason in WN_WHY, unless every configuration meets
+# exactly one card and no two the same: an adapter of earlier hardware, or
+# buses that are numbered in another way, end here.
+declare -A PLACED=()
+WN_WHY=""
+wn_places() {
+  local hive=$1 cs=$2 k o p hits; shift 2
+  PLACED=(); WN_WHY="an agent inside the source would have told"
+  jq -e '[(.machine.nics // [])[] | select(.pci)] | length > 0' "$JOB" >/dev/null 2>&1 || return 1
+  for k in "$@"; do
+    # The same settings can stand on several interfaces: the one whose card
+    # is there counts.
+    hits=""
+    for o in $(seq 0 $((WN_N-1))); do
+      [ -z "${WN_VIRT[$o]}" ] && [ "${WN_SIG[$o]}" = "${WN_SIG[$k]}" ] || continue
+      p=$(wn_place "$hive" "$cs" "$o"); [ -n "$p" ] || continue
+      hits="$hits $(jq -r --arg p "$p" '(.machine.nics // []) | to_entries[] | select(.value.pci == $p) | .key' "$JOB" 2>/dev/null)"
+    done
+    hits=$(printf '%s\n' $hits | sort -u)
+    case "$hits" in
+      ''|*[!0-9]*) WN_WHY="\"${WN_NAME[$k]}\" fits $([ -n "$hits" ] && echo "more than one" || echo none) of the source's cards by its place on the PCI bus"; return 1 ;;
+    esac
+    case " ${PLACED[*]} " in *" $hits "*) WN_WHY="two different fixed configurations belong to the source's card $((hits + 1)) by its place on the PCI bus"; return 1 ;; esac
+    PLACED[$k]=$hits
   done
 }
 
@@ -5009,7 +7514,7 @@ wn_short() {
 # subroutine :setN with the netsh commands, and the call that finds the
 # card and runs it.
 wn_card_cmd() {
-  local k=$1 mac=$2 n=$3 a first=1 i=1 d gw1="" g m gi=0
+  local k=$1 mac=$2 n=$3 a first=1 i=1 d gw1="" g m gi=0 old=${WN_OLD:-0}
   local -a GWM=(${WN_GWM[$k]:-})
   mac=$(printf '%s' "$mac" | tr a-z A-Z | tr : -)
   set -- ${WN_ADDR[$k]}
@@ -5021,7 +7526,14 @@ wn_card_cmd() {
     # A metric the source set by hand goes with its gateway; 0 is "automatic".
     m=${GWM[0]:-0}; [ "$m" = 0 ] && m=""
     for a in ${WN_ADDR[$k]}; do
-      if [ "$first" = 1 ]; then
+      if [ "$old" = 1 ] && [ "$first" = 1 ]; then
+        # A gateway needs its metric there (1 is the usual one), and one that
+        # is not named stays as the card has it.
+        printf 'netsh interface ip set address name="%%NIC%%" source=static addr=%s mask=%s gateway=%s >> "%%NLOG%%" 2>&1 || set /a SBAD+=1\n' "${a%/*}" "${a#*/}" "${gw1:-none}${gw1:+ gwmetric=${m:-1}}"
+        first=0
+      elif [ "$old" = 1 ]; then
+        printf 'netsh interface ip add address name="%%NIC%%" addr=%s mask=%s >> "%%NLOG%%" 2>&1 || call :has %s || set /a SBAD+=1\n' "${a%/*}" "${a#*/}" "${a%/*}"
+      elif [ "$first" = 1 ]; then
         printf 'netsh interface ipv4 set address name="%%NIC%%" source=static address=%s mask=%s%s%s >> "%%NLOG%%" 2>&1 || set /a SBAD+=1\n' "${a%/*}" "${a#*/}" "${gw1:+ gateway=$gw1}" "${gw1:+${m:+ gwmetric=$m}}"
         first=0
       else
@@ -5032,11 +7544,14 @@ wn_card_cmd() {
       gi=$((gi+1))
       [ "$gi" = 1 ] && continue
       m=${GWM[$((gi-1))]:-0}; [ "$m" = 0 ] && m=""
+      [ "$old" = 1 ] && { printf 'netsh interface ip add address name="%%NIC%%" gateway=%s gwmetric=%s >> "%%NLOG%%" 2>&1\n' "$g" "${m:-1}"; continue; }
       printf 'netsh interface ipv4 add route prefix=0.0.0.0/0 interface="%%NIC%%" nexthop=%s%s >> "%%NLOG%%" 2>&1\n' "$g" "${m:+ metric=$m}"
     done
-    [ -n "${WN_IFM[$k]:-}" ] && printf 'netsh interface ipv4 set interface interface="%%NIC%%" metric=%s >> "%%NLOG%%" 2>&1\n' "${WN_IFM[$k]}"
+    [ "$old" = 0 ] && [ -n "${WN_IFM[$k]:-}" ] && printf 'netsh interface ipv4 set interface interface="%%NIC%%" metric=%s >> "%%NLOG%%" 2>&1\n' "${WN_IFM[$k]}"
     for d in ${WN_DNS[$k]}; do
-      if [ "$i" = 1 ]; then
+      if [ "$old" = 1 ]; then
+        printf 'netsh interface ip %s dns name="%%NIC%%" %s >> "%%NLOG%%" 2>&1 || set /a SBAD+=1\n' "$([ "$i" = 1 ] && echo set || echo add)" "$([ "$i" = 1 ] && echo "source=static addr=$d" || echo "addr=$d index=$i")"
+      elif [ "$i" = 1 ]; then
         printf 'netsh interface ipv4 set dnsservers name="%%NIC%%" source=static address=%s validate=no >> "%%NLOG%%" 2>&1 || netsh interface ipv4 set dnsservers name="%%NIC%%" source=static address=%s >> "%%NLOG%%" 2>&1 || set /a SBAD+=1\n' "$d" "$d"
       else
         printf 'netsh interface ipv4 add dnsservers name="%%NIC%%" address=%s index=%s validate=no >> "%%NLOG%%" 2>&1 || netsh interface ipv4 add dnsservers name="%%NIC%%" address=%s index=%s >> "%%NLOG%%" 2>&1 || set /a SBAD+=1\n' "$d" "$i" "$d" "$i"
@@ -5051,12 +7566,14 @@ wn_card_cmd() {
 # card was found (NIC, MAC): the settings of WN_GIVE besides IPv4. netsh for
 # the IPv6 DNS servers and the WINS servers; the rest has no netsh word and
 # is written into the new adapter's own keys with reg.exe (its interface id
-# read from getmac's "Transport Name", \Device\Tcpip_{id}, by :guid). Then
+# read from getmac's "Transport Name", \Device\Tcpip_{id}, by :guid; a new
+# VM that is started without its network has none there). Then
 # it waits until every one is in place (looking every 3 s for 30 s), sets
 # them once more if not, and logs each one: done, or FAILED (NXBAD).
 wn_more_cmd() {
-  local k=$1 n=$2 d i=1 t a1 a2 IFK='HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\%NGUID%' NBK='HKLM\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcpip_%NGUID%'
+  local k=$1 n=$2 d i=1 t a1 a2 old=${WN_OLD:-0} sp=" " IFK='HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\%NGUID%' NBK='HKLM\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcpip_%NGUID%'
   local -a SETL=() CHK=() WHAT=()
+  [ "$old" = 1 ] && sp="" # its reg.exe puts tabs around the kind of a value
   for d in ${WN_DNS6[$k]:-}; do
     if [ "$i" = 1 ]; then
       SETL+=("netsh interface ipv6 set dnsservers name=\"%NIC%\" source=static address=$d validate=no >> \"%NLOG%\" 2>&1 || netsh interface ipv6 set dnsservers name=\"%NIC%\" source=static address=$d >> \"%NLOG%\" 2>&1")
@@ -5072,18 +7589,20 @@ wn_more_cmd() {
   done
   i=1
   for d in ${WN_WINS[$k]:-}; do
-    if [ "$i" = 1 ]; then
+    if [ "$old" = 1 ]; then
+      SETL+=("netsh interface ip $([ "$i" = 1 ] && echo set || echo add) wins name=\"%NIC%\" $([ "$i" = 1 ] && echo "source=static addr=$d" || echo "addr=$d index=$i") >> \"%NLOG%\" 2>&1")
+    elif [ "$i" = 1 ]; then
       SETL+=("netsh interface ipv4 set winsservers name=\"%NIC%\" source=static address=$d >> \"%NLOG%\" 2>&1")
     else
       SETL+=("netsh interface ipv4 add winsservers name=\"%NIC%\" address=$d index=$i >> \"%NLOG%\" 2>&1")
     fi
-    CHK+=("netsh interface ipv4 show winsservers name=\"%NIC%\" 2>nul | findstr /r /c:\"[ :]$d *\$\" >nul 2>&1")
+    CHK+=("netsh interface $([ "$old" = 1 ] && echo 'ip show wins' || echo 'ipv4 show winsservers') name=\"%NIC%\" 2>nul | findstr /r /c:\"[ :]$d *\$\" >nul 2>&1")
     WHAT+=("WINS server $d")
     i=$((i+1))
   done
   if [ -n "${WN_SUFFIX[$k]:-}" ]; then
     SETL+=("if defined NGUID reg add \"$IFK\" /v Domain /t REG_SZ /d ${WN_SUFFIX[$k]} /f >> \"%NLOG%\" 2>&1")
-    CHK+=("reg query \"$IFK\" /v Domain 2>nul | find /i \" ${WN_SUFFIX[$k]}\" >nul 2>&1")
+    CHK+=("reg query \"$IFK\" /v Domain 2>nul | find /i \"$sp${WN_SUFFIX[$k]}\" >nul 2>&1")
     WHAT+=("DNS suffix of the connection ${WN_SUFFIX[$k]}")
   fi
   if [ -n "${WN_NBT[$k]:-}" ]; then
@@ -5101,10 +7620,15 @@ wn_more_cmd() {
       CHK+=("reg query \"$IFK\" /v RegisterAdapterName 2>nul | find \"0x1\" >nul 2>&1")
       WHAT+=("registered in DNS also under the connection's suffix") ;;
   esac
+  if [ "$old" = 1 ] && [ -n "${WN_IFM[$k]:-}" ]; then
+    SETL+=("if defined NGUID reg add \"$IFK\" /v InterfaceMetric /t REG_DWORD /d ${WN_IFM[$k]} /f >> \"%NLOG%\" 2>&1")
+    CHK+=("reg query \"$IFK\" /v InterfaceMetric 2>nul | find \"$(printf '0x%x' "${WN_IFM[$k]}")\" >nul 2>&1")
+    WHAT+=("interface metric ${WN_IFM[$k]}")
+  fi
   printf ':more%s\n' "$n"
   printf '%s\n' "echo %DATE% %TIME% hcimig: network: \"%NIC%\" also gets: ${WN_GIVE[$k]} >> \"%NLOG%\"" 'set XTRY=0'
-  if [ -n "${WN_SUFFIX[$k]:-}${WN_NBT[$k]:-}${WN_DREG[$k]:-}" ]; then
-    printf '%s\n' 'call :guid' "if not defined NGUID echo %DATE% %TIME% hcimig: network: the interface id of \"%NIC%\" (%MAC%) is not in getmac's answer: the settings kept in its own keys cannot be written >> \"%NLOG%\""
+  if printf '%s\n' "${SETL[@]}" | grep -q NGUID; then
+    printf '%s\n' 'call :guid' "if not defined NGUID echo %DATE% %TIME% hcimig: network: the interface id of \"%NIC%\" (%MAC%) is neither in getmac's answer nor found by its name: the settings kept in its own keys cannot be written >> \"%NLOG%\""
   fi
   printf ':more%s_set\n' "$n"
   printf '%s\n' "${SETL[@]}"
@@ -5150,6 +7674,11 @@ win_network() {
   WN_OLD=$(wn_old "$hive")
   wn_ip6_static "$hive" "$cs"
   wn_read "$hive" "$cs"
+  # Addresses per card are known only from an agent inside the running
+  # Windows. A machine read from the boot image reports the image's own
+  # addresses, a VM read through its platform none.
+  agent=$(jq -r 'if (.machine.platform == "windows") and ((.machine.boot_image // false) | not) and ([(.machine.nics // [])[] | (.addrs // [])[]] | length > 0) then 1 else 0 end' "$JOB" 2>/dev/null)
+  wn_teams "$agent"
   # Fixed IPv6 addresses of no interface with fixed IPv4 settings: named.
   local g6 v6=$WN_IP6_LOOSE
   for g6 in "${!WN_IP6[@]}"; do
@@ -5168,12 +7697,13 @@ win_network() {
     log "network: fixed settings found: $(wn_desc "$k")"
     fact network interface "$(wn_desc "$k")"
     [ -n "${WN_GIVE[$k]}" ] && fact network also "${WN_NAME[$k]}: ${WN_GIVE[$k]}"
-    [ -n "${WN_NOTE[$k]}" ] && fact network not_restored "${WN_NAME[$k]}: ${WN_NOTE[$k]}"
+    if [ -n "${WN_PROG[$k]:-}" ]; then fact network program_adapter "${WN_NAME[$k]}"
+    elif [ -n "${WN_NOTE[$k]}" ]; then fact network not_restored "${WN_NAME[$k]}: ${WN_NOTE[$k]}"; fi
   done
   # The same settings on several interfaces (an old adapter and the one
   # that replaced it) are one configuration.
   for k in $(seq 0 $((WN_N-1))); do
-    [ "${WN_VIRT[$k]}" = 1 ] && continue
+    [ -n "${WN_VIRT[$k]}" ] && continue
     [ -n "${SEEN[${WN_SIG[$k]}]:-}" ] && { log "network: \"${WN_NAME[$k]}\" has the same settings as \"${WN_NAME[${SEEN[${WN_SIG[$k]}]}]}\" (an adapter of earlier hardware): counted once"; continue; }
     SEEN[${WN_SIG[$k]}]=$k; DISTINCT+=("$k")
   done
@@ -5198,15 +7728,20 @@ win_network() {
   fi
   nnew=${#NEW[@]}
   nsrc=$(jq '(.machine.nics // []) | length' "$JOB" 2>/dev/null); nsrc=${nsrc:-0}
-  # Addresses per card are known only from an agent inside the running
-  # Windows. A machine read from the boot image reports the image's own
-  # addresses, a VM read through its platform none.
-  agent=$(jq -r 'if (.machine.platform == "windows") and ((.machine.boot_image // false) | not) and ([(.machine.nics // [])[] | (.addrs // [])[]] | length > 0) then 1 else 0 end' "$JOB" 2>/dev/null)
   fact network cards "new VM: $nnew, source: $nsrc, addresses per card from an agent: $([ "$agent" = 1 ] && echo yes || echo no)"
+  if [ "${#DISTINCT[@]}" = 0 ] && wn_programs_only; then
+    wn_virtual_said
+    log "network: the source's cards have no fixed IPv4 settings (DHCP): nothing to give back"
+    fact network state "dhcp only"
+    NET_RESULT="dhcp (nothing to restore)"
+    mark network ok "DHCP only: nothing to restore"; return 0
+  fi
   if [ "${#DISTINCT[@]}" = 0 ]; then
     why="the fixed settings are on virtual adapters only (teams, virtual switches), which the new VM does not have"
   elif [ "$nnew" = 0 ]; then
     why="this VM has no network card"
+  elif [ "$WN_OLD" = 1 ] && ! ci "$win" System32 getmac.exe >/dev/null; then # Windows 2000, XP Home
+    why="this Windows has no getmac.exe, with which its first start finds the new card"
   elif [ "$agent" = 1 ]; then
     for k in "${DISTINCT[@]}"; do
       ip=${WN_ADDR[$k]%%/*}
@@ -5237,20 +7772,28 @@ win_network() {
     log "network: one network card on this VM and one fixed configuration in the system: \"${WN_NAME[$k]}\" goes to the card ${NEW[0]}"
   elif [ "$nnew" = 1 ]; then
     why="this VM has one network card and the system has ${#DISTINCT[@]} different fixed configurations; which one belongs to it is not known (an agent inside the source would have told)"
+  elif wn_places "$hive" "$cs" "${DISTINCT[@]}"; then
+    for k in "${DISTINCT[@]}"; do
+      i=${PLACED[$k]}
+      if [ "$i" -ge "$nnew" ]; then
+        warn "network: the settings of \"${WN_NAME[$k]}\" belong to the source's card $((i + 1)), and the new VM has only $nnew card(s): not given back: $(wn_desc "$k")"
+      else
+        TARGET+=("$k:${NEW[$i]}")
+        log "network: \"${WN_NAME[$k]}\" was the source's card $((i + 1)) (the card at the same place of its PCI bus: $(jq -r --argjson i "$i" '.machine.nics[$i].pci' "$JOB")): its settings go to the new card $((i + 1)) (${NEW[$i]})"
+      fi
+    done
   else
-    why="this VM has $nnew network cards and nothing says which fixed configuration belongs to which card (an agent inside the source would have told)"
+    why="this VM has $nnew network cards and nothing says which fixed configuration belongs to which card ($WN_WHY)"
   fi
   if [ -n "$why" ] || [ "${#TARGET[@]}" = 0 ]; then
     why=${why:-nothing could be matched to a card}
     for k in "${DISTINCT[@]}"; do
-      warn "network: NOT given back, type it on the console after the first start: $(wn_desc "$k")${WN_GIVE[$k]:+; also: ${WN_GIVE[$k]}}${WN_NOTE[$k]:+; and: ${WN_NOTE[$k]}}"
+      warn "network: not given back, set it on the console after the first start: $(wn_desc "$k")${WN_GIVE[$k]:+; also: ${WN_GIVE[$k]}}${WN_NOTE[$k]:+; and: ${WN_NOTE[$k]}}"
     done
-    for k in $(seq 0 $((WN_N-1))); do
-      [ "${WN_VIRT[$k]}" = 1 ] && warn "network: NOT given back (${WN_NOTE[$k]}): $(wn_desc "$k")"
-    done
+    wn_virtual_said
     log "network: fixed IP settings not given back: $why"
     NET_RESULT="not-restored ($why)"
-    mark network skip "fixed IP settings NOT given back: $why"
+    mark network skip "fixed IP settings not given back: $why"
     return 0
   fi
   # A card whose new network has an address of its own for it: that one is
@@ -5290,7 +7833,7 @@ win_network() {
     fi
   fi
   # The script for the first start.
-  win_fresh_dir "$win" hcimig-firstboot && fb=$WIN_DIR || { warn "network: could not create the folder for the first-start script"; NET_RESULT="not-restored (could not write into the system)"; mark network fail "could not write into the system"; return 0; }
+  win_fresh_dir "$win" hcimig-firstboot && fb=$WIN_DIR || { for ((k=0; k<WN_N; k++)); do warn "network: not given back, set it on the console after the first start: $(wn_desc "$k")"; done; NET_RESULT="not-restored (could not write into the system)"; mark network fail "could not write into the system"; return 0; }
   WN_SUBS=$(mktemp)
   {
     printf '%s\r\n' \
@@ -5373,16 +7916,23 @@ win_network() {
       'goto find_again' \
       '' \
       'rem call :guid  - NGUID: the interface id of the card with MAC %MAC% ({...}, from getmac'"'"'s' \
-      'rem \Device\Tcpip_{...}), only when its key is there; else empty.' \
+      'rem \Device\Tcpip_{...}), only when its key is there; else empty. For a card without a link' \
+      'rem getmac says "Media disconnected" there: the id then comes from the registry, by the name' \
+      'rem getmac gave (%NIC%), when exactly one connection has it.' \
       ':guid' \
       'set NGUID=' \
       'for /f "tokens=2 delims={}" %%g in ('"'"'getmac /v /fo csv /nh 2^>nul ^| find /i "%MAC%"'"'"') do set NGUID={%%g}' \
+      'if defined NGUID goto guid_key' \
+      'set NGN=0' \
+      'for /f "tokens=4 delims={}" %%g in ('"'"'reg query "HKLM\SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}" /s /f "%NIC%" /d /e 2^>nul ^| find /i "\Connection"'"'"') do set NGUID={%%g}& set /a NGN+=1' \
+      'if not "%NGN%"=="1" set NGUID=' \
       'if not defined NGUID exit /b 1' \
+      ':guid_key' \
       'reg query "HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\%NGUID%" >nul 2>&1 || set NGUID=' \
       'exit /b 0' \
       '' \
       ':has' \
-      'netsh interface ipv4 show addresses name="%NIC%" 2>nul | findstr /r /c:"[ :]%1 *$" >nul' \
+      "netsh interface $([ "$WN_OLD" = 1 ] && echo 'ip show address' || echo 'ipv4 show addresses') name=\"%NIC%\" 2>nul | findstr /r /c:\"[ :]%1 *\$\" >nul" \
       'exit /b %ERRORLEVEL%' \
       '' \
       'rem call :waithas IP N  - looks for the address every 3 seconds, at most N+1 times.' \
@@ -5407,16 +7957,90 @@ win_network() {
     [ -n "${WN_GIVE[$k]}" ] && log "network: also given back on \"${WN_NAME[$k]}\" at the first start, each checked there afterwards: ${WN_GIVE[$k]}"
     [ -n "${WN_NOTE[$k]}" ] && warn "network: given back on \"${WN_NAME[$k]}\" except: ${WN_NOTE[$k]}"
   done
-  for k in $(seq 0 $((WN_N-1))); do
-    [ "${WN_VIRT[$k]}" = 1 ] && warn "network: NOT given back (${WN_NOTE[$k]}): $(wn_desc "$k")"
-  done
+  wn_virtual_said
   short=${short#; }
   log "network: the fixed settings will be given back by themselves at the first start of this Windows (result in %SystemRoot%\\Temp\\hcimig-net.log)"
   fact network state "scheduled for the first start: $short"
   NET_RESULT="scheduled ($short)"
   mark network ok "fixed IP settings scheduled for the first start: $short"
 }
+# wn_teams AGENT: a team stands for the cards under it. Those have no address
+# of their own, so the agent of a server with a team lists the team as a card
+# and the new VM has one card for it: the team's settings belong there. Which
+# virtual adapter is a team: Windows' own by its id; one of a card maker (or
+# the switch of Hyper-V) when it has the gateway and every address the agent
+# saw is on a virtual adapter. A VPN is not one: beside it the real card has
+# an address. The others get the note why they are left out.
+# WN_PROG: an adapter of a program (a VPN, VMware Workstation, WSL, Docker): made
+# by software and without a gateway, which is also how the agent tells them
+# (internal/source/cards.go), on a machine whose card has an address, or on a VM.
+# Its settings stay with its program, and nobody has to type them: a PC with DHCP
+# was to be looked at for its VPN's address (the lab, 2026-12-25).
+wn_teams() {
+  local k a hits listed vm real=0 vips=""
+  local -a A=()
+  WN_PROG=()
+  vm=$(jq -r 'if (.machine.boot_image // false) then 0 elif (.machine.platform // "") | IN("vmware", "hyperv", "nutanix", "scp") then 1 else 0 end' "$JOB" 2>/dev/null)
+  if [ "$1" = 1 ]; then
+    for k in $(seq 0 $((WN_N-1))); do [ -z "${WN_VIRT[$k]}" ] || for a in ${WN_ADDR[$k]}; do vips="$vips ${a%%/*} "; done; done
+    while read -r -a A; do
+      for a in "${A[@]}"; do case "$vips" in *" $a "*) continue 2 ;; esac; done
+      real=1
+    done < <(jq -r '(.machine.nics // [])[] | [(.addrs // [])[] | split("/")[0] | select(test("^[0-9.]+$")) | select(startswith("169.254.") | not)] | select(length > 0) | join(" ")' "$JOB" 2>/dev/null)
+  fi
+  for k in $(seq 0 $((WN_N-1))); do
+    [ -n "${WN_VIRT[$k]}" ] || continue
+    a=${WN_ADDR[$k]%%/*}; listed=""
+    if [ "$1" = 1 ]; then
+      hits=$(jq --arg ip "$a" '[(.machine.nics // [])[] | select([(.addrs // [])[] | split("/")[0]] | index($ip))] | length' "$JOB" 2>/dev/null)
+      listed=$hits
+      case "${WN_VIRT[$k]}" in 'COMPOSITEBUS\MS_IMPLAT_MP'*) ;; *) { [ "$real" = 0 ] && [ -n "${WN_GW[$k]}" ]; } || hits=0 ;; esac
+      if [ "$hits" = 1 ]; then
+        log "network: \"${WN_NAME[$k]}\" ($a) is a team or a virtual switch, and the source's agent listed it in the place of the cards under it: its settings are treated like a card's (the team itself is not built again)"
+        WN_VIRT[$k]=""; continue
+      fi
+    fi
+    if [ -z "${WN_GW[$k]}" ] && { [ "$vm" = 1 ] || [ "$real$listed" = 10 ]; }; then
+      case "${WN_VIRT[$k]}" in
+        'COMPOSITEBUS\MS_IMPLAT_MP'*) ;;
+        'ROOT\'*|'SWD\'*|'SW\'*|'BTH\'*|'COMPOSITEBUS\'*|'{'*) WN_PROG[$k]=1; continue ;;
+      esac
+    fi
+    WN_NOTE[$k]="${WN_NOTE[$k]}${WN_NOTE[$k]:+; }not a network card but a virtual adapter (${WN_VIRT[$k]%%\\*}: a team, a virtual switch or a VPN)"
+  done
+}
+# wn_programs_only: every fixed setting of this Windows is on an adapter of a program.
+wn_programs_only() {
+  local k
+  for k in $(seq 0 $((WN_N-1))); do [ -n "${WN_PROG[$k]:-}" ] || return 1; done
+}
+# wn_virtual_said: the virtual adapters whose settings no card gets.
+wn_virtual_said() {
+  local k
+  for k in $(seq 0 $((WN_N-1))); do
+    [ -n "${WN_VIRT[$k]}" ] || continue
+    if [ -n "${WN_PROG[$k]:-}" ]; then log "network: not a card but an adapter of a program (a VPN, virtual machines), nothing to give back: $(wn_desc "$k")"
+    else warn "network: not given back (${WN_NOTE[$k]}): $(wn_desc "$k")"; fi
+  done
+}
 # END winnet -------------------------------------------------------------------
+
+# win_sds_gaps DEV: ntfs3 leaves a few bytes of old disk content in NTFS's list of
+# access rights ($Secure) when it adds one to it (win_lock_tree). chkdsk /scan calls
+# the list corrupt then, on a new VM where nothing is broken (Windows 10 on the lab,
+# 2026-12-25). `hcimig ntfs-sds` writes the zeros that Windows has there
+# (internal/source/ntfssds.go), and nothing where they are there already.
+win_sds_gaps() {
+  local out
+  if ! out=$("$HCIMIG_BIN" ntfs-sds "$1" 2>&1); then
+    warn "Windows volume $1: its list of access rights could not be looked at after the adaptation (${out:-no answer}). If chkdsk on the new VM finds a corrupt security descriptor, no file is damaged: \"chkdsk C: /spotfix\" (before Windows 8 and Server 2012 \"chkdsk C: /f\") and a restart put it right"
+    return
+  fi
+  case "$out" in
+    zeroed*) blockdev --flushbufs "$1" 2>/dev/null
+             fact unmount access_rights "$1: $out" ;;
+  esac
+}
 
 # umount_windows DEV: unmounts the Windows volume and only returns when
 # everything is on the disk. With the ntfs-3g driver "umount" returns at once
@@ -5433,24 +8057,45 @@ umount_windows() {
   done
   blockdev --flushbufs "$dev" 2>/dev/null
   sync
+  win_sds_gaps "$dev"
+  if [ "$WIN_JOURNAL" = "$dev" ]; then
+    # Sets the mark that makes Windows check the volume at its next start.
+    ntfsfix "$dev" >/tmp/ntfsfix.log 2>&1 || warn "Windows volume $dev could not be marked for a check at the first start ($(tail -1 /tmp/ntfsfix.log)); run chkdsk on it after the first start"
+    WIN_JOURNAL=""
+  fi
 }
+
+# WIN_JOURNAL: the volume whose NTFS journal was thrown away. NTFS writes a
+# change of its own structures into a journal first; after a copy of a running
+# machine the journal has to be applied. ntfs3 does that at the mount and does
+# not write when it cannot. ntfs-3g, taken then, empties the journal and
+# writes on (its option "recover", the default).
+WIN_JOURNAL=""
 
 fix_windows() { # device
   local dev=$1 cfg hive cs reg svc n=0 why=""
   win_volume_begin
   mark mount start
   umount "$P" 2>/dev/null
-  if ! why=$(mount -t ntfs3 -o rw,noatime "$dev" "$P" 2>&1) || grep -q " $P ntfs3 ro" /proc/mounts; then
+  if [ "$(fstype_of "$dev")" = vfat ]; then
+    mount -t vfat -o rw,noatime "$dev" "$P" 2>/dev/null || { warn "Windows volume $dev (FAT32) cannot be mounted read-write; its boot-start drivers were not enabled"; mark mount fail "Windows volume $dev cannot be mounted read-write"; return; }
+  elif ! why=$(mount -t ntfs3 -o rw,noatime "$dev" "$P" 2>&1) || grep -q " $P ntfs3 ro" /proc/mounts; then
     grep -q " $P ntfs3 ro" /proc/mounts && why="mounted read-only (the volume was not closed cleanly)"
     umount "$P" 2>/dev/null
     fact mount ntfs3 "not used: $(printf '%s' "${why:-no reason given}" | tr '\n' ' ' | cut -c1-160)"
-    mount -t ntfs-3g -o rw,remove_hiberfile "$dev" "$P" 2>/dev/null || { warn "Windows volume $dev cannot be mounted read-write; boot-start drivers NOT enabled"; mark mount fail "Windows volume $dev cannot be mounted read-write"; return; }
+    ntfs-3g.probe --readwrite "$dev" >/dev/null 2>&1; [ $? = 15 ] && WIN_JOURNAL=$dev
+    mount -t ntfs-3g -o rw,remove_hiberfile "$dev" "$P" 2>/dev/null || { warn "Windows volume $dev cannot be mounted read-write; its boot-start drivers were not enabled"; mark mount fail "Windows volume $dev cannot be mounted read-write"; return; }
   fi
   fact mount os windows
   fact mount driver "$(awk -v p="$P" '$2==p{print $3}' /proc/mounts | head -1)"
   cfg=$(ci "$P" Windows System32 config) || cfg=$(ci "$P" WINNT System32 config) || { umount "$P"; mark mount skip "no Windows\\System32\\config on $dev"; return; }
   hive=$(ci "$cfg" SYSTEM) || { umount "$P"; warn "Windows on $dev: SYSTEM hive not found"; mark mount fail "SYSTEM hive not found on $dev"; return; }
   log "Windows system volume on $dev"
+  if [ "$WIN_JOURNAL" = "$dev" ]; then
+    warn "Windows volume $dev: the copy was made while Windows was writing, and the journal in which NTFS keeps its unfinished changes could not be applied. Files written in the last seconds before the copy may be missing or damaged; Windows is told to check this volume at its first start. For a whole copy shut the source down and copy once more"
+    fact mount journal "not applied; Windows checks the volume at its first start"
+  fi
+  win_hibernated "$P"   # before anything is written
   local swv; swv=$(ci "$cfg" SOFTWARE 2>/dev/null) && log "RESULT os=windows|$(win_os_line "$swv")"
   ga_windows "$hive"   # read only: the addresses in its settings (guestaddrs)
   mark mount ok "Windows system volume $dev mounted read-write"
@@ -5463,7 +8108,13 @@ fix_windows() { # device
     return
   fi
   mark registry start
-  cp -f "$hive" "$hive.hcimig-bak"
+  hive_settle "$hive" SYSTEM
+  [ -n "$swv" ] && hive_settle "$swv" SOFTWARE
+  # The way back for hcimig's own changes; without room for it there is none.
+  if ! { win_room "$cfg" "$hive" && win_put "$hive" "$hive.hcimig-bak"; }; then
+    log "Windows: no room on $dev for a copy of the SYSTEM registry file as it was; it is changed without one"
+    fact registry backup "none: no room on the volume"
+  fi
   cs=$(hivexget "$hive" '\Select' Current 2>/dev/null | grep -o '[0-9]*' | head -1); cs=$(printf 'ControlSet%03d' "${cs:-1}")
   reg=$(mktemp)
   echo 'Windows Registry Editor Version 5.00' > "$reg"; echo >> "$reg"
@@ -5504,25 +8155,33 @@ EOF
   # And no hang at shutdown from the platform's USB pointer device.
   win_usb_pointer "$P" "$hive" "$cs" "$reg"
   [ -n "$HW_POINTER" ] && n=$((n+1))
+  # Nor a blue screen from the drivers of a real processor.
+  win_cpu_drivers "$P" "$hive" "$cs" "$reg"
+  [ -n "$HW_CPU" ] && n=$((n+1))
   # The stores of the source's shadow copies that were not read.
   win_dead_stores "$P"
   # The new VM's data disks online at the first start (the new-disk policy).
   win_disks_online "$P" "$hive" "$cs" "$reg"
   [ -n "$DISKS_SCHEDULED" ] && n=$((n+1))
+  # Should it stop at its first start, the reason stays on the screen.
+  win_crash_screen "$hive" "$cs"
   # The old platform's tools: found, their services disabled, the
   # uninstall placed for the first start.
   win_old_tools "$P" "$hive" "$cs" "$reg"
   [ -n "$OLDTOOLS_DISABLED" ] && n=$((n+1))
+  # Drivers of the old platform that keep Windows from its disk here.
+  win_xen_out "$hive" "$cs" "$reg"
+  [ -n "$XEN_OUT" ] && n=$((n+1))
   # One one-time service runs them all (network first).
   firstboot_windows "$P" "$cs" "$reg"
   [ "$FIRSTBOOT_PLACED" = 1 ] && n=$((n+1))
-  if [ "$n" -gt 0 ] && hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$hive" "$reg" 2>/tmp/hivex.log; then
+  if [ "$n" -gt 0 ] && hive_merge "$hive" SYSTEM "$reg"; then
     log "Windows: boot-start enabled for inbox storage drivers:${enabled:-} ($cs)"
     fact registry boot_start "${enabled:-}"
     mark registry ok "boot-start enabled for inbox storage drivers:${enabled:-} ($cs)"
     WINDOWS_DONE=1
     if [ "$WIN_VIRTIO" = injected ] || [ "$WIN_NETKVM" = staged ]; then
-      local swh; swh=$(ci "$cfg" SOFTWARE) && { win_device_path "$swh" || warn "Windows: could not tell Windows where the other VirtIO drivers are ($(tail -1 /tmp/hivex-sw.log 2>/dev/null)); the disk driver itself is in place"; }
+      local swh; swh=$(ci "$cfg" SOFTWARE) && { win_device_path "$swh" || warn "Windows: could not tell Windows where the other VirtIO drivers are ($HIVE_WHY); the disk driver itself is in place"; }
       # A Windows before 10: so that it can install them by itself.
       [ -n "$swh" ] && win_trust_drivers "$swh"
     fi
@@ -5553,14 +8212,14 @@ EOF
     else WIN_CARD=$(win_own_card "$P"); log "RESULT virtio_net=no (the registry could not be changed; the network cards become $WIN_CARD)"; fi
     [ "$WIN_CARD" = rtl8139 ] && log "$WIN_CARD_RESULT"
     if [ -n "$NET_SCHEDULED" ]; then
-      warn "network: the fixed settings are NOT given back: the one-time service could not be registered"
+      warn "network: the fixed settings are not given back: the one-time service could not be registered"
       log "RESULT network=not-restored (the registry could not be changed)"
     elif [ -n "$NET_RESULT" ]; then
       log "RESULT network=$NET_RESULT"
     fi
-    cp -f "$hive.hcimig-bak" "$hive"
-    warn "Windows: registry update failed ($(tail -1 /tmp/hivex.log 2>/dev/null)); original hive restored"
-    mark registry fail "registry update failed ($(tail -1 /tmp/hivex.log 2>/dev/null)); original hive restored"
+    [ "$HIVE_STATE" = damaged ] || HIVE_WHY="$HIVE_WHY; it is as it was"
+    warn "Windows: the registry could not be changed: $HIVE_WHY"
+    mark registry fail "the registry could not be changed: $HIVE_WHY"
   fi
   rm -f "$reg"; sync
   agent_cleanup "$P" windows
@@ -5570,8 +8229,15 @@ EOF
 # --------------------------------------------------------------------------
 # UEFI: firmware boot entries live in NVRAM and did not travel with the
 # disk. Make sure the removable-media path exists so any firmware boots it.
+# The firmware of a new VM has no start entry for this system and takes
+# EFI/BOOT/BOOTX64.EFI. Where that is missing, the system's own loader is put
+# there, with what it reads.
+esp_put() { # FILE NEW: whole or not at all
+  cp "$1" "$2.hcimig-new" 2>/dev/null && sync -f "$2.hcimig-new" && cmp -s "$1" "$2.hcimig-new" && mv -f "$2.hcimig-new" "$2" && return 0
+  rm -f "$2.hcimig-new"; warn "ESP $ESP_DEV: ${2#"$P"} could not be written ($(mib "$(free_bytes "$P")") MiB free there)"; return 1
+}
 fix_esp() { # device
-  local dev=$1 efi boot src d
+  local ESP_DEV=$1 dev=$1 efi boot src d f n i=0 name done=""
   mark uefi start
   fact uefi esp "$dev"
   mount -t vfat "$dev" "$P" 2>/dev/null || { mark uefi skip "ESP $dev cannot be mounted"; return; }
@@ -5580,21 +8246,38 @@ fix_esp() { # device
   if ci "$efi" BOOT BOOTX64.EFI >/dev/null; then umount "$P"; mark uefi skip "fallback loader EFI/BOOT/BOOTX64.EFI already present on $dev"; return; fi
   boot=$(ci "$efi" BOOT) || { boot="$efi/BOOT"; mkdir -p "$boot"; }
   if src=$(ci "$efi" Microsoft Boot bootmgfw.efi); then
-    cp "$src" "$boot/BOOTX64.EFI" && log "ESP $dev: installed Windows boot manager as fallback loader"
+    esp_put "$src" "$boot/BOOTX64.EFI" && done="Windows boot manager"
   else
     for d in "$efi"/*/; do
-      case "$(basename "$d" | tr a-z A-Z)" in BOOT|MICROSOFT) continue ;; esac
-      if src=$(ci "$d" shimx64.efi); then
-        cp "$src" "$boot/BOOTX64.EFI"; cp "$d"/* "$boot/" 2>/dev/null
-        log "ESP $dev: installed $(basename "$d") shim as fallback loader"; break
+      name=$(basename "$d"); d=${d%/}
+      case "$(printf '%s' "$name" | tr a-z A-Z)" in BOOT|MICROSOFT|LINUX) continue ;; esac
+      if src=$(ci "$d" shimx64.efi) || src=$(ci "$d" shim.efi); then
+        # The shim starts the loader that stands beside it (SUSE: grub.efi) and
+        # goes after it: without that one it would start nothing. No start needs
+        # what else is in the folder (fwupd's program): as far as it fits.
+        for f in "$d"/[Gg][Rr][Uu][Bb]*; do [ -f "$f" ] && { esp_put "$f" "$boot/${f##*/}" || break 2; }; done
+        esp_put "$src" "$boot/BOOTX64.EFI" && done="$name shim" || break
+        for f in "$d"/*; do [ -f "$f" ] && [ ! -e "$boot/${f##*/}" ] && [ "$(stat -c %s "$f")" -lt "$(free_bytes "$P")" ] && esp_put "$f" "$boot/${f##*/}"; done; break
       elif src=$(ci "$d" grubx64.efi); then
-        cp "$src" "$boot/BOOTX64.EFI"; [ -f "$d/grub.cfg" ] && cp "$d/grub.cfg" "$boot/"
-        log "ESP $dev: installed $(basename "$d") grub as fallback loader"; break
+        if [ -f "$d/grub.cfg" ]; then esp_put "$d/grub.cfg" "$boot/grub.cfg" || break; fi
+        esp_put "$src" "$boot/BOOTX64.EFI" && done="$name grub"; break
+      elif src=$(ci "$d" grub.efi) && [ -f "$d/grub.conf" ]; then
+        # The first GRUB (Red Hat 6 and its relatives) reads a menu named
+        # after its own file. That one only hands over to the system's own,
+        # so later kernel updates are seen.
+        n=$(blkid -p -o value -s PART_ENTRY_NUMBER "$dev" 2>/dev/null)
+        for f in $TDISKS; do [ "$(part_of "$f" "${n:-1}")" = "$dev" ] && break; i=$((i+1)); done
+        [ "$i" -lt "$NDISK" ] || i=0
+        f=$(mktemp); printf '# written by hcimig: the new machine starts this loader by its standard name\ndefault=0\ntimeout=0\nhiddenmenu\ntitle the menu of this system\n\tconfigfile (hd%d,%d)/EFI/%s/grub.conf\n' "$i" "$((${n:-1} - 1))" "$name" > "$f"
+        esp_put "$f" "$boot/BOOTX64.conf" && esp_put "$src" "$boot/BOOTX64.EFI" && done="$name grub (0.97)"; rm -f "$f"; break
       fi
     done
-    ci "$efi" BOOT BOOTX64.EFI >/dev/null || warn "ESP $dev: no boot loader found to install as fallback; add a UEFI boot entry by hand if the VM does not boot"
   fi
-  if ci "$efi" BOOT BOOTX64.EFI >/dev/null; then mark uefi ok "fallback loader installed on $dev"; else mark uefi fail "no boot loader found on $dev to install as fallback"; fi
+  if [ -n "$done" ]; then
+    log "ESP $dev: installed $done as fallback loader"; mark uefi ok "fallback loader installed on $dev"
+  else
+    warn "ESP $dev: no fallback loader was installed; add a UEFI boot entry by hand if the VM does not boot"; mark uefi fail "no boot loader could be installed as fallback on $dev"
+  fi
   sync; umount "$P" 2>/dev/null
 }
 
@@ -5663,6 +8346,18 @@ bitlocker_clear_key() { # device or file -> exit 0 when suspended
   done
   return 1
 }
+# luks_tpm DEVICE: is a key of this LUKS volume kept in a TPM, which did not
+# come along? The same reading as the manager's (inventory.LUKSTPM): the header
+# of version 2 names what opens the volume in a text from byte 4096 on.
+luks_tpm() {
+  local n
+  n=$(dd if="$1" bs=1 skip=6 count=10 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
+  case "$n" in 0002*) n=$((16#${n#0002})) ;; *) return 1 ;; esac
+  [ "$n" -gt 4096 ] && [ "$n" -le 4194304 ] || return 1
+  dd if="$1" bs=4096 skip=1 count=$((n / 4096 - 1)) 2>/dev/null | sed -z 1q | tr -d '\0' | jq -e '
+    [.tokens[]? | .type as $t | select($t == "systemd-tpm2" or $t == "ubuntu-fde" or ($t == "clevis"
+      and (.jwe.protected | split("-") | join("+") | split("_") | join("/") | @base64d | fromjson | .clevis.pin)? == "tpm2"))] | length > 0' >/dev/null 2>&1
+}
 ENC_BITLOCKER=""; ENC_LUKS=""; ENC_BL_SUSPENDED=""
 note_encrypted() { # device kind: remembered; said after the walk (report_encrypted)
   case "$2" in
@@ -5682,16 +8377,20 @@ report_encrypted() {
     elif [ "${WINDOWS_DONE:-0}" != 0 ]; then
       warn "$d is a BitLocker volume (not the Windows system volume): it was copied exactly as it is, still encrypted. Windows itself was adapted. The volume is unlocked the way it was on the source; have its password or recovery key at hand"
     elif bl_suspended "$d"; then
-      warn "$d is a BitLocker volume: it was copied exactly as it is, still encrypted, and cannot be read here. Nothing in it was adapted: no VirtIO disk driver, no HCI tools, the disk stays on IDE. BitLocker is suspended on it: Windows starts without asking for the key; run Resume-BitLocker on the new VM afterwards (a volume whose key is kept by a TPM needs the new VM's TPM 2.0). For an adapted system, migrate it through the agent inside Windows"
+      warn "$d is a BitLocker volume: it was copied exactly as it is, still encrypted, and cannot be read here. Nothing in it was adapted: no VirtIO disk driver, no guest tools, the disk stays on IDE. BitLocker is suspended on it: Windows starts without asking for the key; run Resume-BitLocker on the new VM afterwards (a volume whose key is kept by a TPM needs the new VM's TPM 2.0). For an adapted system, migrate it through the agent inside Windows"
     else
-      warn "$d is a BitLocker volume: it was copied exactly as it is, still encrypted, and cannot be read here. Nothing in it was adapted: no VirtIO disk driver, no HCI tools, the disk stays on IDE. At its first start on HCI Windows asks for the BitLocker recovery key: that is expected, have the key at hand. To start without the prompt, suspend BitLocker on the source before the final copy and resume it on the new VM. For an adapted system, migrate it through the agent inside Windows"
+      warn "$d is a BitLocker volume: it was copied exactly as it is, still encrypted, and cannot be read here. Nothing in it was adapted: no VirtIO disk driver, no guest tools, the disk stays on IDE. At its first start on HCI Windows asks for the BitLocker recovery key: that is expected, have the key at hand. To start without the prompt, suspend BitLocker on the source before the final copy and resume it on the new VM. For an adapted system, migrate it through the agent inside Windows"
     fi
   done
   for d in $ENC_LUKS; do
-    if [ "${LINUX_DONE:-0}" != 0 ]; then
+    if [ "${LINUX_DONE:-0}" != 0 ] && luks_tpm "$d"; then
+      warn "$d is a LUKS-encrypted volume (not the system's root) whose key is kept in the old machine's TPM: it was copied exactly as it is. The system itself was adapted. When it opens the volume, most often at its start, it asks on its console for the volume's recovery key or a passphrase"
+    elif luks_tpm "$d"; then
+      warn "$d is a LUKS-encrypted volume whose key is kept in the old machine's TPM: it was copied exactly as it is and cannot be read here. Nothing inside it was adapted (no ramdisk check, no network names, no guest tools). At its start it asks on its console for the volume's recovery key or a passphrase: have one at hand. If it does not find its disk on HCI, start it from its rescue entry and rebuild the ramdisk with the virtio drivers"
+    elif [ "${LINUX_DONE:-0}" != 0 ]; then
       warn "$d is a LUKS-encrypted volume (not the system's root): it was copied exactly as it is. The system itself was adapted. The volume is opened the way it was on the source"
     else
-      warn "$d is a LUKS-encrypted volume: it was copied exactly as it is and cannot be read here. Nothing inside it was adapted (no ramdisk check, no network names, no HCI tools). The system still asks for its passphrase at the start, as before; if it does not find its disk on HCI, start it from its rescue entry and rebuild the ramdisk with the virtio drivers"
+      warn "$d is a LUKS-encrypted volume: it was copied exactly as it is and cannot be read here. Nothing inside it was adapted (no ramdisk check, no network names, no guest tools). The system still asks for its passphrase at the start, as before; if it does not find its disk on HCI, start it from its rescue entry and rebuild the ramdisk with the virtio drivers"
     fi
   done
 }
@@ -5719,7 +8418,9 @@ report_encrypted() {
 # IPv6 addresses are not collected. A system left as it is (adapt=0) is
 # not opened for this: the line is then missing, and only the addresses
 # its source reported itself are looked for.
-GUEST_ADDRS=""
+# What fix_nics finds out about the source's addresses from DHCP (nic_leases)
+# goes with it, in a line of its own ("RESULT dhcp-addrs=192.0.2.12=card").
+GUEST_ADDRS=""; GUEST_LEASES=""
 # ga_add WORD...: every word that is an IPv4 address ("192.0.2.10" or
 # "192.0.2.10/24") a machine could hold is added, once.
 ga_add() {
@@ -5778,11 +8479,13 @@ ga_windows() {
   done
   return 0
 }
-# ga_result: the one line the receiver reads, when something was found.
+# ga_result: the lines the receiver and the manager read, when something was
+# found. An address that another system on these disks fixes is no lease.
 ga_result() {
-  [ -n "$GUEST_ADDRS" ] || return 0
-  fact detect guest_addrs "$GUEST_ADDRS"
-  log "RESULT addrs=$GUEST_ADDRS"
+  local w l=""
+  [ -z "$GUEST_ADDRS" ] || { fact detect guest_addrs "$GUEST_ADDRS"; log "RESULT addrs=$GUEST_ADDRS"; }
+  for w in $GUEST_LEASES; do case " $GUEST_ADDRS " in *" ${w%=*} "*) ;; *) l="$l $w" ;; esac; done
+  [ -z "$l" ] || { fact detect dhcp_addrs "${l# }"; log "RESULT dhcp-addrs=${l# }"; }
 }
 # END guestaddrs -----------------------------------------------------------------
 
@@ -5796,14 +8499,14 @@ for dev in $(all_blockdevs); do
   case "$fstype" in
     ext2|ext3|ext4|xfs|reiserfs|jfs|f2fs)
       [ "$(opt fix_linux 1)" = 1 ] || continue
-      mount -o ro "$dev" "$P" 2>/dev/null || continue
+      why=$(mount -o ro "$dev" "$P" 2>&1) || { not_opened "$dev" "$fstype" "$why"; continue; }
       isroot=0; [ -f "$P/etc/fstab" ] && { [ -e "$P/etc/os-release" ] || [ -e "$P/bin/sh" ] || [ -e "$P/usr/bin" ]; } && isroot=1
       umount "$P"
       [ "$isroot" = 1 ] && { FOUND_OS=1; fact detect linux_root "$dev ($fstype)"; if as_is_skip linux; then AS_IS_LEFT=$((AS_IS_LEFT+1)); log "Linux system on $dev: left as it is (adapt=0), not opened"; else fix_linux_root "$dev"; fi; } ;;
     btrfs)
       [ "$(opt fix_linux 1)" = 1 ] || continue
       for sv in "" @ root; do
-        mount -o "ro${sv:+,subvol=$sv}" "$dev" "$P" 2>/dev/null || continue
+        why=$(mount -o "ro${sv:+,subvol=$sv}" "$dev" "$P" 2>&1) || { [ -n "$sv" ] && continue; not_opened "$dev" "$fstype" "$why"; break; }
         isroot=0; [ -f "$P/etc/fstab" ] && isroot=1
         # Which subvolume the file system's default is, for the record: on a
         # system with snapshots it is one of them (openSUSE:
@@ -5813,12 +8516,21 @@ for dev in $(all_blockdevs); do
         umount "$P"
         [ "$isroot" = 1 ] && { FOUND_OS=1; fact detect linux_root "$dev (btrfs${sv:+ subvol=$sv}${svd:+, the default subvolume $svd})"; if as_is_skip linux; then AS_IS_LEFT=$((AS_IS_LEFT+1)); log "Linux system on $dev: left as it is (adapt=0), not opened"; else fix_linux_root "$dev" "${sv:+subvol=$sv}"; fi; break; }
       done ;;
-    ntfs)
+    zfs_member|bcachefs|nilfs2|ufs|vxfs) not_opened "$dev" "$fstype" "unknown filesystem type" ;;
+    ntfs|vfat) # Windows XP and older can stand on FAT32
       [ "$(opt fix_windows 1)" = 1 ] || continue
-      mount -t ntfs3 -o ro "$dev" "$P" 2>/dev/null || mount -t ntfs-3g -o ro "$dev" "$P" 2>/dev/null || continue
+      if [ "$fstype" = vfat ]; then
+        case "$(parttype_of "$dev")" in c12a7328-f81f-11d2-ba4b-00a0c93ec93b|0xef) continue ;; esac # the start partition of UEFI: fix_esp
+        mount -t vfat -o ro "$dev" "$P" 2>/dev/null || continue
+      else
+        mount -t ntfs3 -o ro "$dev" "$P" 2>/dev/null || mount -t ntfs-3g -o ro "$dev" "$P" 2>/dev/null || continue
+      fi
       iswin=0; { ci "$P" Windows System32 config >/dev/null || ci "$P" WINNT System32 config >/dev/null; } && iswin=1
       umount "$P"
-      [ "$iswin" = 1 ] && { FOUND_OS=1; fact detect windows_system "$dev"; if as_is_skip windows; then AS_IS_LEFT=$((AS_IS_LEFT+1)); log "Windows on $dev: left as it is (adapt=0), not opened"; else fix_windows "$dev"; fi; } ;;
+      [ "$iswin" = 1 ] && { FOUND_OS=1; fact detect windows_system "$dev"; if as_is_skip windows; then AS_IS_LEFT=$((AS_IS_LEFT+1)); log "Windows on $dev: left as it is (adapt=0), not opened"; else
+        wdone=$WINDOWS_DONE; WINDOWS_DONE=0; fix_windows "$dev"
+        if [ "$WINDOWS_DONE" != 0 ]; then starts_is yes; else starts_is unknown "the Windows on $dev could not be given the drivers for the new VM's disk (see the WARN lines)"; WINDOWS_DONE=$wdone; fi
+      fi; } ;;
   esac
 done
 report_encrypted
@@ -5838,7 +8550,9 @@ elif [ "$(opt fix_uefi 1)" = 1 ]; then
   HAS_ESP=0
   for dev in $(all_blockdevs); do
     [ "$(fstype_of "$dev")" = vfat ] || continue
-    case "$(parttype_of "$dev")" in c12a7328-f81f-11d2-ba4b-00a0c93ec93b|0xef) HAS_ESP=1; fix_esp "$dev" ;; esac
+    # A RAID set has no partition type: it is the EFI partition, kept on two
+    # disks, when it holds what one holds.
+    case "$(parttype_of "$dev"):$dev" in c12a7328-f81f-11d2-ba4b-00a0c93ec93b:*|0xef:*|:/dev/md*) HAS_ESP=1; fix_esp "$dev" ;; esac
   done
   [ "$HAS_ESP" = 1 ] || mark uefi skip "no EFI system partition on the destination disks (BIOS boot)"
 else
@@ -5848,6 +8562,8 @@ fi
 if [ "$AGENT_CLEANUP_DONE" != 1 ]; then
   if [ "$(opt agent_cleanup 0)" = 1 ]; then
     mark agent-cleanup skip "no $(opt agent_os '') system was adapted on these disks, so the copy of the agent was not looked for"
+  elif [ "$AC_REMOVED" -gt 0 ]; then
+    mark agent-cleanup ok "the job keeps the agent, or nothing was installed on the source; what hcimig had noted there was removed from the copy: $AC_REMOVED"
   else
     mark agent-cleanup skip "not asked: the job keeps the agent, or nothing was installed on the source"
   fi
@@ -5873,12 +8589,15 @@ if [ "$FOUND_OS" != 1 ]; then
     log "no Linux or Windows installation recognized on the destination disks; data copied, nothing adapted"
   fi
 fi
+starts_result
 [ "$FIRMWARE" = uefi ] && log "reminder: this guest boots with UEFI; the VM firmware must be UEFI"
 ga_result
 fact cleanup warnings "$WARNINGS"
 log "RESULT warnings=$WARNINGS"
 if [ "$WARNINGS" -gt 0 ]; then
   log "finished with $WARNINGS warning(s) - read the WARN lines above before booting the VM"
+elif [ "$LINUX_DONE$WINDOWS_DONE" = 00 ]; then
+  log "finished: nothing was adapted"
 else
   log "finished: guest adapted, no warnings"
 fi

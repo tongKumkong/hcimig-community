@@ -20,6 +20,7 @@ import (
 func scriptSelfCheck() string {
 	return prelude + `$r = @{}
 try { $os = Get-WmiObject Win32_OperatingSystem; $r.os=[string]$os.Caption; $r.os_version=[string]$os.Version; $r.build=[string]$os.BuildNumber } catch { $r.os_error=[string]$_.Exception.Message }
+try { $r.ubr=[string](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR } catch {}
 $r.ps_version=[string]$PSVersionTable.PSVersion
 $r.module=[bool](Get-Module -ListAvailable -Name Hyper-V)
 $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -30,6 +31,7 @@ $paths = @()
 $names = @{}
 try { $vms=@(Get-VM); $r.vms=$vms.Count; foreach($v in $vms){ $names[([string]$v.Id).ToUpper()] = [string]$v.Name; if($v.SnapshotFileLocation){ $paths += [string]$v.SnapshotFileLocation } } } catch { $r.vms_error=[string]$_.Exception.Message }
 try { $r.refpoints = @(Get-WmiObject -Namespace 'root\virtualization\v2' -Class Msvm_VirtualSystemReferencePoint | Where-Object { [string]$_.ElementName -like 'hcimig-*' } | ForEach-Object { @{ id=[string]$_.InstanceID; name=[string]$_.ElementName; vm=[string]$_.VirtualSystemIdentifier; vm_name=[string]$names[([string]$_.VirtualSystemIdentifier).ToUpper()] } }); $r.refpoints_asked=$true } catch { $r.refpoints_error=[string]$_.Exception.Message }
+try { ` + ownCheckpointsPS + `$r.checkpoints = $cps } catch {}
 try { $paths += [string](Get-VMHost).VirtualHardDiskPath } catch {}
 $sp = @(); $seen = @{}
 foreach($x in $paths){
@@ -46,6 +48,7 @@ type psSelf struct {
 	OS            string `json:"os"`
 	OSVersion     string `json:"os_version"`
 	Build         string `json:"build"`
+	UBR           string `json:"ubr"` // the last number of the build: which monthly update is installed
 	OSError       string `json:"os_error"`
 	PSVersion     string `json:"ps_version"`
 	Module        flag   `json:"module"`
@@ -67,8 +70,10 @@ type psSelf struct {
 		VM     string `json:"vm"`
 		VMName string `json:"vm_name"`
 	}] `json:"refpoints"`
-	RefPointsAsked flag   `json:"refpoints_asked"`
-	RefPointsError string `json:"refpoints_error"`
+	RefPointsAsked flag `json:"refpoints_asked"`
+	// hcimig's checkpoints and the recovery checkpoints of others.
+	Checkpoints    list[psOwnCheckpoint] `json:"checkpoints"`
+	RefPointsError string                `json:"refpoints_error"`
 }
 
 // SelfCheck checks, read-only, what the host agent needs on this Hyper-V
@@ -112,6 +117,9 @@ func (c *Client) SelfCheck(ctx context.Context, target string) *compat.Report {
 		rn.Run(vs, func(ck *compat.Check) error {
 			*ck = r.VersionCheck("hyperv")
 			ck.Detail = strings.TrimSpace(s.OS + " " + s.OSVersion)
+			if s.UBR != "" {
+				ck.Detail += "." + s.UBR
+			}
 			if !r.Tested {
 				// In Windows' own names: the list holds build numbers.
 				ck.Detail += ": not tested with this Windows version (tested: Windows Server 2022)"
@@ -250,9 +258,9 @@ func (c *Client) SelfCheck(ctx context.Context, target string) *compat.Report {
 				for _, s := range slots {
 					reach = append(reach, fmt.Sprintf("disk %s up to %s", s, transfer.Human(p.Reach[s])))
 				}
-				unParts = append(unParts, fmt.Sprintf("%s (job %s, %s, a copy %s part way; compared %s)", n, p.Job, p.Made.Format("2006-01-02 15:04"), p.Unfinished, strings.Join(reach, ", ")))
+				unParts = append(unParts, fmt.Sprintf("%s (job %s, %s, a copy %s part way; compared %s)", n, p.Job, p.Made.UTC().Format("2006-01-02 15:04 UTC"), p.Unfinished, strings.Join(reach, ", ")))
 			} else {
-				parts = append(parts, fmt.Sprintf("%s (job %s, %s)", n, p.Job, p.Made.Format("2006-01-02 15:04")))
+				parts = append(parts, fmt.Sprintf("%s (job %s, %s)", n, p.Job, p.Made.UTC().Format("2006-01-02 15:04 UTC")))
 			}
 			old = old || time.Since(p.Made) > refPointOld
 		}
@@ -261,7 +269,7 @@ func (c *Client) SelfCheck(ctx context.Context, target string) *compat.Report {
 			said = append(said, fmt.Sprintf("%d kept so that the next copy reads only what was written: %s", len(parts), strings.Join(parts, "; ")))
 		}
 		if len(unParts) > 0 {
-			said = append(said, fmt.Sprintf("%d of a copy that was paused or stopped part way, kept so that the next copy goes on from it (not a good copy: the next good copy removes it): %s", len(unParts), strings.Join(unParts, "; ")))
+			said = append(said, fmt.Sprintf("%d of a copy that did not finish (paused, stopped or broken off), kept so that the next copy goes on from it (not a good copy: the next good copy removes it): %s", len(unParts), strings.Join(unParts, "; ")))
 		}
 		if leftLine != "" {
 			said = append(said, leftLine)
@@ -269,7 +277,7 @@ func (c *Client) SelfCheck(ctx context.Context, target string) *compat.Report {
 		ck.Detail = strings.Join(said, ". ")
 		var fixes []string
 		if old {
-			fixes = append(fixes, "a reference point older than 14 days may be left behind: delete the job in the console (its reference points go with it) or remove hcimig from this host")
+			fixes = append(fixes, "a reference point older than 14 days may be left behind: remove its machine in the console (its reference points go with it), or remove hcimig from this host")
 		}
 		if leftFix != "" {
 			fixes = append(fixes, "for those left over: "+leftFix)
@@ -280,6 +288,16 @@ func (c *Client) SelfCheck(ctx context.Context, target string) *compat.Report {
 		}
 		return nil
 	})
+	if s != nil {
+		// A line only when there is one to do something about.
+		if left := c.leftOf(s.Checkpoints, false); len(left) > 0 {
+			rn.Run(compat.Spec{ID: "left-checkpoints", Title: "Checkpoints left by hcimig"}, func(ck *compat.Check) error {
+				ck.Status = compat.Warn
+				ck.Detail, ck.Fix = leftCheckpointWords(left)
+				return nil
+			})
+		}
+	}
 	return rn.Done()
 }
 

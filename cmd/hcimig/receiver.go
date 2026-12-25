@@ -115,14 +115,14 @@ func receiverMain(args []string) {
 func afterFinal(action string) {
 	switch action {
 	case "poweroff", "reboot":
-		logf("final pass done: %s in 5 seconds", action)
+		logf("final copy done: %s in 5 seconds", action)
 		time.Sleep(5 * time.Second)
 		exec.Command("sync").Run()
 		if err := exec.Command("systemctl", action).Run(); err != nil {
 			exec.Command(action, "-f").Run()
 		}
 	default:
-		logf("final pass done. Detach the boot ISO, set the VM to boot from disk and restart it.")
+		logf("final copy done. Take the boot image out of the CD drive, set the VM to boot from its disk and restart it.")
 	}
 	_ = os.Stdout
 }

@@ -81,7 +81,8 @@ def main():
     elif o.disk_bus in ("megasas", "megasas-gen2"):
         drive += ["-device", o.disk_bus + ",id=hba", "-device", "scsi-hd,drive=disk0,bus=hba.0,bootindex=5"]
     elif o.disk_bus == "mptsas":
-        drive += ["-device", "mptsas1068,id=hba", "-device", "scsi-hd,drive=disk0,bus=hba.0,bootindex=5"]
+        # A SAS disk has an address (WWN); the kernel's driver passes over one without.
+        drive += ["-device", "mptsas1068,id=hba", "-device", "scsi-hd,drive=disk0,bus=hba.0,bootindex=5,wwn=0x5000c500a1b2c3d4"]
     elif o.disk_bus == "nvme":
         drive += ["-device", "nvme,drive=disk0,serial=hcimigtest,bootindex=5"]
     elif o.disk_bus == "ahci":

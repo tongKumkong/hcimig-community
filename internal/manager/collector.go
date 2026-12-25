@@ -40,6 +40,10 @@ type Collector struct {
 	IP        string            `json:"ip,omitempty"`
 	GW        string            `json:"gw,omitempty"`
 	DNS       string            `json:"dns,omitempty"`
+	// CPUs, MemoryMB: the size its VM is made with, as ordered (0: the
+	// default) or as an update found it on the platform.
+	CPUs     int `json:"cpus,omitempty"`
+	MemoryMB int `json:"memory_mb,omitempty"`
 	// Remote: the collector is at another site and reaches the manager
 	// through the public listener with the join code JoinCode (an id).
 	Remote   bool   `json:"remote,omitempty"`
@@ -111,6 +115,9 @@ func (m *Manager) restoreCollectors() {
 		if c.Kind == "hyperv" {
 			if col.State == "removing" {
 				col.State = "ready" // asked again from the console if still wanted
+				if n := m.Nodes[col.NodeID]; n != nil {
+					n.Removal = nil // and is told again then
+				}
 			}
 			continue
 		}
@@ -232,6 +239,12 @@ func (m *Manager) reconcileCollector(n *Node) {
 }
 
 func (m *Manager) attachSpec(c *Connection, ref, name string) *collector.Attach {
+	a := m.attachOf(c, ref, name)
+	a.Ran = m.readerRan(c, ref)
+	return a
+}
+
+func (m *Manager) attachOf(c *Connection, ref, name string) *collector.Attach {
 	if c.Kind == "hyperv" {
 		return &collector.Attach{Kind: "hyperv", Connection: c.Name, VM: ref, Name: name}
 	}
@@ -268,17 +281,17 @@ func (m *Manager) attachViaCollector(c *Connection, ref, name string) (handled b
 	}
 	if n == nil || !n.online() {
 		if c.Kind == "hyperv" {
-			return true, fmt.Errorf("the hcimig host agent on %s is not reporting: run the command from Add a machine > Hyper-V VM on it again", col.Name)
+			return true, errors.New(hostSilentText(col.Name))
 		}
 		if col.wants(ref) {
-			return true, fmt.Errorf("VM %s is read through the collector %s %s, which is not reporting; open its console in %s", ref, col.Name, siteWhere(c.Kind), siteConsole(c.Kind))
+			return true, fmt.Errorf("VM %s is read through the collector %s %s, which is not reporting in: check that its VM is on; its console in %s shows the network state", ref, col.Name, siteWhere(c.Kind), siteConsole(c.Kind))
 		}
 		return false, nil // as without a collector
 	}
 	if col.wants(ref) {
 		for _, v := range collectorStatus(n).VMs {
 			if v.VM == ref && v.Running {
-				return true, errors.New("this VM is already added")
+				return true, errAlreadyAdded
 			}
 		}
 	} else {
@@ -376,9 +389,19 @@ func placesJSON(ps []vmware.Place) map[string]interface{} {
 			defDS = p.Datastores[0].Name // largest free space first
 		}
 		out = append(out, map[string]interface{}{"name": p.Name, "datacenter": p.Datacenter, "cluster": p.Cluster, "datastores": dss, "networks": nets,
-			"default_datastore": defDS, "default_network": defNet})
+			"default_datastore": defDS, "default_network": defNet, "default_cpus": collectorCPUs(p)})
 	}
 	return map[string]interface{}{"places": out, "default_place": best}
+}
+
+// collectorCPUs is what a collector gets unless somebody says otherwise. All
+// copies of its site are hashed, compressed and encrypted there: its CPUs
+// are what limits them first.
+func collectorCPUs(p vmware.Place) int {
+	if p.HostCPUs > 0 && p.HostCPUs < 4 {
+		return p.HostCPUs
+	}
+	return 4
 }
 
 func findPlace(ps []vmware.Place, name string) (vmware.Place, bool) {
@@ -391,7 +414,7 @@ func findPlace(ps []vmware.Place, name string) (vmware.Place, bool) {
 }
 
 // CollectorReq is the body of POST /api/connections/<name>/collector. Empty
-// place, datastore or network take the recommended default.
+// place, datastore, network or cpus take the recommended default.
 type CollectorReq struct {
 	Place     string `json:"place"`
 	Datastore string `json:"datastore"`
@@ -399,6 +422,10 @@ type CollectorReq struct {
 	IP        string `json:"ip"`
 	GW        string `json:"gw"`
 	DNS       string `json:"dns"`
+	CPUs      int    `json:"cpus"`
+	// MemoryMB: 0: 4096. Every VM that is read keeps some of it (room.go in
+	// internal/collector).
+	MemoryMB int `json:"memory_mb"`
 	// Remote: the collector is at another site (public address + join code).
 	Remote bool `json:"remote"`
 }
@@ -408,6 +435,12 @@ type CollectorReq struct {
 func (m *Manager) deployCollector(c *Connection, in CollectorReq) (*Collector, error) {
 	if !collectorKind(c.Kind) {
 		return nil, errors.New("a collector is for vCenter, ESXi, Nutanix AHV or Sangfor SCP connections")
+	}
+	if in.CPUs < 0 || in.CPUs > 32 {
+		return nil, errors.New("cpus: 1 to 32 for a collector")
+	}
+	if in.MemoryMB != 0 && (in.MemoryMB < 2048 || in.MemoryMB > 262144 || in.MemoryMB%4 != 0) {
+		return nil, errors.New("memory_mb: 2048 to 262144 for a collector, in steps of 4")
 	}
 	m.mu.Lock()
 	if old := c.Collector; old != nil {
@@ -472,12 +505,18 @@ func (m *Manager) deployCollector(c *Connection, in CollectorReq) (*Collector, e
 		}
 		return nil, fmt.Errorf("%s has no datastore %q or no network %q", p.Name, in.Datastore, in.Network)
 	}
+	if in.CPUs == 0 {
+		in.CPUs = collectorCPUs(p)
+	}
+	if in.MemoryMB == 0 {
+		in.MemoryMB = 4096
+	}
 	in.IP, in.GW, in.DNS = strings.TrimSpace(in.IP), strings.TrimSpace(in.GW), strings.TrimSpace(in.DNS)
 	if in.IP != "" && !strings.Contains(in.IP, "/") {
 		in.IP += "/24"
 	}
 	name := "hcimig-collector-" + proto.NewToken()[:4]
-	col := &Collector{Name: name, Place: p.Name, Datastore: in.Datastore, Network: in.Network,
+	col := &Collector{Name: name, Place: p.Name, Datastore: in.Datastore, Network: in.Network, CPUs: in.CPUs, MemoryMB: in.MemoryMB,
 		IP: in.IP, GW: in.GW, DNS: in.DNS, State: "uploading", Started: time.Now(), Remote: in.Remote, Built: m.cfg.Version}
 	col.ISO = cl.isoName(col, nil, "")
 	m.mu.Lock()
@@ -505,8 +544,8 @@ func (m *Manager) deployCollector(c *Connection, in CollectorReq) (*Collector, e
 	c.Collector = col
 	m.save()
 	m.mu.Unlock()
-	m.tr.Event(trace.Info, "collector.upload", fmt.Sprintf("deploying collector %s on %s (%s, %s, network %s)", name, c.Name, p.Name, in.Datastore, in.Network),
-		trace.F{"collector": name, "connection": c.Name, "place": p.Name, "datastore": in.Datastore, "network": in.Network, "ip": in.IP, "gw": in.GW})
+	m.tr.Event(trace.Info, "collector.upload", fmt.Sprintf("deploying collector %s on %s (%s, %s, network %s, %d CPU, %d MB)", name, c.Name, p.Name, in.Datastore, in.Network, in.CPUs, in.MemoryMB),
+		trace.F{"collector": name, "connection": c.Name, "place": p.Name, "datastore": in.Datastore, "network": in.Network, "cpus": in.CPUs, "memory_mb": in.MemoryMB, "ip": in.IP, "gw": in.GW})
 	go m.runDeploy(c, col, cl)
 	return col, nil
 }
@@ -630,8 +669,8 @@ func (m *Manager) runDeploy(c *Connection, col *Collector, cl collectorSite) {
 		}
 		if time.Now().After(deadline) {
 			col.Late = true
-			col.Detail = fmt.Sprintf("The collector VM %s was started %s ago but has not reported in. Open its console in %s: "+
-				"the screen there shows its network status and lets you set an address (key 2) or the manager's address (key 3).", col.Name, m.collectorWait.Round(time.Second), siteConsole(c.Kind))
+			col.Detail = fmt.Sprintf("The collector VM %s was started %s ago and has not reported in. Open its console in %s: "+
+				"it shows the network state, and you can set its IP address there (key 2) or the manager's address (key 3).", col.Name, roundMin(m.collectorWait), siteConsole(c.Kind))
 			m.save()
 			m.mu.Unlock()
 			m.tr.Event(trace.Warn, "collector.enroll", col.Detail, trace.F{"collector": col.Name, "connection": c.Name, "vm_ref": ref})
@@ -699,13 +738,7 @@ func (m *Manager) runRemove(c *Connection, col *Collector, n *Node) {
 			}
 		}
 		on := n.online()
-		taken := true
-		for _, q := range n.queue {
-			if q.Cmd == "detach" {
-				taken = false
-			}
-		}
-		told := taken && n.statusSeq > n.takenSeq
+		told := !n.ordered("detach") && n.statusSeq > n.takenSeq
 		m.mu.Unlock()
 		if told && running == 0 || !on {
 			stopped = true
@@ -714,7 +747,7 @@ func (m *Manager) runRemove(c *Connection, col *Collector, n *Node) {
 	}
 	switch {
 	case !online:
-		sp.Skip("the collector is not reporting: its readers stop when its VM is powered off")
+		sp.Skip("the collector is not reporting in: its readers stop when its VM is powered off")
 	case !stopped:
 		sp.Event(trace.Warn, "readers did not stop in time; the VM is powered off anyway", nil)
 		sp.End(nil)
@@ -858,7 +891,7 @@ func (m *Manager) hCollector(w http.ResponseWriter, r *http.Request, c *Connecti
 			fail(w, 400, err)
 			return
 		}
-		out := map[string]interface{}{"name": col.Name, "place": col.Place, "datastore": col.Datastore, "network": col.Network, "remote": col.Remote}
+		out := map[string]interface{}{"name": col.Name, "place": col.Place, "datastore": col.Datastore, "network": col.Network, "cpus": col.CPUs, "memory_mb": col.MemoryMB, "remote": col.Remote}
 		m.mu.Lock()
 		if jc := m.Codes[col.JoinCode]; jc != nil {
 			out["join_expires"] = jc.Expires

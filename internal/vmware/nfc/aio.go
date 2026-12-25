@@ -9,6 +9,7 @@ package nfc
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -361,6 +362,15 @@ func (c *Conn) OpenDisk(path string) (uint64, error) {
 		return 0, err
 	}
 	return ParseOpenReply(o.payload)
+}
+
+// OpenDiskContext is OpenDisk that ends with ctx, and the session with it.
+func (c *Conn) OpenDiskContext(ctx context.Context, path string) (h uint64, err error) {
+	err = until(ctx, func() { c.fail(ErrClosed) }, func() (e error) {
+		h, e = c.OpenDisk(path)
+		return e
+	})
+	return h, err
 }
 
 // Allocation asks for the allocation bitmap of n chunks of chunkBytes from

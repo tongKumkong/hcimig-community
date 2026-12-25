@@ -303,7 +303,7 @@ func TestOldToolsOutcomes(t *testing.T) {
 		{"fail", "old-failed", "1603", "edited,msi", "failed", "did not remove it (status 1603, 95 s)", "is still installed in the new VM: its uninstall failed", "oldtools.failed"},
 		{"busy", "old-left", "null", "in-use", "kept", "works with a VMware driver", "", "oldtools.left"},
 		{"onvm", "old-left", "null", "on-vmware", "kept", "runs on VMware", "", "oldtools.left"},
-		{"net", "old-ok", "0", "edited,net-changed", "removed", "LOOK AT THE NETWORK", "an address was no longer on its network card", "oldtools.removed"},
+		{"net", "old-ok", "0", "edited,net-changed", "removed", "Look at the network of the new VM", "an IP address was no longer on its network card", "oldtools.removed"},
 		{"boot", "old-failed", "null", "restarted", "failed", "Windows restarted while its uninstall ran", "is still installed in the new VM", "oldtools.failed"},
 		{"held", "old-failed", "null", "locked", "failed", "held the cached installer open", "is still installed in the new VM", "oldtools.failed"},
 		{"odd", "old-failed", "99999999", "<script>,../x,msi", "failed", "did not remove it (95 s)", "is still installed in the new VM", "oldtools.failed"},
@@ -332,7 +332,7 @@ func TestOldToolsOutcomes(t *testing.T) {
 		if c.todo != "" && (!strings.Contains(todo, c.todo) || !strings.Contains(th, "VMware Tools 12.3.5.22544099")) {
 			t.Errorf("%s: to-do\n%s\n%s", c.id, todo, th)
 		}
-		if strings.Contains(todo, "Windows: uninstall the old platform's tools") {
+		if strings.Contains(todo, "Windows: uninstall the old platform's guest tools") {
 			t.Errorf("%s: the to-do from before the adaptation knew is still there:\n%s", c.id, todo)
 		}
 		if r.events(c.level) != n+1 {
@@ -415,8 +415,8 @@ func TestOldToolsNotReported(t *testing.T) {
 	if early != "scheduled" {
 		t.Fatalf("before the wait is over: %s", early)
 	}
-	if o.State != "not-reported" || !strings.Contains(o.Why, "hcimig-oldtools.log") || said != 1 || !strings.Contains(d, "no word from the new VM") ||
-		!strings.Contains(todo, "no report came back: look in the new VM") {
+	if o.State != "not-reported" || !strings.Contains(o.Why, "hcimig-oldtools.log") || said != 1 || !strings.Contains(d, "the new VM has not said whether it was uninstalled") ||
+		!strings.Contains(todo, "no report came back. Look in the new VM") {
 		t.Fatalf("not reported: %+v\n%s\n%s (said %d times)", o, d, todo, said)
 	}
 	if c := r.post(code, oldRep(j.ID, "old-ok", "0", "plain", "VMware Tools 12.3.5.22544099")); c != 200 {
@@ -442,7 +442,7 @@ func TestOldToolsInTheReport(t *testing.T) {
 		return strings.Join(rm.todo(reportWords["en"]), "\n"), reportViewOf(rm, reportWords["en"]).OldToolsText, oldToolsCell(rm)
 	}
 	todo, text, cell := todoOf("older", "[finalize] RESULT virtio=yes")
-	if !strings.Contains(todo, "Windows: uninstall the old platform's tools") || text != "" || cell != "" {
+	if !strings.Contains(todo, "Windows: uninstall the old platform's guest tools") || text != "" || cell != "" {
 		t.Errorf("an adaptation that did not say: %q %q\n%s", text, cell, todo)
 	}
 	todo, text, cell = todoOf("clean", "[finalize] RESULT oldtools=none")
@@ -454,7 +454,7 @@ func TestOldToolsInTheReport(t *testing.T) {
 		t.Errorf("Nutanix Guest Tools: %q\n%s", text, todo)
 	}
 	todo, text, cell = todoOf("off", "[finalize] RESULT oldtools=off|VMware Tools|12.3.5|switched off, in Settings or for this migration")
-	if !strings.Contains(todo, "VMware Tools 12.3.5 stays in the new VM because its removal was switched off") || cell != "VMware Tools 12.3.5: off" {
+	if !strings.Contains(todo, "VMware Tools 12.3.5 stays in the new VM, because its removal was switched off") || cell != "VMware Tools 12.3.5: off" {
 		t.Errorf("switched off: %q %q\n%s", text, cell, todo)
 	}
 	todo, text, _ = todoOf("lin", "[finalize] RESULT oldtools=removed|open-vm-tools|2:12.3.5-3|packages removed\n[finalize] RESULT oldtools=kept|Linux Integration Services (Hyper-V)|4.3|another installed package needs it")

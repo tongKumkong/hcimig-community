@@ -24,6 +24,7 @@ import (
 	"hcimig/internal/proto"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
+	"hcimig/internal/vmware"
 )
 
 // announceOnce prints the support level of an untested route once.
@@ -130,9 +131,9 @@ func hypervListVMs() {
 		fatal("%v", err)
 	}
 	fmt.Printf("Hyper-V host %s (%s)\n", h.Name, h.OS)
-	fmt.Printf("%-36s %-32s %-8s %3s %4s %7s %9s %s\n", "ID", "NAME", "STATE", "GEN", "CPU", "MEM MB", "DISKS", "NOTES")
+	fmt.Printf("%-36s %-32s %-8s %3s %4s %7s %9s %-32s %s\n", "ID", "NAME", "STATE", "GEN", "CPU", "MEM MB", "DISKS", "SYSTEM", "NOTES")
 	for _, v := range vms {
-		fmt.Printf("%-36s %-32.32s %-8s %3d %4d %7d %9s %s\n", v.ID, v.Name, v.State, v.Generation, v.CPUs, v.MemoryMB, transfer.Human(v.DiskBytes), strings.Join(v.Notes, "; "))
+		fmt.Printf("%-36s %-32.32s %-8s %3d %4d %7d %9s %-32.32s %s\n", v.ID, v.Name, v.State, v.Generation, v.CPUs, v.MemoryMB, transfer.Human(v.DiskBytes), orDash(v.System, ""), strings.Join(v.Notes, "; "))
 	}
 }
 
@@ -152,10 +153,12 @@ func hypervSourceWith(c *hyperv.Client, ref string) *passSource {
 	}
 	logf("Hyper-V: VM %q (%s) is %s, generation %d", vm.Name, vm.ID, vm.State, vm.Generation)
 	var ps *passSource
+	job := "" // the job of the last open: its reference points are asked for
 	ps = &passSource{
 		checkFirst: true,
 		name:       vm.Name,
 		platform:   "hyperv",
+		recordKept: func(token string) bool { return c.RecordKept(job, token) },
 		inventory: func() (*inventory.Machine, error) {
 			cfg := ps.spaceCfg
 			c.SetSpace(&cfg)
@@ -164,8 +167,10 @@ func hypervSourceWith(c *hyperv.Client, ref string) *passSource {
 		// The free space of the volumes of the VM's disks, before anything
 		// is done to the source for a final copy (space.go).
 		spaceCheck: func() error { return c.CheckSpace(ctx, vm.ID, ps.spaceCfg, true) },
+		refuses:    func(finalAsk) error { return c.WouldRefuse(ctx, vm.ID, vm.Name) },
 		open: func(lt *trace.Logger, quiesce bool, disks []string) (*inventory.Machine, []transfer.SourceDisk, func() error, error) {
 			supportEvent(lt, "hyperv")
+			job = lt.Job()
 			ps.space, ps.spaceBefore, ps.spaceWord = nil, nil, "checkpoint"
 			sp := lt.Step("source.snapshot", trace.F{"vm": vm.Name, "vm_id": vm.ID, "state": vm.State, "generation": vm.Generation})
 			cfg := ps.spaceCfg
@@ -218,10 +223,11 @@ func hypervSourceWith(c *hyperv.Client, ref string) *passSource {
 			}
 			cleanup := func() error {
 				if !ps.copied.Load() {
-					// Refused, stopped or failed: the last good copy's
-					// reference point stays the one to read from. Paused
-					// or stopped part way: the checkpoint is kept besides,
-					// marked unfinished, for the next copy to go on from.
+					// Refused, or the VM could not be read: the last good
+					// copy's reference point stays the one to read from.
+					// Paused, stopped or broken off part way: the checkpoint
+					// is kept besides, marked unfinished, for the next copy
+					// to go on from (partEnd).
 					if sp := ps.stoppedPart.Load(); sp != nil {
 						s.KeepUnfinished(sp.how, sp.reach)
 					} else {
@@ -238,7 +244,17 @@ func hypervSourceWith(c *hyperv.Client, ref string) *passSource {
 		},
 		shutdown: func() error {
 			logf("shutting down source VM %q through Hyper-V", vm.Name)
-			return c.Shutdown(ctx, vm.ID)
+			auto, err := c.Shutdown(ctx, vm.ID)
+			switch {
+			case auto.Changed:
+				tl().Event(trace.Info, "power.source-off", fmt.Sprintf("VM %q was set to start with its host also when it was off (\"always start\"): this is \"nothing\" now, so that it does not come back beside the new VM. It is written in the VM's notes in Hyper-V, and set back when hcimig starts the VM again", vm.Name), trace.F{"vm": vm.Name, "automatic_start": "nothing", "was": "always start"})
+			case auto.Err != "":
+				tl().Event(trace.Warn, "power.source-off", fmt.Sprintf("VM %q starts with its host also when it was off (\"always start\"), and hcimig could not change that (%s): set its automatic start action to \"nothing\" in Hyper-V, or it comes back beside the new VM when the host restarts", vm.Name, auto.Err), trace.F{"vm": vm.Name})
+			}
+			return err
+		},
+		tidy: func(sp *trace.Span, left []inventory.Left) ([]inventory.Left, error) {
+			return c.RemoveLeft(ctx, tl(), vm.ID, left)
 		},
 		isOff: func() (bool, error) { return c.IsOff(ctx, vm.ID) },
 		look: func() (*manager.SourceLook, error) {
@@ -250,7 +266,14 @@ func hypervSourceWith(c *hyperv.Client, ref string) *passSource {
 		},
 		start: func() error {
 			logf("starting source VM %q again through Hyper-V", vm.Name)
-			return c.Start(ctx, vm.ID)
+			auto, err := c.Start(ctx, vm.ID)
+			switch {
+			case auto.Err != "":
+				tl().Event(trace.Warn, "power.source-on", fmt.Sprintf("the automatic start of VM %q could not be set back to \"always start\" (%s): the VM's notes in Hyper-V say what it was", vm.Name, auto.Err), trace.F{"vm": vm.Name})
+			case auto.Changed:
+				tl().Event(trace.Info, "power.source-on", fmt.Sprintf("the automatic start of VM %q is \"always start\" again", vm.Name), trace.F{"vm": vm.Name, "automatic_start": "always start"})
+			}
+			return err
 		},
 		// Hyper-V has no "connected" setting: an adapter is taken off its
 		// virtual switch. Which switch that was is written into the VM's
@@ -258,23 +281,23 @@ func hypervSourceWith(c *hyperv.Client, ref string) *passSource {
 		disconnect: func() (string, []manager.NetCard, error) {
 			logf("disconnecting the network adapters of source VM %q through Hyper-V", vm.Name)
 			was, noted, err := c.DisconnectNICs(ctx, vm.ID)
-			if err != nil {
-				return "", nil, err
-			}
-			if len(was) == 0 {
-				return "no network adapter was connected", nil, nil
-			}
 			var parts []string
 			var cards []manager.NetCard
 			for _, w := range was {
 				parts = append(parts, w.String())
 				cards = append(cards, manager.NetCard{ID: w.ID, Name: w.Name, Net: w.Switch})
 			}
+			if err != nil {
+				return "", cards, err
+			}
+			if len(was) == 0 {
+				return "no network adapter was connected", nil, nil
+			}
 			did := "disconnected: " + strings.Join(parts, "; ") + ". To go back, connect each to the same virtual switch (if the guest still shows the adapter as disconnected after that, disconnect and connect it once more: seen after the checkpoint of the final copy)"
 			if noted {
 				did += " (this is also written in the VM's notes in Hyper-V)"
 			} else {
-				did += ". THE VM'S NOTES COULD NOT BE WRITTEN: keep this line"
+				did += ". The VM's notes in Hyper-V could not be written: keep this line"
 			}
 			return did, cards, nil
 		},
@@ -295,6 +318,35 @@ func hypervSourceWith(c *hyperv.Client, ref string) *passSource {
 		},
 	}
 	return ps
+}
+
+// lostRecords takes out of a good copy's record (transfer.PassMemo) the disks
+// whose platform cannot be asked what is written after it: whoever reads a
+// name there, the manager that promises a short cutover as well as the next
+// copy, takes it for one that can. Known only once the source is released
+// (Hyper-V: its checkpoint has become a reference point, or has not). The
+// record this process keeps for the next copy changes with the report's.
+func lostRecords(lt *trace.Logger, job string, res *transfer.SendResult, kept func(token string) bool) {
+	if kept == nil || res == nil || res.Memo == nil {
+		return
+	}
+	m := *res.Memo
+	m.Changes = append([]string(nil), m.Changes...)
+	lost := 0
+	for i, t := range m.Changes {
+		if t != "" && !kept(t) {
+			m.Changes[i] = ""
+			lost++
+		}
+	}
+	if lost == 0 {
+		return
+	}
+	res.Memo = &m
+	if _, ok := passMemos.Load(job); ok {
+		passMemos.Store(job, &m)
+	}
+	lt.Event(trace.Info, "source.refpoint", fmt.Sprintf("%d of %d disk(s): the platform cannot be asked what is written after this copy; its record says so, and the next copy compares them whole", lost, len(m.Changes)), trace.F{"lost": lost, "disks": len(m.Changes)})
 }
 
 // pickDisks keeps the disks named in want (a job may send only some). Every
@@ -389,9 +441,14 @@ func hypervVMID(c *hyperv.Client, ref string) string {
 	return v.ID
 }
 
-// passInvalid reports a cleanup error that makes the pass itself wrong (a
-// VM that was off was started while it was read).
-func passInvalid(err error) bool { return errors.Is(err, hyperv.ErrStartedDuringRead) }
+// passInvalid reports a cleanup error that makes the pass itself wrong: a
+// VM that was off was started while it was read, or hcimig's snapshot was
+// deleted by somebody else during the final copy. After an ordinary copy the
+// latter is no loss: the next copy brings what it read too new or too old,
+// because VMware's record names every block written since the snapshot.
+func passInvalid(err error, final bool) bool {
+	return errors.Is(err, hyperv.ErrStartedDuringRead) || final && errors.Is(err, vmware.ErrSnapshotDeleted)
+}
 
 // ---------------------------------------------------------------------------
 // hcimig hyperv-host: the manager's reader on a Hyper-V host
@@ -454,6 +511,7 @@ func hypervHostMain(args []string) {
 	startTrace("collector", host, &lo, spool)
 	if svc != nil {
 		logStateCheck()
+		go hostTask.refresh()
 	}
 	hypervHostStarts()
 	c := newMgrClient(*mgr, cred)
@@ -564,6 +622,12 @@ func hypervHostMain(args []string) {
 			}
 		case "detach":
 			sup.Detach(cmd.Connection, cmd.VM)
+			if cmd.Options["moved"] == "1" {
+				// The VM is on another host now and its reader starts there.
+				// What this host knows of its reference points stays: the VM
+				// may come back, as after the update of a cluster.
+				return
+			}
 			// The job was deleted or taken over: its reference points
 			// are given back.
 			if id := hypervVMID(hc, cmd.VM); id != "" {
@@ -579,9 +643,11 @@ func hypervHostMain(args []string) {
 			// its checkpoint into a reference point.
 			if id := hypervVMID(hc, cmd.VM); id != "" && cmd.Job != "" {
 				go func(id, job string) {
-					for i := 0; i < 2; i++ {
-						if left := hc.DropJob(context.Background(), id, job); left > 0 {
-							logf("reference points of job %s on VM %s: %d could not be removed now; they go when the VM is no longer read or hcimig is removed from this host", job, id, left)
+					// Longer while some are left: the merge of the final
+					// copy's checkpoint goes on beside the cutover.
+					for i, left := 0, 0; i < 2 || (left > 0 && i < 30); i++ {
+						if left = hc.DropJob(context.Background(), id, job); left > 0 {
+							logf("reference points of job %s on VM %s: %d could not be removed now; tried again, and at the latest they go when the VM is no longer read or hcimig is removed from this host", job, id, left)
 						}
 						time.Sleep(2 * time.Minute)
 					}
@@ -592,10 +658,11 @@ func hypervHostMain(args []string) {
 		case "check":
 			if cmd.Options["remove_left_over"] == "1" {
 				// An operator's clean-up (ctl check --remove-left-over):
-				// only reference points named by hcimig that no record
-				// holds; then the check, which lists what is left.
+				// only checkpoints and reference points of hcimig's that
+				// no copy needs; then the check, which lists what is left.
+				copying, told := cmd.Options["copying"]
 				go func() {
-					lister.selfCheck(removeLeftOvers(hc))
+					lister.selfCheck(removeLeftOvers(hc, hyperv.DropLeft{Copying: strings.Split(copying, ","), Told: told})...)
 				}()
 				return
 			}
@@ -651,7 +718,11 @@ func hostUninstall(c *mgrClient, sup *collector.Supervisor, files *inventory.Age
 	} else {
 		dropEmptyLedger(hypervLedgerDir())
 	}
+	leftCP := dropCheckpoints(hypervClient())
 	res := u.run()
+	if len(leftCP) > 0 {
+		res.Left, res.State = append(res.Left, leftCP...), "partial"
+	}
 	if err := uninstallReport(c, "", res); err != nil {
 		logf("could not tell the manager that hcimig was removed: %v", err)
 	}
@@ -664,14 +735,68 @@ func hostUninstall(c *mgrClient, sup *collector.Supervisor, files *inventory.Age
 	os.Exit(0)
 }
 
-// removeLeftOvers removes, on an operator's request, the reference points
-// with hcimig's name that no record of this host holds, and says how many,
-// here and in the check's report (leftOverCheck), which ctl check prints and
-// the manager records for the connection.
-func removeLeftOvers(hc *hyperv.Client) compat.Check {
+// removeLeftOvers removes, on an operator's request, the checkpoints of
+// hcimig's that no running copy holds and the reference points with hcimig's
+// name that no record of this host holds, and says how many, here and in the
+// check's report (leftOverCheck), which ctl check prints and the manager
+// records for the connection.
+func removeLeftOvers(hc *hyperv.Client, o hyperv.DropLeft) (out []compat.Check) {
+	if cps, err := hc.DropLeftCheckpoints(context.Background(), o); err != nil || len(cps) > 0 {
+		ck := leftCheckpointCheck(cps, err)
+		logf("checkpoints left by an earlier copy: %s", ck.Detail)
+		out = append(out, ck)
+	}
 	gone, err := hc.DropLeftOversNamed(context.Background(), tl(), "", "")
 	ck := leftOverCheck(gone, err)
 	logf("reference points left over from an earlier copy or job: %s", ck.Detail)
+	return append(out, ck)
+}
+
+// dropCheckpoints removes the checkpoints that hcimig's readers left when
+// hcimig is removed from this host, and returns a line for each that stays:
+// what it is, why, and how it is removed.
+func dropCheckpoints(hc *hyperv.Client) (left []string) {
+	gone, err := hc.DropLeftCheckpoints(context.Background(), hyperv.DropLeft{Ended: true})
+	if err != nil {
+		tl().Event(trace.Info, "cleanup.host-agent", "Hyper-V could not be asked for checkpoints left by an earlier copy ("+err.Error()+")", nil)
+		return nil
+	}
+	for _, g := range gone {
+		if !g.Removed {
+			left = append(left, "checkpoint "+g.Words()+": not removed, "+g.Why+". To remove it, in PowerShell on the host: "+g.Line())
+			tl().Event(trace.Warn, "cleanup.host-agent", left[len(left)-1], nil)
+		}
+	}
+	return left
+}
+
+// leftCheckpointCheck: the result of an operator's clean-up of checkpoints, as
+// a line of the host check.
+func leftCheckpointCheck(gone []hyperv.LeftCheckpointGone, err error) compat.Check {
+	ck := compat.Check{ID: "left-checkpoints-removed", Title: "Checkpoints left by an earlier copy, removed on request", Status: compat.OK}
+	if err != nil {
+		ck.Status, ck.Detail = compat.Warn, "Hyper-V could not be asked ("+err.Error()+"); none was removed"
+		ck.Fix = "check again with --remove-left-over once Hyper-V answers"
+		return ck
+	}
+	var removed, left, lines []string
+	for _, g := range gone {
+		if g.Removed {
+			removed = append(removed, g.Words())
+		} else {
+			left = append(left, g.Words()+" ("+g.Why+")")
+			lines = append(lines, g.Line())
+		}
+	}
+	var said []string
+	if len(removed) > 0 {
+		said = append(said, fmt.Sprintf("%d removed, Hyper-V merges the files now: %s", len(removed), strings.Join(removed, "; ")))
+	}
+	if len(left) > 0 {
+		said = append(said, fmt.Sprintf("%d not removed: %s", len(left), strings.Join(left, "; ")))
+		ck.Status, ck.Fix = compat.Warn, "when nothing reads from it any more, remove it in PowerShell on the host: "+strings.Join(lines, "; ")
+	}
+	ck.Detail = strings.Join(said, ". ")
 	return ck
 }
 
@@ -756,8 +881,8 @@ func (l *hostLister) refresh() {
 	l.last.ListError, l.last.OS = "", h.OS
 	l.last.VMs = []collector.HostVM{}
 	for _, v := range vms {
-		l.last.VMs = append(l.last.VMs, collector.HostVM{ID: v.ID, Name: v.Name, State: v.State, Generation: v.Generation, CPUs: v.CPUs,
-			MemoryMB: v.MemoryMB, Disks: v.Disks, DiskBytes: v.DiskBytes, Checkpoints: v.Checkpoints, Notes: v.Notes})
+		l.last.VMs = append(l.last.VMs, collector.HostVM{ID: v.ID, Name: v.Name, State: v.State, Generation: v.Generation, System: v.System, CPUs: v.CPUs,
+			MemoryMB: v.MemoryMB, Dynamic: v.Dynamic, Disks: v.Disks, DiskBytes: v.DiskBytes, Checkpoints: v.Checkpoints, ReplicaMode: v.ReplicaMode, Notes: v.Notes})
 	}
 }
 

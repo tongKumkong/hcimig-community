@@ -949,8 +949,8 @@
           // Start outside the tenant (round 5): the VM starts on HCI outside its tenant;
           // offered while the machine waits for the hand-over (scp.pending).
           x.pending && (!K.canAct || K.canAct()) ? button(t('ho.anyway'), { variant: 'secondary', icon: 'play', key: 'handover-anyway-' + j.id, onClick: function () { return startAnyway(j); } }) : null,
-          // Its source is off for this cutover: the third way, back to it.
-          x.pending && (j.source_off_first || j.source_net_off_first) && (!K.canAct || K.canAct()) ? button(t('ho.giveUp'), { variant: 'quiet', key: 'handover-giveup-' + j.id, onClick: function () { return giveUp(j); } }) : null)));
+          // Its source, or its services, are off for this cutover: the third way, back to it.
+          x.pending && C.givesBack(j) && (!K.canAct || K.canAct()) ? button(t('ho.giveUp'), { variant: 'quiet', key: 'handover-giveup-' + j.id, onClick: function () { return giveUp(j); } }) : null)));
       } else if (x && (x.state === 'running')) out.appendChild(el('p', { class: 'small', 'data-handover': 'running' }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), ' ', t('ho.running')));
       else if (x && x.state === 'done') out.appendChild(el('p', { class: 'small ok-text', 'data-handover': 'done' }, icon('check'), ' ', t('ho.done', { tenant: tg.tenant_name || t('tg.noTenant'), s: x.seconds || 0 }), ' ', t(x.started ? 'ho.started' : 'ho.notStarted')));
       else if (x && x.state === 'waiting') out.appendChild(el('p', { class: 'small muted', 'data-handover': 'waiting' }, t('ho.waiting')));

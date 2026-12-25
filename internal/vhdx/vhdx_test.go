@@ -355,7 +355,7 @@ func diffChain(t *testing.T) (dir string, want []byte, parent, child, grand stri
 				break
 			}
 			switch {
-			case w.state == pbZero:
+			case w.state == pbZero || w.state == pbUnmapped:
 				copy(want[o:o+512], make([]byte, 512))
 			case w.state == pbFullyPresent || (w.state == pbPartiallyPresent && w.present(s)):
 				copy(want[o:o+512], w.data[s*512:])
@@ -392,6 +392,39 @@ func diffChain(t *testing.T) (dir string, want []byte, parent, child, grand stri
 	grand = filepath.Join(dir, "grand.avhdx")
 	writeDiffVHDX(t, grand, rawSize, mib, map[string]string{"parent_linkage": "{" + cid + "}", "relative_path": `child.avhdx`, "absolute_win32_path": `C:\nowhere\child.avhdx`}, g)
 	return
+}
+
+// A block that the guest gave back (TRIM) after a checkpoint reads as zeros,
+// not as what the file below still holds from before.
+func TestGivenBackBlocksOfAChainReadAsZeros(t *testing.T) {
+	dir := t.TempDir()
+	parent := fixture(t, dir, "dyn1m.vhdx")
+	pb, _ := os.ReadFile(parent)
+	cur, _ := activeHeader(t, pb)
+	want := rawImage()
+	const bs = 2 * mib
+	blocks := map[int64]wblock{}
+	states := []uint64{pbUnmapped, pbUndefined, pbUnmappedDraft}
+	for _, state := range states {
+		for b := int64(0); b < rawSize/bs; b++ {
+			if held := want[b*bs : (b+1)*bs]; !isZero(held) {
+				blocks[b] = wblock{state: state}
+				zero(held)
+				break
+			}
+		}
+	}
+	if len(blocks) != len(states) {
+		t.Fatal("the file below holds too little")
+	}
+	child := filepath.Join(dir, "child.avhdx")
+	writeDiffVHDX(t, child, rawSize, bs, map[string]string{"parent_linkage": "{" + guidString(pb[cur+32:cur+48]) + "}", "relative_path": `.\dyn1m.vhdx`}, blocks)
+	d, err := Open(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	compareAll(t, d, want)
 }
 
 func pat2(blk, bs int64, seed byte) []byte {

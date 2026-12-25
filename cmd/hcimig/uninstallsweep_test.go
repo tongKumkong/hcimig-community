@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/manager"
@@ -109,5 +110,138 @@ func TestShutLogDoesNotComeBack(t *testing.T) {
 	}
 	if exists(dir) {
 		t.Fatal("the folder came back")
+	}
+}
+
+// The install run keeps a log in the folders of whoever ran it. It goes with the
+// run when the service has reached the manager, and its folder when nothing else
+// is in it; until then the person is told where it lies. (W1, 2026-12-25: it was
+// still in C:\Users\hcimig\AppData\Local\hcimig on a source after its cutover.)
+func TestInstallRunTakesItsOwnLogAway(t *testing.T) {
+	old := trace.Default()
+	defer trace.SetDefault(old)
+	home := filepath.Join(t.TempDir(), "home", "noi", ".cache")
+	mine := filepath.Join(home, "hcimig", "log-spool-0123456789ab")
+	said := func() (n int) {
+		for _, e := range tl().Recent(100) {
+			if e.Step == "log.file" || strings.Contains(e.Msg, "keeps a readable log") {
+				n++
+			}
+		}
+		return n
+	}
+	startTrace("source", "src-1", &logOptions{spoolMB: 64, passing: true}, mine)
+	tl().Event(trace.Info, "test.line", "a line of the install run", nil)
+	tl().SyncFiles(2 * time.Second)
+	if !exists(filepath.Join(mine, "agent.log")) {
+		t.Fatal("the install run has no log while it runs")
+	}
+	if said() != 0 {
+		t.Fatal("the install run sent the person to a log that goes with it")
+	}
+	if sayLog(); said() != 1 {
+		t.Fatal("asked to, it does not name its log")
+	}
+	if d := installLog(&logOptions{}); d != mine {
+		t.Fatalf("the install run's own log: %q, not %q", d, mine)
+	}
+	if d := installLog(&logOptions{spoolDir: mine}); d != "" {
+		t.Fatalf("a folder that was chosen for the service too would be removed: %q", d)
+	}
+	other := spoolAt(t, filepath.Join(home, "hcimig", "log-spool-ffffffffffff"))
+	dropInstallLog(installLog(&logOptions{}))
+	if exists(mine) || !exists(other) {
+		t.Fatalf("own log there: %v, another run's log there: %v", exists(mine), exists(other))
+	}
+	os.RemoveAll(other)
+	startTrace("source", "src-1", &logOptions{spoolMB: 64, passing: true}, mine)
+	dropInstallLog(installLog(&logOptions{}))
+	if exists(filepath.Join(home, "hcimig")) || !exists(home) {
+		t.Fatal("the empty hcimig folder stayed, or more than it went")
+	}
+	dropInstallLog("") // nothing of its own: nothing happens
+
+	startTrace("source", "src-1", &logOptions{spoolMB: 64}, mine)
+	if said() != 1 {
+		t.Fatal("a run that stays does not name its log")
+	}
+	tl().CloseSpool() // Windows deletes no file that is open
+}
+
+// A folder for the log that cannot be used is said by an agent that stays, not by
+// an install run: with sudo on Ubuntu 18.04 it is the person's, and all is well.
+func TestInstallRunSaysNothingOfALogItCannotKeep(t *testing.T) {
+	old, stderr := trace.Default(), os.Stderr
+	defer func() { trace.SetDefault(old); os.Stderr = stderr }()
+	dir := t.TempDir()
+	taken := filepath.Join(dir, "log-spool-0123456789ab") // a file where the folder should be
+	if err := os.WriteFile(taken, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, passing := range []bool{true, false} {
+		f, err := os.Create(filepath.Join(dir, "said"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stderr = f
+		startTrace("source", "src-1", &logOptions{spoolMB: 64, passing: passing}, taken)
+		os.Stderr = stderr
+		f.Close()
+		b, _ := os.ReadFile(filepath.Join(dir, "said"))
+		if said := strings.Contains(string(b), "cannot be used"); said == passing {
+			t.Errorf("install run %v: said %q", passing, b)
+		}
+		if p := tl().TextPath(); p != "" {
+			t.Errorf("install run %v: its readable log would be %s", passing, p)
+		}
+	}
+}
+
+// On Windows a removal also finds the logs that install runs of earlier versions
+// left in people's profiles. A reader's log, and what hcimig did not write, stay.
+func TestRemovalFindsInstallLogsInProfiles(t *testing.T) {
+	root := realFolder(t.TempDir())
+	users := filepath.Join(root, "Users")
+	of := func(who string) string { return filepath.Join(users, who, "AppData", "Local", "hcimig") }
+	anna := spoolAt(t, filepath.Join(of("anna"), "log-spool-0123456789ab"))
+	bert := spoolAt(t, filepath.Join(of("bert"), "log-spool-aaaaaaaaaaaa"))
+	os.WriteFile(filepath.Join(of("bert"), "notes.txt"), []byte("mine"), 0o600)
+	carl := spoolAt(t, filepath.Join(of("carl"), "log-spool-bbbbbbbbbbbb"))
+	os.WriteFile(filepath.Join(carl, readerMark), []byte("host\n"), 0o600)
+	dora := spoolAt(t, filepath.Join(of("dora"), "log-spool-cccccccccccc"))
+	os.WriteFile(filepath.Join(dora, "report.docx"), []byte("mine"), 0o600)
+	os.MkdirAll(filepath.Join(users, "emil"), 0o700)
+	os.WriteFile(filepath.Join(users, "desktop.ini"), nil, 0o600)
+	prog := filepath.Join(root, "Program Files", "hcimig", "hcimig")
+	os.MkdirAll(filepath.Dir(prog), 0o700)
+	os.WriteFile(prog, []byte("x"), 0o700)
+
+	defer func(f func(bool) ([]string, []string), p func() string) { serviceRemover, peopleFolder = f, p }(serviceRemover, peopleFolder)
+	serviceRemover = func(bool) ([]string, []string) { return nil, nil }
+	peopleFolder = func() string { return users }
+	af := &inventory.AgentFiles{OS: "windows", Program: prog, InGuest: true}
+	res := (&uninstaller{files: af, removeProgram: osRemove, lt: quietTrace(), step: "cleanup.agent", sweep: []string{filepath.Join(root, "none", "hcimig")}}).run()
+	if exists(of("anna")) || exists(bert) || !exists(filepath.Join(of("bert"), "notes.txt")) {
+		t.Fatalf("anna's folder there: %v, bert's log there: %v, bert's own file there: %v", exists(of("anna")), exists(bert), exists(filepath.Join(of("bert"), "notes.txt")))
+	}
+	if !exists(filepath.Join(carl, "agent.log")) {
+		t.Fatal("the log of a reader of a host agent was removed")
+	}
+	if !exists(filepath.Join(dora, "report.docx")) {
+		t.Fatal("a file that hcimig did not write was removed")
+	}
+	if got := strings.Join(res.Removed, "\n"); !strings.Contains(got, anna) || !strings.Contains(got, bert) || strings.Contains(got, carl) {
+		t.Fatalf("removed:\n%s", got)
+	}
+	if len(res.Left) != 1 || !strings.HasPrefix(res.Left[0], dora+": ") {
+		t.Fatalf("left: %q", res.Left)
+	}
+
+	// Without a removal's sweep (a program that is no agent here) nobody's folder is looked at.
+	eva := spoolAt(t, filepath.Join(of("eva"), "log-spool-dddddddddddd"))
+	os.WriteFile(prog, []byte("x"), 0o700)
+	(&uninstaller{files: af, removeProgram: osRemove, lt: quietTrace(), step: "cleanup.agent"}).run()
+	if !exists(eva) {
+		t.Fatal("a removal without a sweep went through people's folders")
 	}
 }

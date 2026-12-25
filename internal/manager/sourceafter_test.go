@@ -78,8 +78,11 @@ func TestSourceAtCutoverIsAChoice(t *testing.T) {
 		t.Fatal("an unknown choice made a job")
 	}
 	src.Machine.Platform = "nutanix"
-	if _, err := m.CreateJob(&Job{SourceNode: src.ID, SourceAfter: "disconnect"}); err == nil || !strings.Contains(err.Error(), "Prism") {
-		t.Fatalf("Nutanix cannot be disconnected by this build: %v", err)
+	if _, err := m.CreateJob(&Job{SourceNode: src.ID, SourceAfter: "disconnect"}); err == nil || !strings.Contains(err.Error(), "is older and cannot take it off the network") || !strings.Contains(err.Error(), "Prism") {
+		t.Fatalf("a Nutanix reader of an earlier release has no call for it: %v", err)
+	}
+	if why := cannotDisconnect(&Node{Machine: &inventory.Machine{Platform: "nutanix", OffFirst: true}}); why != "" {
+		t.Fatalf("a Nutanix source is refused: %s", why)
 	}
 	// A VM read through SCP can be (since 2026-12-10: SCP's own "connect"
 	// setting of each card).
@@ -162,6 +165,8 @@ func TestNewVMStartsWhenTheSourceIsOffTheNetwork(t *testing.T) {
 					time.Sleep(time.Millisecond)
 				}
 			}()
+		} else if held {
+			go takesAndSaysNothing(m, src, done)
 		} else {
 			close(done)
 		}
@@ -196,7 +201,7 @@ func TestNewVMStartsWhenTheSourceIsOffTheNetwork(t *testing.T) {
 	}
 	held = true
 	j, src, _ = run("net-failed", "hyperv", "disconnect", "fail", false)
-	if !strings.Contains(log(j), "THE SOURCE COULD NOT BE TAKEN OFF THE NETWORK") || !strings.Contains(log(j), "disconnect it by hand") || strings.Contains(log(j), "SHUT DOWN") ||
+	if !strings.Contains(log(j), "the source could not be taken off the network") || !strings.Contains(log(j), "take it off the network yourself") || strings.Contains(log(j), "could not be shut down") ||
 		!strings.Contains(j.Detail, "not confirmed off the network") {
 		t.Fatalf("disconnect, failed: %q\n%s", j.Detail, log(j))
 	}
@@ -216,15 +221,16 @@ func TestNewVMStartsWhenTheSourceIsOffTheNetwork(t *testing.T) {
 		t.Fatalf("boot image: queue %q\n%s", queued(src), log(j))
 	}
 	// An agent that never says it disabled its cards.
-	// It is still on the network: the new VM is held, and it cannot be told
-	// again from here.
+	// It is still on the network: the new VM is held. It can be told again
+	// while it reports, not when it does not any more.
 	held = true
 	j, src, _ = run("old-agent", "linux", "disconnect", "", false)
-	if queued(src) != "disconnect-source" || !strings.Contains(log(j), "did not say that it disabled its network cards") || !strings.Contains(log(j), "NOT started") || j.SourceHold.Again {
-		t.Fatalf("old agent: queue %q hold=%+v\n%s", queued(src), j.SourceHold, log(j))
+	if !strings.Contains(log(j), "source told to disconnect its network cards") || !strings.Contains(log(j), "did not say that it disabled its network cards") || !strings.Contains(log(j), "was not started") || !j.SourceHold.Again || !j.SourceHold.Taken {
+		t.Fatalf("old agent: hold=%+v\n%s", j.SourceHold, log(j))
 	}
-	if err := m.Action("old-agent", "source-off", ""); err == nil || !strings.Contains(err.Error(), "by hand") {
-		t.Fatalf("an agent cannot be told again: %v", err)
+	src.LastSeen = time.Now().Add(-10 * time.Minute)
+	if err := m.Action("old-agent", "source-off", ""); err == nil || !strings.Contains(err.Error(), "yourself") {
+		t.Fatalf("an agent that does not report cannot be told again: %v", err)
 	}
 }
 
@@ -257,17 +263,18 @@ func TestCutoverWaitsForTheWordOfAnAgentThatIsStillRemovingItself(t *testing.T) 
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			if answer == nil {
-				return
-			}
 			for {
 				m.mu.Lock()
-				if src.Removal != nil {
+				if src.Removal != nil && len(src.queue) > 0 {
+					src.queue, src.tookAt = nil, time.Now()
 					m.mu.Unlock()
 					break
 				}
 				m.mu.Unlock()
 				time.Sleep(time.Millisecond)
+			}
+			if answer == nil {
+				return
 			}
 			time.Sleep(150 * time.Millisecond) // longer than the head start of an older build
 			m.mu.Lock()
@@ -288,7 +295,7 @@ func TestCutoverWaitsForTheWordOfAnAgentThatIsStillRemovingItself(t *testing.T) 
 		m.uninstalled(src, &UninstallResult{State: "removed", Program: "after-exit", Then: "disconnect", Shutdown: "requested", ShutdownIn: 1})
 	})
 	m.mu.Lock()
-	if j.State != "done" || j.SourceHold != nil || took < time.Second || took > 4*time.Second || strings.Contains(log(j), "NOT started") || !strings.Contains(strings.Join(calls, ";"), "start") {
+	if j.State != "done" || j.SourceHold != nil || took < time.Second || took > 4*time.Second || strings.Contains(log(j), "was not started") || !strings.Contains(strings.Join(calls, ";"), "start") {
 		t.Fatalf("slow removal: %q hold=%+v took %s %v\n%s", j.State, j.SourceHold, took, calls, log(j))
 	}
 	m.mu.Unlock()
@@ -302,7 +309,7 @@ func TestCutoverWaitsForTheWordOfAnAgentThatIsStillRemovingItself(t *testing.T) 
 		m.uninstalled(src, &UninstallResult{State: "removed", Then: "disconnect", Shutdown: "failed: 1 network card(s) of this machine are still enabled"})
 	})
 	m.mu.Lock()
-	if j.SourceHold == nil || j.SourceHold.Why != "failed" || strings.Contains(strings.Join(calls, ";"), "start") || !strings.Contains(log(j), "THE SOURCE COULD NOT BE TAKEN OFF THE NETWORK") || !strings.Contains(log(j), "NOT started") {
+	if j.SourceHold == nil || j.SourceHold.Why != "failed" || strings.Contains(strings.Join(calls, ";"), "start") || !strings.Contains(log(j), "the source could not be taken off the network") || !strings.Contains(log(j), "was not started") {
 		t.Fatalf("cards still enabled: hold=%+v %v took %s\n%s", j.SourceHold, calls, took, log(j))
 	}
 	m.mu.Unlock()
@@ -325,7 +332,7 @@ func TestCutoverWaitsForTheWordOfAnAgentThatIsStillRemovingItself(t *testing.T) 
 	// passed, and the record says who said so.
 	calls = nil
 	m.uninstalled(m.Nodes[j.SourceNode], &UninstallResult{State: "removed", Then: "disconnect", Shutdown: "requested", ShutdownIn: 1})
-	if !strings.Contains(log(j), "the source said that it is off the network in 1s") {
+	if !strings.Contains(log(j), "the source is off the network: the hcimig on it said that it is in 1s. The new VM that waited for this is started then") {
 		t.Fatalf("late word: %s", log(j))
 	}
 	m.mu.Unlock()

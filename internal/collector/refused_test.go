@@ -154,3 +154,36 @@ func TestSignedInAgainWithTheSamePassword(t *testing.T) {
 	}
 	waitFor(t, "all three reading again", func() bool { return s.Running() == 3 })
 }
+
+// Prism refuses a sign-in that a reader is at work with: the directory behind
+// it did not answer in time. One reader tries it again shortly and nobody is
+// asked; refused to the end, it is held as any other.
+func TestPrismSignInRefusedOnce(t *testing.T) {
+	fs := &fakeStarter{}
+	s, _, _ := newSup(t, fs)
+	s.RefusedHold, s.RefusedSoon = time.Hour, []time.Duration{60 * time.Millisecond, 60 * time.Millisecond}
+	attach := func(vm string) {
+		s.Attach(Attach{Kind: "nutanix", Connection: "pe", URL: "https://pe", User: "svc", Password: pw, VM: vm})
+	}
+	proven := func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.signIns["pe"] != nil && s.signIns["pe"].proven }
+	attach("vm-1")
+	defer s.Detach("", "")
+	waitFor(t, "a sign-in that works", proven)
+	fs.setLast(refusedLine)
+	attach("vm-2")
+	waitFor(t, "the refusal", func() bool { return strings.Contains(s.Status().VMs[1].Error, "tried again at") })
+	if s.Status().VMs[1].SignInRefused {
+		t.Fatal("a person is asked at the first refusal")
+	}
+	fs.setLast("")
+	waitFor(t, "both reading", func() bool { return s.Running() == 2 && proven() })
+	if n := fs.n(); n != 3 {
+		t.Fatalf("%d starts, want 3", n)
+	}
+	fs.setLast(refusedLine)
+	attach("vm-3")
+	waitFor(t, "a person is asked", func() bool { return s.Status().VMs[2].SignInRefused })
+	if n := fs.n(); n != 6 {
+		t.Fatalf("%d starts in all, want 6: a refused sign-in is tried three times", n)
+	}
+}

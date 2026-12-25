@@ -4,7 +4,8 @@
    quiet line that can be opened. Something wrong: the failing items open,
    worst first, each with what it blocks and what to do. Titles of known
    checks are translated; details, "blocks" and "what to do" are the
-   manager's own sentences and are shown as sent. */
+   manager's own sentences (class server-text: ui.js says the known ones
+   in the reader's language). */
 (function (root) {
   'use strict';
   var HC = root.HC = root.HC || {};
@@ -132,7 +133,7 @@
       busy.forEach(function (c) { box.appendChild(el('ul', { class: 'chk-list' }, item(c, true))); });
       if (open) box.appendChild(el('ul', { class: 'chk-list', 'aria-label': t('check.listLabel') }, (r.checks || []).filter(function (c) { return c.status !== 'running'; }).map(function (c) { return item(c, false); })));
       if (open || o.onDeep || o.actionsAlways) box.appendChild(actions);
-      if (r.leftover) box.appendChild(U.callout('warn', t('check.leftover.title'), el('p', { class: 'server-text' }, t('check.leftover.text', { what: r.leftover }))));
+      if (r.leftover) box.appendChild(U.callout('warn', t('check.leftover.title'), el('p', { class: 'server-text' }, t('check.leftover.text', { what: HC.core.managerText(r.leftover) }))));
       return box;
     }
     // Something failed or warned: those items open, worst first.
@@ -144,7 +145,7 @@
         el('p', { class: 'small' }, [t('check.counts', { ok: n.ok, n: n.ran }), n.fail ? tn('check.nFail', n.fail) : '', n.warn ? tn('check.nWarn', n.warn) : '', n.all > n.ran ? tn('check.nSkip', n.all - n.ran) : ''].filter(Boolean).join(' · '))));
     box.appendChild(head);
     box.appendChild(el('ul', { class: 'chk-list chk-problems', 'aria-label': t('check.problemsLabel') }, bad.concat(busy).map(function (c) { return item(c, true); })));
-    if (r.leftover) box.appendChild(U.callout('warn', t('check.leftover.title'), el('p', { class: 'server-text' }, t('check.leftover.text', { what: r.leftover }))));
+    if (r.leftover) box.appendChild(U.callout('warn', t('check.leftover.title'), el('p', { class: 'server-text' }, t('check.leftover.text', { what: HC.core.managerText(r.leftover) }))));
     var rest = (r.checks || []).filter(function (c) { return bad.indexOf(c) < 0 && busy.indexOf(c) < 0; });
     if (rest.length) {
       var t2 = el('button', { type: 'button', class: 'disclosure chk-toggle', 'aria-expanded': o.open ? 'true' : 'false', key: 'chk-rest-' + o.key,

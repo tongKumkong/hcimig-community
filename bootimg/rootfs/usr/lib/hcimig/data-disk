@@ -16,11 +16,32 @@
 # manager's own VM, so a blank disk attached to it has no other purpose. A
 # disk with anything on it (a partition table, a filesystem, any non-zero
 # byte in its first 4 MiB) is never touched.
+#
+# A data disk that was made larger on the platform is used to its end: at the
+# next start, or while the manager runs ("data-disk grow", which the manager
+# calls when the disk is short of room). ext4 grows while it is mounted, and
+# nothing on it moves. "grow" only ever grows what is mounted: with nothing
+# there it does nothing, so no disk is put over the data of a running manager.
 data=${HCIMIG_DATA_DIR:-/var/lib/hcimig}
+# grown DEVICE: sets $more to what is said when the file system got larger.
+more=
+grown() {
+  local was now
+  was=$(stat -f -c %b "$data" 2>/dev/null)
+  resize2fs "$1" >/dev/null 2>&1
+  now=$(stat -f -c %b "$data" 2>/dev/null)
+  [ "${now:-0}" -le "${was:-0}" ] || more="; it was made larger and is used to its end"
+}
 mkdir -p "$data"
 if mountpoint -q "$data"; then
-  echo "manager state is kept on $(findmnt -no SOURCE "$data" 2>/dev/null | head -1) (it survives restarts)"
+  dev=$(findmnt -no SOURCE "$data" 2>/dev/null | head -1)
+  grown "$dev"
+  echo "manager state is kept on $dev (it survives restarts)$more"
   exit 0
+fi
+if [ "${1:-}" = grow ]; then
+  echo "no data disk is in use: nothing to make larger"
+  exit 1
 fi
 dev=$(blkid -L HCIMIG-DATA 2>/dev/null)
 if [ -z "$dev" ]; then
@@ -46,7 +67,8 @@ if [ -n "$dev" ]; then
   e2fsck -p "$dev" >/dev/null 2>&1
   if mount "$dev" "$data" 2>/dev/null; then
     chmod 700 "$data"
-    echo "manager state is kept on $dev (it survives restarts)"
+    grown "$dev"
+    echo "manager state is kept on $dev (it survives restarts)$more"
     exit 0
   fi
   echo "the data disk $dev could not be mounted; the manager's state stays in memory"

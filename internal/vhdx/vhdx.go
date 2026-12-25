@@ -74,6 +74,7 @@ type layer interface {
 // Disk is an opened virtual disk with its parents.
 type Disk struct {
 	layers []layer
+	files  []File // of the layers, in the same order
 	paths  []string
 	format string
 	kind   string
@@ -108,6 +109,7 @@ func OpenWith(path string, o Options) (*Disk, error) {
 		}
 		var (
 			l     layer
+			file  File
 			info  *layerInfo
 			err   error
 			found string
@@ -122,7 +124,7 @@ func OpenWith(path string, o Options) (*Disk, error) {
 				f.Close()
 				return nil, err
 			}
-			found = cur
+			file, found = f, cur
 		} else {
 			cands := o.ParentPath(cur, want.locator)
 			var tried []string
@@ -137,7 +139,7 @@ func OpenWith(path string, o Options) (*Disk, error) {
 					f.Close()
 					return nil, fmt.Errorf("vhdx: parent of %s: %w", cur, err)
 				}
-				found = c
+				file, found = f, c
 				break
 			}
 			if l == nil {
@@ -156,6 +158,7 @@ func OpenWith(path string, o Options) (*Disk, error) {
 			}
 		}
 		d.layers = append(d.layers, l)
+		d.files = append(d.files, file)
 		d.paths = append(d.paths, found)
 		if depth == 0 {
 			d.format, d.kind, d.lss, d.pss, d.bs = info.format, info.kind, info.lss, info.pss, info.blockSize

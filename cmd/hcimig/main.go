@@ -215,7 +215,7 @@ func onSignal(f func()) (remove func()) {
 				fl()
 			}
 			tl().SyncFiles(5 * time.Second)
-			os.Exit(130)
+			os.Exit(exitStopped)
 		}()
 	})
 	return func() {
@@ -245,6 +245,7 @@ type logOptions struct {
 	spoolMB  int
 	noSpool  bool
 	textFile string // agent: the readable log ("" = agent.log in the spool directory, "off" = none)
+	passing  bool   // an install run: its log goes with it when the service works (dropInstallLog), so nobody is sent there
 }
 
 func (o *logOptions) flags(fs *flag.FlagSet, spool bool) {
@@ -279,7 +280,12 @@ func startTrace(role, node string, o *logOptions, spool string) {
 	if spool != "" {
 		sp, err := trace.OpenSpool(spool, int64(o.spoolMB)<<20)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "%s log spool %s cannot be used (%v); unshipped events are kept in memory only\n", time.Now().Format("15:04:05"), spool, err)
+			// An install run needs no log on disk. Where sudo keeps the person's
+			// HOME (Ubuntu 18.04 and older) root writes none there, and that is no
+			// fault anybody could do something about.
+			if !o.passing {
+				fmt.Fprintf(os.Stderr, "%s log spool %s cannot be used (%v); unshipped events are kept in memory only\n", time.Now().Format("15:04:05"), spool, err)
+			}
 			if o.textFile == "" {
 				opt.Text = "" // its readable log would lie in that folder too
 			}
@@ -289,13 +295,20 @@ func startTrace(role, node string, o *logOptions, spool string) {
 	}
 	l := trace.New(opt)
 	trace.SetDefault(l)
-	if opt.Text != "" {
-		l.Event(trace.Info, "log.file", fmt.Sprintf("this machine keeps a readable log in %s (\"hcimig logs\" shows it, also when the manager cannot be reached)", opt.Text),
-			trace.F{"file": opt.Text})
+	if !o.passing {
+		sayLog()
 	}
 	if opt.Spool != nil && opt.Spool.PendingCount() > 0 {
 		l.Event(trace.Info, "log.spool", fmt.Sprintf("%d log events from an earlier run are waiting in %s and will be sent to the manager", opt.Spool.PendingCount(), spool),
 			trace.F{"pending": opt.Spool.PendingCount(), "dir": spool})
+	}
+}
+
+// sayLog names this run's readable log to the person at this machine.
+func sayLog() {
+	if f := tl().TextPath(); f != "" {
+		tl().Event(trace.Info, "log.file", fmt.Sprintf("this machine keeps a readable log in %s (\"hcimig logs\" shows it, also when the manager cannot be reached)", f),
+			trace.F{"file": f})
 	}
 }
 
@@ -353,6 +366,16 @@ func main() {
 		isoMain(args)
 	case "thaw-guard":
 		source.ThawGuard(args)
+	case "hive":
+		hiveMain(args)
+	case "bootsector":
+		bootsectorMain(args)
+	case "ntfs-sds":
+		ntfsSDSMain(args)
+	case "services-back":
+		servicesBackMain()
+	case "net-shut":
+		netShutMain()
 	case "logs":
 		logsMain(args)
 	case "version", "-v", "--version":

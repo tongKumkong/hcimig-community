@@ -56,11 +56,11 @@ func TestSelfCheckReady(t *testing.T) {
 // Windows Server 2022 is the host version the route was run on (the lab,
 // 2026-12-06 to 2026-12-10): no warning there.
 func TestSelfCheckTestedWindows(t *testing.T) {
-	r, c := selfCheckWith(t, `{"os":"Microsoft Windows Server 2022 Standard","os_version":"10.0.20348","build":"20348","ps_version":"5.1.20348.2849","module":true,"elevated":true,"hv_admin":false,"checkpoint_cmd":true,"vms":3,"space":[{"path":"C:\\","free":107374182400}]}`, nil)
+	r, c := selfCheckWith(t, `{"os":"Microsoft Windows Server 2022 Standard","os_version":"10.0.20348","build":"20348","ubr":"2849","ps_version":"5.1.20348.2849","module":true,"elevated":true,"hv_admin":false,"checkpoint_cmd":true,"vms":3,"space":[{"path":"C:\\","free":107374182400}]}`, nil)
 	if r.Verdict != compat.Ready || !r.Tested {
 		t.Fatalf("%s %v %+v", r.Verdict, r.Tested, r.Checks)
 	}
-	if v := c["version"]; v.Status != compat.OK || v.Detail != "Microsoft Windows Server 2022 Standard 10.0.20348" {
+	if v := c["version"]; v.Status != compat.OK || v.Detail != "Microsoft Windows Server 2022 Standard 10.0.20348.2849" { // with the update that is installed
 		t.Errorf("%+v", v)
 	}
 }

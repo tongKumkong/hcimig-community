@@ -11,7 +11,10 @@ package manager
 // reports the pass as stopped and keeps serving), the destination VM gets
 // "drop" (it closes the session, unless it is adapting the guest). When the
 // source does not confirm within stopWait (30 s), the manager closes the
-// pass anyway and says so in the trail.
+// pass anyway and says so in the trail; the next copy waits until the source
+// is free (sourcewait.go).
+//
+// Where no copy runs, Stop takes back what would start by itself: takeback.go.
 //
 // Once the guest adaptation of a cutover has started, it cannot be stopped:
 // a half-adapted system may not start on either side.
@@ -20,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"hcimig/internal/trace"
@@ -30,6 +34,8 @@ import (
 type StopState struct {
 	At   time.Time `json:"at"`
 	Pass int       `json:"pass"`
+	// Paced: the manager paused it itself (pace.go), and has it go on.
+	Paced bool `json:"paced,omitempty"`
 }
 
 // StoppedByOperator is the error text of a pass the operator stopped.
@@ -41,7 +47,11 @@ const StoppedByOperator = "stopped by the operator"
 const PausedByManager = "paused by the manager"
 
 // errAdapting is the refusal once the guest adaptation has started.
-var errAdapting = errors.New("the copy cannot be stopped now: the new VM is adapting the copied system to start on HCI, and interrupting that could leave a system that starts on neither side; it takes a few minutes")
+var errAdapting = errors.New("the copy cannot be stopped now: the copied system is being prepared to start on the new VM, and half of that would leave a system that does not start. It takes a few minutes; then the cutover goes on or can be given up")
+
+// errReleasing is the refusal after it, until the source is free: the reader ends
+// the copy only then, and the cutover goes on by itself.
+var errReleasing = errors.New("the cutover cannot be stopped at this moment: everything is on the new VM and adapted, and hcimig is removing its snapshot from the source. The cutover goes on by itself after that")
 
 // adapting: the cutover's last copy is in and the guest adaptation runs
 // (the source said "finalizing", or the destination VM did). m.mu held.
@@ -63,8 +73,15 @@ func (m *Manager) adapting(j *Job) bool {
 	return false
 }
 
-// stateBeforePass: what the job was before the running pass started (the
-// pass itself is the last entry of Passes).
+// backBeforePass puts j back to what it was before the running pass started
+// (the pass itself is the last entry of Passes).
+func (j *Job) backBeforePass() {
+	j.State, j.FailedStep = stateBeforePass(j), ""
+	if j.strayWrote() != nil {
+		j.State, j.FailedStep = "failed", "pass.done" // until a copy put its disks right (notordered.go)
+	}
+}
+
 func stateBeforePass(j *Job) string {
 	for i := 0; i < len(j.Passes)-1; i++ {
 		if p := j.Passes[i]; p.OK && !p.Final {
@@ -76,25 +93,29 @@ func stateBeforePass(j *Job) string {
 
 // stopPass asks the source and the destination VM to end the running pass.
 // m.mu held.
-func (m *Manager) stopPass(j *Job, retryWasPending bool) error {
+func (m *Manager) stopPass(j *Job) error {
 	if j.State != "syncing" && j.State != "cutover" {
-		if retryWasPending {
-			return nil // a pending automatic retry was the only thing running: cancelled
-		}
 		return errors.New("no copy is running on this machine")
 	}
 	if j.Stopping != nil {
 		return nil // already asked
 	}
 	if m.adapting(j) {
+		if m.freesSource(j, m.now()) {
+			m.jt(j).Event(trace.Info, "pass.stop", "stop refused: the copy is whole and adapted, and its source is being released", trace.F{"reason": "releasing"})
+			return errReleasing
+		}
 		m.jt(j).Event(trace.Info, "pass.stop", "stop refused: the guest adaptation has started and cannot be interrupted", trace.F{"reason": "adapting"})
 		return errAdapting
 	}
 	pass := j.PassNo
-	j.Stopping = &StopState{At: m.now(), Pass: pass}
+	j.Stopping = &StopState{At: m.now(), Pass: pass, Paced: j.pacePaused != ""}
 	j.Detail = "stopping: waiting for the source to confirm"
 	src, rcv := m.Nodes[j.SourceNode], m.Nodes[j.Receiver]
 	f := trace.F{"final": j.final, "wait_s": int64(m.stopWait.Seconds())}
+	if o := j.SrcOffOrder; o != nil && !o.Lost && src != nil && src.notFetched(j.ID, pass) {
+		j.SrcOffOrder = nil // nor will it be (orderStands): nothing was done to the source
+	}
 	if src != nil {
 		m.enqueue(src, Command{Cmd: "abort", Job: j.ID, Pass: pass, Paused: j.pacePaused != "", PersonPause: j.personPause && j.pacePaused == ""})
 		f["source"] = src.Name
@@ -120,7 +141,7 @@ func (m *Manager) stopPass(j *Job, retryWasPending bool) error {
 		who = "paused by the manager (" + j.pacePaused + ")"
 		f["paused"] = true
 	}
-	j.logStep(trace.Info, "pass.stop", trace.PhStart, fmt.Sprintf("%s: the source ends pass %d and releases what it holds, the destination VM drops the session", who, pass), f)
+	j.logStep(trace.Info, "pass.stop", trace.PhStart, fmt.Sprintf("%s: the source ends copy %d and releases what it holds, and the new VM ends it too", who, pass), f)
 	id, wait, rcvID, person := j.ID, m.stopWait, j.Receiver, j.personPause && j.pacePaused == ""
 	time.AfterFunc(wait, func() {
 		m.mu.Lock()
@@ -144,8 +165,12 @@ func (m *Manager) passStopped(j *Job, confirmed bool, note string) {
 	if len(j.Passes) == 0 {
 		j.Passes = append(j.Passes, Pass{Start: time.Now()})
 	}
+	if !confirmed {
+		m.sourceEnds(j) // the next copy waits for it (sourcewait.go)
+	}
 	p := &j.Passes[len(j.Passes)-1]
 	p.Seconds = time.Since(p.Start).Seconds()
+	m.overNow(j)
 	p.OK, p.Error, p.Stopped = false, StoppedByOperator, true
 	paused := j.pacePaused
 	j.pacePaused = ""
@@ -169,29 +194,21 @@ func (m *Manager) passStopped(j *Job, confirmed bool, note string) {
 	}
 	j.Progress, j.Stopping, j.LinkTrouble = nil, nil, nil
 	j.RetryNo, j.RetryMax, j.RetryAt, j.RetryFinal, j.RetryWhy = 0, 0, nil, false, ""
-	j.ThenCutover = false // a stopped catch-up copy is not followed by the cutover
-	j.State = stateBeforePass(j)
-	j.FailedStep = ""
+	j.noCutoverAfter() // a stopped catch-up copy is not followed by the cutover
+	j.backBeforePass()
 	if p.Final {
-		j.Detail = "the cutover was stopped before the guest adaptation: nothing was switched; " + m.srcUntouchedNow(j, "the source keeps running") + "; blocks already copied are kept"
+		j.Detail = "the cutover was stopped before anything was switched: " + m.srcUntouchedNow(j, "the source keeps running") + ". What was copied is kept"
 	} else if p.CompareAll {
 		_, next := pausedGoesOn(p, m.readerGoesOn(j))
-		j.Detail = "the copy was " + ended + " by the operator; blocks already copied are kept: " + next
+		j.Detail = "the copy was " + ended + " by a person. What was copied is kept: " + next
 	} else {
-		j.Detail = "the copy was " + ended + " by the operator; blocks already copied are kept: the next copy reads again what the source wrote since the last good copy (all of it where the source keeps no record of its writes) and sends only what the new VM does not have yet"
+		j.Detail = "the copy was " + ended + " by a person. What was copied is kept: the next copy reads what changed since the last good copy (everything, where the source keeps no record of its changes) and sends only what the new VM does not have"
 	}
-	if j.ResetTracking && paused == "" {
-		j.ResetTracking = false
-		j.logStep(trace.Info, "source.tracking-reset", trace.PhSkip, "the copy that resets the source's change tracking was stopped: the reset is not ordered again by itself (the steps of that copy say whether it was done already)", nil)
+	if err := j.strayWrote(); err != nil {
+		j.Detail = err.Error() + ". The last copy was " + ended + " by a person"
 	}
-	if j.RehashAsked && p.Rehash && paused == "" {
-		// A compare of everything that a person asked for and a person
-		// stopped is over: it is not done again by the next copy or by
-		// the cutover (seen on the lab, 2026-12-05: the cutover re-read
-		// everything and gave another reason for it). One that the tool
-		// itself needs (RehashNext set for another reason) stays.
-		j.RehashNext, j.RehashAsked = false, false
-		j.logStep(trace.Info, "copy.verify", trace.PhSkip, "the compare of every block that a person asked for was stopped before its end: it is not run again by itself (ask for it again when it is wanted)", nil)
+	if paused == "" && !personPause { // a paused copy goes on
+		j.askedIsOver(p.Rehash, p.Final)
 	}
 	if j.IntervalMin > 0 {
 		j.NextSync = m.now().Add(time.Duration(j.IntervalMin) * time.Minute)
@@ -225,7 +242,7 @@ func (m *Manager) passStopped(j *Job, confirmed bool, note string) {
 		}
 		lvl, how := trace.Info, "the source confirmed and released what it held for the copy (a snapshot, checkpoint or freeze, where it took one)"
 		if !confirmed {
-			lvl, how = trace.Warn, fmt.Sprintf("the source did not confirm within %s; the pass is closed on the manager anyway", m.stopWait)
+			lvl, how = trace.Info, fmt.Sprintf("the source did not confirm within %s: it still ends that copy, and its next one starts when it is free", m.stopWait)
 		}
 		if j.yieldTo != "" {
 			// Gave way to a cutover's final copy (cutoverfirst.go): it waits
@@ -234,11 +251,11 @@ func (m *Manager) passStopped(j *Job, confirmed bool, note string) {
 			j.Detail = paused + ". This copy was paused and goes on by itself when that final copy is over; it " + goesOn
 			f["cutover"] = j.yieldTo
 			j.logStep(lvl, "copy.pace", trace.PhSkip, fmt.Sprintf("this copy %s: it was paused at a block boundary (%s). What it wrote is kept; it goes on by itself when that final copy is over, and %s", paused, how, next), f)
-			lt.Log(trace.Event{Level: trace.Info, Step: "pass.done", Ph: trace.PhSkip, Msg: "pass " + PausedByManager + " (blocks already copied are kept)", DurMS: int64(p.Seconds * 1000), F: f})
+			lt.Log(trace.Event{Level: trace.Info, Step: "pass.done", Ph: trace.PhSkip, Msg: "copy " + PausedByManager + " (what was copied is kept)", DurMS: int64(p.Seconds * 1000), F: f})
 			return
 		}
 		j.logStep(lvl, "copy.pace", trace.PhSkip, fmt.Sprintf("this copy was paused: %s. The number of copies at once from this host goes back by one; this one waits its turn and %s (%s)", paused, goesOn, how), f)
-		lt.Log(trace.Event{Level: trace.Info, Step: "pass.done", Ph: trace.PhSkip, Msg: "pass " + PausedByManager + " (blocks already copied are kept)", DurMS: int64(p.Seconds * 1000), F: f})
+		lt.Log(trace.Event{Level: trace.Info, Step: "pass.done", Ph: trace.PhSkip, Msg: "copy " + PausedByManager + " (what was copied is kept)", DurMS: int64(p.Seconds * 1000), F: f})
 		return
 	}
 	if confirmed {
@@ -247,15 +264,111 @@ func (m *Manager) passStopped(j *Job, confirmed bool, note string) {
 		}
 		j.logStep(trace.Info, "pass.stop", trace.PhOK, "copy "+ended+" by the operator; the source confirmed and released what it held for the copy (a snapshot, checkpoint or freeze, where it took one)", f)
 	} else {
-		j.logStep(trace.Warn, "pass.stop", trace.PhOK, fmt.Sprintf("the source did not confirm the stop within %s; the pass is closed on the manager anyway (check the source: its next copy starts once it is free)", m.stopWait), f)
+		j.logStep(trace.Info, "pass.stop", trace.PhOK, fmt.Sprintf("the source did not confirm the stop within %s: it still ends that copy (making or removing a shadow copy, snapshot or checkpoint can take minutes). The copy counts as "+ended+" here; the next one starts when the source is free", m.stopWait), f)
 	}
-	lt.Log(trace.Event{Level: trace.Info, Step: "pass.done", Ph: trace.PhSkip, Msg: "pass " + ended + " by the operator (blocks already copied are kept)", DurMS: int64(p.Seconds * 1000), F: f})
-	if r := j.RecordLost; r != nil && r.Copy && !j.Paused && !p.Final {
-		// A person's stop (not a pause, which resume undoes): the copy the
-		// manager started by itself to make the record again is over.
+	lt.Log(trace.Event{Level: trace.Info, Step: "pass.done", Ph: trace.PhSkip, Msg: "copy " + ended + " by the operator (what was copied is kept)", DurMS: int64(p.Seconds * 1000), F: f})
+}
+
+// askedIsOver: a person stopped a copy of j. What it was to do besides is over
+// with it, and is not done by the next copy or by the cutover (seen on the lab,
+// 2026-12-05: the cutover re-read everything and gave another reason for it).
+// compares: that copy was to compare every block; what the tool itself needs
+// (RehashNext set for another reason) stays. m.mu held.
+func (j *Job) askedIsOver(compares, final bool) {
+	if j.ResetTracking {
+		j.ResetTracking = false
+		j.logStep(trace.Info, "source.tracking-reset", trace.PhSkip, "the copy that resets the source's change tracking was stopped: the reset is not ordered again by itself (the steps of that copy say whether it was done already)", nil)
+	}
+	if j.RehashAsked && compares {
+		j.RehashNext, j.RehashAsked = false, false
+		j.logStep(trace.Info, "copy.verify", trace.PhSkip, "the compare of every block that a person asked for was stopped before its end: it is not run again by itself (ask for it again when it is wanted)", nil)
+	}
+	if r := j.RecordLost; r != nil && r.Copy && !final {
+		// The manager had started that copy by itself.
 		r.Copy = false
-		j.logStep(trace.Info, "destination.restarted", trace.PhSkip, "the copy that was to make the new VM's record of its disks again was stopped and is not started again by itself: run a copy before the cutover, or the cutover compares everything first, with the source on", nil)
+		j.logStep(trace.Info, "destination.restarted", trace.PhSkip, r.copyWords()+" was stopped and is not started again by itself: run a copy before the cutover, or the cutover compares everything first, with the source on", nil)
 	}
+}
+
+// noCopyStands: the copy of j that stands in a line or waits for something is
+// taken out of it, and the cutover that was to follow it does not come. Reports
+// whether j's line spoke of that waiting. m.mu held.
+func (j *Job) noCopyStands() bool {
+	if copyStands(j) {
+		j.noCutoverAfter()
+	}
+	j.QueuedAt, j.QueuedBehind, j.QueueFor, j.QueuePos, j.QueueLen, j.queueKey = nil, "", "", 0, 0, ""
+	j.AheadOfLine = false
+	j.yieldTo, j.yieldKey = "", ""
+	said := waitOver(j)
+	for _, w := range []string{"waits its turn", "waits: wave ", "gives way to the cutover", "paused by the manager"} {
+		said = said || strings.HasPrefix(j.Detail, w)
+	}
+	return said
+}
+
+// stillStopped: the manager was started anew after a person had stopped this copy,
+// or paused the machine, and before the source had said that it ended the copy. It
+// is over: until 2026-12-25 it began again by itself, and the cutover that was to
+// follow it came. The source may not have had the order, and gets it again. m.mu
+// held.
+func (m *Manager) stillStopped(j *Job) {
+	j.PausedCopy = j.PausedCopy || j.Paused
+	j.personPause = j.PausedCopy // also when it was resumed since
+	if src := m.Nodes[j.SourceNode]; src != nil {
+		m.enqueue(src, Command{Cmd: "abort", Job: j.ID, Pass: j.PassNo, PersonPause: j.personPause})
+	}
+	m.passStopped(j, false, "")
+}
+
+// copyGoesOn starts the copy again that a person's pause ended, or kept from
+// beginning, now that the pause is over (Job.PausedCopy). It goes on once,
+// whoever had started it: the schedule counts from its end. What keeps a
+// scheduled copy back keeps this one too, and the scheduler asks again each
+// round; the cutover that was to follow it is asked for again by a person.
+// m.mu held.
+func (m *Manager) copyGoesOn(j *Job) {
+	if !j.PausedCopy || j.Paused || j.busy != "" || m.groupKeepsCopies(j) || cutoverHeld(j) || startUnknown(j) {
+		return
+	}
+	switch j.State {
+	case "ready", "synced", "failed":
+	default:
+		return // the source still ends it, or the new VM is not back yet
+	}
+	if copyStands(j) {
+		j.PausedCopy = false // it kept its place in the line, or another was ordered since
+		return
+	}
+	if !m.waveRoom(j) {
+		if w := fmt.Sprintf("waits: wave %s runs %d of its copies at a time; this copy goes on by itself after them", j.Wave, m.Waves[j.Wave].MaxCopies); j.Detail != w {
+			j.Detail = w
+			m.save()
+		}
+		return
+	}
+	j.PausedCopy = false
+	what := "the copy that the pause had ended"
+	if r := j.RecordLost; r != nil && r.Copy {
+		what = r.copyWords() + " (the pause stopped it)"
+	}
+	if err := m.startPass(j, false); err != nil {
+		if src, rcv := m.Nodes[j.SourceNode], m.Nodes[j.Receiver]; src != nil && rcv != nil && !(src.online() && rcv.online()) {
+			// After a start of the manager they report in one after the other.
+			m.waitForSource(j, err.Error(), "this copy goes on by itself after that")
+			return
+		}
+		j.Detail = what + " could not go on: " + err.Error()
+		j.logStep(trace.Warn, "job.option", trace.PhFail, j.Detail, nil)
+		m.save()
+		return
+	}
+	how := " is started again"
+	if j.State != "syncing" {
+		how = " is asked for again: it starts by itself"
+	}
+	j.logStep(trace.Info, "job.option", trace.PhOK, "resumed: "+what+how, nil)
+	m.save()
 }
 
 // stopRefused: the source could not stop (the guest adaptation had begun).
@@ -266,11 +379,11 @@ func (m *Manager) stopRefused(j *Job, why string) {
 	}
 	j.Stopping = nil
 	if j.State == "cutover" {
-		j.Detail = "final pass running"
+		j.Detail = finalRunning
 	} else {
 		j.Detail = ""
 	}
-	j.logStep(trace.Info, "pass.stop", trace.PhSkip, "the source did not stop the pass: "+why, trace.F{"reason": why})
+	j.logStep(trace.Info, "pass.stop", trace.PhSkip, "the source did not stop the copy: "+why, trace.F{"reason": why})
 }
 
 // KnowsGoOn: the reader keeps what a pass that did not end had compared,
@@ -304,14 +417,14 @@ func (m *Manager) readerGoesOn(j *Job) bool {
 func pausedGoesOn(p *Pass, keeps bool) (goesOn, next string) {
 	if p.CompareAll && keeps {
 		return "goes on from what it compared where the source has provably not changed since (a powered-off VM in the same state, or the platform's record of writes names what changed); otherwise it compares every block again, and its first lines say which",
-			"its next pass goes on from what this one compared where the source has provably not changed since (a powered-off VM in the same state, or the platform's record of writes names what changed: that is read again); where that cannot be proven (a running source without such a record, or its reader was restarted) it compares every block again, and its first lines say which; it sends only what the new VM does not have yet"
+			"its next copy goes on from what this one compared where the source has provably not changed since (a powered-off VM in the same state, or the platform's record of writes names what changed: that is read again); where that cannot be proven (a running source without such a record, or its reader was restarted) it compares every block again, and its first lines say which; it sends only what the new VM does not have yet"
 	}
 	if p.CompareAll {
 		return "compares every block again when it goes on (its reader is older than this manager and keeps no record of what a paused compare compared); what is already on the new VM is not sent again",
-			"its next pass compares every block again (this one compared everything, and its reader is older than this manager: it keeps no record of what a paused compare compared); it sends only what the new VM does not have yet"
+			"its next copy compares every block again (this one compared everything, and its reader is older than this manager: it keeps no record of what a paused compare compared); it sends only what the new VM does not have yet"
 	}
 	return "goes on from the blocks already copied",
-		"its next pass reads what was written since the last good copy (all of it where the source keeps no record of its writes) and sends only what the new VM does not have yet"
+		"its next copy reads what was written since the last good copy (all of it where the source keeps no record of its writes) and sends only what the new VM does not have yet"
 }
 
 // earlierPass: what the order of j's next pass says of its last pass when

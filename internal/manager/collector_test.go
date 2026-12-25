@@ -18,6 +18,7 @@ import (
 	"hcimig/internal/collector"
 	"hcimig/internal/proto"
 	"hcimig/internal/trace"
+	"hcimig/internal/vmware"
 )
 
 // ---------------------------------------------------------------------------
@@ -41,7 +42,7 @@ type esxFake struct {
 	putHold chan struct{}
 }
 
-type esxVM struct{ name, power, note, iso string }
+type esxVM struct{ name, power, note, iso, cpus, mem, card string }
 
 const esxPW = "esx-Root-pw-99"
 
@@ -54,6 +55,9 @@ var (
 	reName   = regexp.MustCompile(`<config><name>([^<]*)</name>`)
 	reNote   = regexp.MustCompile(`<annotation>([^<]*)</annotation>`)
 	reISO    = regexp.MustCompile(`<fileName>([^<]*)</fileName>`)
+	reCPUs   = regexp.MustCompile(`<numCPUs>([^<]*)</numCPUs>`)
+	reMem    = regexp.MustCompile(`<memoryMB>([^<]*)</memoryMB>`)
+	reCard   = regexp.MustCompile(`xsi:type="(Virtual(?:E1000|Vmxnet3))"`)
 )
 
 func newESX(t *testing.T) *esxFake {
@@ -104,7 +108,7 @@ func (f *esxFake) objXML(typ, id string, paths []string) (string, bool) {
 			return "", false
 		}
 		props = map[string]string{"name": sval("xsd:string", vm.name), "runtime.powerState": sval("VirtualMachinePowerState", vm.power),
-			"config.annotation": sval("xsd:string", vm.note)}
+			"config.annotation": sval("xsd:string", vm.note), "config.hardware.numCPU": sval("xsd:int", vm.cpus), "config.hardware.memoryMB": sval("xsd:int", vm.mem)}
 	case "Task":
 		res := ""
 		if strings.HasPrefix(id, "task-vm-") {
@@ -216,7 +220,8 @@ func (f *esxFake) soap(w http.ResponseWriter, r *http.Request) {
 		}
 		f.next++
 		id := fmt.Sprintf("vm-%d", 100+f.next)
-		f.vms[id] = &esxVM{name: name, power: "poweredOff", note: reNote.FindStringSubmatch(body)[1], iso: reISO.FindStringSubmatch(body)[1]}
+		f.vms[id] = &esxVM{name: name, power: "poweredOff", note: reNote.FindStringSubmatch(body)[1], iso: reISO.FindStringSubmatch(body)[1],
+			cpus: reCPUs.FindStringSubmatch(body)[1], mem: reMem.FindStringSubmatch(body)[1], card: reCard.FindStringSubmatch(body)[1]}
 		out = task("task-" + id)
 	case "PowerOnVM_Task", "PowerOffVM_Task":
 		if f.vms[this] == nil {
@@ -313,6 +318,7 @@ func collectorManager(t *testing.T, dir string) (*Manager, *httptest.Server) {
 	t.Cleanup(m.Close)
 	srv := httptest.NewServer(m.Handler())
 	t.Cleanup(srv.Close)
+	letGo(t, m)
 	return m, srv
 }
 
@@ -383,6 +389,32 @@ func pollCmds(t *testing.T, m *Manager, n *Node, st json.RawMessage) []Command {
 	return cmds
 }
 
+// A collector gets 4 CPUs, no more than a host has (its VM would not start),
+// or the number somebody asked for.
+func TestCollectorCPUs(t *testing.T) {
+	for host, want := range map[int]int{0: 4, 1: 1, 2: 2, 4: 4, 64: 4} {
+		if n := collectorCPUs(vmware.Place{HostCPUs: host}); n != want {
+			t.Errorf("a host with %d CPUs: %d, want %d", host, n, want)
+		}
+	}
+	f := newESX(t)
+	m, srv := collectorManager(t, t.TempDir())
+	signIn(m, f)
+	for _, n := range []int{-1, 33} {
+		if code, out := api(t, m, srv, "POST", "/api/connections/esx/collector", map[string]int{"cpus": n}); code != 400 || out["error"] != "cpus: 1 to 32 for a collector" {
+			t.Fatalf("%d CPUs: %d %v", n, code, out)
+		}
+	}
+	code, out := api(t, m, srv, "POST", "/api/connections/esx/collector", map[string]int{"cpus": 8})
+	if code != 200 || out["cpus"] != 8.0 {
+		t.Fatalf("deploy: %d %v", code, out)
+	}
+	waitState(t, m, "waiting")
+	if _, vm := f.vm(out["name"].(string)); vm == nil || vm.cpus != "8" {
+		t.Fatalf("VM %+v", vm)
+	}
+}
+
 func TestCollectorDeployRouteRestartRemove(t *testing.T) {
 	f := newESX(t)
 	dir := t.TempDir()
@@ -400,7 +432,7 @@ func TestCollectorDeployRouteRestartRemove(t *testing.T) {
 		t.Fatalf("places %d %v", code, pl)
 	}
 	p0 := places[0].(map[string]interface{})
-	if p0["default_datastore"] != "big" || p0["default_network"] != "VM Network" {
+	if p0["default_datastore"] != "big" || p0["default_network"] != "VM Network" || p0["default_cpus"] != 4.0 {
 		t.Fatalf("defaults %v", p0)
 	}
 

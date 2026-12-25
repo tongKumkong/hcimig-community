@@ -20,6 +20,12 @@ func TestVerifySplit(t *testing.T) {
 	if s := verifySplit(res, trace.F{}); !strings.Contains(s, "nothing was missed") {
 		t.Fatalf("%q", s)
 	}
+	// Blocks that read as zeros and that the record left out: said, not blamed.
+	res.Disks[0].UnnamedZeros = 17
+	if s := verifySplit(res, trace.F{}); !strings.Contains(s, "14.0 MiB in what the source's record reported") || !strings.Contains(s, "nothing was missed; besides, the record had left out 17 block(s) that read as zeros on the source)") {
+		t.Fatalf("%q", s)
+	}
+	res.Disks[0].UnnamedZeros = 0
 	// A second disk the source keeps no record for: its repairs are said apart.
 	res.Disks = append(res.Disks, transfer.DiskStats{Size: 50 * bs, Blocks: 50, SentBlocks: 3})
 	f = trace.F{}

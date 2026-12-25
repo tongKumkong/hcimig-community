@@ -47,10 +47,13 @@ var finalTexts = []string{
 	DiskSetChanged,                       // diskset.go
 	"disks but the destination only has", // receiver: more source disks than the new VM has
 	"no destination disk is large enough",
+	OtherSectors,          // receiver: a disk whose sectors have another size
 	"bytes, destination ", // receiver: "source disk 0 is N bytes, destination sdb is only M"
 	"speaks protocol",     // the two sides are of different versions
 	"unsupported block size",
 	unreadableText + " (", // a final copy that found unreadable places (UnreadableError)
+	mixedText,             // a final copy that did not come to one moment (MixedError)
+	notOrderedText,        // the copy is over for the new VM or the manager (passover.go)
 }
 
 // IsFinal reports whether err is a refusal that trying the same pass again
@@ -78,6 +81,26 @@ func IsFinalText(s string) bool {
 	}
 	return false
 }
+
+// HeldText is in the error of a copy that did not begin (or was given up at
+// once) because another program is at work on the source: a backup's snapshot
+// is on the VM, another program is making a shadow copy. Nothing is wrong and
+// nothing was read; it passes, so the manager tries such a copy again by
+// itself (manager/held.go), and a final copy waits for it before anything is
+// done to the source.
+const HeldText = "another program is at work on this machine"
+
+// IsHeld reports whether s is (or carries) such an error.
+func IsHeld(s string) bool { return strings.Contains(s, HeldText) }
+
+// MovedText is in the error of a copy whose VM is not on the Hyper-V host any
+// more through which it is read: its cluster, or a person, moved it to another
+// one. The manager finds it in the lists of its other hosts and goes on there
+// (manager/vmmoved.go).
+const MovedText = "is not on this host any more"
+
+// IsMoved reports whether s is (or carries) such an error.
+func IsMoved(s string) bool { return strings.Contains(s, MovedText) }
 
 // PausedLostText starts the error of a final copy whose connection to the
 // new VM was refused or lost while the source's writes were paused, and did

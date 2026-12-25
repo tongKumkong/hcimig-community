@@ -56,10 +56,13 @@ func (w *paceWorld) measure(key string, mbps, cost float64) {
 	w.now = w.now.Add(paceWindow)
 	secs := w.now.Sub(hp.baseAt).Seconds()
 	for _, j := range m.Jobs {
-		if (j.State == "syncing" || j.State == "cutover") && turnKey(m.Nodes[j.SourceNode]) == key {
+		if n := m.Nodes[j.SourceNode]; (j.State == "syncing" || j.State == "cutover") && (turnKey(n) == key || clusterKey(n) == key) {
 			b := int64(mbps * 1e6 * secs)
+			ms := int64(cost * float64(b) / (1 << 20))
 			j.paceBytes += b
-			j.paceMS += int64(cost * float64(b) / (1 << 20))
+			j.paceMS += ms
+			j.paceScan += b // the datastore: as fast as the host
+			j.paceDestMS += ms
 		}
 	}
 	m.paceTick()
@@ -163,6 +166,101 @@ func TestCopiesAtOnceAreFoundPerHost(t *testing.T) {
 		t.Fatalf("limit %d a=%s b=%s note %+v", m.hostLimit(key), a.State, b.State, m.pace[key].note)
 	}
 	_ = d
+}
+
+// The hosts of a Nutanix cluster share one storage: its copies take turns
+// together, with the numbers of one host for each node. It is watched from the
+// number it begins with, and a cutover does not stop the other copies from it.
+func TestCopiesFromOneClusterTakeTurns(t *testing.T) {
+	w := newPaceWorld(t)
+	m := w.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	const key = "@cluster:nutanix/cl01"
+	var js []*Job
+	for _, id := range []string{"a", "b", "c", "d"} {
+		j := w.job(id, "")
+		m.Nodes[j.SourceNode].Machine = &inventory.Machine{Platform: "nutanix", StorageCluster: "cl01", StorageNodes: 3, Hostname: id}
+		w.start(j)
+		js = append(js, j)
+	}
+	d := js[3]
+	if js[2].State != "syncing" || d.State != "ready" || d.QueueFor != "cluster cl01" || m.gateLimit(key) != 3 || m.gateCeil(key) != 12 {
+		t.Fatalf("c=%s d=%s waits for %q, limit %d, at most %d", js[2].State, d.State, d.QueueFor, m.gateLimit(key), m.gateCeil(key))
+	}
+	w.measure(key, 50, 10)
+	m.queueTick()
+	if d.State != "syncing" || !strings.Contains(logOf(d), "one more copy at once is tried on cluster cl01") {
+		t.Fatalf("d starts as a try: %s %v", d.State, d.Log)
+	}
+	// The cluster takes twice as long per MiB: back to three.
+	w.measure(key, 50, 20)
+	if m.gateLimit(key) != 3 || d.pacePaused == "" {
+		t.Fatalf("limit %d, paused %q", m.gateLimit(key), d.pacePaused)
+	}
+	m.passStopped(d, true, "")
+	// Its own machines get busy: new copies wait at one fewer, though three
+	// is the number it began with. Those that run go on.
+	w.measure(key, 50, 10)
+	for i := 0; i < paceGuardN; i++ {
+		w.measure(key, 20, 30)
+	}
+	if m.gateLimit(key) != 2 || js[0].Stopping != nil || js[1].Stopping != nil || js[2].Stopping != nil {
+		t.Fatalf("limit %d", m.gateLimit(key))
+	}
+	if v := m.paceView(); len(v) != 1 || v[0]["host"] != "cl01" || v[0]["at_once"] != 2 || v[0]["running"] != 3 {
+		t.Fatalf("view: %v", v)
+	}
+	js[0].State, js[0].final = "cutover", true
+	if o, k := m.cutoverAhead(d, m.Nodes[d.SourceNode]); o != nil {
+		t.Fatalf("d gives way to %s at %s", o.Name, k)
+	}
+	m.Options.CopiesPerHost = 2
+	if n := m.gateLimit(key); n != 6 {
+		t.Fatalf("fixed: %d", n)
+	}
+}
+
+// A cluster of four nodes and the datastore begin with the same number, so
+// they are full together: one more copy is tried at both, and each says for
+// itself how many it takes.
+func TestTryWhereTwoGatesAreFull(t *testing.T) {
+	w := newPaceWorld(t)
+	m := w.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	const key = "@cluster:nutanix/cl01"
+	var js []*Job
+	for _, id := range []string{"a", "b", "c", "d", "e", "f"} {
+		j := w.job(id, "")
+		m.Nodes[j.SourceNode].Machine = &inventory.Machine{Platform: "nutanix", StorageCluster: "cl01", StorageNodes: 4, Hostname: id}
+		w.start(j)
+		js = append(js, j)
+	}
+	store, e, f := m.storeKey(js[0]), js[4], js[5]
+	if e.State != "ready" || m.gateLimit(key) != 4 || m.gateLimit(store) != 4 {
+		t.Fatalf("e=%s, the cluster takes %d, the datastore %d", e.State, m.gateLimit(key), m.gateLimit(store))
+	}
+	w.measure(key, 50, 10)
+	m.queueTick()
+	if e.State != "syncing" || f.State != "ready" || !strings.Contains(logOf(e), "tried on cluster cl01") || !strings.Contains(logOf(e), "tried on datastore ") {
+		t.Fatalf("e=%s f=%s %v", e.State, f.State, e.Log)
+	}
+	w.measure(key, 50, 10)
+	if m.gateLimit(key) != 5 || m.gateLimit(store) != 5 {
+		t.Fatalf("after the try the cluster takes %d, the datastore %d", m.gateLimit(key), m.gateLimit(store))
+	}
+	// Not before both are due again.
+	m.queueTick()
+	if f.State != "ready" {
+		t.Fatal("the last step up was just now")
+	}
+	w.now = w.now.Add(paceAgain)
+	m.pace[store].next = w.now.Add(time.Second)
+	m.queueTick()
+	if f.State != "ready" {
+		t.Fatal("the datastore is not due")
+	}
 }
 
 // What keeps a try from starting: a fixed number in Settings, the ceiling,

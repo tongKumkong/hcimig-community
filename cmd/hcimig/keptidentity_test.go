@@ -17,6 +17,8 @@ func TestInstalledAgainKeepsItsIdentity(t *testing.T) {
 		{"https://m:8443#sha256=ab", "APP01", "n1"},
 		{"https://m:8443/", "app01", "n1"},
 		{"https://other:8443", "app01", ""}, // its secret is not another manager's to see
+		{"https://other:8443#sha256=cd", "app01", ""},
+		{"https://site.example.com:443#sha256=ab", "app01", "n1"}, // the same manager, by its key
 		{"https://m:8443", "app01-clone", ""},
 	} {
 		if id, _ := keptIdentity(p, c.mgr, c.name); id != c.want {

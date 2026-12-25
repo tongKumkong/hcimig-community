@@ -26,11 +26,23 @@ func staleShadowIDs(record string, logf func(string, ...interface{})) []string {
 	return out
 }
 
+// shadowMakeScript makes a shadow copy of one volume and answers with its id and
+// its device, one short field per line. In one long line PowerShell 2.0 cut the device
+// name to "...HarddiskVolumeS" (the lab), and the volume was read live.
+func shadowMakeScript(vol string) string {
+	return proto.PSSay + `$ErrorActionPreference='Stop'
+$r=([WMICLASS]'Win32_ShadowCopy').Create('` + vol + `','ClientAccessible')
+if($r.ReturnValue -ne 0){ Say ('ERR|' + $r.ReturnValue); exit 3 }
+$s=Get-WmiObject Win32_ShadowCopy | Where-Object { $_.ID -eq $r.ShadowID }
+Say ('ID|' + $r.ShadowID)
+Say ('DEV|' + $s.DeviceObject)`
+}
+
 // shadowDeleteScript is the PowerShell that deletes shadow copy id; false
 // when id is not of the shape Windows gives (nothing is run then).
 func shadowDeleteScript(id string) (string, bool) {
 	if !shadowID.MatchString(id) {
 		return "", false
 	}
-	return `Get-WmiObject Win32_ShadowCopy | Where-Object { $_.ID -eq ` + proto.PSQuote(id) + ` } | ForEach-Object { $_.Delete() }`, true
+	return `$ErrorActionPreference='Stop'; Get-WmiObject Win32_ShadowCopy | Where-Object { $_.ID -eq ` + proto.PSQuote(id) + ` } | ForEach-Object { $_.Delete() }`, true
 }

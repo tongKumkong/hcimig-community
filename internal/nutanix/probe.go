@@ -16,8 +16,8 @@ import (
 // hypervisor), GET v2.0 /vms, /snapshots and /images (the listings a copy
 // reads and its leftover clean-up uses) and the v3 image file endpoint the
 // disk bytes are downloaded from. The writes (snapshot, image clone) are
-// not tried. Nutanix is an untested platform as a whole: the report says
-// so through the version check.
+// not tried. The version check says whether hcimig was run against this
+// version of AOS.
 func Probe(cfg Config, target string) *compat.Report {
 	rn := compat.NewRunner("nutanix", target, false, cfg.Trace)
 	r := rn.R
@@ -54,8 +54,6 @@ func Probe(cfg Config, target string) *compat.Report {
 		r.About = strings.TrimSpace("Nutanix AOS " + cl.Version + " (cluster " + cl.Name + ")")
 		rn.Run(vs, func(ck *compat.Check) error {
 			*ck = r.VersionCheck("nutanix")
-			ck.Detail += "; reading Nutanix AHV VMs is untested as a whole"
-			ck.Fix = "for an important machine, use the agent inside the guest instead; if a step fails, send the diagnostics file"
 			return nil
 		})
 	}
@@ -115,7 +113,7 @@ func Probe(cfg Config, target string) *compat.Report {
 	}
 	list := func(id, title, p string) {
 		s := compat.Spec{ID: id, Title: title, Needs: []string{compat.NeedRead},
-			Blocks: "VM disks cannot be copied: a copy takes a snapshot, clones its disks into images and removes both afterwards",
+			Blocks: "VM disks cannot be copied: a copy takes a snapshot, reads its disks through temporary images or volume groups and removes them again",
 			Fix:    "give this account the Cluster Admin role (snapshots and images need it)"}
 		if skip(s) {
 			return
@@ -137,15 +135,19 @@ func Probe(cfg Config, target string) *compat.Report {
 	list("images", "Image service (v2.0 /images)", "/images")
 	list("volume-groups", "Volume groups (v2.0 /volume_groups)", "/volume_groups")
 	isc := compat.Spec{ID: "iscsi", Title: "Fast read over iSCSI (Data Services IP, port 3260)",
-		Blocks: "disks are read through the image download instead: one stream from the start of each disk, slower",
-		Fix:    "set a Data Services IP on the cluster (Prism: Settings > Cluster Details) and allow TCP 3260 to it and TCP 3205 to the controller VMs (the Data Services IP hands each login to one of them) from this manager or a collector; a collector running as a VM on the Nutanix cluster always can"}
+		Blocks: "disks are read through the image download instead, which is slower",
+		Fix:    "set a Data Services IP on the cluster (Prism: Settings > Cluster Details) and allow TCP 3260 to it and TCP 3205 to every controller VM from this manager, or put a collector on the cluster"}
 	// collectorFix: what to do when this manager cannot reach the iSCSI
 	// ports. The collector is optional: copies work without it.
-	collectorFix := "allow TCP %s to the Data Services IP and TCP %s to every controller VM from this manager, or put a collector on the cluster (the button on this connection): it reads and compares the disks there and sends only changes"
+	collectorFix := "allow TCP %s to the Data Services IP and TCP %s to every controller VM from this manager, or put a collector on the cluster (the button on this connection)"
 	if !skip(isc) {
 		rn.Run(isc, func(ck *compat.Check) error {
-			ip := strings.TrimSpace(cl.DataServicesIP)
-			if ip == "" {
+			ip, own := strings.TrimSpace(cl.DataServicesIP), string(cl.VolumesAddress)
+			if own == ip {
+				own = "" // no network of its own
+			}
+			at := About{DataServices: ip, VolumesAddress: own}.iscsiAddresses()
+			if len(at) == 0 {
 				ck.Status, ck.Detail = compat.Warn, "the cluster has no Data Services IP"
 				return nil
 			}
@@ -156,16 +158,31 @@ func Probe(cfg Config, target string) *compat.Report {
 					return d.DialContext(ctx, "tcp", addr)
 				}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			addr := net.JoinHostPort(ip, iscsiPort)
-			conn, err := dial(ctx, addr)
-			if err != nil {
+			var err error
+			for _, ip = range at {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				var conn net.Conn
+				conn, err = dial(ctx, net.JoinHostPort(ip, iscsiPort))
+				cancel()
+				if err == nil {
+					conn.Close()
+					break
+				}
+			}
+			switch {
+			case err != nil && own != "":
+				ck.Status, ck.Detail = compat.Warn, fmt.Sprintf("the cluster has a network of its own for iSCSI (network segmentation), and port %s does not answer from here at any of its addresses (%s): %v", iscsiPort, strings.Join(at, ", "), err)
+				ck.Fix = fmt.Sprintf("give the computer that reads the disks (this manager, or a collector on the cluster) a network card in that network, or allow TCP %s to %s and TCP %s to the controller VMs' addresses there", iscsiPort, own, cvmISCSIPort)
+				return nil
+			case err != nil:
 				ck.Status, ck.Detail = compat.Warn, fmt.Sprintf("Data Services IP %s, but port %s is not reachable from here: %v", ip, iscsiPort, err)
 				ck.Fix = fmt.Sprintf(collectorFix, iscsiPort, cvmISCSIPort)
 				return nil
+			case ip == own:
+				// Prism does not list the controller VMs' addresses there.
+				ck.Detail = fmt.Sprintf("the cluster has a network of its own for iSCSI: its address there, %s, answers on port %s. Disks are read over iSCSI from temporary volume groups. The controller VMs hand them out on port %s in that network, which the first copy tries", ip, iscsiPort, cvmISCSIPort)
+				return nil
 			}
-			conn.Close()
 			// The Data Services IP hands each login to a controller VM,
 			// on port 3205: every one of them must answer.
 			var hosts struct {
@@ -204,13 +221,13 @@ func Probe(cfg Config, target string) *compat.Report {
 				ck.Fix = fmt.Sprintf(collectorFix, iscsiPort, cvmISCSIPort)
 				return nil
 			}
-			ck.Detail = fmt.Sprintf("Data Services IP %s (port %s) and the controller VMs %s (port %s) answer: disks are read over iSCSI from a temporary volume group",
+			ck.Detail = fmt.Sprintf("Data Services IP %s (port %s) and the controller VMs %s (port %s) answer: disks are read over iSCSI from temporary volume groups",
 				ip, iscsiPort, strings.Join(good, ", "), cvmISCSIPort)
 			return nil
 		})
 	}
 	v3 := compat.Spec{ID: "v3-images", Title: "Image download endpoint (v3)", Needs: []string{compat.NeedRead},
-		Blocks: "VM disks cannot be downloaded (they are read through v3 /images/{uuid}/file)",
+		Blocks: "VM disks cannot be downloaded as images",
 		Fix:    "use the Prism Element address and an account that may use the v3 API"}
 	if !skip(v3) {
 		rn.Run(v3, func(ck *compat.Check) error {

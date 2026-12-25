@@ -88,6 +88,26 @@ func TestWriteStateFollowsTheKernelsCounters(t *testing.T) {
 	if b := writeState(sys, inventory.Disk{Name: "sda"}); b != "" {
 		t.Fatalf("a disk without a size gave a token: %q", b)
 	}
+	// A disk that came in the place of another has the same name, perhaps the
+	// same size, and counters that begin at 0, as those of a disk that nobody
+	// writes to: on a server started from the boot image that is every disk.
+	// The kernel numbers the disks it finds (Linux 5.15 and later).
+	put := func(name, v string) {
+		if err := os.WriteFile(filepath.Join(sys, "sda", name), []byte(v+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("queue/iostats", "1")
+	stat("sda", "  5123 12 409600 3000  0 0 0 0  0 2900 3120  0 0 0 0  0 0")
+	put("diskseq", "9")
+	was := writeState(sys, d)
+	if b := writeState(sys, d); was == "" || b != was {
+		t.Fatalf("the same disk: %q, then %q", was, b)
+	}
+	put("diskseq", "12")
+	if b := writeState(sys, d); b == "" || b == was {
+		t.Fatalf("another disk of the same name and size, never written to: %q (before it %q)", b, was)
+	}
 	// Another disk, and a device whose name has a slash (cciss/c0d0).
 	stat("cciss!c0d0", idle)
 	c := writeState(sys, inventory.Disk{Name: "cciss/c0d0", Size: 64 << 30})

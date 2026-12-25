@@ -27,6 +27,7 @@ type fPDSnap struct {
 	pending   int               // lists it shows before AVAILABLE
 	data      map[string][]byte // live vmdisk uuid -> frozen data (all its VMs)
 	vms       []string          // the VMs it covers
+	life      time.Duration     // how long the cluster keeps it
 }
 
 type fPD struct {
@@ -45,13 +46,26 @@ type pdState struct {
 	hidden   int   // lists a new snapshot stays hidden
 	pending  int
 	never    bool   // a snapshot asked for never appears
-	refuse   string // "create", "protect", "oob": that call answers 500
-	quirk    bool   // DELETE answers 500 1202 although the domain goes
-	linger   int    // a deleted domain is still listed for this many more GETs
-	marked   bool   // ... and says marked_for_removal meanwhile
-	deleted  map[string]*fPD
-	ctrNames map[string]string
-	now      func() time.Time
+	alert    string // ... and the cluster says why in an alert of the domain
+	alerts   []map[string]interface{}
+	noAlerts bool // it has no such call
+	// Snapshots of one VM (v3/vm_snapshots): off = the cluster has no such
+	// call; vmSnapOdd: it answers without the disks' files.
+	vmSnapOn, vmSnapOdd bool
+	vmSnaps             map[string]*fVMSnap
+	refuse              string // "create", "protect", "oob": that call answers 500
+	quirk               bool   // DELETE answers 500 1202 although the domain goes
+	linger              int    // a deleted domain is still listed for this many more GETs
+	marked              bool   // ... and says marked_for_removal meanwhile
+	deleted             map[string]*fPD
+	ctrNames            map[string]string
+	now                 func() time.Time
+}
+
+// raise adds an alert about a VM (documented shape, not seen on a cluster).
+func (st *pdState) raise(msg, vm string) {
+	st.alerts = append(st.alerts, map[string]interface{}{"id": "alert-" + strconv.Itoa(len(st.alerts)), "severity": "kWarning", "alert_title": "Snapshot failed",
+		"message": msg, "context_types": []string{"vm_name"}, "context_values": []string{vm}})
 }
 
 func (f *fake) pdst() *pdState {
@@ -70,6 +84,13 @@ func (f *fake) ctrName(uuid string) string {
 
 // pdFile: the frozen data of a snapshot file path (lock held).
 func (f *fake) pdFile(path string) []byte {
+	for _, sn := range f.pdst().vmSnaps {
+		for vd, data := range sn.data {
+			if sn.file(vd) == path {
+				return data
+			}
+		}
+	}
 	for _, d := range f.pdst().doms {
 		for _, sn := range d.snaps {
 			if sn.hidden > 0 {
@@ -84,6 +105,92 @@ func (f *fake) pdFile(path string) []byte {
 		}
 	}
 	return nil
+}
+
+// fVMSnap is a snapshot of one VM. The answers' shape is assumed, not seen.
+type fVMSnap struct {
+	name, vm string
+	num      int64
+	polls    int // GETs before it is complete
+	data     map[string][]byte
+}
+
+func (sn *fVMSnap) file(vd string) string {
+	abs, _, _ := pdSnapFile("/default-container/.acropolis/vmdisk/"+vd, strconv.FormatInt(sn.num, 10), fakePDDir)
+	return abs
+}
+
+// vmSnapCall answers v3 vm_snapshots[/...] (lock held).
+func (f *fake) vmSnapCall(w http.ResponseWriter, r *http.Request, seg []string) {
+	st := f.pdst()
+	if !st.vmSnapOn {
+		v3err(w, 404, "ENTITY_NOT_FOUND", "the requested URL was not found on the server")
+		return
+	}
+	show := func(id string, sn *fVMSnap) map[string]interface{} {
+		state, files := "COMPLETE", []map[string]string{}
+		if sn.polls > 0 {
+			state = "PENDING"
+		} else if !st.vmSnapOdd {
+			for vd := range sn.data {
+				files = append(files, map[string]string{"file_path": "/default-container/.acropolis/vmdisk/" + vd, "snapshot_file_path": sn.file(vd)})
+			}
+		}
+		spec := map[string]interface{}{"name": sn.name, "resources": map[string]interface{}{"entity_uuid": sn.vm}}
+		return map[string]interface{}{"api_version": "3.0", "metadata": map[string]interface{}{"kind": "vm_snapshot", "uuid": id}, "spec": spec,
+			"status": map[string]interface{}{"state": state, "resources": map[string]interface{}{"snapshot_file_list": files}}}
+	}
+	switch {
+	case r.Method == "POST" && len(seg) == 1:
+		var b struct {
+			Metadata struct{ Kind, UUID string }
+			Spec     struct {
+				Name      string
+				Expires   int64 `json:"expiration_time_msecs"`
+				Resources struct {
+					VM string `json:"entity_uuid"`
+				}
+			}
+		}
+		json.NewDecoder(r.Body).Decode(&b)
+		vm := f.vms[b.Spec.Resources.VM]
+		if b.Metadata.Kind != "vm_snapshot" || vm == nil || b.Spec.Expires < time.Now().Add(time.Hour).UnixMilli() {
+			v3err(w, 422, "INVALID_REQUEST", "bad vm_snapshot")
+			return
+		}
+		sn := &fVMSnap{name: b.Spec.Name, vm: vm.uuid, num: st.next, polls: 2, data: map[string][]byte{}}
+		st.next += 20
+		for _, dk := range vm.disks {
+			if !dk.cdrom {
+				sn.data[dk.vmdisk] = append([]byte(nil), dk.data...)
+			}
+		}
+		if st.vmSnaps == nil {
+			st.vmSnaps = map[string]*fVMSnap{}
+		}
+		st.vmSnaps[b.Metadata.UUID] = sn
+		writeJSON(w, 202, show(b.Metadata.UUID, sn))
+	case r.Method == "POST" && len(seg) == 2 && seg[1] == "list":
+		ents := []map[string]interface{}{}
+		for id, sn := range st.vmSnaps {
+			ents = append(ents, show(id, sn))
+		}
+		writeJSON(w, 200, map[string]interface{}{"entities": ents})
+	case len(seg) == 2 && st.vmSnaps[seg[1]] == nil:
+		v3err(w, 404, "ENTITY_NOT_FOUND", "no such vm_snapshot")
+	case r.Method == "GET" && len(seg) == 2:
+		sn := st.vmSnaps[seg[1]]
+		j := show(seg[1], sn)
+		if sn.polls > 0 {
+			sn.polls--
+		}
+		writeJSON(w, 200, j)
+	case r.Method == "DELETE" && len(seg) == 2:
+		delete(st.vmSnaps, seg[1])
+		w.WriteHeader(202)
+	default:
+		v3err(w, 405, "METHOD_NOT_ALLOWED", "no such call")
+	}
 }
 
 // isLivePath: path is a live VM disk's file, not a snapshot's.
@@ -154,7 +261,7 @@ func (f *fake) snapEntry(d *fPD, sn *fPDSnap) map[string]interface{} {
 		sched = append(sched, n)
 	}
 	return map[string]interface{}{"snapshot_id": sn.id, "snapshot_uuid": "uuid-" + sn.id, "state": st, "oob_schedule_ids": sched,
-		"snapshot_create_time_usecs": sn.created.UnixMicro(), "snapshot_expiry_time_usecs": sn.created.Add(pdRetention).UnixMicro(),
+		"snapshot_create_time_usecs": sn.created.UnixMicro(), "snapshot_expiry_time_usecs": sn.created.Add(sn.life).UnixMicro(),
 		"protection_domain_name": d.name, "size_in_bytes": 1 << 20,
 		"vms": vms}
 }
@@ -202,6 +309,10 @@ func (f *fake) pdCall(w http.ResponseWriter, r *http.Request, seg []string) {
 	case r.Method == "GET" && len(seg) == 2:
 		writeJSON(w, 200, f.pdJSON(st.doms[seg[1]]))
 	case r.Method == "DELETE" && len(seg) == 2:
+		if d := st.doms[seg[1]]; d != nil && len(d.snaps) > 0 {
+			v2err(w, 422, "injected: the protection domain has snapshots")
+			return
+		}
 		if st.deleted == nil {
 			st.deleted = map[string]*fPD{}
 		}
@@ -290,8 +401,11 @@ func (f *fake) pdCall(w http.ResponseWriter, r *http.Request, seg []string) {
 		if st.now != nil {
 			now = st.now()
 		}
+		if st.alert != "" {
+			st.raise(st.alert, "web01")
+		}
 		if !st.never {
-			sn := &fPDSnap{id: strconv.FormatInt(sched+4, 10), sched: strconv.FormatInt(sched, 10), created: now, hidden: st.hidden, pending: st.pending,
+			sn := &fPDSnap{id: strconv.FormatInt(sched+4, 10), sched: strconv.FormatInt(sched, 10), created: now, hidden: st.hidden, pending: st.pending, life: time.Duration(body.Secs) * time.Second,
 				vms: append([]string(nil), d.vms...), data: map[string][]byte{}}
 			for _, u := range d.vms {
 				if vm := f.vms[u]; vm != nil {
@@ -305,6 +419,8 @@ func (f *fake) pdCall(w http.ResponseWriter, r *http.Request, seg []string) {
 			d.snaps = append(d.snaps, sn)
 		}
 		writeJSON(w, 200, map[string]interface{}{"schedule_id": sched, "schedule_start_time_usecs": now.UnixMicro(), "remote_site_names": []string{}})
+	case r.Method == "GET" && len(seg) == 3 && seg[2] == "alerts" && !st.noAlerts:
+		writeJSON(w, 200, map[string]interface{}{"metadata": meta(len(st.alerts)), "entities": append([]map[string]interface{}{}, st.alerts...)})
 	case r.Method == "GET" && len(seg) == 3 && seg[2] == "dr_snapshots":
 		d := st.doms[seg[1]]
 		ents := []map[string]interface{}{}

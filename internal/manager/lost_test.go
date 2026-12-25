@@ -107,7 +107,9 @@ func TestCopyThatOutlivedAnOutageIsTakenBack(t *testing.T) {
 	}
 	m.mu.Unlock()
 
-	// 4. A refusal without a pass that was given up is a failure as before.
+	// 4. A refusal without a pass that was given up: nothing was read for the
+	// order, so it is withdrawn and the copy waits until the source is free
+	// (sourcewait.go). It used to be a failure that nothing tried again.
 	m, j, src = setup()
 	m.mu.Lock()
 	j.LostPass = 0
@@ -118,8 +120,9 @@ func TestCopyThatOutlivedAnOutageIsTakenBack(t *testing.T) {
 	m.schedulerTick()
 	report(m, Report{Job: "j1", Pass: 2, Done: true, Error: SourceBusy})
 	m.mu.Lock()
-	if j.State != "failed" || j.PassNo != 2 {
-		t.Fatalf("a refusal with nothing to take back: state %q, pass %d", j.State, j.PassNo)
-	}
+	state, pass, waits, detail := j.State, j.PassNo, j.SourceWait != nil, j.Detail
 	m.mu.Unlock()
+	if state != "ready" || pass != 1 || !waits || !strings.Contains(detail, "still busy with an earlier copy; this copy starts by itself") {
+		t.Fatalf("a refusal with nothing to take back: state %q, pass %d, waits %v (%q)", state, pass, waits, detail)
+	}
 }

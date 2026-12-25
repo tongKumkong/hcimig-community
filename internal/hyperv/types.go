@@ -160,27 +160,43 @@ type psFirmware struct {
 }
 
 type psVMInfo struct {
-	ID             string        `json:"id"`
-	Name           string        `json:"name"`
-	State          string        `json:"state"`
-	Generation     num           `json:"generation"`
-	CPUs           num           `json:"cpus"`
-	Memory         num           `json:"memory"`
-	DynamicMemory  flag          `json:"dynamic_memory"`
-	Clustered      flag          `json:"clustered"`
-	Replication    string        `json:"replication"`
-	CheckpointType string        `json:"checkpoint_type"`
-	Version        string        `json:"version"` // configuration version ("9.0")
-	Path           string        `json:"path"`
-	Host           string        `json:"host"`
-	HostOS         string        `json:"host_os"`
-	Disks          list[psDrive] `json:"disks"`
-	NICs           list[psNIC]   `json:"nics"`
-	Firmware       *psFirmware   `json:"firmware"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	State         string `json:"state"`
+	Generation    num    `json:"generation"`
+	CPUs          num    `json:"cpus"`
+	Memory        num    `json:"memory"`
+	DynamicMemory flag   `json:"dynamic_memory"`
+	Clustered     flag   `json:"clustered"`
+	AutoStart     string `json:"auto_start"` // AutomaticStartAction: Nothing, StartIfRunning, Start
+	// ClusterRestarts: its cluster takes a shutdown for a failure and starts
+	// it again (the resource's ShutdownAction is 1).
+	ClusterRestarts flag          `json:"cluster_restarts"`
+	Replication     string        `json:"replication"`
+	CheckpointType  string        `json:"checkpoint_type"`
+	SnapshotPath    string        `json:"snapshot_path"`   // the folder for its checkpoints' files
+	Assigned        num           `json:"memory_assigned"` // now, with dynamic memory
+	Version         string        `json:"version"`         // configuration version ("9.0")
+	Path            string        `json:"path"`
+	Host            string        `json:"host"`
+	HostOS          string        `json:"host_os"`
+	Disks           list[psDrive] `json:"disks"`
+	FC              flag          `json:"fc"` // it has a virtual Fibre Channel adapter
+	NICs            list[psNIC]   `json:"nics"`
+	Firmware        *psFirmware   `json:"firmware"`
+	// Demand: what the guest asks for now; most: the most the VM was seen
+	// with, in MB (memory.go).
+	Demand  num `json:"memory_demand"`
+	Maximum num `json:"memory_maximum"`
+	most    int64
 	// TPM: whether the VM has a virtual TPM (Get-VMSecurity), "on" or
 	// "off"; "" when the host could not say (a generation 1 VM has none).
 	TPM         string             `json:"tpm"`
 	Checkpoints list[psCheckpoint] `json:"checkpoints"`
+	// Guests: what its guest says of its system (guest.go); sys: what is
+	// known of it, now or from earlier.
+	Guests list[psGuest] `json:"guests"`
+	sys    guestOS
 }
 
 type psListVM struct {
@@ -195,13 +211,25 @@ type psListVM struct {
 	Checkpoints num          `json:"checkpoints"`
 	Clustered   flag         `json:"clustered"`
 	Replication string       `json:"replication"`
+	ReplicaMode string       `json:"replica_mode"` // None | Primary | Replica | ExtendedReplica | TestReplica
 	Notes       list[string] `json:"notes"`
+	// Memory is the startup memory; these three say what a VM with dynamic
+	// memory makes of it (memory.go).
+	DynamicMemory flag `json:"dynamic_memory"`
+	Assigned      num  `json:"memory_assigned"`
+	Demand        num  `json:"memory_demand"`
+	Maximum       num  `json:"memory_maximum"`
 }
 
 type psList struct {
-	Host string         `json:"host"`
-	OS   string         `json:"os"`
-	VMs  list[psListVM] `json:"vms"`
+	Host   string         `json:"host"`
+	OS     string         `json:"os"`
+	VMs    list[psListVM] `json:"vms"`
+	Guests list[psGuest]  `json:"guests"`
+}
+
+type psOwner struct {
+	Owner string `json:"owner"`
 }
 
 type psCheckpointResult struct {
@@ -219,6 +247,9 @@ type psCheckpointResult struct {
 	Warnings        list[string]       `json:"warnings"`
 	Found           list[psCheckpoint] `json:"found"`
 	Drives          list[psDrive]      `json:"drives"`
+	// Unsure: the new checkpoints when Hyper-V did not say which of several
+	// is the one asked for. None of them was touched.
+	Unsure list[string] `json:"unsure"`
 }
 
 type psRemoveResult struct {
@@ -227,8 +258,10 @@ type psRemoveResult struct {
 }
 
 type psStatus struct {
-	State       string             `json:"state"`
-	Status      string             `json:"status"`
+	State  string `json:"state"`
+	Status string `json:"status"`
+	// Ops: what Hyper-V is doing with the VM right now (busy.go).
+	Ops         list[string]       `json:"ops"`
 	Drives      list[psDrive]      `json:"drives"`
 	Checkpoints list[psCheckpoint] `json:"checkpoints"`
 }

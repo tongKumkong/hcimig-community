@@ -2,7 +2,7 @@ package manager
 
 // The free space hcimig keeps on a source datastore (internal/spaceguard).
 //
-// A running VM is copied from a snapshot (VMware) or a checkpoint
+// A running VM is copied from a snapshot (VMware, Nutanix, SCP) or a checkpoint
 // (Hyper-V) that grows on the storage of its disks for as long as the copy
 // runs. The reader looks at that storage before it takes the snapshot and
 // while it holds it, and gives the snapshot up before the space is gone: a
@@ -17,12 +17,9 @@ package manager
 // for it, and is put back (shutfirst.go).
 
 import (
-	"fmt"
-	"strings"
 	"time"
 
 	"hcimig/internal/spaceguard"
-	"hcimig/internal/trace"
 )
 
 // spaceBackoff: the waits before tries 1..6 of a copy that found its source
@@ -41,7 +38,9 @@ const retryWhySpace = "space"
 const spaceWaits = "waits: its source datastore is short of free space"
 
 // spacePlatform: the sources whose reader keeps the floor.
-func spacePlatform(p string) bool { return p == "vmware" || p == "hyperv" }
+func spacePlatform(p string) bool {
+	return p == "vmware" || p == "hyperv" || p == "nutanix" || p == "scp"
+}
 
 // spaceFloor is the floor from Settings. m.mu held.
 func (m *Manager) spaceFloor() spaceguard.Config {
@@ -101,41 +100,28 @@ func spaceNeed(j *Job) int64 {
 	return need
 }
 
+// spaceWait: how a copy waits for free space. A cutover does not: it did not
+// happen, and a person starts it again when the datastore has room.
+var spaceWait = &retryWait{
+	why: retryWhySpace, step: "source.space", waits: spaceWaits, backoff: func(final bool) []time.Duration {
+		if final {
+			return nil
+		}
+		return spaceBackoff
+	},
+	still:    "the source datastore is still short of free space",
+	again:    "try again when the datastore has room",
+	over:     "the source datastore has room again",
+	notFinal: "not tried again by itself: a cutover does not wait for free space on the source datastore. Free space there (or lower the floor in Settings), then cut over again",
+	unheard:  "the source datastore " + spaceguard.ShortText,
+}
+
 // scheduleSpaceRetry runs after a copy that was refused, or ended, because
 // its source datastore is short of free space. m.mu held.
 func (m *Manager) scheduleSpaceRetry(j *Job, final bool, errText string) {
-	lt := m.jt(j)
-	j.FailedStep = "source.space"
-	if final || j.ThenCutover {
-		// A cutover (or the copy a person asked for right before one) is
-		// not left pending for hours: it did not happen, and a person
-		// starts it again when the datastore has room.
-		j.RetryNo, j.RetryMax, j.RetryAt, j.RetryFinal, j.RetryWhy = 0, 0, nil, false, ""
-		lt.Event(trace.Warn, "pass.retry", "not tried again by itself: a cutover does not wait for free space on the source datastore. Free space there (or lower the floor in Settings), then cut over again", trace.F{"final": final, "error": errText})
-		return
-	}
-	if j.RetryWhy != retryWhySpace {
-		j.RetryNo = 0 // tries of another kind do not count here
-	}
-	if j.RetryNo >= len(spaceBackoff) {
-		lt.Event(trace.Warn, "pass.retry", fmt.Sprintf("the source datastore is still short of free space; gave up after %d automatic tries", j.RetryNo), trace.F{"tries": j.RetryNo, "error": errText})
-		j.Detail = errText + fmt.Sprintf(" (gave up after %d automatic tries; copy again when the datastore has room)", j.RetryNo)
-		j.RetryNo, j.RetryMax, j.RetryAt, j.RetryFinal, j.RetryWhy = 0, 0, nil, false, ""
-		return
-	}
-	next := j.RetryNo + 1
-	wait := spaceBackoff[next-1]
-	at := m.now().Add(wait)
-	j.RetryNo, j.RetryMax, j.RetryAt, j.RetryFinal, j.RetryWhy = next, len(spaceBackoff), &at, false, retryWhySpace
-	j.Detail = fmt.Sprintf("%s — trying again at %s (%d of %d). %s", spaceWaits, clockAt(at), next, len(spaceBackoff), errText)
-	j.addLog(j.Detail)
-	lt.Log(trace.Event{Level: trace.Warn, Step: "pass.retry", Ph: trace.PhStart, Msg: fmt.Sprintf("%s — trying again at %s (%d of %d)", spaceWaits, clockAt(at), next, len(spaceBackoff)),
-		F: trace.F{"try": next, "of": len(spaceBackoff), "at": at.UTC(), "wait_s": int64(wait.Seconds()), "why": retryWhySpace, "error": errText}})
+	m.scheduleWait(j, spaceWait, final, errText)
 }
 
 // spaceShort: was a copy refused or ended by the reader's look at its
 // source datastore? The reason crosses the node's report as text.
 func spaceShort(errText string) bool { return spaceguard.IsShort(errText) }
-
-// spaceWaiting: does the job's line say that it waits for free space?
-func spaceWaiting(detail string) bool { return strings.HasPrefix(detail, spaceWaits) }

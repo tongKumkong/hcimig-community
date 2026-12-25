@@ -71,7 +71,7 @@ func TestCtlMachinesPagesAndCSV(t *testing.T) {
 		t.Fatalf("/api/state fetched %d times", stateCalls)
 	}
 	var b bytes.Buffer
-	printMachines(rows[:3], true, &b)
+	printMachines(rows[:3], c.causes, true, &b)
 	f := filepath.Join(t.TempDir(), "m.csv")
 	os.WriteFile(f, b.Bytes(), 0o600)
 	if ids := readCSVColumn(f, "id"); len(ids) != 3 || ids[2] != "id0002" {
@@ -89,5 +89,53 @@ func TestCtlMachinesPagesAndCSV(t *testing.T) {
 	}
 	if refs := readCSVColumn(f, "source_ref"); len(refs) != 3 || refs[2] != "'=vm-2" {
 		t.Fatalf("source_ref: %v", refs)
+	}
+}
+
+// The list says how far a running copy is and how long it still takes, as the
+// manager reckons it, and nothing for a manager that does not.
+func TestMachinesSayTheTimeLeft(t *testing.T) {
+	row := func(pct, left float64) map[string]interface{} {
+		r := map[string]interface{}{"name": "web01", "status": "copying", "group": "moving", "percent": pct}
+		if left > 0 {
+			r["left_s"] = left
+		}
+		return r
+	}
+	for _, c := range []struct {
+		pct, left float64
+		want      string
+	}{{43, 1500, "copying 43%, about 25 min left"}, {5, 7200, "copying 5%, about 2 h left"}, {5, 8100, "copying 5%, about 2 h 15 min left"}, {43, 0, "copying 43% "}, {0, 0, "copying "}} {
+		var b bytes.Buffer
+		printMachines([]map[string]interface{}{row(c.pct, c.left)}, nil, false, &b)
+		if !strings.Contains(b.String(), c.want) {
+			t.Errorf("%+v: %q is not in\n%s", c, c.want, b.String())
+		}
+	}
+}
+
+// The table says what stopped a machine in words; CSV and JSON keep the key,
+// which scripts filter by.
+func TestMachinesSayWhyInWords(t *testing.T) {
+	rows := []map[string]interface{}{
+		{"name": "web01", "status": "failed", "cause": "failed:pass.done", "why": "read sda at 4096: input/output error"},
+		{"name": "web02", "status": "src-offline", "cause": "source-offline:local"},
+		{"name": "web03", "status": "failed", "cause": "failed:other"},
+	}
+	causes := map[string]string{"failed:pass.done": "The copy stopped", "source-offline:local": "The source is not reporting in"}
+	var b bytes.Buffer
+	printMachines(rows, causes, false, &b)
+	for _, want := range []string{"read sda at 4096: input/output error", "The source is not reporting in", "failed:other"} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("%q is not in\n%s", want, b.String())
+		}
+	}
+	if strings.Contains(b.String(), "pass.done") {
+		t.Errorf("a key in the table:\n%s", b.String())
+	}
+	b.Reset()
+	printMachines(rows, causes, true, &b)
+	if !strings.Contains(b.String(), "failed:pass.done") {
+		t.Errorf("the CSV lost the key:\n%s", b.String())
 	}
 }

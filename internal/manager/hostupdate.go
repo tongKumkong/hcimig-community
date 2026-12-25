@@ -82,21 +82,19 @@ func (m *Manager) hostKeep(n *Node) string {
 			continue
 		}
 		switch {
-		case j.State == "cutover" || j.ThenCutover:
+		case j.State == "cutover" || m.forCutover(j):
 			return "the cutover of " + j.Name + " runs"
 		case j.State == "syncing":
 			return "a copy of " + j.Name + " runs through it"
 		case j.CutoverPlan != nil && j.CutoverPlan.Before(now.Add(cutoverSoonWindow)):
 			return fmt.Sprintf("the cutover of %s is planned for %s", j.Name, clockAt(*j.CutoverPlan))
-		case cutoverHeld(j) && j.SrcOffFinal != "" && !j.SrcWasOff:
+		case cutoverHeld(j) && (j.SrcOffFinal != "" || m.leftOff(j) != "") && !j.SrcWasOff:
 			return "the cutover of " + j.Name + " waits, and the host brings its source back if it is given up"
 		case j.State == "failed" && j.LostPass != 0 && j.RetryAt != nil:
 			return "a copy of " + j.Name + " may still run through it (the manager lost sight of it)"
 		}
-		for _, c := range s.queue {
-			if c.Cmd == "sync" {
-				return "a copy of " + j.Name + " is about to start"
-			}
+		if s.ordered("sync") {
+			return "a copy of " + j.Name + " is about to start"
 		}
 	}
 	return ""

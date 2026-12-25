@@ -323,7 +323,7 @@ func (m *Manager) hNetwork(w http.ResponseWriter, r *http.Request) {
 		m.netst.pending = p
 		m.netst.mu.Unlock()
 		m.audit(r, "manager.network.set", "", trace.F{"settings": in})
-		m.tr.Event(trace.Warn, "network", fmt.Sprintf("this manager's network was changed (%s %s gw %s dns %s); it goes back unless confirmed by %s", in.Net, in.IP, in.GW, in.DNS, p.until.Format("15:04:05")), nil)
+		m.tr.Event(trace.Warn, "network", fmt.Sprintf("this manager's network was changed (%s %s gw %s dns %s); it goes back unless confirmed by %s", in.Net, in.IP, in.GW, in.DNS, p.until.UTC().Format("15:04:05 UTC")), nil)
 		writeJSON(w, 200, map[string]interface{}{"applied": in, "rolls_back_at": p.until.UTC(),
 			"confirm": "POST /api/manager/network/confirm within " + env.wait.String() + " (at the new address if it changed), or the old settings come back"})
 	default:

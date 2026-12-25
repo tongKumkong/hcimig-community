@@ -25,11 +25,20 @@ import (
 // How often: every invEvery, and never more than one part in twenty of the
 // time spent looking, so a machine on which the look is slow (many disks,
 // a busy system) is asked less often.
+//
+// The look runs beside the polls, which wait only a moment for it: an order
+// may be waiting. On the lab (2026-12-25) a Windows whose disk was busy took
+// tens of seconds for the look that was due right after the final copy, and
+// the order to shut down lay at the manager for 42 of them.
 type invWatch struct {
 	take func() (*inventory.Machine, error)
+	// look: take, for a look that nobody asked for; it may show for a while
+	// what the last take saw where the machine itself has not changed. nil: take.
+	look func() (*inventory.Machine, error)
 	idle func() bool // false while a copy, an update or the removal runs
 
 	mu   sync.Mutex
+	run  *invRun // the look under way, or seen and not yet handed over
 	next time.Time
 	sent []byte // the inventory the manager has, as JSON
 	// asked: the manager asked for a look now (it makes a job for this
@@ -50,6 +59,72 @@ type invWatch struct {
 	// readers after a password change, about 600 failures an hour).
 	signIn string
 	quiet  bool
+}
+
+// invRun is one look at the machine.
+type invRun struct {
+	asked bool          // sent, changed or not
+	done  chan struct{} // closed when what follows is there
+	m     *inventory.Machine
+	err   error
+	took  time.Duration
+}
+
+// lookMost, askedMost: how long a poll waits for a look, and for one that the
+// manager asked for. A look that takes longer goes with the next poll after it.
+var (
+	lookMost  = 2 * time.Second
+	askedMost = 15 * time.Second
+)
+
+// begin starts a look.
+func (w *invWatch) begin() *invRun {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	run := &invRun{asked: w.asked || w.refused, done: make(chan struct{})}
+	take := w.take
+	if w.look != nil && !run.asked {
+		take = w.look
+	}
+	w.run, w.asked = run, false
+	go func() {
+		defer close(run.done)
+		t0 := time.Now()
+		run.m, run.err = take()
+		run.took = time.Since(t0)
+	}()
+	return run
+}
+
+// settle: a copy begins. A look under way ends first (both read the same disks,
+// or use one session with the platform), and what it saw is not sent during the
+// copy: the machine is looked at again after it.
+func (w *invWatch) settle() {
+	w.mu.Lock()
+	run := w.run
+	w.mu.Unlock()
+	if run == nil {
+		return
+	}
+	select {
+	case <-run.done:
+	case <-time.After(2 * time.Minute): // it hangs: the copy does not
+	}
+	w.mu.Lock()
+	if w.run == run {
+		w.run, w.next, w.asked = nil, time.Time{}, w.asked || run.asked
+	}
+	w.mu.Unlock()
+}
+
+// finalOver: a final copy ended. The next order takes this machine off, and no
+// look that nobody asked for keeps its disks busy meanwhile.
+func (w *invWatch) finalOver() {
+	w.mu.Lock()
+	if t := time.Now().Add(invEvery); w.next.Before(t) {
+		w.next = t
+	}
+	w.mu.Unlock()
 }
 
 // hold: the connection's sign-in was refused, here or elsewhere: no more
@@ -109,26 +184,41 @@ func (w *invWatch) registered(m *inventory.Machine, now time.Time) {
 }
 
 // due returns the machine's inventory when it is time to look and it is
-// not what the manager has (and its JSON, for delivered); nil otherwise.
+// not what the manager has (and its JSON, for delivered); nil otherwise, also
+// while the look takes longer than a poll waits for it.
 func (w *invWatch) due(now time.Time) (*inventory.Machine, []byte) {
 	w.mu.Lock()
-	wait := w.quiet || w.sent == nil || now.Before(w.next) && !w.asked
-	asked := w.asked || w.refused
+	run := w.run
+	wait := w.quiet || w.sent == nil || run == nil && now.Before(w.next) && !w.asked
 	w.mu.Unlock()
 	if wait || (w.idle != nil && !w.idle()) {
 		return nil, nil
 	}
-	t0 := time.Now()
-	m, err := w.take()
-	took := time.Since(t0)
-	pause := invEvery
-	if p := 20 * took; p > pause {
+	if run == nil {
+		run = w.begin()
+	}
+	most := lookMost
+	if run.asked {
+		most = askedMost
+	}
+	t := time.NewTimer(most)
+	defer t.Stop()
+	select {
+	case <-run.done:
+	case <-t.C:
+		return nil, nil
+	}
+	m, err, pause := run.m, run.err, invEvery
+	if p := 20 * run.took; p > pause {
 		pause = p
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.next = now.Add(pause)
-	w.asked = false
+	if w.run != run {
+		return nil, nil // a copy began
+	}
+	w.run, w.next = nil, now.Add(pause)
+	asked := run.asked || w.refused
 	if refusedMark(err) != "" {
 		w.quiet, w.signIn = true, trace.Redact(err.Error())
 		return nil, nil

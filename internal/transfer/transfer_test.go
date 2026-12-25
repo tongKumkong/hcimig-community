@@ -283,6 +283,85 @@ func TestTooSmallDestinationIsRefused(t *testing.T) {
 	}
 }
 
+// A partition table counts in sectors: on a disk with sectors of another
+// size it is not found, whatever was copied. One made for 4096 bytes is
+// written anew at the cutover, unless the disk is Windows'.
+func TestADiskWithOtherSectorsIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	s0 := mkImage(t, dir, "s0.img", 1<<20, 3)
+	win, lin := &inventory.Machine{Platform: "hyperv", OS: "Windows Server 2022 Standard"}, &inventory.Machine{Platform: "linux", OS: "Debian GNU/Linux 12"}
+	send := func(m *inventory.Machine, table string, src, dst int) error {
+		t.Helper()
+		os.Remove(filepath.Join(dir, "t0.img"))
+		t0, _ := OpenImageTarget(filepath.Join(dir, "t0.img"), 1<<20)
+		defer t0.Close()
+		t0.DiskInfo.SectorSize = dst
+		snd, rcv, err := pair(t, "secret", "secret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan bool)
+		go func() { (&Receiver{Disks: []TargetDisk{t0}}).Serve(rcv); rcv.Close(); close(done) }()
+		d, _ := OpenImage(s0, 0)
+		defer d.Close()
+		d.DiskInfo.Name, d.DiskInfo.Table, d.DiskInfo.SectorSize = "PhysicalDrive1", table, src
+		c := *m
+		_, err = Send(snd, &c, []SourceDisk{d}, SendOptions{BlockSize: 64 << 10})
+		snd.Close()
+		<-done
+		if b, _ := os.ReadFile(t0.Name()); err != nil && !bytes.Equal(b, make([]byte, 1<<20)) {
+			t.Fatal("the destination was written before the refusal")
+		}
+		return err
+	}
+	for _, table := range []string{"gpt", "mbr"} {
+		if err := send(win, table, 4096, 512); err == nil || !strings.Contains(err.Error(), OtherSectors) || !strings.Contains(err.Error(), "PhysicalDrive1") ||
+			!strings.Contains(err.Error(), "On the source, move its files to a new disk with 512-byte sectors") {
+			t.Fatalf("%s, 4096 onto 512: %v", table, err)
+		}
+	}
+	for _, m := range []*inventory.Machine{win, lin} {
+		if err := send(m, "gpt", 512, 4096); err == nil || !strings.Contains(err.Error(), "Give the new machine a disk with 512-byte sectors") || strings.Contains(err.Error(), "On the source") {
+			t.Fatalf("%s, 512 onto 4096: %v", m.OS, err)
+		}
+	}
+	for _, c := range []struct {
+		m        *inventory.Machine
+		table    string
+		src, dst int
+	}{{win, "gpt", 4096, 4096}, {win, "gpt", 512, 512}, {win, "gpt", 4096, 0}, {win, "gpt", 0, 512}, {win, "none", 4096, 512}, {lin, "gpt", 4096, 512}, {lin, "mbr", 4096, 512}} {
+		if err := send(c.m, c.table, c.src, c.dst); err != nil {
+			t.Fatalf("%+v: %v", c, err)
+		}
+	}
+	// A VM that is off, or whose guest does not say which system it is: what
+	// the disk holds decides, still before anything is written.
+	unnamed := &inventory.Machine{Platform: "hyperv", OS: inventory.UnnamedGuest(2)}
+	holds := func(fs string) {
+		b := make([]byte, 1<<20)
+		copy(b[4096:], "EFI PART")
+		b[4096+72], b[4096+80], b[4096+84] = 2, 128, 128 // the entries: in sector 2, 128 of 128 bytes
+		b[2*4096], b[2*4096+32] = 1, 128                 // one partition, from sector 128
+		copy(b[128*4096+3:], fs)
+		if err := os.WriteFile(s0, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, fs := range []string{"NTFS    ", "-FVE-FS-", "ReFS\x00\x00\x00\x00"} {
+		holds(fs)
+		if err := send(unnamed, "gpt", 4096, 512); err == nil || !strings.Contains(err.Error(), OtherSectors) || !strings.Contains(err.Error(), "On the source, move its files to a new disk with 512-byte sectors") {
+			t.Fatalf("%q on a system without a name: %v", fs, err)
+		}
+		if err := send(unnamed, "gpt", 4096, 4096); err != nil {
+			t.Fatalf("%q onto a disk with the same sectors: %v", fs, err)
+		}
+	}
+	holds("")
+	if err := send(unnamed, "gpt", 4096, 512); err != nil {
+		t.Fatalf("a disk without Windows' partitions: %v", err)
+	}
+}
+
 func TestDisksMatchedBySizeWhenOutOfOrder(t *testing.T) {
 	dir := t.TempDir()
 	big := mkImage(t, dir, "big.img", 3<<20, 4)

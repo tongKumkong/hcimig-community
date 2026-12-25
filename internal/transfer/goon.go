@@ -76,6 +76,7 @@ type Unfinished struct {
 	disks   []DiskRef
 	tokens  []string
 	changes []string
+	records map[string]string // RecordJudge, as in SendResult.Records
 	at      time.Time
 	used    bool
 }
@@ -86,7 +87,7 @@ func Unfinish(seen *Seen, disks []SourceDisk, at time.Time) *Unfinished {
 	if seen == nil || seen.blocks() == 0 {
 		return nil
 	}
-	u := &Unfinished{seen: seen, at: at, tokens: make([]string, len(disks)), changes: make([]string, len(disks))}
+	u := &Unfinished{seen: seen, at: at, tokens: make([]string, len(disks)), changes: make([]string, len(disks)), records: seen.records}
 	for i, d := range disks {
 		info := d.Info()
 		u.disks = append(u.disks, DiskRef{Name: info.Name, Size: info.Size, ID: info.Ident})
@@ -96,6 +97,15 @@ func Unfinish(seen *Seen, disks []SourceDisk, at time.Time) *Unfinished {
 		if ct, ok := d.(ChangeTracker); ok {
 			u.changes[i] = ct.ChangeToken()
 		}
+	}
+	return u
+}
+
+// Untouched is u while no later pass has taken anything of it over; nil
+// afterwards.
+func (u *Unfinished) Untouched() *Unfinished {
+	if u == nil || u.used {
+		return nil
 	}
 	return u
 }
@@ -184,6 +194,35 @@ func (s *Seen) diskBlocks(disk int) int64 {
 	return n
 }
 
+// areas: what is remembered of a disk, in order (AheadSkipper).
+func (s *Seen) areas(disk int, size int64) (l []Extent) {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := s.disks[disk]
+	if d == nil || d.size != size {
+		return nil
+	}
+	bs := int64(s.bs)
+	for w, left := range d.have {
+		for ; left != 0; left &= left - 1 {
+			off := (int64(w)*64 + int64(bits.TrailingZeros64(left))) * bs
+			ln := bs
+			if off+ln > size {
+				ln = size - off
+			}
+			if n := len(l); n > 0 && l[n-1].Offset+l[n-1].Length == off {
+				l[n-1].Length += ln
+			} else {
+				l = append(l, Extent{off, ln})
+			}
+		}
+	}
+	return l
+}
+
 // forget drops the remembered blocks of a disk that touch ext.
 func (s *Seen) forget(disk int, ext []Extent) {
 	s.mu.Lock()
@@ -195,14 +234,18 @@ func (s *Seen) forget(disk int, ext []Extent) {
 	n := int64(len(d.h))
 	for _, b := range blocksOf(ext, int64(s.bs), n) {
 		d.have[b/64] &^= 1 << uint(b%64)
+		delete(s.lent[disk], b)
 	}
 }
 
 // goOn takes over what an unfinished pass compared, where it still stands
 // (see Unfinished), into this pass's Seen. It returns the line that says
 // what was taken over and why, or why nothing was; "" when there was
-// nothing. kept: the bytes taken over.
-func goOn(o SendOptions, bs int, disks []SourceDisk, tokens, changes []string) (line string, kept int64) {
+// nothing. kept: the bytes taken over. doubts: what speaks against the source's
+// record of writes (judgeRecords), also from before the stopped pass: that one
+// compared what the record may leave out, and what was written to it since may
+// be left out as well.
+func goOn(o SendOptions, bs int, disks []SourceDisk, tokens, changes []string, doubts []RecordDoubt) (line string, kept int64) {
 	u := o.Before
 	if u == nil && o.Seen != nil && o.Earlier != nil && !o.Earlier.At.IsZero() {
 		// The manager says a pass before this one ended unfinished, and
@@ -239,6 +282,7 @@ func goOn(o SendOptions, bs int, disks []SourceDisk, tokens, changes []string) (
 		}
 		if tokens[i] != "" && tokens[i] == u.tokens[i] {
 			same = append(same, fmt.Sprint(i))
+			u.seen.lend(i)
 			continue
 		}
 		ct, isCT := d.(ChangeTracker)
@@ -255,7 +299,12 @@ func goOn(o SendOptions, bs int, disks []SourceDisk, tokens, changes []string) (
 			why = append(why, fmt.Sprintf("disk %d: the source may have been written since, and its record of writes is not proven enough to say where", i))
 			continue
 		}
-		// Only asked: the answer must not become what this pass reads.
+		if doubt := doubts[i].Why; doubt != "" {
+			u.seen.drop(i)
+			why = append(why, fmt.Sprintf("disk %d: the source's record of writes is not trusted (%s)", i, doubt))
+			continue
+		}
+		// Only asked: from the point of a copy that did not finish.
 		ask := ct.ChangedSince
 		if a, ok := d.(ChangeAsker); ok {
 			ask = a.AskChangedSince
@@ -269,6 +318,7 @@ func goOn(o SendOptions, bs int, disks []SourceDisk, tokens, changes []string) (
 		ext = normExtents(ext, refs[i].Size)
 		before := u.seen.diskBlocks(i)
 		u.seen.forget(i, ext)
+		u.seen.lend(i)
 		reread += (before - u.seen.diskBlocks(i)) * int64(bs)
 		recorded = append(recorded, fmt.Sprint(i))
 	}
@@ -292,18 +342,103 @@ func goOn(o SendOptions, bs int, disks []SourceDisk, tokens, changes []string) (
 func (s *Seen) drop(disk int) {
 	s.mu.Lock()
 	delete(s.disks, disk)
+	delete(s.lent, disk)
 	s.mu.Unlock()
 }
 
 // take makes this memory what from remembered (same block size).
 func (s *Seen) take(from *Seen) {
 	from.mu.Lock()
-	ds := from.disks
-	from.disks = map[int]*seenDisk{}
+	ds, lent := from.disks, from.lent
+	from.disks, from.lent = map[int]*seenDisk{}, nil
 	from.mu.Unlock()
 	s.mu.Lock()
 	s.bs = from.bs
-	s.disks = ds
+	s.disks, s.lent = ds, lent
+	s.mu.Unlock()
+}
+
+// lend: what is remembered of this disk goes over to the next copy on the
+// source's word: the state it names, or its record of writes.
+func (s *Seen) lend(disk int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := s.disks[disk]
+	if s.lent == nil {
+		s.lent = map[int]map[int64][seenLen]byte{}
+	}
+	if s.lent[disk] == nil {
+		s.lent[disk] = map[int64][seenLen]byte{}
+	}
+	// The copy that hands over had gone on from another one itself. What it
+	// found unchanged is tested again, for the time since then; what it did
+	// not come to judge stays.
+	for b, was := range s.lent[disk] {
+		if d != nil && d.has(b) && d.h[b] == was {
+			delete(s.lent[disk], b)
+		}
+	}
+}
+
+// tookOver: some of this disk counts as copied on the source's word alone.
+func (s *Seen) tookOver(disk int) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lent[disk] != nil
+}
+
+// readAgain: these blocks test the source's word. What an earlier copy read
+// there says nothing about the time since then, for which that word was taken
+// (lend), so they are read again, once in a copy.
+func (s *Seen) readAgain(disk int, blocks []int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, was := s.disks[disk], s.lent[disk]
+	if d == nil || was == nil {
+		return
+	}
+	for _, b := range blocks {
+		if _, done := was[b]; !done && d.has(b) {
+			was[b] = d.h[b]
+			d.have[b/64] &^= 1 << uint(b%64)
+		}
+	}
+}
+
+// changed: the blocks of readAgain that hold something else than the earlier
+// copy had read there.
+func (s *Seen) changed(disk int) (blocks []int64) {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := s.disks[disk]
+	for b, was := range s.lent[disk] {
+		if d != nil && d.has(b) && d.h[b] != was {
+			blocks = append(blocks, b)
+		}
+	}
+	return blocks
+}
+
+// giveBack: that word was proven wrong, and nothing counts that was taken over
+// on it.
+func (s *Seen) giveBack(disk int) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.lent[disk] != nil {
+		delete(s.disks, disk)
+		delete(s.lent, disk)
+	}
 	s.mu.Unlock()
 }
 

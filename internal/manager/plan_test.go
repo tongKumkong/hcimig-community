@@ -53,7 +53,7 @@ func planManager(t *testing.T) (*Manager, string, *int32) {
 		{Ref: "vm-2", Name: "db-01", Power: "poweredOn", CPUs: 8, MemoryMB: 16384, DiskBytes: 200 << 30, UUID: pu2, BIOSUUID: pb2, Origin: &Origin{Datacenter: "DC", Cluster: "A", Folder: "Fin", Networks: []string{"VM Network"}}},
 		{Ref: "vm-3", Name: "app-01", Power: "poweredOn", UUID: "5001aaaa-0000-0000-0000-000000000003", Origin: &Origin{Datacenter: "DC", Cluster: "A", Folder: "Ops"}},
 		{Ref: "vm-4", Name: "app-01", Power: "poweredOn", UUID: "5001aaaa-0000-0000-0000-000000000004", Origin: &Origin{Datacenter: "DC", Cluster: "B", Folder: "Ops"}},
-		{Ref: "vm-5", Name: "clone-a", Power: "poweredOff", UUID: "5001aaaa-0000-0000-0000-000000000005", BIOSUUID: pbx, Origin: &Origin{Datacenter: "DC", Cluster: "B"}},
+		{Ref: "vm-5", Name: "clone-a", Power: "poweredOff", UUID: "5001aaaa-0000-0000-0000-000000000005", BIOSUUID: pbx, ManagedBy: "com.example.desktops", Origin: &Origin{Datacenter: "DC", Cluster: "B"}},
 		{Ref: "vm-6", Name: "clone-b", Power: "poweredOff", UUID: "5001aaaa-0000-0000-0000-000000000006", BIOSUUID: pbx, Origin: &Origin{Datacenter: "DC", Cluster: "B"}},
 		{Ref: "vm-7", Name: "old-01", Power: "poweredOn", UUID: "5001aaaa-0000-0000-0000-000000000007", Blocked: "hs.blk.unread", Origin: &Origin{Datacenter: "DC", Cluster: "B"}},
 		{Ref: "vm-8", Name: "other-01", Power: "poweredOn", UUID: pu8, Origin: &Origin{Datacenter: "DC", Cluster: "B"}},
@@ -200,7 +200,8 @@ func TestPlanImportMatchPreviewApply(t *testing.T) {
 	if it := itemNamed(t, o, "app-01", "ambiguous"); !strings.Contains(it.Reason, "2 VMs have this name") || !strings.Contains(it.Reason, "vm-3") || !strings.Contains(it.Reason, "vm-4") || it.Ref != "" {
 		t.Fatalf("%+v", it)
 	}
-	if it := itemNamed(t, o, "clone-a", "add"); it.By != "bios-uuid" || it.Ref != "vm-5" {
+	// Another product made this one: said with the row.
+	if it := itemNamed(t, o, "clone-a", "add"); it.By != "bios-uuid" || it.Ref != "vm-5" || !strings.Contains(strings.Join(it.Notes, " "), "another product (com.example.desktops)") {
 		t.Fatalf("%+v", it)
 	}
 	if it := itemNamed(t, o, "clone-x", "ambiguous"); !strings.Contains(it.Reason, "clones of one machine") {

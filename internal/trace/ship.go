@@ -148,9 +148,13 @@ func (s *Shipper) shipOnce(ctx context.Context) (sent bool, err error) {
 	if len(lines) == 0 {
 		return false, nil
 	}
-	got, err := s.Send(ctx, EncodeBatch(s.L.Stream(), acked+1, lines))
+	stream := s.L.Stream()
+	got, err := s.Send(ctx, EncodeBatch(stream, acked+1, lines))
 	if err != nil {
 		return false, err
+	}
+	if s.L.renew(stream, got) {
+		return true, nil // the same lines again, under the new name
 	}
 	if got <= acked {
 		return false, fmt.Errorf("the manager acknowledged %d, expected more than %d", got, acked)
@@ -212,6 +216,7 @@ type Spool struct {
 	lastSave time.Time
 	saving   bool // amu: the goroutine that writes the state file runs
 	saved    uint64
+	renamed  bool       // amu: the stream has a new name that is not in the state file yet
 	closed   int32      // atomic: Close was called, the directory is no longer written
 	cmu      sync.Mutex // write against Close (never held during state writes)
 }
@@ -310,7 +315,7 @@ func (sp *Spool) sync() {
 	sp.file.Sync()
 	sp.amu.Lock()
 	st := spoolState{Stream: sp.stream, Acked: sp.acked}
-	dirty := sp.acked != sp.saved
+	dirty := sp.acked != sp.saved || sp.renamed
 	sp.amu.Unlock()
 	if dirty {
 		sp.writeState(st)
@@ -322,9 +327,16 @@ func (sp *Spool) sync() {
 // the one that sends events to the manager, and it must not wait on this
 // computer's disk (the source's file systems are frozen during the final
 // copy, and a write to them waits until the thaw).
-func (sp *Spool) saveAck(stream string, seq uint64) {
+func (sp *Spool) saveAck(seq uint64) { sp.saveState(func() { sp.acked = seq }) }
+
+// rename: the lines go on under another stream's name (Logger.renew).
+func (sp *Spool) rename(stream string) {
+	sp.saveState(func() { sp.stream, sp.renamed = stream, true })
+}
+
+func (sp *Spool) saveState(set func()) {
 	sp.amu.Lock()
-	sp.acked = seq
+	set()
 	if sp.saving {
 		sp.amu.Unlock()
 		return
@@ -340,12 +352,12 @@ func (sp *Spool) saveAck(stream string, seq uint64) {
 				time.Sleep(wait)
 			}
 			sp.amu.Lock()
-			st := spoolState{Stream: stream, Acked: sp.acked}
-			sp.lastSave = time.Now()
+			st := spoolState{Stream: sp.stream, Acked: sp.acked}
+			sp.lastSave, sp.renamed = time.Now(), false
 			sp.amu.Unlock()
 			sp.writeState(st)
 			sp.amu.Lock()
-			if sp.acked == st.Acked || atomic.LoadInt32(&sp.closed) != 0 {
+			if sp.acked == st.Acked && !sp.renamed || atomic.LoadInt32(&sp.closed) != 0 {
 				sp.saving = false
 				sp.amu.Unlock()
 				return

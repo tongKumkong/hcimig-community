@@ -192,8 +192,8 @@ func mdLeftOut(sets []mdSet, have map[string]bool) []string {
 		if len(in) == 0 || len(missing) == 0 {
 			continue
 		}
-		out = append(out, fmt.Sprintf("md RAID set %s has members on %s, which %s not in this migration (copied: %s): on the new VM the set will be degraded or will not start. Add the missing disk(s) to the migration, or take the member out of the set on the source first",
-			s.text(), strings.Join(missing, ", "), map[bool]string{true: "is", false: "are"}[len(missing) == 1], strings.Join(in, ", ")))
+		out = append(out, fmt.Sprintf("md RAID set %s has parts on disks that are not in this migration: %s (copied: %s). On the new VM it would be degraded or not come up at all. Add the missing disks to the migration, or take that part out of the set on the source first",
+			s.text(), strings.Join(missing, ", "), strings.Join(in, ", ")))
 	}
 	return out
 }

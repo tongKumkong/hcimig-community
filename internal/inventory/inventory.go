@@ -4,7 +4,9 @@ package inventory
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -17,7 +19,12 @@ type Machine struct {
 	// Host: for a VM read through its platform, the host it runs on (the
 	// ESXi host's name). The manager lets copies from one host take turns.
 	Host string `json:"host,omitempty"`
-	OS   string `json:"os"`
+	// StorageCluster: the cluster whose nodes share the storage this machine
+	// is read from (a Nutanix cluster), and how many nodes serve it. Copies
+	// from all its hosts take turns together.
+	StorageCluster string `json:"storage_cluster,omitempty"`
+	StorageNodes   int    `json:"storage_nodes,omitempty"`
+	OS             string `json:"os"`
 	// PlatformOS: what the source's platform calls the system (its guest
 	// type), when the copied disks named it otherwise; OS is then theirs.
 	PlatformOS string `json:"platform_os,omitempty"`
@@ -34,13 +41,30 @@ type Machine struct {
 	NICs      []NIC    `json:"nics"`
 	Notes     []string `json:"notes,omitempty"`
 	AgentInfo string   `json:"agent,omitempty"`
+	// Dynamic: MemoryMB is not a fixed size of the source: its platform
+	// gives it more, and takes it back, while it runs (memory.go).
+	Dynamic *DynamicMemory `json:"dynamic_memory,omitempty"`
 	// NotCopied: disks of the source that this copy leaves out because the
 	// job chose others ("Disks to copy"); set by the reader for one copy.
 	NotCopied []Disk `json:"not_copied,omitempty"`
+	// StayBehind: disks this machine uses that its reader sees and cannot
+	// copy (a Nutanix VM's disks on a volume group). They are not among
+	// Disks. A cutover waits until a person says that they stay behind on
+	// purpose (manager/staybehind.go).
+	StayBehind []OtherDisk `json:"stay_behind,omitempty"`
+	// OffFirst: the reader of this VM can shut it down, or take its network
+	// cards off, before the final copy, and put it back as it was when the
+	// cutover does not happen. Set by the Nutanix reader, which could not in
+	// earlier releases; those of VMware, Hyper-V and SCP always can.
+	OffFirst bool `json:"off_first,omitempty"`
 	// BootImage: the machine was powered off and read from the hcimig boot
 	// image. Interface names in NICs are then the image's view of the
 	// hardware, not the names the installed system uses.
 	BootImage bool `json:"boot_image,omitempty"`
+	// LastDisk (read from the boot image): the kind of disk the installed
+	// Windows last ran on, "virtio" or "ide"; "" when it cannot be told. The
+	// bus of Disks is what they are on now.
+	LastDisk string `json:"last_disk,omitempty"`
 	// DevAliases maps the device names that contain this hardware's identity
 	// (/dev/disk/by-id/…, /dev/disk/by-path/…) to the kernel name they point
 	// to ("sda2"). They do not exist on the new hardware, so references to
@@ -74,12 +98,31 @@ type Machine struct {
 	// powered-off source; a VM read through its platform has none here
 	// (the manager learns them from the copied disks).
 	Roles []Role `json:"roles,omitempty"`
+	// Domain: the directory domain a Windows is a member of, by its short
+	// name; NoDomain when it is in none; "" when its reader cannot say (a VM
+	// read through its platform, an older agent). The source and its new VM
+	// are one computer account there, whose password each of them changes.
+	Domain string `json:"domain,omitempty"`
+	// Listens: the TCP ports the running system serves to other machines,
+	// without those it hands out by itself (listens.go). An agent in the
+	// running system fills it in.
+	Listens []Listen `json:"listens,omitempty"`
+	// ByHand (a running system read by its agent): what runs now and does
+	// not start by itself (byhand.go).
+	ByHand []ByHand `json:"by_hand,omitempty"`
 	// StopCandidates: services of this machine that hold an application's
-	// data and that a person is offered for "Services to stop before the
-	// final copy" (their own names, as "sc query" shows them). Filled by
-	// whatever finds out what runs on the machine; nothing is stopped
-	// because it is listed here.
+	// data and that a person is offered for "Services to stop for the
+	// final copy" (their own names, as "sc query" or systemctl shows them).
+	// Filled by whatever finds out what runs on the machine; nothing is
+	// stopped because it is listed here.
 	StopCandidates []string `json:"stop_candidates,omitempty"`
+	// Writers: the programs that write the most to this machine's disks,
+	// those with a service of their own first (an agent in a running Linux:
+	// source/writers.go).
+	Writers []Writer `json:"writers,omitempty"`
+	// ISCSI: the iSCSI storage this machine is signed in to (an agent in a
+	// running Linux: iscsi.go).
+	ISCSI []ISCSI `json:"iscsi,omitempty"`
 	// MachineID: who this machine is, from the machine itself and not from
 	// its name: the firmware's hardware UUID (SMBIOS) and the system's own
 	// id (/etc/machine-id), "dmi=<uuid>;mid=<id>"; on Windows the hardware
@@ -91,6 +134,28 @@ type Machine struct {
 	// root, no DMI, a machine started from the boot image).
 	MachineID string `json:"machine_id,omitempty"`
 }
+
+// Writer is a program that writes to the machine's disks.
+type Writer struct {
+	Program string `json:"program"`
+	// Service: the unit or init script it belongs to ("": none, it runs in
+	// a person's session or in a container).
+	Service string `json:"service,omitempty"`
+	// PerSec: about how many bytes it writes each second: 1 KB, 10 KB, 100
+	// KB, 1 MB and so on (0: less).
+	PerSec int64 `json:"per_sec,omitempty"`
+}
+
+// OtherDisk is a disk of the machine that its reader cannot copy.
+type OtherDisk struct {
+	Name string `json:"name"`           // as its platform names it
+	Size int64  `json:"size,omitempty"` // 0: not known
+	On   string `json:"on,omitempty"`   // what holds it: `volume group "sql-data"`
+}
+
+// NoDomain (Machine.Domain): a Windows that is a member of no domain. A
+// domain's own short name is in capitals.
+const NoDomain = "none"
 
 // DiskSet is one such set: its name as the pre-check says it ("md RAID set
 // md0 (raid1)", "volume M: (mirrored)") and the names of the disks it has
@@ -117,13 +182,9 @@ func LeftOut(sets []DiskSet, have map[string]bool) []string {
 		if len(in) == 0 || len(missing) == 0 {
 			continue
 		}
-		is := "are"
-		if len(missing) == 1 {
-			is = "is"
-		}
-		out = append(out, fmt.Sprintf("%s has parts on %s, which %s NOT among the disks of this migration (copied: %s): on the new VM it will be degraded or will not come up at all. "+
-			"Add the missing disk(s) to the migration, or take that part out of the set on the source first",
-			s.Name, strings.Join(missing, ", "), is, strings.Join(in, ", ")))
+		out = append(out, fmt.Sprintf("%s has parts on disks that are not in this migration: %s (copied: %s). On the new VM it would be degraded or not come up at all. "+
+			"Add the missing disks to the migration, or take that part out of the set on the source first",
+			s.Name, strings.Join(missing, ", "), strings.Join(in, ", ")))
 	}
 	return out
 }
@@ -165,7 +226,12 @@ type Disk struct {
 	// place (Hyper-V: the disk identifier of the chain's base VHDX, else
 	// that file's path; Nutanix: the vmdisk UUID). "" where the platform
 	// gives none (transfer.CheckDiskSet then holds to names and number).
-	Ident      string `json:"ident,omitempty"`
+	Ident string `json:"ident,omitempty"`
+	// Place: what stays with this disk when a restart of its system gives
+	// its name to another one. Linux: its own id, or where it sits; its name
+	// where that stays. Windows: the id in its partition table. "" where
+	// nothing is known.
+	Place      string `json:"place,omitempty"`
 	Size       int64  `json:"size"`
 	SectorSize int    `json:"sector_size,omitempty"`
 	Model      string `json:"model,omitempty"`
@@ -180,6 +246,14 @@ type Disk struct {
 	// Boot: this is the disk the machine boots from. It is always sent as
 	// disk 0 so it lands on the first disk slot of the new VM.
 	Boot bool `json:"boot,omitempty"`
+	// View, when set, says why this is no disk of its own but a view of what
+	// lies on others (bcache, a backup's snapshot). It is left out unless it
+	// is named, and the machine's notes say so in these words.
+	View string `json:"-"`
+	// Windows: a volume on this disk is one that only Windows makes
+	// (HoldsWindows). Looked for when a copy opens the disk, and only where
+	// it decides: with sectors of another size than 512.
+	Windows bool `json:"windows,omitempty"`
 	// Encrypted: volumes on this disk that are encrypted on the disk itself
 	// ("BitLocker, partition 3", several joined by "; "; ProbeEncrypted). They are copied as they
 	// are and cannot be adapted at the cutover: said before the copy.
@@ -225,10 +299,44 @@ type AgentFiles struct {
 
 // NIC is one source network interface.
 type NIC struct {
-	Name    string   `json:"name"`
-	MAC     string   `json:"mac"`
+	Name string `json:"name"`
+	MAC  string `json:"mac"`
+	// UsedMAC: the address the card answers with now, where it is not its
+	// own: in a bond it is the bond's.
+	UsedMAC string `json:"used_mac,omitempty"`
+	// PCI: where the card sits and what it is ("0000:02:05.0 8086:100f"), on
+	// a machine started from the boot image: the Windows on its disks knows
+	// its cards by that, not by their addresses (finalize.sh, wn_places).
+	PCI     string   `json:"pci,omitempty"`
 	Addrs   []string `json:"addrs,omitempty"`
 	Network string   `json:"network,omitempty"` // port group on VMware
+	// Left: why the new VM gets no card for this one unless a person says
+	// so: a port without a cable, a VPN (source/cards.go). "": it gets one.
+	Left string `json:"left_out,omitempty"`
+}
+
+// Key names a card: the ports of a bond share one address, and Hyper-V gives
+// every adapter the same name.
+func (n NIC) Key() string { return strings.ToLower(n.MAC) + " " + n.Name }
+
+// WithoutCards is the machine without the cards named in left (NIC.Key): the
+// others are, in their order, those the new VM has cards for. m is not changed.
+func (m *Machine) WithoutCards(left []string) *Machine {
+	if m == nil || len(left) == 0 {
+		return m
+	}
+	out := map[string]bool{}
+	for _, k := range left {
+		out[k] = true
+	}
+	c := *m
+	c.NICs = nil
+	for _, n := range m.NICs {
+		if !out[n.Key()] {
+			c.NICs = append(c.NICs, n)
+		}
+	}
+	return &c
 }
 
 // ESP partition type GUID C12A7328-F81F-11D2-BA4B-00A0C93EC93B, as stored on disk.
@@ -304,6 +412,24 @@ func ProbeDisk(r io.ReaderAt, sectorSize int) (table string, hasESP, bootable, b
 	return "none", false, false, false
 }
 
+// TableID is the id in a disk's partition table, by which Windows knows the disk
+// again: the GUID of a GPT, the signature of an MBR. "" when it has none.
+func TableID(r io.ReaderAt, sectorSize int) string {
+	b := make([]byte, 8192)
+	if n, _ := r.ReadAt(b, 0); n < len(b) {
+		return ""
+	}
+	for _, ss := range []int{sectorSize, 512, 4096} {
+		if ss >= 512 && ss <= 4096 && string(b[ss:ss+8]) == "EFI PART" {
+			return fmt.Sprintf("gpt %x", b[ss+56:ss+72])
+		}
+	}
+	if b[510] != 0x55 || b[511] != 0xaa || binary.LittleEndian.Uint32(b[440:]) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("mbr %08x", binary.LittleEndian.Uint32(b[440:]))
+}
+
 // The partition types by which a GPT disk hands itself to Windows' disk
 // management (a dynamic disk): its database and its data.
 var (
@@ -355,14 +481,112 @@ func ProbeDynamic(r io.ReaderAt, sectorSize int) bool {
 	return false
 }
 
-// ProbeEncrypted looks at the first bytes of the disk and of each of its
+// ProbeEncrypted is EncryptedVolumes as Disk.Encrypted has it: one entry
+// per volume, such as "BitLocker, partition 3", joined by "; ".
+func ProbeEncrypted(r io.ReaderAt, sectorSize int) string {
+	return EncryptedText(EncryptedVolumes(r, sectorSize))
+}
+
+// LUKSTPM is a LUKS volume that the machine opens at its start with a key from
+// its TPM. No other machine has that key: a copy asks for the recovery key or
+// a passphrase, which at the old machine nobody had to type.
+const LUKSTPM = "LUKS with its key in the TPM"
+
+// luksInTPM: a key of the LUKS volume at byte off is kept in a TPM. The second
+// version of LUKS says it in the clear: b is the volume's first sector, and
+// from byte 4096 on lies a text (JSON) that names what opens the volume.
+func luksInTPM(r io.ReaderAt, off int64, b []byte) bool {
+	size := int64(binary.BigEndian.Uint64(b[8:])) // of the header, this text included
+	if binary.BigEndian.Uint16(b[6:]) != 2 || size <= 4096 || size > 4<<20 {
+		return false
+	}
+	var text []byte
+	for at := int64(4096); at < size; at += 64 << 10 { // a few KB of it are used, most often
+		p := make([]byte, 64<<10)
+		if size-at < int64(len(p)) {
+			p = p[:size-at]
+		}
+		n, _ := r.ReadAt(p, off+at)
+		if i := bytes.IndexByte(p[:n], 0); i >= 0 {
+			text = append(text, p[:i]...)
+			break
+		}
+		text = append(text, p[:n]...)
+		if n < len(p) {
+			break
+		}
+	}
+	var head struct {
+		Tokens map[string]struct {
+			Type string `json:"type"`
+			JWE  struct {
+				Protected string `json:"protected"`
+			} `json:"jwe"`
+		} `json:"tokens"`
+	}
+	if json.Unmarshal(text, &head) != nil {
+		return false
+	}
+	for _, t := range head.Tokens {
+		switch t.Type {
+		case "systemd-tpm2", "ubuntu-fde":
+			return true
+		case "clevis": // a TPM, or a server on the network (Tang), which goes on working
+			var p struct {
+				Clevis struct {
+					Pin string `json:"pin"`
+				} `json:"clevis"`
+			}
+			raw, _ := base64.RawURLEncoding.DecodeString(strings.TrimRight(t.JWE.Protected, "="))
+			if json.Unmarshal(raw, &p) == nil && p.Clevis.Pin == "tpm2" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// EncVolume is a volume that lies encrypted on a disk.
+type EncVolume struct {
+	Kind  string // "BitLocker", BitLockerSuspended, BitLockerLocked, "LUKS" or LUKSTPM
+	Part  int    // the number of its partition; 0: the whole disk
+	Start int64  // its first byte on the disk
+}
+
+// EncryptedText: the volumes as Disk.Encrypted has them.
+func EncryptedText(vs []EncVolume) string {
+	var out []string
+	for _, v := range vs {
+		if v.Part == 0 {
+			out = append(out, v.Kind+", whole disk")
+			continue
+		}
+		out = append(out, fmt.Sprintf("%s, partition %d", v.Kind, v.Part))
+	}
+	return strings.Join(out, "; ")
+}
+
+// NotOpen marks the BitLocker volumes that the running Windows does not have
+// open (open: does it show a file system at this place of the disk?). The
+// agent inside Windows gets every other one decrypted; one that is locked it
+// can only copy as it lies on the disk.
+func NotOpen(vs []EncVolume, open func(start int64) bool) []EncVolume {
+	for i, v := range vs {
+		if strings.HasPrefix(v.Kind, "BitLocker") && !open(v.Start) {
+			vs[i].Kind = BitLockerLocked
+		}
+	}
+	return vs
+}
+
+// EncryptedVolumes looks at the first bytes of the disk and of each of its
 // partitions (the first 16) for the marks of volumes that are encrypted on
 // the disk: BitLocker ("-FVE-FS-" where a file system has its name; also
-// when BitLocker is suspended) and LUKS. It returns one entry per volume
-// found, such as "BitLocker, partition 3". A BitLocker volume whose key is
+// when BitLocker is suspended) and LUKS. A BitLocker volume whose key is
 // kept in the clear (protection suspended, or not switched on yet) is
-// "BitLocker suspended" (BitLockerClearKey). It reads a few sectors only.
-func ProbeEncrypted(r io.ReaderAt, sectorSize int) string {
+// "BitLocker suspended" (BitLockerClearKey); a LUKS volume with a key in the
+// machine's TPM is LUKSTPM. It reads a few sectors only.
+func EncryptedVolumes(r io.ReaderAt, sectorSize int) []EncVolume {
 	if sectorSize <= 0 {
 		sectorSize = 512
 	}
@@ -376,14 +600,16 @@ func ProbeEncrypted(r io.ReaderAt, sectorSize int) string {
 			return BitLockerSuspended
 		case string(b[3:11]) == "-FVE-FS-":
 			return "BitLocker"
+		case string(b[:4]) == "LUKS" && b[4] == 0xba && b[5] == 0xbe && luksInTPM(r, off, b):
+			return LUKSTPM
 		case string(b[:4]) == "LUKS" && b[4] == 0xba && b[5] == 0xbe:
 			return "LUKS"
 		}
 		return ""
 	}
-	var out []string
+	var out []EncVolume
 	if k := kind(0); k != "" {
-		return k + ", whole disk"
+		return []EncVolume{{Kind: k}}
 	}
 	var starts []int64 // byte offsets, in table order; 0 = empty entry
 	for _, ss := range []int{sectorSize, 512, 4096} {
@@ -397,14 +623,14 @@ func ProbeEncrypted(r io.ReaderAt, sectorSize int) string {
 		num := int(binary.LittleEndian.Uint32(hdr[80:]))
 		esz := int(binary.LittleEndian.Uint32(hdr[84:]))
 		if esz < 128 || esz > 4096 || num <= 0 || num > 1024 {
-			return ""
+			return nil
 		}
 		if num > 128 {
 			num = 128
 		}
 		ents := make([]byte, num*esz)
 		if _, err := r.ReadAt(ents, int64(entLBA)*int64(ss)); err != nil && err != io.EOF {
-			return ""
+			return nil
 		}
 		for i := 0; i < num; i++ {
 			e := ents[i*esz:]
@@ -439,16 +665,20 @@ func ProbeEncrypted(r io.ReaderAt, sectorSize int) string {
 			break
 		}
 		if k := kind(off); k != "" {
-			out = append(out, fmt.Sprintf("%s, partition %d", k, i+1))
+			out = append(out, EncVolume{Kind: k, Part: i + 1, Start: off})
 		}
 	}
-	return strings.Join(out, "; ")
+	return out
 }
 
 // BitLockerSuspended is ProbeEncrypted's word for a BitLocker volume whose
 // key is kept in the clear: Windows opens it at the start without asking
 // for a key, on any machine.
 const BitLockerSuspended = "BitLocker suspended"
+
+// BitLockerLocked is a BitLocker volume that the running Windows does not
+// have open (NotOpen): the agent inside Windows copies it encrypted.
+const BitLockerLocked = "BitLocker locked"
 
 // bitLockerW7 is the identifier a BitLocker volume header of Windows 7 /
 // Server 2008 R2 and later carries at byte 160, as it is on the disk.
@@ -499,6 +729,54 @@ func BitLockerClearKey(r io.ReaderAt, off int64, hdr []byte) bool {
 		return false
 	}
 	return false
+}
+
+// NamesNow looks the disks of a migration up among those of its machine by
+// their places (places: the migration's name of each, and its Disk.Place): what
+// each is called now. nil when all have their names still, and when one of them
+// is not there exactly once.
+func NamesNow(places map[string]string, disks []Disk) map[string]string {
+	now, taken := map[string]string{}, map[string]bool{}
+	moved := false
+	for name, place := range places {
+		n := 0
+		for _, d := range disks {
+			if place != "" && d.Place == place {
+				now[name] = d.Name
+				n++
+			}
+		}
+		if n != 1 || taken[now[name]] {
+			return nil
+		}
+		taken[now[name]] = true
+		moved = moved || now[name] != name
+	}
+	if !moved {
+		return nil
+	}
+	return now
+}
+
+// LeftOutNow: why the disks of a migration cannot be read by their names now,
+// where they are not known again by their places (NamesNow): one of these names
+// has gone to a disk that the migration leaves out. Its content would be
+// written over the copy of the disk that had the name. nil when that is not so
+// of any disk. left: the places of the disks left out, by their names then.
+func LeftOutNow(places, left map[string]string, disks []Disk) error {
+	for _, d := range disks {
+		place, ours := places[d.Name]
+		if !ours || d.Place == "" || d.Place == place {
+			continue
+		}
+		for name, p := range left {
+			if p == d.Place {
+				return fmt.Errorf("the disk that this migration copies as %s is not on this machine now: %s is now the name of the disk that was %s when the migration was set up, and that one is left out. Nothing was read, so that it is not written over the copy of the other. "+
+					"Put the missing disk back as it was and copy again. If the change is meant, remove this migration and add the machine again, so that the new VM is made for the disks it has now", d.Name, d.Name, name)
+			}
+		}
+	}
+	return nil
 }
 
 // OrderBootFirst marks the boot disk and moves it to the front, keeping the

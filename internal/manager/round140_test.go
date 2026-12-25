@@ -80,8 +80,40 @@ func TestSameMachineAgain(t *testing.T) {
 		t.Fatal("only for an install code")
 	}
 	old.LastSeen = time.Now()
-	if n := m.sameMachineAgain(r, code); n != nil {
-		t.Fatal("never one that still reports")
+	if n := m.sameMachineAgain(r, code); n != old || !n.online() {
+		t.Fatal("one that may still run is found, and waited for (sameagain_test.go)")
+	}
+
+	// An image file: the same file with the same disk in it, under the same name; never
+	// the computer that sends it, which is all that an older reader says.
+	img := func(name, id string) *RegisterReq {
+		return &RegisterReq{Kind: "agent", Name: name, Machine: &inventory.Machine{Platform: "image", MachineID: id}}
+	}
+	old.Name, old.LastSeen = "disk0", time.Now().Add(-time.Hour)
+	for _, x := range []struct {
+		was, id, name string
+		same          bool
+	}{
+		{"dmi=pc;mid=7", "dmi=pc;mid=7", "disk0", false},
+		{"dmi=pc;mid=7", "img=01", "disk0", false},
+		{"img=01", "dmi=pc;mid=7", "disk0", false},
+		{"img=01", "img=02", "disk0", false},
+		{"img=01", "img=01", "db01", false},
+		{"img=01", "img=01", "disk0", true},
+	} {
+		old.Machine = &inventory.Machine{Platform: "image", MachineID: x.was}
+		if n := m.sameMachineAgain(img(x.name, x.id), code); (n == old) != x.same {
+			t.Fatalf("%+v: %v", x, n)
+		}
+	}
+	old.LastSeen = time.Now()
+	if n := m.sameMachineAgain(img("disk0", "img=01"), code); n != old {
+		t.Fatal("a reader of an image that was ended a moment ago is not waited for")
+	}
+	old.LastSeen = time.Now().Add(-time.Hour)
+	old.Machine = &inventory.Machine{Platform: "linux", MachineID: "dmi=pc;mid=7"} // the computer's own source
+	if n := m.sameMachineAgain(img("disk0", "dmi=pc;mid=7"), code); n != nil {
+		t.Fatal("an image takes the place of the computer that sends it")
 	}
 
 	// The safety net.
@@ -113,7 +145,7 @@ func TestAddressOnTheSourcesWord(t *testing.T) {
 	SourceOffWait, sourceOffPoll, AgentHeadStart = 60*time.Millisecond, 2*time.Millisecond, map[string]time.Duration{"linux": 20 * time.Millisecond}
 	defer func() { SourceOffWait, sourceOffPoll, AgentHeadStart = oldWait, oldPoll, oldAgent }()
 	c := newAddrCase(t)
-	j, _, _ := c.job("shut", "linux", "answered 192.0.2.10#0="+srcMAC+"@eth0", func(j *Job, _ *Node) { j.ShutdownSrc = true })
+	j, _, _ := c.job("shut", "linux", "answered 192.0.2.10#0="+srcMAC+"@eth0", func(j *Job, _ *Node) { j.ShutdownSrc = true; saysOff(c.m, j) })
 	c.m.mu.Lock()
 	defer c.m.mu.Unlock()
 	l := strings.Join(j.Log, "\n")
@@ -203,7 +235,7 @@ func TestGoBackSourceWords(t *testing.T) {
 	j = &Job{ID: "gb", State: "failed", FailedStep: stepGoBack, ShutdownSrc: true, Back: &WentBack{Source: "was told (the record says whether it did)"}}
 	j.Detail = "went back: " + j.Back.Source
 	e := &trace.Event{Step: "power.source-on", Role: "source", Ph: trace.PhOK, T: time.Now()}
-	if !m.backSourceEvent(j, e) || j.Back.ByHand || j.Back.SourceAt == nil || !strings.Contains(j.Back.Source, "started the source VM again") || !strings.Contains(j.Detail, "started the source VM again") {
+	if !m.backSourceEvent(j, e) || j.Back.ByHand || j.Back.SourceAt == nil || !strings.Contains(j.Back.Source, "The source VM was started again at ") || !strings.Contains(j.Detail, "The source VM was started again at ") {
 		t.Fatalf("taken: %+v %q", j.Back, j.Detail)
 	}
 	e.Ph, e.Err = trace.PhFail, "no such VM"
@@ -215,11 +247,11 @@ func TestGoBackSourceWords(t *testing.T) {
 	j.Back.Source = "was told (the record says whether it did)"
 	j.Detail = "went back: " + j.Back.Source
 	e = &trace.Event{Step: "power.source-on", Role: "source", Ph: trace.PhOK, T: time.Now(), F: trace.F{"was_running": true}}
-	if !m.backSourceEvent(j, e) || j.Back.ByHand || !strings.Contains(j.Back.Source, "The source VM was running already when hcimig went back (started outside hcimig): nothing was started") || strings.Contains(j.Back.Source, "started the source VM again") {
+	if !m.backSourceEvent(j, e) || j.Back.ByHand || !strings.Contains(j.Back.Source, "The source VM was running already when you went back, not started by hcimig: nothing was started") || strings.Contains(j.Back.Source, "was started again") {
 		t.Fatalf("running already: %+v", j.Back)
 	}
 	e.F = trace.F{"already_connected": true}
-	if !m.backSourceEvent(j, e) || !strings.Contains(j.Back.Source, "network cards were connected already when hcimig went back (connected outside hcimig): nothing was changed") {
+	if !m.backSourceEvent(j, e) || !strings.Contains(j.Back.Source, "network cards were connected already when you went back, not by hcimig: nothing was changed") {
 		t.Fatalf("connected already: %+v", j.Back)
 	}
 	// The report's fact says it too.

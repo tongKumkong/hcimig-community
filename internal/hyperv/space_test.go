@@ -189,3 +189,60 @@ func TestInventoryNoteForAVolume(t *testing.T) {
 		t.Fatalf("notes: %q", m.Notes)
 	}
 }
+
+// A VM without change tracking gets a standard checkpoint, and that writes the
+// VM's memory to the folder for checkpoint files at once: the system drive of
+// the host, unless somebody moved it. Nobody looked at that volume.
+func TestRoomForTheMemoryOfAStandardCheckpoint(t *testing.T) {
+	for _, c := range []struct {
+		what       string
+		vm         map[string]interface{}
+		freeC      int64
+		refused    bool
+		sharesDisk bool
+	}{
+		{what: "a full system drive", vm: map[string]interface{}{}, freeC: 55, refused: true},
+		{what: "room for the memory", vm: map[string]interface{}{}, freeC: 60},
+		{what: "dynamic memory has grown", vm: map[string]interface{}{"memory_assigned": 64 * hvGiB}, freeC: 100, refused: true},
+		{what: "never a standard checkpoint", vm: map[string]interface{}{"checkpoint_type": "ProductionOnly"}, freeC: 1},
+		{what: "change tracking: no memory is written", vm: map[string]interface{}{"version": "9.0"}, freeC: 1},
+		{what: "beside the disks", vm: map[string]interface{}{"snapshot_path": `D:\VMs\erp-hv`}, freeC: 1, sharesDisk: true},
+	} {
+		f := newFake(t, 2, "Running")
+		f.vm["version"], f.vm["snapshot_path"], f.vm["checkpoint_type"] = "7.0", `C:\ProgramData\Microsoft\Windows\Hyper-V`, "Production"
+		for k, x := range c.vm {
+			f.vm[k] = x
+		}
+		v := &fakeVolumes{free: map[string]int64{`D:\`: 500 * hvGiB, `C:\`: c.freeC * hvGiB}, total: 1000 * hvGiB}
+		cl := spaceClient(f, &opener{}, v)
+		// The look before a cutover does anything to the source, and the one
+		// before the checkpoint.
+		err := cl.CheckSpace(context.Background(), vmID, spaceguard.Config{}, true)
+		var low *spaceguard.LowError
+		if errors.As(err, &low) != c.refused {
+			t.Errorf("%s: before a cutover: %v", c.what, err)
+		}
+		if c.vm["version"] != nil {
+			continue // rct_test.go has the host for these
+		}
+		s, err := cl.Open(context.Background(), vmID, Options{Job: "j", Space: &spaceguard.Config{}})
+		if s != nil {
+			defer s.Close()
+		}
+		if errors.As(err, &low) != c.refused || err != nil && !c.refused {
+			t.Errorf("%s: %v", c.what, err)
+			continue
+		}
+		if c.refused {
+			if low.Store.Name != `C:\` || !strings.Contains(err.Error(), "for the memory of this VM, which its checkpoint writes there") {
+				t.Errorf("%s: %v", c.what, err)
+			}
+			if strings.Contains(f.opList(), "checkpoint") {
+				t.Errorf("%s: a checkpoint was asked for all the same", c.what)
+			}
+		}
+		if c.sharesDisk && (len(s.SpaceBefore()) != 1 || s.SpaceBefore()[0].Free != 492*hvGiB) {
+			t.Errorf("%s: what the forecast starts from: %+v", c.what, s.SpaceBefore())
+		}
+	}
+}

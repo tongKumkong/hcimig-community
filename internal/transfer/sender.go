@@ -55,8 +55,8 @@ type UnreadableError struct {
 const unreadableText = "of the source could not be read"
 
 func (e *UnreadableError) Error() string {
-	return fmt.Sprintf("%s %s (%s): the cutover is refused, the new VM would get zeros there. Nothing was switched and the source was not touched. "+
-		"Repair or replace the source's disk and cut over again, or choose to go on with zeros there (an operator's decision, recorded)",
+	return fmt.Sprintf("%s %s (%s): the cutover is refused, the new VM would get zeros there. Nothing was switched. "+
+		"Repair or replace the source's disk and cut over again, or choose to go on with zeros there",
 		mibText(e.Bytes), unreadableText, strings.Join(e.Where, ", "))
 }
 
@@ -68,8 +68,8 @@ func mibText(b int64) string {
 }
 
 // IsDiskPlanRefused reports whether the receiver refused the pass because
-// the source's disks do not fit the new VM's (more disks than it has, or
-// one larger than any of them). Trying again changes nothing: the set of
+// the source's disks do not fit the new VM's (more disks than it has, one
+// larger than any of them, or one with sectors of another size). Trying again changes nothing: the set of
 // disks has to be put right first (seen on the lab, 2026-12-05: a virtual
 // disk file mounted in a running Windows added a disk to the source, and
 // the agent tried twenty times over fifteen minutes).
@@ -78,7 +78,7 @@ func IsDiskPlanRefused(err error) bool {
 		return false
 	}
 	t := err.Error()
-	return strings.Contains(t, "disks but the destination only has") || strings.Contains(t, "no destination disk is large enough")
+	return strings.Contains(t, "disks but the destination only has") || strings.Contains(t, "no destination disk is large enough") || strings.Contains(t, OtherSectors)
 }
 
 // StoppedStep is how a step ends that a person's stop of the copy ended.
@@ -156,6 +156,11 @@ func IsReleased(err error) bool {
 	return err != nil && strings.Contains(err.Error(), releasedText)
 }
 
+// ReceiverError is why the new VM ended a session, in its own words.
+type ReceiverError struct{ Why string }
+
+func (e *ReceiverError) Error() string { return "receiver: " + e.Why }
+
 // IsAllocWrong reports whether err is (or carries the text of) an
 // AllocWrongError: the error crosses a few layers that keep only its text.
 func IsAllocWrong(err error) bool {
@@ -163,6 +168,9 @@ func IsAllocWrong(err error) bool {
 }
 
 type SendOptions struct {
+	// HelloWithin: how long the new VM may take to answer at all (0:
+	// helloTimeout). Shorter while the source's writes wait for it.
+	HelloWithin time.Duration
 	// AuditAlloc: the source platform's list of unused areas was caught
 	// being wrong, so it decides nothing any more: every block is read.
 	// Blocks the list calls unused that hold data are counted
@@ -174,9 +182,15 @@ type SendOptions struct {
 	// FixedCompression keeps the light compression effort instead of
 	// tuning it to what is slow (tests that compare exact byte counts).
 	FixedCompression bool
-	BlockSize        int  // 0 = DefaultBlockSize
-	Workers          int  // 0 = number of CPUs, at most 8
-	Compress         bool // deflate blocks that shrink
+	BlockSize        int // 0 = DefaultBlockSize
+	// Workers read, hash, compress and send; 0: by the number of CPUs, 4 to
+	// 8, and more where the source's disk takes more reads at once
+	// (ReadPace).
+	Workers int
+	// Yield: the machine whose disks are read is at work, and its own
+	// programs come first (ReadPace; only for a SharedDisk).
+	Yield    bool
+	Compress bool // deflate blocks that shrink
 	// LimitBytesPerSec caps the network rate (0 = unlimited) so a production
 	// source is not starved while it is being copied.
 	LimitBytesPerSec int64
@@ -218,6 +232,13 @@ type SendOptions struct {
 	// the source was not held for the whole read (its freeze ran out). The
 	// pass then ends with that error and nothing is adapted.
 	Held func() error
+	// Settle, when set, is the source of a final pass that is read while it
+	// runs: when every disk is sent, what was written meanwhile is read again
+	// until the copy shows one moment (settle.go). RefuseMixed: a copy that
+	// does not come to one ends in a MixedError; off, a person chose to go
+	// on with it as it is, or whoever asked for the copy knows no such answer.
+	Settle      Settler
+	RefuseMixed bool
 	// Watch, when set, is asked about once a second in any pass for as
 	// long as the pass reads the source: an error ends the pass at once
 	// with that error (the reader gives its snapshot up: the datastore it
@@ -249,9 +270,16 @@ type SendOptions struct {
 	// unfinished (when, and paused, stopped or broke off), or nil. Its
 	// words are in this pass's first lines (goOn).
 	Earlier *EarlierPass
+	// Free: what is free on each disk, in whole blocks, for a source whose
+	// disks do not say it themselves (the same promise as FreeSpaceHinter's);
+	// nil: not known.
+	Free [][]Extent
 	// Last is the memo of the last pass that ended well for this source
 	// and this destination (SendResult.Memo), or nil. See PassMemo.
 	Last *PassMemo
+	// Records: SendResult.Records of the last pass that ended well for this
+	// source, whatever became of its memo or of the new VM since.
+	Records map[string]string
 	// Expect: the disks the earlier good passes of this migration read
 	// (SendResult.Sent of the first one, kept by the manager), or nil. A
 	// pass with another set is refused before anything is sent
@@ -274,6 +302,7 @@ type SendOptions struct {
 	// process remembers (manager: mode "off", or the record was caught
 	// wrong).
 	NoRecord bool
+	older    bool // for tests: a source from before Msg.Outside, Msg.Again, Msg.Asked, Msg.Parts and Msg.Open
 }
 
 // SendResult is the outcome of one pass.
@@ -289,12 +318,20 @@ type SendResult struct {
 	Duration    float64      `json:"duration_sec"`
 	FinalizeOK  bool         `json:"finalize_ok"`
 	FinalizeLog string       `json:"finalize_log,omitempty"`
+	// AlreadyFinal: the new VM had finished this final pass for an earlier
+	// order: nothing was copied or adapted now, and what it holds is of the
+	// moment of that one. Not set when this pass made the copy itself and only
+	// its answer was lost: its moment, and a pause that it keeps, still hold.
+	AlreadyFinal bool `json:"already_final,omitempty"`
 	// SourceUnchanged: the source was not read again, it had not changed
 	// since the last pass (PassMemo); only the check blocks were read.
 	SourceUnchanged bool `json:"source_unchanged,omitempty"`
 	// Memo is to be handed to the next pass as SendOptions.Last. Nil when
 	// this pass gives no basis for skipping the next one.
 	Memo *PassMemo `json:"memo,omitempty"`
+	// Records: what the source's disks keep of their platform's records of
+	// writes (RecordJudge), by the record's name: for SendOptions.Records.
+	Records map[string]string `json:"records,omitempty"`
 	// ReportWrong: the source said its disks had not changed, or named the
 	// areas that had, and a check block proved it wrong. This pass compared
 	// everything and is complete; but such a source is not to be believed
@@ -309,10 +346,13 @@ type SendResult struct {
 	// its record of writes anew before it read the disks: "done", or why it
 	// was not (set by the caller). "": not asked, or an older reader.
 	TrackingReset string `json:"tracking_reset,omitempty"`
+	// Moment: which moment of a source that was read while it ran a final
+	// pass shows (SendOptions.Settle).
+	Moment *Moment `json:"moment,omitempty"`
 	// Partial: with an error, what the disk the attempt ended in had done
 	// by then (Disks holds only the disks it finished). The caller that
 	// runs the attempts adds it to the pass's figures (WithEarlier).
-	Partial *DiskStats `json:"-"`
+	Partial []DiskStats `json:"-"`
 }
 
 // WithEarlier returns the figures of a pass's last attempt with what the
@@ -368,8 +408,8 @@ func Delivered(res *SendResult) int64 {
 	for _, d := range res.Disks {
 		n += d.Resumed
 	}
-	if res.Partial != nil {
-		n += res.Partial.Resumed
+	for _, d := range res.Partial {
+		n += d.Resumed
 	}
 	return n
 }
@@ -391,8 +431,8 @@ func AddEarlier(earlier map[int]DiskStats, res *SendResult) {
 	for _, d := range res.Disks {
 		one(d)
 	}
-	if res.Partial != nil {
-		one(*res.Partial)
+	for _, d := range res.Partial {
+		one(d)
 	}
 }
 
@@ -401,20 +441,23 @@ type sender struct {
 	o       SendOptions
 	bs      int
 	zh      *zeroHashes
-	msgs    chan Msg
-	rerr    atomic.Value          // error from the reader goroutine
+	msgs    chan Msg              // what the receiver says, but for what is about one disk
+	gone    chan struct{}         // closed when it says nothing any more
+	rerr    atomic.Value          // errBox: the first error of the connection or a watch (fail, over)
 	tripped atomic.Pointer[error] // what Watch said when it ended the pass
-	cur     atomic.Value          // *sendDisk currently receiving hashes
+	disks   sideDisks             // the disks the receiver may speak of (side.go)
+	hands   chan *hand            // for the blocks in work
 	limit   *limiter
+	workers bool // their number was chosen: it stays
 	// unchanged: nothing changed since the last pass (PassMemo); the disks
-	// are only checked in a few places. Used by the goroutine of Send only.
-	unchanged bool
+	// are only checked in a few places.
+	unchanged atomic.Bool
 	// sentDone, wireDone: what the disks already finished sent. Written by
 	// the goroutine of Send between two disks, when no reporter runs.
 	sentDone, wireDone int64
 	// distrust: a report of what changed was caught being wrong in this
-	// pass; every later disk is compared in full.
-	distrust bool
+	// pass; every disk that has not ended yet is compared in full.
+	distrust atomic.Bool
 	// level is the compression effort in use (a flate level), set by tune.
 	level int32
 	// What tune saw at its last judgement (nanoseconds per stage, bytes sent).
@@ -424,28 +467,51 @@ type sender struct {
 	tuneBase                                         float64 // what tuneFrom achieved
 	tuneHold                                         int     // judgements to sit out before the next trial
 	tuneFails                                        int     // trials in a row that were taken back
+	tuneNext                                         int     // from the light effort: 1 harder is next, -1 none is, 0 not known
+	marks                                            bool    // the receiver takes proto.FlagOutside
+	asks                                             bool    // ... and gives the hashes it is asked for (Msg.Asked)
+	parts                                            bool    // ... and parts of blocks (Msg.Parts)
+	again                                            bool    // ... and a disk again without saying what it holds (Msg.Again)
+	began                                            time.Time
+	link                                             *proto.LinkTuner
 	// planTotal: the bytes this pass compares on all disks (Progress
 	// TotalSize): whole disks, or only the written areas and the check
 	// blocks when the source platform says what changed.
 	_         [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
 	planTotal int64
+	// reads: per disk, the bytes this pass will read of it, as far as that is
+	// known before the first disk is begun (Progress.ReadLeft).
+	reads []int64
 }
 
-// Compression effort: light while anything but sending is the slow part,
-// harder (in two steps) while sending is. The harder levels make 10-20%
-// fewer bytes at several times the processor time, which is a good trade
-// only on a slow link.
-var compressLevels = []int{flate.BestSpeed, 6, flate.BestCompression}
+// Compression effort: light at the start; harder (in two steps) while
+// sending is the slow part. The harder levels make 10-20% fewer bytes at
+// several times the processor time, which is a good trade only on a slow
+// link. None at all where compressing is the brake itself: a processor here
+// packs, and one in the new VM unpacks, a few hundred MB/s, and a network of
+// 10 Gbit/s carries more than that.
+var compressLevels = []int{flate.NoCompression, flate.BestSpeed, 6, flate.BestCompression}
 
 // A judgement needs this much worker time spent on packing and sending and
 // this much data sent; a trial is kept when it moves at least tuneGain times
 // the data per second of that work; a trial that is taken back is followed
 // by tuneHoldMin judgements at rest, twice as many after each further
-// failure in a row, at most tuneHoldMax.
+// failure in a row, at most tuneHoldMax. No compression costs about twice
+// the network, so it has to bring tuneRawGain; the light effort comes back
+// in its place as soon as it is not worse.
+//
+// When sending is slow at the light effort, the brake is the link (compress
+// harder) or a new VM that cannot unpack faster (do not compress), and the
+// times look the same. Which is tried first is a guess: none from
+// tuneRawFrom bytes a second on, which one slow processor still unpacks.
+// What stays is measured, and after a trial that was taken back the other
+// way is next.
 const (
 	tuneMinWork = int64(20 * time.Second)
 	tuneMinSent = 32 << 20
 	tuneGain    = 1.05
+	tuneRawGain = 1.25
+	tuneRawFrom = 64e6
 	tuneHoldMin = 6
 	tuneHoldMax = 96
 )
@@ -465,7 +531,7 @@ func (s *sender) tune(sd *sendDisk) int {
 	if !s.o.Compress || s.o.FixedCompression {
 		return cur
 	}
-	r, w, p, n, b := get(&sd.tRead), get(&sd.tWait), get(&sd.tPack), get(&sd.tSend), get(&sd.stats.SentBytes)
+	r, w, p, n, b := get(&sd.tRead)+get(&sd.tTurn), get(&sd.tWait), get(&sd.tPack), get(&sd.tSend), get(&sd.stats.SentBytes)
 	dr, dw, dp, dn, db := r-s.tuneRead, w-s.tuneWait, p-s.tunePack, n-s.tuneSend, b-s.tuneSent
 	if dr < 0 || dw < 0 || dp < 0 || dn < 0 || db < 0 { // a new disk: its counters start at zero
 		s.tuneRead, s.tuneWait, s.tunePack, s.tuneSend, s.tuneSent = r, w, p, n, b
@@ -492,8 +558,14 @@ func (s *sender) tune(sd *sendDisk) int {
 	}
 	if s.tuneTrial {
 		s.tuneTrial = false
-		if rate >= s.tuneBase*tuneGain {
-			s.tuneFails, s.tuneHold = 0, 0
+		back, need := compressLevels[s.tuneFrom], tuneGain
+		if cur == flate.NoCompression {
+			need = tuneRawGain
+		} else if back == flate.NoCompression {
+			need = 1
+		}
+		if rate >= s.tuneBase*need {
+			s.tuneFails, s.tuneHold, s.tuneNext = 0, 0, 0
 			note(cur, fmt.Sprintf("kept, it was %.1f before", s.tuneBase/1e6))
 			return cur
 		}
@@ -502,7 +574,12 @@ func (s *sender) tune(sd *sendDisk) int {
 		if s.tuneHold > tuneHoldMax || s.tuneFails > 8 {
 			s.tuneHold = tuneHoldMax
 		}
-		back := compressLevels[s.tuneFrom]
+		if back == flate.BestSpeed {
+			s.tuneNext = 1
+			if cur != flate.NoCompression {
+				s.tuneNext = -1
+			}
+		}
 		atomic.StoreInt32(&s.level, int32(back))
 		note(back, fmt.Sprintf("taken back, it was %.1f before", s.tuneBase/1e6))
 		return back
@@ -512,7 +589,10 @@ func (s *sender) tune(sd *sendDisk) int {
 		return cur
 	}
 	next := i
+	through := float64(db) * float64(s.o.Workers) / (float64(total) / 1e9) // bytes a second, all workers
 	switch {
+	case dn*100 >= total*60 && cur == flate.BestSpeed && (s.tuneNext < 0 || s.tuneNext == 0 && through >= tuneRawFrom):
+		next = i - 1
 	case dn*100 >= total*60 && i < len(compressLevels)-1:
 		next = i + 1
 	case dp*100 >= total*50 && i > 0:
@@ -526,28 +606,60 @@ func (s *sender) tune(sd *sendDisk) int {
 	return compressLevels[next]
 }
 
+// packer makes the compressor for an effort; nil: the blocks go as they are.
+func (s *sender) packer(to *bytes.Buffer, level int) *flate.Writer {
+	if !s.o.Compress || level == flate.NoCompression {
+		return nil
+	}
+	zw, _ := flate.NewWriter(to, level) // fails only for a level that does not exist
+	return zw
+}
+
+// tuneLink looks after the connection (proto.LinkTuner), called where tune
+// is. Only one of the two tries something at a time: a connection that gets
+// faster would be taken for the merit of a compression effort on trial.
+func (s *sender) tuneLink(sd *sendDisk) {
+	if s.tuneTrial {
+		return
+	}
+	said := s.link.Step(time.Duration(get(&sd.tSend)))
+	if said != "" && sd.span != nil {
+		sd.span.Event(trace.Debug, said, nil)
+	}
+	if said != "" || s.link.Trying() {
+		s.tuneRead, s.tuneWait, s.tunePack, s.tuneSend, s.tuneSent = get(&sd.tRead), get(&sd.tWait), get(&sd.tPack), get(&sd.tSend), get(&sd.stats.SentBytes)
+	}
+}
+
 type sendDisk struct {
 	// live: no proof of the state read (a running source): a check block
 	// may differ because the guest wrote it after the cut (PassMemo.Pending).
-	live  bool
-	idx   int
-	src   SourceDisk
-	size  int64
-	n     int64 // blocks
-	mu    sync.Mutex
-	cond  *sync.Cond
-	dst   []proto.Hash
-	avail int64 // hashes received so far
-	fail  error
-	_     [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
-	stats DiskStats
-	_     [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
-	scan  int64
+	live bool
+	idx  int
+	src  SourceDisk
+	size int64
+	bs   int64 // of a block
+	n    int64 // blocks
+	mu   sync.Mutex
+	cond *sync.Cond
+	// dst: the hashes the receiver has told, of the blocks in told. asked: the
+	// areas they were asked for of a receiver that tells no others (Msg.Want),
+	// sorted; askedAll: every block is told. Under mu.
+	dst      hashList
+	told     bitset
+	asked    []Extent
+	askedAll bool
+	fail     error
+	_        [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
+	stats    DiskStats
+	_        [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
+	scan     int64
 	// plan: the bytes of this disk the pass compares (scan goes from 0 to
 	// plan). Estimated before the pass, exact once the disk starts.
 	plan int64
 	// Nanoseconds the workers spent per stage (see Progress).
 	tRead, tWait, tPack, tSend int64
+	tTurn                      int64 // waiting for the turn to read (pace)
 	readBytes                  int64 // bytes read from the source (with tRead: how fast it answers)
 	allocChecked               int64 // blocks reported unused that were read to check the report
 	// delta: the areas written since the last pass, as the source platform
@@ -555,17 +667,35 @@ type sendDisk struct {
 	// check blocks are read.
 	delta     []Extent
 	haveDelta bool
+	// named: the blocks (sorted) that the source's record names as written
+	// since the last good copy, valid when haveNamed: delta without what an
+	// earlier try wrote. later: see judgeEarlier.
+	named     []int64
+	haveNamed bool
+	// areas: what the record names, as it does. doubt: the blocks of delta
+	// about which not only the record speaks. inParts: those of which only the
+	// named places are copied (parts.go); changed while no worker has a block.
+	areas          []Extent
+	doubt, inParts bitset
+	later          []int64
+	missedWas      []int64 // blocks an earlier try found missed by the record, for a copy that counts them (Audit)
 	// skip: on a pass over the whole disk, the areas that hold data (sorted);
 	// the rest is not read but for the check reads. Set under mu; for the
 	// time left (Progress.ReadLeft).
-	skip      []Extent
-	haveSkip  bool
-	probeDiff int64 // check blocks outside delta that differed: the report is wrong
-	// probeSent: check blocks sent while the report was being tested. When
-	// the report proves wrong and the whole disk is compared, they are not
-	// sent a second time (sentHash keeps what the destination now holds)
-	// and not counted twice. Under mu; at most unchangedCheck entries.
+	skip     []Extent
+	haveSkip bool
+	// probeSent: blocks that were compared to test the report and differed
+	// (recordWrong). wasSent: every block sent in this pass; when the report
+	// proves wrong and the whole disk is compared, none is counted twice. Under
+	// mu.
 	probeSent map[int64]bool
+	wasSent   bitset
+	// zeros: the blocks sent as zeros in this pass (under mu). zerosOut: the
+	// source's record can leave out blocks that read as zeros (ZerosHinter).
+	// undecided: it did, and the disk is compared whole to see whether it
+	// missed anything else. missedData: it did (under mu).
+	zeros                           bitset
+	zerosOut, undecided, missedData bool
 	// auditOn: every block is compared and auditBlocks (sorted) are the
 	// blocks the record reported; a differing block outside them is one the
 	// record missed (DiskStats.RecordMissed).
@@ -594,11 +724,41 @@ type sendDisk struct {
 	filesBytes int64
 	// live: ranges read as they lie on a running machine (LiveAreaHinter):
 	// a block touching them is never evidence against the record.
-	liveAreas  []Extent
+	liveAreas []Extent
+	// noMap: ranges whose free places are not known (FreeUnknownHinter).
+	noMap      []Extent
 	ownersSaid bool // the files holding the blocks the record missed were asked for already
 	span       *trace.Span
 	badMu      sync.Mutex
-	bad        []int64 // first unreadable offsets
+	bad        []int64  // first unreadable offsets
+	unread     []Extent // the blocks with an unreadable place (noteUnread) ...
+	unreadMany bool     // ... which are too many, and no longer all there
+	badChecks  int      // check blocks that could not be read
+	outage     bool     // the source is being waited for (readagain.go)
+	// pace: how many reads run at once (readpace.go); nil: as many as there
+	// are workers. Set under mu.
+	pace *ReadPace
+	// unreadWas: the blocks the last copy could not read (PassMemo.Unread),
+	// sorted. A difference in one of them says nothing about the record.
+	unreadWas []int64
+	// earlier: what was written to the new VM since the last good copy, or
+	// is not there any more (GoodCopy.Wrote). A block that differs there does
+	// so because of the new VM: it says nothing about the source's record.
+	earlier []Extent
+	// checking: the check blocks are being compared. Set and cleared while
+	// no worker has a block.
+	checking bool
+	// msgs: what the receiver says of this disk (take). judged: closed when its
+	// record is not tested any more (judge). over: closed when its copy has
+	// ended, err says how. alone: see sender.alone.
+	msgs   chan Msg
+	judged chan struct{}
+	over   chan struct{}
+	err    error
+	alone  bool
+	// running: span is there and has not ended (say).
+	sayMu   sync.Mutex
+	running bool
 }
 
 // Send runs one pass over an authenticated connection to a receiver.
@@ -612,7 +772,8 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 	if !validBlockSize(o.BlockSize) {
 		return nil, fmt.Errorf("block size %d is not a power of two between 64 KiB and 8 MiB", o.BlockSize)
 	}
-	if o.Workers <= 0 {
+	chosen := o.Workers > 0
+	if !chosen {
 		// Reading a source is mostly waiting for I/O, so a small machine
 		// still gets several readers.
 		o.Workers = runtime.NumCPU()
@@ -629,11 +790,13 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 	if len(disks) == 0 {
 		return nil, errors.New("no source disks selected")
 	}
-	s := &sender{c: c, o: o, bs: o.BlockSize, zh: newZeroHashes(o.BlockSize), msgs: make(chan Msg, 16), level: int32(flate.BestSpeed)}
+	s := &sender{c: c, o: o, bs: o.BlockSize, zh: newZeroHashes(o.BlockSize), msgs: make(chan Msg, 16), gone: make(chan struct{}), level: int32(flate.BestSpeed), workers: chosen, link: c.LinkTuner(),
+		hands: make(chan *hand, o.Workers+paceSteps[len(paceSteps)-1].reads+paceSpare)}
 	if o.LimitBytesPerSec > 0 {
 		s.limit = &limiter{rate: o.LimitBytesPerSec}
 	}
 	start := time.Now()
+	s.began = start
 
 	// The machine sent to the receiver lists exactly the disks of this
 	// session, renumbered 0..n-1.
@@ -642,6 +805,10 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 	for i, d := range disks {
 		info := d.Info()
 		info.Index = i
+		if info.SectorSize > 512 {
+			// The destination refuses such a disk of Windows (sameSectors).
+			info.Windows = inventory.HoldsWindows(d, info.SectorSize)
+		}
 		mm.Disks = append(mm.Disks, info)
 	}
 	var names []string
@@ -658,13 +825,21 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 	}
 	osp := o.Trace.Step("disk.open", trace.F{"disks": names, "not_copied": left, "block_size": s.bs, "workers": o.Workers, "compress": o.Compress,
 		"limit_bytes_per_s": o.LimitBytesPerSec, "rehash": o.Rehash, "final": o.Final, "peer": c.RemoteAddr().String()})
-	if err := c.WriteJSON(Msg{Op: "hello", Version: proto.Version, Machine: &mm, BlockSize: s.bs, Pass: o.Pass, Ping: true,
-		Final: o.Final, ResumeFinal: o.Final && o.ResumeFinal, FinalID: o.FinalID}); err != nil {
+	hello := Msg{Op: "hello", Version: proto.Version, Machine: &mm, BlockSize: s.bs, Pass: o.Pass, Ping: true,
+		Final: o.Final, ResumeFinal: o.Final && o.ResumeFinal, FinalID: o.FinalID, Outside: !o.older}
+	if o.Last != nil {
+		hello.LastSeal = o.Last.seal(len(disks))
+	}
+	if err := c.WriteJSON(hello); err != nil {
 		return nil, osp.End(fmt.Errorf("sending hello: %v", err))
 	}
 	go s.readLoop()
 
-	ok, err := s.waitFor("hello_ok", helloTimeout)
+	wait := helloTimeout
+	if o.HelloWithin > 0 && o.HelloWithin < wait {
+		wait = o.HelloWithin
+	}
+	ok, err := s.waitFor("hello_ok", wait)
 	if err != nil {
 		return nil, osp.End(fmt.Errorf("waiting for the destination to accept the disks: %v", err))
 	}
@@ -680,7 +855,7 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 		// (its answer was lost with the connection): nothing is sent again.
 		osp.Set("already_final", true)
 		osp.EndMsg(nil, "the destination VM already finished this final pass and adapted the guest in an earlier try; nothing is copied or adapted again")
-		res.FinalizeOK, res.FinalizeLog = ok.OK, ok.Log
+		res.FinalizeOK, res.FinalizeLog, res.AlreadyFinal, res.Moment = ok.OK, ok.Log, !o.SourceReleased, ok.Moment
 		res.Duration = time.Since(start).Seconds()
 		c.WriteJSON(Msg{Op: "bye"})
 		return res, nil
@@ -760,24 +935,44 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 			changes[i] = ct.ChangeToken()
 		}
 	}
+	// The last good copy that the new VM's disks can be traced to: they are
+	// as it left them (Seal), or but for the blocks written since (Good).
+	if o.older {
+		ok.Outside, ok.Again, ok.Asked, ok.Parts, ok.Open = false, false, false, false, 0
+	}
+	s.marks, s.again, s.asks = ok.Outside, ok.Again, ok.Asked
+	s.parts = ok.Parts && ok.Asked // a hash told before a part of its block was sent says nothing
+	seal, good := ok.Seal, ok.Good
+	if seal == "" && good != nil && len(good.Wrote) == len(disks) && len(good.Outside) == len(disks) {
+		seal = good.Seal
+	} else {
+		good = nil
+	}
 	// deltas[i] != nil: only these areas of disk i can differ from what the
 	// destination holds (an empty list: nothing can).
 	deltas := make([]*[]Extent, len(disks))
+	other := o.Last.exchanged(res.Sent) // disks that are not the ones it read
 	// whole: why every disk, or one disk, is compared in full where no other
 	// line says so; said once, before reading (the lab, 2026-12-11: after a
 	// copy that copied nothing the next one compared 48 GiB and no line told
 	// why).
 	unanswered := make([]string, len(disks)) // DiskStats.RecordUnanswered
-	whole, wholeDisk := compareAllWhy(o, ok.Seal, s.bs, len(disks)), map[int]string{}
-	if l := o.Last; l != nil && (!o.Rehash || o.Audit) && l.Seal != "" && ok.Seal == l.Seal && l.BlockSize == s.bs && len(l.Tokens) == len(disks) && len(l.Sizes) == len(disks) {
-		s.unchanged = true
+	records, doubts := judgeRecords(&o, disks)
+	if o.Seen != nil {
+		o.Seen.mu.Lock()
+		o.Seen.records = records
+		o.Seen.mu.Unlock()
+	}
+	whole, wholeDisk := compareAllWhy(o, seal, s.bs, len(disks)), map[int]string{}
+	if l := o.Last; l != nil && (!o.Rehash || o.Audit) && l.seal(len(disks)) != "" && seal == l.seal(len(disks)) && l.BlockSize == s.bs && len(l.Tokens) == len(disks) && len(l.Sizes) == len(disks) && l.leftOutStands(o.Free) {
+		s.unchanged.Store(good == nil)
 		same := true
 		for i := range disks {
 			if sizes[i] != l.Sizes[i] {
 				same = false
 			}
-			if tokens[i] == "" || tokens[i] != l.Tokens[i] || sizes[i] != l.Sizes[i] {
-				s.unchanged = false
+			if tokens[i] == "" || tokens[i] != l.Tokens[i] || sizes[i] != l.Sizes[i] || other[i] != "" {
+				s.unchanged.Store(false)
 			}
 		}
 		// A disk without a token of its own whose platform still answers
@@ -785,18 +980,22 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 		// asked from, and kept for the pass after this one.
 		if same && len(l.Changes) == len(disks) {
 			for i, d := range disks {
-				if lt, is := d.(LateChangeTracker); is && changes[i] == "" && l.Changes[i] != "" && lt.AnswersWithoutToken() {
+				if lt, is := d.(LateChangeTracker); is && other[i] == "" && changes[i] == "" && l.Changes[i] != "" && lt.AnswersWithoutToken() {
 					changes[i] = l.Changes[i]
 				}
 			}
 		}
-		if s.unchanged {
+		if s.unchanged.Load() {
 			o.Trace.Event(trace.Info, "source.unchanged", "the source has not changed since the last pass and the destination still holds that pass: the disks are not read again, only checked in "+
 				strconv.Itoa(unchangedCheck)+" places each", trace.F{"disks": len(disks)})
 			o.Logf("the source has not changed since the last pass: not reading it again")
 		} else if same {
 			// Changed, but the platform may know where.
 			for i, d := range disks {
+				if other[i] != "" {
+					wholeDisk[i] = other[i]
+					continue
+				}
 				if tokens[i] != "" && tokens[i] == l.Tokens[i] {
 					deltas[i] = &[]Extent{}
 					continue
@@ -808,6 +1007,9 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 					continue
 				case len(l.Changes) != len(disks) || l.Changes[i] == "":
 					wholeDisk[i] = "the last copy left no point that the source's record of writes can be asked from (it was read without that record)"
+					continue
+				case doubts[i].Why != "":
+					wholeDisk[i] = "the source's record of writes is not trusted (the line before)"
 					continue
 				}
 				t0 := time.Now()
@@ -825,10 +1027,18 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 					sum += e.Length
 				}
 				deltas[i] = &ext
-				wb := int64(len(blocksOf(ext, int64(s.bs), (sizes[i]+int64(s.bs)-1)/int64(s.bs))))
-				o.Trace.Event(trace.Info, "source.changed-areas", fmt.Sprintf("disk %d: %s in %d area(s) written since the last pass, says the source platform; they lie in %d whole block(s) of %s (%s), which are read and compared, plus check blocks elsewhere on the disk that test the report",
-					i, human(sum), len(ext), wb, human(int64(s.bs)), human(wb*int64(s.bs))), trace.F{"disk": i, "written_bytes": sum, "areas": len(ext), "written_blocks": wb, "asked_ms": time.Since(t0).Milliseconds()})
-				o.Logf("disk %d: %s written since the last pass, in %d whole blocks (%s); reading only those", i, human(sum), wb, human(wb*int64(s.bs)))
+				l := &sendDisk{size: sizes[i], bs: int64(s.bs), areas: ext}
+				blocks := blocksOf(ext, l.bs, (l.size+l.bs-1)/l.bs)
+				_, parts := s.split(l, blocks, nil, false)
+				wb := int64(len(blocks))
+				read, inParts := l.readFor(blocks, parts)
+				how := fmt.Sprintf("%d whole block(s) of %s (%s), which are read and compared", wb, human(l.bs), human(read))
+				if inParts > 0 {
+					how = fmt.Sprintf("%d block(s) of %s, for which %s are read (%d of them whole, of the others only the written places)", wb, human(l.bs), human(read), wb-inParts)
+				}
+				o.Trace.Event(trace.Info, "source.changed-areas", fmt.Sprintf("disk %d: %s in %d area(s) written since the last pass, says the source platform; they lie in %s, plus check blocks elsewhere on the disk that test the report",
+					i, human(sum), len(ext), how), trace.F{"disk": i, "written_bytes": sum, "areas": len(ext), "written_blocks": wb, "blocks_in_parts": inParts, "read_bytes": read, "asked_ms": time.Since(t0).Milliseconds()})
+				o.Logf("disk %d: %s written since the last pass, in %d blocks; reading only %s for them", i, human(sum), wb, human(read))
 			}
 		} else {
 			// Said, not silent (the lab, 2026-12-06: a renumbered machine
@@ -844,6 +1054,11 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 			o.Logf("the disks differ from the last pass's (%s): comparing every disk in full", strings.Join(diff, "; "))
 		}
 	}
+	// What the record itself names, and with it what a copy that did not
+	// end wrote.
+	named := deltas
+	deltas, inDoubt := s.withEarlier(named, good, sizes)
+	unreadWas := s.withUnread(deltas, sizes)
 	// Does the platform's record answer at all? Asked where this pass had no
 	// answer from it (none was asked for, or it failed), so that a record
 	// that cannot be read is known now and not in the final copy of a
@@ -851,8 +1066,27 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 	// and the cutover compared 114 GiB again right after a full compare).
 	dead := make([]string, len(disks))
 	for i, d := range disks {
+		if why := doubts[i].Why; why != "" {
+			if o.NoRecord {
+				dead[i] = why // told by the manager, where copies go by the record at all
+				continue
+			}
+			if s.unchanged.Load() || deltas[i] != nil {
+				continue // the record was not needed: its doubt is told all the same (DiskStats.RecordDoubt)
+			}
+			more := ", and so it will be in every copy, the final one too, until that record is started anew"
+			if tokens[i] != "" {
+				unanswered[i], more = why, "" // the next copy goes by the disk's own state, as long as it stands still
+			} else {
+				dead[i] = why
+			}
+			o.Trace.Event(trace.Warn, "source.record-doubt", fmt.Sprintf("disk %d: the source platform's record of writes is not trusted: %s. The whole disk is compared%s", i, why, more),
+				trace.F{"disk": i, "kind": doubts[i].Kind, "token": changes[i]})
+			o.Logf("disk %d: the source's record of writes is not trusted (%s)", i, why)
+			continue
+		}
 		p, is := d.(ChangeProber)
-		if !is || changes[i] == "" || deltas[i] != nil || s.unchanged || o.NoRecord {
+		if !is || changes[i] == "" || deltas[i] != nil || s.unchanged.Load() || o.NoRecord {
 			continue
 		}
 		if err := p.ProbeChanges(); err != nil {
@@ -867,7 +1101,7 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 	// A pass that stopped before it ended: what it compared, where that
 	// still stands (Unfinished).
 	resumed := false
-	if line, kept := goOn(o, s.bs, disks, tokens, changes); line != "" {
+	if line, kept := goOn(o, s.bs, disks, tokens, changes, doubts); line != "" {
 		resumed = kept > 0
 		o.Trace.Event(trace.Info, "source.go-on", line, trace.F{"kept_bytes": kept})
 		o.Logf("%s", line)
@@ -902,38 +1136,57 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 		o.Logf("compared in full: %s", strings.Join(l, "; "))
 	}
 	// Check blocks that differed in the last pass on a running source: the
-	// record of what was written since that pass's cut must name them.
-	if l := o.Last; l != nil && len(l.Pending) == len(disks) {
-		for i := range disks {
-			if len(l.Pending[i]) == 0 || deltas[i] == nil && !s.unchanged {
-				continue // nothing pending, or the whole disk is compared anyway
+	// record of what was written since that pass's cut must name them. And
+	// blocks that a copy which did not end sent although the record did not
+	// name them (judgeEarlier).
+	later, missedWas := make([][]int64, len(disks)), make([][]int64, len(disks))
+	if l := o.Last; l != nil {
+		for i, d := range disks {
+			if deltas[i] == nil && !s.unchanged.Load() {
+				continue // the whole disk is compared anyway
 			}
-			var named []Extent
-			if deltas[i] != nil {
-				named = *deltas[i]
+			var says []Extent
+			if named[i] != nil {
+				says = *named[i]
 			}
-			var missed []int64
-			for _, off := range l.Pending[i] {
-				if !overlaps(named, off, int64(s.bs)) {
-					missed = append(missed, off)
+			if h, ok := d.(LiveAreaHinter); ok {
+				// Not named, and nothing was missed there either.
+				says = normExtents(append(append([]Extent(nil), says...), h.LiveAreas()...), sizes[i])
+			}
+			missed, wait := s.judgeEarlier(i, d, says, good)
+			later[i] = wait
+			if o.Audit {
+				missedWas[i], missed = missed, nil // counted with what this copy finds
+			}
+			pending := 0
+			if len(l.Pending) == len(disks) {
+				pending = len(l.Pending[i])
+				for _, off := range l.Pending[i] {
+					if !overlaps(says, off, int64(s.bs)) {
+						missed = addOffsets(missed, []int64{off})
+					}
 				}
 			}
+			if pending == 0 && len(missed) == 0 {
+				continue
+			}
 			if len(missed) > 0 {
-				s.unchanged, s.distrust = false, true
+				s.unchanged.Store(false)
+				s.distrust.Store(true)
 				deltas[i] = nil
 				ev := trace.F{"disk": i, "missed_at": missed}
 				owners := ownersOf(disks[i], missed, int64(s.bs))
 				if len(owners) > 0 {
 					ev["owners"] = owners
 				}
-				o.Trace.Event(trace.Warn, "source.record-wrong", fmt.Sprintf("disk %d: %d check block(s) differed in the last pass and the source's record does not name them as written since%s: the record missed a write; comparing everything", i, len(missed), ownersText(owners)), ev)
-				o.Logf("disk %d: the record missed %d write(s) found in the last pass; comparing the whole disk", i, len(missed))
+				o.Trace.Event(trace.Warn, "source.record-wrong", fmt.Sprintf("disk %d: %d check block(s) differed in the last copy, or in one that did not end, and the source's record does not name them as written since%s: the record missed a write; comparing everything", i, len(missed), ownersText(owners)), ev)
+				o.Logf("disk %d: the record missed %d write(s) found earlier; comparing the whole disk", i, len(missed))
 			} else {
-				o.Trace.Event(trace.Info, "source.record-checked", fmt.Sprintf("disk %d: the %d check block(s) that differed in the last pass were written after its cut, as the record says: the record is right", i, len(l.Pending[i])),
-					trace.F{"disk": i, "pending": len(l.Pending[i])})
+				o.Trace.Event(trace.Info, "source.record-checked", fmt.Sprintf("disk %d: the %d check block(s) that differed in the last pass were written after its cut, as the record says: the record is right", i, pending),
+					trace.F{"disk": i, "pending": pending})
 			}
 		}
-		if s.distrust {
+		if s.distrust.Load() {
 			for i := range deltas {
 				deltas[i] = nil
 			}
@@ -947,41 +1200,53 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 			switch {
 			case deltas[i] != nil:
 				audits[i] = deltas[i]
-			case s.unchanged:
+			case s.unchanged.Load():
 				audits[i] = &[]Extent{}
 			}
 			deltas[i] = nil
 		}
-		if s.unchanged {
+		if s.unchanged.Load() {
 			o.Trace.Event(trace.Info, "source.record-audit", "compare-everything copy: every block is read and compared all the same, to test the source's word that nothing changed", nil)
 		}
-		s.unchanged = false
+		s.unchanged.Store(false)
 		o.Logf("compare-everything copy: every block is read and compared, and what the source's record did not report is counted")
 	}
 
 	var done int64
 	var badAt []string // first unreadable offsets, "disk N at OFF"
-	plans := make([]int64, len(disks))
+	unread := make([][]Extent, len(disks))
+	sds, plans := make([]*sendDisk, len(disks)), make([]int64, len(disks))
 	for i, d := range disks {
-		plans[i] = s.estimatePlan(d.Info().Size, deltas[i])
-		s.planTotal += plans[i]
-	}
-	for i, d := range disks {
-		sd := &sendDisk{idx: i, src: d, size: d.Info().Size, plan: plans[i]}
+		sd := &sendDisk{idx: i, src: d, size: d.Info().Size, bs: int64(s.bs), judged: make(chan struct{}), over: make(chan struct{})}
 		if lr, ok := d.(LiveReader); ok {
 			sd.live = lr.ReadsLive()
 		}
 		if deltas[i] != nil {
 			sd.delta, sd.haveDelta = *deltas[i], true
 		}
+		sd.later, sd.missedWas, sd.unreadWas = later[i], missedWas[i], unreadWas[i]
+		if good != nil {
+			sd.earlier = normExtents(good.Wrote[i], sd.size)
+		}
 		if sr, ok := d.(StrictReader); ok {
 			sd.strict = sr.ReadErrorsFatal()
 		}
 		sd.cond = sync.NewCond(&sd.mu)
 		sd.n = (sd.size + int64(s.bs) - 1) / int64(s.bs)
-		sd.stats = DiskStats{Disk: i, Size: sd.size, Blocks: sd.n, RecordUnanswered: unanswered[i], RecordDead: dead[i]}
-		for _, e := range sd.delta {
-			sd.stats.Named += e.Length
+		sd.stats = DiskStats{Disk: i, Size: sd.size, Blocks: sd.n, RecordUnanswered: unanswered[i], RecordDead: dead[i], RecordDoubt: doubts[i].Kind}
+		if named[i] != nil {
+			sd.areas, sd.doubt = *named[i], inDoubt[i]
+			for _, b := range sd.unreadWas {
+				sd.doubt.set(b)
+			}
+			sd.named, sd.haveNamed = blocksOf(*named[i], int64(s.bs), sd.n), true
+			if sd.haveDelta {
+				for _, e := range *named[i] {
+					sd.stats.Named += e.Length
+				}
+			}
+		} else if s.unchanged.Load() {
+			sd.haveNamed = true // nothing was written
 		}
 		if audits[i] != nil {
 			sd.auditOn, sd.auditBlocks = true, blocksOf(*audits[i], int64(s.bs), sd.n)
@@ -990,35 +1255,91 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 				sd.stats.RecordAreas = -1
 			}
 		}
-		sd.span = o.Trace.Step("disk.send", trace.F{"disk": i, "disk_name": d.Info().Name, "size": sd.size, "block_size": s.bs,
-			"blocks": sd.n, "workers": o.Workers, "compress": o.Compress, "rehash": o.Rehash})
-		dstart := time.Now()
-		stop := s.progress(sd, len(disks), done)
-		err := s.sendDisk(sd)
-		if err == nil {
-			s.setPlan(sd, get(&sd.scan)) // what was really compared
+		sd.plan = s.estimatePlan(sd)
+		s.planTotal += sd.plan
+		sds[i], plans[i] = sd, sd.plan
+	}
+	s.planReads(disks, plans, deltas)
+	s.disks.all, s.disks.toEnd, s.disks.most = sds, int32(len(sds)), 1
+	if ok.Open > 1 && o.Final && !o.Yield {
+		s.disks.most = sideMost
+		if ok.Open < sideMost {
+			s.disks.most = ok.Open
 		}
+	}
+	for i := 0; i < len(sds); {
+		group := s.sideBySide(sds[i:])
+		i += len(group)
+		atOnce := len(group)
+		if atOnce > s.disks.most {
+			atOnce = s.disks.most
+		}
+		stop := s.progress(group, len(disks), done)
+		failed := s.sendDisks(group, func(sd *sendDisk) error {
+			sd.span = o.Trace.Step("disk.send", trace.F{"disk": sd.idx, "disk_name": sd.src.Info().Name, "size": sd.size, "block_size": s.bs,
+				"blocks": sd.n, "workers": o.Workers, "compress": o.Compress, "rehash": o.Rehash, "disks_at_once": atOnce})
+			sd.runs(true)
+			dstart := time.Now()
+			err := s.sendDisk(sd)
+			if err == nil {
+				s.setPlan(sd, get(&sd.scan)) // what was really compared
+				if re, ok := sd.src.(ReadEnder); ok {
+					re.EndRead()
+				}
+			}
+			sd.say()
+			sd.runs(false)
+			why := stopWord(o, err)
+			if why == "" && err == errAside {
+				why = err.Error()
+			}
+			sd.finishSpan(time.Since(dstart), err, why)
+			return err
+		})
 		stop()
-		sd.finishSpan(time.Since(dstart), err, stopWord(o, err))
-		if err != nil {
+		for _, sd := range group {
+			if sd.span == nil {
+				continue // not begun
+			}
+			if sd.err != nil {
+				res.Partial = append(res.Partial, sd.stats)
+				continue
+			}
+			done += get(&sd.scan)
+			sd.stats.UnusedRead = get(&sd.allocChecked)
+			res.Disks = append(res.Disks, sd.stats)
+			s.sentDone += get(&sd.stats.SentBytes)
+			s.wireDone += get(&sd.stats.WireBytes)
+			sd.badMu.Lock()
+			for _, off := range sd.bad {
+				badAt = append(badAt, fmt.Sprintf("disk %d at %d", sd.idx, off))
+			}
+			unread[sd.idx] = normExtents(sd.unread, sd.size)
+			sd.badMu.Unlock()
 			st := sd.stats
-			res.Partial = &st
-			return res, fmt.Errorf("disk %d (%s): %w", i, d.Info().Name, err)
+			cmp := st.Unchanged + st.SentBlocks + st.ZeroBlocks
+			o.Logf("disk %d done: compared %s (%d of %d blocks): %d unchanged, %d sent (%s, %s on the wire), %d of them zero, %d read errors%s",
+				sd.idx, human(get(&sd.scan)), cmp, st.Blocks, st.Unchanged, st.SentBlocks+st.ZeroBlocks, human(st.SentBytes), human(st.WireBytes), st.ZeroBlocks, st.ReadErrors, sd.freeNote())
 		}
-		done += get(&sd.scan)
-		sd.stats.UnusedRead = get(&sd.allocChecked)
-		res.Disks = append(res.Disks, sd.stats)
-		s.sentDone += get(&sd.stats.SentBytes)
-		s.wireDone += get(&sd.stats.WireBytes)
-		sd.badMu.Lock()
-		for _, off := range sd.bad {
-			badAt = append(badAt, fmt.Sprintf("disk %d at %d", i, off))
+		if failed != nil {
+			var told *ReceiverError
+			if len(group) > 1 && errors.As(failed.err, &told) {
+				// The new VM ended the copy. When one of its disks is the reason
+				// it names that one; this one is only the first that heard of it.
+				return res, failed.err
+			}
+			return res, fmt.Errorf("disk %d (%s): %w", failed.idx, failed.src.Info().Name, failed.err)
 		}
-		sd.badMu.Unlock()
-		st := sd.stats
-		cmp := st.Unchanged + st.SentBlocks + st.ZeroBlocks
-		o.Logf("disk %d done: compared %s (%d of %d blocks): %d unchanged, %d sent (%s, %s on the wire), %d of them zero, %d read errors%s",
-			i, human(get(&sd.scan)), cmp, st.Blocks, st.Unchanged, st.SentBlocks+st.ZeroBlocks, human(st.SentBytes), human(st.WireBytes), st.ZeroBlocks, st.ReadErrors, sd.freeNote())
+	}
+
+	s.hands = nil // the rounds that follow need the memory
+	if o.Final && o.Settle != nil {
+		s.reads = nil // every disk was read: only what was written meanwhile follows
+		more, err := s.settle(disks, res, &done)
+		if err != nil {
+			return res, err
+		}
+		badAt = append(badAt, more...)
 	}
 
 	if o.Progress != nil {
@@ -1065,33 +1386,37 @@ func Send(c *proto.Conn, m *inventory.Machine, disks []SourceDisk, o SendOptions
 		// on the new VM's disks whatever happens to the adaptation.
 		o.Stored()
 	}
-	if err := c.WriteJSON(Msg{Op: "finish", Final: o.Final, Options: o.FinalizeOptions}); err != nil {
+	if err := c.WriteJSON(Msg{Op: "finish", Final: o.Final, Options: o.FinalizeOptions, Moment: res.Moment}); err != nil {
 		return res, err
 	}
 	fin, err := s.wait("done")
 	if err != nil {
 		return res, err
 	}
+	c.WriteJSON(Msg{Op: "bye"}) // this copy is over (passover.go)
 	res.FinalizeOK, res.FinalizeLog = fin.OK, fin.Log
 	res.Duration = time.Since(start).Seconds()
-	res.SourceUnchanged = s.unchanged
+	res.SourceUnchanged = s.unchanged.Load()
 	for _, d := range res.Disks {
 		if d.RecordMissed > 0 {
-			s.distrust = true // also found by a compare-everything copy
+			s.distrust.Store(true) // also found by a compare-everything copy
 		}
 	}
-	res.ReportWrong = s.distrust
-	if fin.Seal != "" && !o.Final && !s.distrust {
-		// What the next pass may rely on. Not after unreadable source
-		// ranges: those went over as zeros and must be read again.
-		clean := true
-		for _, st := range res.Disks {
-			if st.ReadErrors > 0 {
-				clean = false
-			}
+	res.ReportWrong = s.distrust.Load()
+	res.Records = records
+	if fin.Seal != "" && !o.Final && !res.ReportWrong {
+		// What the next pass may rely on. Unreadable source ranges went over
+		// as zeros: they are named, to be read again.
+		areas := 0
+		for _, u := range unread {
+			areas += len(u)
 		}
-		if clean {
-			res.Memo = &PassMemo{Seal: fin.Seal, BlockSize: s.bs, Tokens: tokens, Sizes: sizes, Changes: changes}
+		if areas <= unreadMost {
+			res.Memo = &PassMemo{Seal: fin.Seal, BlockSize: s.bs, Tokens: tokens, Sizes: sizes, Changes: changes, LeftOut: leftOutSum(o.Free)}
+			if areas > 0 {
+				res.Memo.Seal, res.Memo.SealUnread, res.Memo.Unread = "", fin.Seal, unread
+			}
+			res.Memo.Disks = res.Sent
 			for _, st := range res.Disks {
 				if len(st.CheckPending) > 0 {
 					res.Memo.Pending = make([][]int64, len(res.Disks))
@@ -1125,6 +1450,18 @@ func (sd *sendDisk) finishSpan(d time.Duration, err error, stopped string) {
 		f["fs_files_blocks"] = st.FSFiles
 		f["fs_files_bytes"] = get(&sd.filesBytes)
 	}
+	if p := sd.paceStats(); p.Most > 0 {
+		// How the source's disk was read (ReadPace).
+		f["reads_at_once"], f["reads_at_once_most"], f["read_kb"] = p.AtOnce, p.Most, p.Bytes>>10
+		if p.Yielded > 0 {
+			f["gave_way_s"] = int64(p.Yielded.Seconds())
+		}
+		if p.HeldUp > 0 {
+			// The machine's writes came so many times faster without the copy, at
+			// the most; what it kept of the disk's time for that, at the end.
+			f["writes_held_up"], f["disk_share_pct"] = float64(int64(p.HeldUp*10))/10, int64(p.Share*100)
+		}
+	}
 	if st.RecvIdleMS+st.WriteQueueMS+st.WriteMS > 0 {
 		// The destination's own account of the time (see DiskStats).
 		f["dest_idle_ms"], f["dest_queue_ms"], f["dest_write_ms"] = st.RecvIdleMS, st.WriteQueueMS, st.WriteMS
@@ -1154,8 +1491,13 @@ func (sd *sendDisk) finishSpan(d time.Duration, err error, stopped string) {
 	if nr := get(&st.NotRead); nr > 0 && sd.haveDelta && len(sd.delta) > 0 {
 		sd.span.Set("not_read_blocks", nr)
 		sd.span.Set("written_blocks", get(&st.Written))
-		sd.span.EndMsg(nil, fmt.Sprintf("disk %d: compared %s in %s: the %d block(s) written since the last pass and %d check block(s); %s changed (%s on the wire). The other %d block(s) were not read again",
-			sd.idx, human(get(&sd.scan)), d.Round(time.Second), get(&st.Written), get(&st.Sampled), human(get(&st.SentBytes)), human(get(&st.WireBytes)), nr))
+		how := ""
+		if st.WrittenRead > 0 {
+			sd.span.Set("written_read_bytes", st.WrittenRead)
+			how = fmt.Sprintf(", of some only the written places (%s in all)", human(st.WrittenRead))
+		}
+		sd.span.EndMsg(nil, fmt.Sprintf("disk %d: read %s in %s: the %d block(s) written since the last pass%s and %d check block(s); %s changed (%s on the wire). The other %d block(s) were not read again",
+			sd.idx, human(get(&sd.scan)), d.Round(time.Second), get(&st.Written), how, get(&st.Sampled), human(get(&st.SentBytes)), human(get(&st.WireBytes)), nr))
 		return
 	}
 	if nr := get(&st.NotRead); nr > 0 {
@@ -1168,6 +1510,7 @@ func (sd *sendDisk) finishSpan(d time.Duration, err error, stopped string) {
 }
 
 func (s *sender) readLoop() {
+	defer close(s.gone)
 	defer close(s.msgs)
 	for {
 		typ, p, err := s.c.ReadFrame(nil)
@@ -1177,25 +1520,16 @@ func (s *sender) readLoop() {
 		}
 		switch typ {
 		case proto.FrameHashes:
-			_, startBlock, hashes, err := proto.ParseHashes(p)
-			sd, _ := s.cur.Load().(*sendDisk)
+			disk, startBlock, hashes, err := proto.ParseHashes(p)
+			sd := s.taken(int(disk))
 			if err != nil || sd == nil {
 				s.fail(errors.New("unexpected hashes frame"))
 				return
 			}
-			n := int64(len(hashes) / proto.HashSize)
-			sd.mu.Lock()
-			if int64(startBlock) != sd.avail || sd.avail+n > sd.n {
-				sd.mu.Unlock()
+			if !sd.tell(int64(startBlock), hashes) {
 				s.fail(errors.New("hashes out of order"))
 				return
 			}
-			for i := int64(0); i < n; i++ {
-				copy(sd.dst[sd.avail+i][:], hashes[i*proto.HashSize:])
-			}
-			sd.avail += n
-			sd.cond.Broadcast()
-			sd.mu.Unlock()
 		case proto.FrameJSON:
 			var m Msg
 			if err := jsonUnmarshal(p, &m); err != nil {
@@ -1203,10 +1537,17 @@ func (s *sender) readLoop() {
 				return
 			}
 			if m.Op == "error" {
-				s.fail(fmt.Errorf("receiver: %s", m.Error))
+				s.fail(&ReceiverError{m.Error})
 				return
 			}
-			s.msgs <- m
+			if m.Op != "disk_ready" && m.Op != "disk_ack" {
+				s.msgs <- m
+			} else if sd := s.taken(m.Disk); sd != nil {
+				sd.msgs <- m
+			} else {
+				s.fail(fmt.Errorf("the receiver speaks of disk %d, which was not begun", m.Disk))
+				return
+			}
 		default:
 			s.fail(fmt.Errorf("unexpected frame type %q", typ))
 			return
@@ -1218,17 +1559,20 @@ func (s *sender) fail(err error) {
 	if err == io.EOF {
 		err = errors.New("connection closed by the receiver")
 	}
-	if s.rerr.Load() == nil {
-		s.rerr.Store(err)
+	s.rerr.CompareAndSwap(nil, errBox{err})
+	s.disks.mu.Lock()
+	defer s.disks.mu.Unlock()
+	for _, sd := range s.disks.begun {
+		sd.setFail(err)
 	}
-	if sd, _ := s.cur.Load().(*sendDisk); sd != nil {
-		sd.mu.Lock()
-		if sd.fail == nil {
-			sd.fail = err
-		}
-		sd.cond.Broadcast()
-		sd.mu.Unlock()
+}
+
+// goneWhy: why the receiver says nothing any more.
+func (s *sender) goneWhy() error {
+	if e := s.over(); e != nil {
+		return e
 	}
+	return errors.New("connection closed")
 }
 
 // helloTimeout bounds the wait for the destination's first answer. It has
@@ -1243,10 +1587,7 @@ func (s *sender) waitFor(op string, d time.Duration) (Msg, error) {
 	select {
 	case m, ok := <-s.msgs:
 		if !ok {
-			if e, _ := s.rerr.Load().(error); e != nil {
-				return Msg{}, e
-			}
-			return Msg{}, errors.New("connection closed")
+			return Msg{}, s.goneWhy()
 		}
 		if m.Op != op {
 			return m, fmt.Errorf("expected %q from the receiver, got %q", op, m.Op)
@@ -1260,10 +1601,7 @@ func (s *sender) waitFor(op string, d time.Duration) (Msg, error) {
 func (s *sender) wait(op string) (Msg, error) {
 	m, ok := <-s.msgs
 	if !ok {
-		if e, _ := s.rerr.Load().(error); e != nil {
-			return Msg{}, e
-		}
-		return Msg{}, errors.New("connection closed")
+		return Msg{}, s.goneWhy()
 	}
 	if m.Op != op {
 		return m, fmt.Errorf("expected %q from the receiver, got %q", op, m.Op)
@@ -1272,25 +1610,46 @@ func (s *sender) wait(op string) (Msg, error) {
 }
 
 func (s *sender) sendDisk(sd *sendDisk) error {
-	sd.dst = make([]proto.Hash, sd.n)
-	s.cur.Store(sd)
+	sd.dst = newHashList(sd.n)
+	s.take(sd)
 	// The watch may have tripped between two disks, when there was no disk
-	// for fail to end: this one is not begun. (Looked at after the store:
+	// for fail to end: this one is not begun. (Looked at after it was taken:
 	// a later trip finds this disk.)
 	if err := s.tripped.Load(); err != nil {
 		return *err
 	}
-	// A compare-everything copy asks the receiver which pieces of the blocks
-	// it repairs differed (Msg.Diffs; an older receiver ignores it).
-	if err := s.c.WriteJSON(Msg{Op: "disk_begin", Disk: sd.idx, Size: sd.size, Rehash: s.o.Rehash, Diffs: sd.auditOn}); err != nil {
+	if err := sd.failed(); err != nil {
+		return err // a disk beside it
+	}
+	if s.unchanged.Load() && !sd.haveDelta {
+		sd.delta, sd.haveDelta = nil, true // nothing can differ
+	}
+	full := !sd.haveDelta || s.distrust.Load()
+	begin := func(want *[]Extent) error {
+		// A compare-everything copy asks the receiver which pieces of the blocks
+		// it repairs differed (Msg.Diffs; an older receiver ignores it).
+		if err := s.c.WriteJSON(Msg{Op: "disk_begin", Disk: sd.idx, Size: sd.size, Rehash: s.o.Rehash, Diffs: sd.auditOn, Want: want}); err != nil {
+			return err
+		}
+		_, err := s.answer(sd, "disk_ready")
 		return err
 	}
-	if _, err := s.wait("disk_ready"); err != nil {
-		return err
+	defer func() {
+		if sd.alone {
+			s.disks.whole.Unlock()
+		}
+	}()
+	if full {
+		s.alone(sd)
+		// The receiver tells what it holds while the source is asked about its
+		// disk.
+		if err := begin(s.ask(sd, nil)); err != nil {
+			return err
+		}
 	}
-
 	var alloc []Extent
 	haveAlloc := false
+	s.disks.asks.Lock()
 	if h, ok := sd.src.(AllocHinter); ok {
 		alloc, haveAlloc = h.Allocated()
 		sort.Slice(alloc, func(i, j int) bool { return alloc[i].Offset < alloc[j].Offset })
@@ -1305,34 +1664,86 @@ func (s *sender) sendDisk(sd *sendDisk) error {
 			}
 		}
 	}
+	if len(sd.free) == 0 && sd.idx < len(s.o.Free) {
+		sd.free = normExtents(s.o.Free[sd.idx], sd.size)
+	}
 	if h, ok := sd.src.(LiveAreaHinter); ok {
 		if l := h.LiveAreas(); len(l) > 0 {
 			sd.liveAreas = normExtents(l, sd.size)
 		}
 	}
+	if h, ok := sd.src.(FreeUnknownHinter); ok {
+		if l := h.FreeUnknownAreas(); len(l) > 0 {
+			sd.noMap = normExtents(l, sd.size)
+		}
+	}
+	if h, ok := sd.src.(ZerosHinter); ok {
+		sd.zerosOut = h.LeavesOutZeros()
+	}
+	s.disks.asks.Unlock()
+	// What is compared where source and destination agree on what can differ:
+	// the areas the source platform reports as written since the last pass
+	// (none at all for a source that did not change), and check blocks outside
+	// them, spread over the whole disk, that test the report. The receiver is
+	// asked for the hashes of these blocks only: those of the whole disk, 16
+	// MiB for each TiB, would all have to arrive before the last check block
+	// can be compared and the first written one sent. Of a block of which only
+	// a little was written, only that is read and sent (parts.go).
+	var written, checks, whole []int64
+	if !full {
+		written = blocksOf(sd.delta, int64(s.bs), sd.n)
+		fixed := checkBlocks(sd.n)
+		all := append(append([]int64(nil), fixed...), sampleBlocks(sd.n, s.o.Sample, written, fixed, time.Now().UnixNano()+int64(sd.idx))...)
+		// A check block in free space tests nothing, nor does one in a range read as
+		// it lies on a running machine: moved to used space. Off both at once, or one
+		// moved off the second lands in the first.
+		all = checksOffFree(all, normExtents(append(sd.free[:len(sd.free):len(sd.free)], sd.liveAreas...), sd.size), int64(s.bs), sd.n)
+		for _, b := range all {
+			if !hasBlock(written, b) {
+				checks = append(checks, b)
+			}
+		}
+		s.o.Seen.readAgain(sd.idx, checks)
+		whole, sd.inParts = s.split(sd, written, alloc, haveAlloc)
+		want := s.ask(sd, append(append([]int64{}, checks...), whole...))
+		// The receiver tells blocks that lie between those as well when they
+		// are many. What it says of one before a part of it was sent is not
+		// what it holds after that: such a block is compared whole.
+		sd.inParts.each(func(b int64) {
+			if overlaps(sd.asked, b*sd.bs, 1) {
+				sd.inParts.clear(b)
+				whole = append(whole, b)
+			}
+		})
+		sort.Slice(whole, func(i, j int) bool { return whole[i] < whole[j] })
+		if err := begin(want); err != nil {
+			return err
+		}
+	}
 
+	defer s.startPace(sd)()
 	jobs := make(chan checkJob, s.o.Workers*2)
 	var wg sync.WaitGroup
-	for w := 0; w < s.o.Workers; w++ {
+	started := 0
+	// put hands a block to the workers, and has more of them where the disk
+	// takes more reads at once than there are.
+	var put func(j checkJob)
+	start := func() {
+		started++
+		s.moreHands(started)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			buf := AlignedBuf(s.bs)
-			var zbuf bytes.Buffer
-			var zw *flate.Writer
-			lvl := int(atomic.LoadInt32(&s.level))
-			if s.o.Compress {
-				zw, _ = flate.NewWriter(&zbuf, lvl)
-			}
 			for j := range jobs {
 				if sd.failed() == nil {
-					// The effort is tuned while the copy runs (tune).
-					if l := int(atomic.LoadInt32(&s.level)); zw != nil && l != lvl {
-						if nz, err := flate.NewWriter(&zbuf, l); err == nil {
-							zw, lvl = nz, l
-						}
+					h := s.hand()
+					differs, err := false, error(nil)
+					if sd.inParts.has(j.b) && !j.probe {
+						err = s.sendParts(sd, j.b, h.buf, h.zw, &h.zbuf)
+					} else {
+						differs, err = s.block(sd, j.b, h.buf, h.zw, &h.zbuf, alloc, haveAlloc)
 					}
-					differs, err := s.block(sd, j.b, buf, zw, &zbuf, alloc, haveAlloc)
+					s.hands <- h
 					if differs && (sd.touchesFree(j.b, int64(s.bs)) || sd.touchesLive(j.b, int64(s.bs))) {
 						// Sent, but no evidence against the record: space freed
 						// since the last pass keeps the old data on the
@@ -1353,7 +1764,6 @@ func (s *sender) sendDisk(sd *sendDisk) error {
 					if err != nil {
 						sd.setFail(err)
 					} else if differs && j.probe {
-						add(&sd.probeDiff, 1)
 						sd.mu.Lock()
 						if sd.probeSent == nil {
 							sd.probeSent = map[int64]bool{}
@@ -1368,10 +1778,15 @@ func (s *sender) sendDisk(sd *sendDisk) error {
 			}
 		}()
 	}
-	if s.unchanged && !sd.haveDelta {
-		sd.delta, sd.haveDelta = nil, true // nothing can differ
+	for started < s.o.Workers {
+		start()
 	}
-	full := !sd.haveDelta || s.distrust
+	put = func(j checkJob) {
+		for n := sd.pace.Workers(); !s.workers && started < n; {
+			start()
+		}
+		jobs <- j
+	}
 	if full && !haveAlloc {
 		// The source did not say which areas hold data because the pass
 		// knew what changed; it reads the whole disk after all.
@@ -1386,138 +1801,97 @@ func (s *sender) sendDisk(sd *sendDisk) error {
 		sd.mu.Unlock()
 	}
 	if !full {
-		// Source and destination agree on what can differ: the areas the
-		// source platform reports as written since the last pass (none at
-		// all for a source that did not change). First the check blocks
-		// outside those areas, spread over the whole disk: they test the
-		// report. Then the written areas.
-		written := blocksOf(sd.delta, int64(s.bs), sd.n)
+		// First the check blocks, then the written areas.
 		var batch sync.WaitGroup
-		probes := int64(0)
-		fixed := checkBlocks(sd.n)
-		checks := append(append([]int64(nil), fixed...), sampleBlocks(sd.n, s.o.Sample, written, fixed, time.Now().UnixNano()+int64(sd.idx))...)
-		// A check block in free space tests nothing: moved to used space.
-		checks = checksOffFree(checks, sd.free, int64(s.bs), sd.n)
-		// Nor does one in a range read as it lies on a running machine.
-		checks = checksOffFree(checks, sd.liveAreas, int64(s.bs), sd.n)
-		nprobe := int64(0)
-		for _, b := range checks {
-			if !hasBlock(written, b) {
-				nprobe++
-			}
-		}
-		s.setPlan(sd, s.blocksBytes(sd, nprobe+int64(len(written))))
-		if pf, ok := sd.src.(Prefetcher); ok {
-			// In the order they are read: the check blocks, then the
-			// written areas.
-			var offs []int64
-			for _, b := range checks {
-				if !hasBlock(written, b) {
-					offs = append(offs, b*int64(s.bs))
-				}
-			}
-			for _, b := range written {
-				offs = append(offs, b*int64(s.bs))
-			}
-			pf.Prefetch(offs, int64(s.bs))
-		}
-		for _, b := range checks {
-			if sd.failed() != nil {
-				break
-			}
-			if hasBlock(written, b) {
-				continue
-			}
-			probes++
-			batch.Add(1)
-			jobs <- checkJob{b, &batch, true}
-		}
-		batch.Wait()
-		atomic.StoreInt64(&sd.stats.Sampled, probes)
-		diff := get(&sd.probeDiff)
-		if sd.failed() == nil && diff > 0 && sd.live && !s.o.Final {
-			// A running source: the guest may have written these blocks
-			// after the cut (the record names them next time). They were
-			// sent; the next pass decides (PassMemo.Pending).
-			sd.mu.Lock()
-			for b := range sd.probeSent {
-				sd.stats.CheckPending = append(sd.stats.CheckPending, b*int64(s.bs))
-			}
-			sd.mu.Unlock()
-			sort.Slice(sd.stats.CheckPending, func(i, j int) bool { return sd.stats.CheckPending[i] < sd.stats.CheckPending[j] })
-			ev := map[string]interface{}{"disk": sd.idx, "pending_check_blocks": diff}
-			owners := ownersOf(sd.src, sd.stats.CheckPending, int64(s.bs))
-			if len(owners) > 0 {
-				ev["owners"] = owners
-			}
-			sd.span.Event(trace.Info, fmt.Sprintf("%d check block(s) outside the reported areas differ on the running source%s: sent; the next pass says whether they were written after this pass's cut", diff, ownersText(owners)), ev)
-			diff = 0
-		}
-		if sd.failed() == nil && diff > 0 {
-			// The report was wrong. Nothing is lost (the blocks that
-			// differed were sent), but nothing is taken on trust any
-			// more: this disk and all later ones are compared in full.
-			s.unchanged, s.distrust, full = false, true, true
-			what := "the source was reported unchanged since the last pass"
-			if len(written) > 0 {
-				what = "the source platform reported which areas were written since the last pass"
-			}
-			ev := map[string]interface{}{"disk": sd.idx, "differing_checked_blocks": diff}
-			var at []int64
-			sd.mu.Lock()
-			for b := range sd.probeSent {
-				at = append(at, b*int64(s.bs))
-			}
-			sd.mu.Unlock()
-			owners := ownersOf(sd.src, at, int64(s.bs))
-			if len(owners) > 0 {
-				ev["owners"] = owners
-			}
-			sd.ownersSaid = true
-			sd.span.Event(trace.Warn, fmt.Sprintf("%s, but %d of the checked blocks outside them differ%s: comparing everything", what, diff, ownersText(owners)), ev)
-			s.o.Logf("disk %d: %s, but %d checked blocks differ; comparing the whole disk", sd.idx, what, diff)
-			keep := sd.stats
-			// What was sent while testing stays counted: it is not sent again.
-			sd.stats = DiskStats{Disk: keep.Disk, Size: keep.Size, Blocks: keep.Blocks, ReadErrors: keep.ReadErrors,
-				SentBlocks: keep.SentBlocks, SentBytes: keep.SentBytes, WireBytes: keep.WireBytes, ZeroBlocks: keep.ZeroBlocks,
-				Sampled: keep.Sampled, Audited: true, RecordAreas: len(sd.delta), RecordMissed: diff}
-			if len(sd.delta) == 0 {
-				sd.stats.RecordAreas = -1
-			}
-			sd.mu.Lock()
-			for b := range sd.probeSent {
-				if len(sd.stats.MissedAt) < missedAtMost {
-					sd.stats.MissedAt = append(sd.stats.MissedAt, b*int64(s.bs))
-				}
-			}
-			sd.mu.Unlock()
-			sort.Slice(sd.stats.MissedAt, func(i, j int) bool { return sd.stats.MissedAt[i] < sd.stats.MissedAt[j] })
-			// The full comparison that follows counts every other block the
-			// record missed (the checked ones are not sent again).
-			sd.auditOn, sd.auditBlocks = true, written
-			atomic.StoreInt64(&sd.scan, 0)
-			atomic.StoreInt64(&sd.freeBytes, 0)
-			atomic.StoreInt64(&sd.filesBytes, 0)
-			s.setPlan(sd, sd.size) // compared again, all of it
-			sd.haveDelta, sd.delta = false, nil
-		} else if sd.failed() == nil {
-			for _, b := range written {
+		run := func(blocks []int64, probe bool) {
+			for _, b := range blocks {
 				if sd.failed() != nil {
 					break
 				}
 				batch.Add(1)
-				jobs <- checkJob{b, &batch, false}
+				put(checkJob{b, &batch, probe})
 			}
 			batch.Wait()
-			if sd.failed() == nil {
-				atomic.StoreInt64(&sd.stats.Written, int64(len(written)))
-				atomic.StoreInt64(&sd.stats.NotRead, sd.n-probes-int64(len(written)))
+		}
+		test := func(blocks []int64) {
+			sd.checking = true
+			run(blocks, true)
+			sd.checking = false
+		}
+		read, inParts := sd.readFor(written, sd.inParts)
+		tested := sd.toTest(written, rand.New(rand.NewSource(time.Now().UnixNano())))
+		s.setPlan(sd, read+s.blocksBytes(sd, int64(len(checks)+len(tested))))
+		// What is read next, in that order: these blocks whole, then the
+		// written ones.
+		announce := func(blocks []int64, written ...int64) {
+			pf, ok := sd.src.(Prefetcher)
+			if !ok {
+				return
+			}
+			var l []Extent
+			for i, b := range append(blocks[:len(blocks):len(blocks)], written...) {
+				if i >= len(blocks) && sd.inParts.has(b) {
+					l = append(l, readsFor(partsOf(sd.areas, b, sd.bs, sd.size))...)
+				} else if s.willRead(sd, b, alloc, haveAlloc) {
+					l = append(l, Extent{b * sd.bs, sd.lenOf(b)})
+				}
+			}
+			pf.Prefetch(l)
+		}
+		announce(checks, written...)
+		test(checks)
+		s.testLent(sd)
+		atomic.StoreInt64(&sd.stats.Sampled, int64(len(checks)))
+		full = s.recordWrong(sd, written, "check block(s) outside the reported areas", "of the checked blocks outside them differ")
+		if !full {
+			run(written, false)
+		}
+		if tested = sd.readable(tested); !full && sd.failed() == nil && len(tested) > 0 {
+			if err := s.c.WriteJSON(Msg{Op: "hashes", Disk: sd.idx, Want: s.ask(sd, tested)}); err != nil {
+				sd.setFail(err)
+			}
+			announce(tested)
+			test(tested)
+			full = s.recordWrong(sd, whole, "block(s) copied in parts", "of the blocks of which only these areas were copied differ elsewhere too")
+		}
+		if !sd.undecided {
+			sd.judge()
+		}
+		if !full && sd.failed() == nil && s.wrongBeside(sd) {
+			s.compareWhole(sd)
+			full = true
+		}
+		if !full && sd.failed() == nil {
+			atomic.StoreInt64(&sd.stats.Written, int64(len(written)))
+			atomic.StoreInt64(&sd.stats.NotRead, sd.n-int64(len(checks)+len(written)))
+			if inParts > 0 {
+				for _, b := range tested {
+					n, _ := sd.readFor([]int64{b}, sd.inParts)
+					read += sd.lenOf(b) - n // the rest of it too
+				}
+				atomic.StoreInt64(&sd.stats.WrittenRead, read)
 			}
 		}
 	}
 	if full {
-		for b := int64(0); b < sd.n && sd.failed() == nil; b++ {
-			jobs <- checkJob{b, nil, false}
+		if pf, ok := sd.src.(Prefetcher); ok {
+			// No single blocks (any more): a check block proved the record
+			// wrong, or a try of this pass before this one had one.
+			pf.Prefetch(nil)
+		}
+		s.o.Seen.readAgain(sd.idx, checkBlocks(sd.n))
+		for again := true; again; {
+			if sk, ok := sd.src.(AheadSkipper); ok {
+				sk.SkipAhead(s.o.Seen.areas(sd.idx, sd.size))
+			}
+			var all sync.WaitGroup
+			for b := int64(0); b < sd.n && sd.failed() == nil; b++ {
+				all.Add(1)
+				put(checkJob{b, &all, false})
+			}
+			all.Wait()
+			s.testLent(sd)
+			again = s.recordWrong(sd, nil, "check block(s)", "check block(s) hold something else than that one had read there")
 		}
 	}
 	close(jobs)
@@ -1525,15 +1899,24 @@ func (s *sender) sendDisk(sd *sendDisk) error {
 	if err := sd.failed(); err != nil {
 		return err
 	}
+	s.countEarlier(sd)
 	s.judgeMisses(sd)
+	s.judgeZeros(sd)
+	rest := s.endsLast(sd) && s.o.Final && s.o.Settle != nil
+	if err := sd.failed(); err != nil {
+		return err // another disk's end
+	}
 	st := sd.stats
-	if err := s.c.WriteJSON(Msg{Op: "disk_end", Disk: sd.idx, Stats: &st}); err != nil {
+	if err := s.c.WriteJSON(Msg{Op: "disk_end", Disk: sd.idx, Stats: &st, Rest: rest}); err != nil {
 		return err
 	}
-	ack, err := s.wait("disk_ack")
+	ack, err := s.answer(sd, "disk_ack")
 	if err != nil {
 		return err
 	}
+	sd.mu.Lock()
+	sd.dst, sd.told = nil, nil // much memory for a large disk, and others follow
+	sd.mu.Unlock()
 	if ack.Stats != nil {
 		sd.stats.WriteErrors = ack.Stats.WriteErrors
 		sd.stats.WrittenBytes = ack.Stats.WrittenBytes
@@ -1547,6 +1930,121 @@ func (s *sender) sendDisk(sd *sendDisk) error {
 		s.sayMissed(sd)
 	}
 	return nil
+}
+
+// recordWrong judges the blocks that were just compared to test the source's
+// report and differ (sd.probeSent): true when they prove it wrong, and this
+// disk and all later ones are compared in full. named: the blocks in which a
+// difference that is found then says nothing about the report. which and how:
+// the tested blocks in words.
+func (s *sender) recordWrong(sd *sendDisk, named []int64, which, how string) bool {
+	sd.mu.Lock()
+	var at []int64 // the blocks that prove the report wrong, by offset
+	for b := range sd.probeSent {
+		at = append(at, b*int64(s.bs))
+	}
+	sd.probeSent = nil
+	sd.mu.Unlock()
+	if sd.failed() != nil || len(at) == 0 {
+		return false
+	}
+	sort.Slice(at, func(i, j int) bool { return at[i] < at[j] })
+	if sd.live && !s.o.Final {
+		// A running source: the guest may have written these blocks
+		// after the cut (the record names them next time). They were
+		// sent; the next pass decides (PassMemo.Pending).
+		sd.stats.CheckPending = addOffsets(sd.stats.CheckPending, at)
+		ev := map[string]interface{}{"disk": sd.idx, "pending_check_blocks": len(at)}
+		owners := ownersOf(sd.src, at, int64(s.bs))
+		if len(owners) > 0 {
+			ev["owners"] = owners
+		}
+		sd.span.Event(trace.Info, fmt.Sprintf("%d %s differ on the running source%s: sent; the next pass says whether they were written after this pass's cut", len(at), which, ownersText(owners)), ev)
+		return false
+	}
+	if sd.live {
+		// No copy comes after a final one that could decide it: the
+		// record is asked now. What it names as written since this
+		// pass's cut proves nothing.
+		if at = s.notWrittenSince(sd.idx, sd.src, at); len(at) == 0 {
+			return false
+		}
+	}
+	sd.undecided = sd.zerosOut && sd.haveDelta && !s.unchanged.Load() && !s.o.Seen.tookOver(sd.idx) && sd.zerosAt(at) == len(at)
+	// The report was wrong. Nothing is lost (the blocks that
+	// differed were sent), but nothing is taken on trust any
+	// more: this disk and all later ones are compared in full.
+	// Undecided, only this one is, and the later ones wait for it.
+	if !sd.undecided {
+		s.unchanged.Store(false)
+		s.distrust.Store(true)
+	}
+	what := "the source was reported unchanged since the last pass"
+	if len(sd.delta) > 0 {
+		what = "the source platform reported which areas were written since the last pass"
+	} else if !sd.haveDelta {
+		what = "by the source's word nothing else was written since the copy that this one goes on from"
+	}
+	ev := map[string]interface{}{"disk": sd.idx, "differing_checked_blocks": len(at)}
+	owners := ownersOf(sd.src, at, int64(s.bs))
+	if len(owners) > 0 {
+		ev["owners"] = owners
+	}
+	level, zeros := trace.Warn, ""
+	if sd.undecided {
+		level, zeros = trace.Info, " and read as zeros on the source"
+	}
+	sd.ownersSaid = true
+	sd.span.Event(level, fmt.Sprintf("%s, but %d %s%s%s: comparing everything", what, len(at), how, zeros, ownersText(owners)), ev)
+	s.o.Logf("disk %d: %s, but %d %s; comparing the whole disk", sd.idx, what, len(at), how)
+	tested, areas := get(&sd.stats.Sampled), len(sd.delta)
+	s.compareWhole(sd)
+	sd.stats.Sampled, sd.stats.Audited, sd.stats.RecordAreas, sd.stats.RecordMissed = tested, true, areas, int64(len(at))
+	sd.stats.MissedZeros, sd.missedData = int64(sd.zerosAt(at)), !sd.undecided
+	if areas == 0 {
+		sd.stats.RecordAreas = -1
+	}
+	sd.stats.MissedAt = firstOf(at)
+	// The full comparison that follows counts every other block the
+	// record missed (the checked ones are not sent again).
+	sd.auditOn, sd.auditBlocks = true, named
+	return true
+}
+
+// testLent: blocks were taken over from a copy that did not end, on the source's
+// word that nothing was written to them since (goOn). A check block in which
+// that one had read something else speaks against that word, like one that
+// differs from what the new VM holds.
+func (s *sender) testLent(sd *sendDisk) {
+	for _, b := range s.o.Seen.changed(sd.idx) {
+		if sd.touchesFree(b, sd.bs) || sd.touchesLive(b, sd.bs) || overlaps(sd.noMap, b*sd.bs, sd.bs) {
+			continue // may read otherwise without a write
+		}
+		sd.mu.Lock()
+		if sd.probeSent == nil {
+			sd.probeSent = map[int64]bool{}
+		}
+		sd.probeSent[b] = true
+		sd.mu.Unlock()
+	}
+}
+
+// compareWhole: sd was copied by its record until now, which is not relied on
+// any more: all of it is compared. What was sent stays counted, it is not sent
+// again.
+func (s *sender) compareWhole(sd *sendDisk) {
+	s.alone(sd)
+	st := &sd.stats // the progress reads the others meanwhile
+	for _, n := range []*int64{&st.Unchanged, &st.Unallocated, &st.FSFree, &st.FSFiles, &st.Named, &st.Resumed, &st.Sampled,
+		&st.RecordMissed, &st.MissedZeros, &st.AllocWrong, &sd.scan, &sd.freeBytes, &sd.filesBytes} {
+		atomic.StoreInt64(n, 0)
+	}
+	st.CheckPending, st.RecordUnanswered, st.RecordDead, st.RecordDoubt = nil, "", "", ""
+	s.setPlan(sd, sd.size) // compared again, all of it
+	sd.haveDelta, sd.delta, sd.inParts = false, nil, nil
+	if err := s.askRest(sd); err != nil {
+		sd.setFail(err)
+	}
 }
 
 // sayMissed: where the blocks a compare-everything copy found missed by the
@@ -1755,6 +2253,33 @@ func (s *sender) judgeMisses(sd *sendDisk) {
 	}
 }
 
+// notWrittenSince: of these check blocks of disk i (offsets), which differ on
+// a source that runs, the ones its record does not name as written since this
+// pass's cut. All of them where it cannot say.
+func (s *sender) notWrittenSince(i int, src SourceDisk, blocks []int64) (left []int64) {
+	d, ok := src.(DuringTracker)
+	if !ok {
+		return blocks
+	}
+	ext, err := d.WrittenSinceCut()
+	if err != nil {
+		s.o.Trace.Event(trace.Warn, "source.record-checked", fmt.Sprintf("disk %d: %d check block(s) differ, and the record could not say what was written since this copy began (%v)", i, len(blocks), err),
+			trace.F{"disk": i, "error": err.Error()})
+		return blocks
+	}
+	ext = normExtents(ext, src.Info().Size)
+	for _, off := range blocks {
+		if !overlaps(ext, off, int64(s.bs)) {
+			left = append(left, off)
+		}
+	}
+	if n := len(blocks) - len(left); n > 0 {
+		s.o.Trace.Event(trace.Info, "source.record-checked", fmt.Sprintf("disk %d: %d check block(s) differ because programs wrote there since this copy began, as the record says: sent, and nothing against the record", i, n),
+			trace.F{"disk": i, "written_during": n, "missed": len(left)})
+	}
+	return left
+}
+
 // missedAtMost: how many offsets of blocks the record missed are kept.
 const missedAtMost = 16
 
@@ -1763,6 +2288,11 @@ const missedAtMost = 16
 func (sd *sendDisk) missed(b, bs int64) {
 	add(&sd.stats.RecordMissed, 1)
 	sd.mu.Lock()
+	if sd.zeros.has(b) {
+		sd.stats.MissedZeros++
+	} else {
+		sd.missedData = true
+	}
 	if len(sd.stats.MissedAt) < missedAtMost {
 		sd.stats.MissedAt = append(sd.stats.MissedAt, b*bs)
 	}
@@ -1813,6 +2343,7 @@ func (sd *sendDisk) setFail(err error) {
 		sd.fail = err
 	}
 	sd.cond.Broadcast()
+	sd.pace.Release() // nobody waits for a turn any more
 	sd.mu.Unlock()
 }
 
@@ -1820,13 +2351,89 @@ func (sd *sendDisk) setFail(err error) {
 func (sd *sendDisk) dstHash(b int64) (proto.Hash, error) {
 	sd.mu.Lock()
 	defer sd.mu.Unlock()
-	for sd.avail <= b && sd.fail == nil {
+	for !sd.told.has(b) && sd.fail == nil {
+		if !sd.askedAll && !overlaps(sd.asked, b*sd.bs, 1) {
+			return proto.Hash{}, fmt.Errorf("block %d of disk %d is to be compared, and the new VM was not asked what it holds there", b, sd.idx)
+		}
 		sd.cond.Wait()
 	}
 	if sd.fail != nil {
 		return proto.Hash{}, sd.fail
 	}
-	return sd.dst[b], nil
+	return *sd.dst.at(b), nil
+}
+
+// tell takes what the receiver says it holds in the blocks from start on;
+// false: this is no answer to anything.
+func (sd *sendDisk) tell(start int64, hashes []byte) bool {
+	n := int64(len(hashes) / proto.HashSize)
+	sd.mu.Lock()
+	defer sd.mu.Unlock()
+	if start < 0 || start > sd.n || n > sd.n-start || sd.dst == nil {
+		return false
+	}
+	for i := int64(0); i < n; i++ {
+		if !sd.told.set(start + i) {
+			return false
+		}
+		copy(sd.dst.at(start + i)[:], hashes[i*proto.HashSize:])
+	}
+	sd.cond.Broadcast()
+	return true
+}
+
+// ask notes the blocks whose hashes the receiver is asked for next (sorted;
+// nil: all) and gives them as areas for the message (Msg.Want), at most
+// sinceMost of them, also when that takes in some that are not needed: none
+// that was asked for before. nil for a receiver that tells every block.
+func (s *sender) ask(sd *sendDisk, blocks []int64) *[]Extent {
+	sd.mu.Lock()
+	defer sd.mu.Unlock()
+	if blocks == nil || !s.asks || sd.askedAll {
+		sd.askedAll = true
+		return nil
+	}
+	var set bitset
+	for _, b := range blocks {
+		set.set(b)
+	}
+	want := append([]Extent{}, without(set.areas(sd.bs, sinceMost), sd.asked)...) // never nil: that asks for all
+	sd.asked = normExtents(append(append([]Extent(nil), sd.asked...), want...), sd.n*sd.bs)
+	return &want
+}
+
+// askRest asks for the hashes of every block that was not asked for yet.
+func (s *sender) askRest(sd *sendDisk) error {
+	sd.mu.Lock()
+	all := sd.askedAll
+	want := without([]Extent{{0, sd.n * sd.bs}}, sd.asked)
+	sd.asked, sd.askedAll = nil, true
+	sd.mu.Unlock()
+	if all || len(want) == 0 {
+		return nil
+	}
+	return s.c.WriteJSON(Msg{Op: "hashes", Disk: sd.idx, Want: &want})
+}
+
+// without: the parts of a that are not in b, both sorted and merged.
+func without(a, b []Extent) (out []Extent) {
+	i := 0
+	for _, e := range a {
+		off, end := e.Offset, e.Offset+e.Length
+		for i < len(b) && b[i].Offset+b[i].Length <= off {
+			i++
+		}
+		for k := i; k < len(b) && b[k].Offset < end; k++ {
+			if b[k].Offset > off {
+				out = append(out, Extent{off, b[k].Offset - off})
+			}
+			off = b[k].Offset + b[k].Length
+		}
+		if off < end {
+			out = append(out, Extent{off, end - off})
+		}
+	}
+	return out
 }
 
 // sentHash records that block b was sent with hash h: the destination
@@ -1834,18 +2441,97 @@ func (sd *sendDisk) dstHash(b int64) (proto.Hash, error) {
 // block in arrival order).
 func (sd *sendDisk) sentHash(b int64, h proto.Hash) {
 	sd.mu.Lock()
-	sd.dst[b] = h
+	*sd.dst.at(b) = h
 	sd.mu.Unlock()
 }
 
-func (sd *sendDisk) wasProbeSent(b int64) bool {
+// countSent counts block b as sent, once in a pass.
+func (sd *sendDisk) countSent(b int64, zero bool) {
+	sd.mu.Lock()
+	first := sd.wasSent.set(b)
+	if zero {
+		sd.zeros.set(b)
+	} else {
+		sd.zeros.clear(b)
+	}
+	sd.mu.Unlock()
+	switch {
+	case !first:
+	case zero:
+		add(&sd.stats.ZeroBlocks, 1)
+	default:
+		add(&sd.stats.SentBlocks, 1)
+	}
+}
+
+func (sd *sendDisk) sentBefore(b int64) bool {
 	sd.mu.Lock()
 	defer sd.mu.Unlock()
-	return sd.probeSent[b]
+	return sd.wasSent.has(b)
+}
+
+// readPlace fills p from off, a place in block b. bad: what of it cannot be
+// read, with zeros in p; counted and said, but for a check block.
+func (s *sender) readPlace(sd *sendDisk, b int64, p []byte, off int64) (bad []int64, err error) {
+	bad, err = sd.readTurns(p, off)
+	if len(bad) > 0 {
+		// The place, or the whole source (readagain.go)?
+		t0 := time.Now()
+		bad, err = s.readAgain(sd, p, off, bad)
+		add(&sd.tRead, int64(time.Since(t0)))
+	}
+	add(&sd.readBytes, int64(len(p)))
+	if err != nil {
+		return nil, err
+	}
+	if len(bad) == 0 {
+		atomic.StoreInt64(&sd.lastGood, off+1)
+	} else if !sd.checking {
+		at := b * int64(s.bs)
+		add(&sd.stats.ReadErrors, int64(len(bad)))
+		sd.badMu.Lock()
+		sd.noteUnread(at, sd.lenOf(b))
+		note := len(sd.bad) < 5
+		if note {
+			sd.bad = append(sd.bad, bad[0])
+		}
+		sd.badMu.Unlock()
+		if note {
+			sd.span.Event(trace.Warn, fmt.Sprintf("unreadable source range in block at offset %d (first bad 4 KiB at %d); it is sent as zeros", at, bad[0]),
+				map[string]interface{}{"disk": sd.idx, "block_offset": at, "bad_offset": bad[0], "bad_pieces": len(bad)})
+		}
+	}
+	if len(sd.free) > 0 {
+		// Partly in free space: the free bytes count as zeros
+		// (FreeSpaceHinter), on this side and, once sent, on the other.
+		zeroFree(p, sd.free, off)
+	}
+	return bad, nil
+}
+
+// willRead: block reads block b from the source, as far as can be told
+// before the destination's hashes are here. Only such blocks are announced
+// to a source that fetches ahead (Prefetcher): one that nobody comes for
+// keeps its place in memory, and a few of them stop the fetching. The rare
+// others (a check of the list of unused areas; a block that was on its way
+// when the connection broke) are read when their turn comes.
+func (s *sender) willRead(sd *sendDisk, b int64, alloc []Extent, haveAlloc bool) bool {
+	off, ln := b*int64(s.bs), int64(s.bs)
+	if off+ln > sd.size {
+		ln = sd.size - off
+	}
+	if s.o.Seen != nil {
+		if _, ok := s.o.Seen.get(sd.idx, sd.size, b); ok {
+			return false
+		}
+	}
+	return !(len(sd.free) > 0 && coveredBy(sd.free, off, ln)) && !(haveAlloc && !s.o.AuditAlloc && !overlaps(alloc, off, ln))
 }
 
 // block reads, compares and, when it differs from the destination's, sends
-// block b. differs reports whether it was sent.
+// block b. differs reports whether it was sent and that says something about
+// the source's record: a block with an unreadable place differs by the zeros,
+// and one that may hold freed space differs without a write (freeUnknown).
 func (s *sender) block(sd *sendDisk, b int64, buf []byte, zw *flate.Writer, zbuf *bytes.Buffer, alloc []Extent, haveAlloc bool) (differs bool, err error) {
 	off := b * int64(s.bs)
 	ln := int64(s.bs)
@@ -1895,60 +2581,41 @@ func (s *sender) block(sd *sendDisk, b int64, buf []byte, zw *flate.Writer, zbuf
 			every = allocCheckVerify
 		}
 		if n := atomic.AddInt64(&sd.stats.Unallocated, 1); n <= allocCheckFirst || n%every == 0 {
-			t0 := time.Now()
-			bad, _, rerr := readFull(sd.src, p, off, sd.strict)
-			add(&sd.tRead, int64(time.Since(t0)))
+			bad, rerr := sd.readTurns(p, off)
 			add(&sd.readBytes, int64(len(p)))
 			if rerr != nil {
 				return false, rerr
 			}
 			add(&sd.allocChecked, 1)
-			if bad == 0 && !IsZero(p) {
+			if len(bad) == 0 && !IsZero(p) {
 				return false, &AllocWrongError{Disk: sd.idx, Offset: off}
 			}
-			wasRead = bad == 0
+			wasRead = len(bad) == 0
 		}
 	} else {
-		t0 := time.Now()
-		bad, first, rerr := readFull(sd.src, p, off, sd.strict)
-		add(&sd.tRead, int64(time.Since(t0)))
-		add(&sd.readBytes, int64(len(p)))
+		bad, rerr := s.readPlace(sd, b, p, off)
 		if rerr != nil {
 			return false, rerr
 		}
-		if bad == 0 {
-			atomic.StoreInt64(&sd.lastGood, off+1)
-		}
-		if bad > 0 {
-			// Zeros stand in for a place the disk cannot give back, never
-			// for a disk that is gone: a snapshot, shadow copy or
-			// checkpoint removed under the pass (the process was told to
-			// stop), a device pulled. Then every read fails, and a pass
-			// that went on would overwrite the new VM's disk with zeros
-			// (seen on the lab, 2026-12-07: 2.2 GiB in 15 seconds).
-			if sd.sourceGone(off) {
-				return false, &SourceGoneError{Disk: sd.idx, Offset: off}
-			}
-			clean = false
-			add(&sd.stats.ReadErrors, bad)
+		if clean = len(bad) == 0; !clean && sd.checking {
+			// It tests nothing, and nothing is missing: by the record it was
+			// not written since the last copy, which could read it. The new VM
+			// keeps what that one brought, and gets no zeros over it.
+			add(&sd.scan, ln)
 			sd.badMu.Lock()
-			note := len(sd.bad) < 5
-			if note {
-				sd.bad = append(sd.bad, first)
-			}
+			sd.badChecks++
+			note := sd.badChecks <= 5
 			sd.badMu.Unlock()
 			if note {
-				sd.span.Event(trace.Warn, fmt.Sprintf("unreadable source range in block at offset %d (first bad 4 KiB at %d); it is sent as zeros", off, first),
-					map[string]interface{}{"disk": sd.idx, "block_offset": off, "bad_offset": first, "bad_pieces": bad})
+				sd.span.Event(trace.Info, fmt.Sprintf("the check block at offset %d can no longer be read (first bad 4 KiB at %d): the new VM keeps what an earlier copy brought there", off, bad[0]),
+					map[string]interface{}{"disk": sd.idx, "block_offset": off, "bad_offset": bad[0], "bad_pieces": len(bad)})
 			}
+			return false, nil
 		}
-		if len(sd.free) > 0 {
-			// A block partly in free space: the free bytes count as zeros
-			// (FreeSpaceHinter), on this side and, once sent, on the other.
-			zeroFree(p, sd.free, off)
+		if zero = IsZero(p); !zero {
+			sd.pace.Holds(off)
 		}
-		zero = IsZero(p)
-		if unused && bad == 0 && !zero {
+		if unused && len(bad) == 0 && !zero {
 			// AuditAlloc: read and copied like any block, and counted.
 			if n := atomic.AddInt64(&sd.stats.AllocWrong, 1); n <= 5 {
 				sd.span.Event(trace.Warn, fmt.Sprintf("the source platform's list calls the area at offset %d unused, and it holds data (it is copied)", off),
@@ -1978,8 +2645,11 @@ func (s *sender) block(sd *sendDisk, b int64, buf []byte, zw *flate.Writer, zbuf
 	}
 	add(&sd.scan, ln)
 	if dh == h {
-		if !sd.wasProbeSent(b) {
+		if !sd.sentBefore(b) {
 			add(&sd.stats.Unchanged, 1)
+			if s.o.Seen.hadParts(sd.idx, b) {
+				add(&sd.stats.Resumed, 1)
+			}
 		}
 		return false, nil
 	}
@@ -1988,10 +2658,24 @@ func (s *sender) block(sd *sendDisk, b int64, buf []byte, zw *flate.Writer, zbuf
 	// with it, and sends again only when the source changed meanwhile).
 	sd.sentHash(b, h)
 	hdr := proto.DataHeader{Disk: uint16(sd.idx), Offset: uint64(off), RawLen: uint32(ln), Hash: h}
+	clean = clean && !sd.freeUnknown(p, zero, off)
+	if clean && sd.haveNamed && !hasBlock(sd.named, b) && !hasBlock(sd.unreadWas, b) && !overlaps(sd.earlier, off, ln) && !sd.touchesFree(b, int64(s.bs)) && !sd.touchesLive(b, int64(s.bs)) {
+		// Evidence against the record, should this copy not end: kept on
+		// both sides (since.go).
+		s.o.Seen.noteOutside(sd.idx, off)
+		if s.marks {
+			hdr.Flags = proto.FlagOutside
+		}
+	}
+	sd.countSent(b, zero)
+	return clean, s.put(sd, &hdr, p, zero, zw, zbuf)
+}
+
+// put sends one frame, compressed where that pays.
+func (s *sender) put(sd *sendDisk, hdr *proto.DataHeader, p []byte, zero bool, zw *flate.Writer, zbuf *bytes.Buffer) error {
 	if zero {
-		hdr.Flags = proto.FlagZero
-		add(&sd.stats.ZeroBlocks, 1)
-		return true, s.c.WriteData(&hdr, nil)
+		hdr.Flags |= proto.FlagZero
+		return s.c.WriteData(hdr, nil)
 	}
 	payload := p
 	t3 := time.Now()
@@ -2000,7 +2684,7 @@ func (s *sender) block(sd *sendDisk, b int64, buf []byte, zw *flate.Writer, zbuf
 		zw.Reset(zbuf)
 		if _, err := zw.Write(p); err == nil && zw.Close() == nil && zbuf.Len() < len(p)-len(p)/16 {
 			payload = zbuf.Bytes()
-			hdr.Flags = proto.FlagDeflate
+			hdr.Flags |= proto.FlagDeflate
 		}
 	}
 	t4 := time.Now()
@@ -2008,12 +2692,11 @@ func (s *sender) block(sd *sendDisk, b int64, buf []byte, zw *flate.Writer, zbuf
 	if s.limit != nil {
 		s.limit.wait(int64(len(payload)))
 	}
-	add(&sd.stats.SentBlocks, 1)
-	add(&sd.stats.SentBytes, ln)
+	add(&sd.stats.SentBytes, int64(len(p)))
 	add(&sd.stats.WireBytes, int64(len(payload)))
-	err = s.c.WriteData(&hdr, payload)
+	err := s.c.WriteData(hdr, payload)
 	add(&sd.tSend, int64(time.Since(t4)))
-	return true, err
+	return err
 }
 
 // SourceReadError: a source that is read over a network (StrictReader)
@@ -2029,95 +2712,6 @@ func (e *SourceReadError) Error() string {
 	return fmt.Sprintf("reading the source at offset %d failed: %v (nothing was replaced by zeros; run the pass again, what was delivered is kept)", e.Offset, e.Err)
 }
 func (e *SourceReadError) Unwrap() error { return e.Err }
-
-// SourceGoneError: the source disk stopped answering in the middle of a
-// pass: not one bad place, the disk itself (a place read moments ago can no
-// longer be read either). Nothing of it is sent as zeros.
-type SourceGoneError struct {
-	Disk   int
-	Offset int64
-}
-
-const sourceGoneText = "the source disk stopped answering during the copy"
-
-func (e *SourceGoneError) Error() string {
-	return fmt.Sprintf("%s (disk %d, at offset %d: places that were read moments before can no longer be read). A snapshot, shadow copy or checkpoint that was removed while the copy ran, or a device that is gone. Nothing was replaced by zeros; run the copy again, what was delivered is kept", sourceGoneText, e.Disk, e.Offset)
-}
-
-// IsSourceGone reports whether err is (or carries the text of) a
-// SourceGoneError.
-func IsSourceGone(err error) bool {
-	return err != nil && strings.Contains(err.Error(), sourceGoneText)
-}
-
-// sourceGone: after a read at off failed, does the disk still answer? It
-// asks for 4 KiB at the block last read in full, and at the start, the
-// middle and the last block of the disk: one answer and the disk is there
-// (off is a bad place, zeros stand in for it). None: the disk is gone.
-func (sd *sendDisk) sourceGone(off int64) bool {
-	const piece = 4096
-	spots := make([]int64, 0, 4)
-	if g := atomic.LoadInt64(&sd.lastGood); g > 0 {
-		spots = append(spots, g-1)
-	}
-	for _, o := range []int64{0, sd.size / 2 / piece * piece, (sd.size - 1) / piece * piece} {
-		if o >= 0 && o < sd.size {
-			spots = append(spots, o)
-		}
-	}
-	buf := make([]byte, piece)
-	for _, o := range spots {
-		want := int64(piece)
-		if sd.size-o < want {
-			want = sd.size - o
-		}
-		if n, _ := sd.src.ReadAt(buf[:want], o); int64(n) == want {
-			return false
-		}
-	}
-	return len(spots) > 0
-}
-
-// readFull fills p from the disk. A failing range is retried in small pieces
-// so that one bad sector costs 4 KiB of zeros, not the whole block. It
-// returns the number of unreadable pieces. With strict (a source read over
-// a network, StrictReader) nothing is replaced by zeros: the error comes
-// back and the pass stops.
-func readFull(d SourceDisk, p []byte, off int64, strict bool) (bad, first int64, err error) {
-	n, err := d.ReadAt(p, off)
-	if n == len(p) {
-		return 0, 0, nil
-	}
-	if err == nil || err == io.EOF {
-		// Short read without an error: the rest is past the end.
-		for i := n; i < len(p); i++ {
-			p[i] = 0
-		}
-		return 0, 0, nil
-	}
-	if strict {
-		return 0, 0, &SourceReadError{Offset: off, Err: err}
-	}
-	const piece = 4096
-	for o := 0; o < len(p); o += piece {
-		e := o + piece
-		if e > len(p) {
-			e = len(p)
-		}
-		if m, err := d.ReadAt(p[o:e], off+int64(o)); m != e-o {
-			for i := o + m; i < e; i++ {
-				p[i] = 0
-			}
-			if err != nil && err != io.EOF {
-				if bad == 0 {
-					first = off + int64(o)
-				}
-				bad++
-			}
-		}
-	}
-	return bad, first, nil
-}
 
 // readLeft: the bytes of disk sd a whole-disk pass still reads from offset
 // from on: what holds data, and the share of the rest that is read to check
@@ -2153,27 +2747,82 @@ func (s *sender) readLeft(sd *sendDisk, from int64) (int64, bool) {
 	return data + rest/every, true
 }
 
+// planReads: what each disk after the first will be read of, for the time
+// left. A disk that is compared in full is asked now which of its areas hold
+// data, and not only at its own turn: with the full size of the disks to come
+// the time left of a machine with several thin disks was up to six times too
+// long. The sources keep that answer, so nothing is asked twice; what is
+// passed over is still decided when the disk's turn comes.
+func (s *sender) planReads(disks []SourceDisk, plans []int64, deltas []*[]Extent) {
+	s.reads = append([]int64(nil), plans...)
+	for i, d := range disks {
+		if i == 0 || deltas[i] != nil || s.unchanged.Load() || s.o.AuditAlloc {
+			continue
+		}
+		var ext []Extent
+		ok := false
+		if h, is := d.(AllocHinter); is {
+			ext, ok = h.Allocated()
+		}
+		if h, is := d.(FullAllocHinter); is && !ok {
+			ext, ok = h.AllocatedForFull()
+		}
+		if ok {
+			ext = append([]Extent(nil), ext...)
+			sort.Slice(ext, func(a, b int) bool { return ext[a].Offset < ext[b].Offset })
+			s.reads[i], _ = s.readLeft(&sendDisk{size: d.Info().Size, skip: ext, haveSkip: true}, 0)
+		}
+	}
+}
+
+// readsAfter: what the disks after disk i will be read of.
+func (s *sender) readsAfter(i int) int64 {
+	var n int64
+	for i++; i < len(s.reads); i++ {
+		n += s.reads[i]
+	}
+	return n
+}
+
+// leftOf: what the pass still has to read, of the disks of group and of those
+// after them (Progress.ReadLeft); 0: as much as it has to compare. done: the
+// bytes that were compared of the disks before them.
+func (s *sender) leftOf(group []*sendDisk, done int64) (left int64) {
+	less, plans := false, int64(0)
+	for _, sd := range group {
+		sc, plan := get(&sd.scan), get(&sd.plan)
+		rl, ok := s.readLeft(sd, sc)
+		if !ok {
+			rl = plan - sc // read as planned
+		}
+		less = less || ok
+		left, plans = left+rl, plans+plan
+	}
+	later := s.readsAfter(group[len(group)-1].idx)
+	if !less && (later == 0 || later >= get(&s.planTotal)-done-plans) {
+		return 0
+	}
+	return left + later
+}
+
 func overlaps(ext []Extent, off, ln int64) bool {
 	i := sort.Search(len(ext), func(i int) bool { return ext[i].Offset+ext[i].Length > off })
 	return i < len(ext) && ext[i].Offset < off+ln
 }
 
-// estimatePlan: the bytes a disk of size will be compared over in this
-// pass, before it starts (delta: what may have changed, nil: everything).
-func (s *sender) estimatePlan(size int64, delta *[]Extent) int64 {
-	if delta == nil && s.unchanged {
-		delta = &[]Extent{} // nothing can differ: only the check blocks
+// estimatePlan: the bytes sd will be compared over in this pass, before it
+// starts.
+func (s *sender) estimatePlan(sd *sendDisk) int64 {
+	if !s.byRecord(sd) {
+		return sd.size
 	}
-	if delta == nil || s.distrust || s.o.Audit {
-		return size
+	written := blocksOf(sd.delta, sd.bs, sd.n)
+	_, parts := s.split(sd, written, nil, false)
+	n, _ := sd.readFor(written, parts)
+	if n += s.blocksBytes(sd, int64(len(checkBlocks(sd.n))+s.o.Sample)); n > sd.size {
+		return sd.size
 	}
-	bs := int64(s.bs)
-	n := (size + bs - 1) / bs
-	b := int64(len(blocksOf(*delta, bs, n))+len(checkBlocks(n))) + int64(s.o.Sample)
-	if b*bs > size {
-		return size
-	}
-	return b * bs
+	return n
 }
 
 // blocksBytes: the bytes of k blocks of sd, at most its size.
@@ -2190,39 +2839,35 @@ func (s *sender) setPlan(sd *sendDisk, plan int64) {
 	atomic.AddInt64(&s.planTotal, plan-old)
 }
 
-func (s *sender) progress(sd *sendDisk, disks int, done int64) (stop func()) {
+// progress reports on the disks of group, of so many in this pass, after done
+// bytes of others were compared.
+func (s *sender) progress(group []*sendDisk, disks int, done int64) (stop func()) {
 	if s.o.Progress == nil && s.o.Trace == nil {
 		return func() {}
 	}
 	quit := make(chan struct{})
 	finished := make(chan struct{})
 	report := func() {
-		effort := s.tune(sd)
+		all := together(group)
+		s.tuneLink(all)
+		effort := s.tune(all)
 		if !s.o.Compress {
 			effort = 0
 		}
-		sc := get(&sd.scan)
-		sd.span.Progress(fmt.Sprintf("disk %d: %s of %s compared, %s sent", sd.idx, human(sc), human(get(&sd.plan)), human(get(&sd.stats.SentBytes))),
-			map[string]interface{}{"disk": sd.idx, "done": sc, "total": get(&sd.plan), "disk_size": sd.size, "sent_bytes": get(&sd.stats.SentBytes),
-				"wire_bytes": get(&sd.stats.WireBytes), "read_errors": get(&sd.stats.ReadErrors),
-				// Where the workers' time went (ms, added up over the workers).
-				"read_ms": get(&sd.tRead) / 1e6, "wait_dest_ms": get(&sd.tWait) / 1e6, "pack_ms": get(&sd.tPack) / 1e6, "send_ms": get(&sd.tSend) / 1e6}, false)
+		sd := group[len(group)-1] // the first that runs is the one named
+		for i := len(group) - 1; i >= 0; i-- {
+			if group[i].say() {
+				sd = group[i]
+			}
+		}
 		if s.o.Progress == nil {
 			return
 		}
-		var left int64
-		if rl, ok := s.readLeft(sd, sc); ok {
-			// The disks after this one: all of them, as far as is known.
-			if later := get(&s.planTotal) - done - get(&sd.plan); later > 0 {
-				rl += later
-			}
-			left = rl
-		}
-		s.o.Progress(Progress{Disk: sd.idx, Disks: disks, DiskSize: sd.size, Scanned: sc, ReadLeft: left,
-			SentBytes: s.sentDone + get(&sd.stats.SentBytes), WireBytes: s.wireDone + get(&sd.stats.WireBytes),
-			TotalSize: get(&s.planTotal), TotalDone: done + sc, Phase: "syncing", ReadErrors: get(&sd.stats.ReadErrors),
-			ReadMS: get(&sd.tRead) / 1e6, WaitMS: get(&sd.tWait) / 1e6, PackMS: get(&sd.tPack) / 1e6, SendMS: get(&sd.tSend) / 1e6,
-			ReadBytes: get(&sd.readBytes),
+		s.o.Progress(Progress{Disk: sd.idx, Disks: disks, DiskSize: sd.size, Scanned: get(&sd.scan), ReadLeft: s.leftOf(group, done),
+			SentBytes: s.sentDone + all.stats.SentBytes, WireBytes: s.wireDone + all.stats.WireBytes,
+			TotalSize: get(&s.planTotal), TotalDone: done + all.scan, Phase: "syncing", ReadErrors: all.stats.ReadErrors,
+			ReadMS: all.tRead / 1e6, TurnMS: all.tTurn / 1e6, WaitMS: all.tWait / 1e6, PackMS: all.tPack / 1e6, SendMS: all.tSend / 1e6,
+			ReadBytes: all.readBytes,
 			Mode:      s.o.Mode, Secure: s.c.Security(), Effort: effort})
 	}
 	go func() {
@@ -2292,12 +2937,14 @@ func compareAllWhy(o SendOptions, seal string, bs, disks int) string {
 		return "no earlier good copy onto this new VM is on record (the first copy, or the record of the last good one was not given to this one)"
 	case o.Rehash:
 		return "the new VM's disks are read again instead of trusting what the last copy left (a verify was asked for, or something else may have touched them)"
-	case l.Seal == "" || seal != l.Seal:
+	case l.seal(disks) == "" || seal != l.seal(disks):
 		return "the new VM's disks are not sealed as the last good copy left them (a copy since then wrote to them, or they were changed): what the source recorded as written since then would not be enough"
 	case l.BlockSize != bs:
 		return fmt.Sprintf("the last copy used blocks of %s, this one %s", human(int64(l.BlockSize)), human(int64(bs)))
 	case len(l.Tokens) != disks || len(l.Sizes) != disks:
 		return fmt.Sprintf("the last copy read %d disk(s), this one reads %d", len(l.Sizes), disks)
+	case !l.leftOutStands(o.Free):
+		return "the last copy did not read what was free on the disks of this machine, which was off, and by now something else is free on them, or it cannot be told (the machine runs)"
 	}
 	return ""
 }

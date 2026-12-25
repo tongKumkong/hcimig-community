@@ -12,6 +12,7 @@ const (
 	kindNone       kind = iota
 	kindBioQueue        // block_bio_queue: a bio is handed to a disk
 	kindRqComplete      // block_rq_complete: (part of) a request is done
+	kindRemap           // block_bio_remap: a device hands a bio on to the disk below it
 )
 
 // event is what a line of trace_pipe says about one piece of I/O.
@@ -33,6 +34,7 @@ var eventNames = []struct {
 }{
 	{"block_bio_queue:", kindBioQueue},
 	{"block_rq_complete:", kindRqComplete},
+	{"block_bio_remap:", kindRemap},
 }
 
 // parseEvent reads one line of trace_pipe. known is true when the line names
@@ -47,7 +49,8 @@ var eventNames = []struct {
 // spaces and hexadecimal bytes ("(2a 00 00 ...)" for SCSI pass-through on
 // 3.10), and after the sector count an I/O priority ("none,0,0" in current
 // mainline, not yet in 6.8), an error number "[0]" or a task name
-// "[kworker/0:1H]". So the line is
+// "[kworker/0:1H]". What was handed on names the disk it goes to first and then
+// where it came from: "254,0 WS 416 + 8 <- (9,0) 800". So the line is
 // split into words and the first "<number> + <number>" after the rwbs is
 // taken; no other field of these events is a lone "+".
 func parseEvent(line string) (ev event, known, ok bool) {
@@ -91,6 +94,61 @@ func parseEvent(line string) (ev event, known, ok bool) {
 		return ev, true, true
 	}
 	return ev, true, false
+}
+
+// noPlace is what the kernel prints as the place of a request that has none.
+const noPlace = 1<<64 - 1
+
+// ownCommand: is this finished request a SCSI or NVMe command that a program sent
+// to the disk by itself (SG_IO: sg3_utils, smartctl, a virtual machine that was
+// given the disk), and can it have written there? Such a request has no place, it
+// was never seen to begin, and the kernel's write counters leave it out. Until
+// 4.10 the trace shows the command. Since then it shows only how much was moved,
+// and a read looks like a write: what looks after disks reads a few KiB this way
+// all the time, so only what moved 64 KiB at once is taken for data.
+func ownCommand(line string, ev event) (own, wrote bool) {
+	if ev.kind != kindRqComplete || ev.sector != noPlace && ev.sectors != 0 {
+		return false, false
+	}
+	var cmd []byte
+	shown := strings.Fields(line[strings.Index(line, "block_rq_complete:"):])[3:]
+	for i := 0; i < len(shown) && strings.HasPrefix(shown[0], "("); i++ {
+		b, err := strconv.ParseUint(strings.Trim(shown[i], "()"), 16, 8)
+		if err != nil {
+			break // "()", or "..)" for zeros up to its end
+		}
+		if cmd = append(cmd, byte(b)); strings.HasSuffix(shown[i], ")") {
+			break
+		}
+	}
+	if len(cmd) > 0 {
+		return true, strings.Contains(ev.rwbs, "W") && !writesNothing(cmd)
+	}
+	return ev.sectors > 0, ev.sectors >= 128
+}
+
+// writesNothing: a SCSI command with data for the disk that leaves its blocks as
+// they are: mode and log select, send diagnostic, write buffer, reservations,
+// target port groups, security protocol; and the ATA commands in one that write a
+// log (smartctl -x does) or the firmware.
+func writesNothing(cmd []byte) bool {
+	ata := 0
+	switch cmd[0] {
+	case 0x15, 0x55, 0x4c, 0x1d, 0x3b, 0x5f, 0x16, 0x56, 0xa4, 0xb5:
+		return true
+	case 0x85:
+		ata = 14
+	case 0xa1:
+		ata = 9
+	}
+	if ata == 0 || len(cmd) <= ata {
+		return false
+	}
+	switch cmd[ata] {
+	case 0xb0, 0x3f, 0x57, 0x92, 0x93:
+		return true
+	}
+	return false
 }
 
 // validRWBS: the kernel's rwbs string is a few capital letters

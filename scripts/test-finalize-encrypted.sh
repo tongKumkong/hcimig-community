@@ -75,6 +75,21 @@ note_encrypted /dev/vda3 BitLocker-suspended; report_encrypted
 note_encrypted /dev/vdb2 BitLocker; report_encrypted
 grep -q '/dev/vdb2 is a BitLocker volume (not the Windows system volume)' "$OUT" && ! grep -q 'stays on IDE' "$OUT" && ok "an encrypted data volume next to an adapted Windows is only named" || { fail "data volume message"; cat "$OUT"; }
 
+# LUKS with its key in the old machine's TPM: the new VM asks for a key nobody
+# typed before. The header names what opens the volume, from byte 4096 on.
+command -v jq >/dev/null 2>&1 || { apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq jq >/dev/null 2>&1; }
+command -v jq >/dev/null 2>&1 || fail "the test container could not install jq (network, or no space left)"
+luks2() { vol "$1"; put "$1" 0 'LUKS\272\276\000\002\000\000\000\000\000\000\100\000'; printf '{"keyslots":{},"tokens":{%s}}' "$2" | dd of="$1" bs=4096 seek=1 conv=notrunc status=none; }
+clevis() { printf '"0":{"type":"clevis","jwe":{"protected":"%s"}}' "$(printf '{"alg":"dir","clevis":{"pin":"%s","x":"??>"},"enc":"A256GCM"}' "$1" | base64 -w0 | tr '+/' '-_' | tr -d =)"; }
+luks2 "$T/l.sd" '"0":{"type":"systemd-recovery"},"1":{"type":"systemd-tpm2"}'; luks2 "$T/l.ub" '"0":{"type":"ubuntu-fde"}'; luks2 "$T/l.cl" "$(clevis tpm2)"
+luks2 "$T/l.tang" "$(clevis tang)"; luks2 "$T/l.pw" ""
+r=; for f in sd ub cl tang pw; do luks_tpm "$T/l.$f" && r="$r $f"; done; luks_tpm "$T/luks" && r="$r nosize"
+[ "$r" = " sd ub cl" ] && ok "a key in the TPM is seen (systemd, Ubuntu, clevis); a passphrase or a Tang server is none" || fail "keys in the TPM:$r"
+: > "$OUT"; WARNINGS=0; ENC_BITLOCKER=""; ENC_LUKS=" $T/l.sd"; WINDOWS_DONE=0; LINUX_DONE=0; report_encrypted
+grep -q "asks on its console for the volume's recovery key" "$OUT" && ! grep -q 'as before' "$OUT" && [ "$WARNINGS" = 1 ] && ok "root under it: the recovery key is asked for" || { fail "LUKS with a TPM, root"; cat "$OUT"; }
+: > "$OUT"; LINUX_DONE=1; report_encrypted
+grep -q "not the system's root.*asks on its console for the volume's recovery key" "$OUT" && ok "a data volume under it: the same" || { fail "LUKS with a TPM, data"; cat "$OUT"; }
+
 # LUKS: root inside it, and a data volume next to an adapted system.
 : > "$OUT"; WARNINGS=0; ENC_BITLOCKER=""; ENC_LUKS=""; WINDOWS_DONE=0; LINUX_DONE=0
 note_encrypted /dev/vda3 LUKS; report_encrypted

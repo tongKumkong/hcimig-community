@@ -80,8 +80,12 @@
     }
     function causeText(k, texts) {
       if (!k) return t('fl.noCause');
+      if (k === 'receiver-offline:manual') return t('cause.silentRcv'); // a VM that a person made: that destination has no name of its own
       var w = WORDS[k] && worded(WORDS[k]);
       if (w) return w;
+      var wait = { 'retrying:source.space': 'cw.wait.space', 'retrying:source.held': 'cw.wait.held', 'retrying:source.gone': 'cw.wait.gone', 'retrying:source.silent': 'cw.wait.silent', 'retrying:source.moment': 'cw.wait.moment', 'retrying:source.moved': 'cw.wait.moved', 'retrying:source.away': 'cw.wait.away' }[k];
+      if (wait) return t(wait); // it waits, and nothing failed
+      if (k === 'failed:pass.done' || k === 'retrying:pass.done') return t('cw.' + k.replace(':pass.done', '.copy'));
       var i = k.indexOf(':'), kind = i < 0 ? k : k.slice(0, i), v = i < 0 ? '' : k.slice(i + 1);
       // The console's own sentence when it has one (in the chosen language,
       // a step by its name); the manager's English text otherwise.
@@ -89,6 +93,23 @@
       // A step key (pass.done) reads as the step's name, as on the machine page.
       var step = (kind === 'failed' || kind === 'retrying') && HC.hasText('stepname.' + v) ? t('stepname.' + v) : v;
       return t('fl.cause.' + kind, { v: step }) || k;
+    }
+    // waitsAs: a machine in the state "failed" whose cutover, or first copy,
+    // waits for a person, or that a person took back (as app.js waitsAs).
+    function waitsAs(r) {
+      if (r.status !== 'failed') return '';
+      return r.cause === 'went-back' ? 'wentBack' : { 'failed:address.look': 'waits', 'failed:finalize.starts': 'waits', 'failed:hook.before-start': 'waits', 'failed:power.source-off': 'waits',
+        'failed:source.services-stay': 'cutWaits', 'failed:source.clock': 'clock' }[r.cause] || '';
+    }
+    // badgeSays: the badge says the cause already, and the new VM's place has its own column.
+    function badgeSays(r) {
+      return !r.why && (/^src-offline/.test(r.status) && r.cause === 'source-offline:local' || r.status === 'rcv-offline' && /^receiver-offline:/.test(r.cause));
+    }
+    // whyText: what stopped a machine, in one line. The manager's reason is English: where the
+    // console has no text for it, another language says the cause first.
+    function whyText(r, F) {
+      var why = r.why ? C.managerText(r.why) : '', cause = causeText(r.cause, F.texts);
+      return !why ? cause : HC.lang() === 'en' || why !== C.plainText(r.why) ? why : cause + ': ' + why;
     }
     function valueText(dim, v, F) {
       if (dim === 'cause') return causeText(v, F && F.texts);
@@ -101,6 +122,8 @@
 
     // --------------------------------------------------------- the table
     // F: everything the page knows; kept across redraws of the same query.
+    // Another query of the same table takes over what is on the screen: it
+    // stays there until the answer is.
     function state(r, opt) {
       var o = fromRoute(r.q || {});
       if (opt && opt.fixed) Object.assign(o, opt.fixed);
@@ -108,29 +131,61 @@
       if (opt && opt.base) { o._base = opt.base; o._fixed = opt.fixed || {}; }
       var F = A.fleet;
       if (!F || F.key !== key) {
-        var sel = F && F.sel && F.selKeep ? F.sel : { ids: {}, names: {}, all: false };
-        F = A.fleet = { key: key, o: o, pages: {}, loading: {}, total: null, all: null, facets: null, texts: {}, sel: sel, scroll: 0, open: '', at: 0 };
+        var was = F && F.view && F.o._base === o._base && doc.body.contains(F.view.root) ? F : null;
+        F = A.fleet = { key: key, o: o, opt: opt, pages: {}, loading: {}, total: null, all: null, facets: was && was.facets, texts: was ? was.texts : {}, sel: { ids: {}, names: {}, all: false }, scroll: 0, open: '', at: 0, view: was && was.view };
       }
       return F;
     }
     function fetchPage(F, n, facets) {
       if (F.loading[n]) return F.loading[n];
-      var url = apiQuery(F.o, { page: n, page_size: PAGE, facets: facets ? '1' : '0' });
+      var url = apiQuery(F.o, { page: n, page_size: PAGE, facets: facets ? '1' : '0', slim: '1' });
       F.loading[n] = K.api(url).then(function (r) {
         delete F.loading[n];
         if (A.fleet !== F) return;
         F.pages[n] = r.machines; F.at = Date.now();
-        var was = F.total;
+        var first = F.total == null;
         F.total = r.total; F.all = r.all;
         keepWords(r.cause_words);
         if (r.facets) { F.facets = r.facets; Object.assign(F.texts, r.cause_text || {}); }
-        if (F.view) { if (was !== F.total || facets) drawFrame(F); else drawRows(F, true); }
+        if (F.view) answered(F, first);
       }, function (e) {
         delete F.loading[n];
         if (e && e.status === 400 && !F.o.sort && !noActivity && /sort by one of/.test(e.message || '')) { noActivity = true; return fetchPage(F, n, facets); }
-        if (A.fleet === F) { F.err = e; if (F.view) drawFrame(F); }
+        if (A.fleet === F) { F.err = e; if (F.view) { if (F.total == null) clear(F.view.tbody); answered(F, F.total == null); } }
       });
       return F.loading[n];
+    }
+    // answered: an answer is drawn, which touches only what it changed. While
+    // a button is down, a menu is open or text is marked it waits (flush), or
+    // the press would be lost and the text gone; rows that are still missing
+    // are filled in all the same.
+    function answered(F, first) {
+      var v = F.view;
+      if (first) {
+        if (v.asking) root.clearTimeout(v.asking);
+        v.asking = null; v.root.classList.remove('is-asking');
+        F.scroll = v.wrap.scrollTop = 0;
+      } else if (!v.gaps && K.inHand()) { F.due = true; return; }
+      F.due = false;
+      drawFrame(F);
+    }
+    function flush() { var F = A.fleet; if (F && F.due && F.view && !K.inHand()) { F.due = false; drawFrame(F); } }
+    // tick: time went on, which the rows say ("5 min ago").
+    function tick() { if (A.fleet && A.fleet.total != null) { A.fleet.due = true; flush(); } }
+    // ask: another query of the table that is on the screen (a search, a
+    // chip, a filter, an order). The page around it and the search field with
+    // what is being typed stay as they are; the rows and counts of the query
+    // before stay until the answer is there, pale when that takes a moment.
+    function ask(o) {
+      var F = A.fleet;
+      if (!F || !F.view || !doc.body.contains(F.view.root)) { K.replaceHash(toHash(o)); K.render(); return; }
+      takeUp(state(K.sameScreen(toHash(o)), F.opt));
+    }
+    // turn: ask with these parts of the query changed (undefined: dropped).
+    function turn(patch) {
+      var o = Object.assign({}, A.fleet.o, patch);
+      Object.keys(patch).forEach(function (k) { if (patch[k] === undefined) delete o[k]; });
+      ask(o);
     }
     // refresh: a new state on the manager; the rows in view and the counts.
     function refresh() {
@@ -146,27 +201,54 @@
     function winTop(F) { return Math.max(0, Math.floor(F.scroll / ROW_H) - OVERSCAN); }
     function winEnd(F) { var h = (F.view && F.view.wrap.clientHeight) || root.innerHeight || 900; return Math.min(F.total || 0, Math.floor(F.scroll / ROW_H) + Math.ceil(h / ROW_H) + OVERSCAN); }
 
+    // machinesTable: the table for the page of route r. The page around it is
+    // drawn anew now and then; the table itself stays the same nodes, with the
+    // search field, the scroll position, an open menu and the choice in it.
     function machinesTable(r, opt) {
       var F = state(r, opt), o = F.o;
-      var v = F.view = { root: el('div', { class: 'table-view fl-view', 'data-fleet': '1' }) };
-      // Search: answered after a short pause, by the manager.
-      var form = { q: o.q }, timer = null;
-      var go = function (patch) { var n = Object.assign({}, o, patch); K.replaceHash(toHash(n)); K.render(); };
-      var search = U.input(form, 'q', { type: 'search', placeholder: t('fl.searchPh'), key: 'fl-q', onInput: function () {
-        if (timer) root.clearTimeout(timer);
-        timer = root.setTimeout(function () { timer = null; go({ q: form.q.trim() }); }, 250);
-      }, onEnter: function () { if (timer) root.clearTimeout(timer); go({ q: form.q.trim() }); } });
-      search.setAttribute('aria-label', t('table.search'));
-      var sortF = { s: o.sort };
-      var sort = U.select(sortF, 's', [['', t(K.canAct() ? 'fl.sort.activity' : 'fl.sort.look')], ['name', t('fl.sort.name')], ['status', t('fl.sort.status')], ['-percent', t('fl.sort.percent')], ['-size', t('fl.sort.size')], ['-created', t('fl.sort.created')], ['-last_pass', t('fl.sort.lastPass')], ['site', t('fl.dim.site')], ['cluster', t('fl.dim.cluster')], ['destination', t('fl.dim.destination')]],
-        { key: 'fl-sort', onChange: function (x) { go({ sort: x }); } });
-      // Grouping by SCP pool or tenant only where an SCP is connected.
+      // Grouping by SCP pool or tenant only where an SCP is connected, by
+      // mapping rule only where rules placed machines.
       var hasScp = ((A.S && A.S.connections) || []).some(function (c) { return c.kind === 'scp'; });
-      // Grouping by mapping rule only where rules placed machines.
       var byRule = ((F.facets || {}).rule || []).some(function (x) { return x.value; });
-      var byF = { b: o.by };
-      var by = U.select(byF, 'b', [['', t('fl.by.none')]].concat(['site', 'cluster', 'host', 'destination', 'pool', 'tenant', 'wave', 'rule', 'cause'].filter(function (d) { return !(o._fixed && d in o._fixed) && ((d !== 'pool' && d !== 'tenant') || hasScp || o.by === d) && (d !== 'rule' || byRule || o.by === d); }).map(function (d) { return [d, t('fl.dim.' + d)]; })),
-        { key: 'fl-by', onChange: function (x) { go({ by: x }); } });
+      var bys = ['site', 'cluster', 'host', 'destination', 'pool', 'tenant', 'wave', 'rule', 'cause'].filter(function (d) { return !(o._fixed && d in o._fixed) && ((d !== 'pool' && d !== 'tenant') || hasScp || o.by === d) && (d !== 'rule' || byRule || o.by === d); });
+      var look = [HC.lang(), K.canAct(), bys].join();
+      if (!F.view || F.view.look !== look) { F.view = makeView(o, bys); F.view.look = look; }
+      // Back on this page: what changed in the meantime is read.
+      else if (!doc.body.contains(F.view.root)) root.setTimeout(refreshSoon, 0);
+      takeUp(F);
+      return F.view.root;
+    }
+    // takeUp: the table shows F: what is known now, the rest when it is read.
+    function takeUp(F) {
+      var v = F.view, o = F.o;
+      if (v.form.q.trim() !== o.q) { v.form.q = o.q; v.search.value = o.q; }
+      if (v.sort.value !== o.sort) v.sort.value = o.sort;
+      if (v.by.value !== o.by) v.by.value = o.by;
+      if (!F.result) clear(v.result);
+      drawFrame(F);
+      if (F.total == null || !F.pages[1]) fetchPage(F, 1, true);
+      if (F.total == null && !v.asking) v.asking = root.setTimeout(function () { v.root.classList.add('is-asking'); }, 300);
+      // Put into another page, the table forgets where it was scrolled to.
+      var at = F.scroll;
+      if (at) Promise.resolve().then(function () { if (A.fleet === F && F.view === v) { v.wrap.scrollTop = F.scroll = at; drawRows(F); } });
+    }
+    function makeView(o, bys) {
+      // sigs: what each part shows, as text: a part that would be the same is
+      // not touched (swap).
+      var v = { root: el('div', { class: 'table-view fl-view', 'data-fleet': '1' }), sigs: {} };
+      // Search: answered after a short pause, by the manager. Only what goes
+      // to it is trimmed: the field keeps what is typed.
+      var form = v.form = { q: o.q }, timer = null;
+      var find = function () { if (timer) root.clearTimeout(timer); timer = null; if (doc.body.contains(v.root)) turn({ q: form.q.trim() }); };
+      var search = v.search = U.input(form, 'q', { type: 'search', placeholder: t('fl.searchPh'), key: 'fl-q', onInput: function () {
+        if (timer) root.clearTimeout(timer);
+        timer = root.setTimeout(find, 250);
+      }, onEnter: find });
+      search.setAttribute('aria-label', t('table.search'));
+      var sort = v.sort = U.select({ s: o.sort }, 's', [['', t(K.canAct() ? 'fl.sort.activity' : 'fl.sort.look')], ['name', t('fl.sort.name')], ['status', t('fl.sort.status')], ['-percent', t('fl.sort.percent')], ['left', t('fl.sort.left')], ['-size', t('fl.sort.size')], ['-created', t('fl.sort.created')], ['-last_pass', t('fl.sort.lastPass')], ['site', t('fl.dim.site')], ['cluster', t('fl.dim.cluster')], ['destination', t('fl.dim.destination')]],
+        { key: 'fl-sort', onChange: function (x) { turn({ sort: x }); } });
+      var by = v.by = U.select({ b: o.by }, 'b', [['', t('fl.by.none')]].concat(bys.map(function (d) { return [d, t('fl.dim.' + d)]; })),
+        { key: 'fl-by', onChange: function (x) { turn({ by: x }); } });
       v.chips = el('div', { class: 'chips', role: 'group', 'aria-label': t('table.filter') });
       v.filters = el('div', { class: 'fl-filters', role: 'group', 'aria-label': t('fl.filters') });
       v.picker = el('div', { class: 'fl-picker-host' });
@@ -175,7 +257,7 @@
       v.wrap = el('div', { class: 'table-wrap is-windowed', tabindex: '0', role: 'region', 'aria-label': t('fl.rowsLabel') });
       v.tbody = el('tbody');
       v.pickAll = el('input', { type: 'checkbox', 'aria-label': t('fl.pickAllMatching'), 'data-pick-all': '1', key: 'fl-pick-all' });
-      v.pickAll.addEventListener('change', function () { if (v.pickAll.checked) pickAllMatching(F); else clearSel(F); });
+      v.pickAll.addEventListener('change', function () { if (v.pickAll.checked) pickAllMatching(A.fleet); else clearSel(A.fleet); });
       var th = function (k, cls) { return el('th', { scope: 'col', class: cls || null }, t(k)); };
       v.table = el('table', { class: 'table fl-table' }, el('thead', null, el('tr', { 'aria-rowindex': '1' }, el('th', { scope: 'col', class: 'cell-pick' }, v.pickAll),
         th('col.machine'), th('col.status'), th('col.progress'), th('col.dest'))), v.tbody);
@@ -185,14 +267,16 @@
       v.live = el('p', { class: 'sr-only', role: 'status', 'aria-live': 'polite', 'data-bulk-live': '1' });
       v.bulk = el('div', { class: 'bulk-host' }, v.live);
       // Escape in the table or the bar lets go of the choice.
-      var letGo = function (e) { if (e.key === 'Escape' && selCount(F) && !(HC.ui && HC.ui.dialogOpen)) { clearSel(F); if (v.pickAll && v.pickAll.focus) v.pickAll.focus(); } };
+      var letGo = function (e) { if (e.key === 'Escape' && selCount(A.fleet) && !(HC.ui && HC.ui.dialogOpen)) { clearSel(A.fleet); if (v.pickAll && v.pickAll.focus) v.pickAll.focus(); } };
       v.wrap.addEventListener('keydown', letGo); v.bulk.addEventListener('keydown', letGo);
       v.result = el('div', { class: 'fl-result-host' });
       var queued = false;
       v.wrap.addEventListener('scroll', function () {
-        F.scroll = v.wrap.scrollTop;
+        // Rows of the query before, still there until the answer is: theirs.
+        if (A.fleet.view !== v || A.fleet.total == null) return;
+        A.fleet.scroll = v.wrap.scrollTop;
         if (queued) return; queued = true;
-        (root.requestAnimationFrame || function (fn) { return root.setTimeout(fn, 16); })(function () { queued = false; drawRows(F); });
+        (root.requestAnimationFrame || function (fn) { return root.setTimeout(fn, 16); })(function () { queued = false; if (A.fleet.view === v) drawRows(A.fleet); });
       });
       v.root.appendChild(el('div', { class: 'table-tools' },
         el('div', { class: 'toolbar', role: 'search' }, el('div', { class: 'search' }, icon('search'), search),
@@ -203,76 +287,109 @@
       v.root.appendChild(v.count);
       v.root.appendChild(v.wrap);
       v.root.appendChild(v.bulk);
-      drawFrame(F);
-      if (F.total == null || !F.pages[1]) fetchPage(F, 1, true);
-      if (F.scroll) root.setTimeout(function () { v.wrap.scrollTop = F.scroll; drawRows(F, true); }, 0);
-      return v.root;
+      return v;
     }
-    // drawFrame: chips, filters, the count, the rows' frame.
+    // swap: a part of the table is drawn anew only when what it shows (sig)
+    // changed; the focus goes back to the button of the same name.
+    function swap(v, part, host, sig, build) {
+      if (v.sigs[part] === sig) return;
+      v.sigs[part] = sig;
+      var a = doc.activeElement, key = a && a !== host && host.contains(a) && a.getAttribute ? a.getAttribute('data-key') : null;
+      put(host, build());
+      refocus(host, key);
+    }
+    function refocus(host, key) {
+      var b = key && host.querySelector('[data-key="' + key + '"]');
+      if (b && b.focus) b.focus({ preventScroll: true });
+    }
+    // drawFrame: chips, filters, the count, the rows' frame. The buttons act
+    // on the table as it is when they are pressed (A.fleet), not when they
+    // were drawn.
     function drawFrame(F) {
       var v = F.view, o = F.o, fc = F.facets || {};
       var gc = {}; (fc.group || []).forEach(function (x) { gc[x.value] = x.count; });
       var all = GROUPS.reduce(function (a, g) { return a + (gc[g] || 0); }, 0);
-      var go = function (patch) { K.replaceHash(toHash(Object.assign({}, o, patch))); K.render(); };
-      clear(v.chips);
-      [''].concat(GROUPS).forEach(function (g) {
-        var on = g ? o.group.length === 1 && o.group[0] === g : !o.group.length;
-        v.chips.appendChild(el('button', { type: 'button', class: 'chip chip-' + (g || 'all') + (g ? ' tone-' + GROUP_TONE[g] : ''), 'aria-pressed': on ? 'true' : 'false', 'data-group-chip': g || 'all', key: 'fl-g-' + (g || 'all'),
-          on: { click: function () { go({ group: g ? [g] : [] }); } } }, el('span', null, t(g ? 'fl.group.' + g : 'fl.group.all')), el('span', { class: 'chip-n' }, F.facets ? String(g ? gc[g] || 0 : all) : '…')));
+      var count = function (g) { return F.facets ? String(g ? gc[g] || 0 : all) : '…'; };
+      swap(v, 'chips', v.chips, JSON.stringify([o.group, [''].concat(GROUPS).map(count)]), function () {
+        return [''].concat(GROUPS).map(function (g) {
+          var on = g ? o.group.length === 1 && o.group[0] === g : !o.group.length;
+          return el('button', { type: 'button', class: 'chip chip-' + (g || 'all') + (g ? ' tone-' + GROUP_TONE[g] : ''), 'aria-pressed': on ? 'true' : 'false', 'data-group-chip': g || 'all', key: 'fl-g-' + (g || 'all'),
+            on: { click: function () { turn({ group: g ? [g] : [] }); } } }, el('span', null, t(g ? 'fl.group.' + g : 'fl.group.all')), el('span', { class: 'chip-n' }, count(g)));
+        }).concat(o.group.length > 1 ? el('span', { class: 'chip', 'aria-pressed': 'true', 'data-group-chip': o.group.join(',') }, o.group.map(function (g) { return t('fl.group.' + g); }).join(' + ')) : null);
       });
-      if (o.group.length > 1) v.chips.appendChild(el('span', { class: 'chip', 'aria-pressed': 'true', 'data-group-chip': o.group.join(',') }, o.group.map(function (g) { return t('fl.group.' + g); }).join(' + ')));
       // One button per filter; a chosen value shows with a way to drop it.
-      clear(v.filters);
-      DIMS.forEach(function (d) {
-        if (o._fixed && d in o._fixed) return;
-        var on = o[d] != null, list = fc[d] || [];
-        if (!on && list.length < 2 && d !== 'cause') return;
-        if (!on && d === 'cause' && list.filter(function (x) { return x.value; }).length < 1) return;
-        v.filters.appendChild(on
-          ? el('span', { class: 'fl-on', 'data-filter-on': d }, el('span', { class: 'muted small' }, t('fl.dim.' + d) + ':'), ' ', el('strong', null, valueText(d, o[d], F)),
-            el('button', { type: 'button', class: 'fl-x', 'aria-label': t('fl.drop', { what: t('fl.dim.' + d) }), key: 'fl-x-' + d, on: { click: function () { var n = Object.assign({}, o); delete n[d]; K.replaceHash(toHash(n)); K.render(); } } }, icon('x')))
-          : el('button', { type: 'button', class: 'fl-dim' + (F.open === d ? ' is-open' : ''), 'aria-expanded': F.open === d ? 'true' : 'false', 'data-filter-dim': d, key: 'fl-dim-' + d,
-            on: { click: function () { F.open = F.open === d ? '' : d; drawFrame(F); } } }, t('fl.dim.' + d), el('span', { class: 'chip-n' }, String(list.filter(function (x) { return d !== 'cause' || x.value; }).length)), icon('next', 'fl-chev')));
+      var dims = DIMS.map(function (d) {
+        if (o._fixed && d in o._fixed) return null;
+        if (o[d] != null) return { d: d, on: valueText(d, o[d], F) };
+        var n = (fc[d] || []).filter(function (x) { return d !== 'cause' || x.value; }).length;
+        return n < (d === 'cause' ? 1 : 2) ? null : { d: d, n: n };
+      }).filter(Boolean);
+      var flags = FLAGS.filter(function (x) { return o[x]; });
+      swap(v, 'filters', v.filters, JSON.stringify([dims, F.open, flags.map(function (x) { return x + o[x]; })]), function () {
+        var chosen = function (d, what, says) {
+          return el('span', { class: 'fl-on', 'data-filter-on': d }, says,
+            el('button', { type: 'button', class: 'fl-x', 'aria-label': t('fl.drop', { what: what }), key: 'fl-x-' + d, on: { click: function () { var n = {}; n[d] = undefined; turn(n); } } }, icon('x')));
+        };
+        return dims.map(function (x) {
+          var d = x.d, name = t('fl.dim.' + d);
+          return x.on != null ? chosen(d, name, [el('span', { class: 'muted small' }, name + ':'), ' ', el('strong', null, x.on)])
+            : el('button', { type: 'button', class: 'fl-dim' + (F.open === d ? ' is-open' : ''), 'aria-expanded': F.open === d ? 'true' : 'false', 'data-filter-dim': d, key: 'fl-dim-' + d,
+              on: { click: function () { var N = A.fleet; N.open = N.open === d ? '' : d; drawFrame(N); } } }, name, el('span', { class: 'chip-n' }, String(x.n)), icon('next', 'fl-chev'));
+        }).concat(flags.map(function (x) { var says = t('fl.flag.' + x + '.' + o[x]); return chosen(x, says, el('strong', null, says)); }));
       });
-      FLAGS.forEach(function (x) {
-        if (!o[x]) return;
-        v.filters.appendChild(el('span', { class: 'fl-on', 'data-filter-on': x }, el('strong', null, t('fl.flag.' + x + '.' + o[x])),
-          el('button', { type: 'button', class: 'fl-x', 'aria-label': t('fl.drop', { what: t('fl.flag.' + x + '.' + o[x]) }), key: 'fl-x-' + x, on: { click: function () { var n = Object.assign({}, o); delete n[x]; K.replaceHash(toHash(n)); K.render(); } } }, icon('x'))));
-      });
-      put(v.picker, F.open ? picker(F, F.open) : null);
-      put(v.byBox, o.by ? byPanel(F, o.by) : null);
+      // Not drawn anew while it is open: a name may be half typed in it.
+      swap(v, 'picker', v.picker, F.open && F.open + ' ' + F.key, function () { return F.open ? picker(F, F.open) : null; });
+      swap(v, 'by', v.byBox, o.by && JSON.stringify([o.by, F.byAll, fc[o.by]]), function () { return o.by ? byPanel(F, o.by) : null; });
       // The count, and every machine that matches chosen at once.
-      clear(v.count);
-      if (F.err) { v.count.appendChild(U.problem(t('err.generic'), F.err.message)); }
-      v.count.appendChild(el('p', { class: 'muted small table-count', role: 'status', 'data-total': F.total == null ? '' : String(F.total) },
-        F.total == null ? t('fl.loading') : t('table.count', { shown: F.total, total: o._fixed && F.facets ? all : F.all })));
-      if (F.total > 1 && !F.sel.all) v.count.appendChild(button(tn('table.pickMatching', F.total, { n: F.total }), { variant: 'quiet', size: 'sm', key: 'fl-pick-matching', cls: 'pick-matching-btn', onClick: function () { pickAllMatching(F); } }));
-      v.wrap.setAttribute('data-rows', String(F.total || 0));
-      v.table.setAttribute('aria-rowcount', String((F.total || 0) + 1));
-      if (F.total === 0) put(v.tbody, el('tr', null, el('td', { colspan: '5' }, U.empty('search', t('table.noneTitle'), t('table.noneText')))));
-      else drawRows(F, true);
+      if (F.total != null || F.err || !v.sigs.count) swap(v, 'count', v.count, JSON.stringify([F.total, all, F.all, F.err && F.err.message, F.sel.all]), function () {
+        return [F.err ? U.problem(t('err.generic'), F.err.message) : null,
+          el('p', { class: 'muted small table-count', role: 'status', 'data-total': F.total == null ? '' : String(F.total) },
+            F.total == null ? t('fl.loading') : t('table.count', { shown: F.total, total: o._fixed && F.facets ? all : F.all })),
+          F.total > 1 && !F.sel.all ? button(tn('table.pickMatching', F.total, { n: F.total }), { variant: 'quiet', size: 'sm', key: 'fl-pick-matching', cls: 'pick-matching-btn', onClick: function () { pickAllMatching(A.fleet); } }) : null];
+      });
+      if (F.total != null) {
+        v.wrap.setAttribute('data-rows', String(F.total));
+        v.table.setAttribute('aria-rowcount', String(F.total + 1));
+        if (F.total === 0) { if (!v.tbody.querySelector('.empty')) put(v.tbody, el('tr', null, el('td', { colspan: '5' }, U.empty('search', t('table.noneTitle'), t('table.noneText'))))); }
+        else drawRows(F, true);
+      }
       drawBulk(F);
     }
+    // drawRows: the rows in view. A row that shows the same as before stays
+    // the same node: a press on it, the focus and marked text survive.
     function drawRows(F, force) {
-      var v = F.view;
+      var v = F.view, body = v.tbody;
       if (!F.total) return;
       var top = winTop(F), end = winEnd(F);
       if (!force && v.drawn === top + '-' + end) return;
       v.drawn = top + '-' + end;
-      var spacer = function (n) { var td = el('td', { colspan: '5' }); td.style.setProperty('height', (n * ROW_H) + 'px'); return el('tr', { class: 'vt-spacer', 'aria-hidden': 'true' }, td); };
-      var a = doc.activeElement, fk = a && v.tbody.contains(a) && a.getAttribute ? a.getAttribute('data-key') : null;
-      clear(v.tbody);
-      if (top) v.tbody.appendChild(spacer(top));
-      var need = {};
-      for (var i = top; i < end; i++) {
+      var have = {}, want = [], need = {}, i;
+      for (i = 0; i < body.childNodes.length; i++) if (body.childNodes[i].__id) have[body.childNodes[i].__id] = body.childNodes[i];
+      var keep = function (id, sig, build) {
+        var n = have[id];
+        if (!n || n.__sig !== sig) { n = build(); n.__id = id; n.__sig = sig; }
+        want.push(n);
+        return n;
+      };
+      var spacer = function (id, n) {
+        keep(id, String(n), function () { var td = el('td', { colspan: '5' }); td.style.setProperty('height', (n * ROW_H) + 'px'); return el('tr', { class: 'vt-spacer', 'aria-hidden': 'true' }, td); });
+      };
+      if (top) spacer('top', top);
+      v.gaps = 0;
+      for (i = top; i < end; i++) {
         var pg = Math.floor(i / PAGE) + 1, rows = F.pages[pg], row = rows && rows[i % PAGE];
         if (!rows) need[pg] = 1;
-        v.tbody.appendChild(row ? rowFor(F, row, i) : el('tr', { class: 'fl-loading', 'aria-rowindex': String(i + 2) }, el('td', { colspan: '5' }, el('span', { class: 'small muted' }, t('load.rows') + '…'))));
+        if (!row) v.gaps++;
+        var tr = row ? rowNode(F, row, keep) : keep('gap ' + i, '', function () { return el('tr', { class: 'fl-loading' }, el('td', { colspan: '5' }, el('span', { class: 'small muted' }, t('load.rows') + '…'))); });
+        tr.setAttribute('aria-rowindex', String(i + 2));
       }
-      if (end < F.total) v.tbody.appendChild(spacer(F.total - end));
-      v.tbody.setAttribute('data-window', top + '-' + end);
+      if (end < F.total) spacer('end', F.total - end);
+      var a = doc.activeElement, fk = a && body.contains(a) && a.getAttribute ? a.getAttribute('data-key') : null;
+      for (i = body.childNodes.length - 1; i >= 0; i--) if (want.indexOf(body.childNodes[i]) < 0) body.removeChild(body.childNodes[i]);
+      want.forEach(function (n, k) { if (body.childNodes[k] !== n) body.insertBefore(n, body.childNodes[k] || null); });
+      if (fk && !body.contains(a)) refocus(body, fk);
+      body.setAttribute('data-window', top + '-' + end);
       Object.keys(need).forEach(function (p) { fetchPage(F, +p, false); });
-      if (fk) { var b = v.tbody.querySelector('[data-key="' + fk + '"]'); if (b && b.focus) b.focus(); }
       v.pickAll.checked = !!F.sel.all;
       v.pickAll.indeterminate = !F.sel.all && Object.keys(F.sel.ids).length > 0;
     }
@@ -290,30 +407,47 @@
       if (!sc) return null;
       if (sc.missed > 0) return el('div', { class: 'cell-sub warn-text', 'data-short': 'missed' }, icon('alert'), ' ', t('sc.row.missed'));
       if (sc.short) return null;
-      return el('div', { class: 'cell-sub muted', 'data-short': 'no', title: sc.why || '' }, t('sc.row.long'));
+      return el('div', { class: 'cell-sub muted', 'data-short': 'no', title: C.managerText(sc.why) }, t('sc.row.long'));
     }
-    function rowFor(F, r, i) {
-      var picked = F.sel.all || !!F.sel.ids[r.id];
+    // rowNode: the row of a machine, with the choice as it is now.
+    function rowNode(F, r, keep) {
+      var ago = r.last_pass ? t('fl.lastCopy', { ago: C.ago(r.last_pass, Date.now()) }) : t('fl.noCopy'), dest = r.into || (r.destination ? K.destLabel(r.destination) : '—');
+      var tr = keep(r.id, [JSON.stringify(r), causeText(r.cause, F.texts), dest].join('\u0002'), function () { return rowFor(F, r, ago, dest); });
+      if (tr.__ago && tr.__ago.textContent !== ago) tr.__ago.textContent = ago; // time goes on; the row is the same
+      var picked = !!(F.sel.all || F.sel.ids[r.id]);
+      tr.classList.toggle('is-picked', picked);
+      tr.__pick.checked = picked; tr.__pick.disabled = !!F.sel.all || r.kind !== 'job';
+      return tr;
+    }
+    function rowFor(F, r, ago, dest) {
+      var agoEl = el('span', { class: 'small muted' }, ago);
       var cb = el('input', { type: 'checkbox', 'data-pick': r.id, key: 'fl-pick-' + r.id, 'aria-label': t('bulk.pick', { name: r.name }) });
-      cb.checked = picked; cb.disabled = !!F.sel.all || r.kind !== 'job';
-      cb.addEventListener('change', function () { if (cb.checked) { F.sel.ids[r.id] = 1; F.sel.names[r.id] = r.name; (F.sel.st || (F.sel.st = {}))[r.id] = rowState(r); } else { delete F.sel.ids[r.id]; delete F.sel.names[r.id]; if (F.sel.st) delete F.sel.st[r.id]; } drawBulk(F); drawRows(F, true); });
+      cb.addEventListener('change', function () {
+        var N = A.fleet, S = N.sel;
+        if (cb.checked) { S.ids[r.id] = 1; S.names[r.id] = r.name; (S.st || (S.st = {}))[r.id] = rowState(r); } else { delete S.ids[r.id]; delete S.names[r.id]; if (S.st) delete S.st[r.id]; }
+        drawBulk(N); drawRows(N, true);
+      });
       var tone = r.paused ? 'warn' : GROUP_TONE[r.group] || 'neutral';
-      var moving = r.group === 'moving' && r.percent > 0;
-      return el('tr', { class: (r.group === 'problem' ? 'is-bad ' : '') + (picked ? 'is-picked' : ''), 'aria-rowindex': String(i + 2), 'data-row': r.id },
+      var ordered = r.cutover_ordered && r.cutover_waits, moving = r.group === 'moving' && r.percent > 0, plannedAt = r.cutover_plan && r.plan !== 'missed' && r.group !== 'done';
+      var tr = el('tr', { class: r.group === 'problem' ? 'is-bad' : '', 'data-row': r.id },
         el('td', { class: 'cell-pick' }, cb),
         el('td', { class: 'cell-name' }, el('a', { class: 'row-name', title: r.name, href: r.kind === 'source' ? '#/setup/' + enc(r.id) : '#/machine/' + enc(r.id) }, r.name),
           el('div', { class: 'cell-sub', 'data-origin': '1' }, r.origin_gone ? el('span', { class: 'warn-text' }, t('fl.gone', { where: r.connection || r.site })) : originLine(r) || r.os)),
-        el('td', null, U.badge(r.check === 'look' ? 'warn' : tone, withCheck(r, r.paused ? t('status.paused') : r.in_scp ? t('status.done.scp') : K.statusText(r.status))),
-          r.cause ? el('div', { class: 'cell-sub', title: causeText(r.cause, F.texts) }, causeText(r.cause, F.texts))
-            : r.queue_pos ? el('div', { class: 'cell-sub calm-line', 'data-queue-pos': String(r.queue_pos) }, icon('clock'), ' ', t('fl.inLine', { pos: r.queue_pos, len: r.queue_len || r.queue_pos, what: r.queue_for || '' }))
-            : C.calmKind(r.detail) ? el('div', { class: 'cell-sub calm-line', 'data-calm': C.calmKind(r.detail), title: r.detail }, icon('clock'), ' ', r.detail) : null,
+        el('td', null, U.badge(r.check === 'look' ? 'warn' : tone, withCheck(r, r.paused ? t('status.paused') : r.cause === 'plan-held' ? t('status.plan-held') : ordered && (r.status === 'synced' || r.status === 'ready' || r.status === 'queued') ? t('status.cutWaits') : r.status === 'synced' && plannedAt ? t('status.planned') : r.in_scp ? t('status.done.scp') : t('status.' + (waitsAs(r) || r.status)))),
+          r.cause && !badgeSays(r) ? el('div', { class: 'cell-sub', title: r.why ? causeText(r.cause, F.texts) + '\n' + (r.detail || r.why) : causeText(r.cause, F.texts), 'data-why': r.why ? '1' : null }, whyText(r, F))
+            : r.cutover_waits ? el('div', { class: 'cell-sub calm-line', 'data-cut-waits': '1' }, icon('clock'), ' ', t('fl.cutWaits', { why: C.managerText(r.cutover_waits) }))
+            : r.queue_pos ? el('div', { class: 'cell-sub calm-line', 'data-queue-pos': String(r.queue_pos) }, icon('clock'), ' ', t('fl.inLine', { pos: r.queue_pos, len: r.queue_len || r.queue_pos, what: HC.appInternals.waitsFor(r).what }))
+            : plannedAt ? el('div', { class: 'cell-sub calm-line', 'data-row-plan': r.cutover_plan }, icon('clock'), ' ', t('fl.plannedFor', { at: C.when(r.cutover_plan, Date.now()) }))
+            : C.calmKind(r.detail) ? el('div', { class: 'cell-sub calm-line', 'data-calm': C.calmKind(r.detail), title: C.managerText(r.detail) }, icon('clock'), ' ', C.managerText(r.detail)) : null,
           r.note ? el('div', { class: 'cell-sub calm-note', 'data-note': '1' }, r.note) : null,
           r.actions && r.actions.length && (!K.canAct || K.canAct()) ? el('div', { class: 'row-acts' }, r.actions.map(function (a) {
-            return button(t('fl.act.' + a), { variant: 'quiet', size: 'sm', key: 'fl-row-' + a + '-' + r.id, onClick: function () { F.sel = { ids: {}, names: {}, all: false }; F.sel.ids[r.id] = 1; F.sel.names[r.id] = r.name; drawBulk(F); return askAct(F, a); } });
+            return button(t('fl.act.' + a), { variant: 'quiet', size: 'sm', key: 'fl-row-' + a + '-' + r.id, onClick: function () { var N = A.fleet; N.sel = { ids: {}, names: {}, all: false }; N.sel.ids[r.id] = 1; N.sel.names[r.id] = r.name; drawBulk(N); return askAct(N, a); } });
           })) : null),
-        el('td', { class: 'cell-progress' }, moving ? [U.progress(r.percent, t('prog.aria', { name: r.name })), el('span', { class: 'small muted' }, r.percent + '%')]
-          : el('span', { class: 'small muted' }, r.last_pass ? t('fl.lastCopy', { ago: C.ago(r.last_pass, Date.now()) }) : t('fl.noCopy')), shortCell(r.short_cutover)),
-        el('td', { class: 'cell-dest', 'data-into': r.into ? '1' : null }, r.into || (r.destination ? K.destLabel(r.destination) : '—')));
+        el('td', { class: 'cell-progress' }, moving ? [U.progress(r.percent, t('prog.aria', { name: r.name })), el('span', { class: 'small muted' }, r.percent + '%' + (r.left_s ? ' · ' + t('fl.left', { left: C.duration(r.left_s) }) : ''))]
+          : agoEl, shortCell(r.short_cutover)),
+        el('td', { class: 'cell-dest', 'data-into': r.into ? '1' : null }, dest));
+      tr.__pick = cb; tr.__ago = agoEl.parentNode ? agoEl : null;
+      return tr;
     }
     // The values of one filter: a search, the 100 with most machines.
     function picker(F, d) {
@@ -325,7 +459,7 @@
         clear(body);
         m.slice(0, 100).forEach(function (x) {
           body.appendChild(el('button', { type: 'button', class: 'fl-pick-item', role: 'option', 'data-value': x.value, key: 'fl-v-' + d + '-' + x.value,
-            on: { click: function () { var n = Object.assign({}, F.o); n[d] = x.value; F.open = ''; K.replaceHash(toHash(n)); K.render(); } } },
+            on: { click: function () { var n = {}; n[d] = x.value; A.fleet.open = ''; turn(n); } } },
             el('span', { class: 'grow' }, valueText(d, x.value, F)), el('span', { class: 'count' }, String(x.count))));
         });
         if (m.length > 100) body.appendChild(el('p', { class: 'muted small' }, t('fl.more', { n: m.length - 100 })));
@@ -346,15 +480,15 @@
           var n = Object.assign({}, F.o); n[d] = x.value; n.by = '';
           return el('li', null, el('a', { href: toHash(n), 'data-by-value': x.value }, el('span', { class: 'grow' }, valueText(d, x.value, F)), el('span', { class: 'count' }, String(x.count))));
         })),
-        list.length > shown.length ? button(t('fl.byAll', { n: list.length }), { variant: 'quiet', size: 'sm', key: 'fl-by-all', onClick: function () { F.byAll = true; drawFrame(F); } }) : null);
+        list.length > shown.length ? button(t('fl.byAll', { n: list.length }), { variant: 'quiet', size: 'sm', key: 'fl-by-all', onClick: function () { A.fleet.byAll = true; drawFrame(A.fleet); } }) : null);
     }
 
     // ------------------------------------------------------ act on many
-    function pickAllMatching(F) { F.sel = { ids: {}, names: {}, all: true, expect: F.total }; drawFrame(F); }
+    function pickAllMatching(F) { if (F.total == null) return; F.sel = { ids: {}, names: {}, all: true, expect: F.total }; drawFrame(F); }
     function clearSel(F) { F.sel = { ids: {}, names: {}, all: false }; drawFrame(F); }
     function selCount(F) { return F.sel.all ? F.sel.expect : Object.keys(F.sel.ids).length; }
     var VERIFY = ['verify', 'check', 'secondary'];
-    var ACTS = [['start', 'refresh', 'primary'], ['pause', 'pause', 'secondary'], ['resume', 'play', 'secondary'], ['plan-cutover', 'clock', 'secondary'], VERIFY, ['set-wave', 'wave', 'secondary'], ['set-target', 'arrow', 'secondary'], ['settings', 'gear', 'secondary'], ['source-after', 'power', 'secondary'], ['remove', 'trash', 'quiet-danger']];
+    var ACTS = [['start', 'refresh', 'primary'], ['pause', 'pause', 'secondary'], ['resume', 'play', 'secondary'], ['stop', 'x', 'secondary'], ['plan-cutover', 'clock', 'secondary'], VERIFY, ['set-wave', 'wave', 'secondary'], ['set-target', 'arrow', 'secondary'], ['settings', 'gear', 'secondary'], ['source-after', 'power', 'secondary'], ['remove', 'trash', 'quiet-danger']];
     // Change settings of many: every one starts at "leave as it is", so only
     // what a person chooses is sent, and each machine keeps the rest.
     var SET3 = [['freeze', 'setup.freeze'], ['start_destination', 'setup.start'], ['remove_agent', 'setup.removeAgent'], ['keep_mac', 'setup.keepMac'], ['virtio', 'setup.virtio']];
@@ -378,6 +512,8 @@
     }
     // Hand over again (H): offered on machines cut over but not yet in their tenant.
     var HANDOVER = ['handover', 'refresh', 'primary'], ANYWAY = ['start-anyway', 'play', 'secondary'];
+    // First copies that wait for a word on the clock of their host: look again, or copy anyway.
+    var AGAIN = ['start', 'refresh', 'primary'], CLOCK = ['accept-clock', 'clock', 'secondary'];
     // Apply the mapping rules again: offered where the list has machines that
     // rules placed (the list's own counts: an operator may not read the rules),
     // after "Change where they go".
@@ -389,7 +525,7 @@
       return out;
     }
     // rowState: what the bar needs to know of a chosen row.
-    function rowState(r) { return { p: !!r.paused, d: r.group === 'done', m: r.group === 'moving' }; }
+    function rowState(r) { return { p: !!r.paused, d: r.group === 'done', m: r.group === 'moving', w: !!(r.cutover_waits || r.retry_at) }; }
     // barPlan: which actions the bar shows and which wait behind "More".
     // With rows ticked, only what at least one of them can take; with
     // "all that match" chosen the rows are not known, so nothing is hidden.
@@ -400,7 +536,7 @@
       var some = function (fn) { return !known || ids.some(function (id) { var x = st[id]; return !x || fn(x); }); };
       var every = function (fn) { return !!known && ids.length > 0 && ids.every(function (id) { var x = st[id]; return !!x && fn(x); }); };
       var can = {
-        start: some(function (x) { return !x.d && !x.m && !x.p; }), pause: some(function (x) { return !x.p && !x.d; }), resume: some(function (x) { return x.p; }),
+        start: some(function (x) { return !x.d && !x.m && !x.p; }), pause: some(function (x) { return !x.p && !x.d; }), resume: some(function (x) { return x.p; }), stop: some(function (x) { return x.m || x.w; }),
         'plan-cutover': some(function (x) { return !x.d; }), verify: some(function (x) { return !x.d; }), 'set-wave': true, 'set-target': some(function (x) { return !x.d; }),
         'apply-rules': some(function (x) { return !x.d; }), settings: some(function (x) { return !x.d; }), 'source-after': some(function (x) { return !x.d; }), remove: true
       };
@@ -414,22 +550,28 @@
       var v = F.view, n = selCount(F);
       var said = n ? (F.sel.all ? tn('fl.chosenAll', n, { n: n }) : tn('bulk.chosen', n, { n: n })) : t('bulk.none');
       if (v.live && v.live.textContent !== said && (n || v.live.textContent)) v.live.textContent = said;
-      var had = !!v.bulk.querySelector('.bulk-bar');
+      // The bar is drawn anew only when it would show something else: its
+      // open menu and the focus on a button of it survive a refresh.
+      var pl = barPlan(F), sig = n ? JSON.stringify([said, !!F.sel.all, F.o.cause, pl.lead, pl.shown, pl.rest]) : '';
+      if (v.sigs.bulk === sig) return;
+      v.sigs.bulk = sig;
+      var had = !!v.bulk.querySelector('.bulk-bar'), a = doc.activeElement, fk = a && v.bulk.contains(a) && a.getAttribute ? a.getAttribute('data-key') : null;
       var keep = function (node) { clear(v.bulk); if (v.live) v.bulk.appendChild(v.live); if (node) { if (!had) node.classList.add('is-new'); v.bulk.appendChild(node); } };
       if (!n) { keep(null); return; }
       // An account that may only look: no buttons that would be refused.
-      if (K.canAct && !K.canAct()) { keep(el('div', { class: 'bulk-bar fl-bulk', role: 'status', 'data-bulk': String(n), 'data-bulk-readonly': '1' }, el('strong', { class: 'bulk-n' }, tn('bulk.chosen', n, { n: n })), el('span', { class: 'muted small' }, t('acct.lookOnly')), button(t('bulk.clear'), { variant: 'quiet', size: 'sm', key: 'fl-clear', onClick: function () { clearSel(F); } }))); return; }
+      if (K.canAct && !K.canAct()) { keep(el('div', { class: 'bulk-bar fl-bulk', role: 'status', 'data-bulk': String(n), 'data-bulk-readonly': '1' }, el('strong', { class: 'bulk-n' }, tn('bulk.chosen', n, { n: n })), el('span', { class: 'muted small' }, t('acct.lookOnly')), button(t('bulk.clear'), { variant: 'quiet', size: 'sm', key: 'fl-clear', onClick: function () { clearSel(A.fleet); } }))); return; }
       keep(el('div', { class: 'bulk-bar fl-bulk', role: 'region', 'aria-keyshortcuts': 'Escape', 'aria-label': t('bulk.title'), 'data-bulk': String(n), 'data-bulk-mode': F.sel.all ? 'filter' : 'ids' },
         el('strong', { class: 'bulk-n' }, F.sel.all ? tn('fl.chosenAll', n, { n: n }) : tn('bulk.chosen', n, { n: n })),
-        barButtons(F),
-        button(t('bulk.clear'), { variant: 'quiet', size: 'sm', key: 'fl-clear', onClick: function () { clearSel(F); } })));
+        barButtons(F, pl),
+        button(t('bulk.clear'), { variant: 'quiet', size: 'sm', key: 'fl-clear', onClick: function () { clearSel(A.fleet); } })));
+      refocus(v.bulk, fk);
     }
     // barButtons: at most three in sight (the one that fits, the cutover
     // plan, where they go), the rest behind "More", Remove apart from them.
-    function barButtons(F) {
-      var one = function (a, variant) { return button(t('fl.act.' + a[0]), { variant: variant || a[2], size: 'sm', icon: a[1], key: 'fl-act-' + a[0], onClick: function () { return askAct(F, a[0]); } }); };
+    function barButtons(F, pl) {
+      var one = function (a, variant) { return button(t('fl.act.' + a[0]), { variant: variant || a[2], size: 'sm', icon: a[1], key: 'fl-act-' + a[0], onClick: function () { return askAct(A.fleet, a[0]); } }); };
       if (F.o.cause && /^handover:/.test(F.o.cause)) return [HANDOVER, ANYWAY].map(function (a) { return one(a); });
-      var pl = barPlan(F);
+      if (F.o.cause === 'failed:source.clock') return [AGAIN, CLOCK].map(function (a) { return one(a); });
       return [pl.shown.map(function (k) { return one(pl.by[k], k === pl.lead ? 'primary' : 'secondary'); }),
         pl.rest.length ? U.more(t('bulk.more'), pl.rest.map(function (k) { return one(pl.by[k], 'quiet'); }), { key: 'fl-more', up: true }) : null,
         el('span', { class: 'bulk-sep', 'aria-hidden': 'true' }),
@@ -457,10 +599,11 @@
       }
       return U.dialog({ title: tn('fl.ask.' + action, n, { n: n }), intro: t('fl.askIntro.' + action), body: body, danger: action === 'remove',
         // The warning sign is for what takes something away or touches the source; routine ones carry their own icon.
-        icon: action === 'remove' || action === 'source-after' ? 'alert' : ({ 'plan-cutover': 'clock', 'set-wave': 'wave', 'set-target': 'arrow', settings: 'gear', pause: 'pause', resume: 'play', verify: 'check', start: 'refresh' })[action] || 'info',
+        icon: action === 'remove' || action === 'source-after' ? 'alert' : ({ 'plan-cutover': 'clock', 'set-wave': 'wave', 'set-target': 'arrow', settings: 'gear', pause: 'pause', resume: 'play', stop: 'x', verify: 'check', start: 'refresh', 'accept-clock': 'clock' })[action] || 'info',
         confirm: tn('fl.do.' + action, n, { n: n }), typed: action === 'remove' && n > 1 ? String(n) : null,
         validate: function () {
           if (action === 'plan-cutover' && !form.at) return t('fl.planNeeded');
+          if (action === 'plan-cutover' && !(Date.parse(form.at) > Date.now())) return t('plan.past');
           if (action === 'source-after' && !form.after) return t('fl.afterNeeded');
           if (action === 'settings') { var so = settingsOf(form.set); if (!so) return t('setup.limitError'); if (!Object.keys(so).length) return t('fl.set.none'); }
           if (action === 'set-wave') return K.waves.pickMissing(form);
@@ -524,6 +667,14 @@
       return x;
     }
     function refreshSoon() { var F = A.fleet; if (F) { F.lastRefresh = 0; refresh(); } }
+    // stopSaid: what a stop of many took back besides the copies that ran, the
+    // planned cutovers that stay, and how many machines had nothing to stop.
+    function stopSaid(done) {
+      var n = function (fn) { return done.filter(fn).length; }, said = [];
+      [['cut', n(function (x) { return (x.took_back || []).indexOf('cutover') >= 0; })], ['plan', n(function (x) { return x.plan_stays; })], ['same', n(function (x) { return x.note === 'unchanged'; })]]
+        .forEach(function (k) { if (k[1]) said.push(tn('fl.stopRes.' + k[0], k[1], { n: k[1] })); });
+      return said.length ? el('p', { class: 'small', 'data-stop-said': '1' }, said.join(' ')) : null;
+    }
     // The answer: what was done, and each refusal with the manager's reason.
     function drawResult(F) {
       var v = F.view, r = F.result;
@@ -535,16 +686,18 @@
         // apply-rules: how many of those the rules place where they are already.
         r.action === 'apply-rules' && (r.done || []).length ? el('p', { class: 'small', 'data-rules-unchanged': String((r.done || []).filter(function (x) { return x.note === 'unchanged'; }).length) },
           t('fl.rulesRes', { moved: (r.done || []).filter(function (x) { return x.note !== 'unchanged'; }).length, same: (r.done || []).filter(function (x) { return x.note === 'unchanged'; }).length })) : null,
+        r.action === 'stop' ? stopSaid(r.done || []) : null,
         r.state && r.state !== 'done' ? el('p', { class: 'small', 'data-op-progress': r.state }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), ' ', r.progress || '') : null,
         refused.length ? el('ul', { class: 'fl-refused', 'data-refused': String(refused.length) }, refused.slice(0, 200).map(function (x) {
-          return el('li', null, x.name ? el('a', { href: '#/machine/' + enc(x.id) }, x.name) : el('span', { class: 'mono' }, x.id), ': ', el('span', { class: 'muted' }, x.reason));
+          return el('li', null, x.name ? el('a', { href: '#/machine/' + enc(x.id) }, x.name) : el('span', { class: 'mono' }, x.id), ': ', el('span', { class: 'muted' }, C.managerText(x.reason)));
         }), refused.length > 200 ? el('li', { class: 'muted' }, t('fl.more', { n: refused.length - 200 })) : null) : null, close));
     }
 
     // ------------------------------------------------------------- Today
     function loadSummary() {
       if (A.sumLoading) return A.sumLoading;
-      A.sumLoading = K.api('/api/summary').then(function (s) { A.sumLoading = null; (s.problems || []).forEach(function (p) { if (p.words && p.cause) WORDS[p.cause] = p.words; }); var a = JSON.stringify(A.summary), b = JSON.stringify(Object.assign({}, s, { built_at: '', took_ms: 0 })); A.summary = s; if (b !== A.sumSig) { A.sumSig = b; if (a) K.onSummary(s); else K.requestRender(); } return s; },
+      var of = A.changes;
+      A.sumLoading = K.api('/api/summary').then(function (s) { A.sumLoading = null; A.sumOf = of; (s.problems || []).forEach(function (p) { if (p.words && p.cause) WORDS[p.cause] = p.words; }); var a = JSON.stringify(A.summary), b = JSON.stringify(Object.assign({}, s, { built_at: '', took_ms: 0 })); A.summary = s; if (b !== A.sumSig) { A.sumSig = b; if (a) K.onSummary(s); else K.requestRender(); } return s; },
         function (e) {
           A.sumLoading = null;
           // A manager without /api/summary: the same counts from the state.
@@ -562,7 +715,7 @@
       if (it.kind === 'source') return it.status === 'setup' ? 'to-start' : 'problem';
       if (it.job && it.job.paused) return 'to-start';
       if (it.status === 'done') return 'done';
-      if ((it.status === 'failed' && !it.retrying) || it.status === 'src-offline' || it.status === 'rcv-offline') return 'problem';
+      if (it.status === 'src-down' || it.planHeld || (it.status === 'failed' && !it.retrying) || it.status === 'src-offline' || it.status === 'rcv-offline') return 'problem';
       if (it.turn === 'auto') return 'moving';
       if (it.status === 'synced') return 'ready';
       return 'to-start';
@@ -574,7 +727,7 @@
         var ck = it.status === 'done' && it.job && it.job.check ? it.job.check.state : '';
         if (ck) { checks = checks || { checked: 0, pending: 0, look: 0 }; checks[ck] = (checks[ck] || 0) + 1; }
         if (g !== 'problem' && ck !== 'look') return;
-        var k = ck === 'look' ? 'check-look' : C.wentBack(it.job) ? 'went-back' : it.status === 'failed' ? 'failed:' + ((it.job && it.job.failed_step) || '') : it.status === 'src-offline' ? 'source-offline:' + (it.name) : 'receiver-offline:' + ((it.job && it.job.destination) || '');
+        var k = ck === 'look' ? 'check-look' : it.planHeld ? 'plan-held' : it.status === 'src-down' ? 'source-off' : C.wentBack(it.job) ? 'went-back' : it.status === 'failed' ? 'failed:' + ((it.job && it.job.failed_step) || '') : it.status === 'src-offline' ? 'source-offline:' + (it.name) : 'receiver-offline:' + ((it.job && it.job.destination) || '');
         var c = causes[k] || (causes[k] = { cause: k, text: causeText(k), count: 0, sample: [] }); c.count++; if (c.sample.length < 5) c.sample.push(it.name);
       });
       var locked = ((A.S && A.S.connections) || []).filter(function (c) { return !c.unlocked && c.kind !== 'hyperv'; }).map(function (c) { return c.name; });
@@ -586,11 +739,12 @@
     function causeRows(s, max) {
       var list = (s.problems || []).filter(function (p) { return p.count; });
       if (!list.length) return null;
+      var names = function (p) { return (p.sample || []).join(', ') + (p.count > (p.sample || []).length ? ' …' : ''); };
       var row = function (p) {
         return el('li', { class: 'needs-row cause-row tone-bad', 'data-cause-row': p.cause },
           el('span', { class: 'q-dot', 'aria-hidden': 'true' }),
           el('div', { class: 'grow' }, el('strong', null, tn('fl.causeLine', p.count, { n: p.count, what: causeText(p.cause, (function (o) { o[p.cause] = p.text; return o; })({})) })),
-            el('div', { class: 'muted small' }, (p.sample || []).join(', ') + (p.count > (p.sample || []).length ? ' …' : ''))),
+            el('div', p.why ? { class: 'muted small', 'data-why': '1', title: names(p) } : { class: 'muted small' }, p.why || names(p))),
           el('span', { class: 'count' }, String(p.count)),
           // One arrow per row, not the same words on every row; what it
           // opens is its name for a screen reader and on hover.
@@ -630,19 +784,22 @@
       });
     }
 
-    // planNotes: planned cutovers that did not start (somebody decides: a
-    // notice) and that wait past their time (they start by themselves: a
-    // quiet line), with the way to them. For Today (the summary's plans)
+    // planNotes: planned cutovers that will not start as the machines are now
+    // or did not start (somebody decides: a notice) and that wait past their
+    // time (they start by themselves: a quiet line), with the way to them. For
+    // Today (the summary's plans; the first kind is among its problems there)
     // and a wave's page (its counts).
     function planNotes(p, wave) {
       p = p || {};
       var out = [], href = function (v) { return '#/machines?view=table&plan=' + v + (wave ? '&wave=' + enc(wave) : ''); };
-      if (p.missed) {
-        var m = U.callout('warn', tn('plan.n.missed', p.missed, { n: p.missed }), el('p', null, t('plan.n.missedText')), { icon: 'alert', cls: 'notice',
-          actions: [U.linkButton(tn('plan.n.show', p.missed, { n: p.missed }), href('missed'), { variant: 'secondary', size: 'sm', key: 'plan-missed-show' })] });
-        m.setAttribute('data-plan-notice', 'missed'); m.setAttribute('data-n', String(p.missed));
-        out.push(m);
-      }
+      var notice = function (kind, title, text) {
+        var c = U.callout('warn', title, el('p', null, text), { icon: 'alert', cls: 'notice',
+          actions: [U.linkButton(tn('plan.n.show', p[kind], { n: p[kind] }), href(kind), { variant: 'secondary', size: 'sm', key: 'plan-' + kind + '-show' })] });
+        c.setAttribute('data-plan-notice', kind); c.setAttribute('data-n', String(p[kind]));
+        out.push(c);
+      };
+      if (p.held && wave) notice('held', tn('plan.n.held', p.held, { n: p.held }), t('plan.n.heldText'));
+      if (p.missed) notice('missed', tn('plan.n.missed', p.missed, { n: p.missed }), t('plan.n.missedText'));
       if (p.waiting) out.push(el('p', { class: 'quiet-line small', 'data-plan-notice': 'waiting', 'data-n': String(p.waiting) }, icon('clock'),
         el('span', null, tn('plan.n.waiting', p.waiting, { n: p.waiting }), ' ', el('a', { href: href('waiting'), 'data-key': 'plan-waiting-show' }, t('plan.n.showWaiting')))));
       return out;
@@ -772,19 +929,17 @@
       box.appendChild(el('div', { class: 'table-wrap add-vms' }, el('table', { class: 'table inv-table' + (anyWhere ? '' : ' no-where') },
         el('thead', null, el('tr', null, el('th', { class: 'cell-pick' }), th('vs.col.vm', 'col-vm'), th('vs.col.power', 'col-power'), th('vs.col.os', 'col-os'), th('vs.col.size', 'num col-size'), anyWhere ? th('inv.col.where', 'col-where') : null, th('vs.col.add', 'col-act'))),
         el('tbody', null, L.vms.map(function (v) {
-          var free = !v.added && !v.blocked && !(c.kind === 'vsphere' && v.snapshots);
+          var free = !v.added && !v.blocked;
           var cb = el('input', { type: 'checkbox', 'data-vm-ref': v.ref, key: 'inv-cb-' + v.ref, 'aria-label': t('bulk.pick', { name: v.name }) });
           cb.checked = whole ? free : !!V.refs[v.ref]; cb.disabled = !free || whole;
           cb.addEventListener('change', function () { if (cb.checked) { V.refs[v.ref] = 1; V.names[v.ref] = v.name; } else delete V.refs[v.ref]; drawBar(c, V); });
           var o = v.origin || {};
           return el('tr', { 'data-vm': v.ref }, el('td', { class: 'cell-pick' }, cb),
-            el('td', null, el('strong', null, v.name), (v.notes || []).map(function (n) { return el('div', { class: 'small muted server-text', 'data-vm-note': '1' }, n); }), v.added ? el('div', { class: 'cell-sub' }, t('inv.already')) : v.blocked ? el('div', { class: 'cell-sub warn-text', 'data-vm-blocked': v.blocked, title: v.error || null }, HC.hasText(v.blocked) ? t(v.blocked) : v.error || t('inv.blocked')) : c.kind === 'vsphere' && v.snapshots ? el('div', { class: 'cell-sub warn-text' }, t('inv.snapshots')) : null),
+            el('td', null, el('strong', null, v.name), (v.notes || []).map(function (n) { return el('div', { class: 'small muted server-text', 'data-vm-note': '1' }, C.managerText(n)); }), v.added ? el('div', { class: 'cell-sub' }, t('inv.already')) : v.blocked ? el('div', { class: 'cell-sub warn-text', 'data-vm-blocked': v.blocked, title: v.error || null }, HC.hasText(v.blocked) ? t(v.blocked) : v.error || t('inv.blocked')) : c.kind === 'vsphere' && v.snapshots ? el('div', { class: 'cell-sub', title: t('vs.snapNote') }, t('vs.hasSnap')) : null),
             el('td', null, U.badge(v.power === 'poweredOn' ? 'ok' : 'neutral', t(v.power === 'poweredOn' ? 'inv.power.on' : 'inv.power.off'))),
             el('td', { class: 'small', title: v.guest || null, 'data-vm-os': v.guest || '' }, osShort(v.guest)), el('td', { class: 'num small' }, C.size(v.disk_bytes)),
             anyWhere ? el('td', { class: 'small muted', 'data-vm-where': '1' }, whereOf(o)) : null,
-            // A VM with snapshots says why under its name: not again here.
-            el('td', { class: 'cell-act' }, v.blocked && !v.added ? el('span', { class: 'small muted' }, t('inv.blocked')) :
-              !v.added && c.kind === 'vsphere' && v.snapshots ? el('span', { class: 'small muted', 'data-vm-blocked': 'snapshots', 'aria-label': t('inv.snapshots') }, '\u2014') : K.vmAction(c, v)));
+            el('td', { class: 'cell-act' }, v.blocked && !v.added ? el('span', { class: 'small muted' }, t('inv.blocked')) : K.vmAction(c, v)));
         })))));
       if (pages > 1) box.appendChild(el('div', { class: 'inv-pages' },
         button(t('inv.prev'), { variant: 'secondary', size: 'sm', disabled: V.page <= 1, key: 'inv-prev', onClick: function () { V.page--; loadList(c, V); } }),
@@ -937,14 +1092,14 @@
       var chip = function (k, n) { return el('button', { type: 'button', class: 'chip', 'aria-pressed': V.filter === k ? 'true' : 'false', 'data-batch-filter': k, key: 'inv-bf-' + k, on: { click: function () { V.filter = k; drawBatch(c, V); } } }, el('span', null, t('inv.bf.' + k)), el('span', { class: 'chip-n' }, String(n))); };
       box.appendChild(el('div', { class: 'card inv-batch', 'data-batch': b.state },
         el('h3', { class: 'card-title' }, t(b.state === 'running' ? 'inv.running' : b.state === 'cancelled' ? 'inv.cancelled' : 'inv.done')),
-        el('p', { class: 'bulk-n', role: 'status', 'data-batch-progress': String(done) }, b.progress || ''),
-        U.progress(pct, b.progress || ''),
+        el('p', { class: 'bulk-n', role: 'status', 'data-batch-progress': String(done) }, C.managerText(b.progress || '')),
+        U.progress(pct, C.managerText(b.progress || '')),
         b.state === 'running' ? el('p', { class: 'muted small' }, t('inv.parallel', { n: b.parallel })) : null,
         el('div', { class: 'chips' }, chip('all', items.length), chip('added', b.added), chip('refused', b.refused), b.skipped ? chip('skipped', b.skipped) : null),
         el('ul', { class: 'inv-items', 'data-items': String(shown.length) }, shown.slice(0, 200).map(function (x) {
           return el('li', { class: 'inv-item is-' + x.state, 'data-item-state': x.state }, el('span', { class: 'grow' }, x.job ? el('a', { href: '#/machine/' + enc(x.job) }, x.name) : x.name),
             el('span', { class: 'small ' + (x.state === 'refused' ? 'bad-text' : 'muted'), 'data-item-row': x.job && rowOf[x.job] ? rowOf[x.job].status : null },
-              x.state === 'refused' ? x.reason : x.job && rowOf[x.job] ? t('status.' + rowOf[x.job].status) : t('inv.st.' + x.state)));
+              x.state === 'refused' ? C.managerText(x.reason) : x.job && rowOf[x.job] ? t('status.' + rowOf[x.job].status) : t('inv.st.' + x.state)));
         }), shown.length > 200 ? el('li', { class: 'muted small' }, t('fl.more', { n: shown.length - 200 })) : null),
         todo,
         el('div', { class: 'row' },
@@ -954,7 +1109,7 @@
           b.state !== 'running' ? button(t('inv.more'), { variant: 'quiet', key: 'inv-again', onClick: function () { V.stage = 'pick'; V.batch = null; K.render(); } }) : null)));
     }
 
-    return { machinesTable: machinesTable, refresh: refresh, loadSummary: loadSummary, causeRows: causeRows, groupLink: groupLink, signinBanner: signinBanner,
+    return { machinesTable: machinesTable, refresh: refresh, flush: flush, tick: tick, loadSummary: loadSummary, causeRows: causeRows, groupLink: groupLink, signinBanner: signinBanner,
       capacityNotes: capacityNotes, planNotes: planNotes, inventory: inventory, inventoryStage: function (c) { return inv(c).stage || 'pick'; }, causeText: causeText, localSummary: localSummary };
   } };
 })(typeof window !== 'undefined' ? window : globalThis);

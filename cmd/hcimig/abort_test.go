@@ -66,15 +66,18 @@ type fakeSource struct {
 	cleanups int32
 	openGate chan struct{} // when set, open waits for it (a slow snapshot)
 	hang     chan struct{} // when set, reads after the first MiB block until closed
+	stuck    int32         // how many reads did
 }
 
 type hangDisk struct {
 	transfer.SourceDisk
-	hang chan struct{}
+	hang  chan struct{}
+	stuck *int32
 }
 
 func (d hangDisk) ReadAt(p []byte, off int64) (int, error) {
 	if off >= 1<<20 {
+		atomic.AddInt32(d.stuck, 1)
 		<-d.hang // a read that never returns until the source is released
 		return 0, io.ErrUnexpectedEOF
 	}
@@ -94,7 +97,7 @@ func (f *fakeSource) pass() *passSource {
 			atomic.StoreInt32(&f.held, 1)
 			var sd transfer.SourceDisk = d
 			if f.hang != nil {
-				sd = hangDisk{d, f.hang}
+				sd = hangDisk{d, f.hang, &f.stuck}
 			}
 			return &inventory.Machine{Hostname: "fake", Disks: []inventory.Disk{d.Info()}}, []transfer.SourceDisk{sd}, func() error {
 				atomic.StoreInt32(&f.held, 0)
@@ -113,16 +116,26 @@ func (f *fakeSource) pass() *passSource {
 
 // e2eReceiver serves an image target on a test port; it returns the address.
 func e2eReceiver(t *testing.T, out string, size int64, job, token string) string {
+	return e2eReceiverThat(t, out, size, job, token, nil)
+}
+
+// e2eReceiverThat: the new VM adapts the system it received with finalize.
+func e2eReceiverThat(t *testing.T, out string, size int64, job, token string, finalize transfer.FinalizeFunc) string {
 	t.Helper()
 	tgt, err := transfer.OpenImageTarget(out, size)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { tgt.Close() })
+	return e2eServe(t, &transfer.Receiver{Disks: []transfer.TargetDisk{tgt}, Finalize: finalize}, job, token)
+}
+
+func e2eServe(t *testing.T, r *transfer.Receiver, job, token string) string {
+	t.Helper()
 	ln := e2eListen(t)
 	addr := ln.Addr().String()
 	ln.Close()
-	srv := &receiver.Server{R: &transfer.Receiver{Disks: []transfer.TargetDisk{tgt}}, Job: job, Token: token, Logf: t.Logf}
+	srv := &receiver.Server{R: r, Job: job, Token: token, Logf: logUntilTheEnd(t)}
 	go srv.Listen(addr)
 	for i := 0; i < 50; i++ {
 		if c, err := net.Dial("tcp", addr); err == nil {
@@ -132,6 +145,21 @@ func e2eReceiver(t *testing.T, out string, size int64, job, token string) string
 		time.Sleep(20 * time.Millisecond)
 	}
 	return addr
+}
+
+// logUntilTheEnd is t.Logf for a server, whose last session may end just after
+// the test has: t.Logf panics then, and the run of the whole package with it.
+func logUntilTheEnd(t *testing.T) func(string, ...interface{}) {
+	var mu sync.Mutex
+	ended := false
+	t.Cleanup(func() { mu.Lock(); defer mu.Unlock(); ended = true })
+	return func(format string, a ...interface{}) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !ended {
+			t.Logf(format, a...)
+		}
+	}
 }
 
 func randImage(t *testing.T, dir string, size int) string {
@@ -214,6 +242,7 @@ func newFakeMgr(t *testing.T) (*fakeMgr, *mgrClient) {
 	t.Cleanup(func() { srv.Close() })
 	c := newMgrClient("https://"+ln.Addr().String()+"#sha256="+fp, "enroll-secret-for-test")
 	c.id, c.secret = "n1", "s1"
+	c.accepted.Store(true)
 	return fm, c
 }
 
@@ -258,7 +287,9 @@ func TestAbortedPassThatHangsIsReleased(t *testing.T) {
 		defer close(ctl.done)
 		runPassCtl(tl.With("job2", 7), f.pass(), addr, "job2", tok, false, nil, a.sendOptions(nil), 0, nil, ctl)
 	}()
-	time.Sleep(300 * time.Millisecond) // the reader is stuck past 1 MiB
+	for i := 0; i < 1000 && atomic.LoadInt32(&f.stuck) == 0; i++ {
+		time.Sleep(10 * time.Millisecond) // until the reader is stuck past 1 MiB
+	}
 	abortPass(c, st, manager.Command{Cmd: "abort", Job: "job2", Pass: 7})
 	rep := fm.wait(t, func(r manager.Report) bool { return r.Done && r.Stopped })
 	if rep.Pass != 7 || !strings.Contains(rep.Error, "released") {
@@ -309,7 +340,7 @@ func TestHypervCheckpointRemovedWhenStopped(t *testing.T) {
 	}
 	replay := map[string]interface{}{
 		"list": map[string]interface{}{"host": "HV01", "vms": []interface{}{map[string]interface{}{"id": id, "name": "erp-hv", "state": "Running", "generation": 2}}},
-		"inventory": map[string]interface{}{"id": id, "name": "erp-hv", "state": "Running", "generation": 2, "cpus": 2, "memory": 4 << 30,
+		"inventory": map[string]interface{}{"id": id, "name": "erp-hv", "state": "Running", "generation": 2, "cpus": 2, "memory": int64(4 << 30),
 			"checkpoint_type": "Production", "disks": []interface{}{drv(disk, "")},
 			"firmware": map[string]interface{}{"secure_boot": "Off", "boot": []interface{}{map[string]interface{}{"type": "Drive", "ct": "SCSI", "cn": 0, "cl": 0}}},
 			"nics":     map[string]interface{}{"name": "Network Adapter", "mac": "00155D000001", "switch": "LAN"}},

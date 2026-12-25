@@ -14,7 +14,13 @@ package manager
 //     pass, 2 to 15 minutes). Round 11 addendum 2 (O): "progress" is a
 //     report whose numbers moved; a reader reports every 2 s also when it is
 //     stuck, and counting those kept a dead pass "syncing" for 35 minutes
-//     on the lab.
+//     on the lab;
+//   - the reader says with its polls that it runs no copy (orders.go), or
+//     was started anew while the new VM adapted the guest: the end of the
+//     pass will never be reported.
+//
+// Not a copy that is stored on the new VM whole: its reader gives the source
+// free and says after that how it ended (freesSource).
 //
 // Meanwhile the job says what was last heard (Job.Heard): the last advance
 // of the reader and, once it happened, the end of the new VM's session.
@@ -22,8 +28,10 @@ package manager
 // The pass ends as failed with the plain cause; since nothing that cannot
 // be undone happens before the guest adaptation, the automatic tries of
 // retry.go start it again (bounded, each logged). A final pass is tried the
-// same way (resumed), and the job says so. Once the receiver adapts the
-// guest, nothing here acts.
+// same way (resumed), and the job says so. While the receiver adapts the
+// guest, nothing here acts; when it is through and nobody reports the pass,
+// the same final pass is ordered again and the new VM answers at once that
+// it has finished it.
 
 import (
 	"encoding/json"
@@ -58,6 +66,7 @@ type PassHeard struct {
 	SessionError string     `json:"session_error,omitempty"`
 	Text         string     `json:"text"`
 	SessionOver  bool       `json:"session_over,omitempty"` // the new VM's session ended: a problem
+	Freeing      bool       `json:"freeing,omitempty"`      // all of it is on the new VM, the source is given free (freesSource)
 }
 
 // dataMoved: p says that more of the disks was read, compared or sent
@@ -80,7 +89,7 @@ func dataMoved(prev, p *transfer.Progress) bool {
 func (m *Manager) dataSeen(j *Job, now time.Time) {
 	at := now.UTC()
 	j.MovedAt, j.LinkTrouble = &at, nil
-	if j.RetryNo > 0 && j.RetryAt == nil && j.RetryWhy == "" {
+	if j.RetryNo > 0 && j.RetryAt == nil && (j.RetryWhy == "" || j.RetryWhy == retryWhySilent) {
 		m.retryDone(j)
 	}
 }
@@ -122,6 +131,28 @@ func (m *Manager) receiverStatus(j *Job) (transfer.Status, bool) {
 	return st, true
 }
 
+// freesMost: a source that is still being given free after this long counts as
+// one whose reader stands still.
+const freesMost = 6 * time.Hour
+
+// freesSource: all of j's running copy is stored on the new VM, and its reader
+// gives the source free. Removing a snapshot can take a platform long, and the
+// end of the copy is reported after it. The lab, 2026-12-25: SCP's task for one
+// disk's port stood still, and a copy that was complete was called lost after two
+// minutes, and again at each try; its cutover never came. In a final copy the
+// new VM has adapted the system by then as well. m.mu held.
+func (m *Manager) freesSource(j *Job, now time.Time) bool {
+	p := j.Progress
+	if p == nil || j.progPass != j.PassNo || now.Sub(j.progAt) > freesMost {
+		return false
+	}
+	st, ok := m.receiverStatus(j)
+	if !ok || !st.Updated.After(j.Passes[len(j.Passes)-1].Start) {
+		return false
+	}
+	return p.Phase == "done" && st.Phase == "idle" && st.LastError == "" || p.Phase == "finalizing" && st.Phase == "finalized"
+}
+
 // passDeadCause: why the running pass of j is over although no end was
 // reported ("" when nothing says so). m.mu held.
 func (m *Manager) passDeadCause(j *Job, now time.Time) string {
@@ -140,7 +171,7 @@ func (m *Manager) passDeadCause(j *Job, now time.Time) string {
 	if j.progAt.After(last) {
 		last = j.progAt
 	}
-	if now.Sub(last) < j.silenceLimit() {
+	if now.Sub(last) < j.silenceLimit() || m.freesSource(j, now) {
 		return ""
 	}
 	if m.readerRetrying(j, now) {
@@ -164,6 +195,10 @@ func (m *Manager) passDeadCause(j *Job, now time.Time) string {
 func (m *Manager) passWatchTick() {
 	now := m.now()
 	for _, j := range m.Jobs {
+		if why := m.passOrphaned(j, now); why != "" {
+			m.orderAgain(j, why)
+			continue
+		}
 		if why := m.passDeadCause(j, now); why != "" {
 			// The source may still be at it (a link that came back): its
 			// next report on this pass takes the pass up again
@@ -185,7 +220,7 @@ var passHeardAfter = time.Minute
 
 // passHeard sets Job.Heard on a running pass that stands still. m.mu held.
 func (m *Manager) passHeard(j *Job, now time.Time) {
-	if !passRunning(j) {
+	if !passRunning(j) || now.Before(j.srcShutUntil) {
 		j.Heard = nil
 		return
 	}
@@ -195,6 +230,12 @@ func (m *Manager) passHeard(j *Job, now time.Time) {
 	}
 	if now.Sub(last) < passHeardAfter {
 		j.Heard = nil
+		return
+	}
+	if m.freesSource(j, now) {
+		if j.Heard == nil || !j.Heard.Freeing {
+			j.Heard = &PassHeard{SourceAt: last, Freeing: true, Text: "all of this copy is on the new VM since " + m.shownClock(last) + "; the source is being given free (its snapshot is removed), and the copy ends after that"}
+		}
 		return
 	}
 	h := &PassHeard{SourceAt: last}
@@ -212,6 +253,10 @@ func (m *Manager) passHeard(j *Job, now time.Time) {
 			what += fmt.Sprintf("; the copy is ended and tried again by itself at about %s", m.shownClock(last.Add(j.silenceLimit())))
 		}
 	}
+	if p := j.Progress; p != nil && p.Phase == "opening" && p.Opening != "" && !h.SessionOver {
+		j.Heard = nil // its line says what the source's opening waits for
+		return
+	}
 	h.Text = what
 	if j.Heard == nil || j.Heard.Text != h.Text {
 		j.Heard = h
@@ -224,21 +269,86 @@ func (m *Manager) shownClock(t time.Time) string { return clockAt(t) }
 // readerEnrolled: n enrolled again; a pass it ran is gone. m.mu held.
 func (m *Manager) readerEnrolled(n *Node, remote string) {
 	j := m.Jobs[n.JobID]
-	if j == nil || j.SourceNode != n.ID || !passRunning(j) {
+	if j == nil || j.SourceNode != n.ID {
+		return
+	}
+	if l := j.SourceLeft; l != nil {
+		l.asked = time.Time{} // an order the old program had is gone with it
+	}
+	if a := j.LeftAgain; a != nil {
+		a.asked = time.Time{}
+	}
+	if !passRunning(j) {
 		return
 	}
 	if st, ok := m.receiverStatus(j); ok && (st.Phase == "finalizing" || st.Phase == "finalized") {
-		return // the guest is being adapted: its own report ends the pass
+		// The new VM finishes the pass, or has done so, and the program that
+		// would report it is gone: asked for again when the new VM is
+		// through (passOrphaned).
+		j.readerNew = m.now()
+		return
 	}
-	m.endDeadPass(j, "the reader was restarted while the pass ran (it enrolled again from "+remote+"), so the pass it ran is gone (connection lost)")
+	why := ""
+	if k := m.readerKilled(n); k != "" {
+		why = k + ". "
+	}
+	m.endDeadPass(j, why+"the reader was restarted while the copy ran (it reported in again from "+remote+"), so that copy is gone (connection lost)")
+}
+
+// orphanWait: how long after the new VM finished a pass its reader, enrolled
+// again meanwhile, may still report the end of it (a program from before
+// NodeRuns that kept running and only had to sign in again).
+const orphanWait = time.Minute
+
+// passOrphaned: why nobody will report the end of j's running pass (""
+// when its reader still may): the reader says twice in a row that it runs
+// no copy, or its program was started anew while the new VM adapted the
+// guest. While the new VM is still at that, nothing is done: it is asked
+// for its answer when it is through. m.mu held.
+func (m *Manager) passOrphaned(j *Job, now time.Time) string {
+	n := m.Nodes[j.SourceNode]
+	if !passRunning(j) || j.Passes[len(j.Passes)-1].Seconds > 0 || n == nil || !n.online() || n.ordered("sync") {
+		return "" // (Seconds: its end was reported, the rest of a cutover runs)
+	}
+	none := n.runs != nil && n.runs.Job == "" && n.runsSaid >= 2
+	if !none && (j.readerNew.IsZero() || n.runs != nil) {
+		return ""
+	}
+	if st, ok := m.receiverStatus(j); ok && st.Phase == "finalizing" && m.Nodes[j.Receiver].online() {
+		if !j.readerNew.IsZero() {
+			j.readerNew = now
+		}
+		return ""
+	}
+	if !none && now.Sub(j.readerNew) < orphanWait {
+		return ""
+	}
+	if !j.readerNew.IsZero() {
+		return "the reader was started anew while the new VM finished this copy, so nobody reported its end (connection lost)"
+	}
+	return "the reader says that it runs no copy, and did not report how this one ended (connection lost)"
+}
+
+// orderAgain ends a pass that nobody runs any more and has it ordered again
+// at once: its reader is there and free. A final copy keeps its number: a
+// new VM that finished it already answers so. m.mu held.
+func (m *Manager) orderAgain(j *Job, why string) {
+	lost := j.PassNo
+	m.endDeadPass(j, why)
+	j.LostPass = lost
+	if j.RetryAt != nil && j.RetryNo == 1 {
+		now := m.now()
+		j.RetryAt = &now
+	}
+	m.save()
 }
 
 func (m *Manager) endDeadPass(j *Job, why string) {
 	final := j.final || j.State == "cutover"
-	m.jt(j).Event(trace.Warn, "pass.lost", "the manager ends the pass: "+why, trace.F{"pass": j.PassNo, "final": final})
+	m.jt(j).Event(trace.Warn, "pass.lost", "the manager ends the copy: "+why, trace.F{"pass": j.PassNo, "final": final})
 	m.passDone(j, nil, why)
 	if final && j.RetryAt != nil {
-		j.logStep(trace.Warn, "cutover.retry", trace.PhStart, fmt.Sprintf("the cutover's final pass is started again by itself at %s: nothing was switched, the guest was not adapted yet",
+		j.logStep(trace.Warn, "cutover.retry", trace.PhStart, fmt.Sprintf("the final copy is started again by itself at %s: nothing was switched and the copied system was not adapted yet",
 			clockAt(*j.RetryAt)), nil)
 	}
 	m.save()

@@ -59,7 +59,7 @@ func (m *Manager) setTarget(id string, given *Target, a *Account, remake bool) (
 	case j.State == "cutover" || j.State == "done" || j.ThenCutover:
 		return nil, errors.New("the cutover has started or is over: the target cannot change any more")
 	case j.busy != "":
-		return nil, fmt.Errorf("the job is %s; try again in a moment", j.busy)
+		return nil, errBusy(j.busy)
 	}
 	n := m.Nodes[j.SourceNode]
 	name := j.Name
@@ -74,7 +74,7 @@ func (m *Manager) setTarget(id string, given *Target, a *Account, remake bool) (
 	if w := m.Waves[j.Wave]; w != nil {
 		waveT = w.Target
 	}
-	t, d, err := m.resolveTarget(m.Mappings, given, "", j.Origin, name, nics, waveT, a)
+	t, d, err := m.resolveTarget(m.Mappings, given, "", cardNets(j, n, j.Origin), name, nics, waveT, a)
 	if err != nil {
 		return nil, err
 	}
@@ -151,8 +151,7 @@ func (m *Manager) setTarget(id string, given *Target, a *Account, remake bool) (
 		j.logStep(trace.Warn, "job.target", trace.PhOK, fmt.Sprintf("the new VM %q was deleted with its disks, as chosen, to be made again with the new target: %d copy(ies) so far are lost and the first copy runs again. The source was not touched%s", was, copies, kept), trace.F{"vm": was, "copies_lost": copies})
 	}
 	j.Target, j.Destination, j.SCP = t, d, tmp.SCP
-	b, _ := json.Marshal(t)
-	j.logStep(trace.Info, "job.target", trace.PhOK, "the target was changed: "+string(b), trace.F{"destination": d, "target": t})
+	j.logStep(trace.Info, "job.target", trace.PhOK, "the target was changed: "+orUnknown(t.Words()), trace.F{"destination": d, "target": t})
 	m.save()
 	return j, nil
 }
@@ -174,7 +173,7 @@ func (m *Manager) ApplyRules(id string, a *Account) (bool, error) {
 	case j.State == "cutover" || j.State == "done" || j.ThenCutover:
 		return false, errors.New("the cutover has started or is over: the target cannot change any more")
 	case j.busy != "":
-		return false, fmt.Errorf("the job is %s; try again in a moment", j.busy)
+		return false, errBusy(j.busy)
 	case j.Target == nil || j.Target.Rule == "" || j.Target.Rule == "given":
 		return false, errors.New("where this machine goes was chosen for it, not by a rule: change it on the machine's page (Change where it goes)")
 	case j.VM != nil:
@@ -193,7 +192,7 @@ func (m *Manager) ApplyRules(id string, a *Account) (bool, error) {
 	if w := m.Waves[j.Wave]; w != nil {
 		waveT = w.Target
 	}
-	t, d, err := m.resolveTarget(m.Mappings, nil, "", j.Origin, name, nics, waveT, a)
+	t, d, err := m.resolveTarget(m.Mappings, nil, "", cardNets(j, n, j.Origin), name, nics, waveT, a)
 	if err != nil {
 		return false, err
 	}
@@ -227,13 +226,31 @@ func (m *Manager) ApplyRules(id string, a *Account) (bool, error) {
 	}
 	was := j.Target.Rule
 	j.Target, j.Destination, j.SCP = t, d, tmp.SCP
-	b, _ := json.Marshal(t)
-	j.logStep(trace.Info, "job.target", trace.PhOK, fmt.Sprintf("the mapping rules were applied again: placed by %q now (it was %q). The target: %s", t.Rule, was, b), trace.F{"destination": d, "target": t, "rule": t.Rule, "was": was})
+	by := func(rule string) string {
+		if rule == "" {
+			return "no rule"
+		}
+		return fmt.Sprintf("the rule %q", rule)
+	}
+	j.logStep(trace.Info, "job.target", trace.PhOK, fmt.Sprintf("the mapping rules were applied again: placed by %s now, before by %s. The target: %s", by(t.Rule), by(was), orUnknown(t.Words())), trace.F{"destination": d, "target": t, "rule": t.Rule, "was": was})
 	m.save()
 	return true, nil
 }
 
 var errNoSuchJob = errors.New("no such job")
+
+// errBusy: hcimig is at work on the machine (what), and the order can be given
+// again in a moment.
+type errBusy string
+
+func (e errBusy) Error() string {
+	return "hcimig is at work on this machine (" + string(e) + "): try again in a moment"
+}
+
+func isBusy(err error) bool {
+	var b errBusy
+	return errors.As(err, &b)
+}
 
 // hJobTarget: PUT /api/jobs/{id}/target with a target.
 func (m *Manager) hJobTarget(w http.ResponseWriter, r *http.Request, id string) {

@@ -225,7 +225,7 @@ var reportTmpl = template.Must(template.New("report").Funcs(template.FuncMap{
 <div class="wrap"><table>
 <tr><th class="r">{{index $.W "g.tier"}}</th><th>{{$.W.machine}}</th><th>{{$.W.state}}</th><th>{{index $.W "g.part"}}</th><th>{{index $.W "g.moment"}}</th><th>{{index $.W "g.started"}}</th><th>{{index $.W "g.up"}}</th></tr>
 {{range .Machines}}<tr><td class="r">{{.Tier}}</td><td><b>{{.Name}}</b></td><td>{{.State}}</td><td>{{index $.W (print "gs." .Status)}}{{if .Note}}<div class="sub">{{gw .Note}}</div>{{end}}</td>
-<td class="nw">{{if .Moment.IsZero}}—{{else}}{{clock .Moment}}<div class="sub">{{index $.W (print "gm." .MomentHow)}}{{if .PausedSecs}} · {{wf $.W "g.paused" (durw $.W .PausedSecs)}}{{end}}{{with .RanOn}}{{if and (not .Kept) .Seconds}} · {{wf $.W "g.ranon" (durw $.W .Seconds)}}{{end}}{{end}}</div>{{end}}</td>
+<td class="nw">{{if .Moment.IsZero}}—{{else}}{{clock .Moment}}<div class="sub">{{index $.W (print "gm." .MomentHow)}}{{if .PausedSecs}} · {{wf $.W "g.paused" (durw $.W .PausedSecs)}}{{end}}{{with .RanOn}}{{if .Net}} · {{wf $.W "g.netshut" (durw $.W .Seconds)}}{{else if and (not .Kept) .Seconds}} · {{wf $.W "g.ranon" (durw $.W .Seconds)}}{{end}}{{end}}</div>{{end}}</td>
 <td class="nw">{{if .Started.IsZero}}—{{else}}{{when .Started}}{{end}}</td><td>{{if .Up.IsZero}}—{{else}}{{when .Up}}{{end}}{{if .UpHow}}<div class="sub">{{uphow .UpHow}}</div>{{end}}</td></tr>
 {{end}}</table></div></div>
 {{end}}</section>{{end}}

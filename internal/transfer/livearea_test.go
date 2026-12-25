@@ -92,3 +92,102 @@ func TestLiveAreasNeverEvidence(t *testing.T) {
 		t.Fatalf("where: %q", st.MissedWhere)
 	}
 }
+
+// A check block that differed on a running source is settled by the next copy:
+// the record names it as written by then, or it missed a write. What a file
+// system discarded meanwhile is not written and reads otherwise all the same: it
+// is among the live areas then, and nothing was missed. The same for a block that
+// a copy which did not end sent although the record did not name it.
+func TestLiveAreasSettleACheckBlock(t *testing.T) {
+	const bs, size = 64 << 10, 64 << 20
+	dir := t.TempDir()
+	src := mkImage(t, dir, "s.img", size, 33)
+	td, err := OpenImageTarget(filepath.Join(dir, "t.img"), size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer td.Close()
+	open := func(token string, written map[string][]Extent, live ...Extent) *liveAreaDisk {
+		fd, err := OpenImage(src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { fd.Close() })
+		return &liveAreaDisk{trackDisk: &trackDisk{FileDisk: fd, token: token, written: written}, live: live}
+	}
+	r := &Receiver{Disks: []TargetDisk{td}, Finalize: func(*inventory.Machine, []TargetInfo, map[string]string) (string, error) { return "", nil }}
+	for _, how := range []string{"left open by the last copy", "sent by a copy that did not end"} {
+		for _, discarded := range []bool{true, false} {
+			before, _ := passDisks(t, r, []SourceDisk{open("c1", nil)}, SendOptions{BlockSize: bs, Workers: 4})
+			memo, o := *before.Memo, SendOptions{BlockSize: bs, Workers: 4}
+			if how == "left open by the last copy" {
+				memo.Pending = [][]int64{{500 * bs}}
+			} else {
+				o.Seen = NewSeen()
+				o.Seen.fit(bs)
+				o.Seen.noteOutside(0, 500*bs)
+			}
+			o.Last = &memo
+			d := open("c1", map[string][]Extent{"c1": {{Offset: 10 * bs, Length: bs}}}, Extent{Offset: 90 * bs, Length: bs})
+			if discarded {
+				d.live = append(d.live, Extent{Offset: 500*bs + 4096, Length: 4096})
+			}
+			res, _ := passDisks(t, r, []SourceDisk{d}, o)
+			if res.ReportWrong == discarded || len(res.Disks[0].CheckPending) > 0 {
+				t.Errorf("%s, discarded: %v: wrong %v, left open %v", how, discarded, res.ReportWrong, res.Disks[0].CheckPending)
+			}
+			if discarded && d.reads > unchangedCheck+3 {
+				t.Errorf("%s: %d blocks were read", how, d.reads)
+			}
+		}
+	}
+}
+
+// freeLiveDisk is one with free space too.
+type freeLiveDisk struct {
+	*liveAreaDisk
+	free []Extent
+}
+
+func (d *freeLiveDisk) FreeAreas() []Extent { return d.free }
+
+// The end of a disk is free, and an earlier copy left it out: the new VM has zeros
+// there, the source what was deleted. A later copy reads and sends what was written,
+// and nothing of that. The check blocks that lay there stayed there once, as no used
+// block came after them: up to 256 MiB of a disk went over in every later copy, for
+// nothing. Nor is one read in free space because it was moved off a range before it
+// that is read as it lies.
+func TestNoCheckBlockInWhatWasLeftOut(t *testing.T) {
+	const bs, size = 64 << 10, 64 << 20 // 1024 blocks
+	dir := t.TempDir()
+	src := mkImage(t, dir, "s.img", size, 35)
+	td, err := OpenImageTarget(filepath.Join(dir, "t.img"), size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer td.Close()
+	free := []Extent{{Offset: 200 * bs, Length: 100 * bs}}
+	left := []Extent{{Offset: 100 * bs, Length: 100 * bs}, {Offset: 500 * bs, Length: size - 500*bs}}
+	open := func(token string, written map[string][]Extent) *freeLiveDisk {
+		fd, err := OpenImage(src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { fd.Close() })
+		return &freeLiveDisk{&liveAreaDisk{trackDisk: &trackDisk{FileDisk: fd, token: token, written: written}, live: left}, free}
+	}
+	r := &Receiver{Disks: []TargetDisk{td}, Finalize: func(*inventory.Machine, []TargetInfo, map[string]string) (string, error) { return "", nil }}
+	d := open("c1", nil)
+	d.free = append(append([]Extent(nil), free...), left...)
+	first, _ := passDisks(t, r, []SourceDisk{d}, SendOptions{BlockSize: bs, Workers: 4})
+	d = open("c2", map[string][]Extent{"c1": {{Offset: 10 * bs, Length: bs}}})
+	res, _ := passDisks(t, r, []SourceDisk{d}, SendOptions{BlockSize: bs, Workers: 4, Last: first.Memo})
+	if st := res.Disks[0]; st.SentBlocks > 1 || res.ReportWrong || d.reads < unchangedCheck || d.reads > unchangedCheck+2 {
+		t.Errorf("%d blocks sent, %d read, called wrong: %v", st.SentBlocks, d.reads, res.ReportWrong)
+	}
+	for _, off := range d.offs {
+		if overlaps(free, off, bs) || overlaps(left, off, bs) {
+			t.Fatalf("read at block %d, in what the first copy left out", off/bs)
+		}
+	}
+}

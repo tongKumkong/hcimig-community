@@ -88,6 +88,33 @@ func usable(ip net.IP) bool {
 // settings (finalize.sh, block guestaddrs): "RESULT addrs=192.0.2.10 192.0.2.11".
 const ResultAddrs = "RESULT addrs="
 
+// ResultLeases is the prefix of the line in which it names the addresses the
+// source had from DHCP, and how the DHCP server will know the new VM there
+// (finalize.sh, nic_leases): "RESULT dhcp-addrs=192.0.2.12=card 192.0.2.13=id".
+const ResultLeases = "RESULT dhcp-addrs="
+
+// The words of that line.
+const (
+	LeaseCard = "card" // by its card's MAC address: it gets another address
+	LeaseSame = "same" // by an identifier copied with the system: the same address
+	LeaseID   = "id"   // by one that is partly copied: it can be the same address
+)
+
+// LeaseOf is what the adaptation (log) said of ip in that line, "" for nothing.
+func LeaseOf(log, ip string) (word string) {
+	for _, l := range strings.Split(log, "\n") {
+		if i := strings.Index(l, ResultLeases); i >= 0 {
+			word = ""
+			for _, f := range strings.Fields(l[i+len(ResultLeases):]) {
+				if strings.HasPrefix(f, ip+"=") {
+					word = f[len(ip)+1:]
+				}
+			}
+		}
+	}
+	return word
+}
+
 // ItemsOf lists the addresses to look for: every IPv4 address the source
 // reported on its cards (a machine with hcimig on it: what it holds now,
 // fixed or leased). Only when it reported none (a VM read through its
@@ -95,7 +122,10 @@ const ResultAddrs = "RESULT addrs="
 // settings (log) are taken instead: those settings also keep what a card
 // the machine no longer has once held, and such an address may rightly be
 // another machine's today, so they are not added to a list that is
-// already complete. One address is listed once.
+// already complete. A machine started from the hcimig image reports the
+// address the image holds, not its own: those in the copied system's settings
+// come first then, and the image's after them (with the same MAC address the
+// new VM may get it from DHCP). One address is listed once.
 func ItemsOf(m *inventory.Machine, log string) []Item {
 	var out []Item
 	seen := map[string]int{}
@@ -117,12 +147,17 @@ func ItemsOf(m *inventory.Machine, log string) []Item {
 		seen[k] = len(out)
 		out = append(out, Item{IP: k, Card: card})
 	}
-	if m != nil {
-		for i, n := range m.NICs {
-			for _, a := range n.Addrs {
-				add(a, i)
+	reported := func() {
+		if m != nil {
+			for i, n := range m.NICs {
+				for _, a := range n.Addrs {
+					add(a, i)
+				}
 			}
 		}
+	}
+	if m == nil || !m.BootImage {
+		reported()
 	}
 	if len(out) > 0 {
 		return out
@@ -134,6 +169,7 @@ func ItemsOf(m *inventory.Machine, log string) []Item {
 			}
 		}
 	}
+	reported()
 	return out
 }
 

@@ -107,7 +107,7 @@ func TestRCTPausedCopyKeepsItsPointBesideTheGoodOnes(t *testing.T) {
 		ck[x.ID] = x.Detail
 	}
 	if d := ck["reference-points"]; !strings.Contains(d, "2 kept so that the next copy reads only what was written") ||
-		!strings.Contains(d, "1 of a copy that was paused or stopped part way, kept so that the next copy goes on from it (not a good copy: the next good copy removes it): erp-hv (job job-a,") ||
+		!strings.Contains(d, "1 of a copy that did not finish (paused, stopped or broken off), kept so that the next copy goes on from it (not a good copy: the next good copy removes it): erp-hv (job job-a,") ||
 		!strings.Contains(d, "a copy paused part way; compared disk SCSI 0:0 up to 1.0 MiB)") {
 		t.Fatalf("host check: %s", d)
 	}
@@ -146,7 +146,7 @@ func TestRCTPausedCopyKeepsItsPointBesideTheGoodOnes(t *testing.T) {
 }
 
 // A newer pause replaces the older one's point; the good ones stay. A
-// pause before a whole block was compared, and a copy that failed, keep
+// pause before a whole block was compared, and a copy that was refused, keep
 // nothing to go on from.
 func TestRCTOnlyTheNewestPausedCopyIsKept(t *testing.T) {
 	r := newRCTFake(t, "Running")
@@ -191,7 +191,7 @@ func TestRCTOnlyTheNewestPausedCopyIsKept(t *testing.T) {
 	}
 	for _, from := range [][]string{tn, tf} {
 		_, errs, _, _ := rctGoOnPass(t, c2, from, nil)
-		if errs[0] == nil || errs[1] == nil || !strings.Contains(errs[0].Error(), "a copy that failed, or that stopped before it had compared a whole block, keeps none") {
+		if errs[0] == nil || errs[1] == nil || !strings.Contains(errs[0].Error(), "a copy that was refused, whose VM could not be read, or that ended before it had compared a whole block, keeps none") {
 			t.Fatalf("going on: %v", errs)
 		}
 	}
@@ -221,6 +221,7 @@ func TestRCTGoingOnFallsBackForTheWholeVM(t *testing.T) {
 			for i := range l.Entries {
 				d := l.Entries[i].Disks["SCSI 0:1"]
 				d.Path = `E:\moved\data-boot.vhdx`
+				d.Base = d.Path
 				l.Entries[i].Disks["SCSI 0:1"] = d
 			}
 			c.ledgerSave(l, ledgerName(vmID, "job-a"))

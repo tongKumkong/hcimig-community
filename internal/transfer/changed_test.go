@@ -23,6 +23,7 @@ type trackDisk struct {
 	asked   []string
 	_       [0]atomic.Int64 // align32
 	reads   int64
+	bytes   int64
 	mu      sync.Mutex
 	offs    []int64
 }
@@ -41,6 +42,7 @@ func (d *trackDisk) ChangedSince(token string) ([]Extent, error) {
 }
 func (d *trackDisk) ReadAt(p []byte, off int64) (int, error) {
 	atomic.AddInt64(&d.reads, 1)
+	atomic.AddInt64(&d.bytes, int64(len(p)))
 	d.mu.Lock()
 	d.offs = append(d.offs, off)
 	d.mu.Unlock()
@@ -101,7 +103,7 @@ func TestOnlyWrittenAreasAreReadAgain(t *testing.T) {
 	}
 
 	// 2. Three places written (two of them in neighbouring blocks, one area
-	// reported twice and out of order): only those blocks and the check
+	// reported twice and out of order): only those places and the check
 	// blocks are read, and the destination ends up identical.
 	poke(100*bs+17, 0xa1)
 	poke(101*bs+5, 0xa2)
@@ -121,12 +123,12 @@ func TestOnlyWrittenAreasAreReadAgain(t *testing.T) {
 	same(t, src, dstPath, size)
 	st := res.Disks[0]
 	// Progress counts what this pass compares, not the whole disk: it ends
-	// at 100 % of the blocks read, and never passes it on the way.
+	// at 100 % of what is read, and never passes it on the way.
 	if len(prog) == 0 {
 		t.Fatal("no progress reported")
 	}
 	last := prog[len(prog)-1]
-	if want := d.reads * bs; last.TotalSize != want || last.TotalDone != want {
+	if want := d.bytes; last.TotalSize != want || last.TotalDone != want {
 		t.Fatalf("closing progress %d of %d, want %d of %d (the bytes read, not the disk size)", last.TotalDone, last.TotalSize, want, want)
 	}
 	for _, p := range prog {
@@ -140,11 +142,12 @@ func TestOnlyWrittenAreasAreReadAgain(t *testing.T) {
 	if st.Written != 4 || st.SentBlocks != 4 {
 		t.Fatalf("written areas: %d blocks reported, %d sent; want 4 and 4 (%+v)", st.Written, st.SentBlocks, st)
 	}
-	if max := int64(unchangedCheck + 4); d.reads > max || d.reads < unchangedCheck {
-		t.Fatalf("delta pass read %d blocks, want the %d check blocks and the 4 written ones", d.reads, unchangedCheck)
+	read := d.reads - 4 // the written places, and later their blocks whole, to test the report
+	if max := int64(unchangedCheck + 4); read > max || read < unchangedCheck {
+		t.Fatalf("delta pass read %d blocks, want the %d check blocks and the 4 written ones", read, unchangedCheck)
 	}
-	if st.NotRead != blocks-d.reads {
-		t.Fatalf("not read: %d, want %d", st.NotRead, blocks-d.reads)
+	if st.NotRead != blocks-read {
+		t.Fatalf("not read: %d, want %d", st.NotRead, blocks-read)
 	}
 	if res.SourceUnchanged {
 		t.Fatal("a pass that sent blocks must not be called unchanged")
@@ -221,7 +224,7 @@ func TestOnlyWrittenAreasAreReadAgain(t *testing.T) {
 	o.Last, o.Final = memo, true
 	res, fin := passDisks(t, r, []SourceDisk{d}, o)
 	same(t, src, dstPath, size)
-	if !fin || !res.FinalizeOK || res.Disks[0].SentBlocks != 1 || d.reads > unchangedCheck+1 {
+	if !fin || !res.FinalizeOK || res.Disks[0].SentBlocks != 1 || d.reads > unchangedCheck+2 {
 		t.Fatalf("final delta pass: finalized=%v ok=%v sent=%d reads=%d", fin, res.FinalizeOK, res.Disks[0].SentBlocks, d.reads)
 	}
 	if res.Memo != nil {

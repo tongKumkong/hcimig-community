@@ -60,11 +60,61 @@ func TestCutoverOfATrackingThatDoesNotAnswer(t *testing.T) {
 	if j.TrackingFail != nil || j.ResetTracking {
 		t.Fatalf("after the reset: %+v %v", j.TrackingFail, j.ResetTracking)
 	}
+	// The copy fails after the reset: it is not ordered a second time, and
+	// nothing asks from the old record's point.
+	j.State, j.ResetTracking = "synced", false
+	if err := m.orderTrackingReset(j); err != nil {
+		t.Fatal(err)
+	}
+	src := m.Nodes[j.SourceNode]
+	src.Secret = "s"
+	r := &Report{Job: j.ID, Pass: j.PassNo, Done: true, Error: "vmware: no such place", TrackingReset: "done"}
+	m.mu.Unlock()
+	err := m.report(src.ID, "s", r)
+	m.mu.Lock()
+	if err != nil || j.State != "failed" || j.ResetTracking || j.Memo != nil || !strings.Contains(logOf(j), "is not reset once more") {
+		t.Fatalf("a copy that failed after the reset: %v, state %s, ordered again %v, record %+v\n%s", err, j.State, j.ResetTracking, j.Memo, logOf(j))
+	}
+	j.State = "synced"
 	// A reader that does not know the order.
 	j.ResetTracking = true
 	m.noteTracking(j, &transfer.SendResult{Disks: []transfer.DiskStats{{}}})
 	if j.ResetTracking || !strings.Contains(logOf(j), "did not say that it reset") {
 		t.Fatalf("an older reader: %v\n%s", j.ResetTracking, logOf(j))
+	}
+}
+
+// A record that answers and is known to leave writes out (the VM was set back
+// to a snapshot): the same before a cutover, in other words, and said when the
+// record is good again.
+func TestCutoverOfATrackingInDoubt(t *testing.T) {
+	w, j := trackJob(t, "vmware", 114<<30)
+	m := w.m
+	defer m.mu.Unlock()
+	why := "the VM was set back to a snapshot since the last copy"
+	// No copy goes by the record, by choice: nothing to tell.
+	j.Params = map[string]string{"change_record": RecordOff}
+	m.noteTracking(j, &transfer.SendResult{Disks: []transfer.DiskStats{{}, {RecordDead: why, RecordDoubt: "reverted"}}})
+	if delete(j.Params, "change_record"); j.TrackingFail != nil {
+		t.Fatalf("%+v", j.TrackingFail)
+	}
+	m.noteTracking(j, &transfer.SendResult{Disks: []transfer.DiskStats{{}, {RecordDead: why, RecordDoubt: "reverted"}}})
+	f := m.forecastFor(j)
+	if !j.trackingDead() || j.TrackingFail.Doubt != "reverted" || f.Reads != "all" || f.Seconds < 1745 || !strings.Contains(f.Why, "not trusted") || !strings.Contains(f.Why, why) || strings.Contains(f.Why, "does not answer") {
+		t.Fatalf("%+v %+v", j.TrackingFail, f)
+	}
+	// Off and unchanged, the VM is copied without the record: that says
+	// nothing for it, and the next final copy compares everything all the same.
+	m.noteTracking(j, &transfer.SendResult{Disks: []transfer.DiskStats{{}, {RecordDoubt: "reverted"}}})
+	if !j.trackingDead() || m.forecastFor(j).Reads != "all" || strings.Contains(logOf(j), "is trusted again") {
+		t.Fatalf("after a copy that did not need the record: %+v", j.TrackingFail)
+	}
+	if err := m.orderTrackingReset(j); err != nil {
+		t.Fatal(err)
+	}
+	m.noteTracking(j, &transfer.SendResult{TrackingReset: "done", Disks: []transfer.DiskStats{{}, {}}})
+	if j.TrackingFail != nil || !strings.Contains(logOf(j), "is trusted again") {
+		t.Fatalf("after the reset: %+v\n%s", j.TrackingFail, logOf(j))
 	}
 }
 
@@ -89,5 +139,41 @@ func TestWindowsAgentRecordIsTrustedByDefault(t *testing.T) {
 	j.Params = map[string]string{"change_record": RecordChecked}
 	if need, _ := m.compareFirst(j); !need {
 		t.Fatal("chosen by a person: it runs")
+	}
+}
+
+// What the reader knows against the platform's record is about the source. It
+// is handed to every copy, also after a final copy (a cutover that was taken
+// back), after the new VM was started again, and to the source's next
+// migration: none of them has a memo.
+func TestTheDoubtAboutARecordStaysWithTheSource(t *testing.T) {
+	w, j := trackJob(t, "vmware", 114<<30)
+	m := w.m
+	defer m.mu.Unlock()
+	src := m.Nodes[j.SourceNode]
+	order := func(j *Job) *Command {
+		t.Helper()
+		j.State = "synced"
+		src.queue = nil
+		if err := m.startPass(j, false); err != nil {
+			t.Fatal(err)
+		}
+		for i := range src.queue {
+			if src.queue[i].Cmd == "sync" {
+				return &src.queue[i]
+			}
+		}
+		t.Fatal("no copy was ordered")
+		return nil
+	}
+	j.State = "syncing"
+	m.passDone(j, &transfer.SendResult{Records: map[string]string{"52 aa": "resized"}, Disks: []transfer.DiskStats{{}}}, "")
+	j.Memo = nil // the new VM was started again
+	if c := order(j); c.Last != nil || c.Records["52 aa"] != "resized" {
+		t.Fatalf("%+v %q", c.Last, c.Records)
+	}
+	m.passDone(j, &transfer.SendResult{}, "") // an older reader says nothing
+	if c := order(j); c.Records["52 aa"] != "resized" {
+		t.Fatalf("%q", c.Records)
 	}
 }

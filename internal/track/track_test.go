@@ -54,11 +54,13 @@ var sampleLines = []struct {
 		event{kindRqComplete, 253, 16, "FF", 18446744073709551615, 0}},
 	{"mainline with I/O priority", "          <idle>-0       [002] ..s1. 9.13: block_rq_complete: 259,0 WS () 1050624 + 8 none,0,0 [0]",
 		event{kindRqComplete, 259, 0, "WS", 1050624, 8}},
+	{"5.10 (real) a RAID 0 hands on", "     python3-412     [001] .....    88.412001: block_bio_remap: 254,0 WS 416 + 8 <- (9,0) 800",
+		event{kindRemap, 254, 0, "WS", 416, 8}},
 	{"mainline read", "   cat-55  [000] ..... 9.2: block_rq_complete: 259,0 RA () 64 + 248 be,4,0 [0]",
 		event{kindRqComplete, 259, 0, "RA", 64, 248}},
 }
 
-// Every kernel's form of the two events is read the same way: device,
+// Every kernel's form of the events is read the same way: device,
 // rwbs, start sector and number of sectors, whatever lies between them.
 func TestParseLinesOfSeveralKernels(t *testing.T) {
 	for _, c := range sampleLines {
@@ -74,7 +76,7 @@ func TestParseLinesOfSeveralKernels(t *testing.T) {
 	// Other lines are not ours.
 	for _, l := range []string{
 		"  bash-1 [000] ..... 1.0: tracing_mark_write: hello",
-		"  bash-1 [000] ..... 1.0: block_bio_remap: 8,0 W 2048 + 8 <- (8,1) 0",
+		"  bash-1 [000] ..... 1.0: block_bio_backmerge: 8,0 W 2048 + 8 [bash]",
 		"",
 	} {
 		if _, known, _ := parseEvent(l); known {
@@ -120,13 +122,13 @@ func TestParseCPUStats(t *testing.T) {
 	}
 }
 
-// Written byte ranges become 64 KiB areas: partial areas are widened,
+// Written byte ranges become 4 KiB areas: partial areas are widened,
 // adjacent ones joined, the last cut at the end of the disk, pages of the
 // sparse map crossed.
 func TestBitmapAreas(t *testing.T) {
-	b := newBitmap()
+	b := newBitmap(0)
 	b.mark(512, 512)                        // inside area 0
-	b.mark(65536, 1)                        // area 1, joins area 0
+	b.mark(Granularity, 1)                  // area 1, joins area 0
 	b.mark(10*Granularity-512, 1024)        // areas 9 and 10
 	b.mark(pageBits*Granularity-4096, 8192) // across a page boundary
 	b.mark(5000*Granularity, 200*Granularity)
@@ -142,13 +144,13 @@ func TestBitmapAreas(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v\nwant %v", got, want)
 	}
-	// A disk whose size is not a multiple of 64 KiB.
-	c := newBitmap()
+	// A disk whose size is not a multiple of an area.
+	c := newBitmap(0)
 	c.mark(1<<20, 1<<20)
-	if e := c.extents(1<<20 + 4096); !reflect.DeepEqual(e, []transfer.Extent{ext(1<<20, 4096)}) {
+	if e := c.extents(1<<20 + 512); !reflect.DeepEqual(e, []transfer.Extent{ext(1<<20, 512)}) {
 		t.Fatalf("odd size: %v", e)
 	}
-	u := newBitmap()
+	u := newBitmap(0)
 	u.or(b)
 	u.or(c)
 	if len(u.extents(1<<40)) != 5 {
@@ -171,6 +173,12 @@ type fakeKernel struct {
 	extra   map[string]string // marker message -> lines written in the same chunk after it
 	marks   []string
 	closed  bool
+	room    func() int // what grow gives; nil: there is no room
+	grown   int        // how often it was asked
+	above   []devNum   // whose remaps it shows
+	noRemap error
+	looks   [][]bool // the CPUs that each look at the buffers named
+	onLook  func()   // runs before one
 }
 
 func newFake() *fakeKernel {
@@ -216,10 +224,42 @@ func (k *fakeKernel) mark(msg string) error {
 	return nil
 }
 
-func (k *fakeKernel) cpuStats() ([]cpuStat, error) {
+func (k *fakeKernel) cpuStats(only []bool) ([]cpuStat, error) {
+	k.mu.Lock()
+	k.looks = append(k.looks, only)
+	on := k.onLook
+	k.mu.Unlock()
+	if on != nil {
+		on()
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	return append([]cpuStat(nil), k.stats...), nil
+	st := append([]cpuStat(nil), k.stats...)
+	for c := range st {
+		if only != nil && !only[c] {
+			st[c] = cpuStat{}
+		}
+	}
+	return st, nil
+}
+
+func (k *fakeKernel) grow() (kb int, tried bool) {
+	k.mu.Lock()
+	k.grown++
+	k.mu.Unlock()
+	if k.room == nil {
+		return 0, false
+	}
+	return k.room(), true
+}
+
+func (k *fakeKernel) remaps(from []devNum) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.noRemap == nil {
+		k.above = append([]devNum(nil), from...)
+	}
+	return k.noRemap
 }
 
 func (k *fakeKernel) close() error {
@@ -305,6 +345,11 @@ func bio(dev, rwbs string, sector, n uint64) string {
 	return fmt.Sprintf("  writer-77 [001] ..... 5.0: block_bio_queue: %s %s %d + %d [writer]", dev, rwbs, sector, n)
 }
 
+// remap: the md set 9:0 hands a bio on.
+func remap(dev, rwbs string, sector, n, from uint64) string {
+	return fmt.Sprintf("  writer-77 [001] ..... 5.0: block_bio_remap: %s %s %d + %d <- (9,0) %d", dev, rwbs, sector, n, from)
+}
+
 func rq(dev, rwbs string, sector, n uint64) string {
 	return fmt.Sprintf("  <idle>-0 [001] ..s1. 5.1: block_rq_complete: %s %s () %d + %d [0]", dev, rwbs, sector, n)
 }
@@ -339,6 +384,10 @@ func TestWrittenBetweenCuts(t *testing.T) {
 		bio("8,0", "N", 1<<19, 128),  // write-zeroes, 64 KiB at 256 MiB
 		bio("8,0", "FF", 0, 0),       // a flush: nothing
 	)
+	// What the reader gets to only during the cut counts after it as well.
+	if err := tr.ping(time.Second); err != nil {
+		t.Fatal(err)
+	}
 	sys.counters(8+8+4096+128, 0)
 	t2 := mustCut(t, tr)
 	got, err := tr.Since("sda", t1)
@@ -348,7 +397,7 @@ func TestWrittenBetweenCuts(t *testing.T) {
 	want := []transfer.Extent{
 		ext(0, Granularity),
 		ext((2048+128)*512/Granularity*Granularity, Granularity),
-		ext(1<<28, Granularity),
+		ext(1<<28, 64<<10),
 		ext(1<<29, 2<<20),
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -408,6 +457,7 @@ func TestTokensFromElsewhereAreRefused(t *testing.T) {
 // generations after them are believed again.
 func TestLostEventsMakeAGenerationUnknown(t *testing.T) {
 	tr, k, sys := startFake(t)
+	k.emit(rq("8,0", "FF", 0, 0)) // a request-based disk: nothing is carried
 	t1 := mustCut(t, tr)
 	k.emit(bio("8,0", "W", 0, 8), "CPU:1 [LOST 3 EVENTS]")
 	sys.counters(8, 0)
@@ -415,7 +465,7 @@ func TestLostEventsMakeAGenerationUnknown(t *testing.T) {
 	if _, err := tr.Since("sda", t1); err == nil || !strings.Contains(err.Error(), "lost") {
 		t.Fatalf("lost events, still an answer: %v", err)
 	}
-	k.emit(bio("8,0", "W", 64, 8))
+	k.emit(bio("8,0", "W", 8, 8))
 	sys.counters(16, 0)
 	t3 := mustCut(t, tr)
 	if e, err := tr.Since("sda", t2); err != nil || len(e) != 1 {
@@ -438,6 +488,190 @@ func TestLostEventsMakeAGenerationUnknown(t *testing.T) {
 	mustCut(t, tr)
 	if _, err := tr.Since("sda", t5); err == nil {
 		t.Fatal("an unreadable event, still an answer")
+	}
+}
+
+// What a lost event wrote is missing in the trace's sum for good, while the
+// kernel counts on. That gap is the loss, no kernel that hides writes. Until
+// 2026-12-24 one burst of writes ended the tracking of the disk, and every
+// later pass compared all of it.
+func TestALossDoesNotEndTheRecord(t *testing.T) {
+	tr, k, sys := startFake(t)
+	t1 := mustCut(t, tr)
+	k.emit(bio("8,0", "W", 0, 8), rq("8,0", "W", 0, 8), "CPU:1 [LOST 300 EVENTS]")
+	sys.counters(8+800, 0) // the lost ones wrote 800 sectors
+	t2 := mustCut(t, tr)
+	if _, err := tr.Since("sda", t1); err == nil || !strings.Contains(err.Error(), "lost") {
+		t.Fatalf("lost events, still an answer: %v", err)
+	}
+	k.emit(bio("8,0", "W", 1024, 8), rq("8,0", "W", 1024, 8))
+	sys.counters(8+800+8, 0)
+	mustCut(t, tr)
+	if e, err := tr.Since("sda", t2); err != nil || !reflect.DeepEqual(e, []transfer.Extent{ext(1024*512, Granularity)}) {
+		t.Fatalf("after the loss: %v %v", e, err)
+	}
+	// A kernel that hides writes is still found out.
+	sys.counters(8+800+8+4096, 0)
+	if _, err := tr.Cut("sda"); err == nil {
+		t.Fatal("cut accepted although the counters are ahead of the trace")
+	}
+}
+
+// The events of what the kernel has counted already may still be in its
+// buffers when the reader does not get to them in time. They come later.
+func TestALateReaderDoesNotEndTheRecord(t *testing.T) {
+	tr, k, sys := startFake(t)
+	tr.cfg.DrainTimeout = 50 * time.Millisecond
+	t1 := mustCut(t, tr)
+	k.mu.Lock()
+	k.stats[0].entries = 2
+	k.mu.Unlock()
+	sys.counters(8, 0)
+	t2 := mustCut(t, tr)
+	if _, err := tr.Since("sda", t1); err == nil {
+		t.Fatal("the buffers were not read empty, still an answer")
+	}
+	k.mu.Lock()
+	k.stats[0].entries = 0
+	k.mu.Unlock()
+	k.emit(bio("8,0", "W", 0, 8), rq("8,0", "W", 0, 8))
+	mustCut(t, tr)
+	if e, err := tr.Since("sda", t2); err != nil || len(e) != 1 {
+		t.Fatalf("read a little later: %v %v", e, err)
+	}
+}
+
+// On a machine whose CPUs are all busy the reader needs longer than the limit
+// for what a burst left. As long as it gets on it is waited for: a record given
+// up costs a compare of whole disks, and a final copy its end.
+func TestASlowReaderIsWaitedFor(t *testing.T) {
+	tr, k, sys := startFake(t)
+	tr.cfg.DrainTimeout = 60 * time.Millisecond
+	t1 := mustCut(t, tr)
+	k.emit(bio("8,0", "W", 0, 8), rq("8,0", "W", 0, 8))
+	k.mu.Lock()
+	k.stats[1].haveRead, k.stats[1].entries = true, 9
+	k.mu.Unlock()
+	go func() { // one event in 20 ms: three times the limit
+		for i := 0; i < 9; i++ {
+			time.Sleep(20 * time.Millisecond)
+			k.mu.Lock()
+			k.stats[1].entries--
+			k.stats[1].read++
+			k.mu.Unlock()
+		}
+	}()
+	sys.counters(8, 0)
+	began := time.Now()
+	mustCut(t, tr)
+	if e, err := tr.Since("sda", t1); err != nil || len(e) != 1 {
+		t.Fatalf("a reader that got on all the time was given up: %v %v", e, err)
+	}
+	if d := time.Since(began); d < 170*time.Millisecond {
+		t.Fatalf("the cut did not wait for it: %s", d)
+	}
+}
+
+// A disk without request events: a lost write may still have been on its way
+// when the pass read its place, and nothing carries it over. The pass after
+// that one is not told that nothing was written.
+func TestALossOnABioBasedDiskReachesIntoTheNextGeneration(t *testing.T) {
+	tr, k, sys := startFake(t)
+	mustCut(t, tr)
+	k.emit(bio("8,0", "W", 0, 8), "CPU:1 [LOST 3 EVENTS]")
+	sys.counters(8+24, 0)
+	soon := []string{mustCut(t, tr), mustCut(t, tr)}
+	later(tr)
+	after := mustCut(t, tr)
+	for i, tok := range soon {
+		if _, err := tr.Since("sda", tok); err == nil {
+			t.Fatalf("%d cut(s) after the loss: an answer that may lack a write", i+1)
+		}
+	}
+	mustCut(t, tr)
+	if _, err := tr.Since("sda", after); err != nil {
+		t.Fatalf("long after the loss: %v", err)
+	}
+}
+
+// After a loss the kernel gets a larger buffer, once for each loss. Some
+// kernels record nothing while they do that, and do not say so: what is written
+// meanwhile is in no trusted generation, and no sign of a kernel that hides
+// writes.
+func TestMoreRoomAfterALoss(t *testing.T) {
+	tr, k, sys := startFake(t)
+	for f, v := range map[string]string{"dev": "8:16", "size": "2097152", "queue/iostats": "1", "inflight": "0 0",
+		"stat": "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"} {
+		sys.file("sdb/"+f, v)
+	}
+	if err := tr.Add("sdb"); err != nil {
+		t.Fatal(err)
+	}
+	k.emit(rq("8,0", "FF", 0, 0), rq("8,16", "FF", 0, 0)) // both are request-based
+	written := uint64(0)
+	k.room = func() int {
+		written += 64 // on both disks, and no event of it
+		sys.counters(written, 0)
+		sys.file("sdb/stat", fmt.Sprintf("0 0 0 0 0 0 %d 0 0 0 0 0 0 0 0 0 0", written))
+		return 32768
+	}
+	lose := func() {
+		k.mu.Lock()
+		k.stats[1].lost += 5
+		k.mu.Unlock()
+	}
+	grown := func(want int) {
+		t.Helper()
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		if k.grown != want {
+			t.Fatalf("asked for more room %d time(s), want %d", k.grown, want)
+		}
+	}
+	mustCut(t, tr)
+	grown(0)
+	lose()
+	a1 := mustCut(t, tr)
+	grown(1)
+	b1, err := tr.Cut("sdb") // the same loss, in its generation too
+	if err != nil {
+		t.Fatal(err)
+	}
+	grown(1)
+	a2 := mustCut(t, tr)
+	b2, err := tr.Cut("sdb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for disk, tok := range map[string]string{"sda": a1, "sdb": b1} {
+		if _, err := tr.Since(disk, tok); err != nil {
+			t.Fatalf("%s: the generation after the loss: %v", disk, err)
+		}
+	}
+	// This time only sda is cut after the loss, and sdb began a generation
+	// with it: that one lacks what is written while the buffer is enlarged.
+	k.mu.Lock()
+	k.before = func(string) { k.mu.Lock(); k.stats[1].lost += 5; k.before = nil; k.mu.Unlock() }
+	k.mu.Unlock()
+	if _, err := tr.Cut("sdb"); err != nil { // lost during this cut: in both of its generations
+		t.Fatal(err)
+	}
+	b3, err := tr.Cut("sdb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lose()
+	mustCut(t, tr)
+	if _, err := tr.Cut("sdb"); err != nil {
+		t.Fatalf("what was written while the buffer was enlarged was held against the kernel: %v", err)
+	}
+	for disk, tok := range map[string]string{"sda": a2, "sdb": b3} {
+		if _, err := tr.Since(disk, tok); err == nil {
+			t.Fatalf("%s: an answer across a loss", disk)
+		}
+	}
+	if _, err := tr.Since("sdb", b2); err == nil {
+		t.Fatal("sdb: an answer across two losses")
 	}
 }
 
@@ -477,6 +711,67 @@ func TestTraceAheadOfCountersIsFine(t *testing.T) {
 	mustCut(t, tr)
 	if e, err := tr.Since("sda", t1); err != nil || len(e) != 2 {
 		t.Fatalf("%v %v", e, err)
+	}
+}
+
+// What the kernels show of a command that a program made itself: until 4.10 the
+// command, since then its size alone.
+func TestOwnCommand(t *testing.T) {
+	const none = "18446744073709551615"
+	for _, c := range []struct {
+		line       string
+		own, wrote bool
+	}{
+		{"8,0 W (2a 00 00 00 10 00 00 00 08 00) 0 + 0 [0]", true, true}, // 3.10, sg_dd
+		{"8,0 N (00 ..) 0 + 0 [0]", true, false},                        // is it there?
+		{"8,0 WS (42 00 00 00 00 00 00 00 18 00) " + none + " + 0 [0]", true, true},
+		{"8,0 WS (5f 01 00 ..) " + none + " + 0 [0]", true, false},                                    // a cluster's reservation
+		{"8,0 W (85 08 0e 00 d6 00 01 00 e0 00 4f 00 c2 00 b0 00) " + none + " + 1 [0]", true, false}, // smartctl -x
+		{"8,0 W (85 0c 0e 00 00 00 08 00 00 00 00 00 00 40 35 00) " + none + " + 8 [0]", true, true},  // an ATA write
+		{"8,0 N () " + none + " + 1 [0]", true, false},                                                // 5.14, smartctl
+		{"8,0 N () " + none + " + 128 none,0,0 [0]", true, true},
+		{"8,0 FF () " + none + " + 0 [0]", false, false},
+		{"8,0 N () 0 + 65528 [0]", false, false}, // zeroes at a place
+		{"8,0 WS () 4196352 + 8 [0]", false, false},
+		{"8,0 WS 0 + 0 [0]", false, false},
+	} {
+		line := "        (sd-pam)-812     [000] d.s..  1.0: block_rq_complete: " + c.line
+		ev, known, ok := parseEvent(line)
+		if own, wrote := ownCommand(line, ev); !known || !ok || own != c.own || wrote != c.wrote {
+			t.Errorf("%s: a program's own %v, wrote %v (%v %v)", c.line, own, wrote, known, ok)
+		}
+	}
+}
+
+// Such a command has no place and is in no counter of the kernel. What looks after
+// disks reads that way all day, also from a disk that nobody else uses: that is no
+// write that something handed on, nor does it make up for one the trace missed.
+// One that can have written leaves unknown what was written until then.
+func TestCommandsThatProgramsMakeThemselves(t *testing.T) {
+	tr, k, sys := startFake(t)
+	c := mustCut(t, tr)
+	var l []string
+	for i := 0; i < 9000; i++ {
+		l = append(l, rq("8,0", "N", noPlace, 1))
+	}
+	k.emit(append(l, bio("8,0", "W", 0, 8), rq("8,0", "W", 0, 8))...)
+	sys.counters(8, 0)
+	s := mustStep(t, tr, c)
+	if want := []transfer.Extent{ext(0, Granularity)}; s.Unseen != "" || !reflect.DeepEqual(s.Written, want) || tr.OwnWrites("sda") {
+		t.Fatalf("small ones: %+v, can have written: %v", s, tr.OwnWrites("sda"))
+	}
+	k.emit(rq("8,0", "N", noPlace, 128))
+	c = mustCut(t, tr)
+	if _, err := tr.Since("sda", s.Token); err == nil || !strings.Contains(err.Error(), "command of its own") || !tr.OwnWrites("sda") {
+		t.Fatalf("64 KiB at once: %v", err)
+	}
+	mustCut(t, tr)
+	if e, err := tr.Since("sda", c); err != nil || len(e) != 0 {
+		t.Fatalf("after it: %v %v", e, err)
+	}
+	sys.counters(16, 0)
+	if _, err := tr.Cut("sda"); err == nil {
+		t.Fatal("commands that the kernel does not count make up for a write the trace missed")
 	}
 }
 
@@ -533,7 +828,7 @@ func TestWritesDuringACutGoToBoth(t *testing.T) {
 	// The marker of the next cut is number 3 (ping took 1, the first cut 2);
 	// in the same chunk after it, one more write.
 	k.mu.Lock()
-	k.extra[tr.markMsg(3)] = bio("8,0", "W", 128, 8)
+	k.extra[tr.markMsg(3)] = bio("8,0", "W", 8, 8)
 	k.mu.Unlock()
 	sys.counters(16, 0)
 	t2 := mustCut(t, tr)
@@ -568,9 +863,11 @@ func TestBioBasedDiskCarriesTheGenerationBefore(t *testing.T) {
 	k.emit(bio("8,0", "W", 0, 8))
 	sys.counters(8, 0)
 	t2 := mustCut(t, tr)
+	later(tr) // copies are minutes apart
 	k.emit(bio("8,0", "W", 1024, 8))
 	sys.counters(16, 0)
 	t3 := mustCut(t, tr)
+	later(tr)
 	mustCut(t, tr)
 	if e, _ := tr.Since("sda", t1); len(e) != 2 {
 		t.Fatalf("from the first cut: %v", e)
@@ -628,8 +925,14 @@ func TestReaderDeath(t *testing.T) {
 	tr, k, _ := startFake(t)
 	t1 := mustCut(t, tr)
 	mustCut(t, tr)
+	if !strings.Contains(t1, "sess="+tr.Session()+"|") || tr.Session() == "" {
+		t.Errorf("the session is %q, the token %q", tr.Session(), t1)
+	}
 	k.pw.CloseWithError(errors.New("device gone"))
 	<-tr.readerDone
+	if s := tr.Session(); s != "" {
+		t.Errorf("a record that ended is named: %q", s)
+	}
 	if _, err := tr.Since("sda", t1); err == nil {
 		t.Fatal("an answer after the reader died")
 	}
@@ -656,6 +959,13 @@ func TestDisksThatCannotBeTracked(t *testing.T) {
 	if err := tr.Add("sdc"); err == nil || !strings.Contains(err.Error(), "iostats") {
 		t.Fatalf("no counters: %v", err)
 	}
+	// Its administrator switches them on, which the line in the log names: the
+	// next copy starts its record, without a new start of the agent.
+	sys.file("sdc/queue/iostats", "1")
+	sys.file("sdc/stat", "0 0 0 0 0 0 0 0 0 0 0")
+	if err := tr.Add("sdc"); err != nil {
+		t.Fatalf("the counters are on now: %v", err)
+	}
 	// An LVM volume on a partition is no reason to refuse.
 	sys.file("sdd/dev", "8:48")
 	sys.file("sdd/size", "2097152")
@@ -667,6 +977,29 @@ func TestDisksThatCannotBeTracked(t *testing.T) {
 	sys.file("dm-0/dm/uuid", "LVM-abc")
 	if err := tr.Add("sdd"); err != nil {
 		t.Fatalf("LVM on a partition: %v", err)
+	}
+}
+
+// A disk that is made larger while it is tracked (a virtual disk, a LUN: the
+// kernel keeps the device). What is written behind its old end is in every
+// answer after that: in the next copy's and at the end of a final copy.
+func TestADiskMadeLargerIsAnsweredToItsNewEnd(t *testing.T) {
+	tr, k, sys := startFake(t) // 1 GiB
+	mustCut(t, tr)
+	sys.file("sda/size", "4194304")       // 2 GiB
+	if err := tr.Add("sda"); err != nil { // as every copy does before its cut
+		t.Fatal(err)
+	}
+	t1 := mustCut(t, tr)
+	k.emit(bio("8,0", "WS", 3<<20, 8), rq("8,0", "WS", 3<<20, 8))
+	sys.counters(8, 0)
+	step := tr.Step([]string{"sda"}, []string{t1})[0]
+	want := []transfer.Extent{ext(3<<29, Granularity)}
+	if step.Err != nil || !reflect.DeepEqual(step.Written, want) {
+		t.Errorf("at the end of a final copy: %v (%v), want %v", step.Written, step.Err, want)
+	}
+	if got, err := tr.Since("sda", t1); err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("the next copy: %v (%v), want %v", got, err, want)
 	}
 }
 
@@ -704,7 +1037,7 @@ func TestBaselineWaitsForWritesOnTheirWay(t *testing.T) {
 	}
 	tr.mu.Lock()
 	d := tr.disks["sda"]
-	why := crossCheck(d, 1000+3072, false)
+	why := crossCheck(d, 1000+3072, true, false)
 	s0 := d.stat0
 	tr.mu.Unlock()
 	if s0 != 1000+3072 || why != "" {
@@ -732,6 +1065,44 @@ func TestBaselineWaitsForWritesOnTheirWay(t *testing.T) {
 	mu.Unlock()
 	if d := time.Since(t0); d > time.Second || !strings.Contains(all, "9 write(s) were on their way") {
 		t.Fatalf("after %s: %s", d, all)
+	}
+}
+
+// A LUN is taken away and another one, a newer clone, gets its name and its
+// device number, as a test database is refreshed. Kernels before 5.15 do not
+// number their devices, and this one was written more than the one before.
+func TestAnotherLUNUnderTheSameName(t *testing.T) {
+	k, sys := newFake(), newFakeSys(t)
+	sys.file("sda/device/wwid", "naa.60014050000000000000000000000001")
+	tr := newTracker(Config{SysBlock: sys.dir, Settle: time.Millisecond}.withDefaults(), k, "boot-1")
+	defer tr.Close()
+	add := func() {
+		t.Helper()
+		if err := tr.Add("sda"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wrote := func(sector, total uint64) {
+		k.emit(bio("8,0", "W", sector, 8), rq("8,0", "W", sector, 8))
+		sys.counters(total, 0)
+	}
+	add()
+	wrote(0, 8)
+	copied := mustCut(t, tr)
+
+	sys.file("sda/device/wwid", "naa.60014050000000000000000000000002")
+	wrote(4096, 8)
+	wrote(8192, 16)
+	add()
+	next := mustCut(t, tr)
+	if got, err := tr.Since("sda", copied); err == nil {
+		t.Fatalf("answered for another disk: %v", got)
+	}
+	wrote(12288, 24)
+	add()
+	mustCut(t, tr)
+	if got, err := tr.Since("sda", next); err != nil || len(got) != 1 || got[0].Offset != 12288*512 {
+		t.Fatalf("the new disk's own record: %v (%v)", got, err)
 	}
 }
 

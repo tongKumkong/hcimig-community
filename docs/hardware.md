@@ -22,6 +22,13 @@ below, or anything it depends on, is not in the image (`bootimg/hardware/check.s
 | Virtual hardware | VirtIO, VMware (`vmw_pvscsi`, `vmxnet3`), Hyper-V (`hv_storvsc`, `hv_netvsc`), Xen |
 | On top | `bonding`, `8021q` (VLAN), `dm_multipath`, md RAID 1/5/6/10, LVM; USB keyboards and a remote console's virtual keyboard (`xhci_pci`, `ehci_pci`, `uhci_hcd`, `ohci_pci`, `usbhid`) |
 
+**An NVMe disk behind Intel RST is not visible.** Many office PCs are delivered with "RAID" or "Intel RST"
+set in the BIOS. The BIOS then hides the NVMe disk behind the SATA controller, and Linux has no driver for
+that. The boot image says so: on its console, and as a line of the machine's checks when another disk could be
+read. To migrate such a PC, start its own Windows and copy it with the agent. Do not switch the BIOS to AHCI for
+the copy: its Windows does not start any more after that (0x7B). Where the PC is the *destination* and nothing on
+it is kept, AHCI is the right setting; the copied Windows has the drivers for it.
+
 **Firmware.** Some cards do nothing, or only part of what they can, without a file their driver
 loads: no link on a Broadcom NetXtreme II (`bnx2`, `bnx2x`) or a QLogic FastLinQ (`qed`/`qede`),
 "safe mode" on an Intel E810 (`ice`), no start for some QLogic Fibre Channel adapters (`qla2xxx`).
@@ -65,12 +72,45 @@ source copies, and not among the disks a destination writes to. **Secure Boot mu
 be off** while the image runs: its boot loader is not signed. A hardware RAID controller presents
 its logical drives as disks; hcimig copies those, not the physical drives behind them.
 
+**An older machine** (a 32-bit processor, or less memory) cannot start the image. Put its disk into a
+newer PC, or connect it there through a USB adapter, start that PC from the image and choose the old
+machine's disk under "Disks to copy". Or make a raw image of the disk and send it from any computer
+that reaches the manager: run the command of **Linux** or **Windows** there with `--image old.raw` put
+before `--manager`, and leave its window open until the cutover. A running Windows XP or Server 2003
+can make the image itself with Microsoft's Disk2vhd. A VHD file is made raw with
+`qemu-img convert -f vpc -O raw old.vhd old.raw` (`-f vhdx`, `-f vmdk` or `-f qcow2` for those); hcimig
+refuses it as it is, because the file would be copied and not the disk in it.
+
+**A PC or notebook under BitLocker** can ask for its 48-digit recovery key when Windows starts on it again
+after the image ran: its TPM hands the key out only to a machine that starts as before, with Secure Boot on
+and the same start order. With "device encryption" often nobody knows that there is a key. Before you start
+the image, in that Windows as administrator:
+
+1. `manage-bde -status C:` says whether C: is encrypted. If it is, `manage-bde -protectors -get C:` shows the
+   recovery key: have it at hand.
+2. In PowerShell: `Suspend-BitLocker -MountPoint C: -RebootCount 0` (Windows 7:
+   `manage-bde -protectors -disable C:`).
+
+After the copy switch Secure Boot on again, start Windows and run `Resume-BitLocker -MountPoint C:` (Windows 7:
+`manage-bde -protectors -enable C:`). Until then whoever has the disk can read it. The agent inside the running
+Windows needs none of this.
+
+**On-board RAID is not one of these** (Intel RST and VROC, HPE S100i, Dell S140 and others). The set exists
+only in the server's firmware and in a driver of the installed system, and the image sees each member as a
+disk of its own. The image recognises the marks of the known kinds and the machine's checks say it before
+the first copy. Do not copy such a server from the image: copy a running Windows with the agent, which sees
+the set as one disk. Of a mirror every disk holds the whole system, so one of them can be chosen under
+"Disks to copy".
+
+The same checks say when no system was recognised because the image has no driver for its file system
+(ReiserFS, ZFS, UFS and a few more).
+
 ### Starting a server from the image
 
 | The server is | Start it from |
 |---|---|
 | a **source** | `hcimig-source.iso` from the web console: Add a machine > **Powered-off machine**. It starts as SOURCE, reports to the manager by itself and only reads the disks |
-| a **destination** | the image of its migration: set the migration up with the destination **Manual: I create the VM**, then on the migration's page **Download the boot image for this new VM** (made for that one migration; its code works once) |
+| a **destination** | the image of its migration: set the migration up with the destination **Manual: I create the VM**, then on the migration's page **Download the boot image for this new VM** (made for that one migration; one server can be started from it, as often as needed) |
 
 Both carry the manager's address and a code. No DHCP on the server's network, a tagged VLAN or a
 bond: for a source put that into the image before you download it; on a destination set it on its
@@ -93,12 +133,25 @@ Add a machine).
   or set the manager on the console (key **3**). The whole system is loaded at once, as by the
   boot menu's "compatibility start".
 
+### Shorter outage for a physical machine: copy it twice
+
+A machine that is started from the image is off for as long as its copy takes. Where that is too long,
+for example over a slow line, do it on two evenings:
+
+1. Start the machine from the image, set it up and let the first copy end. Do not cut over.
+2. Start the machine from its own disk again. It works as before; in the console it is offline.
+3. On the evening of the move start it from the image again. hcimig knows it by its network cards and
+   goes on with the same migration. Press **Copy changes now**, then cut over.
+
+The second copy reads all disks and sends only what changed since the first. The outage of that evening
+is about the time to read the disks once, not the time to send them.
+
 ## 2. How this is checked, and what was not run
 
 | Check | What it shows |
 |---|---|
 | The build (`bootimg/hardware/check.sh`) | every driver of the table above can be loaded in the image's kernel with all it depends on, and the firmware files are in the image |
-| The emulator matrix (`bootimg/test/matrix.sh`, QEMU) | the image starts and sees its disk and its network card on: LSI MegaRAID SAS 1078 and 2108 (`megaraid_sas`), NVMe, AHCI; Intel 82576 (`igb`), 82574L (`e1000e`), `vmxnet3`; BIOS and UEFI; started from CD (IDE, SATA, VirtIO-SCSI) and from a USB stick as a server's virtual media presents it (xHCI, EHCI); with 1024 MB of memory. **LSI SAS 1068 (`mptsas`): the driver loads and the emulator's controller comes up, but the disk behind it is not found** (kernel 7.0, with a kernel warning in the driver); whether a real SAS 1068 is found is not known |
+| The emulator matrix (`bootimg/test/matrix.sh`, QEMU) | the image starts and sees its disk and its network card on: LSI MegaRAID SAS 1078 and 2108 (`megaraid_sas`), LSI SAS 1068 (`mptsas`), NVMe, AHCI; Intel 82576 (`igb`), 82574L (`e1000e`), `vmxnet3`; BIOS and UEFI; started from CD (IDE, SATA, VirtIO-SCSI) and from a USB stick as a server's virtual media presents it (xHCI, EHCI); with 1024 MB of memory. LSI SAS 1068: the kernel writes a warning of its own (`mptsas.c`) while the driver starts; the disk is there all the same |
 | The lab | VMs on Sangfor HCI and VMware ESXi only |
 | Network boot | not run |
 
@@ -140,13 +193,21 @@ that is wrong or not wanted. So:
 
 Left as it is means: no driver is added, no ramdisk rebuilt, no device or network name changed, no
 network setting or tool placed, no boot entry written; software RAID is copied as it is. Still done:
-the partition tables are re-read, a GPT's backup header is moved to the end of a larger disk, and
-hcimig's own agent is removed from the copy when the source ran it and the migration does not keep
-it. The exact list is in [changes.md](changes.md), section 4.2a.
+the partition tables are re-read, a GPT's backup header is moved to the end of a larger disk, a
+table made for sectors of 4096 bytes is written for a disk with 512, and hcimig's own agent is
+removed from the copy when the source ran it and the migration does not keep it. The exact list is in [changes.md](changes.md), section 4.2a.
 
 One exception to "by itself": a migration that turned software RAID into plain disks is adapted
 also on a physical machine, because the system has to be told about its disks. To send RAID to
 hardware unchanged, choose "left as it is" (the sets are then copied as they are).
+
+**Which disk goes where.** The source's disks, its boot disk first, go to the machine's disks in the
+order of their places: the controller's place on the PCI bus, then the disk's place on the controller.
+Disks on USB come after the SATA and SAS disks, NVMe disks come last. When one of them is too small for
+the source disk in its position, both sides are taken by size, the largest first. The names `sda` and
+`sdb` do not count: Linux can give them to other disks at every start. The log of each copy says which
+disk went where ("disk 0 (sda, 100.0 GiB) -> /dev/sdb (100.0 GiB)"). Read that line before the cutover,
+and start the server from the disk that got disk 0.
 
 The copied system must have the drivers of the destination's disk controller and network card in
 itself. It has them when it returns to the server or platform it ran on before. A system that came
@@ -207,7 +268,7 @@ hcimig iso --base hcimig-boot.iso --out server7.iso mode=source manager=... enro
 ```
 
 The web console writes the same settings into the source image it gives for download: Add a machine >
-**Powered-off machine**, "No DHCP, a tagged VLAN or a bond? Build it into the ISO" has the
+**Powered-off machine**, "No DHCP, a tagged VLAN or a bond? Build it into the boot image" has the
 address fields and, below them, VLAN tag, cards of the bond, bond mode and card. The manager refuses
 a download with a value the image would not use (`GET /dl/site.iso?vlan=&bond=&bond_mode=&nic=`).
 
@@ -239,10 +300,12 @@ switch. The emulator has neither.
 - **More than one VLAN or bond, a bridge, jumbo frames set from the console:** one bond, one tag
   and one address are what the console and the settings offer (section 5). Anything else is typed
   in the image's shell (`ip link`), or the copy uses a plain port for its time.
-- **LSI SAS 1068 and its relatives (`mptsas`: Dell SAS 5/6, older HP and IBM HBAs):** not found in
-  the emulator on this kernel (section 2). If such a controller shows no disks, send the outputs of
-  section 3; a controller in RAID mode of the same age is usually a MegaRAID (`megaraid_sas`),
-  which is found.
-- **SAN multipath:** a LUN seen over several paths appears as several disks; hcimig does not put
-  the paths together. Leave one path connected for the copy.
-- **Secure Boot:** off for the time the image runs (section 1).
+- **LSI SAS 1068 and its relatives (`mptsas`: Dell SAS 5/6, older HP and IBM HBAs):** found in the
+  emulator (section 2), not yet seen on a real server. If such a controller shows no disks, send the
+  outputs of section 3.
+- **SAN multipath:** on a machine started from this image a LUN seen over several paths appears as
+  several disks; the image does not put the paths together. Leave one path connected for the copy.
+  The agent on the running system needs nothing of that: it reads the device that the system's own
+  multipath service has made of the paths (`/dev/mapper/mpatha`), as one disk.
+- **Secure Boot:** off for the time the image runs. A PC under BitLocker needs a step before that
+  (section 1).

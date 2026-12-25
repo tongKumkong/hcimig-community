@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"path"
+	"regexp"
 	"strings"
 )
 
@@ -52,8 +54,29 @@ func loadWebAssets() map[string]webAsset {
 		sum := sha256.Sum256(b)
 		out[e.Name()] = webAsset{body: b, ctype: webTypes[path.Ext(e.Name())], etag: `"` + hex.EncodeToString(sum[:8]) + `"`}
 	}
+	// The demo is a sixth of the console and runs with ?demo=1 only: any
+	// other visit gets the page without its scripts.
+	whole := out["index.html"]
+	out[demoPage] = whole
+	whole.body = demoScripts.ReplaceAll(whole.body, nil)
+	sum := sha256.Sum256(whole.body)
+	whole.etag = `"` + hex.EncodeToString(sum[:8]) + `"`
+	out["index.html"] = whole
+	// The demo has no manager to ask: what a job's setting net_shut comes to
+	// when nobody chose (netShutAuto) is written into it.
+	demo := out["demo.js"]
+	demo.body = demoNetShut.ReplaceAll(demo.body, []byte(fmt.Sprintf("W.NET_SHUT = %v;", netShutAuto)))
+	sum = sha256.Sum256(demo.body)
+	demo.etag = `"` + hex.EncodeToString(sum[:8]) + `"`
+	out["demo.js"] = demo
 	return out
 }
+
+const demoPage = "?demo=1"
+
+var demoNetShut = regexp.MustCompile(`W\.NET_SHUT = \w+;`)
+
+var demoScripts = regexp.MustCompile(`(?m)^<script src="/ui/demo[a-z]*\.js" defer></script>\n`)
 
 // hUI serves the console: "/" is the page, "/ui/<file>" its scripts, styles
 // and icon. Anything else is not found.
@@ -62,9 +85,12 @@ func (m *Manager) hUI(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/":
 		name = "index.html"
+		if r.URL.Query().Get("demo") == "1" {
+			name = demoPage
+		}
 	case strings.HasPrefix(r.URL.Path, "/ui/"):
 		name = strings.TrimPrefix(r.URL.Path, "/ui/")
-		if name == "index.html" {
+		if name == "index.html" || name == demoPage {
 			name = ""
 		}
 	}
@@ -80,6 +106,11 @@ func (m *Manager) hUI(w http.ResponseWriter, r *http.Request) {
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Cache-Control", "no-cache")
+	h.Set("Vary", "Accept-Encoding")
+	if takesGzip(r) {
+		a = packedAsset(name)
+		h.Set("Content-Encoding", "gzip")
+	}
 	h.Set("ETag", a.etag)
 	if r.Header.Get("If-None-Match") == a.etag {
 		w.WriteHeader(http.StatusNotModified)

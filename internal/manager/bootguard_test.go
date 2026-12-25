@@ -53,7 +53,7 @@ func TestBootOrderOnlyWhereTheCutoverStopped(t *testing.T) {
 
 	// Copied, never cut over.
 	mk("synced", "synced", true, Pass{OK: true, Start: time.Now()})
-	refused("synced", "Use cutover")
+	refused("synced", "Cut over instead")
 	// A final copy that stopped half way.
 	mk("half", "failed", true, Pass{Final: true, Start: time.Now()})
 	refused("half", "not a finished final copy")
@@ -88,7 +88,7 @@ func TestBootOrderOnlyWhereTheCutoverStopped(t *testing.T) {
 	calls = nil
 	err := m.Action("raw", "boot", "")
 	m.mu.Lock()
-	if err != nil || raw.State != "done" || !strings.Contains(strings.Join(raw.Log, "\n"), "although its system was not adapted") {
+	if err != nil || raw.State != "done" || !strings.Contains(strings.Join(raw.Log, "\n"), "although its system could not be prepared") {
 		t.Fatalf("a complete copy whose adaptation failed can be started through the API, on record: %v %q\n%s", err, raw.State, strings.Join(raw.Log, "\n"))
 	}
 }

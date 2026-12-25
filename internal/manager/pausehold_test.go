@@ -108,7 +108,7 @@ func TestHeldPauseThroughTheCutover(t *testing.T) {
 		if !c.Paused || !j.srcOffHeld {
 			t.Fatalf("%s: the order does not say that the manager takes the source to be paused (order %v, job %v)", after, c.Paused, j.srcOffHeld)
 		}
-		if loggedIn(j, "NOT kept") {
+		if loggedIn(j, "was not kept") {
 			t.Fatalf("%s: a pause that was kept is called not kept", after)
 		}
 		m.mu.Unlock()
@@ -125,7 +125,7 @@ func TestHeldPauseAskedButNotKept(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.sourceOff(j, src)
-	if !loggedIn(j, "NOT kept") || loggedIn(j, "while its writes are still paused") {
+	if !loggedIn(j, "was not kept") || loggedIn(j, "while its writes are still paused") {
 		t.Fatalf("not said: %v", j.Log)
 	}
 }
@@ -266,7 +266,7 @@ func TestHeldPauseEndedByTheSourceItself(t *testing.T) {
 		t.Fatal("still marked as paused after the source's own word")
 	}
 	m.sourceOff(j, src)
-	if c := lastCmdLocked(src); c.Paused || !loggedIn(j, "NOT kept") || loggedIn(j, "while its writes are still paused") {
+	if c := lastCmdLocked(src); c.Paused || !loggedIn(j, "was not kept") || loggedIn(j, "while its writes are still paused") {
 		t.Fatalf("order paused %v, log %v", c.Paused, j.Log)
 	}
 }
@@ -295,7 +295,7 @@ func TestHeldPauseEndedAfterTheOrder(t *testing.T) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sourceSaid(j, true, 10*time.Second)
-	if j.RanOn == nil || j.RanOn.Kept || j.RanOn.Seconds < 20 || loggedIn(j, "did not run on") || !loggedIn(j, "NOT kept until it is off") {
+	if j.RanOn == nil || j.RanOn.Kept || j.RanOn.Seconds < 20 || loggedIn(j, "did not run on") || !loggedIn(j, "was not kept until it is off") {
 		t.Fatalf("ran on %+v, log %v", j.RanOn, j.Log)
 	}
 }

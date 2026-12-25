@@ -195,6 +195,23 @@ func TestListReadsIDsNotesAndAttributes(t *testing.T) {
 	}
 }
 
+// A VM that another product made and looks after says so; a server too old to
+// know that is not asked for it, or it would refuse the whole list.
+func TestManagedByAnotherProductIsRead(t *testing.T) {
+	f, _ := metaVC(t)
+	f.addVM(&fakeVM{id: "vm-9", name: "desk-0042", power: "poweredOn", cpus: 2, mem: 4096, managedBy: "com.example.desktops"})
+	c := connect(t, f)
+	vms := listByName(t, c)
+	if vms["desk-0042"].ManagedBy != "com.example.desktops" || vms["db01"].ManagedBy != "" {
+		t.Fatalf("desk-0042 %q, db01 %q", vms["desk-0042"].ManagedBy, vms["db01"].ManagedBy)
+	}
+	for v, want := range map[string]bool{"4.1": false, "5.0": true, "8.0.3.0": true, "10.1": true, "": false} {
+		if got := (&Client{version: v}).speaks(5); got != want {
+			t.Errorf("interface %q: asked %v", v, got)
+		}
+	}
+}
+
 func TestNotesAreCut(t *testing.T) {
 	long := strings.Repeat("ก", NotesMax+50)
 	got := clipText(long, NotesMax)

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -41,10 +42,10 @@ func TestOffWhilePausedOrder(t *testing.T) {
 		uninstall bool
 		want      string
 	}{
-		{"shutdown", true, "cards say:shutdown down release persist:shutdown uninstall shutdown"},
-		{"disconnect", true, "cards say:disconnect down release persist:disconnect uninstall"},
-		{"shutdown", false, "cards say:shutdown down release persist:shutdown shutdown"},
-		{"disconnect", false, "cards say:disconnect down release persist:disconnect"},
+		{"shutdown", true, "cards say:shutdown down release stay persist:shutdown uninstall shutdown"},
+		{"disconnect", true, "cards say:disconnect down release stay persist:disconnect uninstall"},
+		{"shutdown", false, "cards say:shutdown down release stay persist:shutdown shutdown"},
+		{"disconnect", false, "cards say:disconnect down release stay persist:disconnect"},
 	} {
 		var got []string
 		var mu sync.Mutex
@@ -55,6 +56,7 @@ func TestOffWhilePausedOrder(t *testing.T) {
 			cards:    func() ([]string, error) { add("cards"); return []string{"eth0", "eth1"}, nil },
 			say:      func(then string, cards []string) error { add("say:" + then); return nil },
 			down:     func(cards []string) []string { add("down"); return nil },
+			stay:     func() error { add("stay"); return nil },
 			persist:  func(then string) error { add("persist:" + then); return nil },
 			shutdown: func() error { add("shutdown"); return nil },
 		}
@@ -179,6 +181,30 @@ func TestParkedPauseWatchAndTake(t *testing.T) {
 	f2 := parkFake(t)
 	if f1.n() != 1 || f2.n() != 0 || !pauseIsKept("job1") {
 		t.Fatalf("old released %d, new released %d", f1.n(), f2.n())
+	}
+}
+
+// A manager that was away already as the copy ended: the two minutes count from
+// its last word. They began anew at the end of the copy, and on the lab
+// (2026-12-25) a database stood for 4 min 24 s after that word.
+func TestAPauseCountsFromTheManagersLastWord(t *testing.T) {
+	was := atomic.LoadInt64(&mgrContact)
+	defer func() { managerAnswered(); atomic.StoreInt64(&mgrContact, was) }()
+	for _, away := range []bool{false, true} {
+		managerAnswered()
+		atomic.StoreInt64(&mgrContact, time.Now().Add(-pauseNoContact-time.Second).UnixNano())
+		if away {
+			managerSilent()
+		}
+		parkFake(t)
+		pauseKept.Lock()
+		p := pauseKept.p
+		pauseKept.Unlock()
+		why := p.overdue(time.Now(), time.Unix(0, atomic.LoadInt64(&mgrContact)))
+		if strings.Contains(why, "the manager was not reached for 2m0s") != away {
+			t.Fatalf("away %v: %q", away, why)
+		}
+		takePause(nil)
 	}
 }
 

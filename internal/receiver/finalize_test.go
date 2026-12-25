@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/trace"
@@ -22,6 +23,28 @@ func TestParseMarker(t *testing.T) {
 	}
 	if s, st, _, m, ok := ParseMarker("##hcimig step=cleanup status=start"); !ok || s != "cleanup" || st != "start" || m != "" {
 		t.Error("marker without msg")
+	}
+}
+
+// A program of the guest that draws its progress without ending the line. The
+// reader of the output gave up at 1 MiB, and the script waited for it for ever.
+func TestFinalizeOutputWithoutLineEnds(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "fin.sh")
+	os.WriteFile(script, []byte("#!/bin/sh\nhead -c 2500000 /dev/zero | tr '\\0' .\necho\necho '##hcimig step=end status=ok'\necho finished\n"), 0o700)
+	var human string
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		human, err = FinalizeCommand(script, nil)(&inventory.Machine{}, nil, nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil || !strings.HasSuffix(human, ".\nfinished\n") || strings.Count(human, ".") != 2500000 {
+			t.Fatalf("%v, %d bytes of output", err, len(human))
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the adaptation does not end")
 	}
 }
 

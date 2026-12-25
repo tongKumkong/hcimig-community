@@ -78,6 +78,17 @@ type fakeHCI struct {
 	// plainUser: an older HCI that takes the user name as typed and refuses
 	// one longer than 90 characters (an encrypted one).
 	plainUser bool
+	// lose says what happens to one call: "" (answered), "cut" (the line
+	// drops before HCI has it), "502" (a server in front of HCI answers for
+	// it), "done-cut" and "done-502" (HCI does it, the answer is lost);
+	// "denied" (HCI's own no), "page" (an answer that is not one of HCI's).
+	lose func(method, path string) string
+	// taskAt says how far a task is (nil: each has ended), as HCI does: -1 failed.
+	taskAt func(upid string) (process int, message string)
+	// refuseCores: a VM asked for with this number of cores is refused.
+	refuseCores string
+	// dynamicEndsGB: a dynamic disk above it is refused.
+	dynamicEndsGB int
 }
 
 func (f *fakeHCI) ok(w http.ResponseWriter, data interface{}) {
@@ -88,7 +99,35 @@ func (f *fakeHCI) ok(w http.ResponseWriter, data interface{}) {
 func (f *fakeHCI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.calls = append(f.calls, r.Method+" "+r.URL.Path)
+	how := ""
+	if f.lose != nil {
+		how = f.lose(r.Method, r.URL.Path)
+	}
 	f.mu.Unlock()
+	if how == "" {
+		f.answer(w, r)
+		return
+	}
+	switch how {
+	case "denied":
+		io.WriteString(w, `{"success":0,"message":"Permission denied"}`)
+		return
+	case "page":
+		io.WriteString(w, "<html><h1>Welcome</h1></html>")
+		return
+	}
+	if strings.HasPrefix(how, "done-") {
+		f.answer(httptest.NewRecorder(), r)
+	}
+	if strings.HasSuffix(how, "502") {
+		w.WriteHeader(http.StatusBadGateway)
+		io.WriteString(w, "<html><h1>502 Bad Gateway</h1></html>")
+		return
+	}
+	panic(http.ErrAbortHandler) // the connection ends without an answer
+}
+
+func (f *fakeHCI) answer(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/vapi/extjs/network/v1.0/evswitches":
 		f.ok(w, map[string]interface{}{"evswitches": []map[string]string{{"id": "edge-1", "name": "DefaultEdge"}}})
@@ -145,7 +184,11 @@ func (f *fakeHCI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// The console's hidden frame gets this wrapped in HTML.
 		io.WriteString(w, `<pre>{"success":1,"data":"UPID:host:0:0:0:move:1:admin:"}</pre>`)
 	case "/vapi/json/log/process":
-		f.ok(w, map[string]interface{}{"process": 100})
+		at, said := 100, ""
+		if f.taskAt != nil {
+			at, said = f.taskAt(r.URL.Query().Get("upid"))
+		}
+		f.ok(w, map[string]interface{}{"process": at, "message": said})
 	case "/vapi/json/cluster/restore/upload_finish":
 		f.ok(w, nil)
 	case "/vapi/json/cluster/vm/41/info_brief":
@@ -154,6 +197,8 @@ func (f *fakeHCI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.ok(w, map[string]interface{}{"name": "without-tools", "vtool_installed": 0})
 	case "/vapi/json/cluster/vm/43/info_brief":
 		f.ok(w, map[string]interface{}{"name": "older-hci"})
+	case "/vapi/json/cluster/vm/44/info_brief":
+		io.WriteString(w, `{"success":0,"message":"Internal error"}`)
 	case "/vapi/json/cluster/vm/45/info_brief":
 		// As the lab HCI answers for a deleted VM and for one in its
 		// Recycle Bin (read there on 2026-12-06).

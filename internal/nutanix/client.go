@@ -12,8 +12,11 @@
 //     /images/{uuid} and /snapshots/{uuid}), also after errors and when the
 //     context of the session is cancelled.
 //
-// Neither API offers changed-block tracking, so every pass reads the whole
-// disk; hcimig compares block hashes and sends only blocks that differ.
+// Disks are read over iSCSI from a volume group cloned from the snapshot
+// where the cluster has a Data Services IP (vg.go), through images else.
+// What changed between two snapshots is asked where both are those of a
+// protection domain (pd.go, changes.go, regions.go); without that every
+// pass reads the whole disk, and only blocks that differ are sent.
 //
 // STATUS: run against one real cluster (AOS 7.3 on Prism Element; the
 // versions really run are platform.TestedVersions, every other version
@@ -60,6 +63,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"hcimig/internal/trace"
@@ -128,16 +132,43 @@ type About struct {
 	// (cluster_external_data_services_ipaddress), where volume groups
 	// are reached on port 3260; empty when none is set.
 	DataServices string
+	// VolumesAddress is the same in a network of its own for iSCSI (network
+	// segmentation of Volumes); empty for a cluster without one.
+	VolumesAddress string
+	Nodes          int // num_nodes: each runs a controller VM
+}
+
+// iscsiAddresses: where volume groups may be reached. A cluster with a network
+// of its own for iSCSI serves it there, and often no longer at the ordinary
+// address.
+func (a About) iscsiAddresses() []string {
+	var l []string
+	for _, x := range []string{a.VolumesAddress, a.DataServices} {
+		if x != "" && (len(l) == 0 || l[0] != x) {
+			l = append(l, x)
+		}
+	}
+	return l
+}
+
+// storage is the cluster as copies take turns by it. One that nobody named is
+// called "Unnamed" by Nutanix, like every other one: then its address.
+func (c *Client) storage() (name string, nodes int) {
+	if name = c.about.Name; name == "" || strings.EqualFold(name, "Unnamed") {
+		name = strings.TrimSuffix(strings.TrimPrefix(c.base, "https://"), ":9440")
+	}
+	return name, c.about.Nodes
 }
 
 // Client is a connection to one Prism Element cluster. It is safe for
-// concurrent use. There is no session: every request carries HTTP basic
-// authentication.
+// concurrent use. Every request carries HTTP basic authentication, and every
+// JSON call the session cookies Prism gave (signin.go).
 type Client struct {
 	cfg   Config
 	base  string // https://host:port
 	hc    *http.Client
 	about About
+	sign  signIn
 
 	// Tunables (tests shorten them).
 	retries     int
@@ -146,6 +177,7 @@ type Client struct {
 	pollMax     time.Duration
 	callTimeout time.Duration
 	readTimeout time.Duration
+	relogin     time.Duration // how long a lost iSCSI session is signed in to again
 
 	rmu   sync.Mutex
 	rstat readStats
@@ -156,6 +188,13 @@ type Client struct {
 	// nothing better is known; lost when the process ends.
 	kmu           sync.Mutex
 	confirmedSnap map[string]string
+	last          looked // under kmu (look.go)
+	iscsiAt       string // under kmu: the iSCSI address that answered (vg.go)
+
+	// How changed regions are asked for (regions.go); crtDead: the last
+	// question ended because Prism answered nothing for its whole patience.
+	crt     crtTune
+	crtDead atomic.Bool
 
 	// pdDir: "<cluster id>-<incarnation id>", the directory part of a
 	// protection-domain snapshot's files (pd.go); "" when the cluster did
@@ -166,6 +205,7 @@ type Client struct {
 	// a protection domain hcimig did not make (pd.go); only those are ever
 	// deleted there.
 	pdMade map[string][]string
+	pdr    pdRoute // pdwait.go
 }
 
 type readStats struct {
@@ -276,12 +316,15 @@ func newClient(cfg Config) (*Client, error) {
 		cfg:         cfg,
 		base:        "https://" + host,
 		hc:          &http.Client{Transport: tr},
+		sign:        signIn{waits: []time.Duration{5 * time.Second, 30 * time.Second}},
 		retries:     5,
 		backoff:     500 * time.Millisecond,
 		pollMin:     500 * time.Millisecond,
 		pollMax:     5 * time.Second,
 		callTimeout: 5 * time.Minute,
 		readTimeout: 10 * time.Minute,
+		relogin:     3 * time.Minute,
+		crt:         crtDefaults(),
 	}
 	if cfg.Retries > 0 {
 		c.retries = cfg.Retries
@@ -332,10 +375,12 @@ type clusterDTO struct {
 	RegisteredToPC  bool     `json:"is_registered_to_pc"`
 	ExternalIP      string   `json:"cluster_external_ipaddress"`
 	DataServicesIP  string   `json:"cluster_external_data_services_ipaddress"`
+	VolumesAddress  textIf   `json:"segmented_iscsi_data_services_ipaddress"`
 	// ID ("<uuid-ish>::<cluster id>") and the incarnation id name the
 	// directory of a protection-domain snapshot (pd.go).
 	ID          string      `json:"id"`
 	Incarnation json.Number `json:"cluster_incarnation_id"`
+	Nodes       num         `json:"num_nodes"`
 }
 
 func (c *Client) readCluster(ctx context.Context) error {
@@ -345,7 +390,7 @@ func (c *Client) readCluster(ctx context.Context) error {
 	}
 	c.about = About{Name: cl.Name, UUID: cl.UUID, Version: cl.Version, FullVersion: cl.FullVersion,
 		Hypervisors: cl.HypervisorTypes, Functions: cl.Functions, RegisteredToPC: cl.RegisteredToPC, ExternalAddress: cl.ExternalIP,
-		DataServices: strings.TrimSpace(cl.DataServicesIP)}
+		DataServices: strings.TrimSpace(cl.DataServicesIP), VolumesAddress: string(cl.VolumesAddress), Nodes: int(cl.Nodes)}
 	if c.about.UUID == "" {
 		c.about.UUID = cl.ClusterUUID
 	}
@@ -373,6 +418,15 @@ func (c *Client) readCluster(ctx context.Context) error {
 		c.logf("nutanix: cluster %q did not report hypervisor_types; assuming AHV", cl.Name)
 	}
 	return nil
+}
+
+// upgrading: an AOS upgrade runs on the cluster now.
+func (c *Client) upgrading(ctx context.Context) bool {
+	var cl struct {
+		Now bool `json:"is_upgrade_in_progress"`
+	}
+	_, err := c.call(ctx, "GET", v2Base, "/cluster", nil, nil, &cl)
+	return err == nil && cl.Now
 }
 
 // About returns what the cluster said about itself.
@@ -469,10 +523,17 @@ func (c *Client) call(ctx context.Context, method, api, path string, q url.Value
 			return 0, err
 		}
 	}
+	refused := 0
 	for attempt := 0; ; attempt++ {
+		asked := time.Now()
 		status, err := c.callOnce(ctx, method, api, path, q, payload, out)
 		if err == nil {
 			return status, nil
+		}
+		if IsStatus(err, 401) && refused < signInTries && c.signInAgain(ctx, asked) {
+			refused++
+			attempt--
+			continue
 		}
 		if transient(err) && attempt < c.retries && ctx.Err() == nil {
 			c.logf("nutanix: %v (retry %d of %d)", err, attempt+1, c.retries)
@@ -498,7 +559,22 @@ func apiName(api string) string {
 	return "v2.0"
 }
 
+// callOnce makes one call. When a call with session cookies is refused it is
+// repeated at once without them: the session may have ended.
 func (c *Client) callOnce(ctx context.Context, method, api, path string, q url.Values, payload []byte, out interface{}) (int, error) {
+	status, cookie, err := c.send(ctx, method, api, path, q, payload, out)
+	if status == http.StatusUnauthorized && cookie {
+		status, _, err = c.send(ctx, method, api, path, q, payload, out)
+	}
+	if err == nil {
+		c.sign.okAt.Store(time.Now().UnixNano())
+	}
+	return status, err
+}
+
+// send is one request; cookie: it carried session cookies. A 401 ends the
+// session they are of.
+func (c *Client) send(ctx context.Context, method, api, path string, q url.Values, payload []byte, out interface{}) (status int, cookie bool, err error) {
 	shown := apiName(api) + path
 	ctx, cancel := context.WithTimeout(ctx, c.callTimeout)
 	defer cancel()
@@ -512,47 +588,54 @@ func (c *Client) callOnce(ctx context.Context, method, api, path string, q url.V
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u, rd)
 	if err != nil {
-		return 0, &APIError{Method: method, Path: shown, Err: err}
+		return 0, false, &APIError{Method: method, Path: shown, Err: err}
 	}
 	req.SetBasicAuth(c.cfg.User, c.cfg.Password)
 	req.Header.Set("Accept", "application/json")
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	sent := c.sign.addCookies(req)
+	cookie = sent != ""
 	start := time.Now()
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		e := &APIError{Method: method, Path: shown, Err: err}
 		c.traceCall(method, shown, q, 0, start, e.Error())
-		return 0, e
+		return 0, cookie, e
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		c.sign.dropCookies(req, sent)
+	} else {
+		c.sign.keepCookies(req, resp)
+	}
 	data, rerr := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if rerr != nil {
 		e := &APIError{Method: method, Path: shown, Status: resp.StatusCode, Err: fmt.Errorf("reading the HTTP %d response: %w", resp.StatusCode, rerr)}
 		c.traceCall(method, shown, q, resp.StatusCode, start, e.Error())
-		return resp.StatusCode, e
+		return resp.StatusCode, cookie, e
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		e := &APIError{Method: method, Path: shown, Status: resp.StatusCode, Message: errorMessage(data)}
 		c.traceCall(method, shown, q, resp.StatusCode, start, e.Message)
-		return resp.StatusCode, e
+		return resp.StatusCode, cookie, e
 	}
 	if out != nil {
 		if len(bytes.TrimSpace(data)) == 0 {
 			e := &APIError{Method: method, Path: shown, Status: resp.StatusCode, Message: "empty response body where JSON was expected"}
 			c.traceCall(method, shown, q, resp.StatusCode, start, e.Message)
-			return resp.StatusCode, e
+			return resp.StatusCode, cookie, e
 		}
 		if err := json.Unmarshal(data, out); err != nil {
 			e := &APIError{Method: method, Path: shown, Status: resp.StatusCode,
 				Message: fmt.Sprintf("response is not the expected JSON (%v): %s", err, snippet(data))}
 			c.traceCall(method, shown, q, resp.StatusCode, start, e.Message)
-			return resp.StatusCode, e
+			return resp.StatusCode, cookie, e
 		}
 	}
 	c.traceCall(method, shown, q, resp.StatusCode, start, "")
-	return resp.StatusCode, nil
+	return resp.StatusCode, cookie, nil
 }
 
 // traceCall records one API call: method, path, query parameter names (no
@@ -699,6 +782,18 @@ func (n *num) UnmarshalJSON(b []byte) error {
 		v = int64(f)
 	}
 	*n = num(v)
+	return nil
+}
+
+// textIf is a text of an answer that hcimig can do without: something else in
+// its place is no text, and no reason to refuse the whole answer.
+type textIf string
+
+func (t *textIf) UnmarshalJSON(b []byte) error {
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		*t = textIf(strings.TrimSpace(s))
+	}
 	return nil
 }
 

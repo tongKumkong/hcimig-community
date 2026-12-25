@@ -73,7 +73,11 @@ type serviceContent struct {
 	// CustomFields: the manager of custom attribute names (metadata.go);
 	// empty on servers that have none.
 	CustomFields moRef
-	About        About
+	// EventManager: what happened to a VM (recorddoubt.go).
+	EventManager moRef
+	// PerfManager: how long a VM's disks take (vmwait.go).
+	PerfManager moRef
+	About       About
 }
 
 // Client is a logged-in vSphere session. It is safe for concurrent use.
@@ -101,6 +105,8 @@ type Client struct {
 	pollMin     time.Duration
 	pollMax     time.Duration
 	readTimeout time.Duration
+	// now is this machine's clock (hostclock.go).
+	now func() time.Time
 
 	rmu   sync.Mutex // read statistics for the trail
 	rstat readStats
@@ -108,8 +114,22 @@ type Client struct {
 	// preferNFC: /folder refused a running VM's disk here (ESXi 7 and
 	// later): running disks are opened over NFC at once (nfcread.go).
 	preferNFC int32
+	// ways: by host name, whether its disks are read over NFC although
+	// /folder serves them (a bool, way.go).
+	ways sync.Map
+	// nfcAddr: by the host name of a ticket, the address that answered
+	// (a string, hostaddr.go).
+	nfcAddr sync.Map
+	// nfcSaid: by host and ESXi build, what its NFC service said when it was
+	// asked whether it can be read from (an error or nil, oldhost.go).
+	nfcSaid sync.Map
+	// nfcSvc: the server's NFC service (a moRef, nfcTicket).
+	nfcSvc atomic.Value
 	// space: the floor notes of an inventory are held against (SetSpace).
 	space atomic.Value
+	// waitIDsOf: the server's numbers of the counters in vmwait.go (a
+	// [2][2]string).
+	waitIDsOf atomic.Value
 }
 
 // readStats aggregates ranged disk reads into one event per 30 s.
@@ -211,6 +231,7 @@ func newClient(cfg Config) (*Client, error) {
 		pollMin:     200 * time.Millisecond,
 		pollMax:     2 * time.Second,
 		readTimeout: 10 * time.Minute,
+		now:         time.Now,
 	}
 	c.sdk = c.base + "/sdk"
 	return c, nil
@@ -285,8 +306,8 @@ func (c *Client) traceSOAP(method string, start time.Time, err error) {
 		}
 		f["error"] = err.Error()
 		lvl, msg = trace.Warn, msg+": "+err.Error()
-		if method == "Login" || IsFault(err, "NotAuthenticated") {
-			lvl = trace.Debug // expected during sign-in and session renewal
+		if method == "Login" || IsFault(err, "NotAuthenticated") || method == "QueryDateTime" {
+			lvl = trace.Debug // expected during sign-in and session renewal, and of an account that may not ask for a host's clock
 		}
 	}
 	tl.Event(lvl, "api.vsphere", msg, f)
@@ -408,6 +429,8 @@ func (c *Client) serviceContent() error {
 		AuthorizationManager: rv.child("authorizationManager").ref(),
 		LicenseManager:       rv.child("licenseManager").ref(),
 		CustomFields:         rv.child("customFieldsManager").ref(),
+		EventManager:         rv.child("eventManager").ref(),
+		PerfManager:          rv.child("perfManager").ref(),
 		About: About{
 			Name:       rv.str("about", "name"),
 			FullName:   rv.str("about", "fullName"),
@@ -589,6 +612,9 @@ var idempotent = map[string]bool{
 	"RetrievePropertiesEx":         true,
 	"ContinueRetrievePropertiesEx": true,
 	"QueryChangedDiskAreas":        true,
+	"CurrentTime":                  true,
+	"QueryDateTime":                true,
+	"QueryEvents":                  true,
 	"CreateContainerView":          true,
 	"DestroyView":                  true,
 }

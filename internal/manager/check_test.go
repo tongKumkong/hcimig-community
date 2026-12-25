@@ -333,22 +333,29 @@ func TestHypervCheckSaysWhenAskedAndPassesTheCleanUp(t *testing.T) {
 	if got == nil || got.Options["remove_left_over"] != "1" {
 		t.Fatalf("the host agent was not asked to remove what is left over: %+v", got)
 	}
+	if v, told := got.Options["copying"]; !told || v != "" {
+		t.Fatalf("the host agent was not told that nothing copies now: %+v", got)
+	}
 	// The host's answer says what it removed: one line in the record for
 	// the connection, each point named, once.
 	st.Host.Check = &compat.Report{Kind: "hyperv", Target: "HV01", When: time.Now().UTC(), Checks: []compat.Check{{ID: "powershell", Title: "PowerShell answers", Status: compat.OK},
 		{ID: "left-over-removed", Title: "Reference points left over from an earlier copy or job, removed on request", Status: compat.OK,
-			Detail: "1 removed: hcimig-job-a-20261206T092537Z on VM erp-hv (job job-a)"}}}
+			Detail: "1 removed: hcimig-job-a-20261206T092537Z on VM erp-hv (job job-a)"},
+		{ID: "left-checkpoints-removed", Title: "Checkpoints left by an earlier copy, removed on request", Status: compat.OK, Detail: "1 removed, Hyper-V merges the files now"}}}
 	st.Host.Check.Finish()
 	b, _ = json.Marshal(st)
 	pollCmds(t, m, n, b)
 	pollCmds(t, m, n, b)
-	lines := 0
+	lines, cps := 0, 0
 	for _, e := range m.tr.Recent(5000) {
 		if e.Step == "check" && strings.Contains(e.Msg, "connection HV01: reference points left over from an earlier copy or job, removed on request: 1 removed: hcimig-job-a-20261206T092537Z on VM erp-hv (job job-a)") {
 			lines++
 		}
+		if e.Step == "check" && strings.Contains(e.Msg, "connection HV01: checkpoints left by an earlier copy, removed on request: 1 removed") {
+			cps++
+		}
 	}
-	if lines != 1 {
+	if lines != 1 || cps != 1 {
 		t.Fatalf("the clean-up's result is in the record %d times", lines)
 	}
 	// A plain check does not ask for the clean-up.
@@ -380,7 +387,8 @@ func TestCollectorReachIsPartOfTheCheck(t *testing.T) {
 	}
 	st, _ := json.Marshal(collector.Status{Collector: true, VMs: []collector.VMStatus{}, Reach: []collector.Reach{{URL: f.srv.URL, At: time.Now().UTC().Add(time.Second),
 		Check: compat.Check{ID: "collector-reach", Title: "The collector reaches the vSphere server", Status: compat.Fail, Detail: "dial tcp: i/o timeout",
-			Needs: []string{compat.NeedCollector}}}}})
+			Needs: []string{compat.NeedCollector}}}, {URL: f.srv.URL, At: time.Now().UTC().Add(time.Second),
+		Check: compat.Check{ID: "nfc-port", Title: "Reach the ESXi hosts on TCP port 902", Status: compat.OK, Detail: "from the collector"}}}})
 	cmds := pollCmds(t, m, n, st)
 	asked := false
 	for _, cm := range cmds {
@@ -394,6 +402,10 @@ func TestCollectorReachIsPartOfTheCheck(t *testing.T) {
 	r, _ = connCheck(m, "esx")
 	if ck := checkOf(r, "collector-reach"); ck.Status != compat.Fail || r.Verdict != compat.Limited || r.Blocking(compat.NeedCollector) == nil {
 		t.Fatalf("%s %+v", r.Verdict, ck)
+	}
+	// It reads the VMs, so its look at the hosts is the one that counts.
+	if ck := checkOf(r, "nfc-port"); ck.Detail != "from the collector" {
+		t.Fatalf("%+v", ck)
 	}
 }
 

@@ -5,6 +5,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"hcimig/internal/inventory"
 )
 
 // Origin is where a machine comes from: the site and connection it is read
@@ -88,12 +90,17 @@ type vmRow struct {
 	Name      string   `json:"name"`
 	Power     string   `json:"power"`
 	Guest     string   `json:"guest"`
+	NoSystem  bool     `json:"-"` // Guest is not a system's name (Hyper-V: the VM's guest does not say it)
 	CPUs      int      `json:"cpus"`
 	MemoryMB  int64    `json:"memory_mb"`
 	DiskBytes int64    `json:"disk_bytes"`
-	Disks     int      `json:"disks"`
+	Disks     int      `json:"disks,omitempty"` // 0: the list does not say (HCI and a VM that is off)
 	Snapshots bool     `json:"snapshots"`
 	Notes     []string `json:"notes,omitempty"`
+	// ManagedBy (vSphere): the product that made this VM and looks after it.
+	ManagedBy string `json:"managed_by,omitempty"`
+	// Dynamic: MemoryMB is what the VM needs, not a fixed size of it.
+	Dynamic *inventory.DynamicMemory `json:"dynamic_memory,omitempty"`
 	// Blocked / Error (HCI sources): why it cannot be picked.
 	Blocked string  `json:"blocked,omitempty"`
 	Error   string  `json:"error,omitempty"`

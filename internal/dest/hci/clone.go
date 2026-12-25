@@ -32,7 +32,7 @@ import (
 // disk was ready within a minute. The firmware is sent (uefi_bios) and
 // read back, as after every edit.
 func (d *driver) CloneForTest(vm *dest.VM, name string) (*dest.VM, error) {
-	c, err := d.client()
+	c, err := d.patient()
 	if err != nil {
 		return nil, err
 	}
@@ -55,13 +55,30 @@ func (d *driver) CloneForTest(vm *dest.VM, name string) (*dest.VM, error) {
 	if err != nil {
 		return nil, sp.End(err)
 	}
-	var upid string
-	if err := c.callJSON("POST", "/vapi/json/vapimain/vm/derive_clone", body, &upid); err != nil {
-		return nil, sp.End(fmt.Errorf("HCI did not take the clone: %v", err))
+	out := &dest.VM{ID: newID, Name: name, MACs: macs, Cores: vm.Cores, Sockets: vm.Sockets}
+	for try := 1; ; try++ {
+		var upid string
+		if err = c.callJSON("POST", "/vapi/json/vapimain/vm/derive_clone", body, &upid); refused(err) && try == 1 {
+			return nil, sp.End(fmt.Errorf("HCI did not take the clone: %v", err))
+		}
+		if err == nil {
+			err = c.task(upid, 2*time.Hour)
+		}
+		if err == nil || refused(err) && try == 1 {
+			break
+		}
+		// Unanswered: HCI gave the clone's id before, so it is looked for
+		// under it, and asked for under it once more when it is not there:
+		// there is never a second one.
+		if err = c.lostCreation(out, make([]int64, diskCount(cfg)), func() {}, err); err == nil || try == 3 {
+			break
+		}
+		if no, _ := c.gone(newID); !no {
+			break
+		}
 	}
-	out := &dest.VM{ID: newID, Name: name, MACs: macs}
-	if err := c.task(upid, 2*time.Hour); err != nil {
-		return nil, sp.End(fmt.Errorf("cloning: %v", err))
+	if err != nil {
+		return nil, sp.End(fmt.Errorf("cloning: %w", err))
 	}
 	after, err := c.config(newID)
 	if err != nil {

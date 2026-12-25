@@ -21,9 +21,10 @@ import (
 // destination VM: passes over a source that is written to between passes
 // and, for a live source, while it is read; a truthful record of what was
 // written (changed-block tracking), a truthful list of unused areas, and a
-// state token while the source is quiet (a powered-off VM); lost
+// state token while the source is quiet (a powered-off VM); large writes and
+// many small ones; lost
 // connections in the middle of a pass with further attempts that remember
-// what they read (Seen), write errors on the destination, restarts of the
+// what they read (Seen) or the copy given up, write errors on the destination, restarts of the
 // destination's receiving program (empty table, no seal) between passes and
 // between attempts, verify passes (Rehash), sampling, compare-everything
 // copies (Audit), block sizes that change between passes, disks whose size
@@ -148,12 +149,21 @@ func (v *memView) ChangedSince(token string) ([]Extent, error) {
 }
 func (v *memView) Allocated() ([]Extent, bool) { return v.alloc, v.alloc != nil }
 
-// memTarget is a destination disk in memory; a write can be made to fail.
+// memTarget is a destination disk in memory; a write can be made to fail, or
+// to be the last one before the connection breaks.
 type memTarget struct {
 	mu       sync.RWMutex
 	name     string
 	data     []byte
 	failNext int32 // the next WriteAt fails
+	cutIn    int32 // the connection is cut at this write from now (0: at none)
+	cut      func()
+}
+
+func (d *memTarget) wrote() {
+	if atomic.LoadInt32(&d.cutIn) > 0 && atomic.AddInt32(&d.cutIn, -1) == 0 {
+		d.cut()
+	}
 }
 
 func (d *memTarget) Name() string { return d.name }
@@ -167,11 +177,13 @@ func (d *memTarget) WriteAt(p []byte, off int64) (int, error) {
 	if atomic.CompareAndSwapInt32(&d.failNext, 1, 0) {
 		return 0, errors.New("I/O error on the destination")
 	}
+	d.wrote()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return copy(d.data[off:], p), nil
 }
 func (d *memTarget) Zero(off, n int64) error {
+	d.wrote()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for i := off; i < off+n; i++ {
@@ -193,6 +205,11 @@ func memPass(t *testing.T, r *Receiver, disks []SourceDisk, o SendOptions) (*Sen
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
+	for _, d := range r.Disks {
+		if x, ok := d.(*memTarget); ok {
+			x.cut = func() { rcv.Close() }
+		}
+	}
 	go func() { defer close(done); defer rcv.Close(); r.Serve(rcv) }()
 	res, err := Send(snd, &inventory.Machine{Hostname: "audit", OS: "test", Firmware: "bios"}, disks, o)
 	snd.Close()
@@ -293,10 +310,13 @@ func auditJob(t *testing.T, seed int64) {
 	}
 	scribble := func(s *memSource) {
 		size := int64(len(s.data))
-		n := rint(5)
+		n, most := rint(5), int64(3*64<<10)
+		if rint(2) == 0 {
+			n, most = rint(60), 6000 // a database: small places all over the disk
+		}
 		for k := int64(0); k < n; k++ {
 			off := rint(size - 1)
-			ln := 1 + rint(3*64<<10)
+			ln := 1 + rint(most)
 			if off+ln > size {
 				ln = size - off
 			}
@@ -336,11 +356,14 @@ func auditJob(t *testing.T, seed int64) {
 		}
 		return "adapted", nil
 	}
-	newRecv := func() *Receiver { return &Receiver{Disks: targets(), Finalize: finalize, Workers: 1 + int(rint(4))} }
+	newRecv := func() *Receiver {
+		return &Receiver{Disks: targets(), Finalize: finalize, Workers: 1 + int(rint(4)), older: rint(4) == 0}
+	}
 	r := newRecv()
 	var memo *PassMemo
 	noMemo := false
 	bs := 64 << 10
+	own := rint(2) == 0 // the disks of a final copy go side by side
 
 	for pass := 0; pass < 10; pass++ {
 		final := pass >= 8
@@ -372,10 +395,14 @@ func auditJob(t *testing.T, seed int64) {
 			}
 			v := s.open(fmt.Sprintf("disk%d", i), i, hook, tag)
 			views = append(views, v)
-			disks = append(disks, v)
+			if own {
+				disks = append(disks, ownView{v})
+			} else {
+				disks = append(disks, v)
+			}
 		}
 		o := SendOptions{BlockSize: bs, Workers: 1 + int(rint(6)), Compress: rint(2) == 0, Final: final, Seen: NewSeen(),
-			Rehash: rint(8) == 0, Sample: int(rint(3)) * 5, Audit: rint(6) == 0, FixedCompression: true}
+			Rehash: rint(8) == 0, Sample: int(rint(3)) * 5, Audit: rint(6) == 0, FixedCompression: true, older: rint(6) == 0}
 		if !noMemo {
 			o.Last = memo
 		}
@@ -384,6 +411,7 @@ func auditJob(t *testing.T, seed int64) {
 		}
 		var res *SendResult
 		var err error
+		gaveUp := false
 		for attempt := 0; attempt < 6; attempt++ {
 			if attempt < 3 {
 				switch rint(5) {
@@ -393,6 +421,8 @@ func auditJob(t *testing.T, seed int64) {
 					atomic.StoreInt32(&v.failed, 0)
 				case 1: // one write on the destination fails
 					atomic.StoreInt32(&tgts[rint(int64(len(tgts)))].failNext, 1)
+				case 3: // the link breaks while the destination writes
+					atomic.StoreInt32(&tgts[rint(int64(len(tgts)))].cutIn, 1+int32(rint(40)))
 				case 2: // the destination VM restarted in the middle of the pass
 					if attempt > 0 {
 						r = newRecv()
@@ -402,18 +432,31 @@ func auditJob(t *testing.T, seed int64) {
 			if attempt > 0 && final {
 				o.ResumeFinal = true
 			}
-			trail = append(trail, fmt.Sprintf("pass %d attempt %d: live=%v bs=%d rehash=%v audit=%v auditAlloc=%v sample=%d last=%v", pass, attempt, live, o.BlockSize, o.Rehash, o.Audit, o.AuditAlloc, o.Sample, o.Last != nil))
+			trail = append(trail, fmt.Sprintf("pass %d attempt %d: older source=%v live=%v bs=%d rehash=%v audit=%v auditAlloc=%v sample=%d last=%v", pass, attempt, o.older, live, o.BlockSize, o.Rehash, o.Audit, o.AuditAlloc, o.Sample, o.Last != nil))
 			res, err = memPass(t, r, disks, o)
 			if err == nil {
 				break
 			}
 			trail = append(trail, fmt.Sprintf("  failed: %v", err))
+			for _, x := range tgts {
+				atomic.StoreInt32(&x.cutIn, 0)
+			}
 			if IsAllocWrong(err) {
 				o.AuditAlloc = true // as the agent does
 			}
 			for _, x := range tgts {
 				atomic.StoreInt32(&x.failNext, 0)
 			}
+			if pass < 9 && rint(3) == 0 {
+				gaveUp = true
+				break
+			}
+		}
+		if gaveUp {
+			// The copy (or the cutover) is given up; the next one goes by
+			// the memo of the last good copy, as the manager keeps it.
+			trail = append(trail, "  given up")
+			continue
 		}
 		if err != nil {
 			t.Fatalf("pass %d: %v", pass, err)

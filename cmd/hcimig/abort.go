@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"hcimig/internal/proto"
+	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
 
@@ -50,8 +51,12 @@ type passCtl struct {
 	paused     bool        // the stop is the manager's pause (Command.Paused): goes on later, not a person's stop
 	person     bool        // the stop is a person's pause (Command.PersonPause): goes on when it is resumed
 	holdPause  bool        // a final copy ordered to keep the pause after it (hold.go)
+	services   bool        // the chosen services are being stopped right now (serviceshere.go)
 	release    func()
 	wake       chan struct{} // closed on abort: interrupts waits
+	turn       chan struct{} // a final copy ahead of its turn in an application group (settling.go): closed when that comes; nil: none is waited for
+	turnSince  time.Time
+	turnStep   *trace.Span   // the wait for it
 	done       chan struct{} // closed when the pass goroutine ended
 }
 
@@ -220,11 +225,25 @@ func (p *passCtl) forceRelease() bool {
 }
 
 // opening: the pass has not registered how to release its source yet, so
-// the source is still being opened and there is nothing to release.
+// the source is still being opened and there is nothing to release. Or its
+// services are being stopped (services): no other copy begins beside that,
+// and they are started again when it has ended.
 func (p *passCtl) opening() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.release == nil
+	return p.release == nil || p.services
+}
+
+func (p *passCtl) servicesStop(on bool) {
+	p.mu.Lock()
+	p.services = on
+	p.mu.Unlock()
+}
+
+func (p *passCtl) servicesStopping() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.services
 }
 
 // stopOutcome waits for a stopped pass and says how it ended: "ended" (by
@@ -233,7 +252,7 @@ func (p *passCtl) opening() bool {
 // opening its source after openGrace: there was nothing to release; what
 // the opening still makes is released when it returns, by setRelease).
 // stillOpening is called once when the wait goes on because the source is
-// being opened. A stop used to say "the source was released anyway" 20 s
+// being opened, or services are being stopped. A stop used to say "the source was released anyway" 20 s
 // after it was asked while a shadow copy was still being made, with nothing
 // released yet, and the agent took the next copy beside it (the lab,
 // 2026-12-05).

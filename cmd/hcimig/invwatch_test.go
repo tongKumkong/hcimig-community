@@ -102,6 +102,26 @@ func TestPlatformReadersLookAgain(t *testing.T) {
 	}
 }
 
+// A look that nobody asked for may be the light one of the platform; the one
+// that the manager asks for is whole.
+func TestInvWatchLightLook(t *testing.T) {
+	whole, light := 0, 0
+	count := func(n *int) func() (*inventory.Machine, error) {
+		return func() (*inventory.Machine, error) { *n++; return &inventory.Machine{Hostname: "db1"}, nil }
+	}
+	w := &invWatch{take: count(&whole), look: count(&light)}
+	at := time.Unix(1_800_000_000, 0)
+	w.registered(&inventory.Machine{Hostname: "db1"}, at)
+	at = at.Add(invEvery)
+	if w.due(at); whole != 0 || light != 1 {
+		t.Fatalf("not asked: %d whole, %d light", whole, light)
+	}
+	w.now()
+	if m, _ := w.due(at); m == nil || whole != 1 || light != 1 {
+		t.Fatalf("asked: %d whole, %d light", whole, light)
+	}
+}
+
 // F4: the manager asks for a look before it makes a job: the next poll
 // carries the inventory at once, also when nothing changed.
 func TestInvWatchAskedNow(t *testing.T) {
@@ -230,5 +250,74 @@ func TestNewSignInWaitsForTheCopy(t *testing.T) {
 	st.running = false
 	if renewIfIdle(c, st); ended != 1 {
 		t.Fatal("not started again once the copy was over")
+	}
+}
+
+// A look that takes long (a busy disk) keeps no poll waiting: an order may be there. What
+// it saw goes with a later one; what the manager asked for is waited for longer.
+func TestASlowLookKeepsNoOrderWaiting(t *testing.T) {
+	most, asked := lookMost, askedMost
+	defer func() { lookMost, askedMost = most, asked }()
+	lookMost, askedMost = 20*time.Millisecond, 5*time.Second
+	go1, changed := make(chan struct{}), &inventory.Machine{Hostname: "db1", Notes: []string{"changed"}}
+	idle, takes := true, 0
+	w := &invWatch{take: func() (*inventory.Machine, error) { takes++; <-go1; c := *changed; return &c, nil }, idle: func() bool { return idle }}
+	at := time.Unix(1_800_000_000, 0)
+	w.registered(&inventory.Machine{Hostname: "db1"}, at)
+	at = at.Add(invEvery)
+	for i := 0; i < 3; i++ {
+		t0 := time.Now()
+		if m, _ := w.due(at); m != nil || time.Since(t0) > 2*time.Second {
+			t.Fatalf("poll %d waited %s for a look under way: %v", i+1, time.Since(t0), m)
+		}
+	}
+	close(go1)
+	<-w.run.done
+	m, b := w.due(at)
+	if m == nil || len(m.Notes) != 1 || takes != 1 {
+		t.Fatalf("what the look saw did not go with the next poll: %v after %d looks", m, takes)
+	}
+	w.delivered(b)
+	if m, _ := w.due(at.Add(time.Second)); m != nil || takes != 1 {
+		t.Fatalf("looked again at once: %v, %d looks", m, takes)
+	}
+
+	// Asked for by the manager: waited for.
+	go1 = make(chan struct{})
+	w.now()
+	go func(c chan struct{}) { time.Sleep(100 * time.Millisecond); close(c) }(go1)
+	if m, _ := w.due(at.Add(2 * time.Second)); m == nil || takes != 2 {
+		t.Fatalf("the look the manager asked for did not go with this poll (%d looks)", takes)
+	}
+
+	// A copy begins during a look: it waits for its end, nothing of it is sent
+	// meanwhile, and the machine is looked at again after the copy.
+	go1, lookMost = make(chan struct{}), time.Millisecond
+	at = at.Add(3 * invEvery)
+	w.due(at)
+	idle = false
+	settled := make(chan struct{})
+	go func() { w.settle(); close(settled) }()
+	select {
+	case <-settled:
+		t.Fatal("the copy began while the look still ran")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(go1)
+	<-settled
+	if m, _ := w.due(at); m != nil {
+		t.Fatal("sent during the copy")
+	}
+	idle, lookMost = true, 5*time.Second
+	changed = &inventory.Machine{Hostname: "db1", Notes: []string{"changed during the copy"}}
+	if m, _ := w.due(at.Add(time.Second)); m == nil || m.Notes[0] != changed.Notes[0] || takes != 4 {
+		t.Fatalf("not looked at after the copy (%d looks): %v", takes, m)
+	}
+
+	// After a final copy the next order takes this machine off: no look of its own accord.
+	w.next = time.Time{}
+	w.finalOver()
+	if m, _ := w.due(time.Now()); m != nil || takes != 4 {
+		t.Fatalf("looked right after the final copy (%d looks)", takes)
 	}
 }

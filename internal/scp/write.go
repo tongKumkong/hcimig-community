@@ -33,7 +33,8 @@ func (e *TaskError) Error() string {
 
 // TaskLostError: SCP gave a task id and then could not show that task (its
 // record answered 5xx for longer than taskUnread; seen on SCP 6.12.0 as
-// "task log not found" for a VM edit, 2026-12-05). Whether the task ran is
+// "task log not found" for a VM edit, 2026-12-05), or did not answer at all
+// for as long as the caller waits (Patient). Whether the task ran is
 // not known from the task: a caller that can reads the resource back.
 type TaskLostError struct {
 	ID  string
@@ -43,18 +44,155 @@ type TaskLostError struct {
 func (e *TaskLostError) Error() string { return fmt.Sprintf("following SCP task %s: %v", e.ID, e.Err) }
 func (e *TaskLostError) Unwrap() error { return e.Err }
 
+// TaskStillError: a task that SCP leaves as it is, neither done nor failed, of
+// an order that the caller can do without (Optional). Whether it was carried
+// out is not known.
+type TaskStillError struct {
+	ID, Status string
+	For        time.Duration
+	Seen       string // what SCP shows of the thing itself, in words
+}
+
+func (e *TaskStillError) Error() string {
+	return fmt.Sprintf("SCP does not say whether it did this: its task %s has said %q for %s without moving%s", e.ID, e.Status, e.For.Round(time.Second), seenText(e.Seen))
+}
+
+func seenText(seen string) string {
+	if seen == "" {
+		return ""
+	}
+	return " (" + seen + ")"
+}
+
+type optionalKey struct{}
+
+// Optional is for an order that the caller can do without: its task is not
+// waited for any longer when it has not moved for d (TaskStillError), or for a
+// quarter of it where SCP leaves its tasks as they are, and the last look at the
+// thing itself does not show it done.
+func Optional(ctx context.Context, d time.Duration) context.Context {
+	return context.WithValue(ctx, optionalKey{}, d)
+}
+
+func optional(ctx context.Context) time.Duration {
+	d, _ := ctx.Value(optionalKey{}).(time.Duration)
+	return d
+}
+
+type longerKey struct{}
+
+// Longer: the tasks of ctx may take so much longer than others (the creation of a
+// VM with large disks).
+func Longer(ctx context.Context, d time.Duration) context.Context {
+	return context.WithValue(ctx, longerKey{}, d)
+}
+
+type tellKey struct{}
+
+// Telling: what a person who waits for an order should know is said to tell
+// (the record of a machine) instead of the client's own trace.
+func Telling(ctx context.Context, tell func(string)) context.Context {
+	return context.WithValue(ctx, tellKey{}, tell)
+}
+
+func (c *Client) tell(ctx context.Context, msg string, f trace.F) {
+	if t, _ := ctx.Value(tellKey{}).(func(string)); t != nil {
+		t(msg)
+		return
+	}
+	c.tr.Event(trace.Info, "api.scp", msg, f)
+}
+
+// proof is how SCP shows elsewhere than in an order's task that the order was
+// carried out.
+type proof struct {
+	// look looks at the thing itself: whether it is as asked for, and what was
+	// seen, in words.
+	look func(context.Context) (there bool, seen string, err error)
+	// still: the task must not have moved for this long first. One that works
+	// moves or ends within it and then decides alone: SCP may show what it is
+	// still at work on.
+	still time.Duration
+	held  bool // it ended the wait
+}
+
+// soon is still for what SCP shows as it is (a VM's power), settled for what
+// it may have written down before it was done.
+func (c *Client) soon() time.Duration    { return 5 * c.pollEvery }
+func (c *Client) settled() time.Duration { return 15 * c.pollEvery }
+
+// taskStill: how long a task stays as it is before a person is told; then
+// after twice that, and so on. Var for tests.
+var taskStill = 2 * time.Minute
+
 // Wait polls a task (GET /janus/20180725/tasks/{id}) until it finishes and
 // returns its description, which lists what the task did. A failed task is
 // a *TaskError carrying SCP's description.
 func (c *Client) Wait(ctx context.Context, taskID string) (string, error) {
+	return c.follow(ctx, taskID, nil)
+}
+
+// follow is Wait for an order that SCP shows elsewhere, too. SCP 6.12 was seen
+// carrying out its orders and leaving their tasks on "waiting" for good
+// (2026-12-25: a VM off after half a minute, its task the same four minutes
+// later). So once a task stands still, the thing itself is looked at beside it,
+// half as often, and two looks in a row that show what was asked for end the
+// wait. The same day SCP could not show its tasks at all (HTTP 500 after 20
+// seconds each) and answered for the VMs: the thing is looked at right after
+// the first of these. A task that says it failed, and why, counts at once.
+func (c *Client) follow(ctx context.Context, taskID string, there *proof) (string, error) {
 	if taskID == "" {
 		return "", errors.New("scp: no task id given")
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.taskTimeout)
+	longer, _ := ctx.Value(longerKey{}).(time.Duration)
+	ctx, cancel := context.WithTimeout(ctx, c.taskTimeout+longer)
 	defer cancel()
+	one := singly(ctx)
 	start := time.Now()
-	lastProg := start
-	var unreadSince time.Time
+	lastProg, moved, tellAt := start, start, taskStill
+	var looked, unreadSince time.Time
+	word, status, desc, seen, agree, unread := "", "", "", "", 0, 0
+	away := false // SCP did not answer the last look either
+	limit := func() error {
+		return fmt.Errorf("SCP task %s still says %q after %s%s: it may still finish; look it up in SCP's operation log", taskID, status, time.Since(start).Round(time.Second), seenText(seen))
+	}
+	// shown looks at the thing. blind: the task has nothing to say.
+	shown := func(blind bool) bool {
+		if there == nil || !blind && time.Since(moved) < there.still || time.Since(looked) < 2*c.pollEvery {
+			return false
+		}
+		looked = time.Now()
+		yes, what, err := there.look(one)
+		if away = Unanswered(err); err == nil {
+			seen = what
+		}
+		if agree++; err != nil || !yes {
+			agree = 0
+		}
+		if agree < 2 || time.Since(moved) < there.still {
+			return false
+		}
+		says := fmt.Sprintf("its task %s still says %q after %s", taskID, status, time.Since(start).Round(time.Second))
+		switch {
+		case blind && status == "failure":
+			says = fmt.Sprintf("its task %s ended as failed (%s)", taskID, orText(desc, "without a reason"))
+		case blind:
+			says = "it could not show the record of its own task " + taskID
+		case status == "waiting" || time.Since(moved) >= c.settled():
+			c.leaves.Store(true)
+		}
+		c.tell(ctx, fmt.Sprintf("SCP carried out the order (%s), though %s", seen, says), trace.F{"task": taskID, "status": status, "dur_ms": time.Since(start).Milliseconds()})
+		there.held = true
+		return true
+	}
+	// blindly is shown(true). Once the thing shows, the second look comes
+	// before another question for the task, which may take SCP half a minute.
+	blindly := func() bool {
+		if shown(true) {
+			return true
+		}
+		return agree == 1 && time.Since(moved) >= there.still && sleep(ctx, 2*c.pollEvery) == nil && shown(true)
+	}
 	for {
 		var t struct {
 			Status      str `json:"status"`
@@ -62,39 +200,80 @@ func (c *Client) Wait(ctx context.Context, taskID string) (string, error) {
 			Description str `json:"description"`
 			Action      str `json:"action"`
 		}
-		if err := c.call(ctx, http.MethodGet, "/janus/20180725/tasks/"+url.PathEscape(taskID), nil, nil, &t); err != nil {
+		if err := c.call(one, http.MethodGet, "/janus/20180725/tasks/"+url.PathEscape(taskID), nil, nil, &t); err != nil {
 			if ctx.Err() == context.DeadlineExceeded {
-				return "", fmt.Errorf("SCP task %s still running after %s: it may still finish; look it up in SCP's operation log", taskID, c.taskTimeout)
+				return "", limit()
 			}
-			// SCP answers 5xx for a task it has only just written down
-			// (seen on 6.12.0: about 15 s). The task itself goes on, so
-			// asking goes on too, for up to taskUnread.
 			var se *Error
-			if errors.As(err, &se) && se.Status >= 500 && ctx.Err() == nil {
-				if unreadSince.IsZero() {
-					unreadSince = time.Now()
-				}
-				if time.Since(unreadSince) < c.taskUnread() {
-					if serr := sleep(ctx, c.pollEvery); serr == nil {
-						continue
-					}
-				} else {
-					return "", &TaskLostError{ID: taskID, Err: err}
-				}
+			if ctx.Err() != nil || !Unanswered(err) && !(errors.As(err, &se) && se.Status >= 500) {
+				return "", fmt.Errorf("following SCP task %s: %w", taskID, err)
 			}
-			return "", fmt.Errorf("following SCP task %s: %v", taskID, err)
+			// SCP answers 5xx for a task it has only just written down (seen
+			// on 6.12.0: about 15 s), and for any task when it is overloaded.
+			// The task itself goes on, so asking goes on too: for taskUnread,
+			// or as long as the caller waits for an SCP that says nothing.
+			if unread++; unread == 1 {
+				unreadSince = time.Now()
+			}
+			if blindly() {
+				return desc, nil
+			}
+			give := c.taskUnread()
+			if p := patience(ctx); p > give && Unanswered(err) && (there == nil || away) {
+				give = p
+			}
+			if agree == 0 && unread > 2 && time.Since(unreadSince) >= give {
+				return "", &TaskLostError{ID: taskID, Err: err}
+			}
+			if sleep(ctx, c.pollEvery) == context.DeadlineExceeded {
+				return "", limit()
+			}
+			continue
 		}
-		unreadSince = time.Time{}
-		desc := strings.TrimSpace(string(t.Description))
-		f := trace.F{"task": taskID, "status": string(t.Status), "progress": t.Progress.Int(), "action": string(t.Action),
+		unread = 0
+		status, desc = string(t.Status), strings.TrimSpace(string(t.Description))
+		f := trace.F{"task": taskID, "status": status, "progress": t.Progress.Int(), "action": string(t.Action),
 			"scp_message": desc, "dur_ms": time.Since(start).Milliseconds()}
 		switch {
 		case t.Status == "finish":
+			c.leaves.Store(false)
 			c.tr.Event(trace.Debug, "api.scp", fmt.Sprintf("SCP task %s finished after %s", taskID, time.Since(start).Round(time.Second)), f)
 			return desc, nil
 		case t.Status == "failure" || t.Progress.Int() == -1:
 			c.tr.Event(trace.Warn, "api.scp", fmt.Sprintf("SCP task %s failed after %s: %s", taskID, time.Since(start).Round(time.Second), desc), f)
+			status = "failure"
+			lost := logLost(desc)
+			// SCP 6.12 ended tasks as failed whose orders it had carried out
+			// (2026-12-25): with "the task log was not found", and without a
+			// reason. The thing itself decides then. While it shows what was asked
+			// for, the looks go on until one of them may count (there.still).
+			for end := time.Now().Add(c.settled()); there != nil && (lost || desc == ""); {
+				if blindly() {
+					return "", nil
+				}
+				if agree == 0 && !time.Now().Before(end) || sleep(ctx, c.pollEvery) != nil {
+					break
+				}
+			}
+			if lost || desc == "" && away {
+				return desc, &TaskLostError{ID: taskID, Err: errors.New(orText(desc, "it failed without saying why"))}
+			}
 			return desc, &TaskError{ID: taskID, Action: string(t.Action), Description: desc}
+		case shown(false):
+			return desc, nil
+		}
+		if now := fmt.Sprint(status, t.Progress.Int()); now != word {
+			word, moved, tellAt = now, time.Now(), taskStill
+		}
+		still := time.Since(moved)
+		// Not when the last look showed what was asked for (agree): one look can
+		// take an overloaded SCP longer than this, and the next one decides.
+		if d := optional(ctx); d > 0 && agree == 0 && (still >= d || c.leaves.Load() && still >= d/4) {
+			return "", &TaskStillError{ID: taskID, Status: status, For: still, Seen: seen}
+		}
+		if still >= tellAt {
+			tellAt *= 2
+			c.tell(ctx, fmt.Sprintf("SCP's task %s has said %q for %s without moving%s: waiting goes on. Look at the task in SCP", taskID, status, still.Round(time.Second), seenText(seen)), f)
 		}
 		if time.Since(lastProg) >= trace.ProgressEvery {
 			lastProg = time.Now()
@@ -103,9 +282,38 @@ func (c *Client) Wait(ctx context.Context, taskID string) (string, error) {
 		}
 		if err := sleep(ctx, c.pollEvery); err != nil {
 			if ctx.Err() == context.DeadlineExceeded {
-				return "", fmt.Errorf("SCP task %s still running after %s: it may still finish; look it up in SCP's operation log", taskID, c.taskTimeout)
+				return "", limit()
 			}
 			return "", err
+		}
+	}
+}
+
+// logLost: a task that ended as failed because SCP no longer finds its record
+// ("the task log was not found, please check the task id"). That says nothing
+// about the order.
+func logLost(desc string) bool {
+	return strings.Contains(desc, "任务日志未找到") || strings.Contains(strings.ToLower(desc), "task log") && strings.Contains(desc, "not found")
+}
+
+// watch looks at the thing itself until it is as an order asked for, twice in a
+// row, or d has passed.
+func (c *Client) watch(ctx context.Context, there *proof, d time.Duration, why error) bool {
+	if there == nil {
+		return false
+	}
+	for agree, began := 0, time.Now(); ; {
+		yes, seen, err := there.look(singly(ctx))
+		if agree++; err != nil || !yes {
+			agree = 0
+		}
+		if agree == 2 {
+			there.held = true
+			c.tell(ctx, fmt.Sprintf("SCP carried out the order (%s), though it did not say so (%v)", seen, why), nil)
+			return true
+		}
+		if agree == 0 && time.Since(began) >= d || sleep(ctx, 2*c.pollEvery) != nil {
+			return false
 		}
 	}
 }
@@ -125,18 +333,156 @@ func (c *Client) taskUnread() time.Duration {
 // taskUnreadForTest: tests only (a task that stays unreadable).
 var taskUnreadForTest time.Duration
 
-// run sends a write that SCP carries out as a task, and waits for it.
+// run sends a write that SCP carries out as a task, and waits for it. An
+// edit says how a VM is to be, so the same one twice changes nothing twice:
+// when SCP does not say what became of it, it is sent once more.
 func (c *Client) run(ctx context.Context, method, path string, body interface{}) (string, error) {
-	var r struct {
-		TaskID str `json:"task_id"`
+	return c.runShown(ctx, method, path, body, nil)
+}
+
+// runShown is run for an order that SCP shows elsewhere than in its task.
+func (c *Client) runShown(ctx context.Context, method, path string, body interface{}, there *proof) (string, error) {
+	said, err := c.runOnce(ctx, method, path, body, there)
+	if method != http.MethodPut || !Unanswered(err) || ctx.Err() != nil {
+		return said, err
 	}
-	if err := c.call(ctx, method, path, nil, body, &r); err != nil {
-		return "", err
+	// The task of an order that was taken has been waited for, beside the
+	// thing itself. Of one without an answer nothing has been looked at yet.
+	taken := errors.As(err, new(*TaskLostError))
+	if !taken && c.watch(ctx, there, c.settled(), err) {
+		return "", nil
 	}
-	if r.TaskID == "" {
-		return "", nil // done at once
+	if taken && optional(ctx) > 0 {
+		return said, err
 	}
-	return c.Wait(ctx, string(r.TaskID))
+	c.tr.Event(trace.Info, "api.scp", fmt.Sprintf("SCP does not say what became of an edit (%v): sent once more", err), trace.F{"path": path})
+	if serr := sleep(ctx, c.pollEvery); serr != nil {
+		return said, err
+	}
+	again, aerr := c.runOnce(ctx, method, path, body, there)
+	if aerr != nil && !Unanswered(aerr) && c.watch(ctx, there, c.settled(), err) {
+		return "", nil // the first one was in its way
+	}
+	return again, aerr
+}
+
+// runOnce gives an order and waits for it. An edit that SCP puts off, because
+// something else is under way on the VM ("Updating this VM, please try again
+// later."), was not made: it is asked for again for a while.
+func (c *Client) runOnce(ctx context.Context, method, path string, body interface{}, there *proof) (string, error) {
+	limit := 60 * c.pollEvery
+	if d := optional(ctx); d > 0 && d/4 < limit {
+		limit = d / 4
+	}
+	for began, pause := time.Now(), 5*c.pollEvery; ; pause *= 2 {
+		var r struct {
+			TaskID str `json:"task_id"`
+		}
+		said, err := "", c.call(ctx, method, path, nil, body, &r)
+		if err == nil && r.TaskID != "" { // without one: done at once
+			said, err = c.follow(ctx, string(r.TaskID), there)
+		}
+		if method != http.MethodPut || !Later(err) || time.Since(began) >= limit {
+			return said, err
+		}
+		c.tell(ctx, fmt.Sprintf("SCP is at work on something else there and puts the order off (%v): it is given again in %s", err, pause), trace.F{"path": path})
+		if c.watch(ctx, there, pause, err) {
+			return "", nil
+		}
+		if there == nil && sleep(ctx, pause) != nil || ctx.Err() != nil {
+			return said, err
+		}
+	}
+}
+
+// Later: SCP refused, or ended an order as failed, and says itself to come
+// again later. It did not do it.
+func Later(err error) bool {
+	var no *Error
+	var failed *TaskError
+	said := ""
+	switch {
+	case errors.As(err, &failed):
+		said = failed.Description
+	case errors.As(err, &no):
+		said = no.Message
+	}
+	return strings.Contains(strings.ToLower(said), "try again later") || strings.Contains(said, "请稍后")
+}
+
+// vmShows is the proof of an order on a VM: its record says so, and does not
+// say that something is under way (a backup, a start, a word not known here).
+func (c *Client) vmShows(serverID string, done func(Server) bool) *proof {
+	return &proof{still: c.soon(), look: func(ctx context.Context) (bool, string, error) {
+		s, err := c.Server(ctx, serverID)
+		if err != nil {
+			return false, "", err
+		}
+		return (s.On() || s.Off()) && done(s), "SCP shows the VM as " + orText(s.Status, orText(s.PowerState, "nothing")), nil
+	}}
+}
+
+// vmEdited is vmShows for an edit. Where SCP is known to leave its tasks, not
+// every edit of a cutover waits for so long.
+func (c *Client) vmEdited(serverID string, done func(Server) bool) *proof {
+	there := c.vmShows(serverID, done)
+	there.still = c.editStill()
+	return there
+}
+
+func (c *Client) editStill() time.Duration {
+	if c.leaves.Load() {
+		return c.soon()
+	}
+	return c.settled()
+}
+
+// vmGone is the proof of a VM's deletion.
+func (c *Client) vmGone(serverID string) *proof {
+	return &proof{still: c.soon(), look: func(ctx context.Context) (bool, string, error) {
+		s, err := c.Server(ctx, serverID)
+		if IsNotFound(err) {
+			return true, "SCP does not have the VM any more", nil
+		}
+		return false, "SCP still shows the VM as " + orText(s.Status, orText(s.PowerState, "nothing")), err
+	}}
+}
+
+// power gives an order to start or stop a VM. The VM's record proves it only
+// when it said something else before (was: as the caller has just read it).
+func (c *Client) power(ctx context.Context, serverID, order string, body interface{}, done func(Server) bool, was []Server) error {
+	other := false
+	if len(was) > 0 {
+		other = !done(was[0])
+	} else if s, err := c.Server(singly(ctx), serverID); err == nil {
+		other = !done(s)
+	}
+	_, err := c.runShown(ctx, http.MethodPost, "/janus/20180725/servers/"+url.PathEscape(serverID)+"/"+order, body, c.vmShows(serverID, func(s Server) bool {
+		yes := done(s)
+		other = other || !yes
+		return yes && other
+	}))
+	return err
+}
+
+// cardsAre: the VM's cards are as an edit asked for them (cardBody: each on a
+// subnet or a switch).
+func cardsAre(s Server, want []Card) bool {
+	for _, w := range want {
+		same := false
+		for _, c := range s.Cards {
+			on := c.SwitchID == w.SwitchID
+			if w.SubnetID != "" { // SCP may leave the VPC out
+				on = c.SubnetID == w.SubnetID && (c.VPCID == "" || c.VPCID == w.VPCID)
+			}
+			same = same || on && c.VIFID == w.VIFID && c.Connected == w.Connected && (w.IP == "" || c.IP == "" || c.IP == w.IP) &&
+				(w.MAC == "" || normMAC(c.MAC) == normMAC(w.MAC)) && (w.Model == "" || strings.EqualFold(c.Model, w.Model))
+		}
+		if !same {
+			return false
+		}
+	}
+	return true
 }
 
 // ---------------------------------------------------------------------------
@@ -155,7 +501,17 @@ func (c *Client) Allocate(ctx context.Context, serverID, tenantID string) error 
 	if serverID == "" || tenantID == "" {
 		return errors.New("scp: Allocate needs the VM id and the tenant id")
 	}
-	_, err := c.run(ctx, http.MethodPost, "/janus/20190725/servers/"+url.PathEscape(serverID)+"/allocation", map[string]string{"project_id": tenantID})
+	// The VM is the tenant's and its cards are detached, as SCP leaves it.
+	there := c.vmShows(serverID, func(s Server) bool {
+		for _, cd := range s.Cards {
+			if cd.SwitchID != "" || cd.VPCID != "" || cd.SubnetID != "" {
+				return false
+			}
+		}
+		return s.TenantID == tenantID
+	})
+	there.still = c.settled()
+	_, err := c.runShown(ctx, http.MethodPost, "/janus/20190725/servers/"+url.PathEscape(serverID)+"/allocation", map[string]string{"project_id": tenantID}, there)
 	return err
 }
 
@@ -194,7 +550,9 @@ func (c *Client) Place(ctx context.Context, serverID, groupID string, cards []Ca
 		}
 		body["networks"] = nets
 	}
-	return c.run(ctx, http.MethodPut, "/janus/20210725/servers/"+url.PathEscape(serverID), body)
+	return c.runShown(ctx, http.MethodPut, "/janus/20210725/servers/"+url.PathEscape(serverID), body, c.vmEdited(serverID, func(s Server) bool {
+		return (groupID == "" || s.GroupID == groupID) && cardsAre(s, cards)
+	}))
 }
 
 // SetCardsConnected switches network cards of a VM off the network
@@ -206,7 +564,8 @@ func (c *Client) Place(ctx context.Context, serverID, groupID string, cards []Ca
 // card. A card that is already as asked is left alone. It returns the cards
 // it changed and SCP's own description of the edit (the finished task's
 // text, which lists every change SCP made), and reads the VM back: a card
-// SCP did not change is an error.
+// SCP did not change is an error. With an error it returns the cards that it
+// changed, or may have changed when nobody can say.
 //
 // Seen on SCP 6.12 over HCI 6.12 (2026-12-10, a running VM that was made on
 // the HCI side): the card went down inside the guest within seconds, the CD
@@ -242,25 +601,37 @@ func (c *Client) SetCardsConnected(ctx context.Context, serverID string, on bool
 		return nil, "", nil
 	}
 	said, err := c.Place(ctx, serverID, "", cards)
-	if err != nil {
+	if err != nil && !Unsure(err) {
 		return nil, "", err
 	}
-	after, err := c.Server(ctx, serverID)
-	if err != nil {
-		return changed, said, fmt.Errorf("scp: the edit was taken, but the VM could not be read back to check its cards: %w", err)
-	}
-	var not []string
-	for _, ch := range changed {
-		for _, a := range after.Cards {
-			if a.VIFID == ch.VIFID && a.Connected != on {
+	for end := time.Now().Add(c.taskUnread()); ; {
+		after, rerr := c.Server(ctx, serverID)
+		var not []string
+		var did []Card
+		for _, ch := range changed {
+			was := false
+			for _, a := range after.Cards {
+				was = was || a.VIFID == ch.VIFID && a.Connected != on
+			}
+			if was {
 				not = append(not, ch.VIFID)
+			} else {
+				did = append(did, ch)
 			}
 		}
+		switch {
+		case rerr == nil && len(not) == 0:
+			return changed, said, nil
+		case err == nil && rerr != nil:
+			return changed, said, fmt.Errorf("scp: the edit was taken, but the VM could not be read back to check its cards: %w", rerr)
+		case err == nil:
+			return did, said, fmt.Errorf("scp: SCP took the edit but left %s as it was", strings.Join(not, ", "))
+		case !time.Now().Before(end) || sleep(ctx, c.pollEvery) != nil:
+			// Without an answer to the edit the VM's record says whether it was
+			// made: it was asked for as long as a task that SCP lost.
+			return did, "", err
+		}
 	}
-	if len(not) > 0 {
-		return changed, said, fmt.Errorf("scp: SCP took the edit but left %s as it was", strings.Join(not, ", "))
-	}
-	return changed, said, nil
 }
 
 // Where says where a card is connected, in words for a record.
@@ -360,18 +731,18 @@ func cardBody(cd Card, needMAC bool) (map[string]interface{}, error) {
 	return n, nil
 }
 
-// Start powers a VM on (POST /janus/20180725/servers/{id}/start).
-func (c *Client) Start(ctx context.Context, serverID string) error {
+// Start powers a VM on (POST /janus/20180725/servers/{id}/start). was: the VM's
+// record, when the caller has just read it.
+func (c *Client) Start(ctx context.Context, serverID string, was ...Server) error {
 	if serverID == "" {
 		return errors.New("scp: Start needs the VM id")
 	}
-	_, err := c.run(ctx, http.MethodPost, "/janus/20180725/servers/"+url.PathEscape(serverID)+"/start", nil)
-	return err
+	return c.power(ctx, serverID, "start", nil, Server.On, was)
 }
 
 // Stop shuts a VM down (POST /janus/20180725/servers/{id}/stop); force
-// cuts the power instead of asking the guest.
-func (c *Client) Stop(ctx context.Context, serverID string, force bool) error {
+// cuts the power instead of asking the guest. was: as for Start.
+func (c *Client) Stop(ctx context.Context, serverID string, force bool, was ...Server) error {
 	if serverID == "" {
 		return errors.New("scp: Stop needs the VM id")
 	}
@@ -379,8 +750,41 @@ func (c *Client) Stop(ctx context.Context, serverID string, force bool) error {
 	if force {
 		f = 1
 	}
-	_, err := c.run(ctx, http.MethodPost, "/janus/20180725/servers/"+url.PathEscape(serverID)+"/stop", map[string]int{"force": f})
-	return err
+	return c.power(ctx, serverID, "stop", map[string]int{"force": f}, Server.Off, was)
+}
+
+// ShutDown asks the guest of a VM to shut down and returns when the VM is off.
+// When SCP does not say what became of that (Unsure), the guest may be in the
+// middle of its shutdown, and nobody may read its disks as those of a VM that
+// goes on running. So the VM is watched for up to wait, and asked once more when
+// it still runs after a fifth of that. An error that SCP answered with is most
+// often a no: it gets a fifth of the time.
+func (c *Client) ShutDown(ctx context.Context, serverID string, wait time.Duration) error {
+	began := time.Now()
+	err := c.Stop(ctx, serverID, false)
+	if !Unsure(err) {
+		return err
+	}
+	if !Unanswered(err) {
+		wait /= 5
+	}
+	c.tr.Event(trace.Warn, "api.scp", fmt.Sprintf("SCP does not say whether it asked the VM to shut down (%v): the VM is watched for up to %s", err, wait), trace.F{"server": serverID})
+	for again := false; ; {
+		s, serr := c.Server(ctx, serverID)
+		if serr == nil && s.Off() {
+			return nil
+		}
+		gone := time.Since(began)
+		if gone >= wait || sleep(ctx, c.pollEvery) != nil {
+			return err
+		}
+		if serr == nil && !again && gone >= wait/5 {
+			again = true
+			if c.Stop(ctx, serverID, false) == nil {
+				return nil
+			}
+		}
+	}
 }
 
 // CreateGroup makes a VM group for a tenant in a pool (POST /janus/

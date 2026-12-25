@@ -72,11 +72,16 @@ func newAddrCase(t *testing.T) *addrCase {
 // the copy's end is taken in. Returns the job, its source and its new VM's
 // node. Called without the lock.
 func (c *addrCase) job(id, platform, result string, set func(j *Job, src *Node)) (*Job, *Node, *Node) {
+	return c.jobLog(id, platform, addrLog(result), set)
+}
+
+// jobLog is job with the whole log of the adaptation.
+func (c *addrCase) jobLog(id, platform, log string, set func(j *Job, src *Node)) (*Job, *Node, *Node) {
 	m := c.m
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c.calls = nil
-	src := &Node{ID: "src-" + id, Name: id, Kind: "agent", LastSeen: time.Now(), wake: make(chan struct{}, 1),
+	src := &Node{ID: "src-" + id, Name: id, Kind: "agent", LastSeen: time.Now(), tookAt: takesOrders, wake: make(chan struct{}, 1),
 		Machine: &inventory.Machine{Platform: platform, NICs: []inventory.NIC{{Name: "ens192", MAC: strings.ToUpper(srcMAC), Addrs: []string{"192.0.2.10/24"}}}}}
 	rcv := &Node{ID: "rcv-" + id, Name: "vm-" + id, Kind: "receiver", JobID: id, LastSeen: time.Now(), wake: make(chan struct{}, 1)}
 	m.Nodes[src.ID], m.Nodes[rcv.ID] = src, rcv
@@ -86,7 +91,7 @@ func (c *addrCase) job(id, platform, result string, set func(j *Job, src *Node))
 		set(j, src)
 	}
 	m.Jobs[id] = j
-	m.passDone(j, &transfer.SendResult{FinalizeOK: true, FinalizeLog: addrLog(result)}, "")
+	m.passDone(j, &transfer.SendResult{FinalizeOK: true, FinalizeLog: log}, "")
 	return j, src, rcv
 }
 
@@ -94,6 +99,22 @@ func (c *addrCase) log(j *Job) string {
 	c.m.mu.Lock()
 	defer c.m.mu.Unlock()
 	return strings.Join(j.Log, "\n")
+}
+
+// saysOff: once it is told to, the source of j says that it goes off.
+func saysOff(m *Manager, j *Job) {
+	go func() {
+		for i := 0; i < 5000; i++ {
+			m.mu.Lock()
+			if !j.srcToldAt.IsZero() {
+				m.sourceSaid(j, true, time.Millisecond)
+				m.mu.Unlock()
+				return
+			}
+			m.mu.Unlock()
+			time.Sleep(time.Millisecond)
+		}
+	}()
 }
 
 func told(n *Node, cmd string) *Command {
@@ -187,7 +208,7 @@ func TestAddressLookDecides(t *testing.T) {
 	if len(src.queue) != 0 {
 		t.Fatalf("nothing is ordered of the source: %+v", src.queue)
 	}
-	if !strings.Contains(j.Detail, "NOT switched to its own disk and NOT started") || !strings.Contains(j.Detail, "192.0.2.10 answers from "+srcMAC+", a network card of the source itself") ||
+	if !strings.Contains(j.Detail, "the new VM is ready but was not started") || !strings.Contains(j.Detail, "192.0.2.10 answers from "+srcMAC+" (the source itself) on its network") ||
 		!strings.Contains(j.Detail, "Nothing was done to the source") || !strings.Contains(j.Detail, "Look again and start") {
 		t.Fatalf("detail: %s", j.Detail)
 	}
@@ -211,14 +232,19 @@ func TestAddressLookDecides(t *testing.T) {
 	if j.State != "failed" || j.SourceHold == nil || j.SourceHold.Addrs[0].Source || len(c.calls) != 0 || told(src, "shutdown-source") != nil {
 		t.Fatalf("another machine answers: %q hold=%+v calls=%v", j.State, j.SourceHold, c.calls)
 	}
-	if !strings.Contains(j.Detail, "which is not a card of the source: another machine holds this address") {
+	if !strings.Contains(j.Detail, " (another machine, not the source) on its network") {
 		t.Fatalf("detail: %s", j.Detail)
 	}
 
 	// The source answers and this cutover is to shut it down next: that is
 	// expected, the cutover goes on and starts the new VM when the source
-	// is off, as before.
-	j, _, _ = c.job("shut-after", "linux", answered, shut)
+	// is off, as before. Without its word it does not: the two are on one
+	// network (srcgone.go).
+	j, _, _ = c.job("shut-silent", "linux", answered, shut)
+	if j.State != "failed" || strings.Join(c.calls, ";") != "switch" || j.SourceHold == nil || j.SourceHold.Why != "silent" || !j.SourceHold.SameNet {
+		t.Fatalf("source answers, is told to shut down and says nothing: %q %v hold=%+v\n%s", j.State, c.calls, j.SourceHold, c.log(j))
+	}
+	j, _, _ = c.job("shut-after", "linux", answered, func(j *Job, src *Node) { shut(j, src); saysOff(c.m, j) })
 	if j.State != "done" || strings.Join(c.calls, ";") != "switch;start" || j.SourceHold != nil {
 		t.Fatalf("source answers and is shut down next: %q %v hold=%+v\n%s", j.State, c.calls, j.SourceHold, c.log(j))
 	}
@@ -232,7 +258,7 @@ func TestAddressLookDecides(t *testing.T) {
 	if j.State != "failed" || j.SourceHold == nil || len(c.calls) != 0 {
 		t.Fatalf("shut down first and still answering: %q %v", j.State, c.calls)
 	}
-	if !strings.Contains(j.Detail, "the source, which was shut down before the final copy, STAYS OFF while the cutover waits") {
+	if !strings.Contains(j.Detail, "The source was shut down before the final copy and stays off while the cutover waits") {
 		t.Fatalf("says what happens to the source: %s", j.Detail)
 	}
 
@@ -252,7 +278,7 @@ func TestAddressLookDecides(t *testing.T) {
 
 	// address_check=warn: said loudly, started all the same.
 	j, _, _ = c.job("warn", "linux", answered, func(j *Job, _ *Node) { j.Params = map[string]string{"address_check": "warn"} })
-	if j.State != "done" || j.SourceHold != nil || !strings.Contains(c.log(j), "AN ADDRESS OF THE SOURCE ANSWERS") || !strings.Contains(c.log(j), "address_check=warn") {
+	if j.State != "done" || j.SourceHold != nil || !strings.Contains(c.log(j), "an IP address of the source is in use") || !strings.Contains(c.log(j), "address_check=warn") {
 		t.Fatalf("warn: %q\n%s", j.State, c.log(j))
 	}
 	// address_check=off: not a word, as before the look existed.
@@ -264,8 +290,21 @@ func TestAddressLookDecides(t *testing.T) {
 	// A new VM hcimig does not start (as chosen): nothing to hold; whoever
 	// starts it is told.
 	j, _, _ = c.job("not-started", "linux", answered, func(j *Job, _ *Node) { j.StartDest = false })
-	if j.State != "done" || j.SourceHold != nil || strings.Join(c.calls, ";") != "switch" || !strings.Contains(c.log(j), "DO NOT START THE NEW VM YET") {
+	if j.State != "done" || j.SourceHold != nil || strings.Join(c.calls, ";") != "switch" || !strings.Contains(c.log(j), "Do not start the new VM yet") {
 		t.Fatalf("not started by hcimig: %q %v\n%s", j.State, c.calls, c.log(j))
+	}
+}
+
+// How old the data on a held new VM is counts from the final copy's moment, not from the
+// end of its adaptation (the lab, 2026-12-25: "3s ago" for data of 55 seconds before).
+func TestAHeldCutoverSaysHowOldItsDataIs(t *testing.T) {
+	c := newAddrCase(t)
+	moment := time.Now().Add(-10 * time.Minute).UTC()
+	j, _, _ := c.job("aged", "linux", "answered 192.0.2.10#0="+srcMAC+"@eth0", func(j *Job, _ *Node) { j.FinalMoment = &moment })
+	c.m.mu.Lock()
+	defer c.m.mu.Unlock()
+	if j.SourceHold == nil || j.SourceHold.Final == nil || !j.SourceHold.Final.Equal(moment) {
+		t.Fatalf("held: %+v; the moment was %s", j.SourceHold, moment)
 	}
 }
 
@@ -300,7 +339,7 @@ func TestAddressHoldActions(t *testing.T) {
 	// Words that belong to this wait are refused elsewhere, and the other
 	// wait's order is refused here.
 	j, _, rcv := c.job("look", "linux", answered, nil)
-	if err := m.Action("look", "source-off", ""); err == nil || !strings.Contains(err.Error(), "an address of the source answered") {
+	if err := m.Action("look", "source-off", ""); err == nil || !strings.Contains(err.Error(), "an IP address of the source is in use") {
 		t.Fatalf("source-off on an address wait: %v", err)
 	}
 	if err := m.Action("look", "boot", "sideways"); err == nil {
@@ -333,7 +372,7 @@ func TestAddressHoldActions(t *testing.T) {
 	say(rcv, id, "answered 192.0.2.10#0="+otherMAC+"@eth0")
 	m.mu.Lock()
 	if j.State != "failed" || j.SourceHold == nil || j.SourceHold.Looking != "" || j.SourceHold.Addrs[0].MAC != otherMAC || j.SourceHold.Addrs[0].Source || len(c.calls) != 0 ||
-		!strings.Contains(j.Detail, "the address still answers") {
+		!strings.Contains(j.Detail, "the IP address is still in use") {
 		t.Fatalf("still answering: %q hold=%+v calls=%v %s", j.State, j.SourceHold, c.calls, j.Detail)
 	}
 	m.mu.Unlock()
@@ -385,7 +424,7 @@ func TestAddressHoldActions(t *testing.T) {
 		t.Fatal(err)
 	}
 	if l := c.log(j); j.State != "done" || strings.Join(c.calls, ";") != "switch;start" || j.SourceHold != nil ||
-		!strings.Contains(l, "a person started the new VM although 192.0.2.10 answers from "+srcMAC) || !strings.Contains(l, "theirs to have checked") || !strings.Contains(l, "what the source wrote since then is not on it") {
+		!strings.Contains(l, "a person started the new VM although 192.0.2.10 answers from "+srcMAC) || !strings.Contains(l, "what the source wrote since then is not on it") {
 		t.Fatalf("started on a person's word: %q %v\n%s", j.State, c.calls, l)
 	}
 
@@ -403,7 +442,7 @@ func TestAddressHoldActions(t *testing.T) {
 	if j.SourceHold.CardsOff {
 		t.Fatal("this platform cannot disconnect cards: not offered")
 	}
-	if err := m.Action("cards-no", "boot", "cards-off"); err == nil || !strings.Contains(err.Error(), "cannot start a VM with its network cards disconnected") || j.State != "failed" {
+	if err := m.Action("cards-no", "boot", "cards-off"); err == nil || !strings.Contains(err.Error(), "cannot start a VM without its network") || j.State != "failed" {
 		t.Fatalf("cards-off where the platform cannot: %v %q", err, j.State)
 	}
 	c.drv = addrDriverCards{addrDriver{calls: &c.calls}}
@@ -414,8 +453,8 @@ func TestAddressHoldActions(t *testing.T) {
 	if err := m.Action("cards", "boot", "cards-off"); err != nil {
 		t.Fatal(err)
 	}
-	if l := c.log(j); j.State != "done" || strings.Join(c.calls, ";") != "switch cards-disconnected;start" || !strings.Contains(j.Detail, "network cards DISCONNECTED") ||
-		!strings.Contains(l, "a person started the new VM with its network cards disconnected") || j.cardsOff {
+	if l := c.log(j); j.State != "done" || strings.Join(c.calls, ";") != "switch cards-disconnected;start" || !strings.Contains(j.Detail, "it was started without its network") ||
+		!strings.Contains(l, "a person started the new VM without its network, because ") || j.cardsOff {
 		t.Fatalf("cards-off: %q %v %q\n%s", j.State, c.calls, j.Detail, l)
 	}
 	// Handed to SCP: its own edit of the cards follows the switch, so not offered.
@@ -440,7 +479,7 @@ func TestAddressHoldActions(t *testing.T) {
 	defer fakeLookReader(m, src, func() *SourceLook { return &SourceLook{On: false, State: "poweredOff"} })()
 	m.mu.Lock()
 	m.srcBackOnTick()
-	if told(src, "start-source") != nil || !j.SrcOffFirst || j.SourceHold == nil || j.State != "failed" || !strings.Contains(j.Detail, "STAYS OFF while the cutover waits") {
+	if told(src, "start-source") != nil || !j.SrcOffFirst || j.SourceHold == nil || j.State != "failed" || !strings.Contains(j.Detail, "stays off while the cutover waits") {
 		t.Fatalf("the source that was shut down first is kept off while the cutover waits: queue=%+v first=%v %q", src.queue, j.SrcOffFirst, j.Detail)
 	}
 	m.mu.Unlock()
@@ -480,7 +519,7 @@ func TestAddressHoldActions(t *testing.T) {
 		t.Fatalf("given up: the final copy is not marked as given up: %+v", j.Passes)
 	}
 	calls := len(c.calls)
-	if err := m.Action("off-give-up", "boot", ""); err == nil || !strings.Contains(err.Error(), "given up after its final copy") || len(c.calls) != calls {
+	if err := m.Action("off-give-up", "boot", ""); err == nil || !strings.Contains(err.Error(), "its cutover was given up, and the source has worked on since") || len(c.calls) != calls {
 		t.Fatalf("the new VM of a given-up cutover is started from its final copy: %v %v", err, c.calls)
 	}
 
@@ -531,7 +570,7 @@ func TestAddressHoldActions(t *testing.T) {
 	}
 
 	// The words of this wait mean nothing on a machine that does not wait.
-	if err := m.Action("cards", "boot", "look"); err == nil || !strings.Contains(err.Error(), "does not wait because of an address") {
+	if err := m.Action("cards", "boot", "look"); err == nil || !strings.Contains(err.Error(), "does not wait for an IP address") {
 		t.Fatalf("look without a wait: %v", err)
 	}
 }
@@ -569,7 +608,7 @@ func TestLookSaysWhatItSaw(t *testing.T) {
 	j.Passes[len(j.Passes)-1].Finalize = ""
 	addr, why, _ = m.answerTargetFrom(j)
 	m.mu.Unlock()
-	if addr != "" || !strings.Contains(why, "the copied system's settings fix none") {
+	if addr != "" || !strings.Contains(why, "neither the source nor the copied system's settings name one") {
 		t.Fatalf("no address: %q %q", addr, why)
 	}
 }
@@ -578,6 +617,9 @@ func TestLookSaysWhatItSaw(t *testing.T) {
 // of its own and gets another one, so what answers at the old one says
 // nothing about the new VM (the lab, 2026-12-15: another machine had it).
 func TestNoLookAtALeaseThatEnded(t *testing.T) {
+	oldPoll, oldAgent := sourceOffPoll, AgentHeadStart
+	sourceOffPoll, AgentHeadStart = 2*time.Millisecond, map[string]time.Duration{"windows": 20 * time.Millisecond}
+	defer func() { sourceOffPoll, AgentHeadStart = oldPoll, oldAgent }()
 	c := newAddrCase(t)
 	m := c.m
 	j, _, _ := c.job("lease", "windows", "clear 192.0.2.10#0=-", func(j *Job, _ *Node) { j.ShutdownSrc, j.SourceAfter = true, "shutdown" })

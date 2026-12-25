@@ -88,6 +88,7 @@ func (r *rig) opts(o scp.SourceOptions) scp.SourceOptions {
 		return &memPort{data: r.data}, nil
 	}
 	o.BusyEvery = 5 * time.Millisecond
+	o.PortEvery, o.PortWait = time.Millisecond, 100*time.Millisecond
 	o.Logf = r.t.Logf
 	return o
 }
@@ -106,8 +107,8 @@ func TestSourceTwoPasses(t *testing.T) {
 		t.Fatalf("while open: %+v", st)
 	}
 	for _, part := range []string{"look", "snapshot_lock", "open_ports"} {
-		if _, ok := s.Timings[part]; !ok {
-			t.Errorf("no timing for %q: %v", part, s.Timings)
+		if _, ok := s.Timings()[part]; !ok {
+			t.Errorf("no timing for %q: %v", part, s.Timings())
 		}
 	}
 	if !s.Enabled || s.Encrypted {
@@ -196,6 +197,67 @@ func TestSourceStaleCheckpoint(t *testing.T) {
 	}
 }
 
+// A disk put in the slot of another between two copies has that one's id, and
+// the checkpoint is one for the whole VM. The platform did not record the new
+// disk's writes until this copy switched that on: whatever it answers for the
+// checkpoint of the copy before, it does not say how the two disks differ.
+func TestSourceDiskExchangedInItsSlot(t *testing.T) {
+	r := newRig(t)
+	pass := func() (*scp.SourceSession, transfer.ChangeTracker) {
+		s, err := r.c.OpenSource(context.Background(), r.vm, r.opts(scp.SourceOptions{EnableTracking: true}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, s.Disks[0].(transfer.ChangeTracker)
+	}
+	s, d := pass()
+	tok := d.ChangeToken()
+	s.Close()
+	r.f.ExchangeDisk(r.vm, "ide0")
+	s, d = pass()
+	if ext, err := d.ChangedSince(tok); err == nil {
+		t.Errorf("another disk stands in the slot, and written since the last copy is %v", ext)
+	}
+	// The copy after this one goes by the record again.
+	tok = d.ChangeToken()
+	s.Close()
+	r.f.GuestWrites(r.vm, "ide0", 5<<20, 65536)
+	s, d = pass()
+	defer s.Close()
+	if ext, err := d.ChangedSince(tok); err != nil || len(ext) != 1 || ext[0].Offset != 5<<20 {
+		t.Errorf("the copy after: %v %v", ext, err)
+	}
+}
+
+// A copy that goes on from one that did not end asks what was written since that
+// one, and reads the whole disk all the same: the answer is not its plan.
+func TestSourceAskedForACopyThatGoesOn(t *testing.T) {
+	r := newRig(t)
+	open := func() (*scp.SourceSession, transfer.SourceDisk) {
+		s, err := r.c.OpenSource(context.Background(), r.vm, r.opts(scp.SourceOptions{EnableTracking: true}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, s.Disks[0]
+	}
+	s, d := open()
+	tok := d.(transfer.ChangeTracker).ChangeToken()
+	s.Close()
+	r.f.GuestWrites(r.vm, "ide0", 5<<20, 65536)
+	s, d = open()
+	defer s.Close()
+	ask := d.(transfer.ChangeTracker).ChangedSince
+	if a, ok := d.(transfer.ChangeAsker); ok {
+		ask = a.AskChangedSince
+	}
+	if ext, err := ask(tok); err != nil || len(ext) != 1 || ext[0].Offset != 5<<20 {
+		t.Fatalf("%v %v", ext, err)
+	}
+	if _, ok := d.(transfer.AllocHinter).Allocated(); !ok {
+		t.Error("the disk counts as one of which only that is read")
+	}
+}
+
 func TestSourceTrackingLeftOff(t *testing.T) {
 	r := newRig(t)
 	s, err := r.c.OpenSource(context.Background(), r.vm, r.opts(scp.SourceOptions{}))
@@ -269,13 +331,21 @@ func TestSourceWaitsForThePlatformsBackup(t *testing.T) {
 	if st := r.f.Backup(r.vm); st.Locked || len(st.Snapshots) != 0 {
 		t.Fatalf("%+v", st)
 	}
+	if err := r.c.WouldRefuse(context.Background(), r.vm); err != nil {
+		t.Fatalf("no backup runs: %v", err)
+	}
 	// ... and gives up after BusyWait, leaving nothing.
 	r.f.PlatformBacksUp(r.vm, 1000)
 	o := r.opts(scp.SourceOptions{})
 	o.BusyWait = 30 * time.Millisecond
-	if _, err := r.c.OpenSource(context.Background(), r.vm, o); err == nil || !strings.Contains(err.Error(), "backing VM web01 up") {
-		t.Fatalf("got %v", err)
+	if _, err := r.c.OpenSource(context.Background(), r.vm, o); err == nil || !strings.Contains(err.Error(), "backing VM web01 up") || !transfer.IsHeld(err.Error()) {
+		t.Fatalf("the manager would not try it again: %v", err)
 	}
+	// Before a final copy the VM is not switched off to wait for a backup.
+	if err := r.c.WouldRefuse(context.Background(), r.vm); err == nil || !transfer.IsHeld(err.Error()) {
+		t.Fatalf("asked before a cutover: %v", err)
+	}
+	r.f.PlatformBacksUp(r.vm, 0)
 	if st := r.f.Backup(r.vm); st.Locked || len(st.Snapshots) != 0 {
 		t.Fatalf("%+v", st)
 	}
@@ -286,7 +356,7 @@ func TestSourceCleansUpWhenThePortFails(t *testing.T) {
 	r := newRig(t)
 	r.fail = errors.New("connection refused")
 	_, err := r.c.OpenSource(context.Background(), r.vm, r.opts(scp.SourceOptions{EnableTracking: true}))
-	if err == nil || !strings.Contains(err.Error(), "must reach the cluster's nodes") {
+	if err == nil || !strings.Contains(err.Error(), "must reach the cluster's nodes") || !strings.Contains(err.Error(), scp.PortService) {
 		t.Fatalf("got %v", err)
 	}
 	if st := r.f.Backup(r.vm); st.Locked || st.Ports != 0 || len(st.Snapshots) != 0 {
@@ -399,7 +469,7 @@ func TestSourceSeveralDisks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.Disks) != 7 || len(s.Machine.Disks) != 7 || f.Backup(vm).Ports != 7 {
+	if len(s.Disks) != 7 || len(s.Machine.Disks) != 7 || f.Backup(vm).PortsMost > 4 {
 		t.Fatalf("%d disks, %d in the machine, %d ports", len(s.Disks), len(s.Machine.Disks), f.Backup(vm).Ports)
 	}
 	for i, d := range s.Disks {

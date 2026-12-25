@@ -69,6 +69,7 @@ func TestReceiverDropsTheCacheAfterAnAdaptation(t *testing.T) {
 		tg.memTarget.mu.Unlock()
 		return "", errors.New("adaptation failed")
 	}}
+	r.blank.back.on = true // what reads back between the copies drops the cache too, and is not what is looked at
 	// A pass that reads every block of the target (fills the cache).
 	if _, err := memPass(t, r, []SourceDisk{s.open("disk0", 0, nil, "cd")}, SendOptions{BlockSize: bs, Workers: 1}); err != nil {
 		t.Fatal(err)

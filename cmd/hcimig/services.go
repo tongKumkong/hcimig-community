@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"hcimig/internal/hyperv"
+	"hcimig/internal/inventory"
 	"hcimig/internal/manager"
+	"hcimig/internal/proto"
 	"hcimig/internal/statedir"
 	"hcimig/internal/trace"
 )
@@ -23,37 +25,58 @@ import (
 // Services stopped on this machine before a final copy (the manager's side
 // and the reasons: manager/winsource.go).
 //
-// A person chose, for this machine, services that are stopped right before
-// the final copy reads anything: their files are closed on disk and nobody
-// writes to them any more. This program stops exactly those, and before
-// each the running services that depend on it, the way Windows' own
-// Services window does.
+// A person chose, for this machine, services that are stopped for the final
+// copy: their files are closed on disk and nobody writes to them any more.
+// This program stops exactly those, and before each the running services
+// that depend on it, the way Windows' own Services window (or systemd) does.
+// They are stopped when the new VM has answered and before the copy reads
+// anything (runPassCtl); on a Linux whose writes are recorded they run on
+// until little is left to read (settling.go). What can be done before is done
+// before.
 //
-// What it stopped is written down on this machine before the next one is
-// stopped (svcRecordFile), so that it is known after a restart of this
-// program or of the machine. The services are started again, from that
-// record, when one of them could not be stopped (the final copy is then not
-// made), when the manager says the cutover did not happen ("start-services")
-// and when another, ordinary copy is ordered. After a cutover they stay
-// stopped. This program never starts a service it did not stop, and never
-// starts them by itself because time has passed: while the new VM takes
-// over, a service started again on the old machine would take writes the
-// new VM never sees.
+// Each is written down on this machine before it is stopped
+// (svcRecordFile), so that whatever ends this program or the machine, the
+// next start knows it. A service that was stopped comes back whenever the
+// cutover does not happen:
+//
+//   - the final copy does not end well (one could not be stopped, the
+//     connection is gone, a person stopped it): started again here, at
+//     once. A new try of the final copy stops them again;
+//   - this program died in the final copy: its next start does it
+//     (servicesAtStart);
+//   - the final copy ended well and the cutover did not go on: the manager
+//     says so ("start-services"), again and again until it is answered;
+//   - the manager is gone after the final copy: they are started when it was
+//     not heard for as long as its order said (Command.ServicesAlone).
+//
+// After that copy this program looks whether they are stopped still: the
+// machine starts them itself when it is restarted, and a person or a monitor
+// can. The manager is told with each poll (svcRecord.Again), and says what
+// becomes of the others.
+//
+// They stay stopped once the manager says that the new VM took over
+// ("keep-services"): a service started again on the old machine would take
+// writes the new VM never sees. A manager from before that word sends no
+// ServicesAlone, and then only its order starts them. This program never
+// starts a service it did not stop.
 
-// svcState is what Windows says of one service.
+// svcState is what the system says of one service.
 type svcState struct {
 	Found   bool
-	Name    string   // its own name, in Windows' spelling
-	State   string   // Running, Stopped, StopPending, ...
+	Name    string   // its own name, in the system's spelling
+	State   string   // Running, Stopped, StopPending, ... ("Running" only where the system is sure)
 	Running bool     // anything but Stopped
-	Deps    []string // the services that depend on it and are not stopped, in the order to stop them
+	Deps    []string // what has to be stopped before it and is not stopped, in the order to stop it
 }
 
-// svcControl is Windows' service control, as far as this file needs it.
+// svcControl is the system's service control, as far as this file needs it.
 type svcControl interface {
 	Look(name string) (svcState, error)
 	Stop(name string, wait time.Duration) error
 	Start(name string, wait time.Duration) error
+	// Runs: it runs, or is starting or ending, and the system is sure of it.
+	// Cheap enough to be asked twice a minute.
+	Runs(name string) (bool, error)
 }
 
 // svcRecord is what this program stopped and has not started again.
@@ -62,7 +85,35 @@ type svcRecord struct {
 	At      time.Time `json:"at"`
 	Asked   []string  `json:"asked"`
 	Stopped []string  `json:"stopped"` // in the order they were stopped
+	// Stage: how far the cutover they were stopped for is known to be.
+	// "": written by a release before 2026-12-24, which did not say.
+	Stage string `json:"stage,omitempty"`
+	// Copied: when the final copy ended well. AloneS: the seconds without a
+	// word from the manager after which they are started again from then on
+	// (Command.ServicesAlone; 0: only when it says so).
+	Copied *time.Time `json:"copied,omitempty"`
+	AloneS int        `json:"alone_s,omitempty"`
+	// UpS: for how many seconds this machine had been running then.
+	UpS int64 `json:"up_s,omitempty"`
+	// Again: why they do not count as stopped since that copy any more
+	// (lookAgain). The manager hears it with each poll, until its order.
+	Again string `json:"again,omitempty"`
+	// PID: the hcimig that looks after it (serviceshere.go).
+	PID int `json:"pid,omitempty"`
+	// On: the machine they are stopped on.
+	On *madeOn `json:"on,omitempty"`
 }
+
+// The stages of a record.
+const (
+	svcInFinal = "final-copy" // the final copy has not ended: without this program it never does
+	svcCopied  = manager.ServicesCopied
+	svcStay    = manager.ServicesStay
+	svcKept    = manager.ServicesKept
+)
+
+// waits: the final copy is over, and no word came yet that the new VM took over.
+func (r *svcRecord) waits() bool { return r.Stage == svcCopied || r.Stage == svcStay }
 
 // svcStore keeps the record (a file; a variable in tests).
 type svcStore interface {
@@ -71,9 +122,15 @@ type svcStore interface {
 	clear() error
 }
 
-// The same rule as the manager's (winsource.go): a service's own name, and
-// nothing that could be anything else in a command.
-var svcNameOK = regexp.MustCompile(`^[A-Za-z0-9_.$-]{1,80}$`)
+// The same rules as the manager's (winsource.go): a service's own name on
+// Windows, a unit's or an init script's on Linux, and nothing that could be
+// anything else in a command.
+var (
+	winNameOK  = regexp.MustCompile(`^[A-Za-z0-9_.$-]{1,80}$`)
+	unitNameOK = regexp.MustCompile(`^[A-Za-z0-9_.:@\\][A-Za-z0-9_.:@\\-]{0,199}$`)
+)
+
+func svcNameOK(n string) bool { return winNameOK.MatchString(n) || unitNameOK.MatchString(n) }
 
 // How long the services may take: all of them together to stop (the
 // manager waits that long before it looks at a silent copy), one to start.
@@ -96,6 +153,21 @@ func hasName(list []string, n string) bool {
 	return false
 }
 
+// directoryLast: the names with a domain controller's directory at the end.
+// What is stopped last is started first, and a service that signs in with an
+// account of the domain does not start before it.
+func directoryLast(names []string) []string {
+	var out, dir []string
+	for _, n := range names {
+		if strings.EqualFold(n, inventory.DirectoryService) {
+			dir = append(dir, n)
+		} else {
+			out = append(out, n)
+		}
+	}
+	return append(out, dir...)
+}
+
 // stopServicesFor stops the named services for the final copy of job and
 // returns every service that is stopped for it now (dependents included,
 // those of an earlier try of the same cutover too). An error: the final
@@ -105,13 +177,18 @@ func hasName(list []string, n string) bool {
 // again (the lab, 2026-12-11: services went on being stopped for 4 s after
 // the stop).
 func stopServicesFor(lt *trace.Logger, ctl svcControl, st svcStore, job string, names []string, budget time.Duration, halt func() bool) ([]string, error) {
-	sp := lt.Step("source.services", trace.F{"stop": names, "os": runtime.GOOS})
+	names = directoryLast(names)
+	rec, err := st.load()
+	f := trace.F{"stop": names, "os": runtime.GOOS}
+	if rec != nil && rec.Job == job && len(rec.Stopped) > 0 {
+		f["still"] = rec.Stopped // since an earlier try of this cutover
+	}
+	sp := lt.Step("source.services", f)
 	for _, n := range names {
-		if !svcNameOK.MatchString(n) {
+		if !svcNameOK(n) {
 			return nil, sp.End(fmt.Errorf("%q is not a service's name; nothing was stopped and the final copy is not made", n))
 		}
 	}
-	rec, err := st.load()
 	if err != nil {
 		sp.Warnf("this machine's record of services stopped earlier cannot be read (%v): it is started anew", err)
 		rec = nil
@@ -128,15 +205,17 @@ func stopServicesFor(lt *trace.Logger, ctl svcControl, st svcStore, job string, 
 	if rec == nil {
 		rec = &svcRecord{Job: job, At: time.Now()}
 	}
-	rec.Job, rec.Asked = job, names
+	rec.Job, rec.Asked, rec.Stage, rec.Copied, rec.AloneS, rec.UpS, rec.Again = job, names, svcInFinal, nil, 0, 0, ""
 	deadline := time.Now().Add(budget)
 	fail := func(err error) ([]string, error) {
 		back := ""
-		if len(rec.Stopped) > 0 {
+		if len(rec.Stopped) == 0 {
+			st.clear() // the one that could not be stopped was on it
+		} else {
 			started, failed := startRecorded(sp, ctl, st, rec)
 			back = ". Started again: " + orNone(started)
 			if len(failed) > 0 {
-				back += ". NOT started again, start them by hand: " + strings.Join(failed, "; ")
+				back += ". Not started again, start them yourself: " + strings.Join(failed, "; ")
 			}
 		}
 		return nil, sp.End(fmt.Errorf("%v. The final copy is not made, and nothing was switched%s", err, back))
@@ -149,29 +228,39 @@ func stopServicesFor(lt *trace.Logger, ctl svcControl, st svcStore, job string, 
 		if left < 5*time.Second {
 			return fmt.Errorf("stopping the services took longer than %s; %s was not stopped any more", budget, n)
 		}
+		// Written down first: ended between the two, this program would
+		// leave a service stopped that nobody knows of.
+		had := hasName(rec.Stopped, n)
+		if !had {
+			rec.Stopped = append(rec.Stopped, n)
+		}
+		drop := func() {
+			if !had {
+				rec.Stopped = rec.Stopped[:len(rec.Stopped)-1]
+			}
+		}
+		if err := st.save(rec); err != nil {
+			drop()
+			return fmt.Errorf("the service %s was not stopped: that it is stopped could not be written down on this machine (%v)", n, err)
+		}
 		sp.Infof("stopping %s%s", n, why)
 		t0 := time.Now()
 		if err := ctl.Stop(n, left); err != nil {
+			// One that is only late with its stop stays on the record: it
+			// ends some time, and has to be started again then.
+			if s, lerr := ctl.Look(n); lerr == nil && s.State == "Running" {
+				drop()
+			}
 			return fmt.Errorf("the service %s could not be stopped: %v", n, err)
-		}
-		if !hasName(rec.Stopped, n) {
-			rec.Stopped = append(rec.Stopped, n)
-		}
-		if err := st.save(rec); err != nil {
-			// Not written down means not started again later: do not go on.
-			return fmt.Errorf("the service %s was stopped but that could not be written down on this machine (%v)", n, err)
 		}
 		sp.Infof("%s is stopped (%s)", n, time.Since(t0).Round(100*time.Millisecond))
 		return nil
 	}
 	var idle []string
 	for _, n := range names {
-		s, err := ctl.Look(n)
+		s, err := lookService(ctl, n)
 		if err != nil {
-			return fail(fmt.Errorf("the service %s could not be looked up: %v", n, err))
-		}
-		if !s.Found {
-			return fail(fmt.Errorf("there is no service called %q on this machine (the name \"sc query\" shows after SERVICE_NAME is meant, not the displayed one)", n))
+			return fail(err)
 		}
 		if s.Name != "" {
 			n = s.Name
@@ -186,9 +275,6 @@ func stopServicesFor(lt *trace.Logger, ctl svcControl, st svcStore, job string, 
 			continue
 		}
 		for _, d := range s.Deps {
-			if !svcNameOK.MatchString(d) {
-				return fail(fmt.Errorf("the service %q depends on %s and runs; its name is one hcimig does not put into a command, so %s is not stopped", d, n, n))
-			}
 			if err := stop1(d, " (it depends on "+n+")"); err != nil {
 				return fail(err)
 			}
@@ -201,13 +287,31 @@ func stopServicesFor(lt *trace.Logger, ctl svcControl, st svcStore, job string, 
 	sp.Set("not_running", idle)
 	msg := "no service had to be stopped: none of the chosen ones was running"
 	if len(rec.Stopped) > 0 {
-		msg = "stopped before the final copy, as chosen for this machine: " + strings.Join(rec.Stopped, ", ") +
-			". Their files are closed; they are started again if the cutover does not happen and stay stopped after it. To start them by hand: " + netStart(rec.Stopped)
+		msg = "stopped for the final copy, as chosen for this machine: " + strings.Join(rec.Stopped, ", ") +
+			". Their files are closed; they are started again if the cutover does not happen and stay stopped after it. To start them by hand: " + startByHand(runtime.GOOS, rec.Stopped)
 	} else {
 		st.clear()
 	}
 	sp.EndMsg(nil, msg)
 	return append([]string(nil), rec.Stopped...), nil
+}
+
+// lookService: the service of that name as it is now, or why it is not stopped
+// for a copy.
+func lookService(ctl svcControl, n string) (svcState, error) {
+	s, err := ctl.Look(n)
+	if err != nil {
+		return s, fmt.Errorf("the service %s could not be looked up: %v", n, err)
+	}
+	if !s.Found {
+		return s, fmt.Errorf("there is no service called %q on this machine (%s)", n, svcNameHint(runtime.GOOS))
+	}
+	for _, d := range s.Deps {
+		if s.Running && !svcNameOK(d) {
+			return s, fmt.Errorf("the service %q depends on %s and runs; its name is one hcimig does not put into a command, so %s is not stopped", d, s.Name, s.Name)
+		}
+	}
+	return s, nil
 }
 
 func orNone(l []string) string {
@@ -217,22 +321,40 @@ func orNone(l []string) string {
 	return strings.Join(l, ", ")
 }
 
-func netStart(names []string) string {
-	var c []string
-	for i := len(names) - 1; i >= 0; i-- {
-		c = append(c, `net start "`+names[i]+`"`)
+// svcNameHint says which name is meant.
+func svcNameHint(goos string) string {
+	if goos == "windows" {
+		return "the name \"sc query\" shows after SERVICE_NAME is meant, not the displayed one"
 	}
-	return strings.Join(c, " & ")
+	return "the name \"systemctl list-units --type=service\" shows is meant, or without systemd the name of its script in /etc/init.d"
 }
 
-// startRecorded starts what the record says was stopped, last stopped
-// first (a service before those that depend on it). What could not be
-// started stays in the record.
+// startOrder is the order to start what was stopped in this one: the last
+// first (a service before those that depend on it), and before all of them
+// the sockets, which systemd does not open any more once their service runs.
+func startOrder(stopped []string) []string {
+	var socks, rest []string
+	for i := len(stopped) - 1; i >= 0; i-- {
+		if n := stopped[i]; strings.HasSuffix(n, ".socket") {
+			socks = append(socks, n)
+		} else {
+			rest = append(rest, n)
+		}
+	}
+	return append(socks, rest...)
+}
+
+// startByHand is what a person types to start them again.
+func startByHand(goos string, stopped []string) string {
+	return manager.StartServicesBy(goos, startOrder(stopped))
+}
+
+// startRecorded starts what the record says was stopped (startOrder). What
+// could not be started stays in the record.
 func startRecorded(sp *trace.Span, ctl svcControl, st svcStore, rec *svcRecord) (started, failed []string) {
-	var left []string
-	for i := len(rec.Stopped) - 1; i >= 0; i-- {
-		n := rec.Stopped[i]
-		if !svcNameOK.MatchString(n) {
+	notYet := map[string]bool{}
+	for _, n := range startOrder(rec.Stopped) {
+		if !svcNameOK(n) {
 			failed = append(failed, n+": not a name hcimig puts into a command")
 			continue // dropped from the record: it cannot have been stopped by this program
 		}
@@ -250,10 +372,16 @@ func startRecorded(sp *trace.Span, ctl svcControl, st svcStore, rec *svcRecord) 
 		}
 		if err != nil {
 			failed = append(failed, n+": "+err.Error())
-			left = append([]string{n}, left...) // kept in the order they were stopped
+			notYet[n] = true
 			continue
 		}
 		started = append(started, n)
+	}
+	var left []string // in the order they were stopped
+	for _, n := range rec.Stopped {
+		if notYet[n] {
+			left = append(left, n)
+		}
 	}
 	rec.Stopped = left
 	if len(left) == 0 {
@@ -267,30 +395,126 @@ func startRecorded(sp *trace.Span, ctl svcControl, st svcStore, rec *svcRecord) 
 }
 
 // startServicesBack starts again the services this program stopped for the
-// final copy of job. false: it had stopped none for it. What was stopped
-// for another migration of this machine is left as it is: that one may
-// have been cut over, and its services stay stopped on the old machine.
-func startServicesBack(lt *trace.Logger, ctl svcControl, st svcStore, job, why string) bool {
+// final copy of job, and returns its word on them for the manager. nil: it
+// had stopped none for it. What was stopped for another migration of this
+// machine is left as it is: that one may have been cut over, and its
+// services stay stopped on the old machine.
+func startServicesBack(lt *trace.Logger, ctl svcControl, st svcStore, job, why string) *manager.ServicesReport {
 	rec, err := st.load()
 	if err != nil {
 		lt.Event(trace.Warn, "source.services", "this machine's record of the services hcimig stopped cannot be read ("+err.Error()+"): nothing is started. Start what was stopped by hand (the record of the cutover names them)", nil)
-		return false
+		return nil
 	}
 	if rec == nil || len(rec.Stopped) == 0 || rec.Job != job {
-		return false
+		return nil
 	}
 	sp := lt.Step("source.services", trace.F{"start": rec.Stopped, "why": why, "os": runtime.GOOS})
 	were := append([]string(nil), rec.Stopped...)
 	started, failed := startRecorded(sp, ctl, st, rec)
+	word := &manager.ServicesReport{Back: true, Started: started, Failed: failed, Why: why}
 	sp.Set("started", started)
 	if len(failed) > 0 {
 		sp.Set("failed", failed)
-		sp.End(fmt.Errorf("%s: of the services stopped before the final copy (%s), started again: %s; NOT STARTED, start them by hand on this machine: %s",
+		sp.End(fmt.Errorf("%s: of the services stopped for the final copy (%s), started again: %s; not started, start them yourself on this machine: %s",
 			why, strings.Join(were, ", "), orNone(started), strings.Join(failed, "; ")))
-		return true
+		return word
 	}
-	sp.EndMsg(nil, why+": the services stopped before the final copy run again: "+strings.Join(started, ", "))
-	return true
+	sp.EndMsg(nil, why+": the services stopped for the final copy run again: "+strings.Join(started, ", "))
+	return word
+}
+
+// finalCopyWell: the final copy of job ended well. Whether its services stay
+// stopped is the manager's to say from now on, and this program's when the
+// manager is not heard for alone (0: a manager that does not tell when the
+// new VM took over). It returns those that run although they were stopped:
+// something on this machine started them during the copy.
+func finalCopyWell(ctl svcControl, st svcStore, job string, alone time.Duration, now time.Time) (again []string, err error) {
+	rec, err := st.load()
+	if err != nil || rec == nil || rec.Job != job || len(rec.Stopped) == 0 {
+		return nil, err
+	}
+	rec.copyOver(now)
+	rec.AloneS = int(alone / time.Second)
+	err = st.save(rec)
+	for _, n := range rec.Stopped { // the quick look: the manager asks in a moment, and svcMu is held
+		if up, lerr := ctl.Runs(n); lerr == nil && up {
+			again = append(again, n)
+		}
+	}
+	return again, err
+}
+
+// copyOver notes on r that its final copy ended well at now.
+func (r *svcRecord) copyOver(now time.Time) {
+	r.Stage, r.Copied, r.UpS = svcCopied, &now, int64(svcUp()/time.Second)
+}
+
+// svcUp is for how long this machine has been running (replaced in tests).
+var svcUp = upFor
+
+// restarted: this machine was started again after the final copy of r. By its
+// clock, or by the time it has been running: a clock can be wrong after a start.
+func (r *svcRecord) restarted(up time.Duration, now time.Time) bool {
+	return up > 0 && r.Copied != nil && (int64(up/time.Second) < r.UpS || now.Add(-up).After(*r.Copied))
+}
+
+// lookAgain looks whether the services on r are stopped still since the final
+// copy, and notes on r why they do not count as that any more: one of them runs,
+// or this machine was restarted. What starts with the system, and how long after
+// it, cannot be known of every service (a delayed start, a socket, a cluster
+// manager), so a restart counts whatever runs now. An error: it could not be
+// seen of one of them, and nothing is noted for that.
+func (r *svcRecord) lookAgain(lt *trace.Logger, ctl svcControl, restarted bool) error {
+	var run []string
+	var err error
+	for _, n := range r.Stopped {
+		switch up, lerr := ctl.Runs(n); {
+		case lerr != nil:
+			err = fmt.Errorf("%s: %w", n, lerr)
+		case up:
+			run = append(run, n)
+		}
+	}
+	switch {
+	case restarted && len(run) > 0:
+		r.Again = "this machine was restarted after the final copy; running now: " + strings.Join(run, ", ")
+	case restarted:
+		r.Again = "this machine was restarted after the final copy"
+	case len(run) > 0:
+		r.Again = "something on this machine started them again: " + strings.Join(run, ", ")
+	default:
+		return err
+	}
+	lt.Event(trace.Warn, "source.services", "the services hcimig stopped for the final copy ("+strings.Join(r.Stopped, ", ")+") do not count as stopped any more: "+r.Again+". What they write is not on the new VM; the manager is told and says what becomes of them", trace.F{"services": r.Stopped, "running": run})
+	return nil
+}
+
+// keepServices: the new VM took over from job's machine. false: nothing is
+// stopped for it here.
+func keepServices(st svcStore, job string) (kept []string, err error) {
+	rec, err := st.load()
+	if err != nil || rec == nil || rec.Job != job || len(rec.Stopped) == 0 {
+		return nil, err
+	}
+	rec.Stage = svcKept
+	return rec.Stopped, st.save(rec)
+}
+
+// overdue says why the services on the record must be started again without
+// an order ("": they need not). contact: when the manager was last heard, or
+// this program started.
+func (r *svcRecord) overdue(now, contact time.Time) string {
+	if r == nil || len(r.Stopped) == 0 || r.Stage != svcCopied || r.AloneS <= 0 || r.Copied == nil {
+		return ""
+	}
+	if r.Copied.After(contact) {
+		contact = *r.Copied
+	}
+	alone := time.Duration(r.AloneS) * time.Second
+	if now.Sub(contact) <= alone {
+		return ""
+	}
+	return fmt.Sprintf("the manager was not heard for %s after the final copy, and had not said that the new VM took over. If it did, what is written here from now on is not on the new VM", alone)
 }
 
 // checkServices says in the record whether the chosen names are services of
@@ -298,7 +522,7 @@ func startServicesBack(lt *trace.Logger, ctl svcControl, st svcStore, job, why s
 func checkServices(lt *trace.Logger, ctl svcControl, names []string) {
 	var ok, bad []string
 	for _, n := range names {
-		if !svcNameOK.MatchString(n) {
+		if !svcNameOK(n) {
 			bad = append(bad, n+" (not a service's name)")
 			continue
 		}
@@ -317,12 +541,12 @@ func checkServices(lt *trace.Logger, ctl svcControl, names []string) {
 		}
 	}
 	if len(bad) > 0 {
-		lt.Event(trace.Warn, "source.services", "services chosen to be stopped before the final copy that this machine does NOT have: "+strings.Join(bad, "; ")+
-			". A cutover would stop at them before anything is copied. Give the name \"sc query\" shows after SERVICE_NAME (not the displayed name), or take them off the list"+
+		lt.Event(trace.Warn, "source.services", "services chosen to be stopped for the final copy that this machine does not have: "+strings.Join(bad, "; ")+
+			". A cutover would stop at them before anything is copied. Give the right name ("+svcNameHint(runtime.GOOS)+"), or take them off the list"+
 			okPart(ok), trace.F{"missing": bad, "found": ok})
 		return
 	}
-	lt.Event(trace.Info, "source.services", "the services chosen to be stopped before the final copy are services of this machine: "+strings.Join(ok, "; ")+". Nothing was changed now", trace.F{"found": ok})
+	lt.Event(trace.Info, "source.services", "the services chosen to be stopped for the final copy are services of this machine: "+strings.Join(ok, "; ")+". Nothing was changed now", trace.F{"found": ok})
 }
 
 func okPart(ok []string) string {
@@ -340,11 +564,11 @@ type svcFile struct{ path string }
 // svcRecordFile is where the record is kept: with hcimig's other files of
 // this machine (Windows: the state folder, made safe before the record is
 // written or read).
-func svcRecordFile() string {
+var svcRecordFile = func() string {
 	if d := statedir.Path(); d != "" {
 		return filepath.Join(d, "stopped-services.json")
 	}
-	return filepath.Join(os.TempDir(), "hcimig", "stopped-services.json")
+	return filepath.Join(filepath.Dir(servicePaths().nodeFile), "stopped-services.json")
 }
 
 func (f svcFile) load() (*svcRecord, error) {
@@ -365,7 +589,22 @@ func (f svcFile) load() (*svcRecord, error) {
 	if err := json.Unmarshal(b, &r); err != nil {
 		return nil, err
 	}
+	if r.On.elsewhere() {
+		f.notOurs(&r)
+		return nil, nil
+	}
 	return &r, nil
+}
+
+// notOurs takes away a record that came here with a copy of another machine's
+// disks. In this machine's own log only: the job is the other one's.
+func (f svcFile) notOurs(r *svcRecord) {
+	what := "is removed"
+	if err := f.clear(); err != nil {
+		what = "could not be removed (" + err.Error() + ")"
+	}
+	tl().Event(trace.Info, "source.services", "hcimig's record of services it stopped for a final copy was made on another machine (other network cards, and not the same hardware UUID): the disks of this one are a copy. The record "+
+		what+", and nothing is started because of it. If this is that machine after a repair, start them by hand: "+startByHand(runtime.GOOS, r.Stopped), trace.F{"services": r.Stopped})
 }
 
 func (f svcFile) save(r *svcRecord) error {
@@ -385,10 +624,27 @@ func (f svcFile) save(r *svcRecord) error {
 		if err := statedir.CreateNew(tmp, b); err != nil {
 			return err
 		}
-	} else if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	} else if err := writeSynced(tmp, b); err != nil {
 		return err
 	}
 	return os.Rename(tmp, f.path)
+}
+
+// writeSynced: on the disk when it returns, so that the record is there
+// after a power cut too.
+func writeSynced(p string, b []byte) error {
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 func (f svcFile) clear() error {
@@ -417,35 +673,48 @@ func psRun(script string, limit time.Duration) (string, error) {
 	return string(out), err
 }
 
-// One short field per line through [Console]::Out: PowerShell 2.0 cuts a
-// long line of Write-Output at 80 columns when nobody is at the console.
-const svcLookScript = `$ErrorActionPreference='Stop'
-try { $s = @(Get-Service -Name '%s')[0] } catch { [Console]::Out.WriteLine('NONE|'); exit 0 }
-if($s -eq $null){ [Console]::Out.WriteLine('NONE|'); exit 0 }
-[Console]::Out.WriteLine('NAME|' + $s.Name)
-[Console]::Out.WriteLine('STATE|' + $s.Status)
-foreach($d in $s.DependentServices){ if($d.Status -ne 'Stopped'){ [Console]::Out.WriteLine('DEP|' + $d.Name) } }
-[Console]::Out.WriteLine('END|')`
+// One short field per line (proto.PSSay).
+const svcLookScript = proto.PSSay + `$ErrorActionPreference='Stop'
+try { $s = @(Get-Service -Name '%s')[0] } catch { Say 'NONE|'; exit 0 }
+if($s -eq $null){ Say 'NONE|'; exit 0 }
+Say ('NAME|' + $s.Name)
+Say ('STATE|' + $s.Status)
+foreach($d in $s.DependentServices){ if($d.Status -ne 'Stopped'){ Say ('DEP|' + $d.Name) } }
+Say 'END|'`
 
-const svcStopScript = `$ErrorActionPreference='Stop'
+// Where only allowed programs run (Low), PowerShell refuses the service's own calls:
+// there Windows' commands stop and start it, and the script looks once a second.
+const svcStopScript = proto.PSSay + `$ErrorActionPreference='Stop'
 try {
-  $s = @(Get-Service -Name '%s')[0]
+  $s = @(Get-Service -Name '%[1]s')[0]
   if($s.Status -ne 'Stopped'){
-    if($s.Status -ne 'StopPending'){ $s.Stop() }
-    $s.WaitForStatus('Stopped', (New-TimeSpan -Seconds %d))
+    if(Low){
+      if($s.Status -ne 'StopPending'){ Stop-Service -Name $s.Name -Force -NoWait }
+      for($i = 0; $i -lt %[2]d -and @(Get-Service -Name $s.Name)[0].Status -ne 'Stopped'; $i++){ Start-Sleep -Seconds 1 }
+      if(@(Get-Service -Name $s.Name)[0].Status -ne 'Stopped'){ throw 'it did not stop within %[2]d seconds' }
+    } else {
+      if($s.Status -ne 'StopPending'){ $s.Stop() }
+      $s.WaitForStatus('Stopped', (New-TimeSpan -Seconds %[2]d))
+    }
   }
-  [Console]::Out.WriteLine('OK|')
-} catch { [Console]::Out.WriteLine('ERR|' + $_.Exception.Message); exit 3 }`
+  Say 'OK|'
+} catch { Say ('ERR|' + $_.Exception.Message); exit 3 }`
 
-const svcStartScript = `$ErrorActionPreference='Stop'
+const svcStartScript = proto.PSSay + `$ErrorActionPreference='Stop'
 try {
-  $s = @(Get-Service -Name '%s')[0]
+  $s = @(Get-Service -Name '%[1]s')[0]
   if($s.Status -ne 'Running'){
-    if($s.Status -ne 'StartPending'){ $s.Start() }
-    $s.WaitForStatus('Running', (New-TimeSpan -Seconds %d))
+    if(Low){
+      if($s.Status -ne 'StartPending'){ Start-Service -Name $s.Name -WarningAction SilentlyContinue }
+      for($i = 0; $i -lt %[2]d -and @(Get-Service -Name $s.Name)[0].Status -ne 'Running'; $i++){ Start-Sleep -Seconds 1 }
+      if(@(Get-Service -Name $s.Name)[0].Status -ne 'Running'){ throw 'it did not start within %[2]d seconds' }
+    } else {
+      if($s.Status -ne 'StartPending'){ $s.Start() }
+      $s.WaitForStatus('Running', (New-TimeSpan -Seconds %[2]d))
+    }
   }
-  [Console]::Out.WriteLine('OK|')
-} catch { [Console]::Out.WriteLine('ERR|' + $_.Exception.Message); exit 3 }`
+  Say 'OK|'
+} catch { Say ('ERR|' + $_.Exception.Message); exit 3 }`
 
 // parseSvcLook reads what svcLookScript printed.
 func parseSvcLook(out string) (svcState, error) {
@@ -510,7 +779,7 @@ func clipOut(s string) string {
 }
 
 func (w winServices) Look(name string) (svcState, error) {
-	if !svcNameOK.MatchString(name) {
+	if !winNameOK.MatchString(name) {
 		return svcState{}, fmt.Errorf("%q is not a service's name", name)
 	}
 	out, err := w.run(fmt.Sprintf(svcLookScript, name), time.Minute)
@@ -522,7 +791,7 @@ func (w winServices) Look(name string) (svcState, error) {
 }
 
 func (w winServices) Stop(name string, wait time.Duration) error {
-	if !svcNameOK.MatchString(name) {
+	if !winNameOK.MatchString(name) {
 		return fmt.Errorf("%q is not a service's name", name)
 	}
 	out, err := w.run(fmt.Sprintf(svcStopScript, name, int(wait/time.Second)), wait+30*time.Second)
@@ -530,51 +799,18 @@ func (w winServices) Stop(name string, wait time.Duration) error {
 }
 
 func (w winServices) Start(name string, wait time.Duration) error {
-	if !svcNameOK.MatchString(name) {
+	if !winNameOK.MatchString(name) {
 		return fmt.Errorf("%q is not a service's name", name)
 	}
 	out, err := w.run(fmt.Sprintf(svcStartScript, name, int(wait/time.Second)), wait+30*time.Second)
 	return parseSvcDone(out, err)
 }
 
-// ---------------------------------------------------------------------------
-// On a real machine
-
-// canStopServices: this program reads the machine it runs on, and that is a
-// Windows machine.
-func canStopServices(src *passSource) bool {
-	return runtime.GOOS == "windows" && shutsDownThisMachine(src) && os.Getenv("HCIMIG_BOOT_IMAGE") != "1"
-}
-
-// stopForFinal stops the services the manager's order names, before the
-// final copy reads anything, and tells the manager what was stopped. An
-// error ends the final copy before it began.
-func stopForFinal(c *mgrClient, lt *trace.Logger, src *passSource, cmd manager.Command, halt func() bool) error {
-	if !canStopServices(src) {
-		lt.Event(trace.Warn, "source.services", "the manager asked for services to be stopped before the final copy ("+strings.Join(cmd.StopServices, ", ")+"), and this is not a Windows machine read by its own agent: nothing is stopped", nil)
-		return nil
+// Runs asks the service control manager itself (svcruns_windows.go): a
+// PowerShell every half minute would be felt on an old server.
+func (w winServices) Runs(name string) (bool, error) {
+	if !winNameOK.MatchString(name) {
+		return false, fmt.Errorf("%q is not a service's name", name)
 	}
-	svcMu.Lock()
-	stopped, err := stopServicesFor(lt, winServices{run: psRun}, svcFile{svcRecordFile()}, cmd.Job, cmd.StopServices, svcStopBudget, halt)
-	svcMu.Unlock()
-	if err != nil {
-		return err
-	}
-	for i := 0; i < 5; i++ {
-		if c.post("/api/node/report", manager.Report{Job: cmd.Job, Pass: cmd.Pass, Services: &manager.ServicesReport{Stopped: stopped}}, nil, false) == nil {
-			break
-		}
-		time.Sleep(2 * time.Second)
-	}
-	return nil
-}
-
-// servicesBackHere starts again what this program stopped on this machine.
-func servicesBackHere(lt *trace.Logger, job, why string) bool {
-	if runtime.GOOS != "windows" {
-		return false
-	}
-	svcMu.Lock()
-	defer svcMu.Unlock()
-	return startServicesBack(lt, winServices{run: psRun}, svcFile{svcRecordFile()}, job, why)
+	return scmRuns(name)
 }

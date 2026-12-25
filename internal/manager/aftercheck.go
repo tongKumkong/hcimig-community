@@ -55,6 +55,12 @@ type AfterCheck struct {
 	// this check by itself; what reports in later still changes it.
 	Looks  int  `json:"looks,omitempty"`
 	Closed bool `json:"closed,omitempty"`
+	// Waits: ports that accepted connections before the cutover are still
+	// looked for (answerports.go), in a sentence. The machine is not
+	// checked while it stands, whatever says that its system is up.
+	Waits string `json:"waits,omitempty"`
+	// UpAt: when the sign came that a checked machine works again (upAt).
+	UpAt *time.Time `json:"up_at,omitempty"`
 }
 
 // CheckRow is one statement of the check after the cutover.

@@ -10,7 +10,8 @@
     S: null, M: null, rates: new C.Rates(), demo: null, signedIn: null,
     lastOK: 0, failSince: 0, lastEvent: 0, streamOK: false, es: null, pollTimer: null, watchTimer: null,
     pending: false, pressing: false, route: null, prevPath: '', after: null, enroll: null, enrollErr: null,
-    forms: {}, secret: {}, loading: null, reload: false, trails: {}
+    forms: {}, secret: {}, loading: null, reload: false, trails: {},
+    changes: 0 // how often the manager said that something changed (changed, entered)
   };
 
   // ------------------------------------------------------------ storage
@@ -20,12 +21,6 @@
   }
 
   // ---------------------------------------------------------------- API
-  // plainText: a manager sentence without the command-line advice it
-  // carries for the CLI ("say --force …", "hcimig ctl network --dns",
-  // "PUT /api/…"): the console offers its own buttons for those.
-  function plainText(m) {
-    return String(m).replace(/;\s*say --[a-z-]+[^;.]*/g, '').replace(/,\s*(PUT|POST|GET|DELETE) \/api\/[^,)]*/g, '').replace(/,\s*(or )?hcimig ctl [^,)]*/g, '');
-  }
   function api(path, o) {
     o = o || {};
     if (A.demo) return A.demo.api(path, o).then(null, function (e) {
@@ -50,7 +45,7 @@
           signedOut();
           var e = new Error(t('auth.expired')); e.status = 401; e.handled = true; throw e;
         }
-        if (!r.ok) { var e2 = new Error(plainText(j.error || r.statusText || String(r.status))); e2.status = r.status; e2.code = j.code || ''; e2.url = j.url || ''; e2.command = j.command || ''; e2.job = j.job || ''; e2.jobs = j.jobs || null; throw e2; }
+        if (!r.ok) { var e2 = new Error(C.plainText(j.error || r.statusText || String(r.status))); e2.status = r.status; e2.code = j.code || ''; e2.url = j.url || ''; e2.vm = j.vm || ''; e2.command = j.command || ''; e2.job = j.job || ''; e2.jobs = j.jobs || null; throw e2; }
         return j;
       });
     }, function () { var e = new Error(t('conn.unreachable')); e.network = true; throw e; });
@@ -81,7 +76,7 @@
   }
   function failToast(e, titleKey) {
     if (e && e.handled) return;
-    U.toast(t(titleKey || 'err.generic'), 'bad', e && e.message ? e.message : String(e), titleKey === 'err.signin' ? diagLink({ where: 'toast', size: 'sm' }) : null);
+    U.toast(t(titleKey || 'err.generic'), 'bad', C.managerText(e && e.message ? e.message : e), titleKey === 'err.signin' ? diagLink({ where: 'toast', size: 'sm' }) : null);
   }
   // A failed sign-in stays on its form (with the diagnostics link) until the
   // next try succeeds.
@@ -155,6 +150,7 @@
     if (A.loading) { A.reload = true; return A.loading; }
     // Which state to ask for depends on the manager's features: ask them first.
     if (!A.caps && !A.capsTried) { A.capsTried = true; return loadCaps().then(function () { return load(); }); }
+    A.stateOf = A.changes;
     // A named account starts from the same shell, held to its scope.
     if (AC.limited()) return feat('state.scoped') ? loadShell() : loadLean();
     if (leanAll()) return loadShell();
@@ -232,8 +228,8 @@
     if (x.loading || Date.now() - x.at < 15000) return;
     x.loading = true;
     // A page of them and how many there are (round 9: limit, total).
-    api('/api/nodes?free=1&kind=' + enc(kind) + (limit ? '&limit=' + limit : '')).then(function (r) { x.nodes = (r && r.nodes) || []; x.total = r && r.total != null ? r.total : x.nodes.length; }, function () {}).then(function () {
-      x.loading = false; x.at = Date.now(); if (A.lean) setState(shellWith(A.lean));
+    api('/api/nodes?free=1&kind=' + enc(kind) + (limit ? '&limit=' + limit : '')).then(function (r) { x.nodes = (r && r.nodes) || []; x.total = r && r.total != null ? r.total : x.nodes.length; x.fetched = r && r.fetched; }, function () {}).then(function () {
+      x.loading = false; x.at = Date.now(); if (A.lean) setState(shellWith(A.lean)); drawWatch();
     });
   }
   // fullNode: one node whole (GET /api/nodes/<id>: its machine, the system,
@@ -252,13 +248,14 @@
   // console, the machines not set up yet are read again every few seconds
   // (freeNodes itself reads at most every 15 s). Nothing else would draw
   // the page again: the lean shell does not change when a machine enrolls.
+  var ADD_WATCHED = ['linux', 'windows', 'iso', 'hyperv'];
   function addWatchAgain() {
     if (!A.lean || A.addWatchTimer) return;
     A.addWatchTimer = root.setTimeout(function () {
       A.addWatchTimer = null;
       var r = A.route;
-      if (!A.lean || !r || r.name !== 'add' || !(r.kind === 'linux' || r.kind === 'windows' || r.kind === 'iso')) return;
-      freeNodes('agent'); addWatchAgain();
+      if (!A.lean || !r || r.name !== 'add' || ADD_WATCHED.indexOf(r.kind) < 0) return;
+      freeNodes('agent'); drawWatch(); addWatchAgain();
     }, 5000);
   }
   // attachWatch: on a lean console the Add page does not have the machines
@@ -367,12 +364,12 @@
     (S.jobs || []).forEach(function (j) {
       var ps = j.passes || [], lp = ps.length ? ps[ps.length - 1] : null;
       out.push(j.id, j.name, j.state, j.detail, j.destination, j.receiver, j.interval_min, j.next_sync, j.retry_at, j.retry_no, j.failed_step, j.queued_at, j.queued_behind,
-        j.start_destination, j.not_adapted, j.keep_agent, j.auto_start, j.then_cutover, j.stopping, j.source_after, j.adapting, j.provisioned_at, j.limit_mbps, j.keep_mac, j.freeze, j.path,
-        jsig(j.cutover_plan), j.plan_wait || '', jsig(j.plan_missed), jsig(j.cutover_forecast), jsig(j.tracking_fail), jsig(j.target), jsig(j.scp), j.paused, j.wave, jsig(j.guest_cleanup), jsig(j.params), jsig(j.disks), jsig(j.disks_left), j.vm ? j.vm.id : '', ps.length, jsig(lp), j.progress ? j.progress.phase || '+' : '-', (j.log || []).length,
-        jsig(j.heard), jsig(j.claimed), jsig(j.unreadable), jsig(j.record_wrong), j.tools, j.tools_seen, jsig(j.old_tools), jsig(j.room_wait));
+        j.start_destination, j.not_adapted, j.keep_agent, j.auto_start, j.then_cutover, j.cutover_ordered, j.cutover_waits, j.source_wait, j.collector_wait, j.reader_wait, j.stopping, j.source_after, j.adapting, j.provisioned_at, j.limit_mbps, j.keep_mac, j.freeze, j.path,
+        jsig(j.cutover_plan), j.plan_wait || '', j.plan_held || '', jsig(j.plan_missed), jsig(j.cutover_forecast), jsig(j.tracking_fail), jsig(j.target), jsig(j.scp), j.paused, j.wave, jsig(j.guest_cleanup), jsig(j.params), jsig(j.disks), jsig(j.disks_left), j.vm ? j.vm.id : '', ps.length, jsig(lp), j.progress ? j.progress.phase || '+' : '-', (j.log || []).length,
+        jsig(j.heard), jsig(j.claimed), jsig(j.unreadable), jsig(j.one_moment), jsig(j.host_clock), jsig(j.record_wrong), j.tools, j.tools_seen, jsig(j.old_tools), jsig(j.room_wait), jsig(j.source_down), j.source_back_asked ? 1 : 0, C.heldSource(j));
     });
     (S.nodes || []).forEach(function (n) {
-      out.push(n.id, n.name, n.kind, n.online, n.job_id, n.via, n.version, n.remote, n.wan, jsig(n.removal), jsig(n.ips), jsig(n.disk_mb), jsig(n.disk_data), jsig(n.status), n.machine ? n.machine.os : '', n.service, jsig(n.updating));
+      out.push(n.id, n.name, n.kind, n.online, n.job_id, n.via, n.version, n.remote, n.wan, jsig(n.removal), jsig(n.ips), jsig(n.disk_mb), jsig(n.disk_data), jsig(n.status), n.machine ? n.machine.os : '', n.service, jsig(n.updating), n.set_back ? '1' + n.set_back.before : '');
     });
     out.push(JSON.stringify([S.destinations, S.connections, S.wan, S.options, S.hci_sources, S.host_pace, S.platforms, S.report_in, S.adapt_in, S.manager_url, S.relay]));
     return out.join('\u0001');
@@ -397,7 +394,8 @@
     if (sessionToken() || (A.me && !A.me.break_glass)) A.sessionEnded = was === true;
     sessionToken(null); A.me = null; A.waves = null; A.wave = null; A.summary = null; A.sumSig = null; A.fleet = null;
     if (was !== false && !/^#\/?signin/.test(loc.hash || '')) A.after = loc.hash || '#/';
-    A.signedIn = false; A.S = null; A.M = null; stopLive();
+    A.signedIn = false; A.S = null; A.M = null; A.stateOf = null; stopLive();
+    if (A.stateTimer) { root.clearTimeout(A.stateTimer); A.stateTimer = null; } // nothing is read any more
     if (was !== false) { A.auth = null; A.tls = null; render(); }
   }
 
@@ -457,11 +455,17 @@
   // stateEvery: the whole state at most every ms, the last change always
   // fetched in the end.
   function stateEvery(ms) {
-    var wait = A.S ? ms - (Date.now() - (A.stateAt || 0)) : 0;
+    var now = Date.now(), wait = A.S ? ms - (now - (A.stateAt || 0)) : 0;
     if (wait <= 0) { load(); return; }
-    if (!A.stateTimer) A.stateTimer = root.setTimeout(function () { A.stateTimer = null; if (leanRoute() !== 'table') load(); }, wait);
+    if (A.stateTimer) { // the earlier of two reads counts
+      if (A.stateDue <= now + wait) return;
+      root.clearTimeout(A.stateTimer);
+    }
+    A.stateDue = now + wait;
+    A.stateTimer = root.setTimeout(function () { A.stateTimer = null; if (leanRoute() !== 'table') load(); }, wait);
   }
   function changed() {
+    A.changes++;
     var lean = leanRoute();
     if (lean === 'table') { FL.refresh(); FL.loadSummary(); return; }
     // Without the jobs the shell changes little: read now and then.
@@ -469,8 +473,19 @@
     if (lean === 'today') { FL.loadSummary(); if (A.lean) todayJobs(true); stateEvery(every); return; }
     if (lean === 'machine') { refreshJob(A.route.id); if (!AC.limited()) stateEvery(every); return; }
     if (lean === 'group') { GP.changed(A.route); if (!AC.limited()) stateEvery(15000); return; }
-    if (lean === 'wave') { if (A.waves) A.waves.at = 0; if (A.wave) A.wave.at = 0; WV.list(); FL.refresh(); if (!AC.limited()) stateEvery(5000); else requestRender(); return; }
+    if (lean === 'wave') { WV.changed(A.route); FL.refresh(); if (!AC.limited()) stateEvery(5000); return; }
     load();
+  }
+  // entered: opening a page reads again only what the manager has said since
+  // has changed: the page before may not show it, and a change is said once.
+  // Where nothing changed, what is known is right, and the state of hundreds
+  // of clusters is hundreds of KB.
+  function entered() {
+    var lean = A.signedIn ? leanRoute() : 'signin', now = A.changes;
+    if ((lean === 'today' || lean === 'table') && (!A.summary || A.sumOf !== now)) FL.loadSummary();
+    if (lean === 'wave') WV.opened(A.route);
+    if (lean === 'group') GP.opened(A.route);
+    if ((!lean || lean === 'today') && (A.stateOf !== now || (A.failSince && !A.loading)) && !AC.limited()) stateEvery(5000);
   }
   // refreshJob: one machine's job (D3), put into the state the page draws.
   function refreshJob(id) {
@@ -495,8 +510,13 @@
     if (A.es && A.streamOK && now - A.lastEvent > 40000) {
       A.es.close(); A.es = null; A.streamOK = false; startPolling(); openStream();
     }
-    if (now - A.lastOK > 30000 && !A.loading) { if (leanRoute()) changed(); else load(); } // safety net
-    if (now - (A.renderedAt || 0) > 30000) requestRender(); // "5 min ago" texts
+    // Safety net: 30 s without an answer. All machines reads its rows, not the state.
+    var lean = leanRoute(), read = lean === 'table' && A.fleet ? Math.max(A.lastOK, A.fleet.at) : A.lastOK;
+    if (now - read > 30000 && !A.loading) { if (lean) changed(); else load(); }
+    if (now - (A.renderedAt || 0) > 30000) { // "5 min ago" texts
+      if (leanRoute() === 'table') { A.renderedAt = now; FL.tick(); } else requestRender();
+    }
+    FL.flush();
     updateStatus();
   }
   function connState() {
@@ -512,8 +532,9 @@
   // State changes never redraw the page while a button is being pressed, a
   // field is being edited (or focus is anywhere inside a form) or a dialog
   // is open: a redraw at that moment would swallow the click or the typing.
+  // Nor while a menu is open or text is marked (inHand).
   function blocked() {
-    if (A.pressing || U.dialogOpen > 0) return true;
+    if (U.dialogOpen > 0 || inHand()) return true;
     var a = doc.activeElement;
     if (!a || a === doc.body || !doc.body.contains(a)) return false;
     if (/^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) return true;
@@ -527,7 +548,23 @@
     if (blocked()) { A.pending = true; return; }
     render({ data: !A.pendingForce });
   }
-  function flush() { if (A.pending && !blocked()) render({ data: !A.pendingForce }); }
+  function flush() { if (A.pending && !blocked()) render({ data: !A.pendingForce }); FL.flush(); }
+  // inHand: a button is down, a menu is open or text is marked: what is under
+  // the hand must stay where it is. A menu or a mark that was left alone for
+  // a minute does not hold the page back any longer, nor does a mark after
+  // the next click. A press is over after ten seconds: its end is not said
+  // when it became the drag of a link, nor always when it opened the
+  // browser's own menu.
+  function inHand() {
+    var now = Date.now();
+    if (A.pressing && now - A.pressing < 10000) return true;
+    if (!A.mainEl) return false;
+    var sel = root.getSelection && root.getSelection();
+    if (sel && !sel.isCollapsed && now - (A.markedAt || 0) < 60000 && A.mainEl.contains(sel.anchorNode) && String(sel)) return true;
+    var open = Array.prototype.some.call(A.mainEl.querySelectorAll('details.more'), function (d) { return d.hasAttribute('open'); });
+    if (!open) A.menuAt = 0; else if (!A.menuAt) A.menuAt = now;
+    return open && now - A.menuAt < 60000;
+  }
   U.onDialogClosed = function () { root.setTimeout(flush, 0); };
 
   function findKey(node, key) {
@@ -556,6 +593,20 @@
     for (var i = 0; i < c.length; i++) restoreScroll(c[i], saved);
   }
 
+  // lookNow: what the page is drawn from; the same means the same page.
+  function lookNow() { return [loc.hash, HC.lang(), A.signedIn, isOffline(), oneColumn(), A.dataSig].join('\u0002'); }
+  // oneColumn: the machine's page has no room for a second column (app.css, .detail-grid).
+  var ONE_COLUMN = '(max-width: 1100px)';
+  function oneColumn() { return !!(root.matchMedia && root.matchMedia(ONE_COLUMN).matches); }
+  // sameScreen: the address of the page changed (a search, a filter of its
+  // table), the page did not: it is not drawn anew. Returns the new route.
+  function sameScreen(hash) {
+    replaceHash(hash);
+    A.route = parseRoute(); A.drawn = lookNow();
+    var from = A.mainEl.querySelector('[data-list-from]');
+    if (from) from.hidden = filtered(A.route.q);
+    return A.route;
+  }
   function render(o) {
     var data = !!(o && o.data);
     A.pending = false; A.pendingForce = false;
@@ -563,7 +614,7 @@
     if (!shell) return;
     if (!A.shell) buildShell(shell);
     // The same page with the same data: only the running copies move.
-    var look = [loc.hash, HC.lang(), A.signedIn, isOffline(), A.dataSig].join('\u0002');
+    var look = lookNow();
     if (data && A.shell && A.drawn === look && A.mainEl.firstChild) {
       patchLive(); updateStatus();
       // A running pass refreshes its timeline (about every 10 s) without a rebuild.
@@ -716,7 +767,7 @@
       el('div', { class: 'topbar-tools' },
         signed ? statusPill() : null,
         signed ? AC.headerChip() : null,
-        signed && mayAdd() ? U.linkButton(t('act.add'), '#/add', { variant: 'primary', size: 'sm', icon: 'plus', cls: 'hide-sm', key: 'hdr-add' }) : null,
+        signed && mayAdd() ? U.linkButton(t('act.add'), '#/add', { variant: 'primary', size: 'sm', icon: 'plus', cls: 'hide-sm hdr-add', key: 'hdr-add', title: t('act.add') }) : null,
         signed ? headerDiag() : null,
         signed ? button(null, { variant: 'quiet', size: 'icon', icon: 'logout', key: 'hdr-signout', ariaLabel: t('nav.signout'), title: t('nav.signout'), onClick: signOut }) : null,
         el('div', { class: 'seg seg-lang', role: 'group', 'aria-label': t('lang.label') },
@@ -918,7 +969,7 @@
         // A command is on show and the page says "Watching for it": the
         // machines not set up yet are read here too, or the one that just
         // enrolled never showed on this page (seen while filming, 2026-12-07).
-        if (r.kind === 'linux' || r.kind === 'windows' || r.kind === 'iso') { freeNodes('agent'); addWatchAgain(); }
+        if (ADD_WATCHED.indexOf(r.kind) >= 0) { freeNodes('agent'); addWatchAgain(); }
       }
     }
     switch (r.name) {
@@ -971,12 +1022,12 @@
   function metaLine(it) {
     var bits = [];
     if (it.os) bits.push(it.os);
-    var p = PLATFORM_LABEL[it.platform];
+    var p = ((it.src || {}).machine || {}).boot_image ? 'platform.image' : PLATFORM_LABEL[it.platform]; // its own system does not run there: no "Linux agent"
     if (p) bits.push(t(p));
     if (it.kind === 'job') bits.push(t('meta.to', { dest: whereLabel(it.job) }));
     return bits.join(' · ');
   }
-  var PLATFORM_LABEL = { linux: 'platform.linux', windows: 'platform.windows', vmware: 'platform.vmware', image: 'platform.image', hyperv: 'platform.hyperv', nutanix: 'platform.nutanix', scp: 'platform.scp' };
+  var PLATFORM_LABEL = { linux: 'platform.linux', windows: 'platform.windows', vmware: 'platform.vmware', image: 'platform.file', hyperv: 'platform.hyperv', nutanix: 'platform.nutanix', scp: 'platform.scp' };
   // Which source routes are not yet proven against a real system. The table
   // comes from the manager (/api/state platforms). Every route in it has
   // run on a real system (Hyper-V since the lab runs of 2026-12-10), so
@@ -1013,12 +1064,33 @@
   }
   function statusLabel(it) {
     if (it.status === 'vm-starting' && roomWait(it.job)) return t('room.status');
-    var s = t(it.claimed ? 'status.claimed' : it.status === 'done' && it.job && it.job.not_adapted === 'asked' ? 'status.done-asis' : it.status === 'done' && it.job && it.job.not_adapted ? 'status.done-unadapted' : it.retrying ? 'status.retrying' : it.planAt ? 'status.planned' : it.status === 'done' && it.job && it.job.scp && it.job.scp.state === 'done' ? 'status.done.scp' : 'status.' + it.status);
+    var s = t(it.claimed ? claimKey(it, 'status.claimed') : it.status === 'src-down' ? 'status.src-down' : it.status === 'done' && it.job && it.job.not_adapted === 'asked' ? 'status.done-asis' : it.status === 'done' && it.job && it.job.not_adapted ? 'status.done-unadapted' : it.retrying ? 'status.retrying' : it.planAt ? 'status.planned' : it.status === 'done' && it.job && it.job.scp && it.job.scp.state === 'done' ? 'status.done.scp' : 'status.' + (waitsAs(it) || it.status));
     // Cut over: what the check after it says, in the same words everywhere.
     var c = it.status === 'done' && it.job && it.job.check;
     return c ? t('check.status', { status: s, check: t('check.short.' + checkState(c)) }) : s;
   }
+  // waitsAs: what a machine in the state "failed" is in truth, by the end of
+  // its key (status.*, needs.*): its cutover, or its first copy, waits for a
+  // person, or a person went back after it. '': it stopped.
+  function waitsAs(it) {
+    var j = it.job;
+    if (it.status !== 'failed' || it.retrying || !j) return '';
+    if (C.wentBack(j)) return 'wentBack';
+    if (j.source_hold || j.hook_hold) return j.source_hold && j.source_hold.why === 'services' ? 'cutWaits' : 'waits';
+    return C.clockAsk(j) ? 'clock' : '';
+  }
   function checkState(c) { return c.state === 'look' ? 'look' : c.state === 'checked' ? 'checked' : 'pending'; }
+  // setBackStory: a silent source that a machine asks to sign in as, with what
+  // the source had before a later copy.
+  function setBackStory(s, n, now) {
+    if (!n.set_back) return;
+    s.title = t('story.setBack.title');
+    s.body = t(n.set_back.before ? 'story.setBack.body' : 'story.setBack.bodyEarlier', { src: n.name, when: C.when(n.set_back.before, now) });
+    s.todo = t('story.setBack.todo');
+  }
+  // claimKey: the words for a claimed new VM: two machines, or the one VM
+  // with another address.
+  function claimKey(it, k) { return it.claimedSilent ? k.replace('claimed', 'claimedSilent') : k; }
   // checkLine: the check after the cutover on the machine's page: one line
   // (checked, not checked yet, needs a look with the sentence why), and
   // behind a fold what each statement rests on, as the manager wrote it.
@@ -1029,25 +1101,34 @@
     var st = checkState(c), tone = { checked: 'ok', done: 'neutral', look: 'warn', unknown: 'neutral' };
     var rows = (c.rows || []).map(function (r) {
       return el('li', { 'data-check-row': r.key, 'data-check-row-state': r.state }, el('strong', null, t('check.row.' + r.key)), ' ',
-        U.badge(tone[r.state] || 'neutral', t('check.rowState.' + (tone[r.state] ? r.state : 'unknown'))), ' ', el('span', { class: 'server-text' }, r.text));
+        U.badge(tone[r.state] || 'neutral', t('check.rowState.' + (tone[r.state] ? r.state : 'unknown'))), ' ', el('span', { class: 'server-text' }, C.managerText(r.text)));
     });
     return el('div', { class: 'stack', 'data-check': st },
       said ? null : el('p', { class: 'plan-note' + (st === 'look' ? ' tone-warn' : '') }, icon(st === 'checked' ? 'check' : st === 'look' ? 'alert' : 'clock'),
-        el('span', null, el('strong', null, t('check.' + st)), c.why ? ': ' : '', c.why ? el('span', { class: 'server-text' }, c.why) : null, st === 'pending' ? ' ' + t('check.pending.note') : '')),
+        el('span', null, el('strong', null, t('check.' + st)), c.why ? ': ' : '', c.why ? el('span', { class: 'server-text' }, C.managerText(c.why)) : null, st === 'pending' ? ' ' + t('check.pending.note') : '')),
       rows.length ? fold('check-' + j.id, t('check.rows.title'), el('ul', { class: 'small stack', 'data-check-rows': String(rows.length) }, rows), 'fold-quiet') : null);
   }
   function progressText(it, eta) {
     var p = it.job.progress;
+    if (p && p.phase === 'opening' && p.opening) return t('prog.opening', { what: p.opening });
     if (!p || !p.total_size) return t('prog.starting');
     if (p.phase === 'finalizing') return t('prog.finalizing');
     var kind = it.status === 'cutting-over' ? 'prog.kind.final' : it.stage.okPass ? 'prog.kind.changes' : 'prog.kind.first';
     var base = t('prog.line', { kind: t(kind), done: C.size(p.total_done), total: C.size(p.total_size) });
     if (isOffline()) return t('prog.lastKnown', { line: base, time: C.clock(A.lastOK) });
     if (eta.stalled) return t('prog.stalled', { line: base });
-    if (eta.left != null && eta.left > 5) return t('prog.withEta', { line: base, left: C.duration(eta.left) });
+    if (eta.left != null) return t('prog.withEta', { line: base, left: C.duration(eta.left) });
     return base;
   }
-  function etaOf(it) { return A.rates.eta(it.id, it.job.progress, Date.now()); }
+  function etaOf(it) { return A.rates.eta(it.id, it.job.progress, Date.now(), it.job.left_s); }
+
+  // planHeldBody: which plan will not start: the machine's own, with its time,
+  // or that of its application group.
+  // STOP: between two sentences put together here. Thai has no full stop.
+  function STOP() { return HC.lang() === 'th' ? ' ' : '. '; }
+  function planHeldBody(j, now) {
+    return C.planned(j) ? t('story.planHeld.body', { at: planTime(C.planned(j)), when: C.when(j.cutover_plan, now) }) : t('story.planHeld.group', { group: j.app_group || '' });
+  }
 
   // What a card or the detail page says about an item: title, body and the
   // "what to do" line. Server text (job detail) is kept as the server sends it.
@@ -1056,9 +1137,9 @@
     var src = it.src ? it.src.name : '', rcv = it.rcv ? it.rcv.name : '';
     if (it.claimed) {
       var cl = j.claimed || {};
-      s.title = t('story.claimed.title');
-      s.body = t('story.claimed.body', { from: cl.from || '?', name: cl.name || '?', when: C.when(cl.at, now) });
-      s.todo = t(it.manual ? 'story.claimed.todoManual' : 'story.claimed.todo');
+      s.title = t(claimKey(it, 'story.claimed.title'));
+      s.body = t(claimKey(it, 'story.claimed.body'), { from: it.claimedSilent ? C.claimAddr(cl) : cl.from || '?', name: cl.name || '?', when: C.when(cl.at, now), was: (it.rcv && it.rcv.remote) || '?' });
+      s.todo = t(claimKey(it, it.manual ? 'story.claimed.todoManual' : 'story.claimed.todo'), { from: C.claimAddr(cl) });
       return s;
     }
     switch (it.status) {
@@ -1069,7 +1150,8 @@
       case 'src-offline-idle':
         s.title = t('story.idleOff.title');
         s.body = t('story.idleOff.body', { ago: C.ago(it.node.last_seen, now) });
-        s.todo = t('story.idleOff.todo');
+        s.todo = srcOffTodo(it) + ' ' + t('story.idleOff.todo');
+        setBackStory(s, it.node, now);
         break;
       case 'create-vm':
         s.title = t('story.create.title');
@@ -1106,7 +1188,9 @@
         break;
       case 'queued':
         s.title = t('story.queued.title');
-        s.body = t(lastPaused(j) ? 'story.queued.paused' : 'story.queued.body', { name: j.queued_behind || '?' }) + ' ' + queueRule(it);
+        var q = waitsFor(j, it);
+        s.body = q.kind === 'cluster' ? t('story.queued.cluster', { name: q.of || '?', n: hostTakes(it) })
+          : t(lastPaused(j) ? 'story.queued.paused' : q.of ? 'story.queued.body' : 'story.queued.for', { name: q.of, what: q.what }) + (q.kind === 'host' ? ' ' + queueRule(it) : '');
         break;
       case 'copying-first': case 'copying': case 'cutting-over':
         s.title = t('story.' + it.status + '.title');
@@ -1121,7 +1205,23 @@
           ? t('story.synced.sched', { time: lp ? C.clock(lp.start) : '—', every: inSentence(C.intervalText(j.interval_min)), next: C.clock(j.next_sync) || '—' })
           : t('story.synced.manual', { time: lp ? C.clock(lp.start) : '—' });
         if (lp && lp.seconds) s.extra = t('story.synced.last', { changed: C.size(lp.changed), took: C.duration(lp.seconds) });
-        if (it.planAt) { s.body = t('plan.note', { at: planTime(it.planAt), when: C.when(j.cutover_plan, now) }); s.extra = null; }
+        if (it.planAt) { s.body = t('plan.note', { at: planTime(it.planAt), when: C.when(j.cutover_plan, now) }); s.extra = null; s.planSaid = true; }
+        if (C.cutOrdered(j)) { s.body = t('cut.ordered', { at: planTime(C.cutOrdered(j)) }); s.extra = null; }
+        break;
+      case 'plan-held':
+        s.title = t('story.planHeld.title');
+        s.body = planHeldBody(j, now);
+        s.server = C.managerText(j.plan_held);
+        s.todo = t('story.planHeld.todo');
+        break;
+      case 'src-down':
+        // A cutover that did not happen, and its source is still off: the
+        // manager's line says why, and it goes away once the source runs.
+        var dn = j.source_down || {};
+        s.title = t(dn.unsure ? 'story.srcDown.titleUnsure' : dn.net ? 'story.srcDown.titleNet' : 'story.srcDown.title');
+        s.body = t('story.srcDown.body');
+        s.server = C.managerText(j.detail) || null;
+        s.todo = t(dn.wait ? 'story.srcDown.todoWait' : dn.net ? 'story.srcDown.todoNet' : 'story.srcDown.todo');
         break;
       case 'failed':
         if (C.wentBack(j)) {
@@ -1132,8 +1232,8 @@
           // off, not something hcimig failed to do.
           var bk = j.back.by_hand ? 'Hand' : (j.back.left_off ? 'LeftOff' : '');
           s.body = t('back.done.body' + bk);
-          s.server = j.detail || null;
-          s.todo = t('back.done.todo' + bk);
+          s.server = C.managerText(j.detail) || null;
+          s.todo = t('back.done.todo' + bk) + STOP().replace('.', '') + t(j.back.reimaged ? 'back.done.againNow' : 'back.done.again');
           break;
         }
         if (retryPending(j) && j.failed_step === 'source.space') {
@@ -1141,15 +1241,41 @@
           // for room and is tried again by itself, hours apart.
           s.title = t('story.retrySpace.title');
           s.body = retryText(j);
-          s.server = j.detail || null;
+          s.server = waitSaid(j);
           s.todo = t('story.retrySpace.todo');
+          break;
+        }
+        var why = waitOf(j);
+        if (why) {
+          // Another program (a backup, as a rule) is at work on the source:
+          // the copy, or the cutover, waits for it. Or the snapshot it was
+          // read from went away: the source is opened anew. Or its SCP does not
+          // answer, for which no copy is given up. Or the source's
+          // record of its writes failed during a final copy. Or the VM is on
+          // another Hyper-V host now, and is looked for there. Or it is a PC
+          // that is asleep or switched off: no time to name for that.
+          s.title = t(why + '.title');
+          s.body = j.retry_why === 'away' ? t('story.srcOff.body', { src: src || it.name, ago: C.ago(it.src ? it.src.last_seen : 0, now) }) : retryText(j);
+          s.server = waitSaid(j);
+          s.todo = t(why + '.todo');
           break;
         }
         if (retryPending(j)) {
           // A network failure the manager retries by itself: say when, not "something went wrong".
           s.title = t('story.retry.title');
           s.body = retryText(j);
+          // More than a lost connection is known (its reader was killed): in the manager's words.
+          if (j.detail && !/^connection lost/.test(j.detail)) s.server = C.managerText(j.detail);
           s.todo = t('story.retry.todo');
+          break;
+        }
+        var so = C.ranAgain(j);
+        if (so) {
+          // Whatever else the cutover waits for: the final copy misses what
+          // was written since, and "shut it down and start" would lose it.
+          s.title = t('story.hold.titleRan');
+          s.body = t(so.net ? 'story.hold.ranNet' : 'story.hold.ran', { src: src || it.name, at: C.clock(so.since || so.seen) });
+          s.todo = t(it.actions.some(function (a) { return a.id === 'cutover'; }) ? 'story.hold.todoRanDirect' : 'story.hold.todoRan') + (C.isDC(j) ? '' : ' ' + t('story.hold.todoRanOld'));
           break;
         }
         if (j.hook_hold) {
@@ -1158,7 +1284,7 @@
           var hh = j.hook_hold;
           s.title = t('story.hookhold.title');
           // What the cutover's order left the source in while it waits.
-          var hsrc = t('story.hookhold.src.' + ({ off: 'off', 'net-off': 'net-off', 'was-off': 'was-off' }[hh.source] || 'none'));
+          var hsrc = srcSaid(j, { off: 'off', 'net-off': 'net-off', 'was-off': 'was-off' }[hh.source]);
           s.body = hh.why === 'silent' ? t('story.hookhold.silent', { where: hh.where || '', answer: hh.answer || '', src: hsrc }) : t('story.hookhold.refused', { where: hh.where || '', status: hh.status || 0, answer: hh.answer ? ': ' + hh.answer : '', src: hsrc });
           s.todo = t('story.hookhold.todo');
           break;
@@ -1169,42 +1295,93 @@
           // network. Who answers is said, and whether it is the source.
           var ha = j.source_hold.addrs || [], own = ha.length > 0 && ha.every(function (x) { return x.source; });
           s.title = t('story.addr.title');
-          s.body = t(own ? 'story.addr.own' : 'story.addr.other', { src: src || it.name, who: ha.map(function (x) { return x.ip + ' (' + x.mac + ')'; }).join(', ') });
+          s.body = t(own ? 'story.addr.own' : 'story.addr.other', { src: src || it.name, who: ha.map(function (x) { return x.ip + ' (' + x.mac + ')'; }).join(', ') }) + (ha.some(function (x) { return x.lease === 'same'; }) ? ' ' + t('story.addr.same') : '') + ' ' + srcSaid(j);
           s.todo = j.source_hold.looking ? t('story.addr.looking') : t(own ? 'story.addr.todoOwn' : 'story.addr.todoOther');
+          break;
+        }
+        if (j.source_hold && j.source_hold.why === 'adapt') {
+          // Nothing was switched or started: the adaptation says that the
+          // copied system does not start there, cannot tell, or would not
+          // see all its disks.
+          var sees = j.source_hold.starts === 'disks';
+          s.title = t(j.source_hold.starts === 'no' ? 'story.adapt.no' : sees ? 'story.adapt.disks' : 'story.adapt.unknown');
+          s.body = t('story.adapt.body', { why: j.source_hold.reason || '-' }) + ' ' + srcSaid(j);
+          s.todo = t(sees ? 'story.adapt.todoDisks' : 'story.adapt.todo');
           break;
         }
         if (j.source_hold) {
           // The cutover is done up to the last step: the new VM is ready
           // and was not started, because the source is not confirmed off.
-          var hn = j.source_hold.after === 'disconnect';
-          s.title = t(hn ? 'story.hold.titleNet' : 'story.hold.title');
-          s.body = t(j.source_hold.why === 'failed' ? (hn ? 'story.hold.failedNet' : 'story.hold.failed') : (hn ? 'story.hold.silentNet' : 'story.hold.silent'), { src: src || it.name });
-          s.todo = t(hn ? 'story.hold.todoNet' : 'story.hold.todo') + (j.source_hold.again ? ' ' + t('story.hold.auto') : '');
+          // What is known of the source since is said with it, and whether
+          // the cutover goes on by itself.
+          var sh = j.source_hold, hn = sh.after === 'disconnect', runs = C.runsNoNet(j), who = { src: src || it.name };
+          // What its agent starts again, and when, if it does not hear hcimig.
+          var back = sh.services_back ? t(Date.parse(sh.services_back) < Date.now() ? 'story.hold.svcPast' : 'story.hold.svcBack', { names: sh.why === 'services' ? '' : ' (' + (sh.services || []).join(', ') + ')', at: C.clock(sh.services_back) }) : '';
+          if (sh.why === 'services') {
+            s.title = t('story.hold.titleSvc');
+            s.body = t('story.hold.svc', { src: who.src, names: (sh.services || []).join(', ') }) + ' ' + (sh.reason ? t('story.hold.svcSays', { why: sh.reason }) + ' ' : '') + back;
+            s.todo = t('story.hold.autoSvc') + ' ' + t(C.keepsDC(j) ? 'story.hold.todoSvcDC' : 'story.hold.todoSvc');
+            break;
+          }
+          if (sh.too_late) {
+            s.title = t('story.hold.titleLate');
+            s.body = t('story.hold.late', { src: who.src, off: C.clock(sh.too_late.off), worked: C.duration(sh.too_late.seconds) });
+            s.todo = t(runs ? 'story.hold.todoLateRuns' : 'story.hold.todoLate');
+            break;
+          }
+          s.title = t(runs ? 'story.hold.titleRuns' : hn ? 'story.hold.titleNet' : 'story.hold.title');
+          s.body = t(runs ? 'story.hold.runs' : sh.why === 'failed' ? (hn ? 'story.hold.failedNet' : 'story.hold.failed') : sh.why === 'answers' ? 'story.hold.answers' : sh.untaken ? 'story.hold.untaken' : hn ? 'story.hold.silentNet' : 'story.hold.silent', who);
+          if (sh.answers && !sh.quiet_since) s.body += ' ' + t('story.hold.seen', { time: C.clock(sh.answers.at), addr: sh.answers.addr, port: sh.answers.port });
+          if (back) s.body += ' ' + back;
+          s.todo = t(runs ? 'story.hold.todoRuns' : hn ? 'story.hold.todoNet' : 'story.hold.todo');
+          if (sh.quiet_since && sh.starts_at) s.todo += ' ' + t('story.hold.quiet', { since: C.clock(sh.quiet_since), at: C.clock(sh.starts_at) });
+          else if (sh.again && !sh.untaken || sh.watched) s.todo += ' ' + t(runs ? 'story.hold.autoRuns' : 'story.hold.auto');
+          if (runs && j.vm_cards_off.error) s.server = C.managerText(j.detail) || null;
           break;
         }
-        // The new VM was never made: say that, not "something went wrong".
-        s.title = t(!j.vm && /^provision\./.test(j.failed_step || '') ? 'story.createFailed.title' : 'story.failed.title');
+        var hc = C.clockAsk(j);
+        if (hc) {
+          // Nothing broke and nothing was begun. Both times are said: the
+          // clock that is wrong may be the one here.
+          var off = (C.ms(hc.host_time) - C.ms(hc.our_time)) / 1000;
+          s.title = t('story.clock.title');
+          s.body = t(off < 0 ? 'story.clock.behind' : 'story.clock.ahead', { host: hc.host, off: C.duration(Math.abs(off)), at: C.localTimes(hc.host_time), own: C.localTimes(hc.our_time) }) + ' ' + t('story.clock.body');
+          s.todo = t('story.clock.todo');
+          break;
+        }
+        if (j.failed_step === 'source.moment' && j.one_moment) {
+          // Nothing broke: the machine wrote faster than it could be read,
+          // so its final copy did not come to one moment and was not used.
+          s.title = t('story.mixed.title');
+          s.body = t('story.mixed.body', { src: src || it.name });
+          s.server = C.managerText(j.one_moment.why || j.detail) || null;
+          s.todo = t(j.freeze ? 'story.mixed.todoPaused' : 'story.mixed.todo') + (it.src ? ' ' + t(C.sourceNow(it), { src: it.src.name || it.name }) : '');
+          break;
+        }
+        // What stopped: the making of the new VM, the cutover, a copy, or what comes before the first one.
+        s.title = t(!j.vm && /^provision\./.test(j.failed_step || '') ? 'story.createFailed.title' : it.stage.at >= 4 ? 'story.failedCut.title' : (j.passes || []).length ? 'story.failed.title' : 'story.failedStart.title');
         // "Everything copied so far is kept" only when a copy was ever started.
         s.body = t((j.passes || []).length ? 'story.failed.body' : 'story.failed.none');
-        s.server = j.detail || null;
+        s.server = C.managerText(j.detail) || null;
         s.todo = failedTodo(it);
         // A cutover that failed: the first question is whether users are down.
-        if (it.stage.at >= 4 && it.src) s.todo += ' ' + t(it.src.online ? 'todo.srcOn' : 'todo.srcSilent', { src: it.src.name || it.name });
+        if (it.stage.at >= 4 && it.src) s.todo += ' ' + t(C.sourceNow(it), { src: it.src.name || it.name });
         if (j.interval_min > 0 && !C.isZeroTime(j.next_sync) && it.actions.some(function (a) { return a.id === 'sync' && a.primary; })) s.extra = t('story.failed.auto', { time: C.clock(j.next_sync) });
         break;
       case 'src-offline':
         s.title = t('story.srcOff.title');
         s.body = t('story.srcOff.body', { src: src || it.name, ago: C.ago(it.src.last_seen, now) });
-        s.todo = it.platform === 'vmware' ? t('story.srcOff.vmware') : it.platform === 'nutanix' ? t('story.srcOff.nutanix') : it.platform === 'hyperv' && it.src.via ? t('story.srcOff.hvChild', { name: it.src.via }) : t('story.srcOff.todo', { src: src || it.name });
-        if (it.src.via && !collectorOnline(it.src.via)) s.todo = viaIsHyperv(it.src.via) ? t('story.srcOff.hyperv', { name: it.src.via }) : t('story.srcOff.collector', { name: it.src.via });
-        if (j.state === 'failed' && j.detail) s.server = j.detail;
+        s.todo = srcOffTodo(it);
+        setBackStory(s, it.src, now);
+        if (j.state === 'failed' && j.detail) s.server = C.managerText(j.detail);
         if (retryPending(j)) { s.server = null; s.extra = retryText(j); }
         break;
       case 'rcv-offline':
         s.title = t('story.rcvOff.title');
         s.body = t('story.rcvOff.body', { vm: rcv, ago: C.ago(it.rcv.last_seen, now) });
-        s.todo = tw('story.rcvOff.todo', j) + (canRestart(it) ? ' ' + t('story.rcvOff.restart') : '');
-        if (j.state === 'failed' && j.detail) s.server = j.detail;
+        s.iso = it.manual;
+        s.todo = tw('story.rcvOff.todo', j) + (canRestart(it) ? ' ' + t('story.rcvOff.restart') : it.manual ? ' ' + t('story.rcvOff.hand') : '');
+        if (j.state === 'failed' && j.detail) s.server = C.managerText(j.detail);
         if (retryPending(j)) { s.server = null; s.extra = retryText(j); }
         break;
       case 'done':
@@ -1220,29 +1397,29 @@
           s.body = t(j.not_adapted === 'unknown' ? 'story.unadapted.unknown' : 'story.unadapted.encrypted');
           s.todo = t(j.not_adapted === 'unknown' ? 'story.unadapted.unknownTodo' : 'story.unadapted.encryptedTodo');
         }
-        s.server = j.detail || null;
+        s.server = C.managerText(j.detail) || null;
         // The check after the cutover found something: that is the story.
         // Its reason stands where the manager's sentence stands, before what to do, and is not said twice.
-        if (j.check && j.check.state === 'look' && !s.todo) { s.title = t('check.look.title'); s.todo = t('check.look.todo'); if (j.check.why) { s.server = j.check.why; s.checkSaid = true; } }
+        if (j.check && j.check.state === 'look' && !s.todo) { s.title = t('check.look.title'); s.todo = t('check.look.todo'); if (j.check.why) { s.server = C.managerText(j.check.why); s.checkSaid = true; } }
         // Services a person chose to have stopped before the final copy: the new VM starts them by itself
         // (stopping them did not change how they start); on the old machine they stay stopped, said in a
         // quiet line, unless it was shut down (then they start with it, should it ever be started again).
         if ((j.services_left_stopped || []).length) {
           s.extra = t('story.done.svcLeft', { names: j.services_left_stopped.join(', ') });
           var ro = j.source_ran_on;
-          if (!(ro && ro.how === 'shutdown' && ro.to && !C.isZeroTime(ro.to))) s.quiet = t('story.done.svcOld');
+          if (!(ro && ro.how === 'shutdown' && ro.to && !C.isZeroTime(ro.to))) s.quiet = t('story.done.svcOld', { cmd: C.winAgent(it.src) ? 'net start "NAME"' : 'systemctl start NAME' });
         }
         var left = cleanLeft(it);
         if (left && !s.todo) { s.title = tn('story.done.leftTitle', left, { n: left }); s.todo = t('story.done.leftTodo'); }
         break;
       case 'handover-failed':
         // Cut over, but SCP refused the hand-over: the new VM waits, not
-        // started, and nothing was done to the source. SCP's own words below.
+        // started. SCP's own words below.
         var hw = (j.target || {}).tenant_name || (j.target || {}).tenant || 'admin';
         s.title = t('story.handover.title', { tenant: hw });
-        // Shut down or taken off the network before the final copy: then
-        // nothing of the machine runs while this waits.
-        s.body = t(j.source_off_first ? 'story.handover.bodyOff' : j.source_net_off_first ? 'story.handover.bodyNetOff' : 'story.handover.body');
+        // Shut down or taken off the network before the final copy, or its
+        // services stopped: then nobody is served while this waits.
+        s.body = t({ off: 'story.handover.bodyOff', 'net-off': 'story.handover.bodyNetOff', services: 'story.handover.bodySvc' }[C.heldSource(j)] || 'story.handover.body', { names: (j.source_services_stopped || []).join(', ') });
         // What to do about this refusal, when it is one hcimig knows.
         var ht = SC.scpTodo((j.scp || {}).error, true);
         s.todo = (ht ? ht + ' ' : '') + t(ht ? 'story.handover.then' : 'story.handover.todo');
@@ -1256,29 +1433,69 @@
     }
     return s;
   }
+  // srcOffTodo: what to do about a source that does not report in, by how it
+  // is read: by an agent in it, from the boot image, or through its platform.
+  function srcOffTodo(it) {
+    var n = it.src, name = n.name || it.name, p = it.platform;
+    if (n.via && !collectorOnline(n.via)) return t(viaIsHyperv(n.via) ? 'story.srcOff.hyperv' : 'story.srcOff.collector', { name: n.via });
+    if (C.aPC(n)) return t('story.srcOff.pc', { src: name });
+    if ((n.machine || {}).boot_image) return t('story.srcOff.image');
+    if (p === 'image') return t('story.srcOff.file');
+    if (p === 'hyperv' && n.via) return t('story.srcOff.hvChild');
+    var page = { vmware: t('add.vmware.title'), nutanix: t('add.nutanix.title'), scp: t('add.sangfor.title') + ' › ' + t('add.way.scp.title') }[p];
+    return page ? t('story.srcOff.platform', { page: page }) : t('story.srcOff.todo', { src: name });
+  }
   // An automatic retry after a lost connection is pending (the manager
   // sets retry_at only then; the job stays "failed").
   function retryPending(j) { return !!(j && j.state === 'failed' && j.retry_at && !C.isZeroTime(j.retry_at)); }
-  function retryText(j) { return t('story.retry.body', { time: C.clock(j.retry_at), n: j.retry_no || 1, max: j.retry_max || (j.failed_step === 'source.space' ? 6 : 5) }); }
+  // waitOf: the story of a copy that waits for something on its source and is tried again by itself.
+  function waitOf(j) {
+    return retryPending(j) && { held: 'story.retryHeld', gone: 'story.retryGone', silent: 'story.retrySilent', record: 'story.retryRecord', moved: 'story.retryMoved', away: 'story.retryAway' }[j.retry_why] || '';
+  }
+  // waitSaid: what the source said for which the copy waits. The words of the manager's line before it
+  // (for what, and when it is tried again) stand in the title and the body already.
+  function waitSaid(j) {
+    var m = /^waits: .*? \u2014 trying again at [^()]*\([^()]*\)\. ([\s\S]+)$/.exec(j.detail || '');
+    return m ? C.managerText(m[1]) : /^waits: /.test(j.detail || '') ? null : C.managerText(j.detail) || null;
+  }
+  function retryText(j) { return j.retry_why === 'silent' && !j.retry_max ? t('story.retrySilent.body', { time: C.clock(j.retry_at) }) : t('story.retry.body', { time: C.clock(j.retry_at), n: j.retry_no || 1, max: j.retry_max || (j.failed_step === 'source.space' ? 6 : 5) }); }
   // canRestart: the page offers to start the new VM from the boot image again.
   function canRestart(it) { return it.actions.some(function (a) { return a.id === 'reimage'; }); }
+  // srcSaid: what a cutover that waits for a person left its source in (left:
+  // the manager's word on it, where it gives one).
+  function srcSaid(j, left) { return t('story.hookhold.src.' + (left || C.heldSource(j)), { names: (j.source_services_stopped || []).join(', ') }); }
   function failedTodo(it) {
     var j = it.job, p = it.actions.filter(function (a) { return a.primary; })[0];
     if (!j.vm && j.half_made_vm) return t('todo.failed.halfMade');
     if (!j.vm) return t('todo.failed.noVm');
     if (!j.receiver) return t(canRestart(it) ? 'todo.failed.noReceiverRestart' : 'todo.failed.noReceiver');
-    if (p && p.id === 'boot') return tw('todo.failed.boot', it.job);
+    // Known only when the source had its order to go off already: it is off, and nobody is served.
+    if (j.source_services_again && j.start_refused && /off$/.test(j.source_by_cutover || '')) return srcSaid(j, j.source_by_cutover);
+    if (j.source_services_again && it.actions.some(function (a) { return a.id === 'boot'; })) return srcSaid(j, 'again');
+    if (p && p.id === 'boot') return it.manual ? t('cut.manual') : tw('todo.failed.boot', it.job);
     if (p && p.id === 'cutover') return t('todo.failed.final');
     return t('todo.failed.copy');
   }
 
   // --------------------------------------------------------------- actions
+  // answered: the words for what the manager answered to an order: a cutover
+  // that waits, and what a stop took back or left.
+  function answered(r, okKey) {
+    if (okKey === 'done.cutover' && r.cutover_waits) return 'done.cutWaits';
+    if (okKey !== 'done.stop') return okKey;
+    return r.took_back ? 'done.stopThen' : r.plan_group ? 'done.stopGroupPlan' : r.plan_stays ? 'done.stopPlan' : okKey;
+  }
   function perform(it, a) {
     if (isOffline() && a.id !== 'setup') { U.toast(t('conn.actionOffline'), 'bad'); return Promise.resolve(); }
     var j = it.job, name = it.name;
+    // Said before every start from a final copy whose source ran since.
+    var ranLines = C.ranAgain(j) ? [t('hold.ran.l1'), t('hold.ran.l2')] : [];
     var jobAct = function (action, arg, okKey) {
       return api('/api/jobs/' + enc(j.id) + '/' + action + (arg != null ? '?arg=' + enc(arg) : ''), { method: 'POST' })
-        .then(function () { if (okKey) U.toast(t(okKey, { name: name }), 'ok'); return load(); }, function (e) { failToast(e, 'err.action'); });
+        .then(function (r) {
+          if (okKey) U.toast(r && r.queued ? t('done.inLine', { name: name, pos: r.queue_pos, len: r.queue_len, what: waitsFor(r).what }) : t(answered(r || {}, okKey), { name: name, at: r && r.plan_stays ? planTime(C.ms(r.plan_stays)) : '', group: (r && r.plan_group) || '' }), 'ok');
+          return load();
+        }, function (e) { failToast(e, 'err.action'); });
     };
     switch (a.id) {
       case 'setup': go('#/setup/' + enc(it.id)); return null;
@@ -1292,6 +1509,8 @@
       case 'remove-agent': return removeAgent(it, false);
       case 'remove-forget': return removeAgent(it, true);
       case 'provision': return jobAct('provision', null, it.manual ? 'done.provisionManual' : 'done.provision');
+      case 'tidy-source': return jobAct('tidy-source', null, 'done.tidySource');
+      case 'tidy-gone': return jobAct('tidy-source', 'gone', 'done.tidyGone');
       case 'remove-half-made':
         // Deleted only when a person says so, and only under the name
         // hcimig gave it. When the platform cannot be asked, the person
@@ -1311,7 +1530,8 @@
         return U.dialog({ title: t('confirm.bind.title', { vm: a.node.name, name: name }), danger: true, confirm: t('act.bindNow'),
           lines: [t('confirm.bind.l1', { vm: a.node.name, ips: (a.node.ips || []).join(', ') || '—' }), holdsData(a.node) === true ? t('confirm.bind.data') : null, t('confirm.bind.l2')].filter(Boolean) })
           .then(function (ok) { if (ok) return jobAct('bind', a.arg, 'done.bind'); });
-      case 'sync': return jobAct('sync', null, j.state === 'ready' ? 'done.firstCopy' : 'done.sync');
+      case 'sync': case 'sync-now': return jobAct('sync', a.id === 'sync' ? null : 'now', j.state === 'ready' ? 'done.firstCopy' : 'done.sync');
+      case 'accept-clock': return jobAct('accept-clock', null, 'done.firstCopy');
       case 'verify':
         return U.dialog({ title: t('confirm.verify.title', { name: name }), confirm: t('act.verifyNow'), icon: 'check',
           lines: [t('confirm.verify.l1'), t('confirm.verify.l2', { size: C.size(diskBytes(j)) })] })
@@ -1320,12 +1540,33 @@
         return U.dialog({ title: t('trk.confirm.title', { name: name }), confirm: t('trk.do'), icon: 'refresh',
           lines: [t('trk.confirm.l1'), t('trk.confirm.l2'), t('trk.confirm.l3', { size: C.size(diskBytes(j)) })] })
           .then(function (ok) { if (ok) return jobAct('reset-tracking', null, 'trk.done'); });
+      case 'update-agent':
+        var whole = ((it.src || {}).updating || {}).cost_s;
+        return U.dialog({ title: t('agent.now.title', { name: name }), confirm: t('agent.now.do'), icon: 'refresh',
+          lines: [whole ? t('agent.now.l1', { time: C.duration(whole) }) : t('agent.now.l1u'), t('agent.now.l2')] })
+          .then(function (ok) { if (ok) return jobAct('update-agent', null, 'agent.now.done'); });
       case 'cutover': return cutoverDialog(it).then(function (ok) { if (ok) return jobAct('cutover', null, 'done.cutover'); });
+      case 'plan-settle': return settleDialog(it).then(function (ok) { if (ok) { U.toast(t('done.planSettle', { name: name }), 'ok'); return load(); } });
       case 'plan': return planDialog(it).then(function (at) { if (at) return jobAct('cutover-at', at, 'done.plan'); });
       case 'unplan': return jobAct('cutover-at', 'off', 'done.unplan');
       // A planned cutover that did not start was seen: its note leaves the page, Today and the lists.
       case 'plan-seen': return jobAct('cutover-at', 'off', 'done.planSeen');
-      case 'source-off': return jobAct('source-off', null, 'hold.againDone');
+      case 'source-off':
+        // Told again after a long wait: what it wrote since the final copy would be left behind.
+        var fin = j.source_hold && j.source_hold.final, old = fin ? (Date.now() - Date.parse(fin)) / 1000 : 0;
+        var told = C.runsNoNet(j) ? 'hold.againTold' : 'hold.againDone';
+        if (old <= 1800) return jobAct('source-off', null, told);
+        return U.dialog({ title: t('hold.again.title', { name: name }), icon: 'alert', confirm: t('hold.again'), danger: true, lines: [t('hold.again.l1', { age: C.duration(old) }), t('hold.again.l2')] })
+          .then(function (ok) { if (ok) return jobAct('source-off', null, told); });
+      case 'hold-cards-off':
+        return U.dialog({ title: t('addr.cards.title', { name: name }), confirm: t('addr.cards.do'), lines: [t('hold.cards.l1'), t('hold.cards.l2')] })
+          .then(function (ok) { if (ok) return jobAct('boot', 'cards-off', 'hold.cardsDone'); });
+      case 'connect-cards':
+        var ch = j.source_hold, cnet = ch && ch.after === 'disconnect';
+        return U.dialog({ title: t('hold.connect.title', { name: name }), icon: 'alert', confirm: t('hold.connect.do'), danger: !!ch,
+          lines: !ch ? [t('hold.connect.done')] : ranLines.length ? ranLines.concat([t('hold.connect.l3')]) : ch.too_late ? [t('hold.late.l1', { worked: C.duration(ch.too_late.seconds) }), t('hold.connect.l3')]
+            : [t(cnet ? 'hold.confirm.l1net' : 'hold.confirm.l1', { src: (it.src && it.src.name) || name }), t('hold.confirm.l2'), t('hold.connect.l3')] })
+          .then(function (ok) { if (ok) return jobAct('connect-cards', null, 'hold.connectDone'); });
       // The cutover waits because an address of the source answered on
       // the new VM's network: the new VM looks again, and the cutover
       // goes on by itself when nobody answers any more.
@@ -1335,34 +1576,55 @@
           lines: [t('addr.cards.l1'), t('addr.cards.l2'), t('addr.confirm.l3')] })
           .then(function (ok) { if (ok) return jobAct('boot', 'cards-off', 'hold.started'); });
       case 'boot-without-hook':
-        return U.dialog({ title: t('hookhold.startTitle', { name: name }), icon: 'alert', confirm: t('hookhold.startDo'), danger: true, lines: [t('hookhold.startL1'), t('hookhold.startL2')] })
+        return U.dialog({ title: t('hookhold.startTitle', { name: name }), icon: 'alert', confirm: t('hookhold.startDo'), danger: true, lines: ranLines.concat([t('hookhold.startL1'), t('hookhold.startL2')]) })
           .then(function (ok) { if (ok) return jobAct('boot', 'without-hook', 'hold.started'); });
       case 'boot':
         // Held by the cutover hook before the start: it is asked again.
         if (j.hook_hold) {
-          return U.dialog({ title: t('hookhold.askTitle', { name: name }), confirm: t('hookhold.askDo'), lines: [t('hookhold.askL1')] })
+          return U.dialog({ title: t('hookhold.askTitle', { name: name }), confirm: t('hookhold.askDo'), danger: !!ranLines.length, lines: ranLines.concat([t('hookhold.askL1')]) })
             .then(function (ok) { if (ok) return jobAct('boot', null, 'hookhold.started'); });
         }
         if (j.source_hold && j.source_hold.why === 'address') {
           return U.dialog({ title: t('hold.confirm.title', { name: name }), icon: 'alert', confirm: t('addr.confirm.do'), danger: true,
-            lines: [t('addr.confirm.l1', { who: (j.source_hold.addrs || []).map(function (x) { return x.ip + ' (' + x.mac + ')'; }).join(', ') }), t('hold.confirm.l2'), t('addr.confirm.l3')] })
+            lines: ranLines.concat([t('addr.confirm.l1', { who: (j.source_hold.addrs || []).map(function (x) { return x.ip + ' (' + x.mac + ')'; }).join(', ') }), t('addr.confirm.l2'), t('addr.confirm.l3')]) })
+            .then(function (ok) { if (ok) return jobAct('boot', null, 'hold.started'); });
+        }
+        if (j.source_hold && j.source_hold.why === 'adapt') {
+          return U.dialog({ title: t('hold.confirm.title', { name: name }), icon: 'alert', confirm: t('addr.confirm.do'), danger: true,
+            lines: ranLines.concat([t('adapt.confirm.l1', { why: j.source_hold.reason || '-' }), C.sourceAfter(j) !== 'keep' ? t('adapt.confirm.off') : C.heldSource(j) === 'none' ? t('adapt.confirm.keep') : srcSaid(j), t('addr.confirm.l3')]) })
             .then(function (ok) { if (ok) return jobAct('boot', null, 'hold.started'); });
         }
         // Held because the source was not confirmed off: starting it is a
         // person's word that the source is off (the record says so).
         if (j.source_hold) {
-          var net = j.source_hold.after === 'disconnect';
-          return U.dialog({ title: t('hold.confirm.title', { name: name }), icon: 'alert', confirm: t('hold.confirm.do'), danger: true,
-            lines: [t(net ? 'hold.confirm.l1net' : 'hold.confirm.l1', { src: (it.src && it.src.name) || name }), t('hold.confirm.l2'), t('hold.confirm.l3')] })
+          var net = j.source_hold.after === 'disconnect', late = j.source_hold.too_late;
+          if (j.source_hold.why === 'services') {
+            return U.dialog({ title: t('hold.confirm.title', { name: name }), icon: 'alert', confirm: t('hold.confirm.do'), danger: true,
+              lines: ranLines.concat([t('hold.svc.l1', { src: (it.src && it.src.name) || name, names: (j.source_hold.services || []).join(', ') }), t(C.keepsDC(j) ? 'hold.svc.dc' : 'hold.svc.l2'), t('hold.confirm.l3')]) })
+              .then(function (ok) { if (ok) return jobAct('boot', null, 'hold.started'); });
+          }
+          return U.dialog({ title: t('hold.confirm.title', { name: name }), icon: 'alert', confirm: t(late || ranLines.length ? 'hookhold.startDo' : 'hold.confirm.do'), danger: true,
+            lines: ranLines.length ? ranLines.concat([t('hookhold.startL2')]) : late ? [t('hold.late.l1', { worked: C.duration(late.seconds) }), t('hookhold.startL2')] : [t(net ? 'hold.confirm.l1net' : 'hold.confirm.l1', { src: (it.src && it.src.name) || name }), t('hold.confirm.l2'), t('hold.confirm.l3')] })
             .then(function (ok) { if (ok) return jobAct('boot', null, 'hold.started'); });
         }
+        if (j.start_refused) {
+          return U.dialog({ title: t('hold.confirm.title', { name: name }), confirm: t('hookhold.startDo'), lines: [t('hold.refused.l1')] })
+            .then(function (ok) { if (ok) return jobAct('boot', null, 'hold.started'); });
+        }
+        // The rest of the cutover follows: the source goes off as chosen, first.
+        var goes = it.manual || /off$/.test(C.heldSource(j)) ? 'keep' : C.sourceAfter(j), fin = C.lastPass(j);
         return U.dialog({ title: t('confirm.boot.title', { name: name }), confirm: t('act.bootNow'),
-          lines: [t('confirm.boot.l1'), it.manual ? t('cut.manual') : j.start_destination ? t('cut.start') : t('cut.noStart')] })
+          lines: [t('confirm.boot.l1')].concat(goes === 'keep' ? [] : [t(goes === 'shutdown' ? 'cut.shutdown' : 'cut.disconnect'),
+            t('hold.late.l1', { worked: C.duration((Date.now() - Date.parse(fin.start)) / 1000 - (fin.seconds || 0)) })],
+          j.source_services_again ? [srcSaid(j, 'again')] : [], t(it.manual ? 'cut.manual' : !j.start_destination ? 'cut.noStart' : { shutdown: 'cut.startAfterOff', disconnect: 'cut.startAfterNet' }[goes] || 'cut.start')) })
           .then(function (ok) { if (ok) return jobAct('boot', null, 'done.boot'); });
       case 'interval': return scheduleDialog(it).then(function (v) { if (v != null) return jobAct('interval', v, 'done.schedule'); });
       case 'stop-retry': return jobAct('stop-retry', null, 'done.stopRetry');
       case 'handover': return SC.handOver(j);
       case 'start-anyway': return SC.startAnyway(j);
+      case 'claim-take':
+        return U.dialog({ title: t('confirm.claimTake.title', { name: name, from: C.claimAddr(j.claimed) }), lines: [t('confirm.claimTake.l1', { from: C.claimAddr(j.claimed) }), t('confirm.claimTake.l2')], confirm: t('act.claimTake') })
+          .then(function (ok) { if (ok) return jobAct('claim-take', null, 'done.claimTake'); });
       case 'claim-keep':
         return U.dialog({ title: t('confirm.claimKeep.title', { name: name }), lines: [t('confirm.claimKeep.l1', { from: (j.claimed && j.claimed.from) || '?' })], confirm: t('act.claimKeep') })
           .then(function (ok) { if (ok) return jobAct('claim-keep', null, 'done.claimKeep'); });
@@ -1370,13 +1632,16 @@
         return U.dialog({ title: t('confirm.claimRecreate.title', { name: name }), lines: [t('confirm.claimRecreate.l1'), t('confirm.claimRecreate.l2')], confirm: t('act.claimRecreate'), danger: true })
           .then(function (ok) { if (ok) return jobAct('claim-recreate', null, 'done.claimRecreate'); });
       case 'stop':
-        if (j.state === 'failed' && (j.source_hold || j.hook_hold)) {
+        if (it.status === 'handover-failed' || j.state === 'failed' && (j.source_hold || j.hook_hold || j.start_refused)) {
           return U.dialog({ title: t('confirm.giveUpHeld.title', { name: name }), confirm: t('act.giveUpHeld'), danger: true,
-            lines: [t('confirm.giveUpHeld.l1'), t(j.source_net_off_first ? 'confirm.giveUpHeld.net' : 'confirm.giveUpHeld.off')] })
-            .then(function (ok) { if (ok) return jobAct('stop', null, 'done.stop'); });
+            lines: [t(C.runsNoNet(j) ? 'confirm.giveUpHeld.l1runs' : 'confirm.giveUpHeld.l1'), t({ off: 'confirm.giveUpHeld.off', 'net-off': 'confirm.giveUpHeld.net', services: 'confirm.giveUpHeld.svc' }[C.heldSource(j)] || 'confirm.giveUpHeld.back')] })
+            .then(function (ok) { if (ok) return jobAct('stop', null, 'done.giveUp'); });
         }
+        // Nothing runs yet: it is taken back at once, as a planned time is.
+        if (a.waits) return jobAct('stop', null, C.cutOrdered(j) ? 'done.tookCut' : 'done.tookCopy');
         return U.dialog({ title: t('confirm.stop.title', { name: name }), confirm: t('act.stopNow'), danger: true,
-          lines: [t('confirm.stop.l1'), j.state === 'cutover' ? t('confirm.stop.cut') : t('confirm.stop.l2')] })
+          lines: [t('confirm.stop.l1'), j.state === 'cutover' ? t('confirm.stop.cut') : t('confirm.stop.l2')]
+            .concat(j.then_cutover ? [t('confirm.stop.then')] : C.planned(j) > Date.now() ? [t('confirm.stop.plan', { at: planTime(C.planned(j)) })] : []) })
           .then(function (ok) { if (ok) return jobAct('stop', null, 'done.stop'); });
       case 'test-start':
         // What a test start is and is not, before it is made. A domain
@@ -1404,7 +1669,7 @@
         // with the new one damages the directory. Its own word is typed.
         var isDC = ((j.guest_roles || {}).roles || []).some(function (r) { return r.kind === 'domain-controller'; }), backWord = isDC ? name + ' domain-controller' : name;
         return U.dialog({ title: t('back.ask.title', { name: name }), confirm: t('back.act'), danger: true, typed: backWord, icon: 'alert', cls: 'dialog-wide',
-          lines: (isDC ? [t('back.ask.dc')] : []).concat([t(it.manual ? 'back.ask.l1manual' : 'back.ask.l1', { dest: whereLabel(j) }), t('back.ask.l2.' + C.sourceAfter(j)), t('back.ask.l3'), t('back.ask.l4')]) }).then(function (ok) {
+          lines: (isDC ? [t('back.ask.dc')] : []).concat([t(it.manual ? 'back.ask.l1manual' : 'back.ask.l1', { dest: whereLabel(j) }), t('back.ask.l2.' + C.sourceAfter(j))], trustWords(it) || [], [t('back.ask.l3'), t('back.ask.l4')]) }).then(function (ok) {
           if (ok) return jobAct('go-back', backWord, 'back.done.toast');
         });
       case 'reimage':
@@ -1428,6 +1693,8 @@
           });
         };
         if (j.state === 'done') return remove();
+        // Its cutover waits for a person: that is given up with it, and the source is put back.
+        var gives = j.state === 'failed' && (j.source_hold || j.hook_hold || j.start_refused) ? [t('confirm.remove.held') + (C.givesBack(j) ? ' ' + t({ off: 'confirm.giveUpHeld.off', 'net-off': 'confirm.giveUpHeld.net', services: 'confirm.giveUpHeld.svc' }[C.heldSource(j)]) : '')] : [];
         // A new VM hcimig made stays behind unless the person says so
         // here: named, and never deleted by default.
         if (j.vm && j.vm.name) {
@@ -1435,7 +1702,7 @@
           var body = el('div', { class: 'stack', 'data-remove-vm': j.vm.name },
             can ? U.checkbox(rf, 'withVm', t('confirm.remove.withVm', { vm: j.vm.name }), t('confirm.remove.withVmHint', { dest: destLabel(j.destination) }), { key: 'rm-with-vm' })
               : el('p', { class: 'small muted' }, t('confirm.remove.withVmNo')));
-          return U.dialog({ title: t('confirm.remove.title', { name: name }), lines: [t('confirm.remove.vmStays', { vm: j.vm.name, dest: where })], body: body, confirm: t('act.removeNow'), danger: true })
+          return U.dialog({ title: t('confirm.remove.title', { name: name }), lines: gives.concat([can ? t('confirm.remove.vmStays', { vm: j.vm.name, dest: where }) : t('confirm.remove.vmStaysManual', { vm: j.vm.name })]), body: body, confirm: t('act.removeNow'), danger: true })
             .then(function (ok) { if (ok) return remove(can && rf.withVm); });
         }
         return U.dialog({ title: t('confirm.remove.title', { name: name }), lines: [t('confirm.remove.l1'), t('confirm.remove.l2')], confirm: t('act.removeNow'), danger: true })
@@ -1522,11 +1789,11 @@
     // Preselected by hcimig (a database, an application group) and not
     // chosen by a person: said under the box, which can be unticked.
     var holdWhy = canHold && !(j.params || {}).pause_hold && j.pause_hold && j.pause_hold.preset;
-    // A Windows machine read by its agent has no such pause. What a person
-    // can have instead: services that are stopped on the source right
-    // before the final copy (job setting stop_services, winsource.go).
-    // Empty unless somebody names them.
-    var canStop = C.winAgent(it.src);
+    // Services that are stopped on the source for the final copy
+    // (job setting stop_services, winsource.go): on Windows, where nothing
+    // pauses the writes, and on a Linux with the agent, where a pause does
+    // not close a database. Empty unless somebody names them.
+    var canStop = C.stopsServices(it.src);
     if (canStop) holder.stop_services = C.stopServices(j, it.src).join(', ');
     var list = el('ol', { class: 'cut-steps' });
     // Left running beside the new VM: the new VM looks for the source's
@@ -1534,16 +1801,24 @@
     // (unless that look is off for this machine or for the manager).
     var noLook = (j.params || {}).address_check === 'off' || (j.params || {}).address_check === 'warn' ||
       (!(j.params || {}).address_check && ((A.S && A.S.options) || {}).address_check === false);
-    var both = U.callout('warn', t(it.manual ? 'cut.keepManual' : noLook ? 'cut.bothOnNoLook' : 'cut.bothOn'), null, { cls: 'cut-both callout-sm', role: 'status' });
+    // Two Windows that are one computer of a domain: neither may stay on for weeks.
+    var dom = oneAccount(it);
+    var both = U.callout('warn', t(it.manual ? 'cut.keepManual' : noLook ? 'cut.bothOnNoLook' : 'cut.bothOn'), dom === null ? null : el('p', { 'data-cut-domain': dom || '?' }, t(dom ? 'cut.both.domain' : 'cut.both.domainIf', { domain: dom })), { cls: 'cut-both callout-sm', role: 'status' });
+    // Somebody works there: what they save after the final copy is lost, and
+    // a shutdown closes what they have open.
+    var ppl = C.peopleOn(it.src), pplOff = ppl ? el('span', null, ' ', t('cut.people.off')) : null;
+    var people = ppl ? U.callout('warn', el('span', null, t(ppl.people > 1 ? 'cut.people.many' : 'cut.people.one', { n: ppl.people }),
+      ppl.active_at ? ' ' + t('cut.people.active', { ago: C.ago(ppl.active_at, Date.now()) }) : '', STOP(), t('cut.people.ask'), pplOff), null, { cls: 'cut-people callout-sm', role: 'status' }) : null;
     var flow = cutFlow(it, holder, took);
     var show = function () {
       while (list.firstChild) list.removeChild(list.firstChild);
-      var jj = canPause ? Object.assign({}, j, { freeze: !!holder.freeze, params: Object.assign({}, j.params || {}, { pause_hold: canHold && holder.pause_hold ? 'on' : 'off' }) })
-        : canStop ? Object.assign({}, j, { params: Object.assign({}, j.params || {}, { stop_services: holder.stop_services || '' }) }) : j;
+      var jj = Object.assign({}, j, canPause ? { freeze: !!holder.freeze } : {}, { params: Object.assign({}, j.params || {},
+        canPause ? { pause_hold: canHold && holder.pause_hold ? 'on' : 'off' } : {}, canStop ? { stop_services: holder.stop_services || '' } : {}) });
       if (hold) hold.hidden = !(holder.freeze && (holder.after === 'shutdown' || holder.after === 'disconnect'));
       C.cutoverSteps(jj, it.manual, C.hasAgent(it.src), holder.after, it.src).forEach(function (k) { list.appendChild(el('li', null, t(k))); });
       if (pause) pause.hidden = C.shutdownFirst(j, it.src, holder.after); // a VM that is off for the final copy has nothing to pause
       both.hidden = !(holder.after === 'keep' && (it.manual || j.start_destination));
+      if (pplOff) pplOff.hidden = holder.after !== 'shutdown';
       flow.show();
       if (holder.onAfter) holder.onAfter(); // what the choice means for the machine's role (roleCut)
     };
@@ -1552,27 +1827,33 @@
       U.checkbox(holder, 'freeze', t(m.platform === 'linux' ? 'setup.freeze.linux' : 'setup.freeze'), t(m.platform === 'vmware' ? 'setup.freezeHint.vmware' : 'setup.freezeHint.linux'), { key: 'cut-freeze', onChange: show })) : null;
     var hold = canHold ? el('div', { class: 'cut-pause cut-hold', 'data-cut-hold': '1' },
       U.checkbox(holder, 'pause_hold', t('setup.pauseHold'), t('setup.pauseHoldHint'), { key: 'cut-pause-hold', onChange: show }),
-      holdWhy ? el('p', { class: 'small muted', 'data-cut-hold-preset': '1' }, t('setup.pauseHoldPreset'), ' ', el('span', { class: 'server-text' }, holdWhy)) : null) : null;
+      holdWhy ? el('p', { class: 'small muted', 'data-cut-hold-preset': '1' }, t('setup.pauseHoldPreset'), ' ', el('span', { class: 'server-text' }, C.managerText(holdWhy))) : null) : null;
     // Names found on the source by whatever looks at what it runs
-    // (machine.stop_candidates) are offered, never preselected.
+    // (machine.stop_candidates; on Linux what writes to its disks, with how
+    // much: machine.writers) are offered, never preselected.
     // Where none were named for it, the services of the roles found on the
     // machine (machine.roles: SQL Server, Exchange) are, in their stop order.
     var cand = (m.stop_candidates || []).slice();
     if (!cand.length) (m.roles || []).forEach(function (r) { (r.stop || []).forEach(function (n) { if (cand.indexOf(n) < 0) cand.push(n); }); });
-    var found = canStop ? cand.filter(function (n) { return /^[A-Za-z0-9_.$-]{1,80}$/.test(n); }) : [];
+    var found = canStop ? cand.filter(function (n) { return C.svcName(n, it.src); }) : [];
+    var writes = {}, others = [];
+    if (canStop) (m.writers || []).forEach(function (w) { if (w.service) writes[w.service] = w.per_sec; else if (others.indexOf(w.program) < 0) others.push(w.program); });
     var stopIn = canStop ? U.input(holder, 'stop_services', { placeholder: t('setup.stopSvcNone'), key: 'cut-stop-services', onInput: show }) : null;
     var stop = canStop ? el('div', { class: 'cut-pause cut-stop', 'data-cut-stop': '1' },
-      U.field(t('setup.stopSvc'), stopIn, { hint: t('setup.stopSvcHint'), optional: true }),
+      U.field(t('setup.stopSvc'), stopIn, { hint: t(C.stopsLate(j, it.src) ? 'setup.stopSvcHint.late' : m.platform === 'linux' ? 'setup.stopSvcHint.linux' : 'setup.stopSvcHint'), optional: true }),
       found.length ? el('p', { class: 'small muted', 'data-cut-stop-found': found.join(',') }, t('setup.stopSvcFound'), ' ', found.map(function (n) {
         return el('button', { type: 'button', class: 'btn btn-quiet btn-sm', 'data-stop-add': n, on: { click: function () {
           var have = String(holder.stop_services || '').split(/[\s,;]+/).filter(Boolean);
           if (have.map(function (x) { return x.toLowerCase(); }).indexOf(n.toLowerCase()) < 0) have.push(n);
           holder.stop_services = have.join(', '); stopIn.value = holder.stop_services; show();
-        } } }, n);
-      })) : null) : null;
+        } } }, n, writes[n] ? el('span', { class: 'muted' }, ' ' + t('setup.stopSvcRate', { rate: C.size(writes[n]) })) : null);
+      })) : null,
+      others.length ? el('p', { class: 'small muted', 'data-cut-stop-other': others.join(',') }, t('setup.stopSvcOther', { names: others.join(', ') })) : null) : null;
     show();
-    return { list: list, flow: flow.node, details: afterDetails(m), ask: el('fieldset', { class: 'fs fs-inner cut-source', 'data-cut-source': '1' },
-      el('legend', { class: 'field-label' }, t('cut.afterTitle', { name: (it.src && it.src.name) || it.name })), radios, pause, hold, stop, both) };
+    // Ticks the pause from outside (momentCut offers it as the way on).
+    var pauseNow = canPause ? function () { var c = pause.querySelector('input'); holder.freeze = c.checked = true; show(); } : null;
+    return { list: list, flow: flow.node, details: afterDetails(m), pauseNow: pauseNow, ask: el('fieldset', { class: 'fs fs-inner cut-source', 'data-cut-source': '1' },
+      el('legend', { class: 'field-label' }, t('cut.afterTitle', { name: (it.src && it.src.name) || it.name })), people, radios, pause, hold, stop, both) };
   }
   // fold: details folded by default whose open state survives the page
   // being redrawn by a live update (A.folds, by key).
@@ -1595,7 +1876,7 @@
     var ch = {}, some = false;
     if (holder && typeof holder.freeze === 'boolean' && holder.freeze !== !!j.freeze) { ch.freeze = holder.freeze; some = true; }
     if (holder && typeof holder.pause_hold === 'boolean' && holder.pause_hold !== C.pauseHoldWanted(j)) { ch.pause_hold = holder.pause_hold; some = true; }
-    // The services to stop before the final copy (a Windows agent), when the list differs.
+    // The services to stop for the final copy, when the list differs.
     if (holder && typeof holder.stop_services === 'string') {
       var want = holder.stop_services.split(/[\s,;]+/).filter(Boolean), had = String((j.params || {}).stop_services || '').split(/[\s,;]+/).filter(Boolean);
       if (want.join(',') !== had.join(',')) { ch.stop_services = want; some = true; }
@@ -1618,31 +1899,48 @@
   var NOT_NOW = [[/^the cutover has started/, 'cc.nn.started'], [/^a copy is running/, 'cc.nn.copying'], [/^the machine is not copied/, 'cc.nn.notReady'], [/^the source is not reporting/, 'cc.nn.source'], [/^the new VM is not reporting/, 'cc.nn.receiver']];
   function notNowText(m) {
     for (var i = 0; i < NOT_NOW.length; i++) if (NOT_NOW[i][0].test(m || '')) return t(NOT_NOW[i][1]);
-    return plainText(m || '');
+    return C.managerText(m);
   }
   // cutCheckBlock: the steps a cutover now runs, in order, with their time,
   // and what the record of this source means for it.
   function cutCheckBlock(cc) {
-    var fc = cc.forecast || {}, steps = cc.steps || [];
-    var took = fc.seconds > 0 ? C.duration(fc.seconds) : '', cmp = fc.compare_seconds > 0 ? C.duration(fc.compare_seconds) : '';
+    var fc = cc.forecast || {}, steps = cc.steps || [], job = ((A.S && A.S.jobs) || []).filter(function (x) { return x.id === cc.job; })[0];
+    // Why everything is compared first: the record is gone, it is to be checked by choice, or it is not proven.
+    var compareWhy = (job && job.record_lost) || fc.record !== 'checked' ? 'cc.checkedWhy.none' : fc.record_proven ? 'cc.checkedWhy.chosen' : 'cc.checkedWhy';
+    var took = fc.seconds > 0 ? C.duration(fc.seconds + (fc.up_seconds || 0)) : '', cmp = fc.compare_seconds > 0 ? C.duration(fc.compare_seconds) : '';
     var line = function (st) {
       if (st === 'compare') return t(cmp ? 'cc.step.compare' : 'cc.step.compareUnknown', { took: cmp });
+      if (st === 'first') return t('cc.step.first');
       if (st === 'final') return t(took ? 'cc.step.final' : 'cc.step.finalUnknown', { took: took });
       return t('cc.step.catch-up');
     };
     var ago = fc.last_copy_at ? C.ago(fc.last_copy_at, Date.now()) : '';
     return el('div', { class: 'cc-block', 'data-cutover-check': cc.can ? 'can' : 'not-now' },
-      cc.record_wrong ? recordWrongCallout(cc.record_wrong, true, ((A.S && A.S.jobs) || []).filter(function (x) { return x.id === cc.job; })[0], cc.forecast) : null,
+      cc.record_wrong ? recordWrongCallout(cc.record_wrong, true, job, cc.forecast) : null,
       // SCP was asked before the confirmation: its refusal in its own
       // words with what to do, or one quiet line that it would take it.
       cc.scp ? el('div', { 'data-cc-scp': 'refused' }, U.problem(t('cc.scp.title'), cc.scp, SC.scpTodo(cc.scp))) : null,
       !cc.can && !cc.scp ? U.callout('warn', t('cc.notNow', { why: notNowText(cc.not_now) }), null, { cls: 'callout-sm', icon: 'alert' }) : null,
       cc.scp_asked && !cc.scp ? el('p', { class: 'small muted', 'data-cc-scp': 'ok' }, icon('check'), ' ', t('cc.scp.ok')) : null,
-      steps.length ? el('div', null, el('p', { class: 'fold-sub' }, t('cc.steps')),
+      steps.length && cc.can ? el('div', null, el('p', { class: 'fold-sub' }, t('cc.steps')),
         el('ol', { class: 'cc-steps small', 'data-cc-steps': steps.join(',') }, steps.map(function (st) { return el('li', { 'data-cc-step': st }, line(st)); }))) : null,
       // The list above already says the two steps and their times: under it only why the first one is there.
-      fc.compare_first ? el('p', { class: 'small' + (steps.length ? ' muted' : ''), 'data-cc-checked': '1' }, steps.length ? t('cc.checkedWhy') : t(took ? 'cc.checked' : 'cc.checkedNoTime', { compare: cmp || t('cc.unknownTime'), took: took })) : null,
+      fc.compare_first ? el('p', { class: 'small' + (steps.length ? ' muted' : ''), 'data-cc-checked': '1' }, (steps.length ? '' : t(cmp && took ? 'cc.checked' : 'cc.checkedNoTime', { compare: cmp, took: took }) + ' ') + t(compareWhy)) : null,
       ago ? el('p', { class: 'small muted', 'data-cc-age': String(fc.last_copy_age_s || 0) }, t('cc.lastCopy', { ago: ago })) : null);
+  }
+  // repNote: a service that replicates with other machines (DFS
+  // Replication, etcd, a database with a standby). What counts is what they
+  // get from the source after the final copy: nothing when the source is off
+  // or off the network first, when its writes stay paused until it is, or
+  // when the service is stopped for it. The dialog has the field for that
+  // where holder.stop_services is set (cutSource).
+  function repNote(r, it, holder, off) {
+    var unit = function (s) { return s.toLowerCase().replace(/\.service$/, ''); }, stop = r.stop || [];
+    var field = typeof holder.stop_services === 'string', named = field ? holder.stop_services.split(/[\s,;]+/).map(unit) : [];
+    var held = holder.freeze && holder.pause_hold && (holder.after === 'shutdown' || holder.after === 'disconnect');
+    var kept = off || held || C.disconnectFirst(it.job, it.src, holder.after) || (stop.length && stop.every(function (s) { return named.indexOf(unit(s)) >= 0; }));
+    return el('p', { class: 'plan-note', 'data-role': r.kind }, icon('info'), el('span', null,
+      t('role.rep.' + (kept ? 'safe' : !stop.length ? 'noStop' : field ? 'stopField' : 'stop'), { what: r.label || r.kind, stop: stop.join(', ') })));
   }
   // roleCut: what the machine was found to be (a domain controller, a
   // database server: cutover-check's roles) and what that means for the
@@ -1650,14 +1948,20 @@
   // such a role. A domain controller whose source would run on past the
   // final copy needs the person's word: a box, asked for before the
   // dialog is taken.
-  var LINUX_DB = ['postgresql', 'mysql', 'oracle', 'mongodb'];
+  var LINUX_DB = ['postgresql', 'mysql', 'oracle', 'mongodb', 'redis'];
   function roleCut(cc, it, holder) {
     var roles = (cc && cc.roles) || [], rh = (cc && cc.role_hold) || null;
     if (!roles.length) return null;
     var j = it.job, m = (it.src && it.src.machine) || {};
     var box = el('div', { class: 'cut-roles', 'data-cut-roles': roles.map(function (r) { return r.kind; }).join(',') });
     holder.roleAck = !!(rh && rh.accepted);
-    var safe = function () { return !rh || (rh.safe_after || []).indexOf(holder.after) >= 0; };
+    // With the agent inside it: its directory service is stopped for the final copy, and it goes off after that (manager/roles.go, dcStopped).
+    var stopDC = (rh && rh.safe_stop) || [];
+    var still = function () {
+      var named = String(holder.stop_services || '').toLowerCase().split(/[\s,;]+/);
+      return stopDC.length > 0 && (holder.after === 'shutdown' || holder.after === 'disconnect') && stopDC.every(function (s) { return named.indexOf(s.toLowerCase()) >= 0; });
+    };
+    var safe = function () { return !rh || (rh.safe_after || []).indexOf(holder.after) >= 0 || still(); };
     var show = function () {
       while (box.firstChild) box.removeChild(box.firstChild);
       var off = C.shutdownFirst(j, it.src, holder.after) || !!m.boot_image;
@@ -1665,16 +1969,31 @@
         if (r.kind === 'domain-controller') {
           var ok = safe();
           var c = U.callout(ok ? 'info' : 'bad', t('role.dc.title'), [
-            el('p', { class: 'small' }, t(!rh ? 'role.dc.off' : ok ? 'role.dc.safe.' + holder.after : 'role.dc.unsafe')),
-            ok ? null : el('p', { class: 'small' }, t((rh.safe_after || []).length ? 'role.dc.way.choose' : 'role.dc.way.none')),
+            el('p', { class: 'small' }, t(!rh ? 'role.dc.off' : still() ? 'role.dc.safe.stopped' : ok ? 'role.dc.safe.' + holder.after : 'role.dc.unsafe')),
+            ok ? null : el('p', { class: 'small' }, t((rh.safe_after || []).length ? 'role.dc.way.choose' : stopDC.length ? 'role.dc.way.stop' : 'role.dc.way.none', { stop: stopDC.join(', ') })),
             ok ? null : U.checkbox(holder, 'roleAck', t('role.dc.ack'), null, { key: 'cut-role-ack' })], { cls: 'callout-sm', icon: ok ? 'info' : 'alert' });
           c.setAttribute('data-role-dc', ok ? 'safe' : 'word');
           box.appendChild(c);
           return;
         }
-        var stop = (r.stop || []).length ? (LINUX_DB.indexOf(r.kind) >= 0 ? 'systemctl stop ' + r.stop.join(' ') : r.stop.join(', ')) : '';
-        // A Windows machine with the agent has the field for it right below (cutSource): the note points there, it does not ask for hand work.
-        var key = r.kind === 'failover-cluster' ? 'role.cluster' : off ? 'role.db.off' : stop && C.winAgent(it.src) ? 'role.db.stopField' : stop ? 'role.db.stop' : 'role.db.noStop';
+        if (r.kind === 'licence-service') {
+          box.appendChild(el('p', { class: 'plan-note', 'data-role': r.kind }, icon('info'), el('span', null, t('role.licence', { what: r.label || r.kind }))));
+          return;
+        }
+        if (r.partners) {
+          box.appendChild(repNote(r, it, holder, off));
+          return;
+        }
+        if (r.kind === 'file-server') {
+          var fs = (r.stop || []).join(', '), named = String(holder.stop_services || '').toLowerCase().split(/[\s,;]+/);
+          box.appendChild(el('p', { class: 'plan-note', 'data-role': r.kind }, icon('info'), el('span', null,
+            t(C.netShut(j, it.src, holder.after) ? 'role.files.shut' : fs && named.indexOf(fs.toLowerCase()) >= 0 ? 'role.files.stopped' : C.netShutReady(j, it.src) ? 'role.files.open' : 'role.files.stop', { stop: fs }))));
+          return;
+        }
+        var field = C.stopsServices(it.src), stop = (r.stop || []).length ? (!field && LINUX_DB.indexOf(r.kind) >= 0 ? 'systemctl stop ' + r.stop.join(' ') : r.stop.join(', ')) : '';
+        // A machine with the agent has the field for it right below (sourceChoice): the note points there, it does not ask for hand work.
+        // Redis confirms from memory: a pause of the writes does not help it, a clean stop does.
+        var key = r.kind === 'failover-cluster' ? 'role.cluster' : r.kind === 'sap' ? 'role.sap' : r.kind === 'iscsi' ? (r.copied ? 'role.iscsi.copied' : 'role.iscsi') : r.kind === 'by-hand' ? 'role.byHand' : r.kind === 'redis' && !off ? (field ? 'role.mem.stopField' : 'role.mem.shut') : off ? 'role.db.off' : field ? (stop ? 'role.db.stopField' : 'role.db.stopFieldNone') : stop ? 'role.db.stop' : 'role.db.noStop';
         box.appendChild(el('p', { class: 'plan-note', 'data-role': r.kind }, icon('info'), el('span', null, t(key, { what: r.label || r.kind, stop: stop }))));
       });
     };
@@ -1709,10 +2028,111 @@
         return api('/api/jobs/' + enc(j.id) + '/accept-live?arg=yes', { method: 'POST' }).then(function () { return true; }, function (e) { failToast(e, 'err.action'); return false; });
       } };
   }
+  // asIsCut: a system hcimig copies and cannot adapt (cutover-check's
+  // not_adapted: its name, "?" when none was recognised on the copied
+  // disks). What to prepare stands on the page, under the pre-check.
+  function asIsCut(cc) {
+    var os = cc && cc.not_adapted;
+    if (!os) return null;
+    var n = U.callout('warn', os === '?' ? t('cut.asis.unseen') : t('cut.asis.title', { os: os }), t('cut.asis.body', { where: t('pre.title') }), { cls: 'callout-sm', icon: 'info' });
+    n.setAttribute('data-cut-asis', os);
+    return n;
+  }
+  // stayList: disks a machine uses and no copy has (machine.stay_behind; a
+  // Nutanix VM's disks on a volume group), one part for everything that holds some.
+  function stayList(disks) {
+    var by = {}, order = [];
+    (disks || []).forEach(function (d) {
+      var on = d.on || '';
+      if (!by[on]) { by[on] = { n: 0, size: 0 }; order.push(on); }
+      by[on].n++; by[on].size += d.size || 0;
+    });
+    return order.map(function (on) {
+      return t(by[on].size ? 'stay.list' : 'stay.listNoSize', { disks: t('common.disks', { n: by[on].n }), size: C.size(by[on].size), on: on });
+    }).join(', ');
+  }
+  function srcStays(it) { return ((it.src || {}).machine || {}).stay_behind || []; }
+  // stayCut: the cutover of such a machine is refused until the person says
+  // that they stay behind on purpose (cutover-check's stay_hold).
+  function stayCut(cc, j, holder) {
+    var sh = (cc && cc.stay_hold) || null;
+    if (!sh) return null;
+    holder.stayAck = !!sh.accepted;
+    var node = U.callout(sh.accepted ? 'warn' : 'bad', t('stay.title', { list: stayList(sh.disks) }), sh.accepted
+      ? el('p', { class: 'small' }, t('stay.accepted', { who: sh.accepted_by || '—' }))
+      : [el('p', { class: 'small' }, t('stay.unsafe')), U.checkbox(holder, 'stayAck', t('stay.ack'), null, { key: 'cut-stay-ack' })], { cls: 'callout-sm', icon: sh.accepted ? 'info' : 'alert' });
+    node.setAttribute('data-stay-hold', sh.accepted ? 'accepted' : 'word');
+    return { node: node,
+      missing: function () { return sh.holds && !holder.stayAck; },
+      give: function () {
+        if (!sh.holds || !holder.stayAck) return Promise.resolve(true);
+        return api('/api/jobs/' + enc(j.id) + '/accept-stay-behind?arg=yes', { method: 'POST' }).then(function () { return true; }, function (e) { failToast(e, 'err.action'); return false; });
+      } };
+  }
+  // momentCut: a final copy of this running Linux machine would not show it
+  // as it was at one moment, because the writes to its disks are not
+  // recorded, or the last final copy ended on that (cutover-check's
+  // moment_hold). The ways on are both here: its writes paused at the end of
+  // the final copy (the box below, ticked from here), or the person's word to
+  // cut over as it is; only that when the writes were paused (mh.paused). A
+  // pause that the agent would end before that copy is through (mh.pause_needs_s)
+  // is asked about by itself.
+  function momentCut(cc, j, holder, pauseNow) {
+    var mh = (cc && cc.moment_hold) || null;
+    if (!mh) return null;
+    holder.momentAck = !!mh.accepted;
+    holder.pauseAck = !!mh.pause_accepted;
+    var box = el('div', { class: 'cut-roles' }), at = C.when(mh.at, Date.now()), before = holder.onAfter;
+    var helps = function () { return holder.freeze && !mh.paused; };
+    var short = function () { return helps() && mh.pause_needs_s > 0 && !mh.pause_accepted; };
+    var show = function () {
+      while (box.firstChild) box.removeChild(box.firstChild);
+      var state = short() ? 'short' : helps() ? 'paused' : mh.accepted ? 'accepted' : 'word', title = t(mh.tried ? 'moment.titleTried' : 'moment.title');
+      var c = state === 'short' ? U.callout('bad', t('moment.titleShort'), [
+          el('p', { class: 'small' }, t('moment.short', { took: C.duration(mh.pause_needs_s), max: mh.pause_max })),
+          el('p', { class: 'small' }, t('moment.shortDo', { n: Math.floor(mh.pause_needs_s * 1.5 / 600) * 10 })),
+          U.checkbox(holder, 'pauseAck', t('moment.ackShort'), null, { key: 'cut-pause-ack' })], { cls: 'callout-sm', icon: 'alert' })
+        : state === 'paused' ? U.callout('info', title, el('p', { class: 'small' }, t(mh.tried ? 'moment.paused' : 'moment.pausedAll')), { cls: 'callout-sm', icon: 'info' })
+        : U.callout(mh.holds ? 'bad' : 'warn', title, [
+          el('p', { class: 'small' }, t(mh.tried ? 'moment.tried' : 'moment.known', { at: at })),
+          el('p', { class: 'small server-text' }, C.managerText(mh.why)),
+          mh.accepted ? el('p', { class: 'small' }, t('moment.accepted', { who: mh.accepted_by || '—' }))
+            : U.checkbox(holder, 'momentAck', t('moment.ack'), null, { key: 'cut-moment-ack' })],
+        { cls: 'callout-sm', icon: mh.accepted ? 'info' : 'alert', actions: pauseNow && !mh.paused ? [U.button(t('moment.pause'), { variant: 'secondary', size: 'sm', key: 'cut-moment-pause', onClick: pauseNow })] : null });
+      c.setAttribute('data-moment-hold', state);
+      box.appendChild(c);
+    };
+    show();
+    holder.onAfter = function () { if (before) before(); show(); };
+    return { node: box,
+      missing: function () {
+        if (short()) return !holder.pauseAck && 'moment.shortNeeded';
+        return (mh.holds || mh.pause_needs_s > 0) && !holder.freeze && !holder.momentAck;
+      },
+      give: function () {
+        var word = short() ? holder.pauseAck && 'pause' : !helps() && holder.momentAck && !mh.accepted && 'yes';
+        if (!word) return Promise.resolve(true);
+        return api('/api/jobs/' + enc(j.id) + '/accept-live?arg=' + word, { method: 'POST' }).then(function () { return true; }, function (e) { failToast(e, 'err.action'); return false; });
+      } };
+  }
+  // cutWords: what the Cut over and the Plan dialog ask a person's word for,
+  // each with its note, what is missing, and its record with the manager
+  // before the cutover is asked for.
+  function cutWords(cc, it, holder, sc) {
+    var role = roleCut(cc, it, holder), live = liveCut(cc, it.job, holder), moment = momentCut(cc, it.job, holder, sc.pauseNow);
+    var all = [[stayCut(cc, it.job, holder), 'stay.ackNeeded'], [live, 'live.ackNeeded'], [moment, 'moment.ackNeeded'], [role, 'role.dc.ackNeeded']].filter(function (w) { return w[0]; });
+    var asks = function () { return all.filter(function (w) { return w[0].missing(); })[0]; };
+    return { nodes: all.map(function (w) { return w[0].node; }), // the role's right above the choice it depends on
+      missing: function () { var m = asks(), k = m && m[0].missing(); return m ? t(k === true ? m[1] : k) : false; },
+      at: function () { var m = asks(); return m && m[0].node.querySelector('input'); }, // the box of what is missing
+      give: function () { return all.reduce(function (z, w) { return z.then(function (go) { return go ? w[0].give() : false; }); }, Promise.resolve(true)); } };
+  }
   function cutoverDialog(it) {
     return cutoverCheck(it.job).then(function (cc) { return cutoverDialogWith(it, cc); });
   }
   function cutoverDialogWith(it, cc) {
+    // It cannot start now: why, and nothing to choose, to type or to press.
+    if (cc && !cc.can) return U.dialog({ title: t('cut.title', { name: it.name }), body: el('div', { class: 'cut-body' }, cutCheckBlock(cc)), confirm: false, cls: 'dialog-wide dialog-cut', icon: 'next' });
     var j = it.job, lp = C.lastOkCopy(j), fc = j.cutover_forecast, fk = C.forecastKeys(fc);
     var took = fk ? (fc.seconds > 0 ? C.duration(fc.seconds) : '') : lp && lp.seconds ? C.duration(lp.seconds) : '';
     // One time for the downtime: what the manager just forecast for this
@@ -1724,13 +2144,13 @@
     // then the choice for the source right above the name to type. The
     // full list of steps and the forecast's reasoning are folded.
     var facts = el('div', { class: 'fold-facts' },
-      fk ? el('p', null, t(fk.reads) + ' ' + t(fk.time, { took: C.duration(fc.seconds) })) :
+      fk ? el('p', null, t(fk.reads) + ' ' + t(fk.time, { took: C.duration(fc.seconds), up: C.duration(fc.up_seconds) })) :
         lp && lp.seconds ? el('p', null, t('cut.lastCopy', { took: C.duration(lp.seconds), changed: C.size(lp.changed) })) : null,
       fk && fk.reads === 'cut.fc.written' ? el('p', null, t('cut.fc.catchUp')) : null);
     var older = olderImage(it) ? U.callout('warn', t('older.cut', { vm: olderImage(it), mgr: buildOf() }), null, { cls: 'callout-sm' }) : null;
     if (older) older.setAttribute('data-older-cut', '1');
     var un = (cc && cc.unreadable) || j.unreadable;
-    var role = roleCut(cc, it, holder), live = liveCut(cc, j, holder);
+    var words = cutWords(cc, it, holder, sc);
     var body = el('div', { class: 'cut-body' },
       un ? unreadableJob(Object.assign({}, j, { unreadable: un }), true, holder) : null,
       trackingCallout(it, true, dlg),
@@ -1744,22 +2164,42 @@
       !fk && !ccTime && lp && lp.seconds > 300 ? U.callout('warn', t('cut.lastCopyLong', { took: C.duration(lp.seconds) }), null, { cls: 'cut-long callout-sm', icon: 'clock' }) : null,
       !fk && !ccTime && lp && lp.seconds <= 300 && lp.start && Date.now() - C.ms(lp.start) > 2 * 3600 * 1000 ? U.callout('warn', t('cut.lastCopyOld', { ago: C.ago(lp.start, Date.now()) }), null, { cls: 'cut-old callout-sm', icon: 'clock' }) : null,
       fk && fk.long ? U.callout('warn', t('cut.fc.long', { took: C.duration(fc.seconds) }), null, { cls: 'callout-sm', icon: 'clock' }) : null,
-      live ? live.node : null,
-      // Right above the choice it depends on.
-      role ? role.node : null,
+      asIsCut(cc),
+      words.nodes,
       sc.ask);
     // Said first, not after everything else was read.
-    if (it.status === 'src-offline') body.insertBefore(U.callout('bad', t('cut.srcOffline'), null, { cls: 'callout-sm' }), body.firstChild);
+    if ((it.quiet || it.status) === 'src-offline') body.insertBefore(U.callout('bad', t('cut.srcOffline'), null, { cls: 'callout-sm' }), body.firstChild);
     // In an application group: the group's cutover is offered first.
     var gnote = GP.cutNote(j, function () { if (dlg.close) dlg.close(); });
     if (gnote) body.insertBefore(gnote, body.firstChild);
     // A machine that goes into an SCP pool is not cut over "to HCI".
     var cutTg = (it.job || {}).target || {}, cutInto = scpPlaced(it.job) ? (cutTg.pool_name || cutTg.pool) + (cutTg.tenant_name || cutTg.tenant ? ' · ' + (cutTg.tenant_name || cutTg.tenant) : '') : '';
     return U.dialog({ title: cutInto ? t('cut.title.scp', { name: it.name, into: cutInto }) : t('cut.title', { name: it.name }), body: body, confirm: t('act.cutoverNow'), danger: true, typed: it.name, cls: 'dialog-wide dialog-cut', icon: 'next', handle: dlg,
-      typedLabel: t('confirm.typeName', { name: it.name }), validate: cc && !cc.can ? function () { return true; } : role || live ? function () { return role && role.missing() ? t('role.dc.ackNeeded') : live && live.missing() ? t('live.ackNeeded') : false; } : null }).then(function (ok) {
-      if (!ok) return false;
-      var z = un && holder.zeros !== !!un.accepted ? api('/api/jobs/' + enc(j.id) + '/accept-unreadable?arg=' + (holder.zeros ? 'yes' : 'no'), { method: 'POST' }).then(function () { return true; }, function (e) { failToast(e, 'err.action'); return false; }) : Promise.resolve(true);
-      return z.then(function (go) { return go && role ? role.give() : go; }).then(function (go) { return go && live ? live.give() : go; }).then(function (go) { return go ? saveSourceAfter(j, holder.after, holder) : false; });
+      typedLabel: t('confirm.typeName', { name: it.name }), validate: words.missing, at: words.at }).then(function (ok) {
+      return ok ? saveChoices(j, un, holder, words) : false;
+    });
+  }
+  // saveChoices: what was chosen in such a dialog: zeros for what could not be
+  // read, the person's words, what happens to the source. False: not saved.
+  function saveChoices(j, un, holder, words) {
+    var z = un && holder.zeros !== !!un.accepted ? api('/api/jobs/' + enc(j.id) + '/accept-unreadable?arg=' + (holder.zeros ? 'yes' : 'no'), { method: 'POST' }).then(function () { return true; }, function (e) { failToast(e, 'err.action'); return false; }) : Promise.resolve(true);
+    return z.then(function (go) { return go ? words.give() : false; }).then(function (go) { return go ? saveSourceAfter(j, holder.after, holder) : false; });
+  }
+  // settleDialog: what keeps the planned cutover of a machine, or of its
+  // application group, from starting (job.plan_held), with the choices that
+  // settle it. The plan itself stays as it is.
+  function settleDialog(it) {
+    return cutoverCheck(it.job).then(function (cc) {
+      var j = it.job, un = (cc && cc.unreadable) || j.unreadable, holder = {}, sc = sourceChoice(it, holder), words = cutWords(cc, it, holder, sc);
+      var body = el('div', { class: 'cut-body' },
+        un ? unreadableJob(Object.assign({}, j, { unreadable: un }), true, holder) : null,
+        words.nodes,
+        !un && !words.nodes.length ? el('p', null, t('held.none')) : null,
+        sc.ask);
+      return U.dialog({ title: t('held.title', { name: it.name }), body: body, confirm: t('act.save'), cls: 'dialog-wide dialog-cut', icon: 'alert',
+        validate: function () { return un && !holder.zeros ? t('unr.refused') : words.missing(); }, at: words.at }).then(function (ok) {
+        return ok ? saveChoices(j, un, holder, words) : false;
+      });
     });
   }
   // planDialog asks for the time of a planned cutover (a maintenance
@@ -1779,21 +2219,31 @@
     var holder = { at: cur ? local(new Date(cur)) : '' };
     var err = el('p', { class: 'field-error', role: 'alert', hidden: true }, icon('alert'), t('plan.past'));
     var sc = sourceChoice(it, holder);
-    var role = roleCut(cc, it, holder);
+    var words = cutWords(cc, it, holder, sc);
     var pfc = j.cutover_forecast || {};
+    // The compare before it is not over by the time that is chosen: said
+    // here, not in the morning after the night it was planned for.
+    var tight = el('p', { class: 'small tone-warn', role: 'status', hidden: true, 'data-plan-tight': '1' });
+    var tightLook = function () {
+      var ends = pfc.compare_first && pfc.compare_seconds > 0 ? Date.now() + pfc.compare_seconds * 1000 : 0, at = new Date(holder.at).getTime();
+      tight.hidden = !ends || !(at > Date.now()) || at >= ends;
+      if (!tight.hidden) tight.textContent = t('cc.planTight', { at: planTime(ends) });
+    };
     var body = el('div', { class: 'cut-body' },
-      U.field(t('plan.label'), U.input(holder, 'at', { type: 'datetime-local', key: 'plan-at' }), { hint: t('plan.hint') }), err,
-      pfc.compare_first ? el('p', { class: 'small', 'data-plan-compare': '1' }, t('cc.planCompare', { took: pfc.compare_seconds > 0 ? C.duration(pfc.compare_seconds) : t('cc.unknownTime') })) : null,
+      U.field(t('plan.label'), U.input(holder, 'at', { type: 'datetime-local', key: 'plan-at', onInput: function () { if (!bad()) err.hidden = true; tightLook(); } }), { hint: t('plan.hint') }), err, tight,
+      pfc.compare_first ? el('p', { class: 'small', 'data-plan-compare': '1' }, pfc.compare_seconds > 0 ? t('cc.planCompare', { took: C.duration(pfc.compare_seconds) }) : t('cc.planCompareUnknown')) : null,
       sc.flow,
       cutFold(sc),
-      role ? role.node : null,
+      asIsCut(cc),
+      words.nodes,
       sc.ask);
     var bad = function () { var d = new Date(holder.at); return !holder.at || isNaN(d.getTime()) || d.getTime() <= Date.now(); };
+    tightLook();
     return U.dialog({ title: t('plan.title', { name: it.name }), body: body, confirm: t('act.planSave'), danger: true, typed: it.name, cls: 'dialog-wide dialog-cut', icon: 'clock',
-      typedLabel: t('confirm.typeName', { name: it.name }), validate: function () { err.hidden = !bad(); return bad() || (role && role.missing() ? t('role.dc.ackNeeded') : false); } }).then(function (ok) {
+      typedLabel: t('confirm.typeName', { name: it.name }), validate: function () { err.hidden = !bad(); return bad() || words.missing(); }, at: words.at }).then(function (ok) {
       if (!ok || bad()) return null;
       // The choice for the source first: with it the manager judges the plan.
-      return (role ? role.give() : Promise.resolve(true)).then(function (go) { return go ? saveSourceAfter(j, holder.after, holder) : false; })
+      return words.give().then(function (go) { return go ? saveSourceAfter(j, holder.after, holder) : false; })
         .then(function (saved) { return saved ? new Date(holder.at).toISOString() : null; });
     });
   }
@@ -1964,12 +2414,12 @@
         // need you" stood beside "Your turn 168").
         tile('you', bad ? 'bad' : you ? 'warn' : 'ok', you - start > 0 ? you - start : you, '#/machines?view=table&group=problem,ready,to-start', 'alert',
           [bad ? chip('bad', tn('today.sum.bad', bad, { n: bad })) : null, ready ? chip('info', tn('today.sum.ready', ready, { n: ready })) : null, start ? chip('neutral', tn('today.sum.start', start, { n: start })) : null]),
-        tile('auto', 'info', auto, '#/machines?view=table&group=moving', 'refresh', g.moving ? [chip('info', tn('today.sum.busy', g.moving, { n: g.moving }))] : []),
+        tile('auto', 'info', auto, '#/machines?view=table&group=moving', 'refresh', s.copying ? [chip('info', tn('today.sum.busy', s.copying, { n: s.copying }))] : []),
         tile('done', 'ok', done, '#/machines?view=table&group=done', 'check', [])),
       el('div', { class: 'fleet', role: 'img', 'aria-label': [t(AC.canAct() ? 'today.yourTurn' : 'machines.needs') + ' ' + you, t('today.moving') + ' ' + auto, t('today.sum.done') + ' ' + done].join(', ') },
         seg('is-bad', bad), seg('is-you', you - bad), seg('is-auto', auto), seg('is-done', done)));
   }
-  var RANK = { failed: 0, 'src-offline': 1, 'rcv-offline': 1, synced: 2, 'waiting-vm': 3, ready: 4, 'create-vm': 5, setup: 6, 'src-offline-idle': 7 };
+  var RANK = { 'src-down': 0, failed: 0, 'src-offline': 1, 'rcv-offline': 1, 'plan-held': 1, synced: 2, 'waiting-vm': 3, ready: 4, 'create-vm': 5, setup: 6, 'src-offline-idle': 7 };
   // A cutover that failed comes first: it is the one in a maintenance window.
   function attentionRank(it) { return it.status === 'failed' && it.stage.at >= 4 ? -1 : RANK[it.status] != null ? RANK[it.status] : 8; }
 
@@ -2015,7 +2465,7 @@
       var used = (A.S.destinations || []).some(function (d) { return d.params && d.params.connection === c.name; });
       var hci = c.kind === 'hci';
       if (hci && !used) return null;
-      return U.callout('warn', t(hci ? 'locked.hci.title' : 'locked.vs.title', { name: c.name }), el('p', null, t(hci ? 'locked.hci.body' : c.kind === 'nutanix' ? 'locked.nx.body' : 'locked.vs.body', { name: c.name })), {
+      return U.callout('warn', t(hci ? 'locked.hci.title' : 'locked.vs.title', { name: c.name }), el('p', null, t(hci ? 'locked.hci.body' : 'locked.vs.body', { name: c.name })), {
         icon: 'lock', cls: 'notice', actions: [U.linkButton(t('locked.action'), hci ? '#/destinations' : c.kind === 'nutanix' ? '#/add/nutanix' : '#/add/vmware', { variant: 'secondary', size: 'sm' })]
       });
     }).filter(Boolean);
@@ -2029,15 +2479,17 @@
     if (kind === 'dest') return t('cause.dest', { name: v });
     if (kind === 'silent-src') return t('cause.silentSrc');
     if (kind === 'silent-rcv') return t('cause.silentRcv');
+    if (kind === 'source-off' || kind === 'plan-held') return t('cause.' + kind);
+    if (kind === 'vm-claimed' || kind === 'vm-new-address' || kind === 'source-set-back') return t('fl.cause.' + kind, { v: v });
     return t('cause.other');
   }
   // signinHref: where a platform connection is signed in again (its row
   // on Add a machine).
   function signinHref(c) { return c.kind === 'scp' ? '#/destinations/scp?name=' + enc(c.name) : '#/add/' + (CONN_ROUTE[c.kind] || 'vmware') + '?conn=' + enc(c.name); }
-  function eyebrow(it) { return t(it.claimed ? 'status.claimed' : 'eyebrow.' + it.status); }
+  function eyebrow(it) { return t(it.claimed ? claimKey(it, 'status.claimed') : waitsAs(it) ? 'status.' + waitsAs(it) : 'eyebrow.' + it.status); }
   // A machine that is not reporting cannot be copied or cut over: its card
   // offers the way to the fix, not a button that would only fail.
-  function silent(it) { return it.status === 'src-offline' || it.status === 'rcv-offline'; }
+  function silent(it) { var s = it.quiet || it.status; return s === 'src-offline' || s === 'rcv-offline'; }
   // queueRow: one line (name, what it needs, the action), the full card
   // folded under it. The open state survives a redraw.
   function queueRow(it) {
@@ -2088,7 +2540,7 @@
     var j = it.job;
     if (!j || j.state !== 'failed') return null;
     return el('div', { class: 'stopped-row' },
-      j.failed_step ? el('p', { class: 'stopped-at' }, tf('today.stoppedAt', { step: el('strong', null, HC.trail.label(j.failed_step)) })) : null,
+      j.failed_step && !waitsAs(it) ? el('p', { class: 'stopped-at' }, tf('today.stoppedAt', { step: el('strong', null, HC.trail.label(j.failed_step)) })) : null,
       downloadLink(it, hero === 'plain' ? 'secondary' : 'inverse-quiet', 'sm', 'tc-dl-'));
   }
   // downloadLink: the diagnostics bundle of a job, a plain same-origin link.
@@ -2115,7 +2567,7 @@
         el('span', { class: 'moving-top' }, el('span', { class: 'moving-name', title: r.name }, r.name),
           busy ? el('span', { class: 'moving-pct' }, Math.floor(r.percent) + '%') : U.badge(r.paused ? 'warn' : 'info', r.paused ? t('status.paused') : t('status.' + r.status))),
         el('span', { class: 'moving-mid' }, busy ? U.progress(r.percent, t('prog.aria', { name: r.name })) : null,
-          el('span', { class: 'moving-text is-clamped clamp-2' }, r.queue_pos ? t('fl.inLine', { pos: r.queue_pos, len: r.queue_len || r.queue_pos, what: r.queue_for || '' }) : r.detail || ''))));
+          el('span', { class: 'moving-text is-clamped clamp-2' }, r.queue_pos ? t('fl.inLine', { pos: r.queue_pos, len: r.queue_len || r.queue_pos, what: waitsFor(r).what }) : [r.left_s ? t('fl.left', { left: C.duration(r.left_s) }) : '', r.detail].filter(Boolean).join(' · ')))));
   }
   function movingLink(it) {
     var top, mid;
@@ -2170,6 +2622,8 @@
 
   // --------------------------------------------------------- All machines
   function machinesView(r) { if (!hasCap('machines') && !AC.limited()) return 'lanes'; if (A.lean) return 'table'; var v = (r.q && r.q.view) || store('view') || 'table'; return v === 'lanes' ? 'lanes' : 'table'; }
+  // filtered: the address of the list names a search or a filter.
+  function filtered(q) { return Object.keys(q || {}).some(function (k) { return k !== 'view' && !!q[k]; }); }
   function machinesScreen(r) {
     var q = r.q || {}, view = machinesView(r);
     var page = el('div', { class: 'page page-machines' });
@@ -2190,8 +2644,8 @@
       // on purpose, with its test; the first few and one link to all, as
       // on Today). Only on an unfiltered list: below a filter that matches
       // nothing it reads as if the list were empty.
-      var tl = A.S && !AC.limited() && !Object.keys(q).some(function (k) { return k !== 'view' && q[k]; }) ? connLinks(4) : null;
-      if (tl) page.appendChild(el('div', { class: 'today-start' }, tl));
+      var tl = A.S && !AC.limited() ? connLinks(4) : null;
+      if (tl) page.appendChild(el('div', { class: 'today-start', 'data-list-from': '1', hidden: filtered(q) }, tl));
       return page;
     }
     if (!A.M) { if (!A.loading) load(); return el('div', { class: 'page' }, U.skeleton(3, t('load.machines'))); }
@@ -2268,7 +2722,7 @@
     }));
   }
   function needsKey(it) {
-    return { failed: 'failed', 'src-offline': 'srcOff', 'rcv-offline': 'rcvOff', synced: 'synced', 'waiting-vm': 'waiting', ready: 'ready', 'create-vm': 'create', setup: 'setup', 'src-offline-idle': 'idleOff' }[it.status] || 'other';
+    return waitsAs(it) || { 'src-down': 'srcDown', 'plan-held': 'planHeld', failed: 'failed', 'src-offline': 'srcOff', 'rcv-offline': 'rcvOff', synced: 'synced', 'waiting-vm': 'waiting', ready: 'ready', 'create-vm': 'create', setup: 'setup', 'src-offline-idle': 'idleOff' }[it.status] || 'other';
   }
   function shortStatus(it) {
     var j = it.job || {}, now = Date.now();
@@ -2280,6 +2734,7 @@
       case 'scheduled-first': return t('short.schedFirst', { time: C.clock(j.next_sync) });
       case 'copying-first': case 'copying': case 'cutting-over':
         var p = j.progress, e = etaOf(it);
+        if (p && p.phase === 'opening' && p.opening) return t('prog.opening', { what: p.opening });
         if (!p || !p.total_size) return t('prog.starting');
         return e.left != null && !isOffline() ? t('short.copyEta', { done: C.size(p.total_done), total: C.size(p.total_size), left: C.duration(e.left) }) : t('short.copy', { done: C.size(p.total_done), total: C.size(p.total_size) });
       default: return statusLabel(it);
@@ -2545,27 +3000,31 @@
       el('div', { class: 'next-head' },
         el('span', { class: 'next-icon', 'aria-hidden': 'true' }, icon(busy ? 'refresh' : TONE_ICON[it.tone] || 'info')),
         el('div', { class: 'next-titles' }, it.status === 'done' ? null : el('p', { class: 'next-eyebrow' }, t('detail.next')), el('h2', { class: 'next-title' }, s.title))),
-      el('p', { class: 'next-body' }, s.body, s.extra ? ' ' + s.extra : ''),
+      el('p', { class: 'next-body', 'data-plan': s.planSaid ? '1' : null }, s.body, s.extra ? ' ' + s.extra : ''),
       s.server ? el('blockquote', { class: 'server-says' }, el('span', { class: 'server-label' }, s.serverLabel || t('common.managerSays')), U.hintText('dsrv-' + it.id, s.server, { cls: 'server-text', lines: 3, min: 200 })) : null,
       s.todo ? el('p', { class: 'todo' }, el('strong', null, t('common.whatToDo')), ' ', s.todo) : null,
       fixHere(it),
       checkLine(it, s.checkSaid),
       s.quiet ? el('p', { class: 'quiet-line small', 'data-story-quiet': '1' }, icon('info'), el('span', null, s.quiet)) : null,
+      refusedVM(j, s),
       s.iso ? jobIso(j) : null,
       j && recordWrongLoud(j) ? recordWrongCallout(j.record_wrong, false, j) : null,
       j ? trackingCallout(it, false) : null,
       j && j.unreadable && j.state !== 'done' ? unreadableJob(j, false) : null,
       heardLine(j),
       busy ? progressBlock(it) : null,
-      j && j.queued_at && !C.isZeroTime(j.queued_at) && it.status !== 'queued' ? el('p', { class: 'plan-note', 'data-queued': '1' }, icon('clock'), el('span', null, t('story.queuedNote', { name: j.queued_behind || '?' }))) : null,
-      C.planned(j) ? el('p', { class: 'plan-note', 'data-plan': '1' }, icon('clock'), el('span', null, t('plan.note', { at: planTime(C.planned(j)), when: C.when(j.cutover_plan, Date.now()) }))) : null,
-      // Why a planned cutover waits, and one that did not start: on the
-      // page, not only in the record.
-      C.planned(j) && j.plan_wait ? el('p', { class: 'plan-note tone-warn', 'data-plan-wait': '1' }, icon('clock'), el('span', null, t('plan.waits') + ' ', el('span', { class: 'server-text' }, j.plan_wait))) : null,
+      j && j.queued_at && !C.isZeroTime(j.queued_at) && it.status !== 'queued' ? el('p', { class: 'plan-note', 'data-queued': '1' }, icon('clock'), el('span', null, inLineNote(j, it))) : null,
+      C.cutOrdered(j) ? (it.status === 'synced' ? null : el('p', { class: 'plan-note', 'data-plan': 'ordered' }, icon('clock'), el('span', null, t('cut.ordered', { at: planTime(C.cutOrdered(j)) }))))
+        : C.planned(j) && !it.planHeld && !s.planSaid ? el('p', { class: 'plan-note', 'data-plan': '1' }, icon('clock'), el('span', null, t('plan.note', { at: planTime(C.planned(j)), when: C.when(j.cutover_plan, Date.now()) }))) : null,
+      // Why a planned cutover will not start, or waits, and one that did not
+      // start: on the page, not only in the record. Said by the story above
+      // where the machine does nothing else.
+      it.planHeld && it.status !== 'plan-held' ? el('p', { class: 'plan-note tone-warn', 'data-plan-held': '1' }, icon('alert'), el('span', null, t('story.planHeld.title') + STOP() + planHeldBody(j, Date.now()) + ' ', el('span', { class: 'server-text' }, C.managerText(j.plan_held)))) : null,
+      j && (j.cutover_waits || C.planned(j) && j.plan_wait) && !it.planHeld ? el('p', { class: 'plan-note tone-warn', 'data-plan-wait': '1' }, icon('clock'), el('span', null, t('plan.waits') + ' ', el('span', { class: 'server-text' }, C.managerText(j.cutover_waits || j.plan_wait)))) : null,
       !C.planned(j) && j.plan_missed && j.state !== 'done' && j.state !== 'cutover' ? el('p', { class: 'plan-note tone-warn', 'data-plan-missed': '1' }, icon('alert'),
-        el('span', null, t('plan.missed', { at: planTime(Date.parse(j.plan_missed.at)) }) + ' ', el('span', { class: 'server-text' }, j.plan_missed.why), '. ' + t('plan.missedDo')),
+        el('span', null, t(j.plan_missed.asked ? 'plan.missedAsked' : 'plan.missed', { at: planTime(Date.parse(j.plan_missed.at)) }) + ' ', el('span', { class: 'server-text' }, C.managerText(j.plan_missed.why)), STOP() + t('plan.missedDo')),
         AC.canAct() ? button(t('plan.seen'), { variant: 'quiet', size: 'sm', key: 'plan-seen-' + j.id, onClick: function () { return perform(it, { id: 'plan-seen' }); } }) : null) : null,
-      olderImageNote(it),
+      olderImageNote(it, s.iso),
       testNote(it),
       noToolsNote(it),
       goBackFold(it),
@@ -2582,8 +3041,11 @@
       ['copies', t('tab.copies'), copiesSection(it), (j.passes || []).length],
       ['machines', t('tab.machines'), [spec, preflightSection(it)]]
     ], stopped || busy ? 'activity' : 'copies');
-    var main = el('div', { class: 'detail-main' }, next, j.state === 'done' ? cleanupSection(it) : null, tabs);
-    var aside = el('aside', { class: 'detail-aside', 'aria-label': t('detail.actions') }, actionsCard(it), settingsCard(it));
+    // On one column the actions come directly after what they are the answer
+    // to, not after the whole record.
+    var acts = actionsCard(it), narrow = oneColumn();
+    var main = el('div', { class: 'detail-main' }, next, narrow ? acts : null, j.state === 'done' ? cleanupSection(it) : null, tabs);
+    var aside = el('aside', { class: 'detail-aside', 'aria-label': t(narrow ? 'detail.settings' : 'detail.actions') }, narrow ? null : acts, settingsCard(it));
     page.appendChild(el('div', { class: 'detail-grid' }, main, aside));
     return page;
   }
@@ -2707,10 +3169,10 @@
       rows.push([t('travel.compression'), t('travel.compressed', { raw: C.size(p.sent_bytes), wire: C.size(p.wire_bytes), x: (p.sent_bytes / p.wire_bytes).toFixed(1) }) +
         (p.effort > 1 ? ' · ' + t('travel.harder') : '')]);
     }
-    var total = (p.read_ms || 0) + (p.wait_ms || 0) + (p.pack_ms || 0) + (p.send_ms || 0), lim = '';
+    var read = (p.read_ms || 0) + (p.turn_ms || 0), total = read + (p.wait_ms || 0) + (p.pack_ms || 0) + (p.send_ms || 0), lim = '';
     if (total >= 5000) {
       var best = 0;
-      [['read', p.read_ms], ['wait', p.wait_ms], ['pack', p.pack_ms], ['send', p.send_ms]].forEach(function (x) { if ((x[1] || 0) > best) { best = x[1]; lim = x[0]; } });
+      [['read', read], ['wait', p.wait_ms], ['pack', p.pack_ms], ['send', p.send_ms]].forEach(function (x) { if ((x[1] || 0) > best) { best = x[1]; lim = x[0]; } });
       if (best * 100 < total * 40) lim = '';
       rows.push([t('travel.limit'), lim ? t('travel.limit.' + lim + (lim === 'read' && via ? 'Via' : ''), { pct: Math.round(best * 100 / total) }) : t('travel.limit.none')]);
     }
@@ -2724,7 +3186,7 @@
     var j = it.job;
     if (!j || (j.state !== 'syncing' && j.state !== 'cutover')) return null;
     if (j.stopping) return el('p', { class: 'stop-note small', 'data-stop': 'stopping', role: 'status' }, t('stop.stopping'));
-    if (j.adapting) {
+    if (j.adapting && !(j.heard && j.heard.freeing)) { // then that line says it
       // How long it takes is said only as measured here, never promised.
       var ai = (A.S && A.S.adapt_in) || {};
       return el('p', { class: 'stop-note small', 'data-stop': 'cannot' }, t('stop.cannot'),
@@ -2740,18 +3202,19 @@
   // again by itself: news, not an error.
   function calmLine(j, s) {
     var k = j && C.calmKind ? C.calmKind(j.detail) : '';
-    if (!k || roomWait(j) || (s && s.server === j.detail)) return null;
-    return el('p', { class: 'plan-note calm-note', 'data-calm': k }, icon(k === 'retry' ? 'refresh' : 'clock'), el('span', { class: 'server-text' }, j.detail));
+    if (!k || roomWait(j) || retryPending(j) || /^paused by the manager: /.test(j.detail) || s && s.server === C.managerText(j.detail)) return null; // the story says it
+    return el('p', { class: 'plan-note calm-note', 'data-calm': k }, icon(k === 'retry' ? 'refresh' : 'clock'), el('span', { class: 'server-text' }, C.managerText(j.detail)));
   }
   function actionsCard(it) {
     if (!AC.canAct()) return el('div', { class: 'card card-actions-panel', 'data-look-only': '1' }, el('h2', { class: 'card-title' }, t('detail.actions')), el('p', { class: 'muted small' }, t('acct.lookOnly')));
     // After the migration, Remove agent lives in the Clean up block.
     // Stop this copy sits under the progress bar (progressBlock).
-    var j = it.job, acts = it.actions.filter(function (a) { return a.id !== 'bind' && a.id !== 'stop' && !(a.id === 'remove-agent' && it.job.state === 'done'); });
+    // A cutover that waits for a person is given up from here.
+    var j = it.job, acts = it.actions.filter(function (a) { return a.id !== 'bind' && (a.id !== 'stop' || a.waits || j.state === 'failed' || it.status === 'handover-failed') && !(a.id === 'remove-agent' && it.job.state === 'done'); });
     var primary = acts.filter(function (a) { return a.primary; })[0];
     // In sight: the one thing to do and what belongs to it. Rarely needed
     // ones wait behind "More"; what takes something away sits at the foot.
-    var RARE = { interval: 1 }, FOOT = { 'remove-agent': 1 };
+    var RARE = { interval: 1 }, FOOT = { 'remove-agent': 1, stop: 1 };
     var others = acts.filter(function (a) { return !a.primary && a.id !== 'delete' && !RARE[a.id] && !FOOT[a.id]; });
     var rare = acts.filter(function (a) { return !a.primary && RARE[a.id]; });
     var foot = acts.filter(function (a) { return !a.primary && FOOT[a.id]; });
@@ -2762,7 +3225,7 @@
     // The button comes first, what it does below it: on a failed machine
     // the list used to push the button off the screen.
     var lastPass = C.lastPass(j);
-    var silentNow = it.status === 'src-offline' || it.status === 'rcv-offline';
+    var silentNow = silent(it);
     var cutList = null;
     if (cut || cutSecondary) {
       // The story above already says the state: the card is "Actions".
@@ -2782,7 +3245,7 @@
     var cutBtn = function (a, variant) {
       if (!silentNow) return actionButton(it, a, variant, { keyPrefix: 'd-' });
       return el('div', { 'data-cut-not-now': it.status }, button(t(a.label), { variant: 'secondary', disabled: true, key: 'd-' + it.id + ':cutover-off' }),
-        el('p', { class: 'muted small action-note' }, t(it.status === 'src-offline' ? 'cut.notNow.src' : 'cut.notNow.rcv')));
+        el('p', { class: 'muted small action-note' }, t((it.quiet || it.status) === 'src-offline' ? 'cut.notNow.src' : 'cut.notNow.rcv')));
     };
     if (primary) col.appendChild(primary.id === 'cutover' ? cutBtn(primary, 'primary') : actionButton(it, primary, 'primary', { keyPrefix: 'd-' }));
     if (cutSecondary && cutSecondary !== primary) col.appendChild(cutBtn(cutSecondary, 'secondary'));
@@ -2860,7 +3323,9 @@
       isNutanix(it.src) ? [t('setup.nutanixPD'), el('span', { 'data-nutanix-pd': nxpdMode(j) }, t('nxpd.mode.' + nxpdMode(j)))] : null,
       srcTPM(it.src) === 'yes' || tpmMode(j) !== 'source' ? [t('setup.tpm'), el('span', { 'data-tpm': tpmMode(j) }, tpmLabel(tpmMode(j), it.src))] : null,
       [t('setup.disks'), el('span', { 'data-disks-left': (j.disks_left || []).length }, (j.disks || []).length ? j.disks.join(', ') : t('setup.disksAll'),
-        (j.disks || []).length && (j.disks_left || []).length ? ' · ' + t('setup.disksLeft', { list: j.disks_left.map(function (d) { return d.name + ' (' + C.size(d.size) + ')'; }).join(', ') }) : '')],
+        (j.disks || []).length && (j.disks_left || []).length ? ' · ' + t('setup.disksLeft', { list: j.disks_left.map(function (d) { return d.name + ' (' + C.size(d.size) + ')'; }).join(', ') }) : '',
+        srcStays(it).length ? ' · ' + t('setup.disksLeft', { list: stayList(srcStays(it)) }) : '')],
+      (j.cards_left || []).length ? [t('setup.cards'), el('span', { 'data-cards-left': j.cards_left.length }, t('setup.cardsLeft', { list: j.cards_left.map(function (k) { return k.slice(k.indexOf(' ') + 1); }).join(', ') }))] : null,
       j.plain_disks ? [t('setup.raid'), el('ul', { class: 'dl-list', 'data-job-plain': '1' }, (j.plain_changes || []).map(function (c) { return el('li', null, t('setup.plainLine', { set: c.set, from: (c.from || []).join(', '), size: C.size(c.size) })); }))]
         : j.raid_as_is ? [t('setup.raid'), el('span', { 'data-job-plain': '0' }, t('detail.raidAsIs'))] : null,
       (j.params || {}).adapt === 'off' ? [t('setup.asIs'), el('span', { 'data-job-asis': '1' }, t('common.yes'))] : null,
@@ -3049,7 +3514,7 @@
     if (r.id === 'agent') {
       if (res && (res.program === 'after-exit' || res.program === 'at-restart')) extra.push(el('p', { class: 'small' }, t('clean.program.' + res.program, vars)));
       if (r.state === 'partial') extra.push(pathList(res && res.left));
-      if (r.state === 'refused' && (r.removal.detail || (res && res.detail))) extra.push(el('p', { class: 'small server-text' }, r.removal.detail || res.detail));
+      if (r.state === 'refused' && (r.removal.detail || (res && res.detail))) extra.push(el('p', { class: 'small server-text' }, C.managerText(r.removal.detail || res.detail)));
       if (res && res.shutdown === 'requested') extra.push(el('p', { class: 'small muted' }, t(res.then === 'disconnect' ? 'clean.netoff' : 'clean.shutdown')));
       if (r.command) extra.push(U.copyBox(r.command, { label: t('clean.command', vars) }));
       if (r.can) extra.push(el('div', { class: 'row' }, button(t('act.removeAgent'), { variant: 'secondary', size: 'sm', key: 'clean-remove-' + it.id, onClick: function () { return perform(it, { id: 'remove-agent' }); } })));
@@ -3057,6 +3522,12 @@
     if (r.id === 'guest' && g) {
       if (r.state === 'removed') extra.push(pathList(g.removed));
       if (r.state === 'partial') extra.push(pathList((g.refused || []).concat(g.skipped || [])));
+    }
+    if (r.left) {
+      vars = { src: src, name: r.left.names, at: planTime(r.left.next) };
+      extra.push(el('p', { class: 'small server-text' }, C.managerText(r.left.why)), el('div', { class: 'row' },
+        button(t('act.tidySource'), { variant: 'secondary', size: 'sm', key: 'clean-tidy-' + it.id, onClick: function () { return perform(it, { id: 'tidy-source' }); } }),
+        it.src && it.src.online ? null : button(t('act.tidyGone'), { variant: 'quiet', size: 'sm', key: 'clean-tidy-gone-' + it.id, onClick: function () { return perform(it, { id: 'tidy-gone' }); } })));
     }
     if (r.id === 'via') extra.push(el('div', { class: 'row' }, U.linkButton(t('clean.via.link'), r.state === 'host' ? '#/add/hyperv' : '#/add/vmware', { variant: 'secondary', size: 'sm' })));
     return el('li', { class: 'cleanup-row', 'data-cleanup': r.id, 'data-state': r.state },
@@ -3084,16 +3555,19 @@
     var sc = r && r.short_cutover;
     if (!sc) return null;
     if (sc.missed > 0) return null; // said loudly above (record_wrong)
-    var text = sc.short ? t(sc.record === 'checked' ? 'sc.shortChecked' : 'sc.short', { how: sc.how || '' }) : t('sc.long');
+    var text = sc.short ? t(sc.record === 'checked' ? 'sc.shortChecked' : 'sc.short') : t('sc.long');
     return el('p', { class: 'section-intro', 'data-short-cutover': sc.short ? (sc.record || 'yes') : 'no' },
-      el('span', null, text, !sc.short && sc.why ? [' ', el('span', { class: 'server-text muted' }, plainText(sc.why))] : null));
+      el('span', null, text, !sc.short && sc.why ? [' ', el('span', { class: 'server-text muted' }, C.managerText(sc.why))] : null));
   }
-  // compareAtLine: a planned cutover whose record is checked compares the
-  // whole disk first; when that starts.
+  // compareAtLine: what is copied ahead of a planned cutover, and when that
+  // starts: the whole disk is compared (its record is checked), or what was
+  // written since the last copy is brought over.
   function compareAtLine(j) {
-    var fc = j && j.cutover_forecast;
-    if (!fc || !fc.compare_at || !C.planned(j)) return null;
-    return el('p', { class: 'plan-note', 'data-compare-at': fc.compare_at }, icon('clock'), el('span', null, t('cc.compareAt', { at: planTime(fc.compare_at) })));
+    var fc = j && j.cutover_forecast, at = fc && (fc.compare_at || fc.copy_at);
+    if (!at) return null;
+    var o = { class: 'plan-note' };
+    o[fc.compare_at ? 'data-compare-at' : 'data-copy-at'] = at;
+    return el('p', o, icon('clock'), el('span', null, t(fc.compare_at ? 'cc.compareAt' : 'cc.copyAt', { at: planTime(at) })));
   }
   // recordWrongLoud: a notice only while there is something to know before
   // acting: the blocks are not repaired yet, or a cutover that was asked
@@ -3104,7 +3578,7 @@
   function recordWrongQuiet(j) {
     var w = j && j.record_wrong;
     if (!w || recordWrongLoud(j)) return null;
-    return el('p', { class: 'section-intro', 'data-record-quiet': String(w.missed) }, t('rec.wrong.quiet', { how: w.how || recKindName(w.kind), n: w.missed, when: C.when(w.at, Date.now()) }));
+    return el('p', { class: 'section-intro', 'data-record-quiet': String(w.missed) }, t('rec.wrong.quiet', { how: recKindName(w.kind) || w.how || '', n: w.missed, when: C.when(w.at, Date.now()) }));
   }
   // recordWrongCallout: the source's record missed blocks. One notice:
   // what was found and when, that the copy repaired it, and what that means
@@ -3116,7 +3590,7 @@
     fc = fc || (j && j.cutover_forecast) || {};
     var secs = fc.seconds > 0 ? fc.seconds + (fc.compare_seconds > 0 ? fc.compare_seconds : 0) : 0;
     var c = U.callout(repaired ? 'warn' : 'bad', t(repaired ? 'rec.wrong.repairedTitle' : 'rec.wrong.title'), [
-      el('p', null, repaired ? t('sc.missed', { how: w.how || recKindName(w.kind), n: w.missed }) : t('rec.wrong.notYet', { how: w.how || recKindName(w.kind), n: w.missed }),
+      el('p', null, repaired ? t('sc.missed', { how: recKindName(w.kind) || w.how || '', n: w.missed }) : t('rec.wrong.notYet', { how: recKindName(w.kind) || w.how || '', n: w.missed }),
         ' ', el('span', { class: 'muted' }, t(w.audit ? 'rec.wrong.audit' : 'rec.wrong.sample', { when: C.when(w.at, Date.now()) }))),
       el('p', { 'data-record-means': secs ? 'time' : 'long' }, secs ? t('rec.wrong.meansTime', { time: C.duration(secs) }) : t('rec.wrong.means'))],
       { icon: 'alert', cls: (small ? 'callout-sm ' : '') + 'record-wrong' });
@@ -3131,8 +3605,11 @@
     var j = it.job, f = j && j.tracking_fail;
     if (!f || !f.dead || j.state === 'done' || j.state === 'cutover') return null;
     var can = j.state === 'synced' || j.state === 'failed';
-    var c = U.callout('warn', t('trk.title'), [
-      el('p', null, t('trk.means')),
+    // doubt: it answers, and is known to leave writes out after this.
+    var kind = f.doubt && HC.hasText('trk.doubt.' + f.doubt) ? f.doubt : '';
+    var c = U.callout('warn', t(f.doubt ? 'trk.doubt.title' : 'trk.title'), [
+      kind ? el('p', { 'data-tracking-doubt': kind }, t('trk.doubt.' + kind)) : null,
+      el('p', null, t(kind === 'host' ? 'trk.meansHost' : 'trk.means')),
       can ? el('p', { class: 'small muted' }, t('trk.cost')) : null],
       { icon: 'clock', cls: (small ? 'callout-sm ' : '') + 'tracking-dead',
         actions: can ? [U.button(t('trk.do'), { variant: 'secondary', size: 'sm', key: 'trk-' + (small ? 'cut-' : '') + j.id,
@@ -3145,20 +3622,30 @@
   // when the source was last heard, and whether its session ended (the
   // manager then ends the pass and starts it again by itself).
   // jobIso: the boot image for the new VM of this job that a person makes
-  // by hand. It carries a code for this job's new VM only, used once.
+  // by hand. It carries a code for this job's new VM only, which is taken
+  // back when it is started from it again. Not for an account that only looks.
   function jobIso(j) {
+    if (!AC.canAct()) return null;
     return el('div', { class: 'job-iso row', 'data-job-iso': j.id },
       isoLink(t('iso.downloadJob'), '/dl/site.iso?job=' + enc(j.id), 'secondary', 'hcimig-' + String(j.name || j.id).replace(/[^A-Za-z0-9._-]+/g, '-') + '.iso'),
       el('span', { class: 'small muted' }, t('iso.jobNote')));
+  }
+  // refusedVM: a machine that was started from this image is not taken as
+  // the new VM. The manager says why and what to do.
+  function refusedVM(j, s) {
+    var r = j && j.new_vm_refused;
+    if (!r || String(s.server || '').indexOf(C.managerText(r.text)) >= 0) return null;
+    return el('p', { class: 'plan-note tone-warn', 'data-refused-vm': '1' }, icon('alert'), el('span', { class: 'server-text' }, C.managerText(r.text)));
   }
   function heardLine(j) {
     var h = j && j.heard;
     if (!h || (j.state !== 'syncing' && j.state !== 'cutover')) return null;
     var when = h.source_at && !C.isZeroTime(h.source_at) ? C.ago(h.source_at, Date.now()) : '';
+    if (h.freeing) return el('p', { class: 'plan-note', 'data-heard': 'freeing' }, icon('clock'), el('span', null, t('heard.freeing')));
     var txt = h.session_over ? t('heard.over') : when ? t('heard.still', { ago: when }) : t('heard.stillNever');
     return el('p', { class: 'plan-note' + (h.session_over ? ' tone-bad' : ' tone-warn'), 'data-heard': h.session_over ? 'over' : 'still' }, icon(h.session_over ? 'alert' : 'clock'), el('span', null, txt,
       h.session_over && when ? ' ' + t('heard.lastAt', { ago: when }) : '',
-      h.session_over && h.session_error ? [' ', el('span', { class: 'server-text' }, plainText(h.session_error))] : null));
+      h.session_over && h.session_error ? [' ', el('span', { class: 'server-text' }, C.managerText(h.session_error))] : null));
   }
   // unreadableJob: a copy met parts of the source it could not read
   // (round 10). A final pass refuses the cutover there unless someone chose
@@ -3166,7 +3653,7 @@
   // box sent with the cutover; on the machine page it is a button.
   function unreadableJob(j, small, holder) {
     var u = j.unreadable, size = C.size(u.bytes || 0);
-    var choice = null;
+    var choice = null, at;
     if (holder) {
       holder.zeros = !!u.accepted;
       var box = el('input', { type: 'checkbox', class: 'check-input', 'data-unreadable-zeros': '1' });
@@ -3175,7 +3662,7 @@
       choice = el('label', { class: 'check' }, box, el('span', null, t('unr.zeros')));
     }
     var c = U.callout(u.accepted ? 'warn' : 'bad', t('unr.title', { size: size }), [
-      u.detail ? el('p', { class: 'small server-text' }, plainText(u.detail)) : null,
+      u.detail ? el('p', { class: 'small server-text' }, (at = /could not be read \((.+?)\): /.exec(u.detail)) ? t('unr.where', { where: at[1] }) : C.managerText(u.detail)) : null,
       el('p', { class: 'small' }, t(u.accepted ? 'unr.accepted' : 'unr.refused', { when: u.accepted_at ? C.when(u.accepted_at, Date.now()) : '' })),
       choice], { icon: 'alert', cls: (small ? 'callout-sm ' : '') + 'unreadable-job',
       actions: holder ? null : [U.button(t(u.accepted ? 'unr.undo' : 'unr.zeros'), {
@@ -3199,9 +3686,15 @@
         : t('verify.same', { when: C.when(p.start, Date.now()), compared: C.size(p.compared) });
     return el('p', { class: 'plan-note' + (p.ok ? '' : ' tone-warn'), 'data-verify': p.ok ? (p.changed ? 'repaired' : 'same') : 'failed' }, icon(p.ok ? 'check' : 'alert'), el('span', null, res));
   }
+  // What a copy left on the source: with the copies until the machine is
+  // migrated, then with what is to be cleaned up.
+  function sourceLeftLine(j) {
+    var l = j.source_left;
+    return l && j.state !== 'done' ? el('p', { class: 'section-intro', 'data-source-left': '1' }, t('copies.left', { name: l.names, at: planTime(l.next) }), l.why ? el('span', { class: 'server-text' }, ' ' + C.managerText(l.why)) : null) : null;
+  }
   function copiesSection(it) {
     var ps = (it.job.passes || []).slice().reverse();
-    var sl = [recordWrongQuiet(it.job), it.job.record_wrong ? null : shortLine(rowOf(it.id))];
+    var sl = [recordWrongQuiet(it.job), it.job.record_wrong ? null : shortLine(rowOf(it.id)), sourceLeftLine(it.job)];
     // Before the first copy there is nothing to say about the next one.
     if (!ps.length) return U.section(t('copies.title'), [el('p', { class: 'quiet-line' }, t('copies.none')), sl[0]]);
     var chartPasses = ps.slice(0, 16).reverse();
@@ -3213,11 +3706,11 @@
     }));
     var firstOk = (it.job.passes || []).filter(function (p) { return p.ok && !p.final; })[0];
     var rows = ps.map(function (p) {
-      var res = p.ok ? t('copies.ok') : p.paused ? t('copies.paused') : p.stopped ? t('copies.stopped') : p.error ? p.error : t('copies.running');
+      var res = p.ok ? t('copies.ok') : p.paused ? t('copies.paused') : p.stopped ? t('copies.stopped') : p.error ? C.managerText(p.error) : t('copies.running');
       return el('tr', { class: !p.ok && p.error && !p.stopped ? 'is-bad' : '' },
         el('td', { class: 'nowrap' }, C.when(p.start, Date.now())),
         el('td', null, p.rehash ? el('span', { 'data-pass-verify': '1' }, (p.final ? t('copies.final') : t('copies.verify'))) : p.final ? t('copies.final') : p === firstOk || (!firstOk && !p.ok && p === (it.job.passes || [])[0]) ? t('copies.first') : t('copies.copy')),
-        el('td', { class: p.ok ? 'ok-text' : p.stopped ? 'muted' : p.error ? 'bad-text server-text' : '' }, res, p.unchanged ? el('div', { class: 'small muted' }, t('copies.unchanged')) : p.not_read ? el('div', { class: 'small muted' }, t(p.checked ? 'copies.writtenChecked' : 'copies.writtenOnly', { written: C.size(p.written || 0), checked: C.size(p.checked || 0), skipped: C.size(p.not_read) })) : null, p.not_read && p.whole_disks ? el('div', { class: 'small muted' }, t('copies.wholeDisks', { n: p.whole_disks, size: C.size(p.whole || 0) })) : null, p.read_errors ? el('div', { class: 'small bad-text' }, t('copies.readErrors', { n: p.read_errors })) : null,
+        el('td', { class: p.ok ? 'ok-text' : p.stopped ? 'muted' : p.error ? 'bad-text server-text' : '' }, res, p.unchanged ? el('div', { class: 'small muted' }, t('copies.unchanged')) : p.not_read ? el('div', { class: 'small muted' }, t(p.checked ? 'copies.writtenChecked' : 'copies.writtenOnly', { written: C.size(p.written_read || p.written || 0), checked: C.size(p.checked || 0), skipped: C.size(p.not_read) })) : null, p.not_read && p.whole_disks ? el('div', { class: 'small muted' }, t('copies.wholeDisks', { n: p.whole_disks, size: C.size(p.whole || 0) })) : null, p.read_errors ? el('div', { class: 'small bad-text' }, t('copies.readErrors', { n: p.read_errors })) : null,
           p.written_during > 0 ? el('div', { class: 'small muted', 'data-written-during': String(p.written_during) }, t('copies.writtenDuring', { size: C.size(p.written_during) })) : null,
           p.unused > 0 ? el('div', { class: 'small muted', 'data-unused': String(p.unused) }, t('copies.unused', { unused: C.size(p.unused), read: C.size(p.unused_read || 0) })) : null,
           p.fs_free > 0 ? el('div', { class: 'small muted', 'data-fs-free': String(p.fs_free) }, t('copies.fsFree', { size: C.size(p.fs_free) })) : null),
@@ -3264,7 +3757,7 @@
       var net = o.state === 'removed' && o.net_changed, why = o.state !== 'removed' && o.state !== 'scheduled' && o.state !== 'removing' || net ? o.why : '';
       return el('li', { 'data-old-tool': o.state }, o.name + (o.version ? ' ' + o.version : '') + ' ', U.badge(net ? 'warn' : k[0], t(net ? 'oldtools.removedNet' : k[1])),
         o.state === 'removed' && o.restart ? el('span', { class: 'muted small' }, ' ' + t('oldtools.restart')) : null,
-        why ? el('span', { class: 'muted small', 'data-old-tool-why': '1' }, ' ' + why) : null);
+        why ? el('span', { class: 'muted small', 'data-old-tool-why': '1' }, ' ' + C.managerText(why)) : null);
     }))];
   }
   // placedOn: this machine's network and datastore. What its new VM was
@@ -3332,12 +3825,27 @@
   // at once from its host was tried and did not stay). queueRule says in
   // one sentence how many copies its host takes and who decided.
   function lastPaused(j) { var ps = (j && j.passes) || []; return !!(ps.length && ps[ps.length - 1].paused); }
+  // waitsFor: what a copy waits its turn at (queue_for, the manager's words
+  // for a gate), in the page's language, and behind which machine there.
+  var GATES = [['host', /^host (.*)$/], ['cluster', /^cluster (.*)$/], ['store', /^datastore (.*)$/], ['site', /^the site of (.*)$/], ['all', /^this manager/], ['create', /^the creation of new VMs on (.*)$/], ['cut', /^the cutover of (.*)$/]];
+  function waitsFor(j, it) {
+    var s = j.queue_for || 'host ' + (((it && it.src && it.src.machine) || {}).host || ''), hit = null;
+    GATES.some(function (g) { var m = g[1].exec(s); if (m) hit = { kind: g[0], what: t('qw.' + g[0], { name: m[1] || '' }).trim() }; return !!m; });
+    if (!hit) hit = { kind: '', what: s };
+    hit.of = hit.kind === 'create' || hit.kind === 'cut' ? '' : j.queued_behind || '';
+    return hit;
+  }
+  function inLineNote(j, it) { var q = waitsFor(j, it); return t(q.of ? 'story.queuedNote' : 'story.queuedNoteFor', { name: q.of, what: q.what }); }
   function queueRule(it) {
     var o = (A.S && A.S.options) || {};
-    if (o.copies_per_host) return t('story.queued.fixed', { n: o.copies_per_host });
-    var host = it.src && it.src.machine && it.src.machine.host;
-    var h = ((A.S && A.S.host_pace) || []).filter(function (x) { return x.host === host; })[0];
-    return t('story.queued.auto', { n: h ? h.at_once : 1 });
+    return o.copies_per_host ? t('story.queued.fixed', { n: o.copies_per_host }) : t('story.queued.auto', { n: hostTakes(it) });
+  }
+  // hostTakes: how many copies at once the machine's host takes now, or its
+  // cluster where the hosts share one storage.
+  function hostTakes(it) {
+    var m = (it.src && it.src.machine) || {}, host = m.host || m.storage_cluster, nodes = m.host ? 1 : m.storage_nodes || 1;
+    var o = (A.S && A.S.options) || {}, h = ((A.S && A.S.host_pace) || []).filter(function (x) { return x.host === host; })[0];
+    return h ? h.at_once : (o.copies_per_host || 1) * nodes;
   }
   // A new VM runs the boot image it was started from. After the manager was
   // updated it still runs the older build, and the last step of a cutover
@@ -3379,10 +3887,11 @@
       onClick: function () { return perform(it, { id: 'test-end' }); } }) : null;
     return el('div', { class: 'older-image' + (bad ? ' tone-warn' : ''), 'data-test-vm': x.state },
       el('p', { class: 'small' }, el('strong', null, t('test.line', { vm: vm })), ' ', t('test.state.' + x.state), asOf ? ' ' + asOf : '',
-        x.detail && (bad || x.state === 'booting') ? el('span', { class: 'server-text' }, ' ' + x.detail) : null),
+        x.detail && (bad || x.state === 'booting') ? el('span', { class: 'server-text' }, ' ' + C.managerText(x.detail)) : null),
       end ? el('div', { class: 'row' }, end) : null);
   }
-  function olderImageNote(it) {
+  // hasIso: the page offers the hand-made VM's boot image already.
+  function olderImageNote(it, hasIso) {
     var j = it.job, v = olderImage(it);
     if (!v || !j || j.state === 'done') return null;
     var copied = (j.passes || []).length > 0;
@@ -3397,7 +3906,7 @@
     } }) : null;
     return el('div', { class: 'older-image', 'data-older-image': v },
       el('p', { class: 'small' }, t('older.note', { vm: v, mgr: buildOf() }), ' ', t(it.manual ? 'older.manual' : can ? (copied ? 'older.costCopy' : 'older.costNone') : 'older.later')),
-      act ? el('div', { class: 'row' }, act) : null);
+      act ? el('div', { class: 'row' }, act) : it.manual && !hasIso ? jobIso(j) : null);
   }
   // powerCell: whether the new VM of a finished migration runs, asked on
   // the platform when the page is opened (and again on request), with a
@@ -3432,12 +3941,19 @@
     if (n.service == null || n.kind === 'collector' || n.kind === 'hyperv') return null;
     return el('span', { class: 'muted small', 'data-agent-service': n.service ? '1' : '0' }, ' · ' + t(n.service ? 'agent.service' : 'agent.terminal'));
   }
-  function agentUpdating(n) {
+  function agentUpdating(n, it) {
     var u = n.updating;
     if (!u || !u.to) return null;
+    if (u.put_off && n.kind === 'agent') return agentWaits(u, it);
     return el('span', { class: 'small agent-updating' + (u.error ? ' warn-text' : ' muted'), 'data-agent-updating': u.error ? 'error' : 'running' },
       t(u.error ? 'agent.updateFailed' : 'agent.updating', { from: u.from || '?', to: u.to, n: u.tries || 1, when: C.when(u.at, Date.now()) }),
-      u.error ? [' ', el('span', { class: 'server-text' }, plainText(u.error))] : null);
+      u.error ? [' ', el('span', { class: 'server-text' }, C.plainText(u.error))] : null);
+  }
+  // agentWaits: its update would end the record of writes the copies go by
+  // (agentupdate.go), so it is made later, or when a person orders it.
+  function agentWaits(u, it) {
+    return el('span', { class: 'small muted agent-updating', 'data-agent-updating': 'waits' }, t('agent.updateWaits', { to: u.to }), ' ',
+      it && it.job ? button(t('agent.now.do'), { variant: 'quiet', size: 'sm', key: 'agent-now-' + it.job.id, disabled: isOffline(), onClick: function () { return perform(it, { id: 'update-agent' }); } }) : null);
   }
   // agentOlder: an agent older than the manager (pass.agent-older). Copies
   // run on it; a quiet line says whether it catches up by itself.
@@ -3458,11 +3974,11 @@
       [t('vm.size'), t('vm.sizeValue', { cpus: m.cpus || '?', mem: C.size((m.memory_mb || 0) * 1048576), fw: String(m.firmware || '').toUpperCase() })],
       [t('vm.disks'), el('ul', { class: 'dl-list' }, (m.disks || []).map(function (d) { return el('li', null, d.name + ' · ' + C.size(d.size) + (d.boot ? ' · ' + t('src.boot') : '')); }))],
       [t('vm.nics'), el('ul', { class: 'dl-list' }, (m.nics || []).map(function (x) { return el('li', null, [x.name, x.mac, (x.addrs || []).join(', ')].filter(Boolean).join(' · ')); }))],
-      [t('src.status'), el('span', null, U.badge(n.online ? 'ok' : 'bad', n.online ? t('common.online') : t('common.offline')), ' ', t('src.seen', { ago: C.ago(n.last_seen, Date.now()) }))],
+      [t('src.status'), sourceStatus(n)],
       n.via ? [t('src.via'), el('span', { 'data-via': n.via }, viaIsHyperv(n.via) ? t('src.viaHyperv', { name: n.via }) : t('src.viaText', { name: n.via, where: collWhere((n.machine || {}).platform || n.platform) }), ' ', U.badge(collectorOnline(n.via) ? 'ok' : 'bad', collectorOnline(n.via) ? t('common.online') : t('common.offline')))] : null,
       [t('src.address'), n.remote || '—'],
       clockRow(n),
-      [t('src.version'), el('span', null, n.version || '—', agentRunsAs(n), agentUpdating(n) || agentOlder(n))]
+      [t('src.version'), el('span', null, n.version || '—', agentRunsAs(n), agentUpdating(n, it) || agentOlder(n))]
     ].filter(Boolean)));
   }
   function preflightSection(it) {
@@ -3474,7 +3990,7 @@
     if (!lines.length) return null;
     var clean = lines.length === 1 && /no problems found/i.test(lines[0]);
     return U.section(t('pre.title'), [el('p', { class: 'section-intro' }, t('pre.intro')),
-      clean ? el('p', { class: 'quiet-line' }, icon('check'), lines[0]) : el('ul', { class: 'notes' }, lines.map(function (l) { return el('li', { class: 'server-text' }, l); }))]);
+      clean ? el('p', { class: 'quiet-line' }, icon('check'), C.managerText(lines[0])) : el('ul', { class: 'notes' }, lines.map(function (l) { return el('li', { class: 'server-text' }, C.managerText(l)); }))]);
   }
   // ------------------------------------------------- step timeline (trail)
   // The trail is fetched when the page is shown, when the job changes (state,
@@ -3609,6 +4125,13 @@
       f._disksOf = plan && f.plain ? 'plain' : 'as-is'; f.disks = {};
       formDisks.forEach(function (d) { f.disks[d.name] = true; });
     }
+    // The cards the new VM gets one for: those the source works with
+    // (left_out says why a card is not one of them), unless changed here.
+    var nics = m.nics || [], cardKey = function (x) { return String(x.mac || '').toLowerCase() + ' ' + x.name; };
+    if (!f.cards || f._cardsOf !== nics.map(cardKey).join()) {
+      f._cardsOf = nics.map(cardKey).join(); f.cards = {};
+      nics.forEach(function (x) { f.cards[cardKey(x)] = !x.left_out; });
+    }
     var dests2 = myDests();
     var destOpts = dests2.map(function (d) { return [d.name, d.driver === 'manual' ? t('dest.manualOption') : t('dest.hciOption', { name: d.name })]; });
     var chosen = dests2.filter(function (d) { return d.name === f.destination; })[0];
@@ -3619,7 +4142,9 @@
       el('h2', { class: 'card-title' }, t('setup.source')),
       U.dl([[t('src.os'), m.os], [t('vm.size'), t('vm.sizeValue', { cpus: m.cpus || '?', mem: C.size((m.memory_mb || 0) * 1048576), fw: String(m.firmware || '').toUpperCase() })],
         [t('vm.disks'), el('ul', { class: 'dl-list' }, (m.disks || []).map(function (d) { return el('li', null, d.name + ' · ' + C.size(d.size) + (d.boot ? ' · ' + t('src.boot') : '')); }))],
-        [t('src.status'), el('span', null, U.badge(n.online ? 'ok' : 'bad', n.online ? t('common.online') : t('common.offline')), ' ', t('src.seen', { ago: C.ago(n.last_seen, Date.now()) }))]]));
+        [t('src.status'), sourceStatus(n)]]),
+      (m.stay_behind || []).length ? el('div', { 'data-stay-behind': m.stay_behind.length }, U.callout('warn', t('stay.title', { list: stayList(m.stay_behind) }),
+        el('p', { class: 'small' }, t('stay.unsafe'), ' ', t('stay.later')), { cls: 'callout-sm', icon: 'alert' })) : null);
     if (!f.tgt) f.tgt = SC.newTarget(f.destination);
     // In a wave and no choice made here for the source: the wave's choice
     // is shown and nothing is sent, so that the machine has it from the wave.
@@ -3680,6 +4205,10 @@
         el('p', { class: 'field-hint' }, t('setup.disksHint')),
         formDisks.map(function (d) { return U.checkbox(f.disks, d.name, d.name + ' · ' + C.size(d.size) + (d.boot ? ' · ' + t('src.boot') : '') + (d.plain ? ' · ' + t('setup.plainDisk') : '') + (f.plain && (d.blank || []).length ? ' · ' + t('setup.plainBlankTag') : ''), null); }),
         f.errors.disks ? el('p', { class: 'field-error', role: 'alert' }, icon('alert'), f.errors.disks) : null),
+      nics.length > 1 ? el('fieldset', { class: 'fs fs-inner', 'data-setup-cards': String(nics.length) }, el('legend', { class: 'field-label' }, t('setup.cards')),
+        el('p', { class: 'field-hint' }, t('setup.cardsHint')),
+        nics.map(function (x) { return U.checkbox(f.cards, cardKey(x), [x.name, x.mac].concat(x.addrs || []).filter(Boolean).join(' · '), x.left_out || null); }),
+        f.errors.cards ? el('p', { class: 'field-error', role: 'alert' }, icon('alert'), f.errors.cards) : null) : null,
       U.field(t('setup.limit'), U.input(f, 'limit_mbps', { inputmode: 'numeric', placeholder: t('setup.limitNone'), key: 'setup-limit' }), { hint: t('setup.limitHint'), error: f.errors.limit, optional: true }),
       el('fieldset', { class: 'fs fs-inner' }, el('legend', { class: 'field-label' }, t('setup.path')),
         U.radios(f, 'path', [['auto', t('path.auto'), t('path.autoHint')], ['direct', t('path.direct'), t('path.directHint')], ['relay', t('path.relay'), t('path.relayHint')]], { label: t('setup.path') })));
@@ -3692,13 +4221,16 @@
       var lim = String(f.limit_mbps || '').trim();
       if (lim && !/^\d+$/.test(lim)) f.errors.limit = t('setup.limitError');
       if (!chosenDisks.length) f.errors.disks = t('setup.disksError');
-      if (f.errors.limit || f.errors.disks) { f.advanced = true; render(); return Promise.resolve(); }
+      var cards = nics.map(cardKey).filter(function (k) { return f.cards[k]; });
+      if (nics.length > 1 && !cards.length) f.errors.cards = t('setup.cardsError');
+      if (f.errors.limit || f.errors.disks || f.errors.cards) { f.advanced = true; render(); return Promise.resolve(); }
       var all = chosenDisks.length === formDisks.length;
       var body = {
         source_node: n.id, name: String(f.name || '').trim() || f.auto_name || defaultVMName(n.name), destination: f.destination, interval_min: +f.interval_min || 0,
         freeze: !!f.freeze && canFreeze(m), source_after: f._afterFromWave ? '' : f.source_after || 'keep', shutdown_source: !f._afterFromWave && f.source_after === 'shutdown', start_destination: !!f.start_destination, keep_mac: !!f.keep_mac, keep_agent: !f.remove_agent,
         path: f.path || 'auto', limit_mbps: lim ? +lim : 0, disks: all ? [] : chosenDisks
       };
+      if (nics.some(function (x) { return !!f.cards[cardKey(x)] !== !x.left_out; })) body.cards = cards;
       if (plan && !f.plain) body.raid_as_is = true;
       if (f.virtio === false && !(chosen && chosen.driver === 'manual')) body.params = { virtio: 'off' };
       if (asIs) { body.params = body.params || {}; body.params.adapt = 'off'; if (plan) body.raid_as_is = true; }
@@ -3887,8 +4419,30 @@
       el('div', { class: 'add-step-body' }, el('p', { class: 'add-step-title' }, title), body || null));
   }
   // The page reads the manager's list every few seconds: a new machine
-  // shows up on its own, said by this quiet line.
-  function addWatching() { return el('p', { class: 'add-watch' }, el('span', { class: 'add-watch-dot', 'aria-hidden': 'true' }), t('add.watching')); }
+  // shows up on its own, said by this quiet line. kind: a command is on
+  // show, and the line also says what the manager has seen of it.
+  function addWatching(kind) { return el('p', { class: 'add-watch' }, el('span', { class: 'add-watch-dot', 'aria-hidden': 'true' }), kind ? watchLine(kind, 'add.watching') : t('add.watching')); }
+  function watchLine(kind, key) {
+    var sys = systemOf(kind);
+    if (!A.watch || A.watch.kind !== kind || A.watch.sys !== sys) A.watch = { kind: kind, sys: sys, since: Date.now() };
+    A.watch.key = key;
+    return el('span', { class: 'grow', role: 'status', 'data-watch': kind }, watchText());
+  }
+  // watchText: who fetched the program and has not signed in yet; or, when
+  // nothing asked for it within a minute, what to open: a closed port looks
+  // like a wrong command on the machine and like nothing at all here.
+  function watchText() {
+    var W = A.watch, got = ((A.free || {}).agent || {}).fetched, wait = (got || []).filter(function (x) { return x.waits; });
+    if (wait.length) return tn('add.fetched', wait.length, { n: wait.length, ip: wait[0].ip, time: C.clock(wait[0].at) });
+    var far = (A.forms.remote || {})[W.kind], u = /^https?:\/\/(\[[^\]]+\]|[^:\/#]+)(?::(\d+))?/.exec((far ? wanReady() && A.S.wan.public_url : A.enroll && A.enroll.manager_url) || '');
+    if (!u || Date.now() - W.since < 60000 || (got && got.length)) return t(W.key);
+    return (got ? t('add.notFetched') + ' ' : '') + t('add.openPort', { port: u[2] || '443', manager: u[1] });
+  }
+  // The line is written anew in place: the command above it may be marked.
+  function drawWatch() {
+    var x = A.mainEl && A.mainEl.querySelector('[data-watch]'), s = x && A.watch ? watchText() : '';
+    if (s && x.textContent !== s) x.textContent = s;
+  }
   // An older manager's commands carry the enrollment secret: say so. Since
   // round 11 they carry an install code instead (codeLine says until when).
   function addSecret() { return A.enroll && A.enroll.install_code ? null : U.callout('warn', t('secret.title'), el('p', null, t('secret.text')), { icon: 'key', cls: 'callout-sm add-secret' }); }
@@ -3948,6 +4502,9 @@
   }
   function addScreen(kind, r) {
     var f = A.forms.add || (A.forms.add = { known: null });
+    // Each visit begins with the question: a card still chosen from the last
+    // machine would have its command copied to the next.
+    if (A.prevPath !== 'add:' + (kind || '')) { A.forms.sys = {}; A.watch = null; }
     if (!f.known) { f.known = {}; (A.S.nodes || []).forEach(function (n) { f.known[n.id] = 1; }); }
     // The install commands: an operator's carry a code of its own, so the
     // machines they add are in its scope.
@@ -3979,10 +4536,9 @@
       else if (!A.enroll) {
         panel.appendChild(A.enrollErr ? U.problem(t('add.enrollErr'), A.enrollErr.message, null, [button(t('act.retry'), { variant: 'secondary', onClick: function () { A.enrollErr = null; render(); } }), diagLink({ where: 'enroll' })]) : U.skeleton(1, t('load.enroll')));
       } else if (kind === 'linux' || kind === 'windows') {
-        panel.appendChild(addSteps(
-          addStep(t('add.' + kind + '.s1')),
-          addStep(t('add.runThis'), el('div', { class: 'add-cmd' }, commandBox(kind, t('add.' + kind + '.label')), remoteChoice(kind)), { main: true }),
-          addStep(t('add.s3'), [el('p', { class: 'muted' }, t('add.s3text')), addWatching()])));
+        panel.appendChild(commandSteps(kind, t('add.' + kind + '.s1'), t('add.' + kind + '.label'), function () {
+          return addStep(t('add.s3'), [el('p', { class: 'muted' }, t('add.s3text')), addWatching(kind)]);
+        }));
         if (addSecret()) panel.appendChild(addSecret());
       } else if (kind === 'iso') panel.appendChild(isoPanel());
       else panel.appendChild(U.empty('alert', t('nf.title'), t('add.choose')));
@@ -4040,54 +4596,80 @@
   // The command to paste: the local one, or (another site) the one with the
   // public address and a fresh join code, and when that code expires.
   function commandBox(kind, label) {
-    var R = A.forms.remote || {};
-    if (!R[kind]) return el('div', { class: 'stack', 'data-command': kind }, U.copyBox(A.enroll[kind] || '', { label: label }), forWhich(kind), codeLine(kind), oldSystem(kind, A.enroll));
+    var R = A.forms.remote || {}, which = kind + (systemOf(kind) === 'old' ? '_old' : '');
+    if (!R[kind]) return el('div', { class: 'stack', 'data-command': kind }, U.copyBox(A.enroll[which] || A.enroll[kind] || '', { label: label }), codeLine(kind), byHand(kind, A.enroll));
     var E = (A.wanCodeErr || {})[kind];
     if (!wanReady() || (E && E.code === 'wan_off')) return wanOffNote(kind);
     if (E) return U.problem(t('remote.codeErr'), E.message, null, [button(t('act.retry'), { variant: 'secondary', size: 'sm', onClick: function () { return fetchCode(kind); } }), diagLink({ where: 'code' })]);
     var c = (A.wanCodes || {})[kind];
     if (!c) { fetchCode(kind); return U.skeleton(1, t('load.code')); }
     if (c.loading) return U.skeleton(1, t('load.code'));
-    return el('div', { class: 'stack', 'data-remote-command': kind }, U.copyBox(c[kind] || '', { label: label }), forWhich(kind),
+    return el('div', { class: 'stack', 'data-remote-command': kind }, U.copyBox(c[which] || c[kind] || '', { label: label }),
       el('p', { class: 'small', 'data-remote-expires': kind }, t('remote.expires', { time: C.when(c.expires, Date.now()) }), ' ',
         button(t('remote.newCode'), { variant: 'quiet', size: 'sm', key: 'remote-new-' + kind, onClick: function () { return fetchCode(kind); } })),
-      oldSystem(kind, c));
+      byHand(kind, c));
   }
-  // The command shown is the short one, for current systems: which ones.
-  function forWhich(kind) { return el('p', { class: 'small muted', 'data-for-which': kind }, t('cmd.for.' + kind)); }
-  // "Older system": the long command, which works round what an old curl or
-  // PowerShell cannot do (no TLS 1.2, no pinning), and below it, for a
-  // system that cannot fetch the program that way either, two steps
-  // instead: fetch the file for the chosen system type with a browser on
-  // another computer, copy it over, run the second half of the command.
-  // This pick-list is the only place a person chooses a build.
-  function oldSystem(kind, src) {
-    var dl = ((src && src.downloads) || []).filter(function (d) { return d.os === kind; });
-    var run = src && src.run && src.run[kind];
-    var long = src && src[kind + '_old'];
-    if (!long && (!dl.length || !run)) return null;
-    var O = A.forms.old || (A.forms.old = {});
-    var st = O[kind] || (O[kind] = { open: false, pick: '' });
-    var id = 'old-' + kind;
-    var fold = function (body) {
-      return el('div', { class: 'old-system', 'data-old-system': kind },
-        el('button', { type: 'button', class: 'disclosure', 'aria-expanded': st.open ? 'true' : 'false', 'aria-controls': id, key: 'old-btn-' + kind,
-          on: { click: function () { st.open = !st.open; render(); } } }, icon('next', 'disclosure-icon'), t('old.title.' + kind)),
-        el('div', { id: id, hidden: !st.open, class: 'advanced' },
-          long ? el('div', { 'data-old-command': kind }, U.copyBox(long, { label: t('old.cmd') })) : null, body));
+  // The steps of a machine that takes a command. First the system it runs, as
+  // cards that name the systems: each takes another command, and the one shown
+  // before that question was copied to machines it is not for and stopped there
+  // with an error (the owner, 2026-12-25). Nothing is chosen for the person,
+  // and the command comes with the choice.
+  // now: the short command. old: the long one (linux_old, ...), which works
+  // round what an old curl or PowerShell cannot do (no TLS 1.2, no pinning).
+  // none: no program of hcimig runs there; the ways that are left.
+  var SYSTEMS = ['now', 'old', 'none'];
+  var SYSTEM_ICON = { linux: 'terminal', windows: 'windows', hyperv: 'server' };
+  function systemOf(kind) { return (A.forms.sys || (A.forms.sys = {}))[kind] || ''; }
+  function commandSteps(kind, open, label, last) {
+    var sys = systemOf(kind), cards = addStep(t('sys.ask.' + kind), systemCards(kind), { main: !sys });
+    if (!sys) return addSteps(cards);
+    if (sys === 'none') return addSteps(cards, addStep(t(kind === 'hyperv' ? 'sys.none.hyperv' : 'sys.none'), otherWays(kind), { main: true }));
+    return addSteps(cards, addStep(open),
+      addStep(t('add.runThis'), el('div', { class: 'add-cmd', 'data-for-system': sys }, commandBox(kind, label), remoteChoice(kind)), { main: true }), last());
+  }
+  function systemCards(kind) {
+    return el('div', { class: 'stack', 'data-systems': kind },
+      U.choiceCards(A.forms.sys, kind, SYSTEMS.map(function (s) {
+        return { value: s, title: t('sys.' + kind + '.' + s), icon: s === 'none' ? 'disc' : s === 'old' ? 'clock' : SYSTEM_ICON[kind],
+          line: t('sys.' + kind + '.' + s + '.list').split('|').map(function (x) { return el('span', { class: 'choice-row' }, x); }) };
+      }), { label: t('sys.ask.' + kind), key: 'sys-' + kind, onChange: function () { render(); } }),
+      el('p', { class: 'small muted', 'data-system-how': kind }, t(kind === 'linux' ? 'sys.how.linux' : 'sys.how.windows')));
+  }
+  function otherWays(kind) {
+    var way = function (id, href, ic) {
+      return el('a', { class: 'route-card way-card', href: href, 'data-other-way': id, key: 'other-' + id },
+        el('span', { class: 'route-icon', 'aria-hidden': 'true' }, addIcon(ic)),
+        el('span', { class: 'route-title' }, t('sys.way.' + id)), el('span', { class: 'route-text' }, t('sys.way.' + id + '.text')),
+        el('span', { class: 'route-how' }, icon('next'), t('sys.way.' + id + '.how')), el('span', { class: 'route-go', 'aria-hidden': 'true' }, icon('arrow')));
     };
-    if (!dl.length || !run) return fold(null);
+    return el('div', { class: 'way-cards' }, kind === 'hyperv' ? way('inside', '#/add', 'terminal') : way('platform', '#/add', 'stack'), way('iso', '#/add/iso', 'disc'));
+  }
+  // byHand: for a machine that cannot fetch the program with either command
+  // (a closed port, a policy that refuses the calls): the file is fetched with
+  // a browser elsewhere and copied over, then the second half of the command
+  // runs. The builds listed are those of the chosen system; one needs no list.
+  function byHand(kind, src) {
+    var fits = systemOf(kind) === 'old' ? { windows: /legacy/, linux: /./ } : { windows: /amd64$/, linux: /amd64$|arm64$|386/ };
+    var dl = ((src && src.downloads) || []).filter(function (d) { return d.os === kind && fits[kind] && fits[kind].test(d.id); });
+    if (systemOf(kind) === 'old') dl.sort(function (a, b) { return (/legacy/.test(b.id) ? 1 : 0) - (/legacy/.test(a.id) ? 1 : 0); });
+    var run = src && src.run && src.run[kind];
+    if (!dl.length || !run) return null;
+    var O = A.forms.old || (A.forms.old = {});
+    var of = kind + systemOf(kind), st = O[of] || (O[of] = { open: false, pick: '' });
+    var id = 'by-hand-' + kind;
     if (!dl.some(function (d) { return d.id === st.pick; })) st.pick = dl[0].id;
     var cur = dl.filter(function (d) { return d.id === st.pick; })[0];
     var file = String(cur.url).split('/').pop();
-    var link = el('a', { class: 'btn btn-secondary btn-sm', href: cur.url, download: file, 'data-old-link': kind }, icon('download'), el('span', { class: 'btn-label' }, file));
-    return fold([
-        el('p', { class: 'field-hint' }, t('old.intro')),
+    var link = el('a', { class: 'btn btn-secondary btn-sm', href: cur.url, download: file, 'data-by-hand-link': kind }, icon('download'), el('span', { class: 'btn-label' }, file));
+    return el('div', { class: 'by-hand', 'data-by-hand': kind },
+      el('button', { type: 'button', class: 'disclosure', 'aria-expanded': st.open ? 'true' : 'false', 'aria-controls': id, key: 'by-hand-btn-' + kind,
+        on: { click: function () { st.open = !st.open; render(); } } }, icon('next', 'disclosure-icon'), t('old.title')),
+      el('div', { id: id, hidden: !st.open, class: 'advanced' },
         el('ol', { class: 'howto howto-compact' },
-          el('li', null, U.field(t('old.type'), U.select(st, 'pick', dl.map(function (d) { return [d.id, t('dl.' + d.id)]; }), { key: 'old-pick-' + kind, onChange: function () { render(); } })),
+          el('li', null, dl.length > 1 ? U.field(t('old.type'), U.select(st, 'pick', dl.map(function (d) { return [d.id, t('dl.' + d.id)]; }), { key: 'by-hand-pick-' + kind, onChange: function () { render(); } })) : null,
             el('div', { class: 'row' }, link), el('span', { class: 'muted small' }, t('old.s1'))),
           el('li', null, t(kind === 'windows' ? 'old.s2win' : 'old.s2')),
-          el('li', null, t('old.s3'), el('div', { 'data-old-run': kind }, U.copyBox(run, { label: t('old.runLabel') }))))]);
+          el('li', null, t('old.s3'), el('div', { 'data-by-hand-run': kind }, U.copyBox(run, { label: t('old.runLabel') }))))));
   }
 
   // ------------------------------------------- small drawings (no text)
@@ -4141,8 +4723,9 @@
 
   // ------------------------------------------------------------- Settings
   function loadWan() {
+    var was = JSON.stringify([A.wan, A.wanErr && A.wanErr.message]);
     A.wanLoading = api('/api/wan').then(function (w) { A.wan = w; A.wanErr = null; if (!A.forms.wan) A.forms.wan = wanForm(w); }, function (e) { A.wanErr = e; })
-      .then(function () { A.wanLoading = null; requestRender(); });
+      .then(function () { A.wanLoading = null; if (JSON.stringify([A.wan, A.wanErr && A.wanErr.message]) !== was) requestRender(); });
     return A.wanLoading;
   }
   function diagSection() {
@@ -4260,8 +4843,11 @@
         answerLookCheckbox()),
       recordModesBlock());
   }
-  // recordModesBlock: per kind of source, off / checked / trusted, with the
-  // mechanisms and how far each is proven (GET /api/options change_record).
+  // recordModesBlock: per kind of source, off / checked / trusted (GET
+  // /api/options change_record). For each of its records a person reads what
+  // it is and what it was tested with, in one sentence each; the lab's own
+  // notes (note) are for the API and the reference, not for this page: "the
+  // explanations are nonsense" (the owner, 2026-12-25).
   var REC_KINDS = ['vmware', 'hyperv', 'nutanix', 'scp', 'linux', 'windows', 'image'];
   function recordModesBlock() {
     var cr = ((A.S && A.S.options) || {}).change_record;
@@ -4270,7 +4856,7 @@
     var rows = REC_KINDS.filter(function (k) { return cr[k]; }).map(function (k) {
       var v = cr[k], val = F[k] || (v.set ? v.mode : 'default');
       var holder = { v: val };
-      var sel = U.select(holder, 'v', [['default', t('rec.default', { mode: t('rec.mode.short.' + v.default) })], ['off', t('rec.mode.short.off')], ['checked', t('rec.mode.short.checked')], ['trusted', t('rec.mode.short.trusted')]],
+      var sel = U.select(holder, 'v', [['default', t('rec.default', { mode: t('rec.mode.short.' + v.default) })], ['trusted', t('rec.mode.short.trusted')], ['checked', t('rec.mode.short.checked')], ['off', t('rec.mode.short.off')]],
         { key: 'set-rec-' + k, onChange: function () {
           if (isOffline()) { U.toast(t('conn.actionOffline'), 'bad'); render(); return; }
           var body = { change_record: {} }; body.change_record[k] = holder.v;
@@ -4287,12 +4873,14 @@
         v.mode !== v.default ? el('p', { class: 'small' }, t('rec.mode.' + v.mode)) : null,
         v.mode === 'trusted' && !proven ? el('p', { class: 'small warn-text', 'data-rec-unproven': k }, t('rec.trustedUnproven')) : null,
         (v.mechs || []).length ? el('ul', { class: 'small rec-mechs' }, v.mechs.map(function (m) {
-          return el('li', null, U.badge(m.proven ? 'ok' : 'neutral', t(m.proven ? 'rec.proven' : 'rec.notProven')), ' ', m.name, m.note ? [' · ', el('span', { class: 'muted server-text' }, m.note)] : null);
+          var id = k + '.' + m.id, known = HC.i18n.dicts.en['rec.how.' + id] !== undefined;
+          return el('li', { 'data-rec-mech': id }, m.proven ? null : [U.badge('warn', t('rec.notProven')), ' '], known ? t('rec.how.' + id) : m.name,
+            known && m.proven ? el('span', { class: 'rec-tested' }, t('rec.tested.' + id)) : null);
         })) : null);
     });
     return el('div', { class: 'rec-modes', 'data-rec-modes': String(rows.length) },
       el('h4', { class: 'field-label' }, t('rec.set.title')), el('p', { class: 'small muted' }, t('rec.set.intro')),
-      el('ul', { class: 'small muted rec-levels', 'data-rec-levels': '1' }, ['checked', 'off', 'trusted'].map(function (m) { return el('li', null, t('rec.mode.' + m)); })),
+      el('ul', { class: 'small muted rec-levels', 'data-rec-levels': '1' }, ['trusted', 'checked', 'off'].map(function (m) { return el('li', null, t('rec.mode.' + m)); })),
       el('ul', { class: 'rec-list' }, rows));
   }
   // A migrated Windows gets its fixed IP settings back at its first start
@@ -4497,8 +5085,11 @@
       }, function (e) { failToast(e, 'err.action'); }).then(function () { F.saving = false; A.forms.track = null; render(); return load(); });
     } });
   }
-  // VMware disks: areas VMware reports as never written are not read. Off
-  // unless switched on: that list was caught being wrong on a real system.
+  // VMware disks: areas VMware lists as never written are not read. Off
+  // unless switched on: on 2026-12-02 that list left out areas with data, seen
+  // on the lab's vCenter 6.7 with a VM whose tracking had just been switched
+  // on (docs/reference.md, "How it works"). The text says where and how often
+  // it was seen: "I find it hard to believe" (the owner, 2026-12-25).
   function vmwareSkipCheckbox() {
     var o = (A.S && A.S.options) || {};
     var F = A.forms.skip;
@@ -4635,11 +5226,12 @@
   // what changed was caught wrong (summary record_missed), for admins.
   // managerNotices: what the manager says to everyone for a while (round
   // 11: legacy-install, until when install commands copied before the
-  // upgrade still work), in the chosen language, with its end.
+  // upgrade still work), in the chosen language, with its end where the
+  // text does not name it.
   function managerNotices(s) {
     var out = ((s && s.notices) || []).filter(function (n) { return n && (n.text || n.text_th); }).map(function (n) {
-      var txt = HC.lang() === 'th' && n.text_th ? n.text_th : n.text || n.text_th;
-      return U.callout('info', null, el('p', null, txt, n.until ? el('span', { class: 'muted' }, ' ' + t('notice.until', { when: C.when(n.until, Date.now()) })) : null),
+      var txt = C.localTimes(HC.lang() === 'th' && n.text_th ? n.text_th : n.text || n.text_th);
+      return U.callout('info', null, el('p', null, txt, n.until && !/\d\d:\d\d/.test(txt) ? el('span', { class: 'muted' }, ' ' + t('notice.until', { when: C.when(n.until, Date.now()) })) : null),
         { icon: 'info', cls: 'notice callout-sm', attrs: null });
     }).map(function (c, i) { c.setAttribute('data-manager-notice', (s.notices[i] && s.notices[i].id) || '1'); return c; });
     // The manager's clock and this computer's disagree (a site, 2026-12-09:
@@ -4680,6 +5272,22 @@
       m.unreadable_note ? el('p', { class: 'small' }, el('strong', null, t('unread.says')), ' ', el('span', { class: 'server-text' }, m.unreadable_note)) : null,
       el('p', { class: 'small' }, el('strong', null, t('common.whatToDo')), ' ', t('unread.todo'))], { icon: 'alert', cls: 'notice', actions: [diagLink({ where: 'unreadable' })] });
   }
+  // oneAccount: the domain in which a Windows source and its new VM are one
+  // computer account ('': hcimig cannot say whether it is in one). null:
+  // nothing to say; a domain controller has words of its own.
+  function oneAccount(it) {
+    var d = C.domainOf(it.src);
+    return d === 'none' || (((it.job || {}).guest_roles || {}).roles || []).some(function (r) { return r.kind === 'domain-controller'; }) ? null : d;
+  }
+  // trustWords: a Windows that comes back after its new VM was the same
+  // computer of its domain for more than a day may find the password of that
+  // account changed (goback.go, domainTrust). null: nothing to say.
+  function trustWords(it) {
+    var d = oneAccount(it), lp = C.lastPass(it.job);
+    var ran = lp && lp.start ? (Date.now() - C.ms(lp.start)) / 1000 - (lp.seconds || 0) : 0;
+    if (d === null || ran < 86400) return null;
+    return t(d ? 'back.trust.in' : 'back.trust.if', { ago: C.duration(ran), domain: d }) + ' ' + t('back.trust.do', { domain: d || 'DOMAIN' });
+  }
   // Going back after a cutover: hcimig does none of it (it would change
   // production systems; a person decides), so the page says the steps, in
   // order, for what this cutover did to this source.
@@ -4698,9 +5306,9 @@
       can ? el('div', { class: 'row' }, button(t('back.act') + '…', { variant: 'secondary', size: 'sm', danger: true, key: 'go-back-' + j.id, onClick: function () { return perform(it, { id: 'go-back' }); } })) : null,
       el('ol', { class: 'small net-steps' },
         el('li', null, t('back.s1', { where: where })),
-        el('li', { 'data-go-back-source': '1' }, t('back.was.' + after) + ' ' + src),
+        el('li', { 'data-go-back-source': '1' }, [t('back.was.' + after), src, trustWords(it)].filter(Boolean).join(' ')),
         el('li', null, t('back.s3')),
-        el('li', null, t('back.s4')))), 'fold-quiet');
+        el('li', null, t(can ? 'back.s4can' : 'back.s4')))), 'fold-quiet');
   }
   // The new VMs' key (credentials.go): which generation, since when, when it
   // renews by itself; an admin renews it at once, e.g. after someone copied
@@ -4877,7 +5485,7 @@
               U.field(t('iso.bondMode'), U.select(f, 'bond_mode', [['lacp', t('iso.bondMode.lacp')], ['backup', t('iso.bondMode.backup')]], { key: 'iso-bond-mode', onChange: function () { refreshIsoHref(); } })),
               U.field(t('iso.nic'), U.input(f, 'nic', { placeholder: 'eno1', onInput: function () { refreshIsoHref(); } }), { optional: true })),
             el('p', { class: 'warn-text small', 'data-iso-bad': '1', role: 'status', hidden: !isoNetProblem(f) }, isoNetProblem(f) ? t(isoNetProblem(f)) : ''))], { main: true }),
-        addStep(t('add.iso.s2'), el('p', { class: 'muted' }, t('add.iso.s2text'))),
+        addStep(t('add.iso.s2'), [el('p', { class: 'muted' }, t('add.iso.s2text')), el('p', { class: 'muted' }, t('add.iso.s2bde'))]),
         addStep(t('add.iso.s3'), [el('p', { class: 'muted' }, t('add.iso.s3text')), addWatching()])),
       addSecret());
   }
@@ -5020,17 +5628,16 @@
     var tabs = connTabs(A.forms.hv || (A.forms.hv = {}), cs, t('hv.another'));
     if (tabs.sel) { addStage = !connReady(tabs.sel) ? 2 : FL.inventoryStage(tabs.sel) === 'pick' ? 3 : 4; return el('div', { class: 'stack-lg' }, tabs.node, untestedNote('hyperv'), vsConnection(tabs.sel)); }
     var out = el('div', { class: 'stack-lg' }, tabs.node, el('p', { class: 'add-aside-text' }, icon('info'), el('span', null, t('hv.intro'))), untestedNote('hyperv'));
-    // Until a host reports in, a calm line that says the page is listening.
-    var waiting = cs.length ? addWatching() : el('div', { class: 'add-radar', role: 'status', 'data-hv-waiting': '1' }, el('span', { class: 'add-radar-dot', 'aria-hidden': 'true' }), el('span', { class: 'grow' }, t('hv.waiting')));
+    // Until a host reports in, a calm line that says the page is listening:
+    // from the moment there is a command to run.
+    var waiting = function () { return cs.length ? addWatching('hyperv') : el('div', { class: 'add-radar', role: 'status', 'data-hv-waiting': '1' }, el('span', { class: 'add-radar-dot', 'aria-hidden': 'true' }), watchLine('hyperv', 'hv.waiting')); };
     var how = el('div', { class: 'subcard add-how', 'data-hv-command': '1' }, el('div', { class: 'add-form-head' }, el('span', { class: 'add-form-icon', 'aria-hidden': 'true' }, icon('terminal')), el('h3', { class: 'card-title' }, cs.length ? t('hv.another') : t('hv.add'))));
     if (!A.enroll) {
-      if (!cs.length) out.appendChild(waiting);
       how.appendChild(A.enrollErr ? U.problem(t('add.enrollErr'), A.enrollErr.message, null, [button(t('act.retry'), { variant: 'secondary', onClick: function () { A.enrollErr = null; render(); } }), diagLink({ where: 'enroll' })]) : U.skeleton(1, t('load.enroll')));
     } else {
-      how.appendChild(addSteps(
-        addStep(t('hv.s1')),
-        addStep(t('add.runThis'), el('div', { class: 'add-cmd' }, commandBox('hyperv', t('hv.label')), remoteChoice('hyperv')), { main: true }),
-        addStep(t('hv.s3'), [el('p', { class: 'muted' }, t('hv.s3text')), el('p', { class: 'muted small' }, t('hv.keepOpen')), waiting])));
+      how.appendChild(commandSteps('hyperv', t('hv.s1'), t('hv.label'), function () {
+        return addStep(t('hv.s3'), [el('p', { class: 'muted' }, t('hv.s3text')), el('p', { class: 'muted small' }, t('hv.keepOpen')), waiting()]);
+      }));
       if (addSecret()) how.appendChild(addSecret());
     }
     out.appendChild(how);
@@ -5287,6 +5894,12 @@
   function collectorOnline(name) {
     return (A.S.nodes || []).some(function (n) { return (n.kind === 'collector' || n.kind === 'hyperv-host') && n.name === name && n.online; });
   }
+  // Whether the source reports. The reader of a finished machine was ended:
+  // nothing is wrong with it.
+  function sourceStatus(n) {
+    if (n.reader_ended) return el('span', { 'data-reader-ended': n.id }, U.badge('neutral', t('src.ended')), ' ', t('src.endedSay'));
+    return el('span', null, U.badge(n.online ? 'ok' : 'bad', n.online ? t('common.online') : t('common.offline')), ' ', t('src.seen', { ago: C.ago(n.last_seen, Date.now()) }));
+  }
   // The machine's clock against the manager's (clock_off_ms: positive, it
   // is behind), shown when it is 2 seconds or more off.
   function clockRow(n) {
@@ -5355,6 +5968,8 @@
     var p = placeOf(F);
     F.datastore = p ? p.default_datastore || '' : '';
     F.network = p ? p.default_network || '' : '';
+    F.cpus = String(p && p.default_cpus || 4);
+    F.mem = F.mem || '4';
   }
   function openCollectorForm(c) {
     var F = A.forms.col = { conn: c.name, loading: true, places: null, error: null, place: '', datastore: '', network: '', open: false, ip: '', gw: '', dns: '' };
@@ -5369,7 +5984,7 @@
     var close = function () { A.forms.col = null; render(); };
     var box = el('form', { class: 'subcard collector-form', 'data-form': 'collector', novalidate: true, on: { submit: function (e) { e.preventDefault(); } } },
       el('h3', { class: 'card-title' }, ct(c, 'coll.title'), collectorUntested(c) ? ' ' : null, collectorUntested(c)),
-      el('p', { class: 'small' }, ct(c, 'coll.what')));
+      el('p', { class: 'small' }, ct(c, 'coll.what', { cpus: F.cpus || 4, mem: F.mem || 4 })));
     if (F.loading) { box.appendChild(U.skeleton(2, t('load.places', { name: c.name }))); return box; }
     if (F.error) {
       box.appendChild(U.problem(ct(c, 'coll.placesErr'), F.error.message, t('vs.listTodo'), [
@@ -5378,10 +5993,14 @@
       return box;
     }
     var p = placeOf(F) || { datastores: [], networks: [] };
+    var cpus = ['2', '4', '8'];
+    if (cpus.indexOf(String(p.default_cpus || 4)) < 0) cpus.unshift(String(p.default_cpus));
     box.appendChild(el('div', { class: 'field-row' },
       U.field(ct(c, 'coll.place'), U.select(F, 'place', F.places.map(function (x) { return [x.name, x.cluster ? ct(c, 'coll.cluster', { name: x.name }) : x.name]; }), { key: 'col-place', onChange: function () { collectorDefaults(F); render(); } })),
       U.field(ct(c, 'coll.datastore'), U.select(F, 'datastore', p.datastores.map(function (d) { return [d.name, d.name + ' · ' + ct(c, 'coll.free', { size: C.size(d.free_bytes) })]; }), { key: 'col-ds' })),
-      U.field(ct(c, 'coll.network'), U.select(F, 'network', p.networks.map(function (n) { return [n.name, n.name]; }), { key: 'col-net' }))));
+      U.field(ct(c, 'coll.network'), U.select(F, 'network', p.networks.map(function (n) { return [n.name, n.name]; }), { key: 'col-net' })),
+      U.field(t('coll.cpus'), U.select(F, 'cpus', cpus.map(function (n) { return [n, n]; }), { key: 'col-cpus', onChange: function () { render(); } }), { hint: t('coll.cpusHint') }),
+      U.field(t('coll.mem'), U.select(F, 'mem', ['4', '8', '16', '32'].map(function (n) { return [n, n + ' GB']; }), { key: 'col-mem', onChange: function () { render(); } }), { hint: t('coll.memHint') })));
     box.appendChild(el('button', { type: 'button', class: 'disclosure', 'aria-expanded': F.open ? 'true' : 'false', 'aria-controls': 'col-static', on: { click: function () { F.open = !F.open; render(); } } }, icon('next', 'disclosure-icon'), ct(c, 'coll.static')));
     box.appendChild(el('div', { id: 'col-static', hidden: !F.open, class: 'advanced' },
       el('p', { class: 'field-hint' }, ct(c, 'coll.staticHint')),
@@ -5395,7 +6014,7 @@
     box.appendChild(el('div', { class: 'row' },
       button(ct(c, 'coll.deploy'), { variant: 'primary', key: 'col-go-' + c.name, disabled: !F.place || !F.datastore || !F.network || wanBlocked, onClick: function () {
         if (isOffline()) { U.toast(t('conn.actionOffline'), 'bad'); return null; }
-        var body = { place: F.place, datastore: F.datastore, network: F.network };
+        var body = { place: F.place, datastore: F.datastore, network: F.network, cpus: Number(F.cpus), memory_mb: Number(F.mem) * 1024 };
         if (F.open) { body.ip = String(F.ip || '').trim(); body.gw = String(F.gw || '').trim(); body.dns = String(F.dns || '').trim(); }
         if (F.remote) body.remote = true;
         return api('/api/connections/' + enc(c.name) + '/collector', { method: 'POST', body: body }).then(function (r) {
@@ -5582,7 +6201,7 @@
     // with one button.
     var multi = c.kind !== 'hci';
     var sel = V.sel || (V.sel = {});
-    var free = function (v) { return !added[v.ref] && !v.blocked && !(c.kind === 'vsphere' && v.snapshots); };
+    var free = function (v) { return !added[v.ref] && !v.blocked; };
     var draw = function () {
       var q = String(V.q || '').toLowerCase();
       var all = V.list.filter(function (v) { return !q || (v.name + ' ' + (v.guest || '')).toLowerCase().indexOf(q) >= 0; });
@@ -5612,17 +6231,19 @@
           })() : null) : null;
           return el('tr', { class: sel[v.ref] ? 'is-picked' : null },
             box,
-            el('td', null, el('span', { class: 'add-vm-name' }, el('span', { class: 'add-vm-os', 'aria-hidden': 'true' }, icon(/windows/i.test(v.guest || '') ? 'windows' : /linux|ubuntu|centos|debian|red hat|rhel|rocky|suse|alma|oracle/i.test(v.guest || '') ? 'terminal' : 'vm')), el('strong', null, v.name)),
-              v.snapshots ? el('div', { class: 'small warn-text' }, icon('alert'), t(K.hasSnap)) : null,
-              (v.notes || []).map(function (n) { return el('div', { class: 'small muted server-text', 'data-vm-note': '1' }, n); })),
+            el('td', null, el('span', { class: 'add-vm-name' }, el('span', { class: 'add-vm-os', 'aria-hidden': 'true' }, icon(/windows/i.test(v.guest || '') ? 'windows' : /linux|ubuntu|centos|debian|red hat|rhel|rocky|suse|sles|alma|oracle|fedora|euler|anolis/i.test(v.guest || '') ? 'terminal' : 'vm')), el('strong', null, v.name)),
+              // On vSphere it is no obstacle: the VM is copied with it (the note under the list).
+              v.snapshots ? c.kind === 'vsphere' ? el('div', { class: 'small muted' }, t(K.hasSnap)) : el('div', { class: 'small warn-text' }, icon('alert'), t(K.hasSnap)) : null,
+              (v.notes || []).map(function (n) { return el('div', { class: 'small muted server-text', 'data-vm-note': '1' }, C.managerText(n)); })),
             el('td', null, U.badge(v.power === 'poweredOn' ? 'ok' : 'neutral', v.power === 'poweredOn' ? t('vs.on') : v.power === 'poweredOff' || !v.power ? t('vs.off') : String(v.power))),
             el('td', { class: 'small' }, v.guest || '—', v.cpus ? el('div', { class: 'muted' }, t('vs.spec', { cpus: v.cpus, mem: C.size((v.memory_mb || 0) * 1048576), disks: v.disks || 0 })) : null),
             el('td', { class: 'num' }, C.size(v.disk_bytes)),
             el('td', null, isAdded ? addedCell(c, v) : v.blocked ? el('span', { class: 'small muted', 'data-vm-blocked': v.blocked }, t(v.blocked)) :
-              c.kind === 'vsphere' && v.snapshots ? el('span', { class: 'small muted', 'data-vm-blocked': 'snapshots' }, t('vs.snapBlock')) : button(t('vs.add'), { variant: 'secondary', size: 'sm', icon: 'arrow', cls: 'add-migrate', key: 'vs-add-' + v.ref, disabled: !!V.bulk, onClick: function () {
+              button(t('vs.add'), { variant: 'secondary', size: 'sm', icon: 'arrow', cls: 'add-migrate', key: 'vs-add-' + v.ref, disabled: !!V.bulk, onClick: function () {
               if (isOffline()) { U.toast(t('conn.actionOffline'), 'bad'); return null; }
-              return api('/api/connections/' + enc(c.name) + '/attach?vm=' + enc(v.ref) + '&name=' + enc(v.name), { method: 'POST' })
-                .then(function () {
+              return HC.hcisrc.asked(function (word) { return api('/api/connections/' + enc(c.name) + '/attach?vm=' + enc(v.ref) + '&name=' + enc(v.name) + (word ? '&disk_may_move=yes' : ''), { method: 'POST' }); }, v.name)
+                .then(function (r) {
+                  if (!r) return null;
                   U.toast(t(c.kind === 'hci' ? 'hs.adding' : 'vs.adding', { vm: v.name }), 'ok');
                   // A second VM chosen while the first is still being read: the person is adding several, so stay here.
                   if (c.kind !== 'hci') { V.go = Object.keys(V.waiting).length ? null : v.ref; V.waiting[v.ref] = { name: v.name, at: Date.now() }; }
@@ -5832,12 +6453,12 @@
     if (c.kind === 'hci') {
       var ds = (A.S.destinations || []).filter(function (d) { return d.params && d.params.connection === c.name; }).map(function (d) { return d.name; });
       var byD = openByDest(), open = ds.reduce(function (a, d) { return a + (byD[d] || 0); }, 0);
-      lines.push(ds.length && open ? t('confirm.conn.used', { dests: ds.join(', '), n: open }) : t('confirm.conn.hci'));
+      lines.push(ds.length && open ? tn('confirm.conn.used', open, { dests: ds.join(', '), n: open }) : t('confirm.conn.hci'));
     } else if (c.kind === 'scp') lines.push(t('confirm.conn.scp'));
     else {
       // A vCenter, Nutanix or Hyper-V connection: the machines read through it, by count.
       var nOpen = openByConn()[c.name] || 0;
-      lines.push(nOpen ? t('confirm.conn.vsUsed', { n: nOpen }) : t('confirm.conn.vs'));
+      lines.push(nOpen ? tn('confirm.conn.vsUsed', nOpen, { n: nOpen }) : t('confirm.conn.vs'));
     }
     lines.push(t('confirm.conn.same', { name: c.name }));
     return lines;
@@ -6529,17 +7150,16 @@
   var SC = HC.scp.make({ A: A, api: function (p, o) { return api(p, o); }, render: function () { render(); }, load: function () { return load(); }, go: function (h) { go(h); }, feat: function (x) { return feat(x); },
     back: function (h, l) { return back(h, l); }, fold: function (a, b, c, d) { return fold(a, b, c, d); }, failToast: function (e, k) { return failToast(e, k); }, destLabel: function (n) { return destLabel(n); }, openByDest: function () { return openByDest(); },
     isAdmin: function () { return AC.isAdmin(); }, certBlock: function (c) { return certBlock(c); }, refusedBlock: function (c) { return refusedBlock(c); }, checkFor: function (k, n, r, c, d, a) { return checkFor(k, n, r, c, d, a); }, checkBadgeFor: function (n, r, c, d) { return checkBadgeFor(n, r, c, d); }, removeConnButton: function (c) { return removeConnButton(c); }, resignButton: function (c) { return resignButton(c); }, removeDestButton: function (d) { return removeDestButton(d); } });
-  var FL = HC.fleet.make({ scp: SC, waves: WV, canAct: function () { return AC.canAct(); }, feat: function (x) { return feat(x); }, A: A, api: function (p, o) { return api(p, o); }, dropJob: function (id) { dropJob(id); }, render: function () { render(); }, requestRender: function () { requestRender(); },
+  var FL = HC.fleet.make({ scp: SC, waves: WV, canAct: function () { return AC.canAct(); }, feat: function (x) { return feat(x); }, A: A, inHand: function () { return inHand(); }, sameScreen: function (h) { return sameScreen(h); }, api: function (p, o) { return api(p, o); }, dropJob: function (id) { dropJob(id); }, render: function () { render(); }, requestRender: function () { requestRender(); },
     hashWith: hashWith, replaceHash: replaceHash, failToast: failToast, load: function () { return load(); }, fold: fold, signinHref: signinHref, destLabel: destLabel,
-    statusText: function (s) { return t('status.' + s); },
     // One VM, the way it always was: Migrate, then its set-up form.
     vmAction: function (c, v) {
       if (v.added) return addedCell(c, v);
       if (v.blocked) return el('span', { class: 'small muted', 'data-vm-blocked': v.blocked }, t(v.blocked));
-      if (c.kind === 'vsphere' && v.snapshots) return el('span', { class: 'small muted', 'data-vm-blocked': 'snapshots' }, t('vs.snapBlock'));
       return button(t('vs.add'), { variant: 'secondary', size: 'sm', icon: 'arrow', cls: 'add-migrate', key: 'vs-add-' + v.ref, onClick: function () {
         if (isOffline()) { U.toast(t('conn.actionOffline'), 'bad'); return null; }
-        return api('/api/connections/' + enc(c.name) + '/attach?vm=' + enc(v.ref) + '&name=' + enc(v.name), { method: 'POST' }).then(function () {
+        return HC.hcisrc.asked(function (word) { return api('/api/connections/' + enc(c.name) + '/attach?vm=' + enc(v.ref) + '&name=' + enc(v.name) + (word ? '&disk_may_move=yes' : ''), { method: 'POST' }); }, v.name).then(function (r) {
+          if (!r) return null;
           U.toast(t('vs.adding', { vm: v.name }), 'ok');
           // A second VM chosen soon after the first: the person is adding
           // several, so the page stays.
@@ -6566,6 +7186,8 @@
     var search = String(loc.search || '');
     var demoHash = /^#demo\b/.test(loc.hash || '');
     var demo = /[?&]demo=1\b/.test(search) || demoHash;
+    // The page has the demo's scripts only when its address asks for them.
+    if (demo && !HC.demo && !/[?&]demo=1\b/.test(search)) { loc.replace(loc.pathname + (search ? search + '&' : '?') + 'demo=1'); return; }
     var lang = store('lang') || (/^th\b/i.test((root.navigator && root.navigator.language) || '') ? 'th' : 'en');
     HC.setLang(lang === 'th' ? 'th' : 'en');
     doc.documentElement.setAttribute('lang', HC.lang());
@@ -6591,7 +7213,12 @@
       // cert=changed: a platform showed another certificate (round 10).
       if (/[?&]cert=changed\b/.test(search) && A.demo.world.certChangedSeed) A.demo.world.certChangedSeed();
       // legacy=1: the notice after an upgrade to install codes (round 11).
-      if (/[?&]legacy=1\b/.test(search)) A.demo.world.notices = [{ id: 'legacy-install', text: 'Install commands copied before the upgrade still work for 7 days.', text_th: 'คำสั่งติดตั้งที่คัดลอกไว้ก่อนอัปเกรดยังใช้ได้อีก 7 วัน', until: new Date(Date.now() + 7 * 86400e3).toISOString() }];
+      if (/[?&]legacy=1\b/.test(search)) {
+        var end = new Date(Date.now() + 7 * 86400e3).toISOString(), endAt = end.slice(0, 16).replace('T', ' ') + ' UTC';
+        A.demo.world.notices = [{ id: 'legacy-install', until: end,
+          text: 'Install commands copied before this update stop working on ' + endAt + '. Machines already added are not affected. For a new one, copy the command again from Add a machine.',
+          text_th: 'คำสั่งติดตั้งที่คัดลอกไว้ก่อนอัปเดตนี้จะใช้ไม่ได้ตั้งแต่ ' + endAt + ' เครื่องที่เพิ่มไว้แล้วไม่ได้รับผลกระทบ สำหรับเครื่องใหม่ ให้คัดลอกคำสั่งอีกครั้งจากหน้า เพิ่มเครื่อง' }];
+      }
       // SCP pools, tenants and mapping rules: in the enterprise demo, and with scp=1.
       if ((!small || /[?&]scp=1\b/.test(search)) && A.demo.world.scpSeed) A.demo.world.scpSeed();
       // Waves, accounts, the audit record: in the enterprise demo, and with ops=1.
@@ -6607,11 +7234,17 @@
         try { root.history.replaceState(null, '', loc.pathname + (search ? search + '&' : '?') + 'demo=1' + (loc.hash && !demoHash ? loc.hash : '#/')); } catch (e) { /* ignore */ }
       }
     }
-    for (var _i = 0, evs = ['mousedown', 'touchstart']; _i < evs.length; _i++) doc.addEventListener(evs[_i], function () { A.pressing = true; }, true);
+    for (var _i = 0, evs = ['mousedown', 'touchstart']; _i < evs.length; _i++) doc.addEventListener(evs[_i], function () { A.pressing = Date.now(); }, true);
     ['mouseup', 'touchend', 'touchcancel'].forEach(function (ev) {
       doc.addEventListener(ev, function () { root.setTimeout(function () { A.pressing = false; flush(); }, 150); }, true);
     });
     doc.addEventListener('focusout', function () { root.setTimeout(flush, 0); });
+    var col = root.matchMedia && root.matchMedia(ONE_COLUMN);
+    if (col && col.addEventListener) col.addEventListener('change', function () { requestRender(true); });
+    // A menu that closes, text that is no longer marked: what waited is drawn.
+    doc.addEventListener('toggle', function () { root.setTimeout(flush, 0); }, true);
+    doc.addEventListener('selectionchange', function () { A.markedAt = Date.now(); root.setTimeout(flush, 0); });
+    doc.addEventListener('click', function () { if (Date.now() - (A.markedAt || 0) > 500) A.markedAt = 0; }, true); // not the click that ends the marking
     ['click', 'keydown', 'change', 'input'].forEach(function (ev) { doc.addEventListener(ev, function () { A.actedAt = Date.now(); }, true); });
     // A fold slides open when a person opens it (app.css: .is-toggled),
     // not each time the page redraws an open one.
@@ -6629,6 +7262,7 @@
       if (A.signedIn === false && !/^#\/?signin/.test(loc.hash || '')) A.after = loc.hash || '#/';
       if (A.signedIn && upgradedUnder()) { reloadPage(); return; }
       render();
+      entered();
     });
     root.addEventListener('online', function () { load(); });
     render();
@@ -6651,6 +7285,6 @@
     } else load().then(function () { if (A.signedIn) startLive(); });
   }
 
-  HC.appInternals = { parseRoute: parseRoute, story: story, render: render, setLang: setLang, load: load, perform: perform, connState: connState, shortStatus: shortStatus, FL: FL, plainText: plainText };
+  HC.appInternals = { parseRoute: parseRoute, story: story, waitsFor: waitsFor, render: render, setLang: setLang, load: load, perform: perform, connState: connState, shortStatus: shortStatus, FL: FL, plainText: C.plainText };
   if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', boot); else boot();
 })(typeof window !== 'undefined' ? window : globalThis);

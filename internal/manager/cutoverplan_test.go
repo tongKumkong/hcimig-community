@@ -71,10 +71,10 @@ func TestPlannedCutover(t *testing.T) {
 	src.LastSeen = time.Now().Add(-10 * time.Minute)
 	m.cutoverPlanTick()
 	m.cutoverPlanTick()
-	if j.CutoverPlan == nil || j.State != "synced" || !said("the planned cutover waits: the source is offline") {
+	if j.CutoverPlan == nil || j.State != "synced" || !said("the planned cutover waits: the source is not reporting in") {
 		t.Fatalf("did not wait for the source: plan %v state %s log %q", j.CutoverPlan, j.State, j.Log)
 	}
-	if j.PlanWait != "the source is offline" {
+	if j.PlanWait != "the source is not reporting in" {
 		t.Fatalf("why it waits is not on the job: %q", j.PlanWait)
 	}
 	waits := 0
@@ -99,7 +99,7 @@ func TestPlannedCutover(t *testing.T) {
 	late := time.Now().Add(-cutoverPlanGrace - time.Minute)
 	j.CutoverPlan = &late
 	m.cutoverPlanTick()
-	if j.CutoverPlan != nil || j.State != "failed" || finals() != 0 || !said("was NOT started") {
+	if j.CutoverPlan != nil || j.State != "failed" || finals() != 0 || !said("was not started within") {
 		t.Fatalf("a late plan was not dropped: plan %v state %s log %q", j.CutoverPlan, j.State, j.Log)
 	}
 	// The page is told too, not only the record: what it waited for, and
@@ -144,12 +144,12 @@ func TestPlannedCutoversAreCounted(t *testing.T) {
 		m.Waves = map[string]*Wave{}
 	}
 	m.Waves["w1"] = &Wave{Name: "w1"}
-	for _, id := range []string{"p1", "p2", "p3", "p4"} {
+	for _, id := range []string{"p1", "p2", "p3", "p4", "p5"} {
 		mapNode(m, id, "plan-"+id, &Origin{Site: "local"})
 	}
 	m.mu.Unlock()
 	ids := map[string]string{}
-	for _, id := range []string{"p1", "p2", "p3", "p4"} {
+	for _, id := range []string{"p1", "p2", "p3", "p4", "p5"} {
 		j, err := m.CreateJob(&Job{SourceNode: id, Destination: "hci-a", Wave: "w1"})
 		if err != nil {
 			t.Fatal(err)
@@ -161,16 +161,17 @@ func TestPlannedCutoversAreCounted(t *testing.T) {
 	for _, id := range ids {
 		m.Jobs[id].State = "synced"
 	}
-	m.Jobs[ids["p1"]].CutoverPlan = &soon                                                        // planned
-	m.Jobs[ids["p2"]].CutoverPlan, m.Jobs[ids["p2"]].PlanWait = &past, "a copy is still running" // waiting
-	m.Jobs[ids["p3"]].PlanMissed = &PlanMiss{At: past, Why: "the source is offline", When: past} // missed
+	m.Jobs[ids["p1"]].CutoverPlan = &soon                                                                 // planned
+	m.Jobs[ids["p2"]].CutoverPlan, m.Jobs[ids["p2"]].PlanWait = &past, "a copy is still running"          // waiting
+	m.Jobs[ids["p3"]].PlanMissed = &PlanMiss{At: past, Why: "the source is not reporting in", When: past} // missed
+	m.Jobs[ids["p5"]].CutoverPlan, m.Jobs[ids["p5"]].PlanHeld = &soon, "one of its disks is not copied"
 	_, wc := m.waveState("w1")
 	m.mu.Unlock()
-	if wc.PlanWaiting != 1 || wc.PlanMissed != 1 {
+	if wc.PlanHeld != 1 || wc.PlanWaiting != 1 || wc.PlanMissed != 1 || wc.Planned != 3 {
 		t.Fatalf("the wave's counts: %+v", wc)
 	}
 	code, b := apiDo(t, m, "GET", srv.URL+"/api/summary", "")
-	if code != 200 || !strings.Contains(string(b), `"plans":{"missed":1,"planned":1,"waiting":1}`) {
+	if code != 200 || !strings.Contains(string(b), `"plans":{"held":1,"missed":1,"planned":1,"waiting":1}`) {
 		t.Fatalf("summary: %d %s", code, b)
 	}
 	code, b = apiDo(t, m, "GET", srv.URL+"/api/machines?plan=missed", "")

@@ -34,7 +34,8 @@ Thai: [quick-start.th.md](quick-start.th.md)
 1. Open **Destinations**.
 2. Press **Add a Sangfor HCI** and sign in: the HCI's address, an administrator's name and password.
 3. Pick the **network and datastore** for the new VMs. *Automatic* uses only the virtual datastore
-   (aSAN). An iSCSI, FC, NFS or local datastore is used only when you pick it here.
+   (aSAN). An iSCSI, FC or NFS datastore is used only when you pick it here. The own disk of one node
+   (local) cannot be used when the HCI has several.
 4. Press **Save destination**. The manager uploads its boot image to that HCI in the background.
 
 From now on hcimig creates each new VM on that HCI by itself.
@@ -51,12 +52,17 @@ Press **Add a machine** (top right) and choose what the machine is.
 | A VM on Nutanix AHV | **Nutanix AHV VM** | Sign in to Prism (Prism Element, not Prism Central). Press **Migrate** on the VM. Nothing is installed in it. |
 | A running VM on Sangfor HCI managed by SCP (6.11.3 or newer) | **Sangfor HCI VM**, then **HCI with SCP** | Sign in to SCP. Press **Migrate** on the VM. Nothing is installed in it. |
 | A powered-off VM on Sangfor HCI without SCP | **Sangfor HCI VM**, then **HCI only** | Sign in to HCI. Press **Migrate** on the VM. A running VM has to be shut down first. |
-| Any Linux machine | **Linux** | Copy the one line shown. Run it on the machine as root. |
-| Any Windows machine | **Windows** | Copy the one line shown. Run it in PowerShell as Administrator. |
-| A VM on Hyper-V | **Hyper-V VM** | Copy the one line shown. Run it on the Hyper-V host in PowerShell as Administrator. It installs a service on the host (nothing in the VMs), and the window can then be closed. Tested on one host version so far (Windows Server 2022); the check on the host says so on another. With `--foreground` added, it runs in the window instead and stops when the window is closed. |
-| A machine that is switched off, or too old for the agent | **Powered-off machine** | Download `hcimig-source.iso` from the page and start the machine from it. It finds the manager by itself and only reads the disks. |
+| Any Linux machine | **Linux** | Choose the card that names its system. Copy the one line shown then and run it on the machine as root. |
+| Any Windows machine | **Windows** | Choose the card that names its Windows. Copy the one line shown then and run it in PowerShell as Administrator. |
+| A VM on Hyper-V | **Hyper-V VM** | Choose the card that names the host's Windows. Copy the one line shown then and run it on the Hyper-V host in PowerShell as Administrator. It installs a service on the host (nothing in the VMs), and the window can then be closed. Tested on one host version so far (Windows Server 2022); the check on the host says so on another. With `--foreground` added, it runs in the window instead and stops when the window is closed. |
+| A physical machine that is too old for the agent, or any machine that is switched off | **Powered-off machine** | Download `hcimig-source.iso` from the page and start the machine from it. It finds the manager by itself and only reads the disks. |
 
-The machine then appears in the console with a set-up form.
+An old VM (Windows XP or Server 2003, CentOS 5) stays on while it is copied: choose the platform it runs
+on, not **Powered-off machine**.
+
+The machine then appears in the console with a set-up form. If it does not, look at the line under the
+command: it says whether a machine has fetched the program, and after a minute without one which port
+to open (TCP 8443 from that machine to the manager, unless you chose another).
 
 **Many machines, and a list of them already?** Under the kinds of machine, **Plan from a list** reads
 an RVTools export or a CSV (`docs/example-list.csv` shows the columns). Before anything is connected
@@ -89,9 +95,9 @@ Do this in a maintenance window, when the machine may be offline for a few minut
 3. Sign in to the new VM and check it: network address, services, applications.
 
 Mind the address: with **Leave it as it is** the source keeps running with its address. When that
-address answers on the new VM's network, hcimig does not start the new VM: the machine shows **Not
-started: the source's address is in use**. Take the source off the network (or shut it down), then
-press **Look again and start**.
+address answers on the new VM's network, hcimig does not start the new VM: the machine shows
+**The new VM waits: the source's IP address is in use**. Take the source off the network (or shut it down), then
+press **Look again and start**. An address from DHCP does not count when the new VM gets another one.
 
 Changed your mind before the cutover? Nothing happened to the source. Remove the migration with
 **Remove…** and the source is as it was.
@@ -140,7 +146,8 @@ All of this was run on one lab (VMware ESXi 6.5 with vCenter 6.7, Sangfor HCI 6.
   machine's page lists what was put where and what was removed (**Clean up**).
 - **BitLocker:** a Windows system volume under BitLocker read through the platform (not with the
   agent) asks for its recovery key at the new VM's first start. That is expected: have the key at
-  hand. Details in `docs/after-migration.md`, section 11.
+  hand. Details in `docs/after-migration.md`, section 11. Before a PC under BitLocker is started from the
+  boot ISO, suspend it (`docs/hardware.md`, section 1), or the old PC can ask for the key as well.
 - **Every change** hcimig makes to a source, to the platforms and to a new VM is listed in
   `docs/changes.md`, for the teams that own those systems.
 - **What to check on the new VM**, per operating system: `docs/after-migration.md`.

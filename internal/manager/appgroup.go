@@ -317,13 +317,46 @@ func (m *Manager) wavePlansGroup(wave string, g *AppGroup, at time.Time) error {
 			return fmt.Errorf("it is in application group %s, and %s of that group is not in this wave: plan the group's cutover on the group's page", g.Name, j.Name)
 		}
 	}
+	for _, j := range js {
+		if j.State == "done" {
+			continue
+		}
+		// As a machine's own plan: refused now, while a person is there to
+		// choose, and not at night, when the group would not be started.
+		if why := m.cutoverHold(j); why != "" {
+			return fmt.Errorf("it is in application group %s, whose machines cut over together, and %s waits for a person: %s", g.Name, j.Name, firstSentence(why, 300))
+		}
+	}
 	p := at
 	g.Plan, g.PlanWait, g.PlanMissed = &p, "", nil
+	m.groupSaid(js)
 	m.groupDropOwnPlans(g, js, "the cutover of its application group "+g.Name+" was planned with wave "+wave)
 	for _, j := range js {
 		if j.State != "done" {
 			j.logStep(trace.Info, "cutover.plan", trace.PhOK, fmt.Sprintf("cutover planned for %s with its application group %s (by wave %s): the group cuts over together then, if every machine of it is ready. If it cannot start within %s of that time, it is not started",
 				at.Format("2006-01-02 15:04 MST"), g.Name, wave, cutoverPlanGrace), trace.F{"at": at, "app_group": g.Name, "wave": wave})
+		}
+	}
+	m.save()
+	return nil
+}
+
+// waveUnplansGroup takes back the cutover planned for g, when every machine
+// of it that is still to cut over is in the wave. m.mu held.
+func (m *Manager) waveUnplansGroup(wave string, g *AppGroup) error {
+	if g.Plan == nil {
+		return nil // taken back a moment ago, with another machine of the group
+	}
+	js := m.groupJobs(g.Name)
+	for _, j := range js {
+		if j.State != "done" && j.Wave != wave {
+			return fmt.Errorf("it is in application group %s, and %s of that group is not in this wave: take the planned cutover back on the group's page", g.Name, j.Name)
+		}
+	}
+	g.Plan, g.PlanWait = nil, ""
+	for _, j := range js {
+		if j.State != "done" {
+			j.logStep(trace.Info, "cutover.plan", trace.PhSkip, "the cutover planned with its application group "+g.Name+" was cancelled with wave "+wave, nil)
 		}
 	}
 	m.save()
@@ -512,7 +545,7 @@ func (m *Manager) groupDetail(g *AppGroup, js []*Job) map[string]interface{} {
 		}
 		if g.Cut != nil {
 			if mem := g.Cut.Members[j.ID]; mem != nil {
-				v.Status, v.Note = memberStatus(g.Cut, mem, j), mem.Out
+				v.Status, v.Note = memberStatus(g.Cut, mem, j), mem.Out+m.memberWaits(g.Cut, mem, j)
 				if mem.Err != "" {
 					v.Note = mem.Err
 				}
@@ -797,6 +830,7 @@ func (m *Manager) hAppGroupAction(w http.ResponseWriter, r *http.Request, name, 
 	case "cutover":
 		// Now. A planned time is dropped: a person chose now.
 		var miss []groupRefusal
+		m.groupSaid(js)
 		if miss, err = m.startGroupCutover(g, who); err == nil && g.Plan != nil {
 			g.Plan, g.PlanWait = nil, ""
 		}
@@ -815,6 +849,7 @@ func (m *Manager) hAppGroupAction(w http.ResponseWriter, r *http.Request, name, 
 		default:
 			at := *in.At
 			g.Plan, g.PlanWait, g.PlanMissed = &at, "", nil
+			m.groupSaid(js)
 			n := m.groupDropOwnPlans(g, js, "the cutover of its application group "+g.Name+" was planned")
 			out["at"], out["own_plans_dropped"] = at, n
 			// Said now, so that a person can still act: what would

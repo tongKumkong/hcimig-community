@@ -124,6 +124,10 @@ func Probe(o ProbeOptions) *compat.Report {
 				chosen = "named in the destination"
 			}
 			ck.Detail += fmt.Sprintf("; %s: %s (%s), %.0f GB free", chosen, s.Name, map[bool]string{true: "shared", false: "local to one node"}[s.Shared == 1], float64(s.Free)/(1<<30))
+			if why := c.oneNode(s); why != "" {
+				ck.Fix = "choose a datastore that every node uses in the destination"
+				return errors.New(why)
+			}
 			switch {
 			case !s.Status.online():
 				ck.Status = compat.Warn
@@ -138,7 +142,9 @@ func Probe(o ProbeOptions) *compat.Report {
 		})
 	}
 
-	ps := compat.Spec{ID: "storage-policy", Title: "Storage policy"}
+	ps := compat.Spec{ID: "storage-policy", Title: "Storage policy", Needs: []string{compat.NeedCreate},
+		Blocks: "no VM can be created with the storage policy the destination names",
+		Fix:    "choose one of the datastore's storage policies in the destination, or none"}
 	switch {
 	case c == nil:
 		rn.Skip(ps, "needs a working sign-in")
@@ -146,19 +152,15 @@ func Probe(o ProbeOptions) *compat.Report {
 		rn.Skip(ps, "needs a datastore")
 	default:
 		rn.Run(ps, func(ck *compat.Check) error {
-			var list []struct {
-				ID   string `json:"id"`
-				Name string `json:"name"`
+			list, err := c.policies(st.ID)
+			id, no := st.policy(list, err, p["storage_policy"])
+			if no != nil {
+				return no
 			}
-			if err := c.call("GET", "/vapi/json/vapimain/storage_policy/policy_list", url.Values{"storage_id": {st.ID}}, &list); err != nil {
+			if err != nil {
 				ck.Status, ck.Detail = compat.Warn, "could not list the storage policies ("+err.Error()+"); new VMs get HCI's default policy"
 				return nil
 			}
-			var names []string
-			for _, x := range list {
-				names = append(names, x.Name)
-			}
-			id := c.policy(st.ID, p["storage_policy"])
 			used := ""
 			for _, x := range list {
 				if x.ID == id {
@@ -166,11 +168,6 @@ func Probe(o ProbeOptions) *compat.Report {
 				}
 			}
 			ck.Detail = fmt.Sprintf("%d policy(ies) on %s; new VMs use %q", len(list), st.Name, used)
-			if want := p["storage_policy"]; want != "" && !strings.EqualFold(want, used) {
-				ck.Status = compat.Warn
-				ck.Detail = fmt.Sprintf("the policy %q named in the destination is not on %s (available: %s); %q is used instead", want, st.Name, strings.Join(names, ", "), used)
-				ck.Fix = "pick one of the listed policies in the destination"
-			}
 			if len(list) == 0 {
 				ck.Status, ck.Detail = compat.Warn, "no storage policy listed for "+st.Name+"; new VMs get HCI's default"
 			}
@@ -187,7 +184,7 @@ func Probe(o ProbeOptions) *compat.Report {
 		rn.Skip(cs, "needs a working sign-in")
 	} else {
 		rn.Run(cs, func(ck *compat.Check) error {
-			cc := c.cpuFor(p["cpu"])
+			cc := c.cpuFor(p["cpu"], 0)
 			runs := ""
 			if len(cc.Supported) > 0 {
 				runs = "; every node runs: " + strings.Join(cc.Supported, ", ")
@@ -206,6 +203,14 @@ func Probe(o ProbeOptions) *compat.Report {
 				ck.Fix = "run the deep check; if the test VM does not start, set the CPU model the cluster's own VMs use in the destination's settings (parameter cpu)"
 			default:
 				ck.Detail = fmt.Sprintf("%s, %s%s", cc.Model, cc.why(), runs)
+				if cc.lacks(currentLevel) {
+					ck.Status = compat.Warn
+					ck.Detail += fmt.Sprintf(". It has no %s: Windows Server 2025, Windows 11 24H2 and Red Hat Enterprise Linux 9 and later do not start on it", dest.CPULevelText(currentLevel))
+					ck.Fix = "migrate such systems to a cluster whose nodes all run a newer model; others are not affected"
+					if cc.From == "destination" {
+						ck.Fix = "remove the CPU model from the destination's settings (parameter cpu), or set a newer one, before such systems are migrated; others are not affected"
+					}
+				}
 			}
 			return nil
 		})
@@ -339,7 +344,11 @@ func deep(rn *compat.Runner, d *driver, c *Client, st *storage, net *network, s 
 	var vm *dest.VM
 	rn.Run(s, func(ck *compat.Check) (err error) {
 		spec := &dest.VMSpec{Name: name, OS: "linux", CPUs: 1, MemoryMB: 512, DiskMB: []int64{1024}, Firmware: "bios", DiskBus: "virtio"} // VirtIO, as the VMs of a migration are created
-		p := &plan{st: st, policy: c.policy(st.ID, d.p["storage_policy"]), net: net, iso: "none,media=cdrom"}
+		list, err := c.policies(st.ID)
+		p := &plan{st: st, net: net, iso: "none,media=cdrom"}
+		if p.policy, err = st.policy(list, err, d.p["storage_policy"]); err != nil {
+			return err
+		}
 		if net != nil {
 			spec.NICs = []dest.NICSpec{{Model: dest.CopyNICModel, Connect: false}} // as a migration creates its cards
 		}
@@ -350,7 +359,7 @@ func deep(rn *compat.Runner, d *driver, c *Client, st *storage, net *network, s 
 			}
 			if derr := c.Delete(vm.ID); derr != nil {
 				rn.R.Leftover = fmt.Sprintf("%s (id %s)", name, vm.ID)
-				ck.Fix = fmt.Sprintf("delete the test VM %s (id %s) in HCI by hand", name, vm.ID)
+				ck.Fix = fmt.Sprintf("delete the test VM %s (id %s) in HCI yourself", name, vm.ID)
 				err = fmt.Errorf("%s; the test VM %s (id %s) could not be removed: %v", strings.Join(steps, ", "), name, vm.ID, derr)
 				return
 			}
@@ -393,7 +402,7 @@ func deep(rn *compat.Runner, d *driver, c *Client, st *storage, net *network, s 
 		if eerr := c.edit(vm.ID, map[string]string{"ide2": "none,media=cdrom", "boot": "cd", "bootdisk": "ide0", "use_vblk": "yes", "ostype": ostype("Windows Server 2019")}); eerr != nil {
 			// Not a failure of the destination: a cutover then gives the
 			// system an IDE disk and says so (BootDisk).
-			steps = append(steps, fmt.Sprintf("HCI did NOT take a VirtIO disk for a Windows guest type (%v): migrated Windows systems will start from IDE disks, slower and with three disks at most, until HCI's tools are installed in them", eerr))
+			steps = append(steps, fmt.Sprintf("HCI did not take a VirtIO disk for a Windows guest type (%v): migrated Windows systems will start from IDE disks, slower and with three disks at most, until HCI's tools are installed in them", eerr))
 		} else {
 			steps = append(steps, "edited as for a Windows system (VirtIO)")
 		}
@@ -409,7 +418,7 @@ func deep(rn *compat.Runner, d *driver, c *Client, st *storage, net *network, s 
 			if cfg, cerr := c.config(vm.ID); cerr == nil {
 				if cur, ok := cfg["net0"].(string); ok {
 					if eerr := c.edit(vm.ID, map[string]string{"net0": cardModel(cur, dest.FallbackNICModel), "use_vblk": "no"}); eerr != nil {
-						steps = append(steps, fmt.Sprintf("HCI did NOT change the network card from %s to %s (%v): a migrated system without the VirtIO network driver will need its cards set by hand", cardModelOf(cur), dest.FallbackNICModel, eerr))
+						steps = append(steps, fmt.Sprintf("HCI did not change the network card from %s to %s (%v): in a migrated system without the VirtIO network driver, set the type of its cards in HCI yourself", cardModelOf(cur), dest.FallbackNICModel, eerr))
 					} else {
 						steps = append(steps, fmt.Sprintf("network card changed from %s to %s (as for a system without the VirtIO network driver)", cardModelOf(cur), dest.FallbackNICModel))
 					}
@@ -431,11 +440,10 @@ func deep(rn *compat.Runner, d *driver, c *Client, st *storage, net *network, s 
 		// starts on a host that does not have it (another vendor's CPU, an
 		// older generation). Its disk and CD drive are empty: nothing
 		// boots. It is powered off again before it is deleted.
-		if perr := c.power(vm.ID, "start"); perr != nil {
+		if perr := c.powerTo(vm.ID, "start", "running", 3*time.Minute); refused(perr) {
 			ck.Fix = "read HCI's sentence: if it names the CPU, set the CPU model the cluster's own VMs use in this destination's settings (parameter cpu), then run the deep check again"
 			return fmt.Errorf("starting it (a new VM made this way would not start either): %v", perr)
-		}
-		if werr := c.waitStatus(vm.ID, "running", 3*time.Minute); werr != nil {
+		} else if werr := perr; werr != nil {
 			ck.Fix = "look at the test VM's task in HCI for why it did not start; if it names the CPU, set the CPU model the cluster's own VMs use in this destination's settings (parameter cpu), then run the deep check again"
 			return fmt.Errorf("starting it (a new VM made this way would not start either): %v", werr)
 		}

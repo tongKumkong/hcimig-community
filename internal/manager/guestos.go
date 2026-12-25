@@ -13,6 +13,7 @@ package manager
 
 import (
 	"fmt"
+	"strings"
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/platform"
@@ -79,5 +80,11 @@ func seenOS(n *Node, mc *inventory.Machine) *inventory.Machine {
 		c.PlatformOS = mc.OS
 	}
 	c.OS = n.SeenOS
+	c.Notes = nil
+	for _, note := range mc.Notes {
+		if !strings.HasPrefix(note, inventory.NotNamed) {
+			c.Notes = append(c.Notes, note)
+		}
+	}
 	return &c
 }

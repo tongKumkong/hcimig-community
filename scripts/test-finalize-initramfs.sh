@@ -10,7 +10,8 @@
 set -e
 if [ "${1:-}" != --inside ]; then
   root=$(cd "$(dirname "$0")/.." && pwd)
-  exec docker run --rm -v "$root":/src:ro "${HCIMIG_TEST_IMAGE:-ubuntu:26.04}" bash /src/scripts/test-finalize-initramfs.sh --inside
+  # /small/boot: a /boot of 4 MiB, for the cases where it is too full.
+  exec docker run --rm --tmpfs /small/boot:size=4m -v "$root":/src:ro "${HCIMIG_TEST_IMAGE:-ubuntu:26.04}" bash /src/scripts/test-finalize-initramfs.sh --inside
 fi
 
 command -v cpio >/dev/null 2>&1 || { apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq cpio >/dev/null 2>&1 || echo "FAIL the test container could not install its packages (network, or no space left in Docker)"; }
@@ -29,14 +30,15 @@ warn() { echo "[finalize] WARN: $*" >> "$OUT"; WARNINGS=$((WARNINGS+1)); }
 mark() { :; }
 fact() { local s=$1 k=$2; shift 2; echo "##hcimig step=$s status=fact key=$k msg=$*" >> "$OUT"; }
 label_like() { :; }
-edit_inplace() { local f=$1 t; shift; t=$(mktemp); if sed "$@" "$f" > "$t" && ! cmp -s "$t" "$f"; then cat "$t" > "$f"; fi; rm -f "$t"; }
+eval "$(sed -n '/^edit_inplace() {/,/^}/p; /^free_bytes() {/,/^}/p; /^put_text() {/,/^}/p; /^room_on() {/,/^}/p; /^lvm_filter() {/,/^}/p' "$FIN")"   # room_on: win_room too
 declare -A OPT
 opt()  { local v=${OPT[$1]:-}; echo "${v:-$2}"; }
 # The guest's tools are stand-ins in $R/fakebin; they see the root as $FAKE_ROOT.
-chroot() { local r=$1; shift; ( PATH="$r/fakebin:/usr/bin:/bin" FAKE_ROOT="$r" "$@" ); }
+chroot() { local r=$1; shift; [ "$1" = env ] && case "$2" in TMPDIR=*) shift 2 ;; esac; ( PATH="$r/fakebin:/usr/bin:/bin" FAKE_ROOT="$r" "$@" ); }
 eval "$(sed -n '/^# BEGIN kernels/,/^# END kernels/p' "$FIN")"
 eval "$(sed -n '/^# BEGIN initramfs/,/^# END initramfs/p' "$FIN")"
 eval "$(sed -n '/^check_virtio() {/,/^}/p' "$FIN")"
+eval "$(sed -n '/^# BEGIN starts/,/^# END starts/p' "$FIN")"; LVM_LOST=""; NAMES_OPEN=""; FOLDERS_LOST=""
 type rebuild_initramfs >/dev/null 2>&1 && type ramdisk_ready >/dev/null 2>&1 && ok "the initramfs block loads on its own" || { fail "block not found"; exit 1; }
 
 ALL="virtio_blk virtio_scsi virtio_pci virtio_net ata_piix ahci sd_mod ext4"
@@ -47,37 +49,52 @@ listing() { # the file list of a ramdisk that holds these drivers
 }
 guest() { # name tool: a fresh guest root with two kernels
   R=$T/root.$1; OUT=$T/out.$1; : > "$OUT"; WARNINGS=0; OPT=()
-  mkdir -p "$R/fakebin" "$R/boot" "$R/etc/initramfs-tools" "$R/etc/dracut.conf.d"
+  mkdir -p "$R/fakebin" "$R/boot" "$R/var/tmp" "$R/etc/initramfs-tools" "$R/etc/dracut.conf.d"
   echo 'MODULES=dep' > "$R/etc/initramfs-tools/initramfs.conf"
   for k in 5.15.0-119-generic 5.15.0-91-generic; do
     mkdir -p "$R/lib/modules/$k/kernel"; : > "$R/lib/modules/$k/modules.dep"; : > "$R/lib/modules/$k/modules.builtin"
     for m in $ALL; do : > "$R/lib/modules/$k/kernel/$m.ko.zst"; done   # the kernel has these drivers as modules
   done
+  # A made-up ramdisk is an empty file with its listing beside it; one a
+  # stand-in tool made is a real archive, which the script reads itself.
   cat > "$R/fakebin/lsinitramfs" <<'X'
 #!/bin/sh
+[ -s "$FAKE_ROOT$1" ] && exit 1
 cat "$FAKE_ROOT$1.list" 2>/dev/null
 X
   cp "$R/fakebin/lsinitramfs" "$R/fakebin/lsinitrd"
-  if [ "$2" = update-initramfs ]; then
-    cat > "$R/fakebin/update-initramfs" <<'X'
+  # The tool: writes an archive with every driver the kernel has, the files
+  # named in tool-adds, and tool-size KiB that cannot be packed.
+  cat > "$R/fakebin/tool" <<'X'
 #!/bin/sh
-echo "update-initramfs $*" >> "$FAKE_ROOT/calls"
-[ -e "$FAKE_ROOT/tool-fails" ] && { echo "E: no space left"; exit 1; }
-exit 0
+echo "${0##*/} $*" >> "$FAKE_ROOT/calls"
+case "$1" in -*) shift ;; esac
+[ -e "$FAKE_ROOT/tool-fails" ] && { echo cut > "$FAKE_ROOT$1"; echo "E: no space left"; exit 1; }
+d=$(mktemp -d) || exit 1; mkdir -p "$d/usr/bin" "$d/usr/lib/modules/$2/kernel"
+[ -e "$FAKE_ROOT/tool-forgets" ] || for m in "$FAKE_ROOT/lib/modules/$2/kernel"/*.ko*; do : > "$d/usr/lib/modules/$2/kernel/${m##*/}"; done
+for a in $(cat "$FAKE_ROOT/tool-adds" 2>/dev/null); do : > "$d/usr/bin/$a"; done
+head -c "$(cat "$FAKE_ROOT/tool-size" 2>/dev/null || echo 1)k" /dev/urandom > "$d/data"
+( cd "$d" && find . | cpio -o -H newc 2>/dev/null | gzip -c ) > "$FAKE_ROOT$1"; rm -rf "$d"
 X
+  if [ "$2" = update-initramfs ]; then
+    cp "$R/fakebin/tool" "$R/fakebin/mkinitramfs"; printf '#!/bin/sh\nexit 0\n' > "$R/fakebin/update-initramfs"
     for k in 5.15.0-119-generic 5.15.0-91-generic; do : > "$R/boot/initrd.img-$k"; done
   else
-    cat > "$R/fakebin/dracut" <<'X'
-#!/bin/sh
-echo "dracut $*" >> "$FAKE_ROOT/calls"
-exit 0
-X
+    cp "$R/fakebin/tool" "$R/fakebin/dracut"
     for k in 5.15.0-119-generic 5.15.0-91-generic; do : > "$R/boot/initramfs-$k.img"; done
   fi
   chmod +x "$R"/fakebin/*
   : > "$R/calls"
 }
 calls() { wc -l < "$R/calls" | tr -d ' '; }
+# noted KVER: update-initramfs' own note of the ramdisk it made, as it was before.
+noted() {
+  N=$R/var/lib/initramfs-tools/$1; mkdir -p "${N%/*}"; echo "0123  /boot/initrd.img-$1" > "$N"
+  printf '#!/bin/sh\n[ ! -e "$FAKE_ROOT/no-sum" ] && [ -s "$FAKE_ROOT$1" ] && echo "4567  $1"\n' > "$R/fakebin/sha1sum"; chmod +x "$R/fakebin/sha1sum"
+}
+# built KVER...: the tool was run for exactly these kernels, none of them
+# told to write into /boot.
+built() { [ "$(awk '{print $NF}' "$R/calls" | tr '\n' ' ')" = "$*${1:+ }" ] && ! grep -q ' /boot/' "$R/calls"; }
 want() { # description, condition already evaluated as $?
   [ "$2" = 0 ] && ok "$1" || { fail "$1"; echo "--- output"; cat "$OUT"; echo "--- calls"; cat "$R/calls"; }
 }
@@ -95,9 +112,25 @@ grep -q 'ramdisk kept' "$OUT"; want "the log says the ramdisks were kept" $?
 guest one update-initramfs
 listing 5.15.0-119-generic $ALL > "$R/boot/initrd.img-5.15.0-119-generic.list"
 listing 5.15.0-91-generic virtio_blk virtio_pci ata_piix sd_mod > "$R/boot/initrd.img-5.15.0-91-generic.list"
-rebuild_initramfs
-[ "$INITRD_OK" = 1 ] && [ "$INITRD_KEPT" = 1 ] && [ "$INITRD_REBUILT" = 1 ] && [ "$(cat "$R/calls")" = "update-initramfs -u -k 5.15.0-91-generic" ]; want "only the ramdisk that lacks a driver is rebuilt" $?
+noted 5.15.0-91-generic; rebuild_initramfs
+[ "$INITRD_OK" = 1 ] && [ "$INITRD_KEPT" = 1 ] && [ "$INITRD_REBUILT" = 1 ] && built 5.15.0-91-generic; want "only the ramdisk that lacks a driver is rebuilt" $?
 grep -q 'key=lacks msg=/boot/initrd.img-5.15.0-91-generic: virtio_scsi' "$OUT"; want "the record names the missing driver" $?
+[ "$(cat "$N")" = "4567  /boot/initrd.img-5.15.0-91-generic" ]; want "update-initramfs' own note of the ramdisk follows" $?
+
+# 2b. The listing tool of Ubuntu 14.04 prints the file's name and fails at the
+#     processor microcode in front of the ramdisk, that of Debian 7 prints the
+#     name and ends well.
+for rc in 2 0; do
+  guest early$rc update-initramfs; printf '#!/bin/sh\necho "$1"\nexit %s\n' $rc > "$R/fakebin/lsinitramfs"
+  for k in 5.15.0-119-generic 5.15.0-91-generic; do
+    FAKE_ROOT=$R "$R/fakebin/mkinitramfs" -o "/boot/initrd.img-$k" $k; mkdir -p "$T/kernel/x86/microcode"; : > "$T/kernel/x86/microcode/GenuineIntel.bin"
+    { ( cd "$T" && find kernel | cpio -o -H newc --quiet ); cat "$R/boot/initrd.img-$k"; } > "$T/early"; cp "$T/early" "$R/boot/initrd.img-$k"
+  done
+  : > "$R/calls"; rebuild_initramfs
+  [ "$INITRD_OK" = 1 ] && [ "$INITRD_KEPT" = 2 ] && [ "$WARNINGS" = 0 ] && [ "$(calls)" = 0 ]; want "a listing tool that knows no microcode in front (status $rc): the ramdisk is read without it" $?
+  OPT[fix_rebuild_ramdisk]=1; rebuild_initramfs
+  [ "$INITRD_OK" = 1 ] && [ "$INITRD_REBUILT" = 2 ] && [ "$WARNINGS" = 0 ]; want "nor is a new one refused by what that tool says" $?
+done
 
 # 3. Drivers built into the kernel count.
 guest builtin update-initramfs
@@ -112,18 +145,58 @@ rebuild_initramfs
 guest unreadable update-initramfs
 listing 5.15.0-119-generic $ALL > "$R/boot/initrd.img-5.15.0-119-generic.list"
 rebuild_initramfs
-[ "$INITRD_OK" = 1 ] && [ "$INITRD_REBUILT" = 1 ] && [ "$(cat "$R/calls")" = "update-initramfs -u -k 5.15.0-91-generic" ]; want "a ramdisk that cannot be listed is rebuilt" $?
+[ "$INITRD_OK" = 1 ] && [ "$INITRD_REBUILT" = 1 ] && built 5.15.0-91-generic; want "a ramdisk that cannot be listed is rebuilt" $?
 guest forced update-initramfs
 for k in 5.15.0-119-generic 5.15.0-91-generic; do listing $k $ALL > "$R/boot/initrd.img-$k.list"; done
-OPT[fix_rebuild_ramdisk]=1
+OPT[fix_rebuild_ramdisk]=1; noted 5.15.0-91-generic; : > "$R/no-sum"
 rebuild_initramfs
 [ "$INITRD_OK" = 1 ] && [ "$INITRD_REBUILT" = 2 ] && [ "$(calls)" = 2 ]; want "the fix_rebuild_ramdisk option rebuilds every ramdisk" $?
+[ "$(cat "$N")" = "0123  /boot/initrd.img-5.15.0-91-generic" ]; want "a note that cannot be made anew is not left empty" $?
+
+# 4b. LVM's settings were changed for the new disks (the step before this
+#     one). What counts is what a ramdisk itself holds of the old ones.
+LVM_LIST=devices/system.devices; LVM_HOW=names
+guest lvmlist update-initramfs
+for k in 5.15.0-119-generic 5.15.0-91-generic; do { listing $k $ALL; echo etc/lvm; echo etc/lvm/lvm.conf; echo etc/lvm/devices; echo etc/lvm/lvmlocal.conf; } > "$R/boot/initrd.img-$k.list"; done
+LVM_CHANGED=list; rebuild_initramfs
+[ "$INITRD_OK" = 1 ] && [ "$INITRD_KEPT" = 2 ] && [ "$(calls)" = 0 ] && ! grep -q lacks "$OUT"; want "LVM's list was moved aside: ramdisks that never held it are kept, also with an lvm.conf in them" $?
+echo etc/lvm/devices/system.devices >> "$R/boot/initrd.img-5.15.0-91-generic.list"; rebuild_initramfs
+[ "$INITRD_OK" = 1 ] && built 5.15.0-91-generic && grep -q 'key=lacks msg=/boot/initrd.img-5.15.0-91-generic: the changed settings of LVM (etc/lvm/devices/system.devices)' "$OUT"; want "only the one that holds the list is made again, and the record says why" $?
+packed() { # KVER LVM.CONF: a real ramdisk with every driver and this file
+  local d m; d=$(mktemp -d); mkdir -p "$d/etc/lvm" "$d/usr/lib/modules/$1/kernel"; : > "$d/init"; printf '%b' "$2" > "$d/etc/lvm/lvm.conf"
+  for m in $ALL; do : > "$d/usr/lib/modules/$1/kernel/$m.ko"; done
+  ( cd "$d" && find . | cpio -o -H newc 2>/dev/null | gzip -c ) > "$R/boot/initrd.img-$1"; rm -rf "$d"
+}
+guest lvmfilter update-initramfs
+packed 5.15.0-119-generic 'devices {\n\t# filter = [ "a|^/dev/sda|" ]\n\tscan = "/dev"\n}\n'; packed 5.15.0-91-generic 'devices {\n\tfilter = [ "a|^/dev/sda|",\n\t\t"r|.*|" ]\n}\n'
+LVM_CHANGED=" filter"; rebuild_initramfs
+[ "$INITRD_OK" = 1 ] && [ "$INITRD_KEPT" = 1 ] && built 5.15.0-91-generic && grep -q 'generic: the changed settings of LVM (etc/lvm/lvm.conf)' "$OUT"; want "a filter was changed: only a ramdisk whose own lvm.conf has it is made again, not one with the comment" $?
+mkdir -p "$R/etc/lvm"; printf 'devices {\n\tfilter = [ "a|^/dev/sda|" ]\n}\n' > "$R/etc/lvm/lvm.conf"
+LVM_CHANGED=list; packed 5.15.0-91-generic 'devices {\n\tfilter = [ "a|^/dev/sda|" ]\n}\nglobal {\n\tlocking_type = 4\n}\n'; : > "$R/calls"
+printf '#!/bin/sh\n: > "$FAKE_ROOT/asked"\nexit 1\n' > "$R/fakebin/lsinitramfs"; rebuild_initramfs
+[ "$INITRD_KEPT" = 2 ] && [ "$(calls)" = 0 ]; want "a filter that was not changed is no reason" $?
+[ ! -e "$R/asked" ]; want "a ramdisk that can be read from here is not listed by the system's own slow tool" $?
+# The administrator changed it, and made no ramdisk after that.
+LVM_CHANGED=""; LVM_PVS="id rl /dev/vda3"; sleep 1; printf 'devices {\n\t# filter = [ "a|^/dev/sda|" ]\n}\n' > "$R/etc/lvm/lvm.conf"; rebuild_initramfs
+[ "$INITRD_OK" = 1 ] && [ "$INITRD_KEPT" = 1 ] && built 5.15.0-91-generic && grep -q '91-generic: the changed settings of LVM (etc/lvm/lvm.conf)' "$OUT"; want "a filter that only the ramdisk still has: it is made again" $?
+LVM_PVS=""; packed 5.15.0-91-generic 'devices {\n\tfilter = [ "a|^/dev/sda|" ]\n}\n'; : > "$R/calls"; rebuild_initramfs
+[ "$INITRD_KEPT" = 2 ] && [ "$(calls)" = 0 ]; want "without LVM on the disks it is no reason" $?
+guest strange update-initramfs; printf '#!/bin/sh\ncat "$FAKE_ROOT$1.list"\n' > "$R/fakebin/lsinitramfs"
+for k in 5.15.0-119-generic 5.15.0-91-generic; do echo "packed in a way of its own" > "$R/boot/initrd.img-$k"; { echo init; listing $k $ALL; } > "$R/boot/initrd.img-$k.list"; done
+rebuild_initramfs
+[ "$INITRD_OK" = 1 ] && [ "$INITRD_KEPT" = 2 ] && [ "$(calls)" = 0 ]; want "one packed in a way that is not known here is listed by that tool" $?
+guest lvmunread update-initramfs
+for k in 5.15.0-119-generic 5.15.0-91-generic; do listing $k $ALL > "$R/boot/initrd.img-$k.list"; done
+echo etc/lvm/lvm.conf >> "$R/boot/initrd.img-5.15.0-91-generic.list"
+LVM_CHANGED=" filter"; rebuild_initramfs; LVM_CHANGED=""
+[ "$INITRD_OK" = 1 ] && built 5.15.0-91-generic; want "an lvm.conf that cannot be read counts as the old one" $?
 
 # 5. The tool fails: said plainly, and the adaptation knows.
 guest fails update-initramfs
 : > "$R/tool-fails"
 rebuild_initramfs
-[ "$INITRD_OK" = 0 ] && grep -q 'WARN: update-initramfs failed for kernel' "$OUT" && grep -q 'initramfs was NOT rebuilt' "$OUT"; want "a failing rebuild is reported, not hidden" $?
+[ "$INITRD_OK" = 0 ] && grep -q 'WARN: update-initramfs failed for kernel' "$OUT" && grep -q 'initramfs was not rebuilt' "$OUT"; want "a failing rebuild is reported, not hidden" $?
+[ ! -s "$R/boot/initrd.img-5.15.0-91-generic" ] && [ -z "$(ls "$R/var/tmp")" ]; want "what the failing tool left behind is not in /boot, nor anywhere else" $?
 
 # 6. A Red Hat style system (dracut, ramdisk made for the old hardware only):
 #    rebuilt per kernel; one that is already generic is kept.
@@ -131,8 +204,56 @@ guest dracut dracut
 listing 5.15.0-119-generic vmw_pvscsi sd_mod ext4 > "$R/boot/initramfs-5.15.0-119-generic.img.list"
 listing 5.15.0-91-generic $ALL > "$R/boot/initramfs-5.15.0-91-generic.img.list"
 rebuild_initramfs
-[ "$INITRD_OK" = 1 ] && [ "$INITRD_KEPT" = 1 ] && [ "$INITRD_REBUILT" = 1 ] && [ "$(cat "$R/calls")" = "dracut -f /boot/initramfs-5.15.0-119-generic.img 5.15.0-119-generic" ]; want "dracut: the ramdisk made for the old hardware is rebuilt, the generic one kept" $?
+[ "$INITRD_OK" = 1 ] && [ "$INITRD_KEPT" = 1 ] && [ "$INITRD_REBUILT" = 1 ] && built 5.15.0-119-generic; want "dracut: the ramdisk made for the old hardware is rebuilt, the generic one kept" $?
 grep -q 'hostonly="no"' "$R/etc/dracut.conf.d/99-hcimig.conf"; want "dracut is set to build generic ramdisks from now on" $?
+
+# 6a. The new ramdisk is looked through before it takes the old one's place.
+guest forgets dracut; : > "$R/tool-forgets"
+listing 5.15.0-119-generic $ALL > "$R/boot/initramfs-5.15.0-119-generic.img.list"
+listing 5.15.0-91-generic sd_mod > "$R/boot/initramfs-5.15.0-91-generic.img.list"
+rebuild_initramfs
+[ ! -s "$R/boot/initramfs-5.15.0-91-generic.img" ] && grep -q 'WARN: the ramdisk dracut built for kernel 5.15.0-91-generic does not carry the disk drivers' "$OUT" && [ "$INITRD_OK" = 1 ]; want "a new ramdisk without the drivers is not used; the kernel that starts has a good one" $?
+guest lvmlost dracut
+for k in 5.15.0-119-generic 5.15.0-91-generic; do { listing $k sd_mod; echo usr/sbin/lvm; } > "$R/boot/initramfs-$k.img.list"; done
+rebuild_initramfs
+[ "$INITRD_OK" = 0 ] && [ ! -s "$R/boot/initramfs-5.15.0-119-generic.img" ] && grep -q 'WARN: .*had lost what the system needs to find its root disk (lvm ' "$OUT"; want "nor one that no longer opens LVM" $?
+echo lvm > "$R/tool-adds"; : > "$OUT"; : > "$R/calls"; rebuild_initramfs
+[ "$INITRD_OK" = 1 ] && [ "$INITRD_REBUILT" = 2 ] && [ -s "$R/boot/initramfs-5.15.0-119-generic.img" ] && ramdisk_has 5.15.0-91-generic /boot/initramfs-5.15.0-91-generic.img; want "one that has both takes its place" $?
+
+# 6a2. A /boot that is nearly full (4 MiB here). What fits beside the old
+#      one, or in its place, is written; what does not is not begun.
+small() { # KiB of the old ramdisks, KiB of the new ones
+  guest small dracut; mv "$R" "$T/small.src"; rm -rf /small/boot/* /small/[a-ac-z]*; mv "$T/small.src"/boot/* /small/boot/; rmdir "$T/small.src/boot"; mv "$T/small.src"/* /small/; rm -rf "$T/small.src"; R=/small
+  for k in 5.15.0-119-generic 5.15.0-91-generic; do
+    d=$(mktemp -d); mkdir -p "$d/usr/lib/modules/$k"; : > "$d/usr/lib/modules/$k/sd_mod.ko"; head -c "$1k" /dev/urandom > "$d/data"
+    ( cd "$d" && find . | cpio -o -H newc 2>/dev/null | gzip -c ) > "$R/boot/initramfs-$k.img"; rm -rf "$d"; : > "$R/boot/vmlinuz-$k"
+    cp "$R/boot/initramfs-$k.img" "$T/small-$k"
+  done
+  echo "$2" > "$R/tool-size"
+}
+same() { cmp -s "$T/small-$1" "$R/boot/initramfs-$1.img"; }
+small 900 700; rebuild_initramfs
+[ "$INITRD_OK" = 1 ] && [ "$INITRD_REBUILT" = 2 ] && [ "$WARNINGS" = 0 ] && [ -z "$(ls "$R/boot" | grep hcimig)" ]; want "room for both: replaced, nothing left beside them" $?
+small 1300 1500; rebuild_initramfs
+[ "$INITRD_OK" = 1 ] && [ "$INITRD_REBUILT" = 2 ] && [ "$WARNINGS" = 0 ] && ramdisk_has 5.15.0-119-generic /boot/initramfs-5.15.0-119-generic.img && ramdisk_has 5.15.0-91-generic /boot/initramfs-5.15.0-91-generic.img; want "room only in the place of the old one: replaced there" $?
+small 1300 2600; rebuild_initramfs
+[ "$INITRD_OK" = 0 ] && same 5.15.0-119-generic && same 5.15.0-91-generic && grep -q 'WARN: .*was not put in place: /boot is too full for it (it needs 3 MiB; 2 MiB are free, and the one it replaces has 2 MiB)' "$OUT"; want "no room either way: not begun, every ramdisk is as it was, and it is said with the numbers" $?
+[ -z "$(ls "$R/var/tmp")" ]; want "and what was built aside is gone" $?
+# The write goes wrong half way: the old one goes back.
+small 1300 1500; cat() { if [ $# = 1 ] && case "$1" in */new-*) true ;; *) false ;; esac; then head -c 300000 "$1"; else command cat "$@"; fi; }
+rebuild_initramfs; unset -f cat
+[ "$INITRD_OK" = 0 ] && same 5.15.0-119-generic && same 5.15.0-91-generic && grep -q 'WARN: .*it could not be written to /boot. /boot/initramfs-5.15.0-119-generic.img is as it was' "$OUT"; want "a write that breaks off: the old ramdisk is back, whole" $?
+# The kernel that starts by default has no ramdisk at all.
+small 900 700; rm -f "$R/boot/initramfs-5.15.0-119-generic.img"; rebuild_initramfs
+[ "$INITRD_OK" = 0 ] && [ "$INITRD_REBUILT" = 1 ] && grep -q 'WARN: kernel 5.15.0-119-generic, which this system starts by default, has no ramdisk' "$OUT"; want "the default kernel without a ramdisk: another kernel's does not make up for it" $?
+
+# 6a3. A setting on a file system that is full: a write empties the file
+#      first, so it is not begun.
+rm -rf /small/boot/*; R=/small; OUT=$T/out.full; : > "$OUT"; printf 'UUID=1 / ext4\n/dev/sda2 /data ext4\n' > "$R/boot/fstab"; command cp "$R/boot/fstab" "$T/fstab.was"
+head -c 8m /dev/zero > "$R/boot/fill" 2>/dev/null
+edit_inplace "$R/boot/fstab" 's#/dev/sda2#UUID=2#'; rc=$?
+[ "$rc" = 2 ] && cmp -s "$T/fstab.was" "$R/boot/fstab" && grep -q 'WARN: /boot/fstab could not be changed (0 bytes free on its file system): it is as it was' "$OUT"; want "a full file system: the file keeps its text, and it is said" $?
+rm -f "$R/boot/fill"; edit_inplace "$R/boot/fstab" 's#/dev/sda2#UUID=2#' && grep -q '^UUID=2 /data' "$R/boot/fstab" && { edit_inplace "$R/boot/fstab" 's#/dev/sda2#UUID=2#'; [ $? = 1 ]; }; want "with room it is changed; nothing to change is told apart" $?
 
 # 6b. A folder under /lib/modules that is no kernel: a third party's driver made for a kernel
 #     that is not installed, with the ramdisk made for it (Anolis OS 8.9 as installed; the lab,
@@ -181,6 +302,13 @@ grep -q "run on the new VM: sudo rm /boot/config-$O /boot/initrd.img-$O" "$OUT";
 mkdir -p "$R/var/lib/dpkg/info"; printf '/boot/config-%s\n' "$O" > "$R/var/lib/dpkg/info/linux-image-$O.list"; : > "$R/boot/System.map-$O"
 : > "$OUT"; WARNINGS=0; check_virtio
 [ "$WARNINGS" = 1 ] && [ -e "$R/boot/config-$O" ] && [ -e "$R/boot/initrd.img-$O" ] && [ ! -d "$R/var/backups/hcimig-leftover-kernel-$O" ]; want "a file a package still owns: nothing is moved, the suggestion is given" $?
+# Nobody owns them, /boot is a file system of its own, and the root has no room for them.
+was=$R; rm -rf /small/boot/* /small/[a-ac-z]*; cp -a "$R/." /small/; R=/small; rm -f "$R/var/lib/dpkg/info/linux-image-$O.list"
+: > "$OUT"; WARNINGS=0; SPARE=1000000000000 check_virtio
+[ "$WARNINGS" = 1 ] && [ -e "$R/boot/config-$O" ] && [ -e "$R/boot/initrd.img-$O" ] && [ ! -d "$R/var/backups/hcimig-leftover-kernel-$O" ]; want "no room on the root file system: nothing is moved, the suggestion is given" $?
+: > "$OUT"; WARNINGS=0; check_virtio
+[ "$WARNINGS" = 0 ] && [ ! -e "$R/boot/config-$O" ] && [ -e "$R/var/backups/hcimig-leftover-kernel-$O/config-$O" ]; want "room there: they are moved from a /boot of its own too" $?
+rm -rf /small/boot/* /small/[a-ac-z]*; R=$was
 # Nobody owns them (the packages were removed): moved aside, said, no warning.
 rm -f "$R/var/lib/dpkg/info/linux-image-$O.list"; printf '/boot/vmlinuz-6.8.0-155-generic\n' > "$R/var/lib/dpkg/info/linux-image-6.8.0-155-generic.list"
 : > "$OUT"; WARNINGS=0; check_virtio
@@ -196,15 +324,16 @@ B="$R/var/backups/hcimig-leftover-kernel-$O"
 #    the system had is kept beside it.
 old_guest() { # name kernel modules-the-kernel-has...
   R=$T/root.$1; OUT=$T/out.$1; : > "$OUT"; WARNINGS=0; OPT=(); K=$2; shift 2
-  mkdir -p "$R/fakebin" "$R/boot" "$R/etc" "$R/lib/modules/$K/kernel"; : > "$R/lib/modules/$K/modules.dep"
+  mkdir -p "$R/fakebin" "$R/boot" "$R/etc" "$R/var/tmp" "$R/lib/modules/$K/kernel"; : > "$R/lib/modules/$K/modules.dep"
   for m in "$@"; do : > "$R/lib/modules/$K/kernel/$m.ko"; done
   cat > "$R/fakebin/mkinitrd" <<'X'
 #!/bin/sh
 # stand-in: writes a gzip cpio archive that holds the drivers asked for
 echo "mkinitrd $*" >> "$FAKE_ROOT/calls"
-[ -e "$FAKE_ROOT/tool-fails" ] && { echo "No module x found"; : > "$FAKE_ROOT$3"; exit 1; }
-d=$(mktemp -d); mkdir -p "$d/lib"; cat "$FAKE_ROOT/new-init" > "$d/init" 2>/dev/null || echo init > "$d/init"; img=
-for a in "$@"; do case "$a" in --with=*) : > "$d/lib/${a#--with=}.ko" ;; /boot/*) img=$a ;; esac; done
+img=; for a in "$@"; do case "$a" in /*) img=$a ;; esac; done
+[ -e "$FAKE_ROOT/tool-fails" ] && { echo "No module x found"; : > "$FAKE_ROOT$img"; exit 1; }
+d=$(mktemp -d) || exit 1; mkdir -p "$d/lib"; cat "$FAKE_ROOT/new-init" > "$d/init" 2>/dev/null || echo init > "$d/init"
+for a in "$@"; do case "$a" in --with=*) : > "$d/lib/${a#--with=}.ko" ;; esac; done
 ( cd "$d" && find . | cpio -o -H newc 2>/dev/null | gzip -c ) > "$FAKE_ROOT$img"; rm -rf "$d"
 X
   chmod +x "$R"/fakebin/*; : > "$R/calls"
@@ -289,6 +418,10 @@ INITRD_OK=1; check_virtio
 printf 'LABEL=/ / ext3 defaults 1 1\n/dev/hdc /media/cdrom auto noauto 0 0\n/dev/hda3 swap swap defaults 0 0\n' > "$R/etc/fstab"
 : > "$OUT"; check_virtio
 [ "$VIRTIO_OK" = 0 ] && grep -q 'fstab still names a disk' "$OUT"; want "fstab: a line that names a partition of the disk still keeps it on IDE" $?
+# A disk that was left out of the copy: IDE brings none of these names back, and hides the fourth disk.
+for x in '/dev/cciss/c0d1p1 swap swap defaults 0 0' '/dev/nvme1n1p1 /backup xfs defaults,nofail 0 2' '/dev/sdb1 /backup ext3 defaults,nofail 0 2'; do
+  printf 'LABEL=/ / ext3 defaults 1 1\n%s\n' "$x" > "$R/etc/fstab"; : > "$OUT"; check_virtio; [ "$VIRTIO_OK" = 1 ]; want "fstab: \"$x\" does not" $?
+done
 
 # 11. Kernels that run only on a Xen host (Red Hat 5, SUSE 11): not counted
 # when there is another, and the boot menu starts an ordinary one.
@@ -306,6 +439,10 @@ printf '# Modified by YaST2\ndefault 2\ntimeout 8\n\ntitle Failsafe -- SLES 11\n
 xen_menu
 grep -qx 'default 1' "$R/boot/grub/menu.lst" && [ "$(grep -c . "$R/boot/grub/menu.lst")" = 13 ] && [ "$WARNINGS" = 0 ] && grep -q 'starts entry 1, with an ordinary kernel (SLES 11 SP3)' "$OUT" && grep -q 'guest tools do not install while it is there' "$OUT"; want "the menu no longer starts the Xen hypervisor, nor the failsafe entry" $?
 cp "$R/boot/grub/menu.lst" "$T/menu1"; xen_menu; cmp -s "$T/menu1" "$R/boot/grub/menu.lst"; want "a second run changes nothing" $?
+# No room for the new text of the menu: it stays, and what to do at the console is said.
+sed -i 's/^default 1$/default 2/' "$R/boot/grub/menu.lst"; cp "$R/boot/grub/menu.lst" "$T/menu1"; : > "$OUT"; WARNINGS=0
+was=$(declare -f free_bytes); free_bytes() { echo 0; }; xen_menu; eval "$was"
+cmp -s "$T/menu1" "$R/boot/grub/menu.lst" && [ "$WARNINGS" = 2 ] && grep -q 'choose the entry with number 1 ' "$OUT" && ! grep -q 'the menu now starts' "$OUT"; want "no room for the menu: it stays, and nobody says it was changed" $?
 # A Xen guest: the menu starts the Xen kernel itself (no hypervisor line), and has no default line.
 xen_guest el5x 2.6.18-194.el5xen:xen 2.6.18-194.el5:plain
 printf 'timeout=5\ntitle CentOS (2.6.18-194.el5xen)\n\troot (hd0,0)\n\tkernel /vmlinuz-2.6.18-194.el5xen ro root=LABEL=/\ntitle CentOS (2.6.18-194.el5)\n\troot (hd0,0)\n\tkernel /vmlinuz-2.6.18-194.el5 ro root=LABEL=/\n' > "$R/boot/grub/grub.conf"; ln -s ./grub.conf "$R/boot/grub/menu.lst"
@@ -318,12 +455,54 @@ xen_menu; cmp -s "$T/ok" "$R/boot/grub/grub.conf" && [ "$WARNINGS" = 0 ]; want "
 # Nothing but Xen kernels; and an ordinary kernel without an entry.
 xen_guest el5only 2.6.18-194.el5xen:xen
 [ "$(guest_kernels)" = 2.6.18-194.el5xen ]; want "with nothing else the Xen kernel is still listed" $?
-xen_menu; [ "$WARNINGS" = 1 ] && grep -q 'the new VM will NOT start' "$OUT"; want "only Xen kernels: said loudly" $?
+xen_menu; [ "$WARNINGS" = 1 ] && grep -q 'the new VM will not start' "$OUT"; want "only Xen kernels: said loudly" $?
 xen_guest el5noentry 2.6.18-194.el5xen:xen 2.6.18-194.el5:plain
 printf 'default=0\ntitle Xen\n\tkernel /vmlinuz-2.6.18-194.el5xen ro\n' > "$R/boot/grub/grub.conf"
 xen_menu; [ "$WARNINGS" = 1 ] && grep -q 'no entry starts an ordinary kernel' "$OUT"; want "no entry with an ordinary kernel: said" $?
 # A kernel that carries Xen beside everything else is an ordinary one.
 xen_guest pv 4.18.0-513.el8.x86_64:pvops; xen_menu
 [ ! -s "$OUT" ] && [ "$(guest_kernels)" = 4.18.0-513.el8.x86_64 ]; want "a kernel with Xen built in beside the rest is left alone" $?
+
+# Which kernel the system starts, and whether it finds the new disk.
+decide() { read_boot_entries; rebuild_initramfs; check_virtio; STARTS=""; STARTS_WHY=""; starts_linux; }
+# An update found /boot full: the newer kernel has its modules and its file, no
+# ramdisk and no entry in the menu. /boot/vmlinuz points at it already.
+halfway() { # GUEST: the entries come from standard input
+  guest "$1" update-initramfs; listing 5.15.0-91-generic $ALL > "$R/boot/initrd.img-5.15.0-91-generic.list"
+  rm "$R/boot/initrd.img-5.15.0-119-generic"; for k in 5.15.0-119-generic 5.15.0-91-generic; do echo kernel > "$R/boot/vmlinuz-$k"; echo kernel/drivers/block/loop.ko > "$R/lib/modules/$k/modules.builtin"; done
+  ln -s vmlinuz-5.15.0-119-generic "$R/boot/vmlinuz"; mkdir -p "$R/boot/grub"; cat > "$R/boot/grub/grub.cfg"; decide
+}
+halfway half <<'X'
+menuentry 'Ubuntu, with Linux 5.15.0-91-generic' {
+	linux	/vmlinuz-5.15.0-91-generic root=UUID=u ro
+	initrd	/initrd.img-5.15.0-91-generic
+}
+X
+[ "$(boot_kernels)" = 5.15.0-91-generic ] && [ "$INITRD_OK$VIRTIO_OK" = 11 ] && [ "$STARTS" = yes ] && [ "$WARNINGS" = 0 ]; want "a newer kernel that no entry of the menu names holds nothing back: VirtIO, starts=yes" $?
+echo cut > "$R/boot/initrd.img-5.15.0-119-generic"; [ "$(boot_kernels)" = 5.15.0-119-generic ]; want "with a ramdisk it counts: a menu that is read here need not be the one that starts" $?
+halfway halfmenu <<'X'
+menuentry 'Ubuntu, with Linux 5.15.0-119-generic' {
+	linux	/vmlinuz-5.15.0-119-generic root=UUID=u ro
+}
+menuentry 'Ubuntu, with Linux 5.15.0-91-generic' {
+	linux	/vmlinuz-5.15.0-91-generic root=UUID=u ro
+	initrd	/initrd.img-5.15.0-91-generic
+}
+X
+[ "$STARTS" = no ] && case "$STARTS_WHY" in "kernel 5.15.0-119-generic, "*) true ;; *) false ;; esac; want "one that the menu does name, without a ramdisk: starts=no" $?
+# Everything built in and no ramdisk, the kernel's file by a name of its own, LILO (Slackware).
+alone() { # GUEST VERSION FILE
+  R=$T/root.$1; OUT=$T/out.$1; : > "$OUT"; WARNINGS=0; OPT=(); mkdir -p "$R/fakebin" "$R/boot" "$R/etc" "$R/var/tmp" "$R/lib/modules/$2/kernel"
+  printf '#!/bin/sh\necho "$*" >> "$FAKE_ROOT/calls"; exit 1\n' > "$R/fakebin/mkinitrd"; chmod +x "$R/fakebin/mkinitrd"; : > "$R/calls"
+  : > "$R/lib/modules/$2/modules.dep"; echo kernel > "$R/boot/$3"; ln -s "$3" "$R/boot/vmlinuz"; echo 'image = /boot/vmlinuz' > "$R/etc/lilo.conf"
+}
+alone slack15 5.15.19 vmlinuz-huge-5.15.19; for m in $ALL; do echo "kernel/$m.ko"; done > "$R/lib/modules/5.15.19/modules.builtin"
+decide; [ "$STARTS" = ide ] && [ "$(calls)" = 0 ]; want "a kernel with everything built in, under a name of its own: starts=ide" $?
+alone slack13 2.6.29.6-smp vmlinuz-huge-smp-2.6.29.6-smp; cp "$R/boot/vmlinuz-huge-smp-2.6.29.6-smp" "$R/boot/vmlinuz-generic-smp-2.6.29.6-smp"; echo 'CONFIG_ATA_PIIX=m' > "$R/boot/config-generic-smp-2.6.29.6-smp"; printf 'CONFIG_ATA_PIIX=y\nCONFIG_BLK_DEV_SD=y\n' > "$R/boot/config-huge-smp-2.6.29.6-smp"
+decide; [ "$STARTS" = ide ]; want "the same before modules.builtin: by the configuration beside its file" $?
+alone slackgen 5.15.19 vmlinuz-generic-5.15.19; echo kernel/drivers/block/loop.ko > "$R/lib/modules/5.15.19/modules.builtin"; echo ramdisk > "$R/boot/initrd.gz"
+decide; [ "$STARTS" = unknown ]; want "a ramdisk that only LILO knows: whether it starts is not known" $?
+alone own 2.6.27.10 vmlinuz-2.6.27.10; mkdir -p "$R/boot/grub"; printf 'default=0\ntitle own\n\tkernel /vmlinuz-2.6.27.10 ro root=/dev/sda2\n' > "$R/boot/grub/grub.conf"
+decide; [ "$STARTS" = unknown ]; want "an own kernel without a ramdisk, and no file that says what is built in: not known either" $?
 
 [ "$FAILS" = 0 ] && echo "PASS" || { echo "$FAILS check(s) failed"; exit 1; }

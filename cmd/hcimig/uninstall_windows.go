@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -90,6 +91,83 @@ func windowsSelfDelete(p string) (string, error) {
 		}
 	}
 	return "at-restart", nil
+}
+
+var (
+	procFinalPathName = syscall.NewLazyDLL("kernel32.dll").NewProc("GetFinalPathNameByHandleW")
+	procSetFileInfo   = syscall.NewLazyDLL("kernel32.dll").NewProc("SetFileInformationByHandle")
+)
+
+const (
+	flagFolderToo  = 0x02000000 // FILE_FLAG_BACKUP_SEMANTICS
+	flagLinkItself = 0x00200000 // FILE_FLAG_OPEN_REPARSE_POINT
+	readAttributes = 0x80       // FILE_READ_ATTRIBUTES
+)
+
+// pathOf is where the opened file or folder really lies, with a drive letter; ""
+// when Windows does not say.
+func pathOf(h syscall.Handle) string {
+	buf := make([]uint16, 1<<15)
+	n, _, _ := procFinalPathName.Call(uintptr(h), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0)
+	if n == 0 || int(n) >= len(buf) {
+		return ""
+	}
+	return strings.TrimPrefix(syscall.UTF16ToString(buf[:n]), `\\?\`)
+}
+
+// profilesRoot is the folder with the profiles of this Windows' people, where it
+// really lies (an administrator may have moved it, with a link at C:\Users). It is
+// the folder of "Public", which every account is told, the system account too.
+func profilesRoot() string {
+	public := os.Getenv("PUBLIC")
+	if public == "" {
+		return ""
+	}
+	return realFolder(filepath.Dir(public))
+}
+
+// realFolder is where folder p really lies, by its long name; "" when it cannot be
+// opened.
+func realFolder(p string) string {
+	n, err := syscall.UTF16PtrFromString(p)
+	if err != nil {
+		return ""
+	}
+	h, err := syscall.CreateFile(n, readAttributes, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE, nil, syscall.OPEN_EXISTING, flagFolderToo, 0)
+	if err != nil {
+		return ""
+	}
+	defer syscall.CloseHandle(h)
+	return pathOf(h)
+}
+
+// removeExactly deletes the file or the empty folder p, when that is what lies at
+// this path. It is opened first, a link as the link; then its real path is looked
+// at, and it is deleted through the same handle: a link that somebody puts there
+// in between, or on the way there, leads nowhere.
+func removeExactly(p string) error {
+	n, err := syscall.UTF16PtrFromString(p)
+	if err != nil {
+		return err
+	}
+	h, err := syscall.CreateFile(n, accessDelete|readAttributes, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE, nil,
+		syscall.OPEN_EXISTING, flagFolderToo|flagLinkItself, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.CloseHandle(h)
+	var fi syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(h, &fi); err != nil {
+		return err
+	}
+	if at := pathOf(h); fi.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 || !strings.EqualFold(at, p) {
+		return errors.New("a link leads there; not touched")
+	}
+	yes := byte(1) // FILE_DISPOSITION_INFO.DeleteFile
+	if r, _, e := procSetFileInfo.Call(uintptr(h), 4, uintptr(unsafe.Pointer(&yes)), 1); r == 0 {
+		return e
+	}
+	return nil
 }
 
 // startDetached starts a program that goes on after this one has exited

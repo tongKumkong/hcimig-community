@@ -76,18 +76,13 @@ hw() { # name disk-bus nic driver-of-the-disk driver-of-the-card [more boottest.
   n=$1 db=$2 nic=$3 dd=$4 nd=$5; shift 5
   run "$n" --iso "$d/hcimig-boot.iso" --bus usb-xhci --disk-bus "$db" --nic "$nic" --expect "$receiver" "$@" \
     --after "lsmod | awk '\$1==\"$dd\"||\$1==\"$nd\"{print \"LOADED-\"\$1}'; lsblk -dn -o SIZE,TYPE | awk '{print \"DISK-\"\$1\"-\"\$2}'" \
-    --after-expect "(?s)(?=.*LOADED-$dd)(?=.*LOADED-$nd)(?=.*DISK-${HWDISK-8G-disk})"
+    --after-expect "(?s)(?=.*LOADED-$dd)(?=.*LOADED-$nd)(?=.*DISK-8G-disk)"
 }
 hw hw-megaraid-igb          megasas      igb     megaraid_sas igb
 hw hw-megaraid2-uefi        megasas-gen2 e1000e  megaraid_sas e1000e --uefi
 hw hw-nvme-igb-uefi         nvme         igb     nvme         igb --uefi
 hw hw-ahci-vmxnet3          ahci         vmxnet3 ahci         vmxnet3
-# LSI SAS 1068 (driver mptsas): on kernel 7.0 the driver loads and brings
-# QEMU's controller up (8 ports), but the disk behind it is not found, with
-# a kernel warning at mptsas.c:5195 (seen 2026-12-06). Whether a real SAS
-# 1068 is found is not known. The case checks what works; when the disk is
-# found one day, HWDISK= goes and the case is like the others.
-HWDISK= hw hw-lsisas-driver-only mptsas  e1000e  mptsas       e1000e
+hw hw-lsisas-e1000e        mptsas       e1000e  mptsas       e1000e
 # A physical server's ports are often a trunk or a port-channel: the image's
 # settings can carry a VLAN tag and a bond (load-config, net-files). Here
 # two cards become bond0 (active-backup: the emulator's network speaks no

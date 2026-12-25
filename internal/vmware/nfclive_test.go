@@ -27,14 +27,12 @@ func TestLiveNFCRead(t *testing.T) {
 	defer c.Close()
 	t.Logf("server: %s (%s)", c.About().FullName, c.About().APIType)
 	vm, path := vmRef(os.Getenv("VSPHERE_VM")), os.Getenv("VSPHERE_DISK")
-	n, err := openNFCDisk(c, vm, path)
-	if err != nil {
-		t.Fatalf("open over NFC (%s): %v", n.where, err)
-	}
-	defer n.close()
+	p := newNFCPass(c, vm, nil, 0)
+	defer p.close()
+	n := p.disk(path)
 	a := make([]byte, 512)
 	if err := n.read(0, a); err != nil {
-		t.Fatal(err)
+		t.Fatalf("over NFC (%s): %v", n.at(), err)
 	}
 	b := make([]byte, 4<<20)
 	if err := n.read(1<<30, b); err != nil {
@@ -54,5 +52,5 @@ func TestLiveNFCRead(t *testing.T) {
 	if !bytes.Equal(b, b2) {
 		t.Fatal("two reads of the same area differ")
 	}
-	t.Logf("read over NFC (%s): 512 bytes at 0 sha256 %x; 4 MiB at 1 GiB sha256 %x, read twice, equal", n.where, sha256.Sum256(a), sha256.Sum256(b))
+	t.Logf("read over NFC (%s): 512 bytes at 0 sha256 %x; 4 MiB at 1 GiB sha256 %x, read twice, equal", n.at(), sha256.Sum256(a), sha256.Sum256(b))
 }

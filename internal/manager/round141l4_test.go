@@ -61,7 +61,7 @@ func TestThaiGroupReportWords(t *testing.T) {
 	}
 	bkk := time.FixedZone("ICT", 7*3600)
 	u := LocalTimes(upHowText("its system is up, as the check after its cutover found: the new system itself reported to the manager at 2026-12-10 21:09 UTC (its first-start script)", w), bkk, time.Now())
-	if !strings.HasPrefix(u, "ระบบเปิดขึ้นแล้ว") || strings.Contains(u, "21:09 UTC") || !strings.Contains(u, "2026-12-11 04:09 ICT") {
+	if !strings.HasPrefix(u, "ระบบบูตขึ้นแล้ว") || strings.Contains(u, "21:09 UTC") || !strings.Contains(u, "2026-12-11 04:09 ICT") {
 		t.Errorf("up: %q", u)
 	}
 }
@@ -115,7 +115,7 @@ func TestWentBackSourceSeenOnAgain(t *testing.T) {
 	m.mu.Lock()
 	src := &Node{ID: "srcb", Secret: "s3cr3t-srcb", Name: "web1", Kind: "agent", JobID: "jb", Machine: &inventory.Machine{}}
 	m.Nodes[src.ID] = src
-	off := "THE SOURCE IS STILL OFF: it was shut down from inside for the cutover, and hcimig cannot start a machine that is off. Power it on by hand"
+	off := "THE SOURCE IS STILL OFF: it was shut down from inside for the cutover, and hcimig cannot start a machine that is off. Power it on by hand" // as earlier releases wrote it
 	j := &Job{ID: "jb", Name: "web1", State: "failed", FailedStep: stepGoBack, SourceNode: src.ID,
 		Back:   &WentBack{At: time.Now().Add(-time.Minute), VM: "the new VM was powered off", Source: off, ByHand: true},
 		Detail: "went back after the cutover: the new VM was powered off. " + off + ". " + goBackAgain}

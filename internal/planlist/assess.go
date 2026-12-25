@@ -41,13 +41,13 @@ type System struct {
 // README.md ("Proven on real systems"). Keep SystemOf in step
 // with it: a system moves to Tested here when a migration of it has run.
 const (
-	noteNoAgentWin  = "no hcimig agent for it (the agent needs Windows 7 / Server 2008 R2 or newer): it is read from outside, or switched off from the boot image"
-	noteLinuxNotRun = "the adaptation is built for it and has not been run on a real one"
+	noteNoAgentWin  = "the agent does not run on it (it needs Windows 7 / Server 2008 R2 or newer): read it from outside, or switched off from the boot image"
+	noteLinuxNotRun = "hcimig is made to work with it, but has not been run on a real one"
 	// No list of versions: the adaptation goes by what it finds in the
 	// system (its ramdisk tool, boot loader, network files), not by name.
-	noteRedHatWay = "hcimig goes by what it finds in the system, not by a list of versions: it is built like Red Hat, whose way has run (Red Hat, Rocky, AlmaLinux, Oracle, Anolis, openEuler); this name itself has not"
-	noteDebianWay = "hcimig goes by what it finds in the system, not by a list of versions: it is built like Debian, whose way has run (Debian, Ubuntu); this name itself has not"
-	noteOldLinux  = "no hcimig agent for it (the agent needs kernel 2.6.32 or newer): it is read from outside, or switched off from the boot image"
+	noteRedHatWay = "built like Red Hat, which has been run (Red Hat, Rocky, AlmaLinux, Oracle, Anolis, openEuler); this name itself has not"
+	noteDebianWay = "built like Debian, which has been run (Debian, Ubuntu); this name itself has not"
+	noteOldLinux  = "the agent does not run on it (it needs kernel 2.6.32 or newer): read it from outside, or switched off from the boot image"
 	noteAsIs      = "hcimig adapts Linux and Windows only: the disks are copied and the system is left as it is, so it must already have drivers for the new VM (an IDE disk and an e1000 card)"
 )
 
@@ -98,9 +98,9 @@ func SystemOf(os string) System {
 			// vSphere's type for Windows Server 2016 is the type of every
 			// later one on a vSphere without a type of their own (the lab,
 			// 2026-12-11: a Windows Server 2022 VM): not called 2016.
-			return win("Windows Server 2016 or later", Tested, true, "the platform's type says only \"2016 or later\"; 2016, 2019, 2022 and 2025 are all run. The copied disks say which one it is once the machine is added and copied")
+			return win("Windows Server 2016 or later", Tested, true, "the platform says only \"2016 or later\": 2016, 2019, 2022 and 2025 have all been run. Which one it is shows after the first copy")
 		case has("windows 10 or later"):
-			return win("Windows 10 or later", Tested, true, "the platform's type says only \"Windows 10 or later\"; Windows 10 and Windows 11 are both run")
+			return win("Windows 10 or later", Tested, true, "the platform says only \"Windows 10 or later\": Windows 10 and Windows 11 have both been run")
 		case has("2022"):
 			return win("Windows Server 2022", Tested, true, "")
 		case has("2019"):
@@ -110,13 +110,13 @@ func SystemOf(os string) System {
 		case has("2016"):
 			return win("Windows Server 2016", Tested, true, "")
 		case has("2012"):
-			return win("Windows Server 2012 / 2012 R2", Tested, true, "run for Windows Server 2012 R2 sent as a disk image file (adapted, started on VirtIO, guest tools installed); hcimig's agent inside 2012 R2 and Server 2012 without R2 are not run")
+			return win("Windows Server 2012 / 2012 R2", Tested, true, "run with Windows Server 2012 R2 from a disk image file; the agent inside it, and Server 2012 without R2, have not been run")
 		case has("2008 r2"), has("2008r2"):
 			return win("Windows Server 2008 R2", Tested, true, "")
 		case has("2008"):
-			return win("Windows Server 2008", Tested, false, "run for Windows Server 2008 SP2 (64-bit), switched off")
+			return win("Windows Server 2008", Tested, false, "run with Windows Server 2008 SP2 (64-bit), switched off")
 		case has("2003"):
-			return win("Windows Server 2003", Tested, false, "run for Windows Server 2003 R2 (32-bit), switched off")
+			return win("Windows Server 2003", Tested, false, "run with Windows Server 2003 R2 (32-bit), switched off")
 		case has("2000"), has("windows nt"), has(" nt "):
 			return win("Windows 2000 / NT", Untested, false, "never run")
 		case has("windows 11"):
@@ -128,11 +128,11 @@ func SystemOf(os string) System {
 		case has("windows 7"):
 			return win("Windows 7", Tested, true, "")
 		case has("vista"):
-			return win("Windows Vista", Tested, false, "run for Vista SP2 (64-bit), on VirtIO disk and network; HCI's guest tools do not install there")
+			return win("Windows Vista", Tested, false, "run with Vista SP2 (64-bit), on VirtIO disk and network; HCI's guest tools do not install there")
 		case has("xp"):
-			return win("Windows XP", Tested, false, "run for XP SP3 (32-bit): VirtIO disk, an RTL8139 network card (XP has a driver of its own for it)")
+			return win("Windows XP", Tested, false, "run with XP SP3 (32-bit), on a VirtIO disk and an RTL8139 network card")
 		}
-		return win("Windows (the list does not say which)", Untested, true, "which Windows it is decides how far hcimig has been run on it")
+		return win("Windows (the list does not say which)", Untested, true, "look which Windows it is: that decides how far hcimig has been run with it")
 	case any("openeuler"):
 		return lin("openEuler", Tested, true, "")
 	case any("anolis"):
@@ -143,7 +143,7 @@ func SystemOf(os string) System {
 	case any("deepin", "kali"):
 		return lin(Clean(os, 60), Untested, true, noteDebianWay)
 	case any("kylin", "uniontech"), strings.HasPrefix(s, "uos"):
-		return lin(Clean(os, 60), Untested, true, "hcimig goes by what it finds in the system, not by a list of versions: its server edition is built like Red Hat and its desktop edition like Debian, and both ways have run; this name itself has not")
+		return lin(Clean(os, 60), Untested, true, "its server edition is built like Red Hat and its desktop edition like Debian: both have been run, this name itself has not")
 	case any("ubuntu"):
 		return lin("Ubuntu", Tested, true, "")
 	case any("debian"):
@@ -155,7 +155,7 @@ func SystemOf(os string) System {
 	case any("centos"):
 		switch v := firstNumber(after(s, "centos")); {
 		case v >= 8:
-			return lin("CentOS "+strconv.Itoa(v), Tested, true, "run for CentOS 3 to 7 and for Red Hat Enterprise Linux 9 and its rebuilds, which are adapted the same way")
+			return lin("CentOS "+strconv.Itoa(v), Tested, true, "run with CentOS 3 to 7 and with Red Hat Enterprise Linux 9 and its rebuilds, which are adapted the same way")
 		case v == 7:
 			return lin("CentOS 7", Tested, true, "")
 		case v == 6:
@@ -163,7 +163,7 @@ func SystemOf(os string) System {
 		case v >= 3:
 			return lin("CentOS 3 to 5", Tested, false, "run switched off, from the boot image")
 		}
-		return lin("CentOS (the list does not say which)", Untested, true, "run for CentOS 3 to 7")
+		return lin("CentOS (the list does not say which)", Untested, true, "run with CentOS 3 to 7")
 	case any("fedora"):
 		return lin("Fedora", Tested, true, "")
 	case any("opensuse"):
@@ -174,32 +174,44 @@ func SystemOf(os string) System {
 			v = firstNumber(after(s, "rhel"))
 		}
 		if v > 0 && v <= 5 {
-			return lin("Red Hat Enterprise Linux 5 or older", Untested, false, "Red Hat Enterprise Linux 5 and older have not been run (CentOS 3 and later have); "+noteLinuxNotRun)
+			return lin("Red Hat Enterprise Linux 5 or older", Untested, false, "not run with Red Hat Enterprise Linux 5 and older; the same releases of CentOS (3 and later) have been run")
 		}
-		return lin("Red Hat Enterprise Linux", Tested, true, "run for Red Hat Enterprise Linux 9.4, and for its rebuilds CentOS 6 and 7, Rocky Linux 9 and AlmaLinux 9")
+		return lin("Red Hat Enterprise Linux", Tested, true, "run with Red Hat Enterprise Linux 9.4, and with its rebuilds CentOS 6 and 7, Rocky Linux 9 and AlmaLinux 9")
 	case any("oracle linux", "oracle enterprise linux"):
-		return lin("Oracle Linux", Tested, true, "run for Oracle Linux 9.4 (UEFI, UEK)")
+		return lin("Oracle Linux", Tested, true, "run with Oracle Linux 9.4 (UEFI, UEK)")
 	case any("suse", "sles"):
 		v := firstNumber(after(s, "enterprise"))
 		if v == 0 {
 			v = firstNumber(after(s, "sles"))
 		}
 		if v > 0 && v <= 11 {
-			return lin("SUSE Linux Enterprise 11 or older", Tested, true, "run for SUSE Linux Enterprise 11 SP3")
+			return lin("SUSE Linux Enterprise 11 or older", Tested, true, "run with SUSE Linux Enterprise 11 SP3")
 		}
-		return lin("SUSE Linux Enterprise", Tested, true, "run for SUSE Linux Enterprise 12, 15 and 16.1")
+		return lin("SUSE Linux Enterprise", Tested, true, "run with SUSE Linux Enterprise 12, 15 and 16.1")
 	case any("amazon linux"):
 		return lin("Amazon Linux", Untested, true, noteLinuxNotRun)
 	case any("photon"):
 		return lin("VMware Photon OS", Untested, true, noteLinuxNotRun)
 	case any("linux"):
-		return lin("Linux (the list does not say which)", Untested, !any("2.4"), "which distribution it is decides how far hcimig has been run on it")
-	case any("freebsd", "solaris", "netware", "ms-dos", "os/2", "mac os", "darwin", "esx", "openbsd", "netbsd", "sco "):
+		return lin("Linux (the list does not say which)", Untested, !any("2.4"), "look which distribution it is: that decides how far hcimig has been run with it")
+	case NotAdaptable(os):
 		return System{Name: Clean(os, 60), Family: "other", Level: AsIs, Note: noteAsIs}
 	case any("other"):
 		return System{Name: "Other (the list does not say which)", Family: "", Level: NotKnown, Note: "the list does not say which system runs in it"}
 	}
 	return System{Name: Clean(os, 60), Family: "other", Level: AsIs, Note: noteAsIs}
+}
+
+// NotAdaptable: the name is one of a system that is neither Linux nor
+// Windows. hcimig copies it and changes nothing in it.
+func NotAdaptable(os string) bool {
+	s := strings.ToLower(os)
+	for _, n := range []string{"freebsd", "pfsense", "opnsense", "solaris", "netware", "ms-dos", "os/2", "mac os", "darwin", "esx", "openbsd", "netbsd", "sco "} {
+		if strings.Contains(s, n) {
+			return true
+		}
+	}
+	return false
 }
 
 func after(s, mark string) string {
@@ -232,9 +244,9 @@ func firstNumber(s string) int {
 var flagText = map[string]string{
 	FlagRDM:         "has a raw device mapping (RDM): its data is on a LUN, not in a disk file, and cannot be read from outside",
 	FlagIndependent: "has an independent disk: a snapshot does not cover it, so it is read from outside only while the VM is powered off",
-	FlagShared:      "has a shared disk (multi-writer, or a controller with bus sharing): a snapshot cannot hold it still and another VM may write to it. A cluster's shared disk needs a plan of its own",
-	FlagVSAN:        "has a disk on a vSAN datastore: it has no disk file to read from outside",
-	FlagVVol:        "has a disk on a vVol datastore: it has no disk file to read from outside",
+	FlagShared:      "has a shared disk (multi-writer, or a controller with bus sharing): another VM may write to it during a copy. A cluster's shared disk needs a plan of its own",
+	FlagVSAN:        "has a disk on a vSAN datastore: it is read from outside over TCP port 902 of the ESXi hosts only, also while the VM is off",
+	FlagVVol:        "has a disk on a vVol datastore: it is read from outside over TCP port 902 of the ESXi hosts only, also while the VM is off",
 	FlagNoDisks:     "has no disk: nothing to copy",
 	FlagSecureBoot:  "EFI Secure Boot is on: the new VM has no Secure Boot, so the system must start without it",
 	FlagTemplate:    "is a template: convert it to a virtual machine to migrate it",
@@ -272,7 +284,7 @@ func Assess(r *Row) {
 		if sys.Agent {
 			return "use the hcimig agent inside it"
 		}
-		return "migrate it switched off, started from the hcimig boot image"
+		return "migrate it switched off, started from the boot image"
 	}
 	r.Route = RouteAgentless
 	if r.Platform == "physical" {
@@ -284,7 +296,7 @@ func Assess(r *Row) {
 		switch f {
 		case FlagTemplate, FlagPlaceholder, FlagNoDisks:
 			r.Route = RouteSkip
-		case FlagRDM, FlagShared, FlagVSAN, FlagVVol:
+		case FlagRDM, FlagShared:
 			if r.Route != RouteSkip {
 				r.Route = inGuest()
 			}

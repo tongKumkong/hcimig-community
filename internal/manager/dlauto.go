@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -83,7 +84,7 @@ func linuxTooOld(kernel string) bool {
 
 // tooOldText is what such a machine is told, by /dl/auto and by the
 // install command itself (which checks before it downloads anything).
-const tooOldText = "this system is older than the agent can run on (it needs Linux 2.6.32 or newer). Migrate it switched off instead: in the console choose Add a machine, Powered-off machine, and start the machine from the boot ISO"
+const tooOldText = "this system is older than the agent can run on (it needs Linux 2.6.32 or newer). A VM: in the console choose Add a machine and its platform, and it stays on while it is copied. Any other machine: Add a machine, Powered-off machine, and start it from the boot image"
 
 // pickBuild chooses the file for a machine. ver is the kernel release
 // (Linux) or the Windows version. It returns the row too (for the fallback).
@@ -167,6 +168,11 @@ func (m *Manager) hAutoDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f["served"] = name
+	// An agent that updates itself fetches it here too (Go's own client):
+	// nobody waits for that one to sign in.
+	if r.Method == http.MethodGet && !strings.HasPrefix(r.UserAgent(), "Go-http-client/") {
+		m.fetches.asked(hostOf(r.RemoteAddr), true, m.now())
+	}
 	event(trace.Info, "served", fmt.Sprintf("%s downloaded %s (asked os=%s arch=%s version=%s)", r.RemoteAddr, name, clip(osName), clip(arch), clip(ver)))
 	w.Header().Set("X-Hcimig-File", name)
 	// The program's checksum: a self-update (an agent, the Hyper-V host
@@ -177,6 +183,74 @@ func (m *Manager) hAutoDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	pubDownloadDeadline(w, r, filepath.Join(m.cfg.DistDir, name))
 	http.ServeFile(w, r, filepath.Join(m.cfg.DistDir, name))
+}
+
+// fetchLog remembers for a quarter of an hour which addresses fetched the
+// program: what the page with an install command says while it waits.
+// Nobody signs in for the download, so there is one entry per address and
+// the oldest gives way.
+type fetchLog struct {
+	mu   sync.Mutex
+	from map[string]programFetch
+}
+
+// programFetch is one of them. Waits: an install command fetched it and no
+// machine has signed in from that address since.
+type programFetch struct {
+	IP    string    `json:"ip"`
+	At    time.Time `json:"at"`
+	Waits bool      `json:"waits,omitempty"`
+}
+
+const (
+	fetchKept = 15 * time.Minute
+	fetchMost = 256
+)
+
+func (l *fetchLog) asked(ip string, waits bool, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.from == nil {
+		l.from = map[string]programFetch{}
+	}
+	if _, ok := l.from[ip]; !ok && len(l.from) >= fetchMost {
+		oldest := ""
+		for k, f := range l.from {
+			if oldest == "" || f.At.Before(l.from[oldest].At) {
+				oldest = k
+			}
+		}
+		delete(l.from, oldest)
+	}
+	l.from[ip] = programFetch{IP: ip, At: now.UTC().Truncate(time.Second), Waits: waits}
+}
+
+// signedIn: a machine enrolled from this address.
+func (l *fetchLog) signedIn(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if f, ok := l.from[ip]; ok {
+		f.Waits = false
+		l.from[ip] = f
+	}
+}
+
+// list: those of the last quarter of an hour, the newest first.
+func (l *fetchLog) list(now time.Time) []programFetch {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := []programFetch{}
+	for k, f := range l.from {
+		if now.Sub(f.At) > fetchKept {
+			delete(l.from, k)
+			continue
+		}
+		out = append(out, f)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].At.After(out[j].At) || out[i].At.Equal(out[j].At) && out[i].IP < out[j].IP
+	})
+	return out
 }
 
 // downloadsView lists every build for a manual download (the fallback for

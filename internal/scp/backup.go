@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // BackupSupport is what SCP says about reading a VM this way.
@@ -92,11 +93,24 @@ func (c *Client) Tracking(ctx context.Context, serverID string) (Tracking, error
 }
 
 // EnableTracking switches changed-block tracking on for every disk of the
-// VM (PUT .../cbt/status) and waits for SCP's task. It works on a running
-// VM. It is never used to reset or switch off: tracking that something
-// else relies on must not lose its history.
-func (c *Client) EnableTracking(ctx context.Context, serverID string) error {
-	_, err := c.run(ctx, http.MethodPut, "/janus/20180725/servers/"+url.PathEscape(serverID)+"/cbt/status", map[string]string{"action": "enable"})
+// VM (PUT .../cbt/status) and waits for SCP's task, or until SCP shows it on
+// for the VM and for each of disks: on 6.12 the task stood at 20 % for a
+// quarter of an hour and then failed without a reason, with tracking on all the
+// while (2026-12-25). It works on a running VM. It is never used to reset or
+// switch off: tracking that something else relies on must not lose its history.
+func (c *Client) EnableTracking(ctx context.Context, serverID string, disks ...string) error {
+	_, err := c.runShown(ctx, http.MethodPut, "/janus/20180725/servers/"+url.PathEscape(serverID)+"/cbt/status", map[string]string{"action": "enable"},
+		&proof{still: c.settled(), look: func(ctx context.Context) (bool, string, error) {
+			t, err := c.Tracking(ctx, serverID)
+			on := t.Enabled
+			for _, d := range disks {
+				on = on && t.Disks[d]
+			}
+			if !on {
+				return false, "SCP does not show it on for every disk", err
+			}
+			return true, "SCP shows it on for every disk", err
+		}})
 	return err
 }
 
@@ -142,6 +156,7 @@ type SnapCard struct {
 type snapRow struct {
 	ID         str  `json:"id"`
 	Name       str  `json:"name"`
+	Status     str  `json:"status"`
 	Checkpoint num  `json:"checkpoint_id"`
 	Protected  bool `json:"is_protected"`
 	VM         struct {
@@ -202,14 +217,24 @@ func (r snapRow) info() SnapshotInfo {
 
 // CreateSnapshot takes a snapshot of the VM as it is now (running or not)
 // and returns its id when SCP's task has finished
-// (POST /janus/20210725/servers/{id}/snapshots).
-func (c *Client) CreateSnapshot(ctx context.Context, serverID, name string) (string, error) {
+// (POST /janus/20210725/servers/{id}/snapshots), or when SCP shows the
+// snapshot whole. tracked: its record must name its state, too
+// (SnapshotInfo.Checkpoint).
+func (c *Client) CreateSnapshot(ctx context.Context, serverID, name string, tracked bool) (string, error) {
 	var r struct {
 		TaskID str `json:"task_id"`
 		ID     str `json:"resource_id"`
 		UUID   str `json:"uuid"`
 	}
 	if err := c.call(ctx, http.MethodPost, "/janus/20210725/servers/"+url.PathEscape(serverID)+"/snapshots", nil, map[string]string{"name": name}, &r); err != nil {
+		if !Unanswered(err) {
+			return "", err
+		}
+		// SCP may be at work on it: the VM's list of snapshots says so.
+		sn, _ := c.snapshotNamed(ctx, serverID, []string{name}, c.settled())
+		if sn.ID != "" && c.watch(ctx, c.snapshotWhole(serverID, sn.ID, tracked), c.taskUnread(), err) {
+			return sn.ID, nil
+		}
 		return "", err
 	}
 	id := string(r.ID)
@@ -217,28 +242,74 @@ func (c *Client) CreateSnapshot(ctx context.Context, serverID, name string) (str
 		id = string(r.UUID)
 	}
 	if r.TaskID != "" {
-		if _, err := c.Wait(ctx, string(r.TaskID)); err != nil {
+		var there *proof
+		if id != "" {
+			there = c.snapshotWhole(serverID, id, tracked)
+		}
+		if _, err := c.follow(ctx, string(r.TaskID), there); err != nil {
 			// The snapshot may exist all the same: the id goes back so
 			// that the caller can remove it.
 			return id, err
 		}
 	}
 	if id == "" {
-		return "", errors.New("SCP took the snapshot and did not say its id")
+		return "", &NoAnswerError{Msg: "SCP took the snapshot and did not say its id"}
 	}
 	return id, nil
 }
 
+// snapshotNamed is the VM's snapshot with one of these names, looked for until d
+// has passed; without an id: none is there, or SCP did not say.
+func (c *Client) snapshotNamed(ctx context.Context, serverID string, names []string, d time.Duration) (SnapshotInfo, error) {
+	for began := time.Now(); ; {
+		snaps, err := c.Snapshots(singly(ctx), serverID)
+		for _, sn := range snaps {
+			if nameIn(names, sn.Name) {
+				return sn, nil
+			}
+		}
+		if time.Since(began) >= d || sleep(ctx, 2*c.pollEvery) != nil {
+			return SnapshotInfo{}, err
+		}
+	}
+}
+
+// snapshotWhole is the proof of a snapshot: its record names the VM's disks
+// with their sizes and, of a tracked VM, its state, and does not say that SCP
+// is still making it.
+func (c *Client) snapshotWhole(serverID, id string, tracked bool) *proof {
+	return &proof{still: c.settled(), look: func(ctx context.Context) (bool, string, error) {
+		r, err := c.snapshotRow(ctx, serverID, id)
+		if IsNotFound(err) {
+			return false, "SCP does not show the snapshot", nil
+		}
+		in, status := r.info(), strings.ToLower(string(r.Status))
+		whole := len(in.Machine.Disks) > 0 && (!tracked || in.Checkpoint != "") && !strings.HasSuffix(status, "ing") && !strings.Contains(status, "fail") && !strings.Contains(status, "err")
+		for _, d := range in.Machine.Disks {
+			whole = whole && d.Bytes > 0
+		}
+		if !whole {
+			return false, "SCP does not show the snapshot whole", err
+		}
+		return true, "SCP shows the snapshot with its disks", err
+	}}
+}
+
 // Snapshot reads one snapshot (GET /janus/20180725/servers/{id}/snapshots/{snap}).
 func (c *Client) Snapshot(ctx context.Context, serverID, snapID string) (SnapshotInfo, error) {
-	var r snapRow
-	if err := c.call(ctx, http.MethodGet, "/janus/20180725/servers/"+url.PathEscape(serverID)+"/snapshots/"+url.PathEscape(snapID), nil, nil, &r); err != nil {
+	r, err := c.snapshotRow(ctx, serverID, snapID)
+	if err != nil {
 		return SnapshotInfo{}, err
 	}
+	return r.info(), nil
+}
+
+func (c *Client) snapshotRow(ctx context.Context, serverID, snapID string) (r snapRow, err error) {
+	err = c.call(ctx, http.MethodGet, "/janus/20180725/servers/"+url.PathEscape(serverID)+"/snapshots/"+url.PathEscape(snapID), nil, nil, &r)
 	if r.ID == "" {
 		r.ID = str(snapID)
 	}
-	return r.info(), nil
+	return r, err
 }
 
 // Snapshots lists the snapshots of a VM, id and name only
@@ -260,11 +331,64 @@ func (c *Client) Snapshots(ctx context.Context, serverID string) ([]SnapshotInfo
 	return out, nil
 }
 
-// DeleteSnapshot removes a snapshot and waits for SCP's task. SCP refuses
-// while the VM is locked for backup: unlock first.
+// noSnapshot: SCP does not have the snapshot that it was asked for by its id: 404,
+// or as 6.12 says it of a VM without any, HTTP 400 "Failed to obtain the snapshot
+// information because the VM has no snapshot." (2026-12-25).
+func noSnapshot(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && (e.Status == http.StatusNotFound || e.Status == http.StatusBadRequest && !busy(e.Message))
+}
+
+// DeleteSnapshot removes a snapshot and waits for SCP's task, or until SCP does
+// not show the snapshot any more, neither in the VM's list nor by its id: an
+// overloaded 6.12 left one out of its list for a while and did not remove it
+// (2026-12-25). SCP refuses while the VM is locked for backup: unlock first. An
+// order without an answer may be under way: the VM is looked at for a while, and
+// no second one is given here.
 func (c *Client) DeleteSnapshot(ctx context.Context, serverID, snapID string) error {
-	_, err := c.run(ctx, http.MethodDelete, "/janus/20180725/servers/"+url.PathEscape(serverID)+"/snapshots/"+url.PathEscape(snapID), nil)
+	_, err := c.deleteSnapshot(ctx, serverID, snapID)
+	return err
+}
+
+// deleteSnapshot is DeleteSnapshot. seen: that it is gone was only seen, and SCP's
+// task did not say so.
+func (c *Client) deleteSnapshot(ctx context.Context, serverID, snapID string) (seen bool, err error) {
+	gone := &proof{still: c.soon(), look: func(ctx context.Context) (bool, string, error) {
+		snaps, err := c.Snapshots(ctx, serverID)
+		if err != nil {
+			return false, "", err
+		}
+		for _, sn := range snaps {
+			if sn.ID == snapID {
+				return false, "SCP still lists the snapshot", nil
+			}
+		}
+		if _, err := c.snapshotRow(ctx, serverID, snapID); !noSnapshot(err) {
+			return false, "SCP still shows the snapshot", err
+		}
+		return true, "SCP does not have the snapshot any more", nil
+	}}
+	_, err = c.runShown(ctx, http.MethodDelete, "/janus/20180725/servers/"+url.PathEscape(serverID)+"/snapshots/"+url.PathEscape(snapID), nil, gone)
 	if IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil && !errors.As(err, new(*TaskLostError)) {
+		var d time.Duration // SCP's no: perhaps because it is gone already
+		if Unanswered(err) {
+			d = 60 * c.pollEvery
+		}
+		if c.watch(ctx, gone, d, err) {
+			err = nil
+		}
+	}
+	return err == nil && gone.held, err
+}
+
+// remove gives an order to end something of SCP's backup interface; what is not
+// there has ended. gone looks whether it has.
+func (c *Client) remove(ctx context.Context, path string, gone func(context.Context) (bool, string, error)) error {
+	_, err := c.runShown(ctx, http.MethodDelete, path, nil, &proof{still: c.soon(), look: gone})
+	if notThere(err) {
 		return nil
 	}
 	return err
@@ -329,8 +453,13 @@ func (c *Client) ChangedAreas(ctx context.Context, serverID, diskID, snapID, che
 			}
 			out = append(out, Area{Start: s, Length: l})
 		}
-		// "length" is how far this answer covers from start_offset.
+		// "length" is how far this answer covers from start_offset. Of what is
+		// behind an answer that does not say it, nothing is known: that part is
+		// read.
 		if r.Length <= 0 {
+			if off < diskBytes {
+				out = fromOn(out, off, diskBytes)
+			}
 			break
 		}
 		off += r.Length.Int64()
@@ -342,6 +471,17 @@ func (c *Client) ChangedAreas(ctx context.Context, serverID, diskID, snapID, che
 		}
 	}
 	return out, nil
+}
+
+// fromOn is the list with everything from off to the end of the disk in it.
+func fromOn(l []Area, off, end int64) []Area {
+	for len(l) > 0 && l[len(l)-1].Start+l[len(l)-1].Length >= off {
+		if s := l[len(l)-1].Start; s < off {
+			off = s
+		}
+		l = l[:len(l)-1]
+	}
+	return append(l, Area{Start: off, Length: end - off})
 }
 
 // LockForBackup marks the VM as being backed up for seconds
@@ -359,22 +499,34 @@ func (c *Client) LockForBackup(ctx context.Context, serverID string, seconds int
 		return "", err
 	}
 	if r.TaskID != "" {
-		if _, err := c.Wait(ctx, string(r.TaskID)); err != nil {
+		if _, err := c.follow(ctx, string(r.TaskID), c.lockHolds(string(r.ID), seconds/2)); err != nil {
 			return string(r.ID), err
 		}
 	}
 	if r.ID == "" {
-		return "", errors.New("SCP locked the VM for backup and did not say the lock's id")
+		return "", &NoAnswerError{Msg: "SCP locked the VM for backup and did not say the lock's id"}
 	}
 	return string(r.ID), nil
 }
 
-// BackupLock is the state of a lock.
+// BackupLock is the state of a lock. Not Present: it has ended.
 type BackupLock struct {
 	Status  string
 	Remain  int    // seconds left
 	CACert  string // PEM: signs the certificates of this VM's disk ports
 	Present bool
+}
+
+// lockHolds is the proof of a lock, and of its extension: it has more than
+// this many seconds left.
+func (c *Client) lockHolds(id string, seconds int) *proof {
+	if id == "" {
+		return nil
+	}
+	return &proof{still: c.soon(), look: func(ctx context.Context) (bool, string, error) {
+		l, err := c.BackupLock(ctx, id)
+		return l.Present && l.Remain > seconds, fmt.Sprintf("SCP shows the VM's backup lock with %d s left", l.Remain), err
+	}}
 }
 
 // BackupLock reads a lock (GET /janus/20180725/backup-resources/{id}).
@@ -385,10 +537,16 @@ func (c *Client) BackupLock(ctx context.Context, id string) (BackupLock, error) 
 		CA     str `json:"ca_cert"`
 	}
 	if err := c.call(ctx, http.MethodGet, "/janus/20180725/backup-resources/"+url.PathEscape(id), nil, nil, &r); err != nil {
-		if IsNotFound(err) {
+		if notThere(err) {
 			return BackupLock{}, nil
 		}
 		return BackupLock{}, err
+	}
+	switch strings.ToLower(string(r.Status)) {
+	case "released", "expired":
+		// 6.12 keeps the record of a lock that has ended, and goes on counting
+		// the seconds of one that was given back (2026-12-25).
+		return BackupLock{Status: string(r.Status), CACert: string(r.CA)}, nil
 	}
 	return BackupLock{Status: string(r.Status), Remain: r.Remain.Int(), CACert: string(r.CA), Present: true}, nil
 }
@@ -396,17 +554,20 @@ func (c *Client) BackupLock(ctx context.Context, id string) (BackupLock, error) 
 // ExtendBackupLock sets the lock's remaining time to seconds
 // (PUT /janus/20180725/backup-resources/{id}).
 func (c *Client) ExtendBackupLock(ctx context.Context, id string, seconds int) error {
-	_, err := c.run(ctx, http.MethodPut, "/janus/20180725/backup-resources/"+url.PathEscape(id), map[string]int{"lock_time": seconds})
+	// It is asked for when a third of the time has passed.
+	_, err := c.runShown(ctx, http.MethodPut, "/janus/20180725/backup-resources/"+url.PathEscape(id), map[string]int{"lock_time": seconds}, c.lockHolds(id, seconds*3/4))
 	return err
 }
 
 // UnlockBackup ends a lock and waits for SCP's task.
 func (c *Client) UnlockBackup(ctx context.Context, id string) error {
-	_, err := c.run(ctx, http.MethodDelete, "/janus/20180725/backup-resources/"+url.PathEscape(id), nil)
-	if IsNotFound(err) {
-		return nil
-	}
-	return err
+	return c.remove(ctx, "/janus/20180725/backup-resources/"+url.PathEscape(id), func(ctx context.Context) (bool, string, error) {
+		l, err := c.BackupLock(ctx, id)
+		if err != nil || l.Present {
+			return false, "SCP still shows the VM as locked for backup", err
+		}
+		return true, "SCP shows that the VM's backup lock has ended", nil
+	})
 }
 
 // DiskPort is where one disk of a snapshot can be read: an NBD server on
@@ -443,28 +604,42 @@ func (c *Client) OpenDisk(ctx context.Context, serverID, diskID, snapID, kitVers
 		return DiskPort{}, err
 	}
 	p := DiskPort{ID: string(r.ID), TLS: useTLS}
+	where := func(ctx context.Context) error {
+		var d struct {
+			IP    str             `json:"ip"`
+			Port  num             `json:"port"`
+			Token json.RawMessage `json:"token"`
+		}
+		if err := c.call(ctx, http.MethodGet, "/janus/20180725/backup-resources/disk-resources/"+url.PathEscape(p.ID), nil, nil, &d); err != nil {
+			return err
+		}
+		p.Host, p.Port, p.Token = string(d.IP), d.Port.Int(), ""
+		if len(d.Token) > 0 && json.Unmarshal(d.Token, &p.Token) != nil {
+			p.Token = strings.Trim(string(d.Token), `"`)
+		}
+		return nil
+	}
 	if r.TaskID != "" {
-		if _, err := c.Wait(ctx, string(r.TaskID)); err != nil {
+		var there *proof
+		if p.ID != "" {
+			there = &proof{still: c.soon(), look: func(ctx context.Context) (bool, string, error) {
+				err := where(ctx)
+				if IsNotFound(err) {
+					err = nil
+				}
+				return p.Host != "" && p.Port > 0 && p.Token != "", "SCP says where to read the disk", err
+			}}
+		}
+		if _, err := c.follow(ctx, string(r.TaskID), there); err != nil {
 			return p, err
 		}
 	}
 	if p.ID == "" {
 		return p, errors.New("SCP opened the disk and did not say the port's id")
 	}
-	var d struct {
-		IP    str             `json:"ip"`
-		Port  num             `json:"port"`
-		Token json.RawMessage `json:"token"`
-	}
-	if err := c.call(ctx, http.MethodGet, "/janus/20180725/backup-resources/disk-resources/"+url.PathEscape(p.ID), nil, nil, &d); err != nil {
+	if err := where(ctx); err != nil {
 		return p, err
 	}
-	p.Host, p.Port = string(d.IP), d.Port.Int()
-	var tok string
-	if json.Unmarshal(d.Token, &tok) != nil {
-		tok = strings.Trim(string(d.Token), `"`)
-	}
-	p.Token = tok
 	if p.Host == "" || p.Port <= 0 {
 		return p, errors.New("SCP opened the disk and did not say where to read it")
 	}
@@ -473,9 +648,12 @@ func (c *Client) OpenDisk(ctx context.Context, serverID, diskID, snapID, kitVers
 
 // CloseDisk gives a disk port back and waits for SCP's task.
 func (c *Client) CloseDisk(ctx context.Context, id string) error {
-	_, err := c.run(ctx, http.MethodDelete, "/janus/20180725/backup-resources/disk-resources/"+url.PathEscape(id), nil)
-	if IsNotFound(err) {
-		return nil
-	}
-	return err
+	path := "/janus/20180725/backup-resources/disk-resources/" + url.PathEscape(id)
+	return c.remove(ctx, path, func(ctx context.Context) (bool, string, error) {
+		err := c.call(ctx, http.MethodGet, path, nil, nil, nil)
+		if notThere(err) {
+			return true, "SCP does not have the disk's port any more", nil
+		}
+		return false, "SCP still shows the disk's port", err
+	})
 }

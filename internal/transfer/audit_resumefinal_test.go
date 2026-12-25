@@ -1,6 +1,8 @@
 package transfer
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -70,8 +72,57 @@ func TestAuditResumedFinalGetsAnEarlierPassResult(t *testing.T) {
 		t.Fatalf("retry of the same final pass: ok %v, adapted %d times", res.FinalizeOK, adapted)
 	}
 	// A session without an id never gets an earlier answer.
-	o.FinalID = ""
+	o.Pass, o.FinalID = 10, ""
 	if passDisks(t, r, []SourceDisk{mustOpen(t, src)}, o); adapted != 3 {
 		t.Fatalf("a final pass without an id got an earlier answer (adapted %d times)", adapted)
+	}
+}
+
+// A new VM without a manager starts from its own disks by itself when its final
+// copy is over (receiver --after-final). Nobody else tells it to, so it has to do
+// that as well when the answer was lost on the way and the next try fetched it.
+func TestAFetchedAnswerEndsTheFinalCopyToo(t *testing.T) {
+	dir := t.TempDir()
+	const size = 1 << 20
+	src := mkImage(t, dir, "s.img", size, 5)
+	td, err := OpenImageTarget(filepath.Join(dir, "t.img"), size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { td.Close() })
+	good := true
+	r := &Receiver{Disks: []TargetDisk{td}, Finalize: func(*inventory.Machine, []TargetInfo, map[string]string) (string, error) {
+		if !good {
+			return "", errors.New("no boot loader found")
+		}
+		return "adapted", nil
+	}}
+	over := func(o SendOptions) bool {
+		snd, rcv, err := pair(t, "secret", "secret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := make(chan bool, 1)
+		go func() {
+			defer rcv.Close()
+			finalized, _ := r.Serve(rcv)
+			out <- finalized
+		}()
+		_, err = Send(snd, &inventory.Machine{Hostname: "test", OS: "test", Firmware: "bios"}, []SourceDisk{mustOpen(t, src)}, o)
+		snd.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return <-out
+	}
+	for _, good = range []bool{true, false} {
+		o := SendOptions{BlockSize: 64 << 10, Workers: 2, Final: true, FinalID: fmt.Sprint("final-", good)}
+		if got := over(o); got != good {
+			t.Errorf("adapted %v: the final copy is over for the new VM: %v", good, got)
+		}
+		o.ResumeFinal = true
+		if got := over(o); got != good {
+			t.Errorf("adapted %v, and the answer fetched: the final copy is over for the new VM: %v", good, got)
+		}
 	}
 }

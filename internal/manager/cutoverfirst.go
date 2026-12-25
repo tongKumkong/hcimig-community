@@ -25,8 +25,8 @@ package manager
 //     new VM does not have yet.
 //
 // Each machine's record says it: "gives way to the cutover of <name>", and
-// when it goes on. The copy before a cutover (it runs with the source on)
-// and other final copies never give way.
+// when it goes on. The copies before a cutover (they run with the source on),
+// its own or its application group's, and other final copies never give way.
 //
 // Not the destination's datastore (until release 143 a copy that was due
 // waited while any final copy wrote to the same datastore). One HCI usually
@@ -71,10 +71,24 @@ func (m *Manager) finalHasRead(j *Job) bool {
 	return false
 }
 
+// forCutover: a copy that j makes now, with its source on, belongs to a cutover
+// that is under way: the copies before its final one (ThenCutover; cutoverNow
+// while the first of them is ordered), or those that the cutover of its
+// application group makes before the group's final copies (groupCopiesBefore).
+// It goes by where the cutover is and not by a mark on one order: the same
+// holds when that copy is tried again, when it waited for its collector or its
+// source, and after the manager was restarted. The lab, 2026-12-25: a group's
+// cutover stood behind five copies of other machines. With first copies of
+// terabytes in the line it would not have started at all
+// (groupCopiesBeforeMax). m.mu held.
+func (m *Manager) forCutover(j *Job) bool {
+	return j.ThenCutover || j.cutoverNow || m.groupKeepsCopies(j)
+}
+
 // givesWay: a copy that gives way to a final copy (not a cutover's own
-// copy).
-func givesWay(j *Job) bool {
-	return !j.final && !j.ThenCutover && j.State != "cutover"
+// copy). m.mu held.
+func (m *Manager) givesWay(j *Job) bool {
+	return !j.final && j.State != "cutover" && !m.forCutover(j)
 }
 
 // cutoverAhead: the final copy that j gives way to and the gate they share
@@ -110,7 +124,7 @@ func cutoverWaitWords(c *Job, key string) string {
 	if gateKind(key) == gateHost {
 		where = "the same host (" + paceHost(key) + ")"
 	}
-	return fmt.Sprintf("gives way to the cutover of %s: its final copy reads %s with the source off or paused, and comes first", c.Name, where)
+	return fmt.Sprintf("gives way to the cutover of %s: its final copy reads %s and comes first", c.Name, where)
 }
 
 // yieldTurn makes a copy that is due wait while a final copy it shares a
@@ -194,7 +208,7 @@ func (m *Manager) cutoverFirstTick() {
 				continue
 			}
 			for _, o := range idx[k] {
-				if !seen[o.ID] && o.State == "syncing" && running(o) && o.Stopping == nil && givesWay(o) {
+				if !seen[o.ID] && o.State == "syncing" && running(o) && o.Stopping == nil && m.givesWay(o) {
 					seen[o.ID] = true
 					cand = append(cand, o)
 				}
@@ -214,14 +228,14 @@ func (m *Manager) cutoverFirstTick() {
 // yieldPause pauses a running copy for the final copy c (gate key).
 // m.mu held.
 func (m *Manager) yieldPause(j, c *Job, key string) bool {
-	if j.State != "syncing" || !givesWay(j) || j.Stopping != nil {
+	if j.State != "syncing" || !m.givesWay(j) || j.Stopping != nil {
 		return false
 	}
 	if len(j.Passes) > 0 {
 		j.paceQueued = j.Passes[len(j.Passes)-1].Start // its place in the line: when this copy started
 	}
 	j.pacePaused, j.yieldTo, j.yieldKey = cutoverWaitWords(c, key), c.Name, key
-	if err := m.stopPass(j, false); err != nil {
+	if err := m.stopPass(j); err != nil {
 		j.pacePaused, j.yieldTo, j.yieldKey = "", "", ""
 		return false
 	}

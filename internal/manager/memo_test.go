@@ -52,7 +52,7 @@ func TestMemoTravelsWithTheJob(t *testing.T) {
 		t.Fatalf("after a good pass: state %q, memo %+v", j.State, j.Memo)
 	}
 	p := j.Passes[len(j.Passes)-1]
-	if p.Written != 3<<20 || p.NotRead != 40<<20 || !strings.Contains(passLine(&p), "3.0 MiB were written on the source since the last pass") {
+	if p.Written != 3<<20 || p.NotRead != 40<<20 || !strings.Contains(passLine(&p), "3.0 MiB were written on the source since the last copy") {
 		t.Fatalf("pass record: written %d, not read %d, line %q", p.Written, p.NotRead, passLine(&p))
 	}
 	// What was read besides the writes is said too, so the figures add up

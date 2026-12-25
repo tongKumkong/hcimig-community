@@ -194,7 +194,7 @@ func (c *Client) DeleteServer(ctx context.Context, id, name string, force bool) 
 	if force {
 		f = 1
 	}
-	_, err = c.run(ctx, http.MethodDelete, "/janus/20180725/servers/"+url.PathEscape(id), map[string]int{"force": f})
+	_, err = c.runShown(ctx, http.MethodDelete, "/janus/20180725/servers/"+url.PathEscape(id), map[string]int{"force": f}, c.vmGone(id))
 	return err
 }
 

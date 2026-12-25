@@ -70,20 +70,21 @@
     }
     return this.visibleRows(rows);
   };
+  // As the manager (waves.go waveStage, waveStarts): where a machine of a
+  // wave is, and whether "start the copies" is for it.
+  function stage(r) { return r.state === 'cutover' || r.status === 'handover-failed' ? 'cutting_over' : r.group === 'done' ? 'done' : r.state === 'synced' ? 'ready' : r.state === 'syncing' ? 'copying' : r.group === 'problem' ? 'problems' : r.group === 'moving' ? 'copying' : 'new'; }
+  function starts(r) { var s = stage(r); return s === 'new' || s === 'problems' || !!r.paused && (s === 'ready' || s === 'copying'); }
   W.waveView = function (w, rows) {
-    var c = { machines: 0, new: 0, copying: 0, ready: 0, cutting_over: 0, done: 0, problems: 0, paused: 0, plan_waiting: 0, plan_missed: 0 };
+    var c = { machines: 0, new: 0, copying: 0, ready: 0, cutting_over: 0, done: 0, problems: 0, paused: 0, to_start: 0, planned: 0, plan_held: 0, plan_waiting: 0, plan_missed: 0 };
     rows.forEach(function (r) {
       if (r.wave !== w.name) return;
       c.machines++;
+      if (starts(r)) c.to_start++;
       if (r.paused) c.paused++;
-      if (r.plan === 'waiting') c.plan_waiting++; else if (r.plan === 'missed') c.plan_missed++;
-      if (r.state === 'cutover') c.cutting_over++;
-      else if (r.status === 'handover-failed') { c.cutting_over++; c.problems++; } // docs C1: under cutting_over, not done
-      else if (r.group === 'done') c.done++;
-      else if (r.group === 'problem') c.problems++;
-      else if (r.group === 'moving') c.copying++;
-      else if (r.group === 'ready') c.ready++;
-      else c.new++;
+      if (r.plan === 'held') c.plan_held++; else if (r.plan === 'waiting') c.plan_waiting++; else if (r.plan === 'missed') c.plan_missed++;
+      if (r.cutover_plan && r.plan !== 'missed') { c.planned++; if (!c.planned_at || Date.parse(r.cutover_plan) < Date.parse(c.planned_at)) c.planned_at = r.cutover_plan; }
+      c[stage(r)]++;
+      if (r.status === 'handover-failed') c.problems++; // docs C1: under cutting_over, not done
     });
     var state = !c.machines ? 'planned' : c.done === c.machines ? 'done' : c.cutting_over ? 'cutting-over' : !c.copying && (c.problems || c.paused) ? 'stopped' : c.ready + c.done === c.machines ? 'ready'
       : !c.copying && !c.ready && !c.done && !c.problems ? 'planned' : 'copying';
@@ -119,11 +120,12 @@
     };
     if (action === 'add') each(arr(body.ids), function (j) { if (j.state === 'done') throw fail('the cutover is over'); j.wave = w.name; self.waveGive(j, w); });
     else if (action === 'remove') each(arr(body.ids), function (j) { if (j.wave !== w.name) throw fail('not in wave ' + w.name); self.waveTakeBack(j); j.wave = ''; delete j.cutover_plan; });
-    else if (action === 'start-copies') each(this.waveJobs(w.name), function (j) { if (j.state === 'done') throw fail('the cutover is over'); if (j.state === 'syncing') throw fail('a copy is already running'); self.actOne(j, 'start'); });
+    else if (action === 'start-copies') each(this.machineRows().filter(function (r) { return r.wave === w.name && starts(r); }).map(function (r) { return r.id; }), function (j) { self.actOne(j, 'start'); });
+    else if (action === 'plan-cutover' && body.cancel) each(this.machineRows().filter(function (r) { return r.wave === w.name && r.cutover_plan && r.plan !== 'missed'; }).map(function (r) { return r.id; }), function (j) { self.actOne(j, 'plan-cutover', 'off'); });
     else if (action === 'plan-cutover') {
       var at = body.at || w.window_start, t = Date.parse(at);
       if (t < Date.parse(w.window_start) || t > Date.parse(w.window_end)) throw fail('the time ' + at + ' is outside the window of wave ' + w.name + ' (' + w.window_start + ' to ' + w.window_end + ')');
-      each(this.waveJobs(w.name), function (j) { self.actOne(j, 'plan-cutover', iso(t)); });
+      each(this.machineRows().filter(function (r) { var st = stage(r); return r.wave === w.name && st !== 'done' && st !== 'cutting_over' && (!body.only_ready || st === 'ready'); }).map(function (r) { return r.id; }), function (j) { self.actOne(j, 'plan-cutover', iso(t)); });
     } else if (action === 'pause' || action === 'resume') each(this.waveJobs(w.name), function (j) { self.actOne(j, action); });
     else if (action === 'release-hold') {
       // As the manager: a person lets the planned cutovers of a held wave go on.
@@ -132,7 +134,7 @@
       return { ok: true };
     }
     else throw fail('there is no call /api/waves/' + w.name + '/' + action, 404);
-    this._rowsClean = false; this.changed();
+    this._rowsClean = false; this._rowsAt = 0; this.changed();
     return { action: action, wave: w.name, done: done, refused: refused };
   };
   // As the manager (wavegave.go): what a machine has from its wave is
@@ -374,7 +376,7 @@
       var s = self.nodes[j.source_node], r = self.nodes[j.receiver], why = '';
       if (j.paused) why = 'it is paused: resume it first';
       else if (j.state !== 'synced') why = j.state === 'failed' ? 'its last copy failed: ' + (j.detail || 'see its record') : j.state === 'syncing' ? 'a copy of it is running: wait until it is in sync' : 'it has no finished copy yet';
-      else if (!s || !s.online) why = 'the source agent is not reporting in';
+      else if (!s || !s.online) why = 'the source is not reporting in';
       else if (!r || !r.online) why = 'its new VM is not reporting in';
       if (why) out.push({ id: j.id, name: j.name, reason: why });
     });
@@ -451,7 +453,7 @@
         var bad = ids.filter(function (id) { return self.jobs[id].state === 'failed'; })[0];
         if (bad) {
           var bj = self.jobs[bad];
-          c.hold = { at: iso(now), why: 'member-failed', job: bad, name: bj.name, text: 'its cutover failed: ' + (bj.detail || 'see its record') + ' No new VM of the group has been started.', choices: ['retry', 'start-good', 'give-up'] };
+          c.hold = { at: iso(now), why: 'member-failed', job: bad, name: bj.name, text: bj.detail || 'its cutover did not go on: the machine\'s log says why', choices: ['retry', 'start-good', 'give-up'] };
           dirty = true; return;
         }
         if (ids.every(function (id) { return self.jobs[id].group_wait; })) { c.phase = 'sources-off'; c.tier = c.tiers; dirty = true; }
@@ -853,8 +855,9 @@
     if (p === '/api/state' && lim) throw this.mayNot('read the whole state (it is for admins)');
     var res = baseHandle.call(this, path, o);
     if (p === '/api/auth' && res) res.accounts = !!(this.accounts && Object.keys(this.accounts).length);
-    if (p === '/api/summary' && res) res.waves = this.wavesList().filter(function (w) { return Date.parse(w.window_end) > Date.now(); }).slice(0, 5)
-      .map(function (w) { return { name: w.name, window_start: w.window_start, window_end: w.window_end, state: w.state, machines: w.counts.machines }; });
+    if (p === '/api/summary' && res) res.waves = this.wavesList().filter(function (w) { return Date.parse(w.window_end) > Date.now(); })
+      .map(function (w) { return { name: w.name, window_start: w.window_start, window_end: w.window_end, state: w.state, machines: w.counts.machines,
+        to_plan: w.counts.machines - w.counts.done - w.counts.cutting_over, planned: w.counts.planned, planned_at: w.counts.planned_at }; });
     if (p === '/api/summary' && res) { this.groupsSeed(); res.app_groups_held = this.groupsHeld(); }
     if (p === '/api/state' && res && res.options) Object.assign(res.options, { time_zone: this.options.time_zone || '', archive_after_days: this.options.archive_after_days || 30 }, this.ceilingsNow());
     // The shell (jobs=0) and a few named jobs (ids=), as docs/api.md.

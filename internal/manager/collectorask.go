@@ -100,7 +100,7 @@ func (m *Manager) askCollector(c *Connection, col *Collector, action string, for
 	}
 	col.Pending.Why = why
 	m.tr.Event(trace.Info, "collector."+action, fmt.Sprintf("the %s of collector %s waits: %s; it is done by itself when they end (new copies through it wait until %s at the latest)",
-		action, col.Name, why, col.Pending.Asked.Add(collectorWaitMax).Format("15:04")), trace.F{"collector": col.Name, "connection": c.Name})
+		action, col.Name, why, clockAt(col.Pending.Asked.Add(collectorWaitMax))), trace.F{"collector": col.Name, "connection": c.Name})
 	m.save()
 	return true, nil
 }
@@ -157,11 +157,11 @@ func collectorPendingGate(c *Connection, col *Collector, j *Job) string {
 	if !time.Now().Before(until) {
 		return ""
 	}
-	if j.collWait == nil {
+	if j.CollectorWait == nil {
 		now := time.Now()
-		j.collWait = &now
+		j.CollectorWait = &now
 	}
 	what := map[string]string{"update": "updated", "remove": "removed"}[p.Action]
 	return fmt.Sprintf("waits: the collector %s of %s is to be %s when the copies through it end; this copy starts at the latest at %s",
-		col.Name, c.Name, what, until.Format("15:04"))
+		col.Name, c.Name, what, clockAt(until))
 }

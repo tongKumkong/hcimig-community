@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"os"
 	"os/exec"
 	"syscall"
 )
@@ -15,6 +16,14 @@ func dropRemoveTask() {}
 func windowsSelfDelete(string) (string, error) {
 	return "left", errors.New("not Windows")
 }
+
+// profilesRoot, realFolder and removeExactly are only used on Windows
+// (takeInstallLogs).
+func profilesRoot() string { return "" }
+
+func realFolder(p string) string { return p }
+
+func removeExactly(p string) error { return os.Remove(p) }
 
 // startDetached starts a program in a session of its own, so that it goes
 // on after this one has exited.

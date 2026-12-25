@@ -19,10 +19,28 @@
     function load() {
       var X = A.waves || (A.waves = { list: null, at: 0, loading: null, err: null });
       if (X.loading) return X.loading;
-      X.loading = K.api('/api/waves').then(function (r) { X.list = r.waves || []; X.at = Date.now(); X.err = null; X.loading = null; K.requestRender(); return X.list; },
+      X.of = A.changes;
+      X.loading = K.api('/api/waves').then(function (r) { X.at = Date.now(); X.loading = null; take(X, 'list', r.waves || []); return X.list; },
         function (e) { X.err = e; X.loading = null; K.requestRender(); return null; });
       return X.loading;
     }
+    // take: an answer that says what the last one said draws nothing.
+    function take(X, k, v) {
+      var text = JSON.stringify(v), same = text === X.text && !X.err;
+      X.text = text; X[k] = v; X.err = null;
+      if (!same) K.requestRender();
+    }
+    // changed: the manager says something changed: what this page shows is
+    // read again, at most every second and a half, the last change always.
+    var later = null;
+    function changed(r) {
+      var X = r.name === 'wave' ? A.wave : A.waves, wait = !X ? 0 : X.loading ? 400 : 1500 - (Date.now() - X.at);
+      if (wait > 0) { if (!later) later = root.setTimeout(function () { later = null; if (A.route && /^wave/.test(A.route.name)) changed(A.route); }, wait); return; }
+      if (X) X.at = 0;
+      if (r.name === 'wave') loadOne(r.id); else load();
+    }
+    // opened: read again when something has changed since it was read.
+    function opened(r) { var X = r.name === 'wave' ? A.wave : A.waves; if (X && X.of !== A.changes) changed(r); }
     // list: the waves this account sees, fetched again after 15 s.
     function list() {
       var X = A.waves;
@@ -67,6 +85,14 @@
         return el('span', { class: p[0] === 'problems' ? 'bad-text' : '', 'data-wv-count': p[0] }, (i ? ' · ' : ''), t('wv.c.' + p[0]) + ' ' + c[p[0]]);
       }), c.paused ? el('span', { class: 'warn-text' }, ' · ', t('wv.c.paused') + ' ' + c.paused) : null);
     }
+    // planLine: when the wave's cutovers are planned for, and how many of
+    // them; before a window that opens within a day, that nothing is.
+    function planLine(c, w) {
+      var m = c.to_plan == null ? toPlan(c) : c.to_plan, end = Date.parse(w.window_end || w.window_start);
+      if (m > 0 && c.planned) return t('wv.planned', { n: c.planned, m: m, at: fmt(c.planned_at, true) });
+      return m > 0 && w.window_start && Date.parse(w.window_start) - Date.now() < 86400000 && end > Date.now() ? t('wv.noPlan') : '';
+    }
+    function planNote(c, w) { var s = planLine(c, w); return s ? el('p', { class: 'small', 'data-wave-plan': String(c.planned || 0) }, icon('clock'), ' ', s) : null; }
     function targetText(tg) {
       if (!tg) return t('wv.targetRules');
       if (tg.pool) return [t('wv.targetPool', { pool: tg.pool_name || tg.pool }), tg.tenant ? t('wv.targetTenant', { tenant: tg.tenant_name || tg.tenant }) : t('tg.noTenant')].join(' · ');
@@ -150,11 +176,12 @@
       var shown = ws.filter(function (w) { return (f.show === 'all' || w.state !== 'done') && (!q || (w.name + ' ' + (w.note || '')).toLowerCase().indexOf(q) >= 0); });
       var s = U.input(f, 'q', { type: 'search', placeholder: t('wv.searchPh'), key: 'wv-q', onInput: function () { draw(); } });
       s.setAttribute('aria-label', t('wv.searchPh'));
-      var listBox = el('div', { class: 'wv-list', role: 'list' });
+      // Up to six waves are cards; more are lines, as on Today.
+      var lines = ws.length > 6, listBox = lines ? el('ul', { class: 'card wv-next' }) : el('div', { class: 'wv-list', role: 'list' });
       var draw = function () {
         q = String(f.q || '').trim().toLowerCase();
         shown = ws.filter(function (w) { return (f.show === 'all' || w.state !== 'done') && (!q || (w.name + ' ' + (w.note || '')).toLowerCase().indexOf(q) >= 0); });
-        put(listBox, shown.length ? shown.map(row) : el('p', { class: 'muted small' }, t('fl.noneMatch')));
+        put(listBox, shown.length ? shown.map(lines ? line : row) : el(lines ? 'li' : 'p', { class: 'muted small' }, t('fl.noneMatch')));
       };
       page.appendChild(el('div', { class: 'toolbar wv-tools' }, ws.length > 6 ? el('div', { class: 'search' }, icon('search'), s) : null,
         done ? el('div', { class: 'seg', role: 'group', 'aria-label': t('wv.show') }, [['open', t('wv.showOpen')], ['all', tn('wv.showAll', ws.length, { n: ws.length })]].map(function (x) {
@@ -163,6 +190,16 @@
       page.appendChild(listBox);
       draw();
       return page;
+    }
+    // line: a wave on one line; on Today without the bar (the summary has
+    // the number of its machines only).
+    function line(w) {
+      var c = w.counts || w, plan = planLine(c, w);
+      return el('li', { class: isOpen(w) ? 'is-open' : '', 'data-wave': w.counts ? w.name : null, 'data-wave-state': w.counts ? w.state : null }, el('a', { href: '#/waves/' + enc(w.name), title: w.note || null, 'data-next-wave': w.counts ? null : w.name },
+        el('span', { class: 'wv-name' }, w.name), badge(w), el('span', { class: 'grow' }),
+        el('span', { class: 'small' }, windowText(w)), el('span', { class: 'small muted' }, whenText(w)),
+        plan ? el('span', { class: 'small', 'data-next-plan': w.counts ? null : String(c.planned || 0), 'data-wave-plan': w.counts ? String(c.planned || 0) : null }, plan) : null,
+        w.counts ? bar(c) : null, el('span', { class: 'small muted' }, tn('common.machines', c.machines || 0, { n: c.machines || 0 }))));
     }
     function row(w) {
       var c = w.counts || {};
@@ -173,7 +210,7 @@
           el('span', { class: 'grow' }),
           el('span', { class: 'small muted wv-when' }, whenText(w))),
         el('div', { class: 'wv-row-body' },
-          el('div', { class: 'wv-row-text' }, w.note ? el('p', { class: 'small' }, w.note) : null, el('p', { class: 'small muted' }, icon('clock'), ' ', windowText(w))),
+          el('div', { class: 'wv-row-text' }, w.note ? el('p', { class: 'small' }, w.note) : null, el('p', { class: 'small muted' }, icon('clock'), ' ', windowText(w)), planNote(c, w)),
           el('div', { class: 'wv-row-n' }, el('strong', null, String(c.machines || 0)), el('span', { class: 'small muted' }, tn('wv.machinesWord', c.machines || 0, { n: c.machines || 0 })))),
         bar(c), countsLine(c));
     }
@@ -182,9 +219,10 @@
     function loadOne(name) {
       var X = A.wave && A.wave.name === name ? A.wave : (A.wave = { name: name, data: null, err: null, loading: null, at: 0 });
       if (!X.loading && Date.now() - X.at > 5000) {
+        X.of = A.changes;
         // The manager answers {wave, counts, state, jobs}; docs and older
         // answers have the wave's fields at the top: both read the same.
-        X.loading = K.api('/api/waves/' + enc(name)).then(function (w) { if (w && w.wave && typeof w.wave === 'object') w = Object.assign({}, w.wave, { counts: w.counts, state: w.state, jobs: w.jobs, own: w.own, sources: w.sources }); X.data = w; X.err = null; X.at = Date.now(); X.loading = null; K.requestRender(); },
+        X.loading = K.api('/api/waves/' + enc(name)).then(function (w) { if (w && w.wave && typeof w.wave === 'object') w = Object.assign({}, w.wave, { counts: w.counts, state: w.state, jobs: w.jobs, own: w.own, sources: w.sources }); X.at = Date.now(); X.loading = null; take(X, 'data', w); },
           function (e) { X.err = e; X.at = Date.now(); X.loading = null; K.requestRender(); });
       }
       return X;
@@ -212,8 +250,8 @@
         el('div', { class: 'card wv-fact' }, el('p', { class: 'field-label' }, t('wv.limits')), el('p', { 'data-wave-limits': '1' }, limitsText(w)), el('p', { class: 'small muted' }, t('wv.after.' + (w.source_after || 'keep'))),
           // Machines where a person chose otherwise for the machine itself keep that: said, with the way to them.
           w.own && w.own.own_source_after ? el('p', { class: 'small', 'data-wave-own': String(w.own.own_source_after) }, icon('info'), ' ', tn('wv.ownAfter', w.own.own_source_after, { n: w.own.own_source_after })) : null)));
-      // Planned cutovers of this wave that did not start, or wait past their time.
-      K.planNotes({ missed: c.plan_missed, waiting: c.plan_waiting }, w.name).forEach(function (n) { page.appendChild(n); });
+      // Planned cutovers of this wave that will not start, did not start, or wait past their time.
+      K.planNotes({ held: c.plan_held, missed: c.plan_missed, waiting: c.plan_waiting }, w.name).forEach(function (n) { page.appendChild(n); });
       // Held: one of its machines needs a look after its cutover, so the
       // planned cutovers that are left wait until a person releases them.
       // A hold raised by a machine outside the account's scope says only
@@ -221,7 +259,7 @@
       if (w.hold && !w.hold.job) page.appendChild(el('div', { class: 'banner', 'data-wave-hold': '' }, U.callout('warn', t('wv.hold.titleOther'),
         el('p', null, t('wv.hold.textOther')))));
       else if (w.hold) page.appendChild(el('div', { class: 'banner', 'data-wave-hold': w.hold.job }, U.callout('warn', t('wv.hold.title', { name: w.hold.name }),
-        el('div', null, el('p', null, t('wv.hold.text')), el('p', { class: 'server-text small' }, w.hold.why),
+        el('div', null, el('p', null, t('wv.hold.text')), el('p', { class: 'server-text small' }, C.managerText(w.hold.why)),
           el('div', { class: 'row' }, U.linkButton(t('wv.hold.open', { name: w.hold.name }), '#/machine/' + enc(w.hold.job), { variant: 'secondary', size: 'sm' }),
             act ? button(t('wv.hold.release'), { variant: 'secondary', size: 'sm', key: 'wv-release', onClick: function () {
               // Not one of the wave's orders to its machines: no result box, one line.
@@ -243,32 +281,44 @@
     function actions(w) {
       var c = w.counts || {};
       var fresh = (c.new || 0) + (c.paused || 0), canPlan = (c.ready || 0) > 0 && w.window_end && Date.parse(w.window_end) > Date.now();
-      var canStart = !!(fresh || c.problems);
+      var canStart = !!c.to_start;
       // In its window the wave is there to cut over; before it, a failed
       // machine is no reason to hold back the plan for the ones ready.
-      var open = canPlan && w.window_start && Date.parse(w.window_start) <= Date.now(), planFirst = canPlan && (open || !fresh);
+      var open = canPlan && w.window_start && Date.parse(w.window_start) <= Date.now();
+      // Once every machine is planned there is nothing more to do here: the
+      // time can be changed, and the plan taken back.
+      var all = canPlan && c.planned >= toPlan(c), planFirst = canPlan && !all && (open || !fresh);
       return el('div', { class: 'wv-actions card', role: 'group', 'aria-label': t('wv.actions') },
         el('div', { class: 'row' },
           // The main button is the next thing this wave can do: starting what never started, then planning its cutover.
           button(t('wv.do.start'), { variant: canStart && !planFirst ? 'primary' : 'secondary', icon: 'play', key: 'wv-start', disabled: !canStart, onClick: function () { return ask(w, 'start-copies'); } }),
-          button(t('wv.do.plan'), { variant: planFirst ? 'primary' : 'secondary', icon: 'clock', key: 'wv-plan', disabled: !canPlan, onClick: function () { return ask(w, 'plan-cutover'); } }),
+          button(t(all ? 'act.replan' : 'wv.do.plan'), { variant: planFirst ? 'primary' : 'secondary', icon: 'clock', key: 'wv-plan', disabled: !canPlan, onClick: function () { return ask(w, 'plan-cutover'); } }),
+          c.planned ? button(t('act.unplan'), { variant: 'quiet', key: 'wv-unplan', onClick: function () {
+            return U.dialog({ title: tn('wv.ask.unplan', c.planned, { n: c.planned, wave: w.name }), icon: 'clock', confirm: t('act.unplan'), cancel: t('common.close') }).then(function (ok) { if (ok) return send(w, 'plan-cutover', { cancel: true }); });
+          } }) : null,
           button(t('wv.do.pause'), { variant: 'quiet', icon: 'pause', key: 'wv-pause', disabled: !(c.copying || c.new || c.ready) || c.paused === c.machines, onClick: function () { return ask(w, 'pause'); } }),
           c.paused ? button(t('wv.do.resume'), { variant: 'secondary', icon: 'play', key: 'wv-resume', onClick: function () { return send(w, 'resume', {}); } }) : null),
-        el('p', { class: 'small muted' }, !canPlan && !(c.ready) ? t('wv.planWhen') : !canPlan ? t('wv.planOver') : t('wv.planHint', { n: c.ready })));
+        planNote(c, w) || el('p', { class: 'small muted' }, !canPlan && !(c.ready) ? t('wv.planWhen') : !canPlan ? t('wv.planOver') : t('wv.planHint', { n: c.ready })));
     }
+    // toPlan: the machines of a wave a cutover can still be planned for.
+    function toPlan(c) { return (c.machines || 0) - (c.done || 0) - (c.cutting_over || 0); }
     function ask(w, action) {
-      var c = w.counts || {}, form = { at: localInput(w.window_start && Date.parse(w.window_start) > Date.now() ? w.window_start : new Date(Date.now() + 600000).toISOString()) }, body = null;
+      var c = w.counts || {}, form = { at: localInput(w.window_start && Date.parse(w.window_start) > Date.now() ? w.window_start : new Date(Date.now() + 600000).toISOString()), only: '' }, body = null;
+      // As the manager counts (waves.go): a plan is for every machine not
+      // cut over yet, in sync or not; "start the copies" for those with
+      // something to start.
+      var n = action === 'plan-cutover' ? toPlan(c) : action === 'start-copies' ? c.to_start : c.machines, rest = action === 'plan-cutover' ? n - (c.ready || 0) : 0;
       if (action === 'plan-cutover') {
         // What happens to the sources, by count: a source left running is
         // on the network beside its new VM, as the machine's own cutover
         // dialog warns.
         var sr = w.sources || {}, stay = sr.keep || 0;
         body = el('div', null, U.field(t('wv.planAt'), U.input(form, 'at', { type: 'datetime-local', key: 'wv-at' }), { hint: t('wv.planAtHint', { window: windowText(w) }) }),
+          rest > 0 ? U.radios(form, 'only', [['', t('wv.planAll', { n: n }), tn('wv.planAllHint', rest, { n: rest })], ['ready', tn('wv.planReady', c.ready, { n: c.ready })]], { label: t('wv.planWho') }) : null,
           w.sources ? el('p', { class: 'small', 'data-plan-sources': [sr.keep || 0, sr.disconnect || 0, sr.shutdown || 0].join('/') }, t('wv.planSources', { keep: sr.keep || 0, disconnect: sr.disconnect || 0, shutdown: sr.shutdown || 0 })) : null,
           stay ? U.callout('warn', tn('wv.planBoth', stay, { n: stay }), null, { cls: 'cut-both callout-sm', role: 'status' }) : null);
       }
-      var n = action === 'plan-cutover' ? c.ready : action === 'start-copies' ? (c.new || 0) + (c.problems || 0) + (c.paused || 0) : c.machines;
-      return U.dialog({ title: tn('wv.ask.' + action, n, { n: n, wave: w.name }), intro: t('wv.askIntro.' + action, { max: w.max_copies || t('wv.noLimit') }), body: body, icon: action === 'pause' ? 'pause' : 'alert',
+      return U.dialog({ title: rest > 0 ? t('wv.askPlan', { wave: w.name }) : tn('wv.ask.' + action, n, { n: n, wave: w.name }), intro: t('wv.askIntro.' + action, { max: w.max_copies || t('wv.noLimit') }), body: body, icon: action === 'pause' ? 'pause' : 'alert',
         confirm: t('wv.confirm.' + action),
         validate: function () {
           if (action !== 'plan-cutover') return '';
@@ -278,12 +328,12 @@
           return '';
         } }).then(function (ok) {
         if (!ok) return;
-        return send(w, action, action === 'plan-cutover' ? { at: new Date(form.at).toISOString() } : {});
+        return send(w, action, action === 'plan-cutover' ? Object.assign({ at: new Date(form.at).toISOString() }, rest > 0 && form.only === 'ready' ? { only_ready: true } : {}) : {});
       });
     }
     function send(w, action, body) {
       return K.api('/api/waves/' + enc(w.name) + '/' + action, { method: 'POST', body: body }).then(function (r) {
-        A.waveResult = r; if (A.wave) A.wave.at = 0; if (A.waves) A.waves.at = 0;
+        A.waveResult = body.cancel ? Object.assign({ cancelled: true }, r) : r; if (A.wave) A.wave.at = 0; if (A.waves) A.waves.at = 0;
         K.refreshTable(); K.render();
       }, function (e) { K.failToast(e, 'err.action'); });
     }
@@ -301,10 +351,10 @@
     function resultBox(r) {
       var refused = r.refused || [];
       return el('div', { class: 'fl-result callout tone-' + (refused.length ? 'warn' : 'ok'), role: 'status', 'data-wave-result': r.action },
-        el('p', null, el('strong', null, t('wv.did.' + r.action)), ': ', t('wv.res', { done: (r.done || []).length, refused: refused.length })),
+        el('p', null, el('strong', null, t(r.cancelled ? 'wv.did.unplan' : 'wv.did.' + r.action)), ': ', t('wv.res', { done: (r.done || []).length, refused: refused.length })),
         comparesLine(r.compares),
         refused.length ? el('ul', { class: 'fl-refused', 'data-refused': String(refused.length) }, refused.slice(0, 100).map(function (x) {
-          return el('li', null, el('a', { href: '#/machine/' + enc(x.id) }, x.name || x.id), ': ', el('span', { class: 'muted server-text' }, x.reason));
+          return el('li', null, el('a', { href: '#/machine/' + enc(x.id) }, x.name || x.id), ': ', el('span', { class: 'muted server-text' }, C.managerText(x.reason)));
         }), refused.length > 100 ? el('li', { class: 'muted' }, t('fl.more', { n: refused.length - 100 })) : null) : null,
         button(t('common.close'), { variant: 'quiet', size: 'sm', key: 'wv-res-close', onClick: function () { A.waveResult = null; K.render(); } }));
     }
@@ -413,18 +463,15 @@
 
     // ---------------------------------------------- Today: next windows
     function todayCard(s) {
-      var ws = (s && s.waves) || [];
+      var ws = (s && s.waves) || [], next = 0;
       if (!ws.length) return null;
+      // Those that are open, and the next five; the page of the waves has the rest.
+      var shown = ws.filter(function (w) { return isOpen(w) || next++ < 5; }), rest = ws.length - shown.length;
       return el('section', { class: 'card wv-today', 'data-today-waves': String(ws.length), 'aria-labelledby': 'wv-today-t' },
         el('div', { class: 'card-head' }, el('h2', { class: 'card-title', id: 'wv-today-t' }, icon('wave'), ' ', t('wv.next')), el('a', { class: 'small', href: '#/waves' }, t('wv.all'))),
-        el('ul', { class: 'wv-next' }, ws.map(function (w) {
-          return el('li', { class: isOpen(w) ? 'is-open' : '' }, el('a', { href: '#/waves/' + enc(w.name), 'data-next-wave': w.name },
-            el('span', { class: 'wv-name' }, w.name), badge(w), el('span', { class: 'grow' }),
-            el('span', { class: 'small' }, windowText(w)), el('span', { class: 'small muted' }, whenText(w)),
-            el('span', { class: 'small muted' }, tn('common.machines', w.machines || 0, { n: w.machines || 0 }))));
-        })));
+        el('ul', { class: 'wv-next' }, shown.map(line), rest ? el('li', null, el('a', { class: 'small', href: '#/waves', 'data-next-rest': String(rest) }, tn('wv.nextMore', rest, { n: rest }))) : null));
     }
 
-    return { load: load, list: list, find: find, pickField: pickField, pickMissing: pickMissing, pickResolve: pickResolve, listScreen: listScreen, waveScreen: waveScreen, editScreen: editScreen, todayCard: todayCard, windowText: windowText };
+    return { load: load, list: list, changed: changed, opened: opened, find: find, pickField: pickField, pickMissing: pickMissing, pickResolve: pickResolve, listScreen: listScreen, waveScreen: waveScreen, editScreen: editScreen, todayCard: todayCard, windowText: windowText };
   } };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -27,11 +27,12 @@ warn() { echo "[finalize] WARN: $*"; WARNINGS=$((WARNINGS+1)); }
 mark() { :; }
 fact() { local s=$1 k=$2; shift 2; echo "##hcimig step=$s status=fact key=$k msg=$*"; }
 label_like() { :; }
-edit_inplace() { local f=$1 t; shift; t=$(mktemp); if sed "$@" "$f" > "$t" && ! cmp -s "$t" "$f"; then cat "$t" > "$f"; fi; rm -f "$t"; }
+eval "$(sed -n '/^edit_inplace() {/,/^}/p; /^free_bytes() {/,/^}/p; /^put_text() {/,/^}/p; /^win_put() {/,/^}/p' "$FIN")"
 declare -A OPT
 opt()  { local v=${OPT[$1]:-}; echo "${v:-$2}"; }
 eval "$(sed -n '/^# BEGIN kernels/,/^# END kernels/p' "$FIN")"
 eval "$(sed -n '/^# BEGIN nics/,/^# END nics/p' "$FIN")"
+eval "$(sed -n '/^# BEGIN guestaddrs/,/^# END guestaddrs/p' "$FIN")"   # what the last line says of the addresses
 type fix_nics >/dev/null 2>&1 && ok "the nics block loads on its own" || { fail "block not found"; exit 1; }
 has()  { grep -qF -- "$1" "$2" && ok "$3" || fail "$3 (missing: $1)"; }
 lacks(){ grep -qF -- "$1" "$2" && fail "$3 (found: $1)" || ok "$3"; }
@@ -62,12 +63,16 @@ has 'NAME="ens160"' "$R/etc/udev/rules.d/70-hcimig-net.rules" "the card gets the
 has 'fe:fc:fe:11:22:44' "$R/etc/netplan/50-cloud-init.yaml" "the address is still updated in netplan"
 
 # 2b. A label and no settings that name a card: nothing is pinned.
-guest b2; rm -f "$R"/etc/netplan/*; echo '{"machine":{"nics":[{"name":"Network adapter 1","mac":"00:50:56:AA:BB:01"}]},"options":{}}' > "$JOB"
+guest b2; rm -f "$R"/etc/netplan/* "$R/etc/udev/rules.d/70-persistent-net.rules"; echo '{"machine":{"nics":[{"name":"Network adapter 1","mac":"00:50:56:AA:BB:01"}]},"options":{}}' > "$JOB"
 OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:11:22:44" fix_nics > "$OUT" 2>&1
 [ ! -e "$R/etc/udev/rules.d/70-hcimig-net.rules" ] && ok "a label with no settings to go by: no rule written" || fail "wrote a rule without a name to go by"
 has "name no network card" "$OUT" "and the record says that the system's own settings name no card"
+# With udev's list of names from before: that is the name the card had.
+guest b2l; rm -f "$R"/etc/netplan/*; echo '{"machine":{"platform":"vmware","nics":[{"name":"Network adapter 1","mac":"00:50:56:AA:BB:01"}]},"options":{}}' > "$JOB"
+OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:11:22:44" fix_nics > "$OUT" 2>&1
+has 'ATTR{address}=="fe:fc:fe:11:22:44", ATTR{type}=="1", NAME="eth0"' "$R/etc/udev/rules.d/70-hcimig-net.rules" "no settings, but udev's own list knows the card: its name there is kept"
 # The lab case: netplan present but with an empty list of cards.
-guest b3; printf 'network:\n    ethernets: {}\n    version: 2\n' > "$R/etc/netplan/50-cloud-init.yaml"; echo '{"machine":{"nics":[{"name":"Network adapter 1","mac":"00:50:56:AA:BB:01"}]},"options":{}}' > "$JOB"
+guest b3; rm -f "$R/etc/udev/rules.d/70-persistent-net.rules"; printf 'network:\n    ethernets: {}\n    version: 2\n' > "$R/etc/netplan/50-cloud-init.yaml"; echo '{"machine":{"nics":[{"name":"Network adapter 1","mac":"00:50:56:AA:BB:01"}]},"options":{}}' > "$JOB"
 OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:11:22:44" fix_nics > "$OUT" 2>&1
 [ ! -e "$R/etc/udev/rules.d/70-hcimig-net.rules" ] && ok "empty netplan (ethernets: {}): nothing pinned" || fail "a rule was written from an empty netplan"
 has "name no network card" "$OUT" "empty netplan: said in the record"
@@ -137,6 +142,20 @@ OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01 fe:fc:fe:00:00:02" fix_nics > "$OUT
 grep -q 'ATTR{address}=="fe:fc:fe:00:00:01".*NAME="ens160"' "$R/etc/udev/rules.d/70-hcimig-net.rules" && ok "first card takes ens160" || fail "first card did not take ens160"
 grep -q 'ATTR{address}=="fe:fc:fe:00:00:02".*NAME="ens192"' "$R/etc/udev/rules.d/70-hcimig-net.rules" && ok "second card takes ens192" || fail "second card did not take ens192"
 lacks 'bond0' "$R/etc/udev/rules.d/70-hcimig-net.rules" "the bond is not taken for a card"
+
+# 9b. A running server with a bond, read by its agent: each card has the
+#     address it was built with (the agent asks the driver: the system shows
+#     the bond's for both), and the files that name it follow it.
+guest i2; rm -f "$R"/etc/netplan/*; NS=$R/etc/sysconfig/network-scripts; NM=$R/etc/NetworkManager/system-connections; mkdir -p "$NS" "$NM"
+printf 'DEVICE=bond0\nTYPE=Bond\nBONDING_MASTER=yes\nIPADDR=192.0.2.10\nPREFIX=24\nBONDING_OPTS="mode=1 miimon=100"\n' > "$NS/ifcfg-bond0"
+for c in 0 1; do printf 'NAME=eth%s\nHWADDR=00:50:56:AA:BB:0%s\nMASTER=bond0\nSLAVE=yes\nONBOOT=yes\n' $c $((c+1)) > "$NS/ifcfg-eth$c"
+  printf '[connection]\nid=leg%s\ntype=ethernet\nmaster=bond1\nslave-type=bond\n[ethernet]\nmac-address=00:50:56:AA:BB:0%s\n' $c $((c+1)) > "$NM/leg$c.nmconnection"; done
+echo '{"machine":{"nics":[{"name":"eth0","mac":"00:50:56:aa:bb:01"},{"name":"eth1","mac":"00:50:56:aa:bb:02","used_mac":"00:50:56:aa:bb:01"}]},"options":{}}' > "$JOB"
+OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01 fe:fc:fe:00:00:02" fix_nics > "$OUT" 2>&1
+for c in 0 1; do has "HWADDR=fe:fc:fe:00:00:0$((c+1))" "$NS/ifcfg-eth$c" "bond, ifcfg: eth$c has its own new address"
+  has "mac-address=fe:fc:fe:00:00:0$((c+1))" "$NM/leg$c.nmconnection" "bond, NetworkManager: leg$c has its own new address"; done
+OPT=([keep_mac]=1); fix_nics > "$OUT" 2>&1
+[ "$(grep -c 'ATTR{address}=="00:50:56:aa:bb:0[12]"' "$R/etc/udev/rules.d/70-hcimig-net.rules")" = 2 ] && ok "bond, same MAC addresses: two cards, two addresses" || fail "bond, same MAC addresses: $(cat "$R/etc/udev/rules.d/70-hcimig-net.rules")"
 
 # 10. Where the names are read from, one settings style at a time.
 names() { guest_nic_names | tr '\n' ' ' | sed 's/ $//'; }
@@ -350,6 +369,26 @@ OPT=(); nic_linkdelay > "$OUT" 2>&1
 for x in bond0 mgmt br0 eth1 eth2 eth0:1; do lacks 'LINKDELAY' "$NS/ifcfg-$x" "ifcfg-$x (bond, bridge, member or alias) is left alone"; done
 has 'LINKDELAY=30' "$NS/ifcfg-eth0" "the plain DHCP card beside them still gets it"
 
+# 20c. A full file system: every file keeps its text, and nothing is said to be done.
+oldguest full; NS=$R/etc/sysconfig/network-scripts; printf 'LINKDELAY\n' > "$NS/network-functions"; printf 'DEVICE=eth5\nBOOTPROTO=dhcp\nONBOOT=yes\n' > "$NS/ifcfg-eth5"
+cp -r "$R/etc" "$T/full.was"; OPT=()
+( free_bytes() { echo 0; }
+  HCIMIG_LOCAL_MACS="fe:fc:fe:b7:da:f9" HCIMIG_LOCAL_NIC_IDS="fe:fc:fe:b7:da:f9=8086:100e" fix_nics; nic_linkdelay ) > "$OUT" 2>&1
+diff -r "$T/full.was" "$R/etc" > "$T/full.diff" && ok "a full file system: the settings keep their text" || fail "a full file system: $(cat "$T/full.diff")"
+has 'WARN: /etc/sysconfig/hwconf could not be changed (0 bytes free' "$OUT" "  it is said for kudzu's list"
+has 'WARN: /etc/sysconfig/network-scripts/ifcfg-eth5 could not be changed (0 bytes free' "$OUT" "  and for the wait for the link"
+lacks 'now describes this VM' "$OUT" "  kudzu's list is not said to be rewritten"; lacks 'LINKDELAY=30 added' "$OUT" "  nor the wait to be added"
+
+# 20d. The rule file does not arrive whole: none is left, and that is said.
+guest cut; echo '{"machine":{"nics":[{"name":"ens160","mac":"00:50:56:aa:bb:01"}]},"options":{}}' > "$JOB"
+cut_short() { ( cp() { local a; for a; do :; done; head -c 40 "$2" > "$a"; return 1; }; HCIMIG_LOCAL_MACS="fe:fc:fe:11:22:33" fix_nics; echo "DONE $NICS_DONE" ) > "$OUT" 2>&1; }
+OPT=(); cut_short
+[ "$(ls "$R/etc/udev/rules.d")" = 70-persistent-net.rules ] && [ ! -s "$R/etc/udev/rules.d/70-persistent-net.rules" ] && ok "a rule file cut short is not left there" || fail "a rule file cut short: $(ls -l "$R/etc/udev/rules.d")"
+has 'WARN: /etc/udev/rules.d/70-hcimig-net.rules could not be written' "$OUT" "  it is said, with the names"; has 'ens160=fe:fc:fe:11:22:33)' "$OUT" "  and the address each belongs to"
+has 'names pinned: none' "$OUT" "  the record does not say they are pinned"; has 'DONE the names of the network cards could not be pinned' "$OUT" "  nor does the step"
+guest cutmac; echo '{"machine":{"nics":[{"name":"eth0","mac":"00:50:56:aa:bb:01"}]},"options":{"keep_mac":"1"}}' > "$JOB"; OPT=([keep_mac]=1); cut_short
+has 'NAME="eth0"' "$R/etc/udev/rules.d/70-persistent-net.rules" "  with the source's own addresses the old rules still fit, and stay"
+
 # 21. A system whose network service does not know the setting, and the switch.
 guest ld2; NS=$R/etc/sysconfig/network-scripts; mkdir -p "$NS"
 printf 'DEVICE=eth0\nBOOTPROTO=dhcp\nONBOOT=yes\n' > "$NS/ifcfg-eth0"
@@ -413,5 +452,228 @@ has 'deviceId: 10d3' "$R/etc/sysconfig/hwconf" "a physical machine (asis): the c
 VIRTIO_NET_OK=1; OPT=([nic_model]=e1000)
 [ "$(nic_final_model)" = e1000 ] && ok "the job's model wins over the driver check" || fail "job's model: $(nic_final_model)"
 VIRTIO_NET_OK=0; OPT=()
+
+# 24. An entry of netplan with "match:": its label is not the card's name. What
+#     counts is what the system's own netplan makes of its files (the program
+#     of this container stands in for the guest's).
+command -v /usr/libexec/netplan/configure >/dev/null 2>&1 || { [ -d /var/lib/apt/lists ] && apt-get update -qq >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends netplan-generator >/dev/null 2>&1; }
+[ -x /usr/libexec/netplan/configure ] && ok "netplan's own program is here to judge" || fail "no netplan in the test container"
+GUEST_ISO=0; guest_run() { "$2" "$3" "$R$4"; }
+NEW1=fe:fc:fe:00:01:01; NEW2=fe:fc:fe:00:01:02
+npguest() { # NAME MACHINE-JSON FILE-CONTENT: a system with this netplan file
+  R=$T/root.np.$1; rm -rf "$R"; mkdir -p "$R/etc/udev/rules.d" "$R/etc/netplan" "$R/run" "$R/usr/libexec/netplan"
+  ln -s /usr/libexec/netplan/configure "$R/usr/libexec/netplan/configure"
+  printf '%s\n' "$3" > "$R/etc/netplan/50-cloud-init.yaml"; JOB=$T/job.np.$1.json; echo "{\"machine\":$2,\"options\":{}}" > "$JOB"
+  OPT=(); WARNINGS=0; VIRTIO_NET_OK=1
+}
+pinned() { sed -n "s/.*ATTR{address}==\"$1\".*NAME=\"\([^\"]*\)\".*/\1/p" "$R/etc/udev/rules.d/70-hcimig-net.rules" 2>/dev/null; }
+asked() { # NAME MAC DRIVER: the file of networkd or NetworkManager, made by netplan itself, that is for such a card
+  local o=$T/np.out f v n; rm -rf "$o"; mkdir -p "$o/etc"; cp -r "$R/etc/netplan" "$o/etc/"; chmod 600 "$o"/etc/netplan/*
+  /usr/libexec/netplan/configure --root-dir "$o" 2>/dev/null || { echo "netplan refuses its files"; return; }
+  for f in "$o"/run/systemd/network/*.network "$o"/run/NetworkManager/system-connections/*; do
+    [ -f "$f" ] || continue; n=1
+    v=$(sed -n 's/^\(Name\|interface-name\)=//p' "$f" | head -1); [ -z "$v" ] || [[ $1 == $v ]] || n=0
+    v=$(sed -n 's/^\(PermanentMACAddress\|mac-address\)=//p' "$f"); [ -z "$v" ] || [ "${v,,}" = "$2" ] || n=0
+    v=$(sed -n 's/^Driver=//p' "$f"); [ -z "$v" ] || { set -f; local p hit=0; for p in $v; do [[ $3 == $p ]] && hit=1; done; set +f; [ "$hit" = 1 ] || n=0; }
+    [ "$n" = 0 ] || basename "$f"
+  done | head -1
+}
+VMW='{"platform":"vmware","nics":[{"name":"Network adapter 1","mac":"00:50:56:aa:bb:01"}]}'
+npcase() { # NAME WHAT MACHINE FILE FILE-MADE: the card is for that entry, without a warning
+  npguest "$1" "$3" "$4"; HCIMIG_LOCAL_MACS=$NEW1 fix_nics > "$OUT" 2>&1; local a; a=$(asked "$(pinned $NEW1)" $NEW1 virtio_net)
+  [ "$a" = "$5" ] && [ "$WARNINGS" = 0 ] && ok "$2: named \"$(pinned $NEW1)\", $a" || { fail "$2: named \"$(pinned $NEW1)\", netplan has for it: ${a:-nothing}, $WARNINGS warning(s)"; grep -E 'NICs|WARN' "$OUT" | cut -c1-260; }
+}
+VS=$'network:\n  version: 2\n  ethernets:\n    nics:\n      match:\n        name: "ens*"\n      dhcp4: true'
+npcase vsphere "the vSphere example of cloud-init's guide" "$VMW" "$VS" 10-netplan-nics.network
+npcase vsfixed "the same with a fixed address" "$VMW" $'network:\n  version: 2\n  ethernets:\n    id0:\n      match:\n        name: "ens*"\n      nameservers:\n        addresses: [192.0.2.53]\n      addresses:\n      - "192.0.2.10/24"\n      routes:\n      - to: "default"\n        via: "192.0.2.1"' 10-netplan-id0.network
+npcase debian "Debian's nocloud image" "$VMW" $'network:\n    version: 2\n    ethernets:\n        all-en:\n            match:\n                name: en*\n            dhcp4: true\n        all-eth:\n            match:\n                name: eth*\n            dhcp4: true' 10-netplan-all-en.network
+npcase desktop "Ubuntu desktop with a fixed address" "$VMW" $'network:\n  version: 2\n  ethernets:\n    NM-14f59568-5076-387a-aef6-10adfcca2e26:\n      renderer: NetworkManager\n      match:\n        name: "ens33"\n      addresses:\n      - "192.0.2.20/24"\n      networkmanager:\n        uuid: "14f59568-5076-387a-aef6-10adfcca2e26"\n        name: "netplan-ens33"' netplan-NM-14f59568-5076-387a-aef6-10adfcca2e26.nmconnection
+[ "$(pinned $NEW1)" = ens33 ] && ok "and the name is the one in match, not NetworkManager's name for the connection" || fail "desktop: $(pinned $NEW1)"
+npcase own "a label of its own, match by name" "$VMW" $'network:\n  version: 2\n  ethernets:\n    lan:\n      match:\n        name: ens192\n      addresses: [192.0.2.21/24]' 10-netplan-lan.network
+npcase installer "Ubuntu's installer: no match, the word is the name" "$VMW" $'network:\n  ethernets:\n    ens192:\n      addresses:\n      - 192.0.2.22/24\n  version: 2' 10-netplan-ens192.network
+npcase braces "written in braces on one line" "$VMW" 'network: {version: 2, ethernets: {ens160: {addresses: [192.0.2.24/24], routes: [{to: default, via: 192.0.2.1}]}}}' 10-netplan-ens160.network
+npcase setname "a fixed name for a card found by its address" "$VMW" $'network:\n  version: 2\n  ethernets:\n    lan:\n      match: {macaddress: "00:50:56:AA:BB:01"}\n      set-name: lan0\n      dhcp4: true' 10-netplan-lan.network
+npcase maconly "a card found by its address, without a name" "$VMW" $'network:\n  version: 2\n  ethernets:\n    lan:\n      match:\n        macaddress: "00:50:56:AA:BB:01"\n      dhcp4: true' 10-netplan-lan.network
+[ -z "$(pinned $NEW1)" ] && ok "no name is made up for it" || fail "a name was made up: $(pinned $NEW1)"
+# The labels of Nutanix and SCP look like names of cards; seen on the lab: a card called net0, and settings for ens18.
+npcase nutanix "Nutanix: its label nic0 is not the card's name" '{"platform":"nutanix","nics":[{"name":"nic0","mac":"50:6b:8d:00:00:01"}]}' $'network:\n  version: 2\n  ethernets:\n    ens3:\n      dhcp4: true' 10-netplan-ens3.network
+npcase scp "SCP: its label net0 is not the card's name" '{"platform":"scp","nics":[{"name":"net0","mac":"fe:fc:fe:aa:00:01"}]}' "$VS" 10-netplan-nics.network
+npcase imagefile "an image file: the entry's old address becomes this card's" '{"platform":"image"}' $'network:\n  version: 2\n  ethernets:\n    ens192:\n      match:\n        macaddress: "00:50:56:aa:bb:01"\n      set-name: ens192\n      dhcp4: true' 10-netplan-ens192.network
+npcase imagemac "an image file whose entry has only an address" '{"platform":"image"}' $'network:\n  version: 2\n  ethernets:\n    lan:\n      match:\n        macaddress: "00:50:56:aa:bb:01"\n      dhcp4: true' 10-netplan-lan.network
+# The driver of the old card: hv_netvsc on Azure and Hyper-V. The agent knows the name there.
+AZ='{"platform":"linux","nics":[{"name":"eth0","mac":"00:0d:3a:00:00:01"}]}'
+npcase azure "Azure, agent inside: the entry asks for the old driver" "$AZ" $'network:\n    ethernets:\n        eth0:\n            dhcp4: true\n            match:\n                driver: hv_netvsc\n                macaddress: 00:0d:3a:00:00:01\n            set-name: eth0\n    version: 2' 10-netplan-eth0.network
+has 'driver: virtio_net' "$R/etc/netplan/50-cloud-init.yaml" "the new card's driver stands in the file"
+has '/etc/netplan/50-cloud-init.yaml: driver hv_netvsc -> virtio_net' "$OUT" "and in the record"
+npcase drvonly "an entry by the driver alone" "$VMW" $'network:\n  version: 2\n  ethernets:\n    vm:\n      match: {driver: "vmxnet3"}\n      dhcp4: true' 10-netplan-vm.network
+npcase drvlist "a list of drivers" "$VMW" $'network:\n  version: 2\n  ethernets:\n    vm:\n      match:\n        driver:\n          - vmxnet3\n          - e1000*\n      dhcp4: true' 10-netplan-vm.network
+npguest drvfits "$AZ" $'network:\n  version: 2\n  ethernets:\n    any:\n      match: {driver: "virtio*"}\n      dhcp4: true'; cp -r "$R/etc/netplan" "$T/np.before"; HCIMIG_LOCAL_MACS=$NEW1 fix_nics > "$OUT" 2>&1
+diff -r "$R/etc/netplan" "$T/np.before" >/dev/null && ok "an entry that the new card fits is left alone" || fail "an entry was changed without need"
+# A name that something else in the system uses is taken: a firewall or keepalived goes on working.
+npguest used "$VMW" "$VS"; mkdir -p "$R/etc/keepalived"; printf '# interface ens3\nvrrp_instance A {\n  interface ens224\n}\n' > "$R/etc/keepalived/keepalived.conf"; HCIMIG_LOCAL_MACS=$NEW1 fix_nics > "$OUT" 2>&1
+[ "$(pinned $NEW1)" = ens224 ] && ok "a pattern: the name keepalived uses" || fail "a pattern: named $(pinned $NEW1), keepalived has ens224"
+# Two cards, one pattern; and two cards whose addresses tell which is which.
+npguest two '{"platform":"vmware","nics":[{"name":"Network adapter 1","mac":"00:50:56:aa:bb:01"},{"name":"Network adapter 2","mac":"00:50:56:aa:bb:02"}]}' "$VS"; HCIMIG_LOCAL_MACS="$NEW1 $NEW2" fix_nics > "$OUT" 2>&1
+[ "$(pinned $NEW1)" != "$(pinned $NEW2)" ] && [[ $(pinned $NEW1) == ens* && $(pinned $NEW2) == ens* ]] && ok "two cards, one pattern: $(pinned $NEW1) and $(pinned $NEW2)" || fail "two cards: $(pinned $NEW1), $(pinned $NEW2)"
+npguest swap '{"platform":"vmware","nics":[{"name":"Network adapter 1","mac":"00:50:56:aa:bb:01"},{"name":"Network adapter 2","mac":"00:50:56:aa:bb:02"}]}' $'network:\n  version: 2\n  ethernets:\n    ens160:\n      match: {macaddress: "00:50:56:aa:bb:02"}\n      set-name: ens160\n      addresses: [192.0.2.2/24]\n    ens192:\n      match: {macaddress: "00:50:56:aa:bb:01"}\n      set-name: ens192\n      addresses: [198.51.100.2/24]'
+HCIMIG_LOCAL_MACS="$NEW1 $NEW2" fix_nics > "$OUT" 2>&1
+[ "$(pinned $NEW1)/$(pinned $NEW2)" = ens192/ens160 ] && ok "two cards: each gets the name of the entry with its old address, not the next one" || fail "two cards by address: $(pinned $NEW1)/$(pinned $NEW2)"
+# The script can run again on the same disks: by then the new addresses stand in the files.
+rm -f "$R/etc/udev/rules.d/70-hcimig-net.rules"; HCIMIG_LOCAL_MACS="$NEW1 $NEW2" fix_nics > "$OUT" 2>&1
+[ "$(pinned $NEW1)/$(pinned $NEW2)" = ens192/ens160 ] && ok "a second run on the same disks: the same names" || fail "second run: $(pinned $NEW1)/$(pinned $NEW2)"
+npguest again "$VMW" "$VS"; HCIMIG_LOCAL_MACS=$NEW1 fix_nics > "$OUT" 2>&1; a=$(pinned $NEW1); mkdir -p "$R/etc/keepalived"; echo '  interface ens224' > "$R/etc/keepalived/keepalived.conf"; HCIMIG_LOCAL_MACS=$NEW1 fix_nics > "$OUT" 2>&1
+[ -n "$a" ] && [ "$(pinned $NEW1)" = "$a" ] && ok "a second run with a pattern: the name of the first run stays ($a)" || fail "second run with a pattern: $a, then $(pinned $NEW1)"
+npcase stale "a name tied to an address this machine never had comes after a pattern" "$VMW" $'network:\n  version: 2\n  ethernets:\n    a:\n      match: {macaddress: "00:11:22:33:44:55"}\n      set-name: eth0\n      dhcp4: true\n    b:\n      match: {name: "en*"}\n      dhcp4: true' 10-netplan-b.network
+# Nothing fits and nothing can be done: said before the first start, with what the settings ask for.
+npguest place "$VMW" $'network:\n  version: 2\n  ethernets:\n    lan:\n      match: {macaddress: "00:11:22:33:44:55"}\n      dhcp4: true'; HCIMIG_LOCAL_MACS=$NEW1 fix_nics > "$OUT" 2>&1
+[ "$WARNINGS" = 1 ] && has 'for a card with: address 00:11:22:33:44:55' "$OUT" "settings for no card of this VM: a warning that says what they ask for" || fail "settings for no card: $WARNINGS warning(s)"
+lacks 'before the migration' "$OUT" "and nothing is said about the time before the migration"
+npguest broken "$VMW" $'network:\n  version: 2\n  ethernets:\n    ens192:\n      dhcp4: maybe'; HCIMIG_LOCAL_MACS=$NEW1 fix_nics > "$OUT" 2>&1
+has "own netplan refuses its files" "$OUT" "files that netplan refuses are named"
+
+# 25. The same with systemd-networkd's own files, NetworkManager and ifupdown.
+npguest nd "$VMW" ''; rm -rf "$R/etc/netplan"; mkdir -p "$R/etc/systemd/network"; printf '[Match]\nName=en*\n[Network]\nDHCP=yes\n' > "$R/etc/systemd/network/10-en.network"; HCIMIG_LOCAL_MACS=$NEW1 fix_nics > "$OUT" 2>&1
+[[ $(pinned $NEW1) == en* ]] && [ "$WARNINGS" = 0 ] && ok "systemd-networkd, a pattern: named $(pinned $NEW1)" || fail "systemd-networkd, a pattern: named \"$(pinned $NEW1)\""
+printf '[Match]\nDriver=hv_netvsc\n[Network]\nDHCP=yes\n' > "$R/etc/systemd/network/10-en.network"; rm -f "$R"/etc/udev/rules.d/*; HCIMIG_LOCAL_MACS=$NEW1 fix_nics > "$OUT" 2>&1
+has 'Driver=virtio_net' "$R/etc/systemd/network/10-en.network" "systemd-networkd, the old driver: the new card's"
+npguest nm "$VMW" ''; rm -rf "$R/etc/netplan"; mkdir -p "$R/etc/NetworkManager/system-connections"; printf '[connection]\nid=lan\ntype=ethernet\n[match]\ninterface-name=ens*;\n[ipv4]\nmethod=auto\n' > "$R/etc/NetworkManager/system-connections/lan.nmconnection"; HCIMIG_LOCAL_MACS=$NEW1 fix_nics > "$OUT" 2>&1
+[[ $(pinned $NEW1) == ens* ]] && [ "$WARNINGS" = 0 ] && ok "NetworkManager, a pattern: named $(pinned $NEW1)" || fail "NetworkManager, a pattern: named \"$(pinned $NEW1)\""
+npguest rh "$VMW" ''; rm -rf "$R/etc/netplan"; mkdir -p "$R/etc/sysconfig/network-scripts"; printf 'TYPE=Ethernet\nBOOTPROTO=dhcp\nNAME=office\nONBOOT=yes\n' > "$R/etc/sysconfig/network-scripts/ifcfg-office"; HCIMIG_LOCAL_MACS=$NEW1 fix_nics > "$OUT" 2>&1
+[ -z "$(pinned $NEW1)" ] && [ "$WARNINGS" = 0 ] && ok "Red Hat: the name of a profile for any card is not taken for the card's" || fail "Red Hat profile: named \"$(pinned $NEW1)\", $WARNINGS warning(s)"
+npguest pve '{"boot_image":true,"platform":"linux","nics":[{"name":"ens18","mac":"00:50:56:aa:bb:01"},{"name":"ens19","mac":"00:50:56:aa:bb:02"}]}' ''; rm -rf "$R/etc/netplan"; mkdir -p "$R/etc/network"
+printf 'auto lo\niface lo inet loopback\n\niface eno1 inet manual\n\nauto vmbr0\niface vmbr0 inet static\n\taddress 192.0.2.23/24\n\tbridge-ports eno1\n\tbridge-stp off\n' > "$R/etc/network/interfaces"; HCIMIG_LOCAL_MACS="$NEW1 $NEW2" fix_nics > "$OUT" 2>&1
+[ "$(pinned $NEW1)" = eno1 ] && [ "$(pinned $NEW2)" != vmbr0 ] && ok "ifupdown: a bridge's name is given to no card" || fail "ifupdown: $(pinned $NEW1), $(pinned $NEW2)"
+# Older systems keep the names in a list of udev's: the address there says which card is which.
+npguest el6 '{"platform":"vmware","nics":[{"name":"Network adapter 1","mac":"00:50:56:aa:bb:01"},{"name":"Network adapter 2","mac":"00:50:56:aa:bb:02"}]}' ''; rm -rf "$R/etc/netplan"; mkdir -p "$R/etc/sysconfig/network-scripts"
+for i in 0 1; do printf 'DEVICE=eth%s\nBOOTPROTO=static\n' $i > "$R/etc/sysconfig/network-scripts/ifcfg-eth$i"; done
+printf 'SUBSYSTEM=="net", ACTION=="add", DRIVERS=="?*", ATTR{address}=="00:50:56:aa:bb:02", ATTR{type}=="1", KERNEL=="eth*", NAME="eth0"\nSUBSYSTEM=="net", ACTION=="add", DRIVERS=="?*", ATTR{address}=="00:50:56:aa:bb:01", ATTR{type}=="1", KERNEL=="eth*", NAME="eth1"\n' > "$R/etc/udev/rules.d/70-persistent-net.rules"
+HCIMIG_LOCAL_MACS="$NEW1 $NEW2" fix_nics > "$OUT" 2>&1
+[ "$(pinned $NEW1)/$(pinned $NEW2)" = eth1/eth0 ] && ok "udev's own list decides which card is eth0" || fail "udev's own list: $(pinned $NEW1)/$(pinned $NEW2)"
+HCIMIG_LOCAL_MACS="$NEW1 $NEW2" fix_nics > "$OUT" 2>&1
+[ "$(pinned $NEW1)/$(pinned $NEW2)" = eth1/eth0 ] && ok "and still after a second run, when that list is empty" || fail "udev's own list, second run: $(pinned $NEW1)/$(pinned $NEW2)"
+# Two files that speak of one card, as a second profile and what an upgrade
+# leaves behind do: its name is given once, and the next card gets the next one.
+VMW2='{"platform":"vmware","nics":[{"name":"Network adapter 1","mac":"00:50:56:aa:bb:01"},{"name":"Network adapter 2","mac":"00:50:56:aa:bb:02"}]}'
+rhfile() { printf "$2" > "$R/etc/sysconfig/network-scripts/ifcfg-$1"; }
+rhtwo() { # NAME: a system with settings of Red Hat's kind for two cards
+  npguest "$1" "$VMW2" ''; rm -rf "$R/etc/netplan"; mkdir -p "$R/etc/sysconfig/network-scripts" "$R/etc/NetworkManager/system-connections"
+  rhfile ens192 'TYPE=Ethernet\nDEVICE=ens192\n'; rhfile ens224 'TYPE=Ethernet\nDEVICE=ens224\n'
+}
+names2() { # NAMES WHAT
+  HCIMIG_LOCAL_MACS="$NEW1 $NEW2" fix_nics > "$OUT" 2>&1
+  [ "$(pinned $NEW1)/$(pinned $NEW2)" = "$1" ] && ok "$2: $1" || fail "$2: $(pinned $NEW1)/$(pinned $NEW2), not $1"
+}
+rhtwo prof2; rhfile ens192-1 'TYPE=Ethernet\nNAME=ens192-1\nDEVICE=ens192\nONBOOT=no\n'; names2 ens192/ens224 "a second profile for the first card"
+rhtwo both; for i in ens192 ens224; do printf '[connection]\nid=%s\ntype=ethernet\ninterface-name=%s\n' $i $i > "$R/etc/NetworkManager/system-connections/$i.nmconnection"; done; names2 ens192/ens224 "the same cards in ifcfg files and in NetworkManager's own"
+npguest upgraded "$VMW2" $'network:\n  version: 2\n  ethernets:\n    ens160:\n      addresses: [192.0.2.10/24]\n    ens192:\n      dhcp4: true'; mkdir -p "$R/etc/network"; printf 'auto ens160\niface ens160 inet static\n  address 192.0.2.10/24\n' > "$R/etc/network/interfaces"; names2 ens160/ens192 "netplan, and the file of the release before the upgrade"
+# The cards of a team are cards, though their files say TeamPort; more
+# addresses of a card in a file of their own are none.
+rhtwo team; rm -f "$R"/etc/sysconfig/network-scripts/*; rhfile team0 'DEVICE=team0\nDEVICETYPE=Team\n'
+rhfile team0-port1 'DEVICE=ens192\nDEVICETYPE=TeamPort\nTEAM_MASTER=team0\n'; rhfile team0-port2 'DEVICE=ens224\nDEVICETYPE=TeamPort\nTEAM_MASTER=team0\n'; names2 ens192/ens224 "the cards of a team"
+rhtwo range; rhfile ens192-range0 'IPADDR_START=192.0.2.11\nIPADDR_END=192.0.2.20\nCLONENUM_START=0\n'; names2 ens192/ens224 "a range of addresses is no card"
+# Debian and Ubuntu: a member of a bond is a card, also when the mode of the
+# bond stands with it; the bond itself is none, whatever it is called.
+npguest bonded "$VMW2" ''; rm -rf "$R/etc/netplan"; mkdir -p "$R/etc/network"
+{ for i in eth0 eth1; do printf 'auto %s\niface %s inet manual\n  bond-mode active-backup\n  bond-master uplink\n' $i $i; done; printf 'auto uplink\niface uplink inet static\n  address 192.0.2.10/24\n  bond-mode active-backup\n  bond-slaves none\n'; } > "$R/etc/network/interfaces"
+names2 eth0/eth1 "the cards of a bond in ifupdown's file"
+# A card whose driver this system's kernel does not know here: nothing is said against its settings.
+npguest unk "$AZ" $'network:\n  version: 2\n  ethernets:\n    any:\n      match: {driver: "hv_netvsc"}\n      dhcp4: true'; OPT=([nic_model]=asis); HCIMIG_LOCAL_NIC_IDS="$NEW1=15b3:1015" HCIMIG_LOCAL_MACS=$NEW1 fix_nics > "$OUT" 2>&1
+[ "$WARNINGS" = 0 ] && has 'driver: "hv_netvsc"' "$R/etc/netplan/50-cloud-init.yaml" "a card with a driver that is not known here: the settings stay, without a warning" || fail "unknown driver: $WARNINGS warning(s)"
+OPT=()
+# The distribution's own files for networkd, as they are in this container: none of them is for a card.
+[ -z "$(R=/; networkd_rules /usr/lib/systemd/network)" ] && ok "systemd's own files are not taken for settings of a card ($(ls /usr/lib/systemd/network/*.network 2>/dev/null | wc -l) files)" || fail "systemd's own files: $(R=/; networkd_rules /usr/lib/systemd/network)"
+
+# 26. Amazon Linux 2023: a file of the distribution asks for Amazon's drivers, and nothing else is there for a card.
+npguest al2023 '{"platform":"linux","nics":[{"name":"ens5","mac":"02:00:00:00:00:01"}]}' ''; rm -rf "$R/etc/netplan"; mkdir -p "$R/usr/lib/systemd/network" "$R/etc/systemd/system/multi-user.target.wants"
+ln -s /usr/lib/systemd/system/systemd-networkd.service "$R/etc/systemd/system/multi-user.target.wants/systemd-networkd.service"
+printf '[Match]\nDriver=ena ixgbevf vif\n\n[Link]\nMTUBytes=9001\n\n[Network]\nDHCP=yes\n' > "$R/usr/lib/systemd/network/80-ec2.network"; printf '[Match]\nKind=veth\nName=ve-*\n[Network]\nDHCP=yes\n' > "$R/usr/lib/systemd/network/80-container-ve.network"
+printf '[Match]\nDriver=mlx5_core\n[Link]\nUnmanaged=yes\n' > "$R/usr/lib/systemd/network/yy-sriov.network"
+cp -r "$R/usr/lib/systemd/network" "$T/al.before"; HCIMIG_LOCAL_MACS=$NEW1 fix_nics > "$OUT" 2>&1
+has 'Driver=virtio_net' "$R/etc/systemd/network/80-ec2.network" "Amazon Linux: a copy in /etc is for the new card"
+has 'DHCP=yes' "$R/etc/systemd/network/80-ec2.network" "with the network settings of the original"
+grep -q '^MTUBytes' "$R/etc/systemd/network/80-ec2.network" && fail "Amazon's packet size of 9001 went along" || ok "without Amazon's packet size"
+diff -r "$R/usr/lib/systemd/network" "$T/al.before" >/dev/null && [ "$(ls "$R/etc/systemd/network")" = 80-ec2.network ] && [ "$WARNINGS" = 0 ] && ok "the distribution's files are untouched, one for cards systemd leaves alone is not copied" || fail "Amazon Linux: $(ls "$R/etc/systemd/network"), $WARNINGS warning(s)"
+rm -rf "$R/etc/systemd/network"; printf '[Match]\nMACAddress=02:00:00:00:00:01\n[Network]\nDHCP=yes\n' > "$R/usr/lib/systemd/network/70-own.network"; mkdir -p "$R/etc/systemd/network"; mv "$R/usr/lib/systemd/network/70-own.network" "$R/etc/systemd/network/"; HCIMIG_LOCAL_MACS=$NEW1 fix_nics > "$OUT" 2>&1
+[ ! -e "$R/etc/systemd/network/80-ec2.network" ] && ok "nothing is added where a file of the system's own fits" || fail "a copy was added without need"
+
+# 27. SUSE 9 and 10: the card's address is in the names of its files.
+guest sles10; rm -rf "$R/etc/netplan" "$R"/etc/udev/rules.d/*; N=$R/etc/sysconfig/network; mkdir -p "$N/ifservices-eth-id-00:50:56:AA:BB:01"
+printf "BOOTPROTO='static'\nIPADDR='192.0.2.20/24'\nSTARTMODE='auto'\n" | tee "$N/ifcfg-eth-id-00:50:56:AA:BB:01" > "$N/ifcfg-eth-id-00:50:56:aa:bb:09"
+echo '192.0.2.128/25 192.0.2.1' > "$N/ifroute-eth-id-00:50:56:AA:BB:01"
+echo '{"machine":{"platform":"vmware","nics":[{"name":"Network adapter 1","mac":"00:50:56:aa:bb:01"}]},"options":{}}' > "$JOB"
+OPT=(); WARNINGS=0; HCIMIG_LOCAL_MACS="fe:fc:fe:11:22:27" fix_nics > "$OUT" 2>&1
+grep -qs 192.0.2.20 "$N/ifcfg-eth-id-fe:fc:fe:11:22:27" && [ -s "$N/ifroute-eth-id-fe:fc:fe:11:22:27" ] && [ -d "$N/ifservices-eth-id-fe:fc:fe:11:22:27" ] && ! ls "$N" | grep -qi 'aa:bb:01' && ok "SUSE 10: the files named after the old address have the new one in their names" || fail "SUSE 10: $(ls "$N" | tr '\n' ' ')"
+[ -e "$N/ifcfg-eth-id-00:50:56:aa:bb:09" ] && ok "a file of another card keeps its name" || fail "a file of another card was renamed"
+has "settings files updated to the new address: 3" "$OUT" "and the record counts them"
+has "ifcfg-eth-id-00:50:56:AA:BB:01: renamed to ifcfg-eth-id-fe:fc:fe:11:22:27" "$OUT" "with both names"
+[ "$WARNINGS" = 0 ] && ok "no warning" || fail "unexpected warning: $(grep WARN "$OUT")"
+
+# 28. A settings file that cannot be written: a warning, and the record does not
+#     say that it was changed.
+guest full; rm -f "$R"/etc/udev/rules.d/*; echo 'alias eth0 pcnet32' > "$R/etc/modprobe.conf"; echo '{"machine":{"nics":[{"name":"eth0","mac":"00:50:56:aa:bb:01"}]},"options":{}}' > "$JOB"
+OPT=(); WARNINGS=0; ( put_text() { warn "${2#"$R"} could not be changed"; return 2; }; guest_driver_for() { echo e1000; }; local_nic_id() { echo "8086 100e"; }; HCIMIG_LOCAL_MACS="fe:fc:fe:11:22:28" fix_nics ) > "$OUT" 2>&1
+grep -q 'WARN: /etc/netplan/50-cloud-init.yaml could not be changed' "$OUT" && grep -q 'WARN: /etc/modprobe.conf could not be changed' "$OUT" && ok "files that cannot be written: warned of" || fail "no warning: $(cat "$OUT")"
+grep -q ' -> ' "$OUT" && fail "the record says that they were changed: $(grep ' -> ' "$OUT")" || ok "and the record does not say that they were changed"
+
+# 29. Which of the source's addresses came from DHCP, and does the new VM get
+#     another one there (card), the same (same), or is that open (id)? "-":
+#     nothing is said, and an address that answers holds the new VM.
+A=00:50:56:aa:bb:01; B=00:50:56:aa:bb:02; NM=etc/NetworkManager
+root() { R=$T/root.lease; rm -rf "$R"; mkdir -p "$R/etc/udev/rules.d"; JOB=$T/job.lease.json; OPT=(); MACH='"platform":"linux"'; NICS="{\"name\":\"eth0\",\"mac\":\"$A\",\"addrs\":[\"192.0.2.10/24\",\"fe80::1/64\"]}"; GUEST_ADDRS=; GUEST_LEASES=; LEASES_ASKED=0; HERE=""; }
+put() { mkdir -p "$R/$(dirname "$1")"; printf "$2" > "$R/$1"; } # FILE TEXT
+lease() { # WANT TITLE
+  local got; echo "{\"machine\":{$MACH,\"nics\":[$NICS]},\"options\":{}}" > "$JOB"
+  ga_linux "$R"; HCIMIG_LOCAL_NAMES=$HERE HCIMIG_LOCAL_MACS="fe:fc:fe:11:22:01 fe:fc:fe:11:22:02" fix_nics > "$OUT" 2>&1
+  got=$(ga_result | sed -n 's/.*RESULT dhcp-addrs=//p'); [ "${got:--}" = "$1" ] && ok "DHCP: $2" || { fail "DHCP: $2 (got: ${got:--}, want: $1)"; cat "$OUT"; }
+}
+CARD=192.0.2.10=card SAME=192.0.2.10=same MAY=192.0.2.10=id
+root; put etc/netplan/01.yaml 'network:\n  version: 2\n  ethernets:\n    eth0:\n      dhcp4: true\n'; lease $MAY "netplan: the machine-id is copied, the card's place is another"
+has "192.0.2.10 from DHCP" "$OUT" "and the record says so"
+root; put etc/netplan/01.yaml 'network:\n  ethernets:\n    eth0:\n      dhcp4: yes   # by the card\n      dhcp-identifier: mac\n'; lease $CARD "netplan with dhcp-identifier: mac"
+root; put etc/netplan/01.yaml 'network:\n  renderer: NetworkManager\n  ethernets:\n    eth0: {dhcp4: true}\n'; lease $CARD "netplan for NetworkManager, which sends the card's address"
+root; put etc/netplan/00.yaml 'network:\n  renderer: NetworkManager\n'; put etc/netplan/01.yaml 'network: {ethernets: {eth0: {dhcp4: true, renderer: networkd}}}\n'; lease $MAY "netplan: what one card says counts before what is said for all"
+root; put etc/netplan/01.yaml 'network:\n  wifis:\n    wlan0:\n      renderer: NetworkManager\n  ethernets:\n    eth0:\n      dhcp4: true\n'; lease $MAY "netplan: what a wireless card says is not for the others"
+root; put etc/netplan/01.yaml 'network:\n  ethernets:\n    eth0:\n      dhcp4: false\n      dhcp6: true\n'; lease - "netplan without DHCP for IPv4: the address is from somewhere else"
+root; put etc/netplan/01.yaml 'network:\n  ethernets:\n    eth0:\n      addresses: [192.0.2.10/24]\n'; lease - "netplan with a fixed address"
+root; NICS=${NICS//eth0/ens18}; put etc/netplan/01.yaml 'network:\n  ethernets:\n    ens18:\n      dhcp4: true\n'; HERE="fe:fc:fe:11:22:01=ens18"; lease $SAME "netplan, and the new card sits where the old one did: the same identifier"
+root; put etc/netplan/01.yaml 'network:\n  ethernets:\n    eth0:\n      dhcp4: true\n'; HERE="fe:fc:fe:11:22:01=eth0"; lease $MAY "a name that says nothing of the place is not taken for one"
+root; put etc/netplan/01.yaml 'network:\n  ethernets:\n    a:\n      match: {macaddress: "00:50:56:AA:BB:01"}\n      set-name: eth0\n      addresses: [192.0.2.10/24]\n    b:\n      match: {macaddress: "00:50:56:aa:bb:02"}\n      set-name: eth1\n      dhcp4: true\n      dhcp-identifier: mac\n'
+NICS="$NICS,{\"name\":\"eth1\",\"mac\":\"$B\",\"addrs\":[\"198.51.100.7/24\"]}"; lease 198.51.100.7=card "one card with a fixed address, one with DHCP: said of that one only"
+root; put etc/systemd/network/a.network '[Match]\nName=eth*\n[Network]\nDHCP=ipv4\n'; lease $MAY "systemd-networkd"
+root; put etc/systemd/network/a.network '[Match]\nName=eth*\n[Network]\nDHCP=yes\n[DHCPv4]\nClientIdentifier=mac\n'; lease $CARD "systemd-networkd with ClientIdentifier=mac"
+root; put etc/systemd/network/a.network '[Match]\nName=eth*\n[Network]\nDHCP=ipv6\n'; lease - "systemd-networkd with DHCP for IPv6 only"
+IF=etc/sysconfig/network-scripts/ifcfg-eth0
+root; put $IF 'DEVICE=eth0\nBOOTPROTO="dhcp"\nONBOOT=yes\n'; lease $CARD "Red Hat's ifcfg"
+root; put $IF 'DEVICE=eth0\nBOOTPROTO=DHCP\nDHCP_CLIENT_ID=web1\n'; lease $SAME "Red Hat's ifcfg with an identifier of its own"
+root; put $IF 'DEVICE=eth0\nBOOTPROTO=none\n'; lease - "Red Hat's ifcfg without DHCP: a script set the address"
+root; put $IF 'DEVICE=eth0\nMASTER=bond0\nSLAVE=yes\n'; put etc/sysconfig/network-scripts/ifcfg-bond0 'DEVICE=bond0\nTYPE=Bond\nBOOTPROTO=dhcp\n'; lease - "an address on a bond"
+root; put $IF 'DEVICE=eth0\nBOOTPROTO=dhcp\n'; NICS=${NICS/\"fe80/\"192.0.2.99\/24\",\"fe80}; lease - "a second address on the card: one of them may be a cluster's"
+root; put $IF 'DEVICE=eth0\nBOOTPROTO=dhcp\n'; put etc/dhcp/dhclient.conf '# send dhcp-client-identifier "a";\nsend dhcp-client-identifier = hardware;\n'; lease $CARD "dhclient told to send the card's address"
+root; put $IF 'DEVICE=eth0\nBOOTPROTO=dhcp\n'; put etc/dhclient-eth0.conf 'interface "eth0" { send dhcp-client-identifier "web1"; }\n'; lease $SAME "dhclient told to send a name"
+P=$NM/system-connections/a.nmconnection
+root; put $P '[connection]\ntype=ethernet\ninterface-name=eth0\n[ipv4]\nmethod=auto\n'; lease $CARD "NetworkManager"
+root; put $P '[connection]\ntype=ethernet\ninterface-name=eth0\n[ipv4]\nmethod=auto\ndhcp-client-id=duid\n'; lease $SAME "NetworkManager with an identifier made of the machine-id and the card's name"
+root; put $P '[connection]\ntype=ethernet\ninterface-name=eth0\n[ipv4]\nmethod=auto\n'; put $NM/conf.d/a.conf '[connection]\nipv4.dhcp-client-id=stable\n'; lease $SAME "NetworkManager with one set for all connections"
+root; put $P '[connection]\ntype=ethernet\ninterface-name=eth0\n[ipv4]\nmethod=auto\ndhcp-client-id=mac\n'; put $NM/conf.d/a.conf '[connection]\nipv4.dhcp-client-id=stable\n'; lease $CARD "the profile's own word counts before that"
+root; put $P '[connection]\ntype=ethernet\ninterface-name=eth0\n[ipv4]\nmethod=disabled\n'; lease - "NetworkManager without IPv4"
+nm_on() { mkdir -p "$R/etc/systemd/system/multi-user.target.wants"; ln -s /usr/lib/systemd/system/NetworkManager.service "$R/etc/systemd/system/multi-user.target.wants/"; }
+root; nm_on; lease $CARD "no settings at all: NetworkManager asks DHCP by itself"
+root; nm_on; put usr/lib/NetworkManager/conf.d/00-server.conf '[main]\nno-auto-default=*\n'; lease - "no settings, and NetworkManager is told not to"
+root; lease - "no settings, and nothing known that would ask DHCP"
+root; put etc/network/interfaces 'auto eth0\niface eth0 inet dhcp\niface eth0 inet6 auto\n'; lease $CARD "Debian's interfaces"
+root; put etc/network/interfaces 'auto eth0\niface eth0 inet dhcp\n    client web1\n'; lease $SAME "Debian's interfaces with an identifier"
+root; put etc/network/interfaces 'auto eth0\niface eth0 inet manual\n'; lease - "Debian's interfaces without DHCP"
+S=etc/sysconfig/network W=var/lib/wicked/lease-eth0-dhcp-ipv4.xml
+root; put $S/ifcfg-eth0 "BOOTPROTO='dhcp'\nSTARTMODE='auto'\n"; lease $CARD "SUSE before wicked"
+root; put $S/ifcfg-eth0 "BOOTPROTO='dhcp4'\n"; put $W '<lease>\n  <client-id>01:00:50:56:aa:bb:01</client-id>\n</lease>\n'; lease $CARD "wicked that sent the card's address"
+root; put $S/ifcfg-eth0 "BOOTPROTO='dhcp'\n"; put $W '<lease>\n  <client-id>ff:00:00:00:01:00:01</client-id>\n</lease>\n'; lease $SAME "wicked that sent its own identifier, kept by the card's name"
+root; put $S/ifcfg-eth0 "BOOTPROTO='dhcp'\n"; mkdir -p "$R/var/lib/wicked"; lease $MAY "wicked without a lease to go by"
+root; put $S/ifcfg-eth0 "BOOTPROTO='dhcp6'\n"; lease - "SUSE with DHCP for IPv6 only"
+root; put $S/ifcfg-eth0 "BOOTPROTO='dhcp'\n"; put $S/dhcp 'DHCLIENT_CLIENT_ID="web1"\n'; lease $SAME "SUSE with an identifier for all cards"
+root; put $IF 'DEVICE=eth0\nBOOTPROTO=dhcp\n'; OPT=([keep_mac]=1); lease - "the new VM gets the source's MAC address"
+root; put $IF 'DEVICE=eth0\nBOOTPROTO=dhcp\n'; MACH='"boot_image":true'; lease - "started from the boot image: the address is the image's"
+root; put etc/netplan/01.yaml 'network:\n  ethernets:\n    ens160:\n      dhcp4: true\n'; MACH='"platform":"vmware"'; NICS=${NICS/eth0/Network adapter 1}; lease $MAY "read through its platform: the card is found by the settings"
+root; put $IF 'DEVICE=eth0\nBOOTPROTO=dhcp\n'; lease $CARD "two systems on the disks, the first"
+R=$T/root.lease2; mkdir -p "$R/etc/udev/rules.d"; put $IF 'DEVICE=eth0\nBOOTPROTO=static\nIPADDR=192.0.2.10\n'; lease - "and the second fixes the address: which one starts is not known here"
 
 [ "$FAILS" = 0 ] && echo "PASS" || { echo "$FAILS FAILED"; exit 1; }

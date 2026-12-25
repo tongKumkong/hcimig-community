@@ -54,6 +54,28 @@ func TestParseVMList(t *testing.T) {
 	}
 }
 
+// HCI shows "Support VirtIO: no" for a Windows without its tools whatever the
+// disks are on. Everywhere else its answer is what they are on.
+func TestSourceVMWhetherHCITellsWhatTheDisksAreOn(t *testing.T) {
+	for _, c := range []struct {
+		os      string
+		cfg     Config
+		unknown bool
+	}{
+		{"ws2264", Config{"use_vblk": "no", "vtool_installed": 0.0}, true},
+		{"wxp", Config{"use_vblk": "no"}, true},
+		{"ws2264", Config{"use_vblk": "no", "vtool_installed": 1.0}, false},
+		{"ws2264", Config{"use_vblk": "yes", "vtool_installed": 0.0}, false},
+		{"ws2264", Config{}, false},
+		{"l2664", Config{"use_vblk": "no", "vtool_installed": 0.0}, false},
+	} {
+		c.cfg["ostype"] = c.os
+		if got := sourceVMFrom("101", c.cfg).BusUnknown; got != c.unknown {
+			t.Errorf("%v: %v, want %v", c.cfg, got, c.unknown)
+		}
+	}
+}
+
 func TestSourceVMFromConfig(t *testing.T) {
 	cfg := Config{"name": "web01", "ostype": "ws2264", "cfgstorage": "store-1", "boot": "cd", "bootdisk": "ide0", "sockets": 2.0, "cores": 2.0,
 		"memory": 4096.0, "uefi_bios": 1.0, "digest": "d1", "keyboard": "en-us",

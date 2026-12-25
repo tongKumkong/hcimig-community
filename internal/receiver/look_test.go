@@ -114,6 +114,30 @@ func TestParseLook(t *testing.T) {
 			t.Fatalf("%.20q must not be read", bad)
 		}
 	}
+	// What may keep a Windows from its next start goes on, in plain
+	// characters; so does little free room alone.
+	g, err = ParseLook([]byte(`{"platform":"windows","look":{"dead_filters":["disks: xyzflt","disks: a b","x","volumes: \u0007nofile"],"free_mb":-3}}`))
+	if err != nil || g.Facts == nil || strings.Join(g.Facts.DeadFilters, "|") != "disks: xyzflt|volumes: nofile" || g.Facts.FreeMB != nil {
+		t.Fatalf("dead filters: %+v %v", g.Facts, err)
+	}
+	if g, _ = ParseLook([]byte(`{"platform":"windows","look":{"free_mb":0}}`)); g.Facts == nil || g.Facts.FreeMB == nil {
+		t.Fatalf("a full volume: %+v", g.Facts)
+	}
+	if g, _ = ParseLook([]byte(`{"platform":"windows","look":{"vbs_must":true}}`)); g.Facts == nil || !g.Facts.VBSMust {
+		t.Fatalf("its hypervisor: %+v", g.Facts)
+	}
+	// How an old Windows was sold goes on alone too, and so does its write filter.
+	if g, _ = ParseLook([]byte(`{"platform":"windows","look":{"sold_as":"OEM\u0007x"}}`)); g.Facts == nil || g.Facts.SoldAs != "OEM" {
+		t.Fatalf("sold as: %+v", g.Facts)
+	}
+	if g, _ = ParseLook([]byte(`{"platform":"windows","look":{"write_filter":"uwf\u0007"}}`)); g.Facts == nil || g.Facts.WriteFilter != "uwf" {
+		t.Fatalf("write filter: %+v", g.Facts)
+	}
+	// So does a CPU model that is too old for a Linux.
+	g, err = ParseLook([]byte(`{"platform":"linux","look":{"cpu_short":"Fatal glibc error: CPU does not support x86-64-v3\u0007 ` + strings.Repeat("x", 90) + `"}}`))
+	if err != nil || g.Facts == nil || !strings.HasPrefix(g.Facts.CPUShort, "Fatal glibc error: CPU does not support x86-64-v3 x") || len(g.Facts.CPUShort) != 80 {
+		t.Fatalf("the CPU: %+v %v", g.Facts, err)
+	}
 	// Control characters and over-long text from a disk do not go on.
 	g, _ = ParseLook([]byte(`{"hostname":"a\u0007b","os":"` + strings.Repeat("W", 200) + `"}`))
 	if g.Hostname != "ab" || len(g.OS) != 80 {

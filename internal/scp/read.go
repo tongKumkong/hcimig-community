@@ -196,6 +196,8 @@ type Host struct {
 	Status    string // "running" when up
 
 	CPUCores         int
+	CPUSockets       int // processors
+	CoresPerCPU      int // cores of each
 	CPUTotalMHz      float64
 	CPUUsedMHz       float64
 	CPUAllocRatio    float64 // overcommit ratio of virtual to physical cores
@@ -215,6 +217,8 @@ func (c *Client) Hosts(ctx context.Context) ([]Host, error) {
 		Status    str `json:"status"`
 		CPU       struct {
 			Cores      num `json:"core_count"`
+			Sockets    num `json:"socket_count"`
+			PerSocket  num `json:"cores_per_socket"`
 			TotalMHz   num `json:"total_mhz"`
 			UsedMHz    num `json:"used_mhz"`
 			AllocRatio num `json:"allocation_ratio"`
@@ -228,7 +232,7 @@ func (c *Client) Hosts(ctx context.Context) ([]Host, error) {
 	out := make([]Host, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, Host{ID: string(r.ID), Name: string(r.Name), IP: string(r.IP), PoolID: string(r.AZ), ClusterID: string(r.ClusterID),
-			Status: string(r.Status), CPUCores: r.CPU.Cores.Int(), CPUTotalMHz: float64(r.CPU.TotalMHz), CPUUsedMHz: float64(r.CPU.UsedMHz),
+			Status: string(r.Status), CPUCores: r.CPU.Cores.Int(), CPUSockets: r.CPU.Sockets.Int(), CoresPerCPU: r.CPU.PerSocket.Int(), CPUTotalMHz: float64(r.CPU.TotalMHz), CPUUsedMHz: float64(r.CPU.UsedMHz),
 			CPUAllocRatio: float64(r.CPU.AllocRatio), MemoryTotalMB: float64(r.Memory.TotalMB), MemoryUsedMB: float64(r.Memory.UsedMB),
 			MemoryAllocMaxMB: float64(r.Memory.AllocMax)})
 	}
@@ -548,9 +552,16 @@ type Server struct {
 	// (advance_param.tpm 1), "none" (the field is there and 0), "" (the
 	// record does not carry it: not known).
 	TPM string
+	// CDFirst: the VM starts from its CD drive before its disk; BootKnown: its
+	// record says so (advance_param.boot_order).
+	CDFirst, BootKnown bool
 	// ToolsInstalled: vtool_installed is 1. The same flag HCI shows as
 	// "vmTools: Running"; ToolsKnown when the record has the field.
 	ToolsInstalled, ToolsKnown bool
+
+	// Encrypted: the platform keeps the VM's disks encrypted, and hands them to
+	// a reader from outside as they lie there (its guide for backup products).
+	Encrypted bool
 
 	// For a VM that is read as a source (source.go).
 	PoolName    string
@@ -628,6 +639,14 @@ type Disk struct {
 	ID           string
 	SizeMB       int64
 	StorageTagID string
+	Allocation   string // "metadata" (dynamic), "off" (thin), "full"; "" not said
+	// Kind: "share_disk", "physical_disk" or "rdm_disk" for a disk that the
+	// platform hands to no reader from outside (keptDisks); anything else ("",
+	// "new_disk", "derive_disk") is an ordinary one.
+	Kind string
+	// The datastore it lies on: Datastore.ID, and its name. One of them may be
+	// missing.
+	StorageID, StorageName string
 }
 
 // Card is a VM network card. Servers and Server fill it from SCP; Place
@@ -688,6 +707,7 @@ type serverRow struct {
 	Schedules   json.RawMessage `json:"schedule_policies"`
 	BackupFiles num             `json:"backup_file_count"`
 	VTool       json.RawMessage `json:"vtool_installed"`
+	Encrypted   json.RawMessage `json:"encrypted"`
 	// The VM's TPM is in advance_param (recordTPM).
 	AdvParam json.RawMessage `json:"advance_param"`
 	CDRoms   []struct {
@@ -699,6 +719,11 @@ type serverRow struct {
 		ID     str `json:"id"`
 		SizeMB num `json:"size_mb"`
 		Tag    str `json:"storage_tag_id"`
+		Alloc  str `json:"preallocate"`
+		Store  str `json:"storage_id"`
+		On     str `json:"storage_name"`
+		Kind   str `json:"physical_disk_type"` // in the list
+		Type   str `json:"type"`               // in the VM's own record
 	} `json:"disks"`
 	// Tags: the VM's tags, by id (tags.go; from the document only).
 	Tags []struct {
@@ -739,7 +764,7 @@ func (r *serverRow) UnmarshalJSON(b []byte) error {
 func (r serverRow) server() Server {
 	s := Server{ID: string(r.ID), Name: string(r.Name), Description: string(r.Description), PoolID: string(r.AZ), TenantID: string(r.Project), TenantName: string(r.ProjectName),
 		GroupID: string(r.GroupID), GroupName: string(r.GroupName), Status: string(r.Status), PowerState: string(r.PowerState),
-		HostName: string(r.HostName), Cores: r.Cores.Int(), MemoryMB: r.MemoryMB.Int64(),
+		HostName: string(r.HostName), Cores: r.Cores.Int(), MemoryMB: r.MemoryMB.Int64(), Encrypted: truthy(r.Encrypted),
 		PoolName: string(r.AZName), Kind: string(r.VMType), Arch: string(r.Arch), OSType: string(r.OSType), OSName: string(r.OSName), StorageName: string(r.StorageName),
 		Protected:      truthy(r.InProt) || truthy(r.ProtEnable),
 		ProtectionName: string(r.ProtName), ProtectionType: string(r.ProtType), Schedules: countItems(r.Schedules), BackupFiles: r.BackupFiles.Int()}
@@ -747,11 +772,17 @@ func (r serverRow) server() Server {
 		s.ToolsKnown, s.ToolsInstalled = true, strings.Trim(strings.TrimSpace(string(r.VTool)), `"`) == "1" // -1 failed, -2 not supported
 	}
 	s.TPM = recordTPM(r.AdvParam)
+	var boot struct {
+		Order str `json:"boot_order"`
+	}
+	json.Unmarshal(r.AdvParam, &boot)
+	s.CDFirst, s.BootKnown = string(boot.Order) == bootOrder(true), boot.Order != ""
 	for _, cd := range r.CDRoms {
 		s.CDs = append(s.CDs, CD{ID: string(cd.ID), ImageID: string(cd.ImageID), Location: string(cd.Location)})
 	}
 	for _, d := range r.Disks {
-		s.Disks = append(s.Disks, Disk{ID: string(d.ID), SizeMB: d.SizeMB.Int64(), StorageTagID: string(d.Tag)})
+		s.Disks = append(s.Disks, Disk{ID: string(d.ID), SizeMB: d.SizeMB.Int64(), Kind: orText(string(d.Kind), string(d.Type)),
+			StorageID: string(d.Store), StorageName: string(d.On), StorageTagID: string(d.Tag), Allocation: string(d.Alloc)})
 	}
 	for _, t := range r.Tags {
 		if t.ID != "" {
@@ -941,6 +972,12 @@ func (s Server) Running() bool {
 func (s Server) Off() bool {
 	st := strings.ToLower(strings.TrimSpace(s.Status))
 	return st == "stopped" || st == "" && strings.EqualFold(s.PowerState, "off")
+}
+
+// On: SCP says that the VM runs, and nothing else about it.
+func (s Server) On() bool {
+	st := strings.ToLower(strings.TrimSpace(s.Status))
+	return st == "running" || st == "" && strings.EqualFold(s.PowerState, "on")
 }
 
 func (s Server) runs() bool {

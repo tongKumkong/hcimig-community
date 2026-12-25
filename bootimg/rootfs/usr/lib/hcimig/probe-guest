@@ -17,13 +17,22 @@
 #
 # It also says what the system is used for where that decides how it may be
 # migrated ("look"): the Windows services of a domain controller, SQL
-# Server, Exchange or a failover cluster that are not disabled, what
-# Windows calls itself (ProductType), the database units a Linux starts,
+# Server, Exchange, a failover cluster or a licence service that are not
+# disabled, what Windows calls itself (ProductType), the units of databases
+# and licence services a Linux starts,
 # and whether /etc/oratab names a database. The manager judges them
 # (internal/inventory/roles.go; keep the two lists of names the same):
 #
 #   {"hostname":"dc01","os":"Windows Server 2019 Standard","platform":"windows",
 #    "look":{"product_type":"LanmanNT","services":["NTDS"]}}
+#
+# What a person has to know before the first copy, because this image cannot
+# do it, is in "notes", sentence by sentence (the manager shows them in its
+# checks): disks that are members of a RAID set of the server's own
+# controller, NVMe disks that the BIOS hides behind Intel RST, and a file
+# system that has no driver here where no system was found:
+#
+#   {"notes":["the file system on sda2 is ReiserFS, ..."]}
 #
 # The same look is taken in a NEW VM, between two copies, on the disks the
 # copy has written (the receiver asks for it when the manager wants to
@@ -36,7 +45,7 @@
 # Test hooks: HCIMIG_PROBE_DEVS="dev:fstype ..." replaces the disk scan (and
 # skips the read-only switch and LVM/RAID handling); HCIMIG_PROBE_ROOT=DIR
 # takes a directory as the system's mounted root (nothing is mounted);
-# HCIMIG_PROBE_MNT sets the mount point.
+# HCIMIG_PROBE_MNT sets the mount point, HCIMIG_SYS another /sys.
 set -u
 export LC_ALL=C LVM_SUPPRESS_FD_WARNINGS=1
 P=${HCIMIG_PROBE_MNT:-/mnt/hcimig-guest}
@@ -84,12 +93,14 @@ inroot() {
 }
 
 HOST=""; OS=""; PLAT=""
-PT=""; SVCS=(); UNITS=(); ORATAB=""
+PT=""; SOLD=""; WFILTER=""; SVCS=(); UNITS=(); ORATAB=""; SAP=(); ISCSI=(); DEAD=(); FREE=""; HIB=""; CPU=""; VBS=""; LASTDISK=""
 
 # unit_wanted NAME: a database unit or init script (inventory.InterestingUnit).
 unit_wanted() {
   case "$1" in
-    postgresql|postgresql-*|postgresql@*|postgres|mysql|mysqld|mariadb|mysql@*|mariadb@*|mongod|mongodb|oracle*|dbora) return 0 ;;
+    postgresql|postgresql-*|postgresql@*|postgres|mysql|mysqld|mariadb|mysql@*|mariadb@*|mongod|mongodb|oracle*|dbora|etcd|etcd@*|\
+    redis|redis-server|redis@*|redis-server@*|redis_*|valkey|valkey-server|valkey@*|valkey-server@*) return 0 ;;
+    hasplmd|hasplm|lmadmin|lmgrd|flexlm*|flexnet*|codemeter) return 0 ;; # licence services
   esac
   return 1
 }
@@ -109,6 +120,36 @@ linux_look() {
   done
   f=$(inroot /etc/oratab)
   [ -f "$f" ] && grep -q '^[[:space:]]*[^#[:space:]][^:]*:' "$f" 2>/dev/null && ORATAB=1
+  # SAP systems (inventory.SAPID): /usr/sap/<ID>/SYS. That folder is mostly
+  # a file system of its own, which is not mounted here: then the user every
+  # system has (<id>adm), on a machine with SAP's group.
+  if grep -q '^sapsys:' "$(inroot /etc/group)" 2>/dev/null; then
+    while IFS= read -r n; do
+      case "$n" in ""|DAA|SAP) ;; *) [ ${#SAP[@]} -lt 16 ] && SAP+=("$n") ;; esac
+    done < <({ ls -d "$P"/usr/sap/[A-Z][A-Z0-9][A-Z0-9]/SYS 2>/dev/null | sed 's,/SYS$,,; s,.*/,,'
+      sed -n 's/^\([a-z][a-z0-9][a-z0-9]\)adm:.*/\1/p' "$(inroot /etc/passwd)" 2>/dev/null | tr a-z A-Z; } | LC_ALL=C sort -u)
+  fi
+  # iSCSI storage this system signs in to by itself at every start.
+  while IFS= read -r n; do [ -n "$n" ] && [ ${#ISCSI[@]} -lt 16 ] && ISCSI+=("$n"); done < <(
+    grep -rlE '^node\.(startup|conn\[[0-9]+\]\.startup)[[:space:]]*=[[:space:]]*(automatic|onboot)' "$P/var/lib/iscsi/nodes" "$P/etc/iscsi/nodes" 2>/dev/null |
+      sed -n 's,.*/nodes/\([A-Za-z0-9.:_-]*\)/.*,\1,p' | cut -c1-223 | LC_ALL=C sort -u)
+  return 0
+}
+
+# cpu_look: is the CPU of this machine new enough for the system's own
+# programs? Newer systems are compiled for newer CPUs (release 9 of Red Hat's
+# family for x86-64-v2, release 10 for v3), and the new VM has the CPU model
+# the platform gives it. One small program of the system says it, not as
+# root. Only on the new VM: on its own machine the system runs already.
+# finalize.sh asks the same at the cutover (cpu_too_old).
+cpu_look() {
+  local p out rc
+  [ -n "${HCIMIG_PROBE_DISKS:-}" ] || return 0
+  for p in /usr/bin/true /bin/true; do
+    out=$(timeout -k 1 5 chroot --userspec=65534:65534 "$P" "$p" 2>&1 </dev/null); rc=$?
+    case "$out" in *"CPU does not support"*) CPU=$(text "$out"); return 0 ;; esac
+    [ "$rc" != 132 ] || { CPU="Illegal instruction"; return 0; }
+  done
   return 0
 }
 
@@ -122,7 +163,9 @@ windows_look() {
     n=$(printf '%s' "$n" | tr -d '\r'); [ -n "$n" ] || continue
     u=$(printf '%s' "$n" | tr '[:lower:]' '[:upper:]')
     case "$u" in
-      NTDS|MSSQLSERVER|SQLSERVERAGENT|CLUSSVC|MSEXCHANGEIS|MSEXCHANGETRANSPORT|MSEXCHANGEFRONTENDTRANSPORT|'MSSQL$'*|'SQLAGENT$'*) ;;
+      NTDS|DFSR|MSSQLSERVER|SQLSERVERAGENT|CLUSSVC|MSEXCHANGEIS|MSEXCHANGETRANSPORT|MSEXCHANGEFRONTENDTRANSPORT|'MSSQL$'*|'SQLAGENT$'*|ORACLEVSSWRITER?*) ;;
+      HASPLMS|LMADMIN|CODEMETER.EXE) ;; # licence services
+      DHCPSERVER|CERTSVC|WINS|ADAM_?*) ;; # what hands something out, or replicates
       *) continue ;;
     esac
     case "$n" in *[!A-Za-z0-9_\$#.-]*) continue ;; esac
@@ -138,6 +181,110 @@ windows_look() {
     [ "$((16#$st))" = 4 ] && continue
     [ ${#SVCS[@]} -lt 64 ] && SVCS+=("$n")
   done < <(printf 'cd \\%s\\Services\nls\n' "$cs" | hivexsh "$sys" 2>/dev/null)
+  return 0
+}
+
+# driver_there WINDIR SERVICE IMAGEPATH: is the file of this driver on the
+# volume? Yes too when its path cannot be judged from here (another drive).
+driver_there() {
+  local win=$1 img=$3
+  local -a part=()
+  img=$(printf '%s' "$img" | tr '\\' '/')
+  img=${img#/??/}
+  case "$img" in
+    "")               img="Windows/System32/drivers/$2.sys" ;;
+    [A-Za-z]:/*)      img=${img#*:/}; case "${img,,}" in "$(basename "$win" | tr '[:upper:]' '[:lower:]')"/*) ;; *) return 0 ;; esac ;;
+    /[Ss]ystem[Rr]oot/*|/SYSTEMROOT/*|%[Ss]ystem[Rr]oot%/*|%SYSTEMROOT%/*) img=${img#/}; img="Windows/${img#*/}" ;;
+    [Ss][Yy][Ss][Tt][Ee][Mm]32/*) img="Windows/$img" ;;
+    *) return 0 ;;
+  esac
+  IFS=/ read -r -a part <<<"${img#*/}"
+  ci "$win" "${part[@]}" >/dev/null
+}
+
+# write_filter SYSTEM-hive ControlSetNNN: the write filter of this Windows that
+# is on: the Unified (UWF), the Enhanced (EWF) or the File-Based one (FBWF).
+# Each is a driver. The settings below the first two say whether they are on;
+# the third does not say.
+write_filter() {
+  local n st
+  for n in uwfvol ewf fbwf; do
+    st=$(hivexget "$1" "\\$2\\Services\\$n" Start 2>/dev/null | tr -d '\r\n '); st=${st#dword:}
+    case "$st" in 0|1|2|3|0000000[0123]) ;; *) continue ;; esac
+    [ $n = fbwf ] || hivexregedit --export "$1" "\\$2\\Services\\$n" 2>/dev/null | tr -d '\r' | grep -qiE '^"(Uwf)?Enabled"=dword:0*1$' || continue
+    WFILTER=${n%vol}; return 0
+  done
+}
+
+# last_disk SYSTEM-hive ControlSetNNN: the kind of disk this Windows last ran
+# on, "virtio" or "ide": the one it has a device for. With both, the one that
+# arrived later: Windows 8, Server 2012 and newer write the time of a device's
+# last arrival down (property 0066); an older one does not, and nothing is said.
+last_disk() {
+  local bus want n t
+  local -A has=() at=()
+  while read -r bus want; do
+    while IFS= read -r n; do
+      n=${n%$'\r'}; [[ ${n^^} =~ $want ]] || continue
+      has[$bus]=1
+      # The time is eight bytes, the lowest first: turned round, the later one sorts higher.
+      t=$(hivexregedit --export "$1" "\\$2\\Enum\\$bus\\$n" 2>/dev/null | tr -d '\r' | awk '
+        /^\[/ { hit = index(tolower($0), "\\{83da6326-97a6-4088-9453-a1923f573b29}\\0066]"); next }
+        hit && /^@=hex/ { sub(/^[^:]*:/, ""); if (split($0, b, ",") == 8) { s = ""; for (i = 8; i; i--) s = s b[i]; if (s > max) max = s } }
+        END { print max }')
+      [[ $t > ${at[$bus]:-} ]] && at[$bus]=$t
+    done < <(printf 'cd \\%s\\Enum\\%s\nls\n' "$2" "$bus" | hivexsh "$1" 2>/dev/null)
+  done <<'BUSES'
+PCI ^VEN_1AF4&DEV_(1001|1042)
+IDE ^DISK
+BUSES
+  case "${has[PCI]:-}${has[IDE]:-0}" in
+    10) LASTDISK=virtio ;;
+    1)  LASTDISK=ide ;;
+    11) [ -n "${at[PCI]:-}" ] && [ -n "${at[IDE]:-}" ] || return 0
+        [[ ${at[PCI]} > ${at[IDE]} ]] && LASTDISK=virtio || LASTDISK=ide ;;
+  esac
+}
+
+# windows_start SYSTEM-hive ControlSetNNN WINDIR: what may keep this Windows
+# from its next start, or from the adaptation. Windows starts a disk or a
+# volume through the drivers named in the filter lists of its class. A name
+# whose driver is gone or disabled (left by a backup or security program that
+# was removed) stops it with 0x7B, and a running Windows does not notice: it
+# read the lists when it started.
+windows_start() {
+  local sys=$1 cs=$2 win=$3 class label v f st n
+  while read -r class label; do
+    for v in LowerFilters UpperFilters; do
+      while IFS= read -r f; do
+        f=$(printf '%s' "$f" | tr -d '\r')
+        case "$f" in ""|*[!A-Za-z0-9_.\$-]*) continue ;; esac
+        [ ${#f} -le 64 ] && [ ${#DEAD[@]} -lt 16 ] || continue
+        st=$(hivexget "$sys" "\\$cs\\Services\\$f" Start 2>/dev/null | tr -d '\r\n '); st=${st#dword:}
+        case "$st" in 0|1|2|3|0000000[0123])
+          driver_there "$win" "$f" "$(hivexget "$sys" "\\$cs\\Services\\$f" ImagePath 2>/dev/null | tr -d '\r\n')" && continue ;;
+        esac
+        DEAD+=("$label: $f")
+      done < <(hivexget "$sys" "\\$cs\\Control\\Class\\$class" "$v" 2>/dev/null)
+    done
+  done <<'CLASSES'
+{4D36E967-E325-11CE-BFC1-08002BE10318} disks
+{71A27CDD-812A-11D0-BEC7-08002BE2092F} volumes
+{533C5B84-EC70-11D2-9505-00C04F79DEAF} volume snapshots
+{4D36E97B-E325-11CE-BFC1-08002BE10318} SCSI controllers
+{4D36E96A-E325-11CE-BFC1-08002BE10318} IDE controllers
+{4D36E97D-E325-11CE-BFC1-08002BE10318} system devices
+CLASSES
+  write_filter "$sys" "$cs"
+  # Free room, in MB, where it is little enough to matter (4 GB).
+  n=$(df -Pk "$P" 2>/dev/null | awk 'NR==2{print $4}')
+  case "$n" in ""|*[!0-9]*) ;; *) [ "$n" -ge 4194304 ] || FREE=$((n/1024)) ;; esac
+  # Told not to start without Windows' own hypervisor, which needs nested
+  # virtualization in a VM.
+  st=$(hivexget "$sys" "\\$cs\\Control\\DeviceGuard" Mandatory 2>/dev/null | tr -d '\r\n ')
+  case "${st#dword:}" in 1|00000001) VBS=1 ;; esac
+  # Hibernated, or shut down with Fast Startup: the file starts with a mark.
+  f=$(ci "$P" hiberfil.sys) && case "$(head -c 4 "$f" 2>/dev/null | tr -d '\0')" in hibr|HIBR) HIB=1 ;; esac
   return 0
 }
 
@@ -163,6 +310,7 @@ linux_root() {
   case "$HOST" in localhost|localhost.localdomain) HOST="" ;; esac
   PLAT=linux
   linux_look
+  cpu_look
   return 0
 }
 
@@ -178,6 +326,8 @@ windows_root() {
     v=$(text "$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' ProductName 2>/dev/null)")
     build=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber 2>/dev/null | tr -cd '0-9' | cut -c1-6)
     it=$(text "$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' InstallationType 2>/dev/null)")
+    # How a Windows before Vista was sold: the second group of its product id.
+    [ "${build:-6000}" -ge 6000 ] || SOLD=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' ProductId 2>/dev/null | sed -n 's/^[0-9]*-\([0-9A-Z]\{3\}\)-.*/\1/p' | head -1)
     # The year from the build, not from ProductName: Windows 11 still says
     # "Windows 10", some builds of Server 2025 say "Server 2022". The same
     # rule as inventory.WindowsName (internal/inventory/winname.go): keep
@@ -199,6 +349,8 @@ windows_root() {
   [ -n "$OS" ] || OS=Windows
   PLAT=windows
   windows_look "$sys" "$cs"
+  windows_start "$sys" "$cs" "$(dirname "$(dirname "$cfg")")"
+  last_disk "$sys" "$cs"
   return 0
 }
 
@@ -209,17 +361,53 @@ try() { # try DEV FSTYPE
                     linux_root && found=0; umount "$P" 2>/dev/null ;;
     xfs)            mount -t xfs -o ro,norecovery "$dev" "$P" 2>/dev/null || return 1
                     linux_root && found=0; umount "$P" 2>/dev/null ;;
-    reiserfs|jfs|f2fs) mount -o ro "$dev" "$P" 2>/dev/null || return 1
+    reiserfs|jfs|f2fs) mount -o ro,norecovery "$dev" "$P" 2>/dev/null || mount -o ro "$dev" "$P" 2>/dev/null || return 1
                     linux_root && found=0; umount "$P" 2>/dev/null ;;
+                    # Btrfs replays its log at every mount, also a read-only
+                    # one, and fails on a disk that cannot be written: a copy of
+                    # a machine in use has such a log. The look needs none of it.
     btrfs)          for sv in "" @ root; do
-                      mount -t btrfs -o "ro${sv:+,subvol=$sv}" "$dev" "$P" 2>/dev/null || continue
+                      mount -t btrfs -o "ro,rescue=nologreplay${sv:+,subvol=$sv}" "$dev" "$P" 2>/dev/null ||
+                        mount -t btrfs -o "ro${sv:+,subvol=$sv}" "$dev" "$P" 2>/dev/null || continue
                       linux_root && found=0; umount "$P" 2>/dev/null
                       [ "$found" = 0 ] && break
                     done ;;
     ntfs)           mount -t ntfs3 -o ro "$dev" "$P" 2>/dev/null || mount -t ntfs-3g -o ro "$dev" "$P" 2>/dev/null || return 1
                     windows_root && found=0; umount "$P" 2>/dev/null ;;
+    vfat)           mount -t vfat -o ro "$dev" "$P" 2>/dev/null || return 1 # XP and older can stand on FAT32
+                    windows_root && found=0; umount "$P" 2>/dev/null ;;
   esac
   return $found
+}
+
+# rst_hidden: how many NVMe disks this machine's BIOS keeps behind its SATA
+# controller (Intel RST, "RAID" in the BIOS of a PC). Linux knows of them and
+# has no driver that reaches them. hcimig-menu asks the same.
+rst_hidden() { cat "${HCIMIG_SYS:-/sys}"/bus/pci/drivers/ahci/*/remapped_nvme 2>/dev/null | awk '{ n += $1 } END { print n + 0 }'; }
+
+NOTES=()
+# take_notes: reads "DEVICE FSTYPE KIND" lines of all disks and partitions.
+take_notes() {
+  local dev fs kind raid="" type="" closed="" rst
+  while read -r dev fs kind; do
+    case "$fs" in
+      linux_raid_member) ;;
+      *_raid_member) [ "$kind" = disk ] && { raid="$raid${raid:+, }${dev##*/}"; type=$fs; } ;;
+      reiserfs) closed="$closed${closed:+, }${dev##*/} (ReiserFS)" ;;
+      zfs_member) closed="$closed${closed:+, }${dev##*/} (ZFS)" ;;
+      bcachefs|jfs|nilfs2|ufs|vxfs|apfs|hfsplus|VMFS_volume_member) closed="$closed${closed:+, }${dev##*/} ($fs)" ;;
+    esac
+  done
+  if [ -n "$raid" ]; then
+    NOTES+=("the disks $raid belong to a RAID set of the server's own controller ($type), which only its firmware and a driver in the installed system put together. From this boot image each of them is a single disk and is copied as such, and the new VM cannot put the set together: a system on RAID 0, 5 or 10 does not start there. Do not copy it this way. Copy a running Windows with the agent (it sees the set as one disk), or restore the machine on the new VM from a backup. Of a mirror (RAID 1) every disk holds the whole system: choose one of them under \"Disks to copy\", one that the controller does not report as failed")
+  fi
+  rst=$(rst_hidden)
+  if [ "$rst" != 0 ]; then
+    NOTES+=("$rst NVMe disk(s) of this machine are behind Intel RST (RAID mode in its BIOS), where this boot image cannot read them: what is on them is not in the copy. Start the machine's own system and copy it with the agent. Do not switch the BIOS to AHCI for the copy: the Windows on such a disk does not start any more after that")
+  fi
+  if [ -z "$PLAT" ] && [ -n "$closed" ]; then
+    NOTES+=("no system was recognised, and there is no driver in this boot image for what is on $closed. The data is copied whole, but the system cannot be prepared for the new VM: no drivers, no disk names, no network settings. Its first start will wait for a person at the cutover; make sure on the source that its ramdisk has the drivers virtio_blk and virtio_pci, or ata_piix")
+  fi
 }
 
 if [ -n "${HCIMIG_PROBE_ROOT:-}" ]; then
@@ -227,6 +415,7 @@ if [ -n "${HCIMIG_PROBE_ROOT:-}" ]; then
   linux_root || windows_root
 elif [ -n "${HCIMIG_PROBE_DEVS:-}" ]; then
   for pair in $HCIMIG_PROBE_DEVS; do try "${pair%%:*}" "${pair##*:}" && break; done
+  take_notes < <(for pair in $HCIMIG_PROBE_DEVS; do echo "${pair%%:*} ${pair##*:} disk"; done)
 elif [ -n "${HCIMIG_PROBE_DISKS:-}" ]; then
   # The disks of a new VM between two copies: read-only before anything
   # looks at them (a RAID set or a volume group that the kernel puts
@@ -263,6 +452,7 @@ else
     [ -n "$fs" ] || continue
     try "$dev" "$fs" && break
   done < <(lsblk -lnpo NAME,FSTYPE,TYPE 2>/dev/null | awk '$3=="lvm"{print $1, $2}'; lsblk -lnpo NAME,FSTYPE,TYPE 2>/dev/null | awk '$3!="lvm" && $3!="rom" && $3!="loop"{print $1, $2}')
+  take_notes < <(lsblk -lnpo NAME,FSTYPE,TYPE 2>/dev/null | awk 'NF == 3 { print $1, $2, $3 }' | sort -u)
   umount "$P" 2>/dev/null
   vgchange -an >/dev/null 2>&1
   mdadm --stop --scan >/dev/null 2>&1
@@ -271,9 +461,10 @@ fi
 
 # arr NAME...: the names as a JSON list ([] for none).
 arr() { if [ $# -gt 0 ]; then printf '%s\n' "$@" | jq -R . | jq -cs .; else echo '[]'; fi; }
-LOOK=$(jq -cn --arg pt "$PT" --argjson s "$(arr ${SVCS[@]+"${SVCS[@]}"})" --argjson u "$(arr ${UNITS[@]+"${UNITS[@]}"})" --arg o "$ORATAB" \
-  '{product_type:$pt, services:$s, units:$u, oratab:($o == "1")} | with_entries(select(.value != "" and .value != [] and .value != false))' 2>/dev/null)
+LOOK=$(jq -cn --arg pt "$PT" --arg sold "$SOLD" --arg wf "$WFILTER" --argjson s "$(arr ${SVCS[@]+"${SVCS[@]}"})" --argjson u "$(arr ${UNITS[@]+"${UNITS[@]}"})" --arg o "$ORATAB" \
+  --argjson sap "$(arr ${SAP[@]+"${SAP[@]}"})" --argjson i "$(arr ${ISCSI[@]+"${ISCSI[@]}"})" --argjson dead "$(arr ${DEAD[@]+"${DEAD[@]}"})" --arg free "$FREE" --arg hib "$HIB" --arg cpu "$CPU" --arg vbs "$VBS" --arg ld "$LASTDISK" \
+  '{product_type:$pt, sold_as:$sold, write_filter:$wf, last_disk:$ld, services:$s, units:$u, oratab:($o == "1"), sap:$sap, iscsi:$i, dead_filters:$dead, free_mb:($free | tonumber? // ""), hibernated:($hib == "1"), cpu_short:$cpu, vbs_must:($vbs == "1")} | with_entries(select(.value != "" and .value != [] and .value != false))' 2>/dev/null)
 [ -n "$LOOK" ] || LOOK='{}'
-jq -cn --arg h "$HOST" --arg o "$OS" --arg p "$PLAT" --argjson l "$LOOK" \
-  '{hostname:$h, os:$o, platform:$p, look:$l} | with_entries(select(.value != "" and .value != {}))'
+jq -cn --arg h "$HOST" --arg o "$OS" --arg p "$PLAT" --argjson l "$LOOK" --argjson n "$(arr ${NOTES[@]+"${NOTES[@]}"})" \
+  '{hostname:$h, os:$o, platform:$p, look:$l, notes:$n} | with_entries(select(.value != "" and .value != {} and .value != []))'
 exit 0

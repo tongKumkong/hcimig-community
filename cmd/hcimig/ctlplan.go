@@ -52,7 +52,7 @@ func (c *ctl) upload(path string, data []byte) (map[string]interface{}, error) {
 	defer func() { c.hc.Timeout = old }()
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, c.noAnswer(err)
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
@@ -172,7 +172,7 @@ func printAssessment(p map[string]interface{}) {
 // printOutcome: a preview, or what an apply did.
 func printOutcome(o map[string]interface{}, all bool) {
 	cn := obj(o, "counts")
-	fmt.Printf("list %s (import %d) against %s (its VMs as listed at %s)\n", str(o, "list"), num(o, "version"), str(o, "connection"), str(o, "listed_at"))
+	fmt.Printf("list %s (import %d) against %s (its VMs as listed at %s)\n", str(o, "list"), num(o, "version"), str(o, "connection"), localWhen(o["listed_at"]))
 	fmt.Printf("  to add %d, to change %d, already as the list says %d, no wave or destination in the list %d, left out %d\n",
 		num(cn, "add"), num(cn, "update"), num(cn, "same"), num(cn, "not-planned"), num(cn, "skip"))
 	fmt.Printf("  not matched %d, could be more than one VM %d, refused %d\n", num(cn, "unmatched"), num(cn, "ambiguous"), num(cn, "refused"))
@@ -227,7 +227,7 @@ func printOutcome(o map[string]interface{}, all bool) {
 		for _, n := range strs(it, "notes") {
 			d += " [" + n + "]"
 		}
-		fmt.Printf("%-12s %-32s %-12s %s\n", st, str(it, "name"), str(it, "ref"), d)
+		fmt.Printf("%-12s %-32s %-12s %s\n", st, str(it, "name"), str(it, "ref"), localTimes(d))
 		shown++
 	}
 	if t := int(num(o, "total")); t > len(items) {
@@ -242,7 +242,7 @@ func (c *ctl) lists(pos []string, o listOpts) {
 	}
 	need := func(i int, what string) string {
 		if len(pos) <= i {
-			fatal("list %s: missing %s (see hcimig ctl -h)", action, what)
+			fatal("list %s: missing %s (hcimig ctl help list)", action, what)
 		}
 		return pos[i]
 	}
@@ -283,7 +283,7 @@ func (c *ctl) lists(pos []string, o listOpts) {
 				if at == "" {
 					at = str(p, "created")
 				}
-				fmt.Printf("%-12s %-8d %7d %-14s %-22s %s\n", str(p, "id"), num(p, "version"), num(p, "rows"), str(p, "kind"), at, str(p, "name"))
+				fmt.Printf("%-12s %-8d %7d %-14s %-22s %s\n", str(p, "id"), num(p, "version"), num(p, "rows"), str(p, "kind"), localWhen(at), str(p, "name"))
 			}
 		})
 	case "import":
@@ -400,7 +400,7 @@ func (c *ctl) lists(pos []string, o listOpts) {
 			fmt.Printf("batch %s on %s: %s (%s)\n", bid, str(res, "connection"), str(br, "progress"), str(br, "state"))
 			for _, it := range list(br, "items") {
 				if str(it, "state") == "refused" {
-					fmt.Printf("  refused %-24s %s\n", str(it, "name")+" "+str(it, "ref"), str(it, "reason"))
+					fmt.Printf("  refused %-24s %s\n", str(it, "name")+" "+str(it, "ref"), localTimes(str(it, "reason")))
 				}
 			}
 		})
@@ -417,6 +417,6 @@ func (c *ctl) lists(pos []string, o listOpts) {
 		}
 		c.emit(map[string]string{"ok": "removed", "list": id}, func() { fmt.Println("list", id, "removed; machines added from it stay as they are") })
 	default:
-		fatal("list: import FILE | show <list> | from <connection> | csv <list> | preview <list> <connection> | apply <list> <connection> | remove <list> (see hcimig ctl -h)")
+		fatal("list: import FILE | show <list> | from <connection> | csv <list> | preview <list> <connection> | apply <list> <connection> | remove <list> (hcimig ctl help list)")
 	}
 }

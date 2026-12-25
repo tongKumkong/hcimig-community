@@ -113,3 +113,69 @@ func TestRefusedSignInIsNotedAndHeld(t *testing.T) {
 		t.Fatalf("a server that did not answer was taken for a refusal: %+v", cb.Refused)
 	}
 }
+
+// Prism refuses a sign-in that it took a moment ago (the directory behind it
+// did not answer in time): the manager tries it again by itself, its readers
+// wait, and nobody is asked. Refused to the end, a person is asked.
+func TestPrismRefusesASignInItTook(t *testing.T) {
+	old := signInSoon
+	signInSoon = []time.Duration{20 * time.Millisecond, 20 * time.Millisecond}
+	t.Cleanup(func() { signInSoon = old })
+	f := newPrism(t)
+	m, _ := testManager(t)
+	c := &Connection{Name: "pe", Kind: "nutanix", URL: f.srv.URL, User: "admin", password: prismPW, Thumbprint: certOf(f.srv)}
+	m.mu.Lock()
+	m.Conns["pe"] = c
+	m.mu.Unlock()
+	sign := func() error {
+		cl, err := m.nutanixClient(c)
+		if err == nil {
+			cl.Close()
+		}
+		return err
+	}
+	refuse := func(n int) {
+		f.mu.Lock()
+		f.refuse = n
+		f.mu.Unlock()
+	}
+	state := func() (noted, asked bool) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return c.Refused != nil, c.needsSignIn() || m.connViewOf(c)["sign_in_refused"] != nil
+	}
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		for i := 0; !ok(); i++ {
+			if i == 1000 {
+				t.Fatalf("not %s", what)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	if err := sign(); err != nil {
+		t.Fatal(err)
+	}
+	refuse(2)
+	if err := sign(); !nutanix.IsStatus(err, 401) {
+		t.Fatalf("%v", err)
+	}
+	if noted, asked := state(); !noted || asked {
+		t.Fatalf("after one refusal: noted %v, a person asked %v", noted, asked)
+	}
+	until("taken again by itself", func() bool { noted, _ := state(); return !noted })
+	refuse(3)
+	if err := sign(); err == nil {
+		t.Fatal("not refused")
+	}
+	until("asked a person", func() bool { _, asked := state(); return asked })
+	m.mu.Lock()
+	n := c.Refused.N
+	m.mu.Unlock()
+	if n != 3 {
+		t.Fatalf("a person is asked after %d refusals, want 3", n)
+	}
+	if err := sign(); err == nil || !strings.Contains(err.Error(), "sign in again on the connection's card") {
+		t.Fatalf("not held: %v", err)
+	}
+}

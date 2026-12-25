@@ -66,9 +66,17 @@ type collectorSite interface {
 	create(col *Collector, iso string) (string, error)
 	powerOn(ref string) error
 	removeVM(ref string) error
+	// size: what the VM had that removeVM deleted (0: not known), so that
+	// the new one of an update gets what a person set on the platform.
+	size() (cpus, memMB int)
 	deleteISO(col *Collector, iso string) (vmware.ISORemoval, error)
 	close()
 }
+
+// vmSize is collectorSite.size.
+type vmSize struct{ cpus, memMB int }
+
+func (s *vmSize) size() (int, int) { return s.cpus, s.memMB }
 
 // openSite signs in to the platform of a collector's connection.
 func (m *Manager) openSite(c *Connection) (collectorSite, error) {
@@ -104,6 +112,7 @@ func (m *Manager) openSite(c *Connection) (collectorSite, error) {
 type vsphereSite struct {
 	cl *vmware.Client
 	ps []vmware.Place
+	vmSize
 }
 
 func (s *vsphereSite) console() string { return "vSphere" }
@@ -165,11 +174,15 @@ func (s *vsphereSite) create(col *Collector, iso string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return s.cl.CreateCollector(p, vmware.CollectorSpec{Name: col.Name, Datastore: col.Datastore, Network: col.Network, ISO: iso})
+	return s.cl.CreateCollector(p, vmware.CollectorSpec{Name: col.Name, CPUs: col.CPUs, MemoryMB: int64(col.MemoryMB),
+		Datastore: col.Datastore, Network: col.Network, ISO: iso})
 }
 
-func (s *vsphereSite) powerOn(ref string) error  { return s.cl.PowerOn(ref, 5*time.Minute) }
-func (s *vsphereSite) removeVM(ref string) error { return s.cl.RemoveCollector(ref) }
+func (s *vsphereSite) powerOn(ref string) error { return s.cl.PowerOn(ref, 5*time.Minute) }
+func (s *vsphereSite) removeVM(ref string) (err error) {
+	s.cpus, s.memMB, err = s.cl.RemoveCollector(ref)
+	return err
+}
 func (s *vsphereSite) deleteISO(col *Collector, iso string) (vmware.ISORemoval, error) {
 	return s.cl.DeleteCollectorISO(col.Datastore, iso)
 }
@@ -180,10 +193,7 @@ func (s *vsphereSite) close() { s.cl.Close() }
 
 type nutanixSite struct {
 	cl *nutanix.Client
-	// cpus, memMB: what the collector VM had when removeVM read it before
-	// deleting it (an update), so the new one gets what a person set in
-	// Prism; 0 = the defaults.
-	cpus, memMB int
+	vmSize
 }
 
 func (s *nutanixSite) console() string { return "Prism" }
@@ -239,7 +249,7 @@ func (s *nutanixSite) upload(col *Collector, iso string, data []byte, every func
 func (s *nutanixSite) create(col *Collector, iso string) (string, error) {
 	ctx, cancel := nxCtx(15 * time.Minute)
 	defer cancel()
-	return s.cl.CreateCollectorVM(ctx, nutanix.CollectorVMSpec{Name: col.Name, Image: iso, Network: col.Network, CPUs: s.cpus, MemoryMB: s.memMB})
+	return s.cl.CreateCollectorVM(ctx, nutanix.CollectorVMSpec{Name: col.Name, Image: iso, Network: col.Network, CPUs: col.CPUs, MemoryMB: col.MemoryMB})
 }
 
 func (s *nutanixSite) powerOn(ref string) error {

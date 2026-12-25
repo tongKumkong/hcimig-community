@@ -172,7 +172,7 @@ func (m *Manager) ingest(id, secret string, b *trace.Batch, size int) (uint64, e
 		e = e.Redacted()
 		evs = append(evs, &e)
 	}
-	stored, acked := m.store.dedupe(b.Stream, evs)
+	stored, acked := m.store.dedupe(id, b.Stream, evs)
 	if len(stored) == 0 && acked < b.FromSeq-1 && b.FromSeq > 0 {
 		// The node offers nothing new and the manager knows less than the
 		// node thinks (manager restarted): acknowledge what was offered.
@@ -212,6 +212,9 @@ func (m *Manager) ingest(id, secret string, b *trace.Batch, size int) (uint64, e
 		if m.sourceMoment(j, e) {
 			changed = true
 		}
+		if m.netOpenEvent(j, e) {
+			changed = true
+		}
 		if m.backSourceEvent(j, e) {
 			changed = true
 		}
@@ -230,7 +233,7 @@ func (m *Manager) ingest(id, secret string, b *trace.Batch, size int) (uint64, e
 		// paused" was recorded for a source that had just said the opposite).
 		if e.Step == "source.thaw" && e.Ph != trace.PhStart && e.Role == "source" && e.Pass == j.PassNo && j.srcOffHeld && j.srcOffAt.IsZero() {
 			j.srcOffHeld = false
-			j.logStep(trace.Warn, "source.freeze", trace.PhSkip, "the pause of the source's writes was NOT kept until it is off the network, although that was chosen: it ended before the source took the order to go off. "+
+			j.logStep(trace.Warn, "source.freeze", trace.PhSkip, "the pause of the source's writes was not kept until it is off the network, although that was chosen: it ended before the source took the order to go off. "+
 				"What reached the source since then is not on the new VM. The line of its agent above says when and why", nil)
 			changed = true
 		}

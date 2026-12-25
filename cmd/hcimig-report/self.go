@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/ioutil"
 	"net"
 	"os"
 	"os/exec"
@@ -90,8 +91,16 @@ func selfReport(args []string, f selfFiles, env map[string]string, out io.Writer
 			fmt.Fprintf(out, "%s hcimig: report '%s': %s\r\n", time.Now().Format("2006-01-02 15:04:05"), r.Event, strings.TrimSpace(l))
 		}
 	}
+	// What has to arrive is written down before it is tried (later.go).
+	mark := filepath.Join(f.dir, "later-"+r.Event)
+	if lastWord(r.Event) {
+		ioutil.WriteFile(mark, []byte(strings.Join(args, "\n")+"\n"), 0600)
+	}
 	// As in the script: a report that reached nobody is tried again.
 	waits := []time.Duration{0}
+	if os.Getenv("HCIMIG_REP_LATE") != "" {
+		c["retry"] = ""
+	}
 	for _, x := range strings.Fields(c["retry"]) {
 		if n, err := strconv.Atoi(x); err == nil && n >= 0 && n <= 999 {
 			waits = append(waits, time.Duration(n)*time.Second)
@@ -107,6 +116,7 @@ func selfReport(args []string, f selfFiles, env map[string]string, out io.Writer
 		rc = deliver(c, body, &o)
 		say(o.String())
 		if rc != notSent {
+			os.Remove(mark)
 			break
 		}
 	}

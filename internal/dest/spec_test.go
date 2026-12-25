@@ -33,7 +33,7 @@ func TestInstructionsNameTheToolsImageForWindows(t *testing.T) {
 		if said := strings.Contains(text, "guest tools image"); said != c.want {
 			t.Errorf("%q on %s: the instructions name the tools image=%v, want %v:\n%s", c.os, c.bus, said, c.want, text)
 		}
-		if !strings.HasSuffix(text, "Power it on. It registers with this manager by itself.") {
+		if !strings.HasSuffix(text, "Power it on. It reports in to this manager by itself.") {
 			t.Errorf("the instructions do not end with the power-on step:\n%s", text)
 		}
 	}

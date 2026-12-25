@@ -57,7 +57,7 @@ import (
 // preselection.
 
 // pausedHow is added to the order a paused source gets.
-const pausedHow = ": its network cards go down first, while its writes are still paused as they were for the final copy, and the pause is released only then: no write that the source confirmed to anyone over the network after the final copy is missing on the new VM (what was waiting to be written is written on the source then, unanswered)"
+const pausedHow = ": its network cards go down first, while its writes are still paused as they were for the final copy, and the pause is released only then: no write that the source confirmed to anyone over the network after the final copy is missing on the new VM, except what a program keeps only in memory (what was waiting to be written is written on the source then, unanswered)"
 
 // holdPause: does the final copy of j keep the source's writes paused until
 // the source is taken off the network?
@@ -114,7 +114,7 @@ func dbRoleOf(j *Job, src *Node) string {
 	}
 	for _, r := range roles {
 		switch r.Kind {
-		case inventory.RolePostgres, inventory.RoleMySQL, inventory.RoleOracle, inventory.RoleMongo, inventory.RoleSQL:
+		case inventory.RolePostgres, inventory.RoleMySQL, inventory.RoleOracle, inventory.RoleMongo, inventory.RoleSQL, inventory.RoleEtcd:
 			return inventory.RoleLabel(r)
 		}
 	}
@@ -169,10 +169,10 @@ func pauseHoldLine(j *Job, src *Node) (string, bool) {
 	case "on":
 		return "the source's writes stay paused after the final copy until it is off the network: chosen by " + who, true
 	case "off":
-		return "the source's writes are NOT kept paused until it is off the network: turned off by " + who + ". It runs on between the end of its final copy and going off, and what reaches it then is not on the new VM", false
+		return "the source's writes are not kept paused until it is off the network: turned off by " + who + ". It runs on between the end of its final copy and going off, and what reaches it then is not on the new VM", false
 	}
 	if why := pauseHoldPreset(j, src); why != "" {
-		return "the source's writes stay paused after the final copy until it is off the network: preselected by hcimig because " + why + " (a person can turn it off: setting pause_hold)", true
+		return "the source's writes stay paused after the final copy until it is off the network: preselected by hcimig because " + why + " (to turn it off: this machine's setting \"Keep writes paused until the source is off the network\")", true
 	}
 	return "", false
 }
@@ -203,7 +203,7 @@ func (m *Manager) takePaused(j *Job, src *Node, off bool) bool {
 		return false
 	}
 	if asked && !held && off && src != nil {
-		j.logStep(trace.Warn, "source.freeze", trace.PhSkip, "the pause of the source's writes was NOT kept until now, although that was chosen: it ended before this order. "+
+		j.logStep(trace.Warn, "source.freeze", trace.PhSkip, "the pause of the source's writes was not kept until now, although that was chosen: it ended before this order. "+
 			"What reached the source since then is not on the new VM. The agent on it says when and why in the lines above; one older than this option does not know it and ends the pause when the new VM has every disk stored (update it)", trace.F{"source": src.Name})
 	}
 	return held
@@ -213,6 +213,7 @@ func (m *Manager) takePaused(j *Job, src *Node, off bool) bool {
 // a cutover that is over without having taken them off the network. m.mu
 // held.
 func (m *Manager) srcPauseTick() {
+	m.netShutTick()
 	for _, j := range m.Jobs {
 		if !j.SrcPaused || j.State == "cutover" {
 			continue

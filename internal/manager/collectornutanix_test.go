@@ -45,6 +45,7 @@ type prismFake struct {
 	putFail int    // status answered to an upload
 	vmFail  string // message of a refused POST /vms
 	putHold chan struct{}
+	refuse  int // so many calls are answered with 401 although the password is right
 }
 
 func newPrism(t *testing.T) *prismFake {
@@ -87,7 +88,8 @@ func (f *prismFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, r.Method+" "+r.URL.Path)
-	if u, p, ok := r.BasicAuth(); !ok || u != "admin" || p != prismPW {
+	if u, p, ok := r.BasicAuth(); !ok || u != "admin" || p != prismPW || f.refuse > 0 {
+		f.refuse--
 		prismJSON(w, 401, map[string]string{"message": "Authentication required."})
 		return
 	}
@@ -292,7 +294,7 @@ func TestNutanixCollectorDeployAttachRemove(t *testing.T) {
 	}
 	nics := fmt.Sprint(vm.spec["vm_nics"])
 	disks := fmt.Sprint(vm.spec["vm_disks"])
-	if !strings.Contains(nics, "net-2") || !strings.Contains(disks, "is_cdrom:true") || vm.spec["num_vcpus"] != 2.0 || vm.spec["memory_mb"] != 4096.0 {
+	if !strings.Contains(nics, "net-2") || !strings.Contains(disks, "is_cdrom:true") || vm.spec["num_vcpus"] != 4.0 || vm.spec["memory_mb"] != 4096.0 {
 		t.Fatalf("VM spec %v", vm.spec)
 	}
 

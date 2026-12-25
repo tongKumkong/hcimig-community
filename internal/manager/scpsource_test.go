@@ -20,6 +20,8 @@ func TestSCPSourceList(t *testing.T) {
 	f.Start("web01")
 	f.AddServer("off01", scptest.PoolA, "fe:fc:fe:00:00:12", 2, 4096, 20480)
 	onVMware := f.AddServer("vc-app01", scptest.PoolV, "00:50:56:00:00:13", 2, 4096, 20480)
+	enc := f.AddServer("hr-db", scptest.PoolA, "fe:fc:fe:00:00:14", 2, 4096, 20480)
+	f.SetEncrypted(enc)
 
 	rows, _, err := scpKind{}.listVMs(m, c)
 	if err != nil {
@@ -34,6 +36,9 @@ func TestSCPSourceList(t *testing.T) {
 	}
 	if r := by[onVMware]; r.Blocked != "ss.blk.vmware" || !strings.Contains(r.Error, "VMware") {
 		t.Fatalf("a VM of the VMware pool must not be offered: %+v", r)
+	}
+	if r := by[enc]; r.Blocked != "ss.blk.enc" || !strings.Contains(r.Error, "agent inside the VM") {
+		t.Fatalf("a VM that the platform encrypts must not be offered: %+v", r)
 	}
 	for _, r := range rows {
 		if r.Name == "off01" && (r.Power != "poweredOff" || r.Blocked != "") {
@@ -77,6 +82,9 @@ func TestSCPLiveReadCheckAsksAnHCIVM(t *testing.T) {
 	ck := m.scpLiveReadCheck(c)
 	if ck.Status != compat.OK {
 		t.Fatalf("first VM %s is VMware's, the second can be read: %+v", first, ck)
+	}
+	if !strings.Contains(ck.Detail, "Agentless backup data transfer service") {
+		t.Errorf("the switch without which no disk is handed out is not named: %s", ck.Detail)
 	}
 	f.NoBackupAPI()
 	if ck = m.scpLiveReadCheck(c); ck.Status != compat.Warn || !strings.Contains(ck.Detail, "older than "+scp.MinSourceVersion) {

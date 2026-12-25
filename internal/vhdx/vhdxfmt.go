@@ -27,6 +27,7 @@ const (
 	pbUndefined        = 1
 	pbZero             = 2
 	pbUnmapped         = 3
+	pbUnmappedDraft    = 5 // the same by draft 0.95 of the format; 1.00 leaves 5 undefined
 	pbFullyPresent     = 6
 	pbPartiallyPresent = 7
 	// Sector bitmap block states.
@@ -423,12 +424,9 @@ func (l *vhdxLayer) read(p []byte, off int64, parent func([]byte, int64) error) 
 			if err := l.readPartial(q, blk, in, entryOffset(e), parent); err != nil {
 				return err
 			}
-		case pbNotPresent, pbUndefined, pbUnmapped:
+		case pbNotPresent:
 			// Not in this file. A differencing file takes the parent's data;
-			// a disk without a parent reads zeros. For UNDEFINED and
-			// UNMAPPED in a differencing file the specification leaves the
-			// content undefined; the parent's data is the conservative
-			// choice (it is what the guest last saw, or space it freed).
+			// a disk without a parent reads zeros.
 			if l.hasParent {
 				if err := parent(q, off); err != nil {
 					return err
@@ -436,7 +434,11 @@ func (l *vhdxLayer) read(p []byte, off int64, parent func([]byte, int64) error) 
 			} else {
 				zero(q)
 			}
-		case pbZero:
+		case pbZero, pbUndefined, pbUnmapped, pbUnmappedDraft:
+			// Zeros, or a block that the guest gave back (TRIM). For that the
+			// specification allows zeros, or what the block held just before;
+			// the parent's data can be older. (Hyper-V marks a block that the
+			// parent holds as ZERO when it is given back.)
 			zero(q)
 		default:
 			return fmt.Errorf("block %d has the undefined state %d", blk, st)

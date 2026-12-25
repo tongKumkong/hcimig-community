@@ -88,6 +88,7 @@ func TestOrdersThatCannotBeTakenBackAreOnDiskFirst(t *testing.T) {
 	if st := stateOnDisk(t, m); st.Jobs[j.ID] == nil || st.Jobs[j.ID].VM == nil {
 		t.Fatal("the created VM is not on disk")
 	}
+	atOnce(m, j)
 	if err := m.Action(j.ID, "cutover", ""); err != nil {
 		t.Fatal(err)
 	}

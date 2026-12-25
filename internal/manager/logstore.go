@@ -23,7 +23,8 @@ import (
 //	<data>/logs/node-<id>.jsonl  node events that belong to no job
 //
 // Files rotate at 20 MB (job files keep all their segments; manager and node
-// files keep 3). The total is capped (default 500 MB): the oldest logs of
+// files keep 3). The total is capped (default 500 MB, less on a small disk and
+// on one that is short of room, see limit): the oldest logs of
 // finished or removed jobs go first, then old manager/node segments, and
 // only then the oldest rotated segments of jobs still running (their current
 // file is never deleted). Directory 0700, files 0600. At most maxOpenLogs
@@ -38,11 +39,14 @@ type logStore struct {
 	// warn: says that the logs stay over the cap (nil: nobody to tell).
 	warn     func(msg string, f trace.F)
 	warnedAt time.Time
+	// room: the free room of the disk of a folder and its size (freeRoomOf).
+	room func(dir string) (free, size int64, err error)
+	tidy sync.Mutex // one enforce at a time
 
 	mu     sync.Mutex
 	files  map[string]*trace.RotFile
 	lastRT time.Time
-	high   map[string]uint64 // stream -> highest seq stored
+	high   map[string]streamEnd // node and stream -> what is stored of it
 	rates  map[string]*bucket
 	kick   chan struct{}
 	// maxOpen: files kept open at once (maxOpenLogs).
@@ -67,7 +71,7 @@ func newLogStore(dataDir string, cap int64) (*logStore, error) {
 	if cap <= 0 {
 		cap = defaultLogCap
 	}
-	return &logStore{dir: dir, cap: cap, files: map[string]*trace.RotFile{}, high: map[string]uint64{}, rates: map[string]*bucket{}, kick: make(chan struct{}, 1), maxOpen: maxOpenLogs}, nil
+	return &logStore{dir: dir, cap: cap, files: map[string]*trace.RotFile{}, high: map[string]streamEnd{}, rates: map[string]*bucket{}, kick: make(chan struct{}, 1), maxOpen: maxOpenLogs, room: freeRoomOf}, nil
 }
 
 // run syncs dirty files once a second, closes idle ones and enforces the cap.
@@ -207,22 +211,38 @@ func (s *logStore) allow(node string, events, bytes int) bool {
 	return true
 }
 
-// acceptBatch filters a node's batch: duplicates (by stream and seq) are
-// dropped. It returns the events to store and the new acknowledged seq.
-func (s *logStore) dedupe(stream string, evs []*trace.Event) ([]*trace.Event, uint64) {
+// dedupe filters a node's batch: lines it sent before are dropped. It returns
+// the events to store and the new acknowledged seq.
+//
+// A line with a number that is known was sent before, unless it was written later
+// than every line there is: then the machine was set back to a snapshot, or
+// restored, and its numbers with it (its stream's name is on its disk). By the
+// node too: a clone of a machine with the agent has the same name of the stream.
+func (s *logStore) dedupe(node, stream string, evs []*trace.Event) ([]*trace.Event, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	hi := s.high[stream]
+	k := node + "\x00" + stream
+	hi := s.high[k]
 	var out []*trace.Event
 	for _, e := range evs {
-		if e.Seq <= hi {
+		if e.Seq <= hi.seq && !e.T.After(hi.t) {
 			continue
 		}
-		hi = e.Seq
+		hi.seq = e.Seq
+		if e.T.After(hi.t) {
+			hi.t = e.T
+		}
 		out = append(out, e)
 	}
-	s.high[stream] = hi
-	return out, hi
+	s.high[k] = hi
+	return out, hi.seq
+}
+
+// streamEnd is what is known of a stream: the highest number of a line, and the
+// latest time any line of it was written.
+type streamEnd struct {
+	seq uint64
+	t   time.Time
 }
 
 // ---------------------------------------------------------------------------
@@ -335,13 +355,49 @@ func (s *logStore) usage() (total int64, files []logFile) {
 	return total, files
 }
 
-// enforce deletes logs until the total is under the cap: whole logs of
+// logsLeast: what the logs may always take, however short of room the disk is
+// (a tenth of a very small one).
+const logsLeast = 64 << 20
+
+// limit: how much the logs, which take total now, may take in all. That is
+// their cap; where nobody set one, at most two fifths of a small disk; and less
+// as soon as the disk is short of room (roomWanted): the state of the machines
+// goes before their old logs.
+func (s *logStore) limit(total int64) int64 {
+	n := s.cap
+	free, size, err := s.room(s.dir)
+	if err != nil || size <= 0 {
+		return n
+	}
+	if n == defaultLogCap && n > size/5*2 {
+		n = size / 5 * 2
+	}
+	if want := roomWanted(size); free < want && n > total-(want*3/2-free) {
+		n = total - (want*3/2 - free)
+	}
+	least := int64(logsLeast)
+	if least > size/10 {
+		least = size / 10
+	}
+	if least > s.cap {
+		least = s.cap
+	}
+	if n < least {
+		n = least
+	}
+	return n
+}
+
+// enforce deletes logs until the total is under the limit: whole logs of
 // finished or removed jobs first (least recently written first), then
 // rotated manager and node segments, oldest first. Live jobs are never
 // touched, nor is the audit record (usage).
 func (s *logStore) enforce() {
+	s.tidy.Lock()
+	defer s.tidy.Unlock()
 	total, files := s.usage()
-	if total <= s.cap {
+	limit := s.limit(total)
+	if total <= limit {
 		return
 	}
 	type jobSet struct {
@@ -377,7 +433,7 @@ func (s *logStore) enforce() {
 	}
 	sort.Slice(dead, func(a, b int) bool { return dead[a].mod.Before(dead[b].mod) })
 	for _, js := range dead {
-		if total <= s.cap {
+		if total <= limit {
 			return
 		}
 		s.mu.Lock()
@@ -393,7 +449,7 @@ func (s *logStore) enforce() {
 	}
 	sort.Slice(rotated, func(a, b int) bool { return rotated[a].mod.Before(rotated[b].mod) })
 	for _, f := range rotated {
-		if total <= s.cap {
+		if total <= limit {
 			return
 		}
 		os.Remove(f.path)
@@ -418,7 +474,7 @@ func (s *logStore) enforce() {
 		sort.Slice(segs, func(a, b int) bool { return segNo(segs[a].path) > segNo(segs[b].path) })
 	}
 	s.mu.Lock() // no rotation (which renames segments) meanwhile
-	for total > s.cap {
+	for total > limit {
 		big := ""
 		for id, segs := range byJob {
 			if len(segs) > 0 && (big == "" || jobSize[id] > jobSize[big] || jobSize[id] == jobSize[big] && id < big) {
@@ -436,13 +492,13 @@ func (s *logStore) enforce() {
 		}
 	}
 	s.mu.Unlock()
-	if total > s.cap && s.warn != nil && time.Since(s.warnedAt) > time.Hour {
+	if total > limit && s.warn != nil && time.Since(s.warnedAt) > time.Hour {
 		// Only the current files of running jobs and of the manager are
 		// left: they are not deleted. Said once an hour.
 		s.warnedAt = time.Now()
-		s.warn(fmt.Sprintf("the logs take %d MB, more than their cap of %d MB, with only the current files of %d running jobs left: nothing more is deleted. "+
-			"Give the logs more room (HCIMIG_LOG_CAP_MB, and room on the data disk) or run fewer jobs at once at debug level", total>>20, s.cap>>20, len(jobSize)),
-			trace.F{"total_mb": total >> 20, "cap_mb": s.cap >> 20, "live_jobs": len(jobSize)})
+		s.warn(fmt.Sprintf("the logs take %d MB, more than the %d MB they may, with only the current files of %d running jobs left: nothing more is deleted. "+
+			"Give the logs more room (a larger data disk, HCIMIG_LOG_CAP_MB) or run fewer jobs at once at debug level", total>>20, limit>>20, len(jobSize)),
+			trace.F{"total_mb": total >> 20, "cap_mb": limit >> 20, "live_jobs": len(jobSize)})
 	}
 }
 

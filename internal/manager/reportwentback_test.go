@@ -15,7 +15,7 @@ import (
 // after that copy and which a person then went back from, said "Source
 // shut down", "Source started again", "At the cutover the source was:
 // left running, on the network" (the setting changed since), nothing of
-// the run outside hcimig, and "Bring the source back by hand: hcimig
+// the run outside hcimig, and "Bring the source back yourself: hcimig
 // could not". It now says what happened.
 func TestReportOfAWentBackSourceThatWasOffAlready(t *testing.T) {
 	c := newAddrCase(t)
@@ -60,18 +60,18 @@ func TestReportOfAWentBackSourceThatWasOffAlready(t *testing.T) {
 	if back.ByHand || !back.LeftOff {
 		t.Fatalf("went back: %+v", back)
 	}
-	for _, s := range []string{"Source was off already: nothing was shut down", "Source left off: it was off before the cutover",
-		"At the cutover the source was: shut down", "started outside hcimig", "The source was off before the cutover and was left off"} {
+	for _, s := range []string{"Source was off already: hcimig did not shut it down", "Source left off: it was off before the cutover",
+		"At the cutover the source was: shut down", "hcimig had not started it", "The source was off before the cutover and was left off"} {
 		if !strings.Contains(h, s) {
 			t.Errorf("the page lacks %q", s)
 		}
 	}
-	for _, s := range []string{"Source shut down", "Source started again", "left running, on the network", "Bring the source back by hand"} {
+	for _, s := range []string{"Source shut down", "Source started again", "left running, on the network", "Bring the source back yourself"} {
 		if strings.Contains(h, s) {
 			t.Errorf("the page says %q", s)
 		}
 	}
-	if row := sourceRow(r); row.K != rsBad || !strings.Contains(row.Ev, "started outside hcimig") {
+	if row := sourceRow(r); row.K != rsBad || !strings.Contains(row.Ev, "hcimig had not started it") {
 		t.Errorf("the source row: %+v", row)
 	}
 }

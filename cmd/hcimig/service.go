@@ -51,6 +51,7 @@ import (
 	"syscall"
 	"time"
 
+	"hcimig/internal/proto"
 	"hcimig/internal/statedir"
 )
 
@@ -65,6 +66,9 @@ const nodeFileEnroll = "node-file"
 // exitExpired: the install code was refused as expired or revoked; a
 // service does not restart on it (systemd RestartPreventExitStatus).
 const exitExpired = 3
+
+// exitStopped: the program was stopped by a signal, after it has cleaned up.
+const exitStopped = 130
 
 // svcPaths: where the service's files go on this machine.
 type svcPaths struct {
@@ -121,10 +125,11 @@ func (p svcPaths) rcFiles() []string {
 
 // nodeState is the node file: who this agent is to its manager.
 type nodeState struct {
-	Manager string `json:"manager"`
-	ID      string `json:"id"`
-	Secret  string `json:"secret"`
-	Name    string `json:"name,omitempty"`
+	Manager string  `json:"manager"`
+	ID      string  `json:"id"`
+	Secret  string  `json:"secret"`
+	Name    string  `json:"name,omitempty"`
+	On      *madeOn `json:"on,omitempty"` // the machine it was given on
 }
 
 // readNodeState reads the node file. In hcimig's state folder (Windows)
@@ -248,6 +253,63 @@ func isAdmin() bool {
 	return os.Geteuid() == 0
 }
 
+// What --freeze-max, --block-kb and --retries are where nothing else is said.
+const (
+	freezeMinutes  = 60
+	blockKBDefault = 1024
+	retriesDefault = 20
+)
+
+// serviceArgs: what the service runs this program with. The two flags on
+// how a Windows machine's volumes are read go with it: until 2026-12-24
+// they were dropped without a word, and a service installed with
+// --no-snapshot made shadow copies all the same. So was --freeze-max until
+// 2026-12-25: on a machine whose writes are not recorded they are paused as long as
+// all disks are read, which on large ones takes longer than that limit. And
+// --disk and --exclude: a disk that was left out in the command was copied.
+// What else can be given is chosen in hcimig, per migration (notKept).
+func serviceArgs(a *agentFlags, nodeFile string) []string {
+	args := []string{"agent", "--manager", a.manager, "--foreground", "--node-file", nodeFile}
+	if a.name != "" {
+		args = append(args, "--name", a.name)
+	}
+	for _, d := range a.disks {
+		args = append(args, "--disk", d)
+	}
+	for _, d := range a.exclude {
+		args = append(args, "--exclude", d)
+	}
+	if a.noSnapshot {
+		args = append(args, "--no-snapshot")
+	}
+	if a.noShadowSet {
+		args = append(args, "--no-shadow-set")
+	}
+	if a.freezeMax != 0 && a.freezeMax != freezeMinutes {
+		args = append(args, "--freeze-max", strconv.Itoa(a.freezeMax))
+	}
+	return args
+}
+
+// notKept: the options of a, given with the install command, that the service
+// does not go by, because a migration's settings in hcimig decide them.
+func notKept(a *agentFlags) []string {
+	var out []string
+	for _, o := range []struct {
+		given bool
+		name  string
+	}{
+		{a.limitMbps != 0, "--limit-mbps"}, {a.noComp, "--no-compress"}, {a.rehash, "--rehash"}, {a.final, "--final"},
+		{a.freeze, "--freeze"}, {len(a.fixOpts) > 0, "--fix"}, {a.workers != 0, "--workers"},
+		{a.blockKB != 0 && a.blockKB != blockKBDefault, "--block-kb"}, {a.retries != 0 && a.retries != retriesDefault, "--retries"},
+	} {
+		if o.given {
+			out = append(out, o.name)
+		}
+	}
+	return out
+}
+
 // installService copies this program, writes the service and starts it.
 // st: the node file just written by the enrolment.
 func installService(a *agentFlags) error {
@@ -268,19 +330,22 @@ func installService(a *agentFlags) error {
 			return fmt.Errorf("copying the program to %s: %v", p.program, err)
 		}
 	}
-	args := []string{"agent", "--manager", a.manager, "--foreground", "--node-file", p.nodeFile}
-	if a.name != "" {
-		args = append(args, "--name", a.name)
-	}
+	args := serviceArgs(a, p.nodeFile)
 	if runtime.GOOS == "windows" {
 		if err := nodeFileKept(p.nodeFile); err != nil {
 			return err
 		}
 		return installTask(p.program, args)
 	}
+	if err := runsHere("/", p.program); err != nil {
+		return err
+	}
 	if _, err := exec.LookPath("systemctl"); err == nil && dirExists("/run/systemd/system") {
 		unit := "[Unit]\nDescription=hcimig migration agent (remove: " + p.program + " agent --uninstall)\nAfter=network-online.target\nWants=network-online.target\n\n" +
-			"[Service]\nExecStart=" + unitExec(append([]string{p.program}, args...)) + "\nRestart=on-failure\nRestartSec=10\nRestartPreventExitStatus=" + fmt.Sprint(exitExpired) + "\n\n" +
+			"[Service]\nExecStart=" + unitExec(append([]string{p.program}, args...)) + "\nRestart=on-failure\nRestartSec=10\nRestartPreventExitStatus=" + fmt.Sprint(exitExpired) + "\n" +
+			// Stopped by a signal the agent ends with this status: that is no failure of the
+			// service, but it comes back when nobody stopped the service itself.
+			"SuccessExitStatus=" + fmt.Sprint(exitStopped) + "\nRestartForceExitStatus=" + fmt.Sprint(exitStopped) + "\n\n" +
 			"[Install]\nWantedBy=multi-user.target\n"
 		if err := os.WriteFile(p.unit, []byte(unit), 0o644); err != nil {
 			return err
@@ -412,8 +477,9 @@ func inOwnUnit() bool {
 // fixed: nothing changes them while the program runs.
 type winTask struct {
 	name string // the task's name in Task Scheduler
-	desc string // its description: what it runs and how it is removed
-	what string // what it runs, in the removal's lines ("agent")
+	desc string // what it runs, for its description
+	what string // the same in the removal's lines ("agent")
+	verb string // the command of the program that is behind it: "agent", "hyperv-host"
 	// lock is the file in the state folder that the one instance keeps
 	// open, shared with nobody, while it runs (serviceLock). Only SYSTEM
 	// and Administrators can make files there, so no other account can
@@ -440,11 +506,16 @@ func takeServiceLock(t winTask, open func(path string) (bool, error)) (bool, err
 }
 
 // agentTask is the agent's task (service.go above).
-var agentTask = winTask{name: serviceName, desc: "hcimig migration agent (remove: hcimig.exe agent --uninstall)", what: "agent",
+var agentTask = winTask{name: serviceName, desc: "hcimig migration agent", what: "agent", verb: "agent",
 	lock: "agent.lock", mutex: `Global\hcimig-agent-service`}
 
-// writeTask registers the agent's startup task (Windows), or replaces it.
-func writeTask(program string, args []string) error { return agentTask.write(program, args) }
+// removal says how a person takes the task, its program and its files off this
+// Windows. The command runs as it stands: the program's folder has a space in
+// its name and is none that Windows looks for programs in, and only PowerShell
+// takes it this way.
+func (t winTask) removal(program string) string {
+	return "in PowerShell as Administrator: & " + proto.PSQuote(program) + " " + t.verb + " --uninstall"
+}
 
 // write registers the startup task (Windows), or replaces it.
 func (t winTask) write(program string, args []string) error {
@@ -467,7 +538,9 @@ func (t winTask) write(program string, args []string) error {
 
 // xml is the task as schtasks reads it: at the start of Windows and every
 // minute after that, as SYSTEM, one instance at a time (see the top of
-// this file for why).
+// this file for why), at normal priority: a task that names none starts its
+// program at 7, whose disk priority is low (winPriority says what that does
+// to a copy). The agent itself steps below the machine's programs.
 func (t winTask) xml(program string, args []string) string {
 	q := func(s string) string {
 		return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;").Replace(s)
@@ -478,7 +551,7 @@ func (t winTask) xml(program string, args []string) string {
 	}
 	return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>` + q(t.desc) + `</Description></RegistrationInfo>
+  <RegistrationInfo><Description>` + q(t.desc+". To remove it, "+t.removal(program)) + `</Description></RegistrationInfo>
   <Triggers>
     <BootTrigger><Enabled>true</Enabled></BootTrigger>
     <TimeTrigger><Repetition><Interval>PT1M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><StartBoundary>2020-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger>
@@ -490,30 +563,57 @@ func (t winTask) xml(program string, args []string) string {
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
     <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
+    <Priority>4</Priority>
     <Enabled>true</Enabled>
   </Settings>
   <Actions Context="Author"><Exec><Command>` + q(program) + `</Command><Arguments>` + q(strings.Join(cmdArgs, " ")) + `</Arguments></Exec></Actions>
 </Task>`
 }
 
-// refreshTask: the running service looks at its own task (Windows). A
-// task made by a build before the every-minute trigger is made anew with
-// it, from this process's own arguments, so that an agent that updated
-// itself is also started again when it is ended. Nothing else is changed,
-// and a task that has the trigger is left alone.
-func refreshTask() {
+// refresh: the running service looks at its own task (Windows). One made by
+// an earlier build that holds it back is made anew, from this process's own
+// arguments, so that a service that updated itself needs no new install.
+// Nothing else is changed, and a task that is as it should be is left alone.
+func (t winTask) refresh() {
 	if runtime.GOOS != "windows" {
 		return
 	}
-	out, err := exec.Command("schtasks", "/Query", "/TN", serviceName, "/XML").Output()
-	if err != nil || strings.Contains(strings.ReplaceAll(string(out), "\x00", ""), "<TimeTrigger>") {
+	out, err := exec.Command("schtasks", "/Query", "/TN", t.name, "/XML").Output()
+	if err != nil {
 		return
 	}
-	if err := writeTask(servicePaths().program, os.Args[1:]); err != nil {
-		logf("the startup task of this agent could not be given its every-minute trigger: %v (it starts at the start of Windows, as before)", err)
+	why := taskOutdated(string(out))
+	if why == "" {
 		return
 	}
-	logf("the startup task of this agent (%s) was made anew with an every-minute trigger: an agent that is ended or crashes is started again within a minute", serviceName)
+	if err := t.write(servicePaths().program, os.Args[1:]); err != nil {
+		logf("the startup task %s of this %s could not be given %s: %v (it starts at the start of Windows, as before)", t.name, t.what, why, err)
+		return
+	}
+	logf("the startup task %s of this %s was made anew with %s", t.name, t.what, why)
+}
+
+// taskOutdated: what the task whose definition this is (as schtasks prints
+// it) lacks, in words; "" when it lacks nothing.
+func taskOutdated(def string) string {
+	def = strings.ReplaceAll(def, "\x00", "") // UTF-16
+	var lacks []string
+	if !strings.Contains(def, "<TimeTrigger>") {
+		lacks = append(lacks, "an every-minute trigger (one that is ended or crashes is started again within a minute)")
+	}
+	// Priorities from 7 on, the default of a task that names none, start the
+	// program at Windows' low disk priority.
+	prio := 7
+	if _, rest, ok := strings.Cut(def, "<Priority>"); ok {
+		v, _, _ := strings.Cut(rest, "</Priority>")
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			prio = n
+		}
+	}
+	if prio >= 7 {
+		lacks = append(lacks, "normal disk priority (Windows starts the program of a task without it at low, and a busy disk then hardly lets it read)")
+	}
+	return strings.Join(lacks, " and ")
 }
 
 // installTask makes the agent's task and starts it.

@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -100,6 +102,10 @@ func fetchBuild(c *mgrClient, prog, want, kernel string) (string, error) {
 	vctx, vcancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer vcancel()
 	out, err := exec.CommandContext(vctx, tmp, "version").CombinedOutput()
+	if errors.Is(err, fs.ErrPermission) {
+		os.Remove(tmp)
+		return "", fmt.Errorf("this server refuses to run the new program (%v)%s", err, whyRefused("/", prog))
+	}
 	if err != nil || !strings.Contains(string(out), want) {
 		os.Remove(tmp)
 		return "", fmt.Errorf("the downloaded program does not run here or is not %s (%v: %s)", want, err, strings.TrimSpace(string(out)))

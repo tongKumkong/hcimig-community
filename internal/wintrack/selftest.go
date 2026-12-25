@@ -31,6 +31,7 @@ type probe struct {
 	shift [][]span // per area: parts seen at the offset relative to the volume
 	other [][]span // per area: parts seen at the right offset of another disk
 	disk  int      // writes seen on the probe's disk after from, anywhere
+	seen  uint64   // bytes of the areas, counted as often as they were shown
 	full  bool     // a span list hit maxSpans
 }
 
@@ -70,7 +71,11 @@ func (p *probe) see(ev Event) {
 				p.disk++
 				counted = true
 			}
+			n := len(p.got[i])
 			p.got[i] = clip(p.got[i], ev.Offset, end, a.Offset, aend, &p.full)
+			for _, s := range p.got[i][n:] {
+				p.seen += s.end - s.off
+			}
 			p.shift[i] = clip(p.shift[i], ev.Offset+a.VolStart, end+a.VolStart, a.Offset, aend, &p.full)
 		} else {
 			p.other[i] = clip(p.other[i], ev.Offset, end, a.Offset, aend, &p.full)

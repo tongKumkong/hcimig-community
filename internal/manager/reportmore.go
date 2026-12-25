@@ -101,11 +101,13 @@ type reportGroupMachine struct {
 	RanOn      *RanOn
 }
 
-// awayFrom: when a member's source stopped serving: its writes paused
-// until it was off (the pause kept), or it went off. Zero: not known, or
-// it stays on.
+// awayFrom: when a member's source stopped serving: its services were
+// stopped, its writes paused until it was off (the pause kept), or it went
+// off. Zero: not known, or it stays on.
 func awayFrom(j *Job, mem *GroupMember) time.Time {
 	switch {
+	case j.SvcDownAt != nil && len(j.SrcSvcStopped)+len(j.SvcLeftStopped) > 0:
+		return *j.SvcDownAt
 	case j.RanOn != nil && j.RanOn.Kept:
 		return j.RanOn.From
 	case j.RanOn != nil && !j.RanOn.To.IsZero():
@@ -171,7 +173,7 @@ func (m *Manager) reportGroups(ms []*reportMachine) []reportGroup {
 					ro := *j.RanOn
 					rm.RanOn = &ro
 				}
-				if mem.Moment != nil && mem.MomentHow == momentSteps["source.freeze"] || j.RanOn != nil && j.RanOn.Kept {
+				if mem.Moment != nil && mem.MomentHow == momentSteps["source.freeze"] || j.RanOn != nil && j.RanOn.Kept && !j.RanOn.Net {
 					rm.PausedSecs = pausedSecs(j)
 				}
 				if from := awayFrom(j, mem); !from.IsZero() && mem.Up != nil && memberStatus(ag.Cut, mem, j) == "up" {
@@ -301,7 +303,7 @@ type reportFact struct {
 }
 
 var reportFactSteps = map[string]bool{
-	"address.look": true, "source.space": true, "hook.before-cutover": true, "hook.before-start": true, "hook.after-cutover": true,
+	"finalize.starts": true, "address.look": true, "source.space": true, "hook.before-cutover": true, "hook.before-start": true, "hook.after-cutover": true,
 	"group.wait": true, "group.hold": true, "group.start": true, "group.up": true, "group.give-up": true,
 	"power.source-on": true, // a source put back after its final copy (reportMachine.ranAgain)
 }
@@ -336,7 +338,7 @@ func trailFacts(evs []trace.Event, pass int, since time.Time) []reportFact {
 			step = "power.source-leftoff"
 		}
 		if step == "power.source-on" && (fieldTrue(e.F, "was_running") || fieldTrue(e.F, "already_connected")) {
-			// Found as it should be, put back outside hcimig: nothing
+			// Found as it should be: nothing
 			// was started or connected (the lab, release 148).
 			step = "power.source-wasback"
 		}
@@ -399,9 +401,9 @@ func (m *Manager) reportTrails(ms []*reportMachine) {
 // events' own times order them). Everything else in the trail (API calls,
 // progress, the steps inside the adaptation) is detail for the trail.
 var reportStepNames = map[string]bool{
-	"pass.start": true, "source.freeze": true, "source.vss": true, "source.snapshot": true, "disk.send": true,
+	"pass.start": true, "source.freeze": true, "source.moment": true, "source.vss": true, "source.snapshot": true, "disk.send": true,
 	"source.snapshot-remove": true, "source.thaw": true, "finalize": true, "pass.done": true, "cleanup.agent": true,
-	"boot.switch-to-disk": true, "power.source-off": true, "power.dest-on": true, "tools.load": true,
+	"boot.switch-to-disk": true, "power.source-off": true, "power.dest-on": true, "power.dest-net": true, "tools.load": true,
 	"source.services": true, // the services stopped on a Windows source before the final copy (winsource.go)
 }
 
@@ -539,7 +541,15 @@ func adaptText(l string, w map[string]string) string {
 	case head == "network=not-restored":
 		return fmt.Sprintf(w["a.net.not"], paren)
 	case head == "network=off":
-		return w["a.net.off"]
+		return fmt.Sprintf(w["a.net.off"], orText(paren, "—"))
+	case strings.HasPrefix(head, "initramfs="):
+		k := "a.initrd"
+		if rest == "failed" {
+			k += ".not"
+		}
+		return fmt.Sprintf(w[k], strings.TrimPrefix(head, "initramfs="))
+	case head == "adapted=as-is":
+		return w["a.asis"]
 	case head == "adapted=none":
 		return w["a.none"]
 	case strings.HasPrefix(head, "encrypted="):
@@ -683,6 +693,8 @@ func decisionText(d string, w map[string]string, z *time.Location) string {
 // did).
 func pausedSecs(j *Job) float64 {
 	switch {
+	case j.RanOn != nil && j.RanOn.Net:
+		return 0 // its network was shut, not its writes paused
 	case j.RanOn != nil && j.RanOn.Kept:
 		return j.RanOn.Seconds
 	case j.FinalMoment != nil && j.FinalLetGo != nil && j.WritesPaused == nil:
@@ -709,8 +721,28 @@ func whoText(s string, w map[string]string) string {
 // report's word table has each under "gw.<phrase>" ("^" first: only at the
 // start). What comes from elsewhere (a copy's own error, a machine's
 // detail) stays as it was written. The Thai report said them in English
-// (the lab, release 142).
+// (the lab, release 142). The second half is how earlier releases
+// wrote them: the record of a cutover keeps its words.
 var groupPhrases = []string{
+	"its new VM was not started: its source has not confirmed that the services stopped on it stay stopped (see the machine's page). It starts by itself when the source has",
+	"its new VM runs without its network: its source is not confirmed off (see the machine's page). It is connected by itself when the source is off",
+	"its new VM was not started: its source is not confirmed off (see the machine's page). It starts by itself when the source is off",
+	"its source worked on for too long after the final copy, so its new VM does not go on by itself: decide on the machine's page",
+	"), and what they write is not on the new VM. Go on without it, and cut it over again when the group is through",
+	"its new VM was not started: the services stopped for its final copy run again on its source (",
+	"its new VM was not started: its source was started after the final copy, not by hcimig (",
+	"somebody went back from its cutover: its new VM is off and its source works again",
+	". It is a domain controller: its new VM cannot be started from that copy",
+	"; or start it from that copy anyway, on the machine's page",
+	"its cutover did not go on: the machine's log says why",
+	". The machines after it were not started",
+	" after the first machine was: ",
+	". The machines after it wait",
+	" ago and is not up yet: ",
+	"its new VM was started ",
+	"; see the machine's page)",
+	"^not ready ",
+
 	"its new VM was NOT started: its source is not confirmed off (see the machine's page). It starts by itself when the source's word comes; the tiers after it wait",
 	"its cutover did not go on: see the machine's record",
 	"its copy before the cutover cannot reach the new VM, retrying since ",

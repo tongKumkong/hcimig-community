@@ -14,13 +14,40 @@ type DiskRef struct {
 	Size int64  `json:"size"`
 	// ID: the platform's identity of the disk (inventory.Disk.Ident).
 	ID string `json:"id,omitempty"`
+	// Place: what stays with a disk of a system that names its disks anew at
+	// every start (inventory.Disk.Place).
+	Place string `json:"place,omitempty"`
 }
 
 // DiskRefs is the DiskRef of each disk, in order.
 func DiskRefs(disks []inventory.Disk) []DiskRef {
 	out := make([]DiskRef, len(disks))
 	for i, d := range disks {
-		out[i] = DiskRef{Name: d.Name, Size: d.Size, ID: d.Ident}
+		out[i] = DiskRef{Name: d.Name, Size: d.Size, ID: d.Ident, Place: d.Place}
+	}
+	return out
+}
+
+// exchanged says of each disk of a pass that is another one than the pass of
+// this memo read in the same place what that was. Known by the platform's
+// identity where both passes have it, else by what stays with the disk, else by
+// the name.
+func (m *PassMemo) exchanged(now []DiskRef) map[int]string {
+	out := map[int]string{}
+	if m == nil || len(m.Disks) != len(now) {
+		return out
+	}
+	for i, d := range now {
+		a, b := m.Disks[i].ID, d.ID
+		if a == "" || b == "" {
+			a, b = m.Disks[i].Place, d.Place
+		}
+		if a == "" || b == "" {
+			a, b = m.Disks[i].Name, d.Name
+		}
+		if a != "" && b != "" && !strings.EqualFold(a, b) {
+			out[i] = fmt.Sprintf("it is another disk than the last copy read in this place (%s then, %s now)", a, b)
+		}
 	}
 	return out
 }

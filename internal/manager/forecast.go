@@ -20,6 +20,9 @@ type CutoverForecast struct {
 	// Seconds: the expected time from Cut over to the new VM being on its
 	// own disk; 0 when no copy so far allows an estimate.
 	Seconds float64 `json:"seconds,omitempty"`
+	// UpSeconds: how long after that the new VM's system is expected to be
+	// up, as the last new VMs of this destination took; 0: not known yet.
+	UpSeconds float64 `json:"up_seconds,omitempty"`
 	// OverTarget: the estimate is above CutoverTarget.
 	OverTarget bool `json:"over_target,omitempty"`
 	// Why, How: what the source's change tracking says (ShortCutover).
@@ -43,6 +46,10 @@ type CutoverForecast struct {
 	CompareFirst   bool       `json:"compare_first,omitempty"`
 	CompareSeconds float64    `json:"compare_seconds,omitempty"`
 	CompareAt      *time.Time `json:"compare_at,omitempty"`
+	// CopyAt: for a planned cutover whose last copy will be more than an
+	// hour old by then, when a copy of what was written since starts ahead
+	// of it (latecutover.go).
+	CopyAt *time.Time `json:"copy_at,omitempty"`
 }
 
 // cutoverOverhead is what a cutover takes besides its final copy: adapting
@@ -68,19 +75,8 @@ func forecast(j *Job) *CutoverForecast {
 		return nil
 	}
 	f := &CutoverForecast{Reads: "all"}
-	if m := j.Memo; m != nil && !j.NoMemo && len(m.Tokens) > 0 {
-		f.Reads = "written"
-		for i, tok := range m.Tokens {
-			switch {
-			case i < len(m.Changes) && m.Changes[i] != "":
-			case tok != "":
-				if f.Reads == "written" {
-					f.Reads = "unchanged"
-				}
-			default:
-				f.Reads = "all"
-			}
-		}
+	if !j.NoMemo {
+		f.Reads = memoReads(j.Memo)
 	}
 	if j.trackingDead() && f.Reads == "written" {
 		f.Reads = "all" // the platform will not say what was written
@@ -96,7 +92,7 @@ func forecast(j *Job) *CutoverForecast {
 	case f.Reads == "all" && copies >= 2 && !short:
 		f.Seconds = last.Seconds
 	case f.Reads != "all":
-		f.Seconds = lastShortSeconds(j)
+		f.Seconds = finalSeconds(j, f.Reads)
 	}
 	setOverhead(f)
 	if at, ok := lastCopyEnd(j); ok {
@@ -119,6 +115,23 @@ func lastShortSeconds(j *Job) float64 {
 	return 0
 }
 
+// finalSeconds: how long a final copy of j that does not read everything is
+// expected to take: as long as the last such copy, or less where rounds come
+// before it (rounds.go). They leave roundLeft of reading or what is written in
+// the last of them; opening the source is taken to need as long again. 0: no
+// copy says it.
+func finalSeconds(j *Job, reads string) float64 {
+	s := lastShortSeconds(j)
+	if s == 0 || reads != "written" || j.Params["catch_up"] == "off" || !pays(j, lastCopy(j)) {
+		return s
+	}
+	round := catchUpTime(j, time.Duration(s*float64(time.Second)))
+	if r := (2*roundLeft + catchUpTime(j, round)).Seconds(); r < s {
+		return r
+	}
+	return s
+}
+
 // setOverhead adds what a cutover takes besides its final copy to an
 // estimate of that copy (Seconds 0: no estimate).
 func setOverhead(f *CutoverForecast) {
@@ -128,46 +141,17 @@ func setOverhead(f *CutoverForecast) {
 	}
 }
 
-// catchUpAfter: a cutover of a source that names what it wrote starts with
-// a catch-up copy when the last copy is older than this.
+// catchUpAfter: a final copy of a source that names what it wrote is not made
+// when the copy before it began longer ago than this: a copy of what was
+// written since comes first, while the source runs (rounds.go). Switched off
+// for a job with the parameter catch_up=off.
 const catchUpAfter = 10 * time.Minute
-
-// catchUpFirst says whether a cutover asked for now should begin with an
-// ordinary copy, and how old the last copy is. The final pass runs with
-// the source paused or shut down, so what it has to bring over is outage.
-// A source whose platform names what was written since the last copy can
-// be brought up to date first while it keeps running; the final pass then
-// has only what was written during that catch-up. That keeps the outage
-// short however long ago the last scheduled copy ran.
-//
-// Not for other sources: one that was not written to is already short,
-// and one that cannot say what changed would only be read and compared in
-// full twice. Switched off for a job with the parameter catch_up=off.
-func (m *Manager) catchUpFirst(j *Job) (time.Duration, bool) {
-	if j.Params["catch_up"] == "off" {
-		return 0, false
-	}
-	f := forecast(j)
-	if f == nil || f.Reads != "written" {
-		return 0, false
-	}
-	var last *Pass
-	for i := range j.Passes {
-		if p := &j.Passes[i]; p.OK && !p.Final {
-			last = p
-		}
-	}
-	if last == nil {
-		return 0, false
-	}
-	age := time.Since(last.Start.Add(time.Duration(last.Seconds * float64(time.Second))))
-	return age, age > catchUpAfter || attemptSince(j)
-}
 
 // attemptSince: a cutover was tried after the last good ordinary copy and
 // did not happen (it failed or was stopped). Its final copy, and the
 // adaptation if it got that far, changed the new VM's disks, so the next
-// copy cannot go by the source's record alone and compares everything.
+// copy cannot go by the source's record alone: it compares what the final copy
+// wrote as well, or everything where that is not known (attemptLeftNoRecord).
 // Seen on the lab, 2026-12-06: a cutover with "shut the source down first"
 // was tried again two minutes after one that had failed at the platform,
 // and its final copy compared the whole 60 GiB with the source off: 13

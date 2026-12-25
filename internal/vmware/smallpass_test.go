@@ -125,7 +125,7 @@ func TestPrefetchServesTheAnnouncedReads(t *testing.T) {
 		offs = append(offs, off)
 	}
 	before := atomic.LoadInt64(&d.fetched)
-	d.Prefetch(offs, bs)
+	d.Prefetch(blocksAt(offs, bs))
 	var wg sync.WaitGroup
 	for w := 0; w < 4; w++ {
 		wg.Add(1)

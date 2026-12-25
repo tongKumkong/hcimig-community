@@ -135,11 +135,12 @@ func indexEntries(b []byte, hdr int) (out []idxName, sub bool, err error) {
 	}
 }
 
-// fixupIndex puts back the last two bytes of each sector of an index buffer
-// ("INDX") as read from the disk (its update sequence array).
-func fixupIndex(rec []byte, sector int) error {
-	if len(rec) < 48 || string(rec[:4]) != "INDX" {
-		return errors.New("it is not an index buffer")
+// fixupDisk puts back the last two bytes of each sector of an index buffer
+// ("INDX") or a file record ("FILE") as read from the disk (its update
+// sequence array).
+func fixupDisk(rec []byte, magic string, sector int) error {
+	if len(rec) < 48 || string(rec[:4]) != magic {
+		return fmt.Errorf("it does not begin with %s", magic)
 	}
 	off, cnt := le16(rec[4:]), le16(rec[6:])
 	if cnt < 1 || off+2*cnt > len(rec) || sector <= 0 || (cnt-1)*sector > len(rec) {
@@ -215,7 +216,7 @@ func folderEntries(src recordSource, num, cs int64) ([]idxName, error) {
 			continue // a buffer not in use
 		}
 		node := append([]byte(nil), buf[at:at+size]...)
-		if err := fixupIndex(node, 512); err != nil {
+		if err := fixupDisk(node, "INDX", 512); err != nil {
 			return nil, fmt.Errorf("an index buffer: %v", err)
 		}
 		more, _, err := indexEntries(node, 0x18)
@@ -254,6 +255,7 @@ type recAttr struct {
 	StartVCN    int64
 	Runs        []lcnRun // non-resident
 	Size        int64    // non-resident, in its first part: the bytes of its value
+	Valid       int64    // and how many of them were ever written; the rest reads as zeros
 	Value       []byte   // resident
 }
 
@@ -392,6 +394,7 @@ func parseRecord(rec []byte) ([]recAttr, error) {
 			}
 			at.StartVCN = leInt64(a[16:])
 			at.Size = leInt64(a[48:])
+			at.Valid = leInt64(a[56:])
 			ro := le16(a[32:])
 			if ro < 64 || ro >= ln {
 				return nil, fmt.Errorf("the data runs of attribute 0x%X lie outside it", typ)
@@ -466,6 +469,17 @@ type recordSource interface {
 // those its $ATTRIBUTE_LIST sends to other records included (and the list's
 // own, when it is non-resident). want picks attributes (nil: all).
 func recordRuns(src recordSource, num int64, want func(typ uint32, name string) bool) ([]lcnRun, error) {
+	parts, err := recordParts(src, num, want)
+	var out []lcnRun
+	for _, a := range parts {
+		out = append(out, a.Runs...)
+	}
+	return out, err
+}
+
+// recordParts: the attributes whose runs recordRuns gives. One that is in many
+// pieces on the disk comes in several parts.
+func recordParts(src recordSource, num int64, want func(typ uint32, name string) bool) ([]recAttr, error) {
 	rec, err := src.Record(num)
 	if err != nil {
 		return nil, err
@@ -475,7 +489,7 @@ func recordRuns(src recordSource, num int64, want func(typ uint32, name string) 
 		return nil, err
 	}
 	pick := func(a recAttr) bool { return a.NonResident && (want == nil || want(a.Type, a.Name)) }
-	var out []lcnRun
+	var out []recAttr
 	var list []byte
 	haveList := false
 	for _, a := range attrs {
@@ -500,7 +514,7 @@ func recordRuns(src recordSource, num int64, want func(typ uint32, name string) 
 					list = list[:a.Size]
 				}
 				if want == nil || want(a.Type, a.Name) {
-					out = append(out, a.Runs...)
+					out = append(out, a)
 				}
 			} else {
 				list = a.Value
@@ -508,7 +522,7 @@ func recordRuns(src recordSource, num int64, want func(typ uint32, name string) 
 			continue
 		}
 		if pick(a) {
-			out = append(out, a.Runs...)
+			out = append(out, a)
 		}
 	}
 	if !haveList {
@@ -537,7 +551,7 @@ func recordRuns(src recordSource, num int64, want func(typ uint32, name string) 
 		}
 		for _, a := range more {
 			if a.Type != attrList && pick(a) {
-				out = append(out, a.Runs...)
+				out = append(out, a)
 			}
 		}
 	}

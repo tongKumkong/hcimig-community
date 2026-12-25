@@ -49,6 +49,9 @@ func listPower(p string) string {
 func planRowOf(v *vmRow) planlist.Row {
 	r := planlist.Row{Name: v.Name, Ref: v.Ref, UUID: strings.ToLower(v.UUID), BIOSUUID: strings.ToLower(v.BIOSUUID), Power: listPower(v.Power),
 		OS: v.Guest, CPUs: v.CPUs, MemoryMB: v.MemoryMB, Disks: v.Disks, ProvisionedMB: -1, UsedMB: -1, GuestUsedMB: -1}
+	if v.NoSystem {
+		r.OS = "" // not known, which is not "neither Linux nor Windows"
+	}
 	if v.DiskBytes > 0 {
 		r.ProvisionedMB = v.DiskBytes >> 20
 	}
@@ -87,7 +90,7 @@ func (m *Manager) connVMsCSV(w http.ResponseWriter, r *http.Request, c *Connecti
 		}
 		if os := seen[v.Ref]; os != "" {
 			vv := *v
-			vv.Guest = os
+			vv.Guest, vv.NoSystem = os, false
 			v = &vv
 		}
 		rows = append(rows, planRowOf(v))

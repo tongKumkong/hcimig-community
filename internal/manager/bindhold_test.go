@@ -140,7 +140,7 @@ func TestPreflightNamesEncryptedVolumes(t *testing.T) {
 	}
 	agent := &inventory.Machine{Platform: "windows", OS: "Windows Server 2019", Firmware: "bios",
 		Disks: []inventory.Disk{{Name: "PhysicalDrive0", Size: 60 << 30, Boot: true, Bootable: true, Encrypted: "BitLocker, partition 2"}}}
-	if w := Preflight(agent); !has(w, "Windows hands the agent the volume decrypted: the copy on HCI is not encrypted") || !has(w, "TPM 2.0 on the new VM") || has(w, "manage-bde") || has(w, "off first") {
+	if w := Preflight(agent); !has(w, "The agent reads it decrypted, so it is not encrypted on the new VM") || !has(w, "TPM 2.0 on the new VM") || has(w, "manage-bde") || has(w, "off first") {
 		t.Fatalf("a Windows agent with BitLocker: %q", w)
 	}
 	// The boot image reads the disks as they are: copied encrypted, as
@@ -154,6 +154,10 @@ func TestPreflightNamesEncryptedVolumes(t *testing.T) {
 		Disks: []inventory.Disk{{Name: "sda", Size: 60 << 30, Boot: true, Bootable: true, Encrypted: "LUKS, partition 3"}}}
 	if w := Preflight(lin); !has(w, "encrypted volume (LUKS, partition 3)") || !has(w, "ramdisk generic") {
 		t.Fatalf("a Linux machine with LUKS: %q", w)
+	}
+	lin.Disks[0].Encrypted = inventory.LUKSTPM + ", partition 3"
+	if w := Preflight(lin); !has(w, "asks on its console for the recovery key or a passphrase") || !has(w, "ramdisk generic") {
+		t.Fatalf("a Linux machine with LUKS and its key in the TPM: %q", w)
 	}
 	clean := &inventory.Machine{Platform: "linux", OS: "Ubuntu 22.04", Firmware: "bios", Disks: []inventory.Disk{{Name: "sda", Size: 60 << 30, Boot: true, Bootable: true}}}
 	if w := Preflight(clean); has(w, "encrypted") || has(w, "BitLocker") {
@@ -179,11 +183,11 @@ func TestPreflightBootImageNamesTheSystemWhenKnown(t *testing.T) {
 	disks := []inventory.Disk{{Name: "sda", Size: 1 << 30, Boot: true, Bootable: true}}
 	nics := []inventory.NIC{{Name: "eth0"}}
 	known := strings.Join(Preflight(&inventory.Machine{Platform: "linux", BootImage: true, OS: "CentOS release 5.4 (Final)", Disks: disks, NICs: nics}), "\n")
-	if !strings.Contains(known, "(CentOS release 5.4 (Final)) is not running") || strings.Contains(known, "not known yet") || strings.Contains(known, "no problems found") {
+	if !strings.Contains(known, "(CentOS release 5.4 (Final)) is not running") || strings.Contains(known, "does not know yet") || strings.Contains(known, "no problems found") {
 		t.Fatalf("system read off the disks: %q", known)
 	}
 	own := strings.Join(Preflight(&inventory.Machine{Platform: "linux", BootImage: true, OS: "Ubuntu 26.04", Kernel: "7.0.0-44", Disks: disks, NICs: nics}), "\n")
-	if !strings.Contains(own, "which system it is is not known yet") || strings.Contains(own, "Ubuntu") {
+	if !strings.Contains(own, "does not know yet which one it is") || strings.Contains(own, "Ubuntu") {
 		t.Fatalf("only the image's own system is known: %q", own)
 	}
 }
@@ -191,7 +195,7 @@ func TestPreflightBootImageNamesTheSystemWhenKnown(t *testing.T) {
 func TestPreflightOldToolsOnlyWhereThereCanBeSome(t *testing.T) {
 	line := func(mc *inventory.Machine) string {
 		for _, l := range Preflight(mc) {
-			if strings.Contains(l, "old platform's tools") {
+			if strings.Contains(l, "guest tools") {
 				return l
 			}
 		}
@@ -206,8 +210,11 @@ func TestPreflightOldToolsOnlyWhereThereCanBeSome(t *testing.T) {
 	if l := line(&inventory.Machine{Platform: "scp", OS: "Windows Server 2019", Firmware: "bios", Disks: disk("")}); l != "" {
 		t.Fatalf("an SCP source was told about another platform's tools: %q", l)
 	}
-	if l := line(&inventory.Machine{Platform: "windows", OS: "Windows Server 2019", Firmware: "bios", Disks: disk("VMware Virtual disk")}); !strings.Contains(l, "where the system has them") || !strings.Contains(l, "never from the source") {
+	if l := line(&inventory.Machine{Platform: "windows", OS: "Windows Server 2019", Firmware: "bios", Disks: disk("VMware Virtual disk")}); !strings.Contains(l, "VMware Tools if it has them, unless Settings say otherwise") || !strings.Contains(l, "Nothing is uninstalled on the source") {
 		t.Fatalf("a Windows machine on another platform: %q", l)
+	}
+	if l := line(&inventory.Machine{Platform: "vmware", OS: "Microsoft Windows Server 2003 (32-bit)", Firmware: "bios", Disks: disk("")}); !strings.Contains(l, "hcimig installs no guest tools in it") {
+		t.Fatalf("a Windows whose tools hcimig does not install: %q", l)
 	}
 	if l := line(&inventory.Machine{Platform: "linux", OS: "Ubuntu 22.04", Firmware: "bios", Disks: disk("VMware Virtual disk")}); l != "" {
 		t.Fatalf("a Linux machine: %q", l)

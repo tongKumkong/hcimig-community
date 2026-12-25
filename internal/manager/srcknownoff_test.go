@@ -40,6 +40,23 @@ func TestASourceKnownOffIsNotSaidToRun(t *testing.T) {
 	}
 }
 
+// A machine that was started from the hcimig image runs that, and not its own
+// system: nothing runs twice (the lab, 2026-12-25, a Windows Server 2003).
+func TestASourceOnTheBootImageDoesNotRunItsOwnJobs(t *testing.T) {
+	m, _ := collectorManager(t, t.TempDir())
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, image := range []bool{false, true} {
+		m.Nodes["s"] = &Node{ID: "s", Name: "s", Kind: "agent", LastSeen: time.Now(), Machine: &inventory.Machine{Platform: "windows", BootImage: image}}
+		j := &Job{ID: "j", Name: "j", SourceNode: "s", SourceAfter: "keep", State: "done", StartDest: true, VM: &dest.VM{ID: "1", Name: "j"}}
+		m.Jobs["j"] = j
+		m.checkBegin(j, nil, true)
+		if l := strings.Join(j.Log, "\n"); strings.Contains(l, "both run it now") == image || !strings.Contains(l, "runs on the new VM too") {
+			t.Errorf("from the image %v:\n%s", image, l)
+		}
+	}
+}
+
 // D2, the lab, release 146: after a restart of the manager nobody had
 // listed the connection's VMs, and the compare before a cutover said "the
 // machine keeps running" of a VM its own reader had just read without a

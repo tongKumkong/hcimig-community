@@ -16,8 +16,8 @@ package nutanix
 //     compare with (the keep rules of changes.go, maxKept), then asks for an
 //     out-of-band snapshot (.../oob_schedules, local only, retention
 //     pdRetention) and waits for it to appear in .../dr_snapshots (matched
-//     by its schedule id; seen to take 25-35 s), bounded by
-//     Options.TaskTimeout.
+//     by its schedule id; seen to take 25-35 s) or for the cluster to say
+//     that it cannot make it (pdwait.go).
 //  3. clones each disk's file in that snapshot into a temporary volume group
 //     (clone_config.disk_address.ndfs_filepath, the path relative to the
 //     disk's container) and reads it over iSCSI as the plain route does
@@ -29,13 +29,15 @@ package nutanix
 //
 // A VM that is already in a protection domain hcimig did not make is read
 // as with the setting off under auto, and the note says so. With the setting
-// existing, steps 2-4 run in that domain instead, and nothing else of it is
-// touched: no VM is protected or unprotected, no schedule changed, the
-// domain never deleted. Its snapshots cover every VM of the domain; only the
-// ids this reader asked for itself (Client.pdMade) or that a change token
-// names are ever deleted, the others are left to their own retention. A
-// Metro Availability or synchronously replicated domain, or one that is not
-// active, is not used (pdUnusable).
+// existing, a snapshot of the VM alone is tried first (vmsnap.go; also for a
+// VM that the cluster does not put into hcimig's domain); else steps 2-4 run
+// in that domain instead, and nothing else of it is touched: no VM is
+// protected or unprotected, no schedule changed, the domain never deleted.
+// Its snapshots cover every VM of the domain; only the ids this reader asked
+// for itself (Client.pdMade) or that a change token names are ever deleted,
+// the others are left to their own retention. A Metro Availability or
+// synchronously replicated domain, or one that is not active, is not used
+// (pdUnusable).
 //
 // Anything that fails at Open makes the pass read a plain snapshot (one log
 // line, a machine note) after removing what it made for it; the domain and
@@ -75,7 +77,19 @@ import (
 // (minutes to a day, a weekend at most); hcimig removes the snapshots it no
 // longer needs long before. A copy more than a week after the last one
 // finds the snapshot expired and compares the whole disk once.
-const pdRetention = 7 * 24 * time.Hour
+//
+// The odd 20 minutes and 34 seconds are hcimig's mark. A domain's snapshots
+// have no name, and a backup product keeps its own of a VM in the domain that
+// the VM is in, so in hcimig's too: the time between a snapshot's creation and
+// its end tells whose it is, also to a process that did not ask for it.
+const (
+	pdDays      = 7
+	pdRetention = pdDays*24*time.Hour + 20*time.Minute + 34*time.Second
+)
+
+// HeldText is in the error of RemoveKept when a domain stays for now because of
+// somebody else's snapshots (or those of a hcimig that did not mark its own yet).
+const HeldText = "holds snapshots that hcimig does not know as its own"
 
 // tokenPrefixPD starts the change tokens of the protection-domain route.
 const tokenPrefixPD = "nutanix-crt3"
@@ -110,7 +124,7 @@ func ExistingPDWords(name string, vms int) string {
 	if vms == 1 {
 		all = "its only VM"
 	}
-	return fmt.Sprintf("the VM's existing protection domain %s: hcimig adds snapshots there (they cover %s, stay local, are deleted by hcimig or expire after %d days)", name, all, int(pdRetention/(24*time.Hour)))
+	return fmt.Sprintf("the VM's existing protection domain %s: hcimig adds snapshots there (they cover %s, stay local, are deleted by hcimig or expire after %d days)", name, all, pdDays)
 }
 
 // OwnPDWords says what reading through hcimig's own domain does.
@@ -120,6 +134,9 @@ func OwnPDWords(name string) string {
 
 // pdWords: the domain this session reads through, in words.
 func (s *Session) pdWords() string {
+	if s.vmAlone {
+		return fmt.Sprintf("this VM alone (hcimig keeps at most two and removes them when the migration ends; each expires after %d days)", pdDays)
+	}
 	if s.pdForeign {
 		return ExistingPDWords(s.pd, s.pdVMs)
 	}
@@ -339,6 +356,12 @@ type drSnapDTO struct {
 	} `json:"vms"`
 }
 
+// marked: hcimig asked for it (pdRetention).
+func (d *drSnapDTO) marked() bool {
+	off := time.Duration(d.Expiry-d.Created)*time.Microsecond - pdRetention
+	return d.Created > 0 && off > -10*time.Minute && off < 10*time.Minute
+}
+
 func (d *drSnapDTO) hasSched(id string) bool {
 	for _, s := range d.Sched {
 		if string(s) == id {
@@ -424,27 +447,44 @@ func (c *Client) deleteDRSnap(ctx context.Context, pd, id string) error {
 	return nil
 }
 
-// dropPD removes a domain of hcimig: its snapshots, the VM from it, the
-// domain itself, and checks it is gone. p must be a domain isPDName names
-// for vm that holds no VM but vm.
+// dropPD removes a domain of hcimig: the VM from it (a policy can protect it
+// from then on), hcimig's snapshots, the domain itself, and checks it is gone.
+// p must be a domain isPDName names for vm that holds no VM but vm. With
+// somebody else's snapshots in it the domain stays, and so do they.
 func (c *Client) dropPD(ctx context.Context, p pdDTO, vm string, logf func(string, ...interface{})) error {
 	if !isPDName(p.Name, vm) || len(p.others(vm)) > 0 {
 		return fmt.Errorf("protection domain %q is not one hcimig made for this VM alone; left alone", p.Name)
-	}
-	snaps, err := c.listDRSnaps(ctx, p.Name)
-	if err != nil && !pdGone(err) {
-		return fmt.Errorf("listing the snapshots of protection domain %q: %w", p.Name, err)
-	}
-	for _, sn := range snaps {
-		if err := c.deleteDRSnap(ctx, p.Name, string(sn.ID)); err != nil {
-			return fmt.Errorf("deleting snapshot %s of protection domain %q: %w", sn.ID, p.Name, err)
-		}
 	}
 	for _, v := range p.VMs {
 		// The body is a list of VM names (seen on AOS 7.3).
 		if _, err := c.call(ctx, "POST", v2Base, "/protection_domains/"+url0(p.Name)+"/unprotect_vms", nil, []string{v.Name}, nil); err != nil && !pdGone(err) {
 			return fmt.Errorf("taking VM %q out of protection domain %q: %w", v.Name, p.Name, err)
 		}
+	}
+	snaps, err := c.listDRSnaps(ctx, p.Name)
+	if err != nil && !pdGone(err) {
+		return fmt.Errorf("listing the snapshots of protection domain %q: %w", p.Name, err)
+	}
+	others, until := 0, int64(0)
+	for i := range snaps {
+		sn := &snaps[i]
+		if !sn.marked() && !c.isPDMade(vm, nameOwner(p.Name, NamePrefix(vm)), string(sn.ID)) {
+			others++
+			if int64(sn.Expiry) > until {
+				until = int64(sn.Expiry)
+			}
+			continue
+		}
+		if err := c.deleteDRSnap(ctx, p.Name, string(sn.ID)); err != nil {
+			return fmt.Errorf("deleting snapshot %s of protection domain %q: %w", sn.ID, p.Name, err)
+		}
+	}
+	if others > 0 {
+		end := ""
+		if until > 0 {
+			end = ", the last one until " + time.UnixMicro(until).UTC().Format("2006-01-02 15:04 UTC")
+		}
+		return fmt.Errorf("protection domain %q %s (%d%s; a backup product keeps its own in the domain a VM is in): the VM is out of it, and it is removed when they are gone", p.Name, HeldText, others, end)
 	}
 	// Seen: the DELETE answered 500 "Entity does not exist" (error 1202)
 	// although the domain went, then 422 (1103) on a retry. It is sent once
@@ -481,7 +521,7 @@ func (c *Client) dropPD(ctx context.Context, p pdDTO, vm string, logf func(strin
 	if derr != nil {
 		logf("nutanix: deleting protection domain %q answered %v; it is gone", p.Name, derr)
 	}
-	logf("nutanix: removed protection domain %q and its %d snapshot(s)", p.Name, len(snaps))
+	logf("nutanix: removed protection domain %q and hcimig's %d snapshot(s) in it", p.Name, len(snaps))
 	return nil
 }
 
@@ -542,7 +582,7 @@ func (s *Session) openPD(ctx context.Context, o Options, v *vmInfo, infos []inve
 	if o.NoISCSI {
 		return nil, nil, &pdErr{"it reads over iSCSI only, and iSCSI is turned off for this reader"}
 	}
-	if c.about.DataServices == "" {
+	if len(c.about.iscsiAddresses()) == 0 {
 		return nil, nil, &pdErr{"it reads over iSCSI only, and the cluster has no iSCSI Data Services IP set (Prism: Settings > Cluster Details)"}
 	}
 	if v.pdErr != nil {
@@ -552,10 +592,20 @@ func (s *Session) openPD(ctx context.Context, o Options, v *vmInfo, infos []inve
 		if o.ProtectionDomain != PDExisting {
 			return nil, nil, &pdErr{fmt.Sprintf("the VM is already in protection domain %q, and with the setting \"auto\" hcimig adds no snapshots to a domain it did not make; choose \"existing\" to track changes with hcimig's own local snapshots in that domain", f.Name)}
 		}
-		if why := pdUnusable(f); why != "" {
+		s.pd, s.pdForeign, s.pdVMs = f.Name, true, len(f.VMs)
+		why := pdUnusable(f)
+		if why != "" || len(f.VMs) > 1 {
+			// A snapshot of the domain covers all its VMs, at every copy of
+			// each of them.
+			disks, kept, err := s.openVMSnap(ctx, o, v, infos, keepN, logf)
+			if err == nil || ctx.Err() != nil {
+				return disks, kept, err
+			}
+			logf("nutanix: no snapshot of VM %q alone: %v", s.vmName, err)
+		}
+		if why != "" {
 			return nil, nil, &pdErr{fmt.Sprintf("the VM is in protection domain %q, which hcimig does not use: %s", f.Name, why)}
 		}
-		s.pd, s.pdForeign, s.pdVMs = f.Name, true, len(f.VMs)
 		logf("nutanix: VM %q is in protection domain %q (%d VM(s)); hcimig adds its own local snapshots there and changes nothing else of it", s.vmName, f.Name, len(f.VMs))
 		return s.openPDSnap(ctx, o, v, infos, keepN, logf)
 	}
@@ -587,7 +637,17 @@ func (s *Session) openPD(ctx context.Context, o Options, v *vmInfo, infos []inve
 	if !mine.holds(s.vm) {
 		var got pdDTO
 		if _, err := c.call(ctx, "POST", v2Base, "/protection_domains/"+url0(name)+"/protect_vms", nil, map[string][]string{"uuids": {s.vm}}, &got); err != nil {
-			return nil, nil, &pdErr{fmt.Sprintf("adding the VM to protection domain %q: %v", name, err)}
+			perr := &pdErr{fmt.Sprintf("adding the VM to protection domain %q: %v", name, err)}
+			if ctx.Err() != nil {
+				return nil, nil, perr
+			}
+			// A policy of Prism Central protects it already, as a rule.
+			s.pd = name
+			disks, kept, err := s.openVMSnap(ctx, o, v, infos, keepN, logf)
+			if err != nil {
+				return nil, nil, &pdErr{perr.msg + "; " + err.Error()}
+			}
+			return disks, kept, nil
 		}
 		if !got.holds(s.vm) {
 			return nil, nil, &pdErr{fmt.Sprintf("protection domain %q does not list the VM after it was added", name)}
@@ -607,7 +667,8 @@ func (s *Session) openPDSnap(ctx context.Context, o Options, v *vmInfo, infos []
 	c := s.c
 	name := s.pd
 	// The domain's snapshots: those a later pass may compare with stay,
-	// the rest go. In a domain hcimig did not make only its own count.
+	// the rest go. Only hcimig's own count, in its own domain too; in one it
+	// did not make a marked one may be another VM's reader's.
 	snaps, err := c.listDRSnaps(ctx, name)
 	if err != nil {
 		return nil, nil, &pdErr{fmt.Sprintf("listing the snapshots of protection domain %q: %v", name, err)}
@@ -615,7 +676,7 @@ func (s *Session) openPDSnap(ctx context.Context, o Options, v *vmInfo, infos []
 	var cand []*object
 	for i := range snaps {
 		sn := &snaps[i]
-		if s.pdForeign && !c.isPDMade(s.vm, s.owner, string(sn.ID)) {
+		if !c.isPDMade(s.vm, s.owner, string(sn.ID)) && (s.pdForeign || !sn.marked()) {
 			continue
 		}
 		ob := s.pdObject(sn)
@@ -662,6 +723,7 @@ func (s *Session) openPDSnap(ctx context.Context, o Options, v *vmInfo, infos []
 	s.objMu.Lock()
 	s.snap = object{kind: pdKind, name: s.snap.name, pd: name, sent: true}
 	s.objMu.Unlock()
+	watch := s.watchPD(ctx, name)
 	// Not repeated on a lost answer: a second request would be a second
 	// snapshot.
 	if _, err := c.callOnce(ctx, "POST", v2Base, "/protection_domains/"+url0(name)+"/oob_schedules", nil, mustJSON(body), &sched); err != nil {
@@ -673,13 +735,16 @@ func (s *Session) openPDSnap(ctx context.Context, o Options, v *vmInfo, infos []
 	s.objMu.Lock()
 	s.snap.sched = string(sched.ID)
 	s.objMu.Unlock()
-	sn, err := s.waitPDSnap(ctx, name, string(sched.ID))
+	sn, err := s.waitPDSnap(ctx, name, string(sched.ID), watch)
 	s.objMu.Lock()
 	id := s.snap.uuid
 	s.objMu.Unlock()
 	// Ours, wherever it is: a later pass may delete it.
 	c.pdMadeAdd(s.vm, s.owner, id)
 	if err != nil {
+		if v.cfg.CBRNot != "" {
+			err = fmt.Errorf("%w; of the VM it says: %s", err, v.cfg.CBRNot)
+		}
 		return nil, nil, &pdErr{err.Error()}
 	}
 	files := sn.files(s.vm)
@@ -710,7 +775,7 @@ func (s *Session) openPDSnap(ctx context.Context, o Options, v *vmInfo, infos []
 		logf("nutanix: snapshot %s of protection domain %q taken for %q", sn.ID, name, s.vmName)
 	}
 
-	disks, err = s.openVGTries(ctx, o, v, &snapshotDTO{}, snapDisks, infos)
+	disks, err = s.openVGs(ctx, o, v, &snapshotDTO{}, snapDisks, infos)
 	if err != nil {
 		s.objMu.Lock()
 		s.pdRoute = false
@@ -776,14 +841,18 @@ func (c *Client) isPDMade(vm, owner, id string) bool {
 	return false
 }
 
-// keptPD: the kept snapshot id names; in a domain hcimig did not make, a
-// snapshot a change token names that this process has not seen yet (its
-// reader was restarted) is looked up in the domain and kept from now on:
-// the token says hcimig made it.
+// keptPD: the kept snapshot id names. One that a change token names and this
+// process does not know as hcimig's (its reader was restarted in a domain hcimig
+// did not make, or an older build took it, without the mark) is looked up in the
+// domain and kept from now on: the token says hcimig made it.
 func (s *Session) keptPD(id string) *object {
 	s.adoptMu.Lock()
 	defer s.adoptMu.Unlock()
-	if k := s.keptByUUID(id); k != nil || !s.pdForeign || !allDigits(id) {
+	k := s.keptByUUID(id)
+	if k == nil && !allDigits(id) {
+		return s.adoptVMSnap(id)
+	}
+	if k != nil {
 		return k
 	}
 	l, err := s.c.listDRSnaps(s.sessionCtx(), s.pd)
@@ -815,45 +884,6 @@ func (s *Session) sessionCtx() context.Context {
 	return context.Background()
 }
 
-// waitPDSnap waits until the snapshot asked for with schedule id sched is
-// listed and AVAILABLE, bounded by the session's task timeout.
-func (s *Session) waitPDSnap(ctx context.Context, pd, sched string) (*drSnapDTO, error) {
-	c := s.c
-	start := time.Now()
-	deadline := start.Add(s.timeout)
-	delay := c.pollMin
-	last := ""
-	for {
-		l, err := c.listDRSnaps(ctx, pd)
-		if err != nil {
-			last = err.Error()
-		} else {
-			last = "not listed yet"
-			for i := range l {
-				if !l[i].hasSched(sched) {
-					continue
-				}
-				s.objMu.Lock()
-				s.snap.uuid = string(l[i].ID) // known: Close removes it
-				s.objMu.Unlock()
-				if strings.EqualFold(l[i].State, "AVAILABLE") {
-					return &l[i], nil
-				}
-				last = "state " + l[i].State
-			}
-		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("the snapshot of protection domain %q (schedule %s) was not available after %s (%s)", pd, sched, time.Since(start).Round(time.Second), last)
-		}
-		if !sleepCtx(ctx, delay) {
-			return nil, ctx.Err()
-		}
-		if delay *= 2; delay > c.pollMax {
-			delay = c.pollMax
-		}
-	}
-}
-
 // dropPDSnap removes this pass's snapshot of the domain when it was asked
 // for (used when the route is given up during Open).
 func (s *Session) dropPDSnap(logf func(string, ...interface{})) {
@@ -865,13 +895,24 @@ func (s *Session) dropPDSnap(logf func(string, ...interface{})) {
 		return
 	}
 	if err := s.c.removeObject(o, s.timeout, logf); err != nil {
-		logf("nutanix: %v (it expires by itself after %s)", err, pdRetention)
+		logf("nutanix: %v (it expires by itself after %d days)", err, pdDays)
 	}
 }
 
+// of: what a snapshot of this route covers, in words.
+func (o *object) of() string {
+	if o.pd == "" {
+		return "of this VM alone"
+	}
+	return fmt.Sprintf("of protection domain %q", o.pd)
+}
+
 // removePDSnap deletes a snapshot of a domain (removeObject): by its id,
-// else found by its schedule id.
+// else found by its schedule id; or one of the VM alone (vmsnap.go).
 func (c *Client) removePDSnap(ctx context.Context, o *object) error {
+	if o.pd == "" {
+		return c.deleteVMSnap(ctx, o.uuid)
+	}
 	ids := []string{o.uuid}
 	if o.uuid == "" && o.sched != "" {
 		l, err := c.listDRSnaps(ctx, o.pd)
@@ -906,16 +947,16 @@ func mustJSON(v interface{}) []byte {
 
 // regionsSincePD asks what changed between the kept snapshot k and this
 // pass's snapshot for this disk.
-func (d *Disk) regionsSincePD(k *object) ([]transfer.Extent, error) {
+func (d *Disk) regionsSincePD(k *object) ([]transfer.Extent, crtSaid, error) {
 	ref := k.files[d.liveVMDisk]
 	if ref == "" {
-		return nil, fmt.Errorf("snapshot %s of the last pass lists no file for this disk (vmdisk %s)", k.uuid, d.liveVMDisk)
+		return nil, crtSaid{}, fmt.Errorf("snapshot %s of the last pass lists no file for this disk (vmdisk %s)", k.uuid, d.liveVMDisk)
 	}
 	if d.snapPath == "" {
-		return nil, errors.New("this pass's snapshot gives no file for this disk")
+		return nil, crtSaid{}, errors.New("this pass's snapshot gives no file for this disk")
 	}
 	if ref == d.snapPath {
-		return nil, fmt.Errorf("the snapshot of the last pass and this one give the same file %q", ref)
+		return nil, crtSaid{}, fmt.Errorf("the snapshot of the last pass and this one give the same file %q", ref)
 	}
 	return d.c.changedRegions(d.sessionCtx(), d.snapPath, ref, d.size)
 }
@@ -948,7 +989,7 @@ func (d *Disk) AllocatedForFull() ([]transfer.Extent, bool) {
 			return
 		}
 		t0 := time.Now()
-		ext, err := d.c.changedRegions(d.sessionCtx(), d.snapPath, "", d.size)
+		ext, how, err := d.c.changedRegions(d.sessionCtx(), d.snapPath, "", d.size)
 		if err != nil {
 			if !d.closed() {
 				d.c.logf("nutanix: disk %s: the regions that hold data are not known (%v); the whole disk is read", d.info.Name, err)
@@ -959,8 +1000,8 @@ func (d *Disk) AllocatedForFull() ([]transfer.Extent, bool) {
 		for _, e := range ext {
 			sum += e.Length
 		}
-		d.c.logf("nutanix: disk %s: %d of %d bytes in %d region(s) hold data in the snapshot, says Prism (asked in %s); the rest is not read",
-			d.info.Name, sum, d.size, len(ext), time.Since(t0).Round(time.Millisecond))
+		d.c.logf("nutanix: disk %s: %d of %d bytes in %d region(s) hold data in the snapshot, says Prism (%s, %s in all); the rest is not read",
+			d.info.Name, sum, d.size, len(ext), how, time.Since(t0).Round(time.Millisecond))
 		d.alloc, d.allocOK = ext, true
 	})
 	return d.alloc, d.allocOK

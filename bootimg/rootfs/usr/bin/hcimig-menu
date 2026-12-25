@@ -97,6 +97,10 @@ gather() {
   # machine was started from (label HCIMIG...), which a physical server and
   # a USB start show as a disk.
   DISKS=$(lsblk -dno NAME,SIZE,TYPE,RM,RO,LABEL 2>/dev/null | awk '$3=="disk" && $1!~/^(fd|zram|ram|loop)/ && $4!=1 && $5!=1 && $6!~/^HCIMIG/{printf "%s %s   ",$1,$2}')
+  # NVMe disks that the BIOS hides behind Intel RST (probe-guest: rst_hidden).
+  HIDDEN=$(cat "${HCIMIG_SYS:-/sys}"/bus/pci/drivers/ahci/*/remapped_nvme 2>/dev/null | awk '{ n += $1 } END { print n + 0 }')
+  # A PC under BitLocker started from this image (docs/hardware.md, section 1).
+  BDE=0; lsblk -rno FSTYPE 2>/dev/null | grep -qix bitlocker && BDE=1
   VM=0; is_vm && VM=1
 
   # What the service last said: its own log is the only honest source.
@@ -155,6 +159,9 @@ verdict_now() {
     # load-config did not use the settings of this start: nothing runs.
     V_TONE=bad; V_TAG="SETTINGS NOT USED"; V_TEXT="The settings of this start were refused: nothing runs by itself."
     V_MORE="$(head -1 /run/hcimig/config-error | cut -c1-300)"
+  elif [ "$mode" = source ] && [ -z "$DISKS" ] && [ "$HIDDEN" != 0 ]; then
+    V_TONE=bad; V_TAG="DISK NOT READABLE"; V_TEXT="The BIOS keeps the disk of this machine behind Intel RST (RAID mode)."
+    V_MORE="Linux has no driver for that. Start the machine's own system and copy it with the agent. Do not switch the BIOS to AHCI: its Windows would not start any more."
   elif [ "$NIC_COUNT" = 0 ]; then
     V_TONE=bad; V_TAG="NO NETWORK CARD"; V_TEXT="This machine has no network card that Linux can use."
     V_MORE="Add a network card (e1000 or virtio) to the VM, then press r to reboot."
@@ -209,7 +216,7 @@ verdict_now() {
           [ ${#V_TEXT} -gt 64 ] && { V_TEXT="Connected to the manager."; V_MORE="This collector is $NODE. Reading $READING VMs. $V_MORE"; }
         elif [ -n "$NODE" ]; then
           V_TEXT="Connected to the manager as $NODE."
-          V_MORE="Waiting for the manager to assign VMs. Add VMware VMs in the web console."
+          V_MORE="Nothing to do here: add the VMs to migrate in the web console."
           [ ${#V_TEXT} -gt 64 ] && { V_TEXT="Connected to the manager."; V_MORE="This collector is $NODE. $V_MORE"; }
         elif [ -n "$MGR" ]; then
           V_TONE=warn; V_TAG=CONNECTING; V_TEXT="Introducing this collector to the manager..."; V_MORE="This takes a few seconds."
@@ -245,7 +252,7 @@ draw() {
   w=$(cols)
   case "$mode" in
     receiver) role="NEW VM (destination)" ;; source) role="SOURCE (this machine is sent)" ;;
-    manager) role="MANAGER" ;; collector) role="COLLECTOR (reads VMware disks)" ;; *) role="RESCUE" ;;
+    manager) role="MANAGER" ;; collector) role="COLLECTOR (reads the source VMs)" ;; *) role="RESCUE" ;;
   esac
   left=" hcimig $(cat /etc/hcimig-version 2>/dev/null)  |  $role"
   right="${NODE:+$NODE   }$(date -u '+%H:%M') UTC "
@@ -299,13 +306,18 @@ EOF
     receiver)
       printf '  %s\n' "${B}THIS VM${N}"
       if [ "$ACT" = finished ] || [ "$ACT" = done ]; then printf '    %-9s %s\n' disks "${DISKS:-none found}  holds the migrated system"
-      else printf '    %-9s %s\n' disks "${DISKS:-none found}  ${RED}${B}will be OVERWRITTEN${N} by the copy"; fi ;;
+      else printf '    %-9s %s\n' disks "${DISKS:-none found}  ${RED}${B}will be OVERWRITTEN${N} by the copy"; fi
+      [ "$HIDDEN" = 0 ] || printf '    %-9s %s\n' '' "${YEL}and $HIDDEN NVMe behind Intel RST (RAID mode in the BIOS): not usable${N}" \
+        '' "${YEL}on a machine whose disks may be lost, switch the BIOS to AHCI${N}" ;;
     source)
       printf '  %s\n' "${B}THIS MACHINE${N}"
       # What was found on the disks: confirms that the right machine was started.
       local gs; gs=$(jq -r '[.hostname, .os] | map(select(. != null and . != "")) | join(", ")' /run/hcimig/guest.json 2>/dev/null)
       [ -n "$gs" ] && printf '    %-9s %s\n' system "$(printf '%s' "$gs" | cut -c1-$((w - 16)))"
-      printf '    %-9s %s\n' disks "${DISKS:-none found}  read only, nothing is changed" ;;
+      printf '    %-9s %s\n' disks "${DISKS:-none found}  read only, nothing is changed"
+      [ "$BDE" != 1 ] || printf '    %-9s %s\n' '' "${YEL}under BitLocker: before Windows starts here, set Secure Boot${N}" \
+        '' "${YEL}and the start order back, or it asks for its recovery key${N}"
+      [ "$HIDDEN" = 0 ] || printf '    %-9s %s\n' '' "${YEL}and $HIDDEN NVMe behind Intel RST (RAID mode in the BIOS): not readable${N}" ;;
     manager)
       printf '  %s\n' "${B}THIS MANAGER${N}"
       printf '    %-9s %s\n' service "$SVC"
@@ -314,7 +326,7 @@ EOF
     collector)
       printf '  %s\n' "${B}THIS COLLECTOR${N}"
       printf '    %-9s %s\n' service "$SVC"
-      printf '    %-9s %s\n' reading "${READING:-0} VM(s), over HTTPS from vCenter or ESXi"
+      printf '    %-9s %s\n' reading "${READING:-0} VM(s) of the source platform"
       printf '    %-9s %s\n' disks "none used: runs from memory, writes nothing" ;;
   esac
   [ -n "$LAST" ] && [ "$mode" != shell ] && printf '    %-9s %s\n' log "${D}$(printf '%s' "$LAST" | cut -c1-$((w - 16)))${N}"
@@ -527,8 +539,8 @@ set_manager() {
   read -rp "  Enrollment secret or join code (empty to keep the current one): " e
   e=$(printf '%s' "$e" | tr -d '[:space:]')
   cfgset manager "$u"; [ -n "$e" ] && cfgset enroll "$e"
-  [ "$mode" = receiver ] && systemctl restart hcimig-receiver && echo "  ${GRN}Saved. The receiver was restarted.${N}"
-  [ "$mode" = collector ] && systemctl restart hcimig-collector && echo "  ${GRN}Saved. The collector was restarted.${N}"
+  [ "$mode" = receiver ] && systemctl restart hcimig-receiver && echo "  ${GRN}Saved. This VM now reports to the manager.${N}"
+  [ "$mode" = collector ] && systemctl restart hcimig-collector && echo "  ${GRN}Saved. This collector now reports to the manager.${N}"
   [ "$mode" = source ] && systemctl restart hcimig-source && echo "  ${GRN}Saved. This machine now reports to the manager.${N}"
   pause
 }
@@ -571,7 +583,7 @@ send_now() {
   echo "  These disks will be READ and sent. Nothing is written on this machine."
   hcimig agent --list 2>/dev/null | jq -r '.disks[] | "    disk \(.index): \(.name) \(.size/1073741824|floor) GiB \(if .boot then "(boot)" else "" end)"'
   echo
-  read -rp "  Receiver address (ip:7443), or empty to go through the manager: " t
+  read -rp "  Address of the new VM (ip:7443), or empty to go through the manager: " t
   if [ -z "$t" ]; then
     # Through the manager: the service reports in by itself; the copy is
     # started in the web console.
@@ -582,12 +594,18 @@ send_now() {
       echo "  Start the copy in the web console; nothing more to do here."
     fi
   else
-    read -rp "  Token shown on the receiver's console: " k
+    read -rp "  Token from the new VM's console (press 6 there): " k
     read -rp "  Is this the final copy (prepare the system to start on HCI)? [Y/n]: " f
     case "$f" in n|N) f="" ;; *) f="--final" ;; esac
     # Send under the name and system found on the disks, not this image's.
     local g=/run/hcimig/guest.json
     [ -s "$g" ] || timeout 90 /usr/lib/hcimig/probe-guest > "$g" 2>/dev/null
+    # What the image cannot do for these disks; the manager is not here to say it.
+    local n; n=$(jq -r '.notes[]?' "$g" 2>/dev/null | fold -s -w 76 | sed 's/^/  /')
+    if [ -n "$n" ]; then
+      echo; printf '%s\n' "$n"; read -rp "  Copy anyway? [y/N]: " n
+      case "$n" in y|Y) ;; *) pause; return ;; esac
+    fi
     HCIMIG_GUEST_HOSTNAME=$(jq -r '.hostname // empty' "$g" 2>/dev/null) \
     HCIMIG_GUEST_OS=$(jq -r '.os // empty' "$g" 2>/dev/null) \
     HCIMIG_GUEST_PLATFORM=$(jq -r '.platform // empty' "$g" 2>/dev/null) HCIMIG_BOOT_IMAGE=1 \

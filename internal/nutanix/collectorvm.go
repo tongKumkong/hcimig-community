@@ -466,7 +466,7 @@ type CollectorVMSpec struct {
 	Name     string // hcimig-collector-xxxx
 	Image    string // name of the image it boots from (UploadCollectorImage)
 	Network  string // name or uuid
-	CPUs     int    // 0: 2
+	CPUs     int    // 0: 4
 	MemoryMB int    // 0: 4096
 }
 
@@ -477,7 +477,7 @@ func (c *Client) CreateCollectorVM(ctx context.Context, s CollectorVMSpec) (stri
 		return "", fmt.Errorf("nutanix: a collector VM is named %s…, not %q", CollectorPrefix, s.Name)
 	}
 	if s.CPUs <= 0 {
-		s.CPUs = 2
+		s.CPUs = 4
 	}
 	if s.MemoryMB <= 0 {
 		s.MemoryMB = 4096
@@ -574,17 +574,19 @@ func (c *Client) createVM(ctx context.Context, body map[string]interface{}, what
 
 // PowerOn starts a VM (an error if it does not run afterwards).
 func (c *Client) PowerOn(ctx context.Context, uuid string) error {
-	if err := c.setPower(ctx, uuid, "ON", "starting VM "+uuid); err != nil {
+	// What the VM shows counts: an order without an answer may have been carried
+	// out, and its repeat is refused then.
+	order := c.setPower(ctx, uuid, "ON", "starting VM "+uuid)
+	switch st, err := c.powerState(ctx, uuid); {
+	case err == nil && st == "on":
+		return nil
+	case order != nil:
+		return order
+	case err != nil:
 		return err
-	}
-	st, err := c.powerState(ctx, uuid)
-	if err != nil {
-		return err
-	}
-	if st != "on" {
+	default:
 		return fmt.Errorf("nutanix: VM %s is %q after it was started", uuid, st)
 	}
-	return nil
 }
 
 // RemoveCollectorVM powers a collector VM off and deletes it. A VM that is

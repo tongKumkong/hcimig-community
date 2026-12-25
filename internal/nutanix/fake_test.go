@@ -33,7 +33,12 @@ type fDisk struct {
 	vg     string
 }
 
-type fNIC struct{ mac, net string }
+type fNIC struct {
+	mac, net string
+	off      bool   // not connected
+	mode     string // vlan_mode ("": Access)
+	stuck    string // a change of it fails with this
+}
 
 type fVM struct {
 	uuid, name, power, guest string
@@ -132,6 +137,7 @@ type fake struct {
 	// /volume_groups with this error; onVGOpen is called (lock held) when
 	// a volume group is opened for an initiator, to start a fake target.
 	dsip       string
+	segIP      interface{} // the same in a network of its own for iSCSI (nil: none)
 	vgroups    map[string]*fVG
 	vgFail     string
 	onVGOpen   func(vg *fVG)
@@ -145,11 +151,29 @@ type fake struct {
 	// Changed regions (POST v3/data/changed_regions): crtBlock is the
 	// granularity of the comparison (default 64 KiB), crtPage the most
 	// bytes one answer covers (0 = all), crtEdit changes an answer before
-	// it is sent, crtCalls counts the calls.
+	// it is sent, crtCalls counts the calls. crtFault: a question about
+	// more regions than this is answered with every other one missing (0:
+	// never). crtHook sees each question before it is answered: 0 answers
+	// it, crtSilent never does, anything else is the HTTP status it gets.
+	// crtByStart: a region is named whole by the question it begins in, and
+	// by no other.
 	crtBlock int
 	crtPage  int64
 	crtEdit  func(ans map[string]interface{})
 	crtCalls int
+	crtFault int
+	crtHook  func(start, end int64) int
+
+	crtByStart bool
+
+	upgrading bool // an AOS upgrade runs
+	// refuses: the calls answered with 401 although the password is right
+	// (called with the lock held). session: the session cookie Prism gives
+	// and takes ("": none); a call with another one is refused. signIns
+	// counts the calls without one.
+	refuses func(path string) bool
+	session string
+	signIns int
 
 	// Collector VMs (collectorvm.go): containers listed by GET
 	// /storage_containers; noV08: the v0.8 API answers 404 (the v3 upload
@@ -240,6 +264,23 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.mu.Lock()
+	if f.refuses != nil && f.refuses(r.URL.Path) {
+		f.mu.Unlock()
+		v2err(w, 401, "Authentication required.")
+		return
+	}
+	if f.session != "" {
+		ck, err := r.Cookie("JSESSIONID")
+		if err == nil && ck.Value != f.session {
+			f.mu.Unlock()
+			v2err(w, 401, "Authentication tokens in API request are invalid")
+			return
+		}
+		if err != nil {
+			f.signIns++
+		}
+		http.SetCookie(w, &http.Cookie{Name: "JSESSIONID", Value: f.session, Path: "/", Secure: true, HttpOnly: true})
+	}
 	if in := f.injects[r.Method+" "+r.URL.Path]; in != nil && in.left > 0 {
 		in.left--
 		f.mu.Unlock()
@@ -335,12 +376,20 @@ func (f *fake) vmJSON(vm *fVM, disks, nics bool, vmdisks map[*fDisk]string) map[
 	if nics {
 		var l []map[string]interface{}
 		for i, n := range vm.nics {
-			l = append(l, map[string]interface{}{"mac_address": n.mac, "network_uuid": n.net, "nic_uuid": fmt.Sprintf("nic-%d", i),
-				"model": "", "is_connected": true, "vlan_mode": "Access"})
+			l = append(l, n.json(i))
 		}
 		m["vm_nics"] = l
 	}
 	return m
+}
+
+func (n fNIC) json(i int) map[string]interface{} {
+	mode := n.mode
+	if mode == "" {
+		mode = "Access"
+	}
+	return map[string]interface{}{"mac_address": n.mac, "network_uuid": n.net, "nic_uuid": fmt.Sprintf("nic-%d", i),
+		"model": "", "is_connected": !n.off, "vlan_mode": mode}
 }
 
 func meta(n int) map[string]interface{} {
@@ -361,7 +410,7 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 		writeJSON(w, 200, map[string]interface{}{"name": "fake-cluster", "uuid": "cl-uuid", "cluster_uuid": "cl-uuid", "version": "6.5.2",
 			"full_version": "el7.3-release-fraser-6.5.2-stable", "hypervisor_types": f.hypervisors, "cluster_functions": fn,
 			"is_registered_to_pc": true, "cluster_external_ipaddress": "192.0.2.10", "num_nodes": 3,
-			"cluster_external_data_services_ipaddress": f.dsip,
+			"cluster_external_data_services_ipaddress": f.dsip, "is_upgrade_in_progress": f.upgrading, "segmented_iscsi_data_services_ipaddress": f.segIP,
 			"id": f.clusterID(), "cluster_incarnation_id": fakeIncarnation})
 	case r.Method == "GET" && p == "/vms":
 		off, _ := strconv.Atoi(q.Get("offset"))
@@ -433,6 +482,42 @@ func (f *fake) v2(w http.ResponseWriter, r *http.Request, p string) {
 		writeJSON(w, 200, map[string]interface{}{"metadata": meta(len(ents)), "entities": ents})
 	case seg[0] == "protection_domains":
 		f.pdCall(w, r, seg)
+	case seg[0] == "vms" && len(seg) >= 3 && seg[2] == "nics" && f.vms[seg[1]] != nil:
+		vm := f.vms[seg[1]]
+		if r.Method == "GET" && len(seg) == 3 {
+			ents := []map[string]interface{}{}
+			for i, n := range vm.nics {
+				ents = append(ents, n.json(i))
+			}
+			writeJSON(w, 200, map[string]interface{}{"metadata": meta(len(ents)), "entities": ents})
+			return
+		}
+		var body struct {
+			ID   string                 `json:"nic_id"`
+			Spec map[string]interface{} `json:"nic_spec"`
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		for i := range vm.nics {
+			n := &vm.nics[i]
+			if r.Method != "PUT" || len(seg) != 4 || n.mac != seg[3] || body.ID != n.mac {
+				continue
+			}
+			if n.stuck != "" {
+				writeJSON(w, 200, map[string]string{"task_uuid": f.newTask("VmNicUpdate", n.stuck, false)})
+				return
+			}
+			on, ok := body.Spec["is_connected"].(bool)
+			want := n.json(i)
+			want["is_connected"] = on
+			if !ok || fmt.Sprint(want) != fmt.Sprint(body.Spec) {
+				v2err(w, 400, fmt.Sprintf("injected: the card is changed in more than its connection: %v", body.Spec))
+				return
+			}
+			n.off = !on
+			writeJSON(w, 200, map[string]string{"task_uuid": f.newTask("VmNicUpdate", "", false)})
+			return
+		}
+		v2err(w, 404, "no such card")
 	case r.Method == "POST" && len(seg) == 3 && seg[0] == "vms" && seg[2] == "set_power_state":
 		vm := f.vms[seg[1]]
 		if vm == nil {
@@ -836,6 +921,12 @@ func (f *fake) v3(w http.ResponseWriter, r *http.Request, p string) {
 		f.changedRegions(w, r)
 		return
 	}
+	if seg[0] == "vm_snapshots" {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.vmSnapCall(w, r, seg)
+		return
+	}
 	if r.Method == "PUT" && len(seg) == 3 && seg[0] == "images" && seg[2] == "file" {
 		f.upload(w, r, seg[1], "v3")
 		return
@@ -941,6 +1032,9 @@ func (f *fake) snapDiskData(path string) ([]byte, bool) {
 	return nil, false
 }
 
+// crtSilent: a changed-regions question that gets no answer.
+const crtSilent = -1
+
 // changedRegions answers POST v3/data/changed_regions in the shape of the
 // Nutanix documentation (Changed Regions Tracking): request
 // snapshot_file_path, reference_snapshot_file_path, start_offset,
@@ -957,6 +1051,24 @@ func (f *fake) changedRegions(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Snap == "" {
 		v3err(w, 400, "INVALID_REQUEST", "bad changed regions request")
 		return
+	}
+	f.mu.Lock()
+	hook := f.crtHook
+	f.mu.Unlock()
+	if hook != nil {
+		end := int64(1) << 62
+		if req.End != nil {
+			end = *req.End
+		}
+		switch st := hook(req.Start, end); st {
+		case 0:
+		case crtSilent:
+			<-r.Context().Done()
+			return
+		default:
+			v3err(w, st, "INTERNAL_ERROR", "Prism is not ready")
+			return
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -999,10 +1111,14 @@ func (f *fake) changedRegions(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 	regions := []map[string]interface{}{}
-	for off := req.Start; off < end; off += bs {
+	from, to := req.Start, end
+	if f.crtByStart {
+		from, to = 0, size
+	}
+	for off := from; off < to; off += bs {
 		n := bs
-		if off+n > end {
-			n = end - off
+		if off+n > to {
+			n = to - off
 		}
 		c := cur[off : off+n]
 		var o []byte
@@ -1030,6 +1146,22 @@ func (f *fake) changedRegions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		regions = append(regions, map[string]interface{}{"offset": off, "length": n, "region_type": typ})
+	}
+	if f.crtByStart {
+		all := regions
+		regions = []map[string]interface{}{}
+		for _, r := range all {
+			if off := r["offset"].(int64); off >= req.Start && off < end {
+				regions = append(regions, r)
+			}
+		}
+	}
+	if f.crtFault > 0 && len(regions) > f.crtFault {
+		var some []map[string]interface{}
+		for i := 0; i < len(regions); i += 2 {
+			some = append(some, regions[i])
+		}
+		regions = some
 	}
 	ans := map[string]interface{}{"region_list": regions, "file_size": size}
 	if end < size && (req.End == nil || end < *req.End) {

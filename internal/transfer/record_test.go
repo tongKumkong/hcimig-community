@@ -52,7 +52,7 @@ func TestRecordSampleAuditAndOff(t *testing.T) {
 	res, _ = passDisks(t, r, []SourceDisk{d}, o)
 	same(t, src, dstPath, size)
 	st := res.Disks[0]
-	if st.Sampled < unchangedCheck+190 || st.RecordMissed != 0 || res.ReportWrong || d.reads != st.Sampled+1 {
+	if st.Sampled < unchangedCheck+190 || st.RecordMissed != 0 || res.ReportWrong || d.reads != st.Sampled+2 { // the written place, and its block whole
 		t.Fatalf("sampled pass: %+v reads %d", st, d.reads)
 	}
 	first := map[int64]bool{}

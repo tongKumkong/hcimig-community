@@ -29,8 +29,10 @@ import (
 	"hcimig/internal/transfer"
 )
 
-// Test listeners only on 127.0.0.1:28000-28999.
-var e2ePort int32 = 28500 + int32(os.Getpid()%200)
+// Test listeners only on 127.0.0.1:28000-28999. The number plus 10000 is the test's
+// mark until it ends: many tests let their port go and open it again, and a test of
+// another process must not come in between.
+var e2ePort int32 = 28500 + int32(os.Getpid()%16*30) // processes side by side have neighbouring numbers
 
 func e2eListen(t *testing.T) net.Listener {
 	t.Helper()
@@ -40,9 +42,15 @@ func e2eListen(t *testing.T) net.Listener {
 			atomic.StoreInt32(&e2ePort, 28000)
 			continue
 		}
+		mark, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p+10000))
+		if err != nil {
+			continue
+		}
 		if ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p)); err == nil {
+			t.Cleanup(func() { mark.Close() })
 			return ln
 		}
+		mark.Close()
 	}
 	t.Fatal("no free port in 28000-28999")
 	return nil
@@ -223,7 +231,7 @@ func newRehearsal(t *testing.T) *rehearsal {
 	ln := e2eListen(t)
 	srv := &http.Server{Handler: m.Handler(), TLSConfig: proto.ServerTLS(cert)}
 	go srv.Serve(tls.NewListener(ln, srv.TLSConfig))
-	t.Cleanup(func() { srv.Close(); m.StopPublic() })
+	t.Cleanup(func() { srv.Close(); m.StopPublic(); m.Close() }) // Close: nothing is written into dir while it is removed
 	go m.Scheduler()
 	r.m, r.admin = m, "https://"+ln.Addr().String()
 	r.hc = &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{TLSClientConfig: proto.PinnedTLS(fp)}}

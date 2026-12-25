@@ -183,7 +183,31 @@ func (l *Logger) Stream() string {
 	if l == nil {
 		return ""
 	}
+	l.c.mu.Lock()
+	defer l.c.mu.Unlock()
 	return l.c.stream
+}
+
+// renew: the manager has numbers of this stream up to known. When that is more than
+// were ever given here, the machine's disks were set back (a snapshot, a restore) and
+// the numbers with them: what is written from now on would pass for lines the manager
+// has. Then the stream gets a new name, and what is not acknowledged is sent
+// again under it (the lab, 2026-12-25: 218 lines of a source, with the moment of its
+// final copy among them, were acknowledged and thrown away).
+func (l *Logger) renew(stream string, known uint64) bool {
+	c := l.c
+	c.mu.Lock()
+	if c.stream != stream || known <= c.seq {
+		c.mu.Unlock()
+		return false
+	}
+	c.stream = newStream()
+	stream = c.stream
+	c.mu.Unlock()
+	if c.o.Spool != nil {
+		c.o.Spool.rename(stream)
+	}
+	return true
 }
 
 // SetNode changes the node name stamped on new events (after enrollment).
@@ -499,7 +523,7 @@ func (l *Logger) Acked(seq uint64) {
 	}
 	c.mu.Unlock()
 	if c.o.Spool != nil {
-		c.o.Spool.saveAck(c.stream, seq)
+		c.o.Spool.saveAck(seq)
 	}
 }
 

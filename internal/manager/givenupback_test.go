@@ -43,12 +43,15 @@ func TestGivenUpSourceTakesTheReadersAnswer(t *testing.T) {
 		err         string
 		want        string
 	}{
-		{"running", "shutdown", nil, trace.PhOK, trace.F{"was_running": true}, "", "The source VM was running already when its reader was to start it again (started outside hcimig): nothing was started"},
-		{"started", "shutdown", nil, trace.PhOK, nil, "", "The source's reader started the source VM again at "},
-		{"failed", "shutdown", nil, trace.PhFail, nil, "no such VM", "THE SOURCE COULD NOT BE STARTED AGAIN: its reader could not do it (no such VM). Start it on its own platform by hand"},
+		{"running", "shutdown", func(j *Job) { j.SrcOffFirst, j.SrcOffFinal = true, "off" }, trace.PhOK, trace.F{"was_running": true}, "",
+			"The source VM was running already, not started by hcimig: nothing was started"},
+		// Nothing had said that it was off: nobody started it, as far as anyone knows.
+		{"never off", "shutdown", nil, trace.PhOK, trace.F{"was_running": true}, "", "The source VM runs: there was nothing to start"},
+		{"started", "shutdown", nil, trace.PhOK, nil, "", "The source VM was started again at "},
+		{"failed", "shutdown", nil, trace.PhFail, nil, "no such VM", stillOff + ": it could not be started again (no such VM). Start it on its own platform"},
 		{"connected", "disconnect", func(j *Job) {
 			j.SrcNetOffFirst, j.SrcOffFinal, j.SrcNetCards = true, "net-off", []NetCard{{ID: "4000", Name: "Network adapter 1"}}
-		}, trace.PhOK, trace.F{"already_connected": true}, "", "The source's network cards were connected already when its reader was to connect them again (connected outside hcimig): nothing was changed"},
+		}, trace.PhOK, trace.F{"already_connected": true}, "", "The source's network cards were connected already, not by hcimig: nothing was changed"},
 	}
 	for _, k := range cases {
 		c := newGiveUpCase(t)
@@ -56,12 +59,12 @@ func TestGivenUpSourceTakesTheReadersAnswer(t *testing.T) {
 		j, _, _ := c.held(k.name, k.after, k.set)
 		j = c.stop(k.name)
 		d, log := look(m, j)
-		if !strings.Contains(log, "asked to") || strings.Contains(log, "is started again by its reader") || !strings.Contains(d, goBackAsked) {
+		if !strings.Contains(log, "asked to") || strings.Contains(log, "is started again through its platform.") || !strings.Contains(d, goBackAsked) {
 			t.Fatalf("%s: before the answer: %q\n%s", k.name, d, log)
 		}
 		answer(m, j, k.ph, k.f, k.err)
 		d, log = look(m, j)
-		if !strings.Contains(d, k.want) || strings.Contains(d, "was told") || strings.Contains(d, goBackAsked) || !strings.Contains(log, "the cutover was given up: "+k.want) {
+		if !strings.Contains(d, k.want) || strings.Contains(d, "through its platform"+goBackAsked) || !strings.Contains(log, "the cutover was given up: "+k.want) {
 			t.Fatalf("%s: after the answer: %q\n%s", k.name, d, log)
 		}
 	}
@@ -78,12 +81,12 @@ func TestGivenUpSourceTakesTheReadersAnswer(t *testing.T) {
 	m.Jobs["a"] = j
 	m.cutoverBegins(j)
 	j.SrcOffFirst, j.SrcOffFinal = true, "off"
-	j.Detail = "the cutover was stopped before the guest adaptation: nothing was switched; " + srcUntouched(j, "the source keeps running") + "; blocks already copied are kept"
+	j.Detail = "the cutover was stopped before anything was switched: " + srcUntouched(j, "the source keeps running") + ". What was copied is kept"
 	m.srcBackOnTick()
 	m.mu.Unlock()
 	answer(m, j, trace.PhOK, trace.F{"was_running": true}, "")
 	d, log := look(m, j)
-	if !strings.Contains(d, "nothing was switched; the source VM was running already when its reader was to start it again (started outside hcimig): nothing was started") || strings.Contains(d, "see the record") ||
+	if !strings.Contains(d, "anything was switched: the source VM was running already, not started by hcimig: nothing was started") || strings.Contains(d, "the log says whether") ||
 		!strings.Contains(log, "the cutover did not happen: The source VM was running already") {
 		t.Fatalf("did not happen: %q\n%s", d, log)
 	}

@@ -26,7 +26,11 @@ func shortStrangerLimits(t *testing.T, body, life time.Duration) {
 func dialPublicFrom(t *testing.T, w *wanRig, src string) (*tls.Conn, error) {
 	t.Helper()
 	d := &net.Dialer{Timeout: 2 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(src)}}
-	return tls.DialWithDialer(d, "tcp", w.pub, proto.PinnedTLS(w.m.fp))
+	c, err := tls.DialWithDialer(d, "tcp", w.pub, proto.PinnedTLS(w.m.fp))
+	if err != nil && strings.Contains(err.Error(), "assign requested address") {
+		t.Skip("this computer has only one address of its own (macOS): " + err.Error())
+	}
+	return c, err
 }
 
 // closedWithin reports whether the server closed c within d (a read ends

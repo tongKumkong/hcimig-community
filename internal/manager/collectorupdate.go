@@ -523,6 +523,9 @@ func (m *Manager) runUpdate(c *Connection, col *Collector, u *CollectorUpdate) {
 		}
 		m.mu.Lock()
 		col.VMRef = ""
+		if cpus, mem := cl.size(); cpus > 0 && mem > 0 {
+			col.CPUs, col.MemoryMB = cpus, mem
+		}
 		m.save()
 		m.mu.Unlock()
 	} else {
@@ -588,8 +591,8 @@ func (m *Manager) runUpdate(c *Connection, col *Collector, u *CollectorUpdate) {
 		now := time.Now()
 		if now.After(deadline) && !u.Late {
 			u.Late = true
-			u.Detail = fmt.Sprintf("The new collector VM %s was started %s ago but has not reported in. Open its console in %s: "+
-				"the screen there shows its network status and lets you set an address (key 2) or the manager's address (key 3).", col.Name, m.collectorWait.Round(time.Second), con)
+			u.Detail = fmt.Sprintf("The new collector VM %s was started %s ago and has not reported in. Open its console in %s: "+
+				"it shows the network state, and you can set its IP address there (key 2) or the manager's address (key 3).", col.Name, roundMin(m.collectorWait), con)
 			m.save()
 			m.mu.Unlock()
 			sp.Event(trace.Warn, u.Detail, nil)
@@ -599,7 +602,7 @@ func (m *Manager) runUpdate(c *Connection, col *Collector, u *CollectorUpdate) {
 		if now.After(giveUp) {
 			u.State, u.Progress = "failed", 0
 			u.Detail = fmt.Sprintf("The new collector VM %s was started %s ago and has not reported in. Open its console in %s to see why; "+
-				"the old ISO %s is kept on the datastore.", col.Name, (4 * m.collectorWait).Round(time.Second), con, u.OldISO)
+				"the old ISO %s is kept on the datastore.", col.Name, roundMin(4*m.collectorWait), con, u.OldISO)
 			m.save()
 			m.mu.Unlock()
 			sp.End(errors.New("the new collector VM did not report in"))
@@ -979,7 +982,7 @@ func (m *Manager) hOptions(w http.ResponseWriter, r *http.Request) {
 			m.Options.NoChangeTracking = !*in.TrackChanges
 			m.save()
 			m.mu.Unlock()
-			m.tr.Event(trace.Info, "api", fmt.Sprintf("switching changed-block tracking on on VMware source VMs switched %s (applies to VMs added from now on)", map[bool]string{true: "on", false: "off"}[*in.TrackChanges]),
+			m.tr.Event(trace.Info, "api", map[bool]string{true: "hcimig switches changed-block tracking on for VMware and SCP source VMs added from now on", false: "hcimig no longer switches changed-block tracking on for source VMs added from now on"}[*in.TrackChanges],
 				trace.F{"track_changes": *in.TrackChanges})
 		}
 		if in.GuestTools != nil {

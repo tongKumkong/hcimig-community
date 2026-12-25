@@ -64,6 +64,9 @@ const (
 	FlagRaw     = 0
 	FlagDeflate = 1
 	FlagZero    = 2
+	// FlagOutside is added to one of them for a block that the source's
+	// record of writes did not name; only to a receiver that takes it.
+	FlagOutside = 0x80
 
 	dataHeaderSize = 2 + 1 + 1 + 8 + 4 + HashSize
 
@@ -193,6 +196,17 @@ func (c *Conn) WriteJSON(v interface{}) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	if err := c.writeFrame(FrameJSON, b); err != nil {
+		return err
+	}
+	return c.bw.Flush()
+}
+
+// WriteFrame sends a frame as it was read (ReadFrame), and flushes: for a relay
+// that looks at a message before it hands it on.
+func (c *Conn) WriteFrame(typ byte, p []byte) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	if err := c.writeFrame(typ, p); err != nil {
 		return err
 	}
 	return c.bw.Flush()
@@ -478,10 +492,15 @@ func ServerHandshakeWithin(c *Conn, fp string, lookup func(role, job string) (st
 	return h.Role, h.Job, nil
 }
 
+// CertFiles are the two files LoadOrCreateCert keeps in dir.
+func CertFiles(dir string) (crt, key string) {
+	return filepath.Join(dir, "manager.crt"), filepath.Join(dir, "manager.key")
+}
+
 // LoadOrCreateCert returns a certificate stored in dir, creating it on first
 // use, so the fingerprint that nodes pin stays the same across restarts.
 func LoadOrCreateCert(dir string) (tls.Certificate, string, error) {
-	cf, kf := filepath.Join(dir, "manager.crt"), filepath.Join(dir, "manager.key")
+	cf, kf := CertFiles(dir)
 	if c, err := tls.LoadX509KeyPair(cf, kf); err == nil {
 		sum := sha256.Sum256(c.Certificate[0])
 		return c, hex.EncodeToString(sum[:]), nil

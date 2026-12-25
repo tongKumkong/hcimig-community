@@ -9,8 +9,10 @@ package manager
 // first report. A new VM is never taken back by name and address: a
 // restarted one is admitted again by its image's key and its MACs while
 // the bound one is silent, and only from the very address the bound one
-// reported from (restartedReceiverJob); a second machine pauses the job
-// (claimProblem).
+// reported from, or when hcimig restarted it or a person says that it is it
+// (restartedReceiverJob, newvmback.go); a second machine pauses the job
+// (claimProblem). One a person started from the image of its migration is
+// taken back by that image's own code (ownimage.go).
 //
 //   - A node's kind and name are fixed at its first enrolment. Enrolling
 //     again (with its own id and secret, or found by name or addresses) as
@@ -43,6 +45,7 @@ import (
 	"time"
 
 	"hcimig/internal/dest"
+	"hcimig/internal/inventory"
 	"hcimig/internal/trace"
 )
 
@@ -110,6 +113,10 @@ func (m *Manager) mayReclaim(n *Node, r *RegisterReq, remote string, s *enrolSco
 		m.auditNode(remote, "node.reclaimed", n.ID, "", trace.F{"kind": n.Kind, "name": n.Name, "by": "new VM key and MACs"})
 		return nil
 	}
+	if s != nil && s.node == n {
+		m.auditNode(remote, "node.reclaimed", n.ID, "", trace.F{"kind": n.Kind, "name": n.Name, "by": "the boot image of its migration", "was": hostOf(n.Remote)})
+		return nil
+	}
 	if n.Kind == "receiver" {
 		why := fmt.Sprintf("new VM %q is not taken back by its name and address: if it was recreated, recreate the new VM of its migration", n.Name)
 		m.identityRefused(r, remote, n.ID, why)
@@ -117,10 +124,14 @@ func (m *Manager) mayReclaim(n *Node, r *RegisterReq, remote string, s *enrolSco
 	}
 	if (n.online() || n.JobID != "") && n.Remote != "" && !sameNet(n.Remote, remote) {
 		why := fmt.Sprintf("%s %q reported from %s; a claim to be it from %s is not accepted", n.Kind, n.Name, hostOf(n.Remote), hostOf(remote))
-		m.identityRefused(r, remote, n.ID, why)
 		if j := m.Jobs[n.JobID]; j != nil {
-			m.claimProblem(j, r, remote)
+			why += ", because it has a migration. If this is that machine, moved to another network: install hcimig on it while it is in the network it was in, or delete its migration first"
+			if from := hostOf(remote); n.elsewhere != from {
+				n.elsewhere = from // said once: it tries again by itself
+				j.logStep(trace.Warn, "enroll", trace.PhSkip, "the source is not taken back: "+why, trace.F{"node_id": n.ID, "remote": remote})
+			}
 		}
+		m.identityRefused(r, remote, n.ID, why)
 		return errEnrol{"identity", why}
 	}
 	m.auditNode(remote, "node.reclaimed", n.ID, "", trace.F{"kind": n.Kind, "name": n.Name})
@@ -160,7 +171,7 @@ func (m *Manager) codeReclaim(n *Node, r *RegisterReq, remote string) error {
 	}
 	m.auditNode(remote, "node.reclaimed", n.ID, "", trace.F{"kind": n.Kind, "name": n.Name, "by": "join code", "was": hostOf(n.Remote)})
 	m.tr.Event(trace.Warn, "enroll.reclaimed", fmt.Sprintf("%s %q enrolled again with its join code from %s (it had been silent since %s): it was restarted, or another machine with a copy of its join code took its place. If it was not restarted, remove it and deploy it again",
-		what, n.Name, hostOf(remote), n.LastSeen.Local().Format("2006-01-02 15:04:05")), trace.F{"node_id": n.ID, "kind": n.Kind, "remote": remote, "was": n.Remote})
+		what, n.Name, hostOf(remote), n.LastSeen.UTC().Format("2006-01-02 15:04:05 UTC")), trace.F{"node_id": n.ID, "kind": n.Kind, "remote": remote, "was": n.Remote})
 	return nil
 }
 
@@ -172,30 +183,48 @@ func (m *Manager) codeReclaim(n *Node, r *RegisterReq, remote string) error {
 // node; the job stayed bound to the old one and could neither copy nor be
 // made again. It is the same source when:
 //
-//   - both carry the same machine identity (inventory.Machine.MachineID:
-//     the hardware UUID and the system's own id), or
-//   - the known one is from an agent too old to report it, hcimig removed
-//     itself from it at a cutover, and the name and a network card's MAC
-//     address are the same (never the name alone).
+//   - both carry the same machine identity (inventory.Machine.MachineID): the
+//     hardware UUID and the system's own id. The id that Windows gave itself
+//     at setup is in every copy of its disks: alone it counts only together
+//     with a network card's MAC address; or
+//   - the known one is from an agent too old to report it, hcimig was removed
+//     from it while it had a migration, and the name and a network card's MAC
+//     address are the same (never the name alone); or
+//   - both were started from the boot image, which reports no machine identity,
+//     and a network card's MAC address and the disks are the same. The lab,
+//     2026-12-25: a source started from an image that was downloaded again (each
+//     download has a code of its own) became a second source, and its migration
+//     waited for the first.
 //
-// Only a source that is not reporting, in the same account, and never one
-// started from the boot image (findNode knows those by their cards).
-// mayReclaim then checks the network it reports from. m.mu held.
+// One that still counts as running (online) is found by its identity and a
+// network card: the caller waits for it, or asks it (registerWith), and takes
+// its place only when it is silent. The lab, 2026-12-25: hcimig was removed
+// and installed again within the 90 seconds, and the machine became a second
+// source while its migration waited for the first. A copy that runs beside it
+// has network cards of its own.
+//
+// Only a source of the account that made the command, or any for an
+// administrator's. An image file is the same source only as sameImage
+// says. mayReclaim then checks the network it reports from. m.mu held.
 func (m *Manager) sameMachineAgain(r *RegisterReq, s *enrolScope) *Node {
-	if r.Kind != "agent" || r.Machine == nil || r.Machine.BootImage || s == nil || s.how != "code" {
+	if r.Kind != "agent" || r.Machine == nil || s == nil || s.how != "code" {
 		return nil
 	}
 	var best *Node
 	for _, e := range m.Nodes {
-		if e.Kind != "agent" || e.Machine == nil || e.Machine.BootImage || e.online() || e.Account != s.account || e.MigratedFrom != "" {
+		if e.Kind != "agent" || e.Machine == nil || e.Machine.BootImage != r.Machine.BootImage || s.account != "" && e.Account != s.account || e.MigratedFrom != "" || r.asked[e.ID] {
 			continue
 		}
-		same := false
+		id, card, same := e.Machine.MachineID, sameMACs(e.Machine, r.Machine), false
 		switch {
-		case r.Machine.MachineID != "" && e.Machine.MachineID != "":
-			same = r.Machine.MachineID == e.Machine.MachineID
-		case e.Machine.MachineID == "":
-			same = e.Removal != nil && e.Removal.Job != "" && e.Name == r.Name && sameMACs(e.Machine, r.Machine)
+		case r.Machine.BootImage:
+			same = card && sameDisks(e.Machine, r.Machine)
+		case r.Machine.Platform == "image" || e.Machine.Platform == "image":
+			same = e.Name == r.Name && sameImage(e.Machine, r.Machine)
+		case id == "":
+			same = card && e.Removal != nil && e.Removal.Job != "" && e.Name == r.Name
+		case id == r.Machine.MachineID:
+			same = card || !e.online() && strings.HasPrefix(id, "dmi=")
 		}
 		if !same {
 			continue
@@ -205,22 +234,116 @@ func (m *Manager) sameMachineAgain(r *RegisterReq, s *enrolScope) *Node {
 			best = e
 		}
 	}
-	if best == nil {
-		return nil
-	}
-	how := "the same machine identity (hardware UUID and system id)"
-	if !strings.HasPrefix(best.Machine.MachineID, "dmi=") {
-		how = "the same machine identity (the id Windows gave itself at setup)"
-	}
-	if best.Machine.MachineID == "" {
-		how = "the same name and network card, and hcimig had removed itself from it at a cutover"
-	}
-	text := fmt.Sprintf("the hcimig agent installed again on %q is source %s (%s): it takes that source's place, with its migrations", r.Name, best.ID, how)
-	m.tr.Event(trace.Info, "enroll", text, trace.F{"node_id": best.ID, "node": r.Name})
-	if j := m.jobOfSource(best.ID); j != nil {
-		j.logStep(trace.Info, "enroll", trace.PhOK, text+". The next copy reads the source through it", trace.F{"node_id": best.ID})
-	}
 	return best
+}
+
+// errEarlier: the machine that enrols is the source node, which reported a
+// moment ago and may run still. It is told to ask again: that is no failed try
+// of its address.
+type errEarlier struct {
+	errEnrol
+	node  string
+	until time.Time // from then on that one counts as stopped
+	bye   bool      // it said that it was removed: gone, unless it answers
+}
+
+func (e errEarlier) Unwrap() error { return e.errEnrol }
+
+// earlierRuns: the refusal of a machine that is e, while e counts as running.
+func earlierRuns(e *Node) error {
+	return errEarlier{errEnrol{"agent-earlier", fmt.Sprintf("the hcimig that was on this machine before (%s) reported %d seconds ago and may still run. Nothing has to be done: this one asks again by itself when that one has been silent for 90 seconds, to go on as the same source",
+		e.Name, int(time.Since(e.LastSeen).Seconds()))}, e.ID, e.LastSeen.Add(91 * time.Second), !e.online()}
+}
+
+// saidBye: n reported a moment ago and then said that it was removed. A machine
+// with a copy of its disks (a clone, a test VM) says that with n's id and
+// secret, while n runs on: n is asked before its place is taken.
+func (n *Node) saidBye() bool {
+	return !n.offAt.IsZero() && !n.LastSeen.After(n.offAt) && time.Since(n.LastSeen) < 90*time.Second
+}
+
+// poke ends n's open poll: an agent that runs asks for work again at once.
+func (n *Node) poke() {
+	n.pokedAt = time.Now()
+	select {
+	case n.wake <- struct{}{}:
+	default:
+	}
+}
+
+// earlierAnswers: how long an agent has to answer. One that runs asks for work
+// again as soon as its open poll ends.
+var earlierAnswers = 5 * time.Second
+
+// answers: the agent of node id still runs: its open poll is ended, and it
+// asks for work again, or says something else. Called without the lock.
+func (m *Manager) answers(id string) (yes bool) {
+	at := time.Now()
+	m.locked(func() {
+		if n := m.Nodes[id]; n != nil {
+			n.poke()
+		}
+	})
+	// Looked at less and less often: a script may install many machines at once.
+	for wait := 10 * time.Millisecond; !yes && time.Since(at) < earlierAnswers && !m.closedNow(); wait *= 2 {
+		time.Sleep(wait)
+		m.locked(func() {
+			n := m.Nodes[id]
+			yes = n != nil && n.LastSeen.After(at) && n.online()
+		})
+	}
+	return yes
+}
+
+// machineAgain says that the agent installed again on r's machine goes on as
+// the source n, found by sameMachineAgain. m.mu held.
+func (m *Manager) machineAgain(n *Node, r *RegisterReq) {
+	what, how := "the hcimig agent installed again on", "the same machine identity (hardware UUID and system id)"
+	switch id := n.Machine.MachineID; {
+	case r.Machine.BootImage:
+		what, how = "the machine started from another boot image as", "the same network card and disks"
+	case n.Machine.Platform == "image":
+		how = "the same image file on the same computer, not written since"
+	case id == "":
+		how = "the same name and network card, and hcimig had been removed from it"
+	case !strings.HasPrefix(id, "dmi="):
+		how = "the same machine identity (the id Windows gave itself at setup) and network card"
+	}
+	text := fmt.Sprintf("%s %q is source %s (%s): it takes that source's place, with its migrations", what, r.Name, n.ID, how)
+	m.tr.Event(trace.Info, "enroll", text, trace.F{"node_id": n.ID, "node": r.Name})
+	if j := m.jobOfSource(n.ID); j != nil {
+		j.logStep(trace.Info, "enroll", trace.PhOK, text+". The next copy reads the source through it", trace.F{"node_id": n.ID})
+	}
+}
+
+// sameDisks: b has a disk of a, by what the disk says of itself. Where one of them
+// reports nothing of the kind (an older boot image): as many disks, of the same sizes.
+func sameDisks(a, b *inventory.Machine) bool {
+	told, sizes := false, map[int64]int{}
+	for _, x := range a.Disks {
+		sizes[x.Size]++
+		for _, y := range b.Disks {
+			if x.Place != "" && y.Place != "" {
+				if told = true; x.Place == y.Place {
+					return true
+				}
+			}
+		}
+	}
+	for _, y := range b.Disks {
+		if sizes[y.Size]--; sizes[y.Size] < 0 {
+			return false
+		}
+	}
+	return !told && len(a.Disks) == len(b.Disks) && len(a.Disks) > 0
+}
+
+// sameImage: a and b are the same image file, not written in between. Readers of older
+// releases say which computer they run on, and nothing of the file: the image of another
+// machine, sent from the same computer, was then written over the first one's new VM (the
+// lab, 2026-12-25). What such a reader sends is always a source of its own.
+func sameImage(a, b *inventory.Machine) bool {
+	return a.Platform == "image" && b.Platform == "image" && a.MachineID == b.MachineID && strings.HasPrefix(a.MachineID, inventory.ImageID)
 }
 
 // sourceAgain: an agent installed again, or a reader of a VM its host
@@ -272,7 +395,7 @@ func (m *Manager) jobOfSource(id string) *Job {
 // recorded at that cutover (Job.SrcMachineID) is the new node's. Never by
 // name. m.mu held.
 func (m *Manager) adoptWentBack(n *Node) {
-	if n.Kind != "agent" || n.Machine == nil || n.Machine.MachineID == "" || n.Machine.BootImage {
+	if n.Kind != "agent" || n.Machine == nil || n.Machine.MachineID == "" || n.Machine.BootImage || n.Machine.Platform == "image" && !strings.HasPrefix(n.Machine.MachineID, inventory.ImageID) {
 		return
 	}
 	for _, j := range m.Jobs {
@@ -319,42 +442,61 @@ func (m *Manager) nameTaken(r *RegisterReq, remote string, s *enrolScope) error 
 // claimProblem: someone claimed to be the new VM of job j. It is a problem
 // on the job until the job is cut over. m.mu held.
 func (m *Manager) claimProblem(j *Job, r *RegisterReq, remote string) {
-	now := time.Now().UTC()
-	first := j.Claimed == nil
-	j.Claimed = &ClaimNote{At: now, From: hostOf(remote), Name: r.Name, MACs: r.MACs}
-	if first {
+	was, silent := j.Claimed, m.newVMSilent(j)
+	j.Claimed = &ClaimNote{At: time.Now().UTC(), From: hostOf(remote), Name: r.Name, MACs: r.MACs, IPs: r.IPs, silent: silent}
+	if b := j.NewVMBack; b != nil && b.From != "" {
+		j.NewVMBack = nil // a person's word was for another address
+	}
+	if was == nil {
 		if j.State == "syncing" {
 			// The copy under way stops: until a person chooses, nothing is
 			// sent to either machine.
-			m.stopPass(j, false)
+			m.stopPass(j)
 		}
 		if j.QueuedAt != nil {
 			j.QueuedAt, j.QueuedBehind, j.QueueFor, j.QueuePos, j.QueueLen, j.queueKey = nil, "", "", 0, 0, ""
 		}
 	}
-	j.logStep(trace.Error, "bind.claimed", trace.PhFail, fmt.Sprintf("another machine claimed to be the new VM of %s (%q from %s): refused. %s",
-		j.Name, r.Name, hostOf(remote), claimedText), trace.F{"remote": remote, "macs": r.MACs, "text_th": claimedTextTH})
+	if was == nil || was.silent != silent || !sameHost(was.From, remote) {
+		// Said once: it tries again by itself, at least every two minutes.
+		who, th := "another machine", claimedTextTH
+		if silent {
+			who, th = "a machine", claimedSilentTextTH
+		}
+		j.logStep(trace.Error, "bind.claimed", trace.PhFail, fmt.Sprintf("%s claimed to be the new VM of %s (%q from %s): refused. %s",
+			who, j.Name, r.Name, hostOf(remote), m.claimText(j)), trace.F{"remote": remote, "macs": r.MACs, "text_th": th})
+	}
 	m.save()
 }
 
 // What a person reads on a job that two machines claim (EN, TH).
 const (
-	claimedText = "Two machines claim to be the new VM of this migration, so copying is paused. " +
-		"Choose: keep the new VM that reported first (if the other one is a mistake), or recreate the new VM (the copy starts again on a fresh VM)."
-	claimedTextTH = "มีสองเครื่องอ้างว่าเป็น VM ใหม่ของการย้ายนี้ จึงหยุดการคัดลอกไว้ก่อน " +
-		"เลือก: ใช้ VM ใหม่เครื่องที่รายงานตัวก่อน (ถ้าอีกเครื่องเป็นความผิดพลาด) หรือสร้าง VM ใหม่อีกครั้ง (การคัดลอกเริ่มใหม่บน VM ใหม่)"
+	claimedText = "Two machines say that they are the new VM of this migration: nothing is copied until you choose. " +
+		"Keep the first one, if you know the other (a clone, a test). If not, create the new VM again: then everything is copied again."
+	claimedTextTH = "มีสองเครื่องอ้างว่าเป็น VM ใหม่ของการย้ายนี้ จะไม่คัดลอกจนกว่าคุณจะเลือก " +
+		"เก็บเครื่องแรก ถ้ารู้ว่าอีกเครื่องคืออะไร (เช่น clone หรือเครื่องทดสอบ) ถ้าไม่รู้ ให้สร้าง VM ใหม่อีกครั้ง ซึ่งต้องคัดลอกทั้งหมดใหม่"
+	claimedSilentTextTH = "VM ใหม่ขาดการติดต่อ และมีเครื่องที่มีการ์ดเครือข่ายและ boot image เดียวกันติดต่อเข้ามาจาก IP อื่น น่าจะเป็น VM เดิมที่รีสตาร์ตแล้วได้ IP ใหม่ จะไม่คัดลอกจนกว่าคุณจะเลือก " +
+		"เปิด console ของ VM ใหม่ ถ้าเห็น IP นั้น ให้เลือก เป็น VM เดิม (ข้อมูลที่คัดลอกแล้วยังอยู่) ถ้าไม่ใช่ ให้เริ่มจาก boot image อีกครั้ง"
 )
 
-// resolveClaim: a person's choice for a job two machines claimed. Keep: the
-// bound new VM stays and copying goes on. Recreate: the new VM (only the
-// one the manager created for this job) is deleted on the destination and
+// resolveClaim: a person's choice for a job whose new VM another machine
+// claims to be. claim-take: it is the new VM, restarted (takeClaim).
+// claim-keep: the bound new VM stays and copying goes on; not when that one
+// is silent, because nothing would be kept. claim-recreate: the new VM (only
+// the one the manager created for this job) is deleted on the destination and
 // created again; it gets new network addresses, so the other machine no
 // longer fits. m.mu held; released during the platform calls.
-func (m *Manager) resolveClaim(j *Job, recreate bool) error {
+func (m *Manager) resolveClaim(j *Job, choice string) error {
 	if j.Claimed == nil {
-		return errors.New("no other machine claims this job's new VM")
+		return errors.New("no other machine claims to be this machine's new VM")
 	}
-	if !recreate {
+	switch choice {
+	case "claim-take":
+		return m.takeClaim(j)
+	case "claim-keep":
+		if m.newVMSilent(j) {
+			return errors.New("there is no running new VM to keep. " + m.claimText(j))
+		}
 		c := j.Claimed
 		j.Claimed = nil
 		j.logStep(trace.Info, "bind.claimed", trace.PhOK, fmt.Sprintf("kept the new VM that reported first; the claim from %s was set aside", c.From), trace.F{"from": c.From, "choice": "keep"})
@@ -364,10 +506,10 @@ func (m *Manager) resolveClaim(j *Job, recreate bool) error {
 	switch j.State {
 	case "provisioned", "ready", "synced", "failed":
 	default:
-		return fmt.Errorf("the new VM cannot be recreated while the job is %s", j.State)
+		return fmt.Errorf("the new VM cannot be created again now: this machine is %s", stateWords(j.State))
 	}
 	if j.busy != "" {
-		return errors.New("the job is busy: " + j.busy)
+		return errBusy(j.busy)
 	}
 	drv, err := m.driverFor(j)
 	if err != nil {
@@ -375,7 +517,7 @@ func (m *Manager) resolveClaim(j *Job, recreate bool) error {
 	}
 	rm, ok := drv.(dest.Remover)
 	if !ok || drv.Manual() {
-		return errors.New("hcimig does not operate this destination: delete the new VM on the platform, create it again from a fresh image (the job's download), then choose keep")
+		return errors.New("hcimig does not operate this destination: delete the new VM on the platform, create it again from a fresh boot image (the machine's page), then choose to keep it")
 	}
 	m.traceDriver(drv, j)
 	old := j.VM
@@ -389,7 +531,9 @@ func (m *Manager) resolveClaim(j *Job, recreate bool) error {
 		rcv.JobID = ""
 		rcv.switchedOff()
 	}
-	j.VM, j.Receiver, j.Claimed, j.Passes, j.Made, j.Memo, j.SrcDisks = nil, "", nil, nil, nil, nil, nil // the memo belongs to the deleted disks
+	j.VM, j.Receiver, j.Claimed, j.Passes, j.Made, j.Memo, j.SrcDisks, j.VMCardsOff = nil, "", nil, nil, nil, nil, nil, nil // the memo belongs to the deleted disks
+	j.GivenUpSwitched, j.ImageAgain, j.ImageTries = false, nil, 0
+	j.NewVMBack, j.NewVMAddr = nil, nil
 	m.newJobToken(j, "the claimed new VM was deleted")
 	j.State, j.Detail = "new", ""
 	j.logStep(trace.Info, "bind.claimed", trace.PhOK, "the claimed new VM was deleted; a new one is created", trace.F{"choice": "recreate"})
@@ -403,6 +547,9 @@ type ClaimNote struct {
 	From string    `json:"from"`
 	Name string    `json:"name,omitempty"`
 	MACs []string  `json:"macs,omitempty"`
+	// IPs: the machine's own addresses, as it said (behind NAT not From).
+	IPs    []string `json:"ips,omitempty"`
+	silent bool     // the new VM was silent when it was last said (claimProblem)
 }
 
 // identityRefused audits a refused enrolment. m.mu held (or not).

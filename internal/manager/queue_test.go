@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +49,20 @@ func TestCopiesFromOneHostTakeTurns(t *testing.T) {
 	if !strings.Contains(strings.Join(b.Log, "\n"), "waits its turn") {
 		t.Fatalf("the record says why: %v", b.Log)
 	}
+	// The answer of the order says that it waits, where and for what.
+	place := func(id string) string {
+		m.mu.Unlock()
+		defer m.mu.Lock()
+		out := map[string]interface{}{}
+		m.sayInLine(id, out)
+		return fmt.Sprint(out)
+	}
+	if got := place("b"); got != "map[queue_for:host esx01 queue_len:1 queue_pos:1 queued:true]" {
+		t.Fatalf("the answer for b: %s", got)
+	}
+	if got := place("a"); got != "map[]" {
+		t.Fatalf("a copies: %s", got)
+	}
 	// Asked again while waiting: still one entry, the same place in the line.
 	at := *b.QueuedAt
 	start(b)
@@ -83,6 +98,22 @@ func TestCopiesFromOneHostTakeTurns(t *testing.T) {
 	start(b)
 	if a.State != "syncing" || b.State != "syncing" {
 		t.Fatalf("two at once: %s %s", a.State, b.State)
+	}
+	// Each reader is told how many read from its host, for its part of the
+	// host's memory for readers; a final copy, and a source whose host is not
+	// known, are not.
+	copies := func(j *Job) int {
+		q := m.Nodes[j.SourceNode].queue
+		for i := len(q) - 1; i >= 0; i-- {
+			if q[i].Cmd == "sync" {
+				return q[i].HostCopies
+			}
+		}
+		t.Fatalf("%s was sent no order to copy", j.ID)
+		return 0
+	}
+	if copies(a) != 1 || copies(b) != 2 || copies(c) != 1 || copies(d) != 0 || copies(e) != 0 {
+		t.Fatalf("copies from the host said with the order: a %d b %d c %d d %d e %d", copies(a), copies(b), copies(c), copies(d), copies(e))
 	}
 	// A waiting copy whose source went away gives up its turn.
 	f := job("f", "esx01")

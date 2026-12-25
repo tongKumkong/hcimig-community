@@ -6,7 +6,6 @@ package manager
 // its VMs and how to start a reader for one VM.
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"hcimig/internal/nutanix"
@@ -65,6 +64,13 @@ func (vsphereKind) signIn(m *Manager, c *Connection) (string, error) {
 	return cl.About().FullName, nil
 }
 
+// managedNote: the line of a VM that another product made and looks after. That
+// product may be a broker of virtual desktops, which throws them away and makes
+// new ones, or one that only runs ordinary VMs for its users.
+func managedNote(key string) string {
+	return "made and managed by another product (" + key + "), which can change it, or delete it and make a new one, also while it is copied. Desktops of a pool: leave them, move their golden image and build the pool new. Others: ask who runs that product first"
+}
+
 func (vsphereKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interface{}, error) {
 	cl, err := m.vsphere(c)
 	if err != nil {
@@ -81,7 +87,14 @@ func (vsphereKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]inter
 		if v.Template {
 			continue
 		}
-		out = append(out, vmRow{Ref: v.Ref, Name: v.Name, Power: v.PowerState, Guest: v.GuestFullName,
+		var notes []string
+		if len(v.Filters) > 0 {
+			notes = []string{"its disks run through an I/O filter of another product (" + strings.Join(v.Filters, ", ") + "): a snapshot can stop such a VM. Its pre-check says what to do first"}
+		}
+		if v.ManagedBy != "" {
+			notes = append(notes, managedNote(v.ManagedBy))
+		}
+		out = append(out, vmRow{Ref: v.Ref, Name: v.Name, Power: v.PowerState, Guest: v.GuestFullName, Notes: notes, ManagedBy: v.ManagedBy,
 			CPUs: v.CPUs, MemoryMB: v.MemoryMB, DiskBytes: v.DiskBytes, Disks: v.Disks, Snapshots: v.HasSnapshots,
 			UUID: v.InstanceUUID, BIOSUUID: v.UUID,
 			Origin: &Origin{Datacenter: v.Datacenter, Cluster: v.Cluster, Host: v.Host, Folder: v.Folder, Networks: v.Networks, Datastores: v.Datastores,
@@ -128,6 +141,14 @@ func (vsphereKind) agentArgs(m *Manager, c *Connection, ref, name string) ([]str
 
 type hypervKind struct{}
 
+// hostSilentFix: what to look at when a Hyper-V host's agent does not report
+// in. The command is for a host that has lost it, not for one that is off.
+const hostSilentFix = "check that the host is on and that the task hcimig-hyperv-host runs in its Task Scheduler. If the task is missing, run the command of Add a machine > Hyper-V VM there again"
+
+func hostSilentText(name string) string {
+	return "the host agent on " + name + " is not reporting in: " + hostSilentFix
+}
+
 func (hypervKind) signIn(*Manager, *Connection) (string, error) {
 	return "", errors.New("a Hyper-V host is added by running the command from Add a machine > Hyper-V VM on it")
 }
@@ -147,7 +168,7 @@ func (hypervKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interf
 	}
 	if !n.online() {
 		m.mu.Unlock()
-		return nil, nil, fmt.Errorf("the hcimig host agent on %s is not reporting: run the command from Add a machine > Hyper-V VM on it again", c.Name)
+		return nil, nil, errors.New(hostSilentText(c.Name))
 	}
 	h := collectorStatus(n).Host
 	stale := h == nil || time.Since(h.ListedAt) > 30*time.Second
@@ -166,6 +187,9 @@ func (hypervKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interf
 	if h == nil {
 		return nil, nil, fmt.Errorf("the Hyper-V host %s has not sent its VM list yet; try again in a moment", c.Name)
 	}
+	m.mu.Lock()
+	most := c.MemMost
+	m.mu.Unlock()
 	out := []vmRow{}
 	for _, v := range h.VMs {
 		power := v.State
@@ -179,9 +203,19 @@ func (hypervKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interf
 		if o.Host == "" {
 			o.Host = strings.TrimSuffix(c.Name, " (Hyper-V)")
 		}
-		out = append(out, vmRow{Ref: v.ID, Name: v.Name, Power: power, Guest: fmt.Sprintf("Generation %d", v.Generation),
-			CPUs: v.CPUs, MemoryMB: v.MemoryMB, DiskBytes: v.DiskBytes, Disks: v.Disks, Snapshots: v.Checkpoints > 0, Notes: v.Notes,
-			Origin: o})
+		row := vmRow{Ref: v.ID, Name: v.Name, Power: power, Guest: v.System, CPUs: v.CPUs, MemoryMB: v.MemoryMB, DiskBytes: v.DiskBytes, Disks: v.Disks, Snapshots: v.Checkpoints > 0, Notes: v.Notes,
+			Origin: o}
+		if v.System == "" {
+			row.Guest, row.NoSystem = fmt.Sprintf("Generation %d", v.Generation), true
+		}
+		if v.Dynamic != nil {
+			row.Dynamic = v.Dynamic.With(most[strings.ToLower(v.ID)])
+			row.MemoryMB = row.Dynamic.Need()
+			if row.Dynamic.Unknown() {
+				row.Notes = append(append([]string{}, v.Notes...), memoryUnseen(row.Dynamic))
+			}
+		}
+		out = append(out, row)
 	}
 	return out, map[string]interface{}{"listed_at": h.ListedAt, "list_error": h.ListError}, nil
 }
@@ -317,28 +351,6 @@ func (m *Manager) nutanixClient(c *Connection) (*nutanix.Client, error) {
 		Logf: m.logf, Trace: m.tr})
 	m.signInResult(c.Name, pw, err)
 	return cl, err
-}
-
-// nutanixReleaseAfter: how long after a VM's reader is stopped the manager
-// gives back what it kept on the cluster (the reader closes its pass first).
-var nutanixReleaseAfter = 2 * time.Minute
-
-// nutanixRelease removes the snapshot a Nutanix reader keeps between passes
-// (changed regions) once the VM is no longer read: its job was deleted or
-// moved. Only this manager's snapshots are touched.
-func (m *Manager) nutanixRelease(c *Connection, ref string) {
-	time.Sleep(nutanixReleaseAfter)
-	cl, err := m.nutanixClient(c)
-	if err != nil {
-		m.tr.Event(trace.Warn, "source.snapshot-remove", fmt.Sprintf("Nutanix VM %s: the snapshot kept for the next copy could not be removed (%v); it is removed by the next copy of this VM, or delete it in Prism (its name starts with hcimig-)", ref, err), trace.F{"vm": ref, "connection": c.Name})
-		return
-	}
-	defer cl.Close()
-	if err := cl.RemoveKept(context.Background(), ref, m.ID); err != nil {
-		m.tr.Event(trace.Warn, "source.snapshot-remove", fmt.Sprintf("Nutanix VM %s: the snapshot kept for the next copy was not removed: %v", ref, err), trace.F{"vm": ref, "connection": c.Name})
-		return
-	}
-	m.tr.Event(trace.Info, "source.snapshot-remove", fmt.Sprintf("Nutanix VM %s is no longer read: what was kept on the cluster for the next copy is removed", ref), trace.F{"vm": ref, "connection": c.Name})
 }
 
 func (nutanixKind) signIn(m *Manager, c *Connection) (string, error) {

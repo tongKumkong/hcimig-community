@@ -206,3 +206,29 @@ func TestCapTextKeepsTheEnd(t *testing.T) {
 		t.Fatalf("%d %q", len(c), c[:40])
 	}
 }
+
+// The installer's last words: a way back that runs as it stands in
+// PowerShell, and whether the window may be closed.
+func TestInstallersLastWords(t *testing.T) {
+	const win = `C:\Program Files\hcimig\hcimig.exe`
+	for _, c := range []struct {
+		state, goos string
+		exit        int
+		has, not    string
+	}{
+		{"installed", "windows", 0, "It starts at boot. This window can be closed.\nTo remove it, in PowerShell as Administrator: & 'C:\\Program Files\\hcimig\\hcimig.exe' agent --uninstall\n", ""},
+		{"unconfirmed", "windows", 0, "This window can be closed.\nTo remove it, in PowerShell as Administrator: & 'C:", ""},
+		{"not-reached", "windows", 1, "(Task Scheduler, task " + serviceName + "), then run the install command again.\nTo remove it, in PowerShell as Administrator: & 'C:", "can be closed"},
+		{"failed", "windows", -1, "it stops when the terminal closes", "can be closed"},
+		{"installed", "linux", 0, "This window can be closed.\nTo remove it: /usr/local/sbin/hcimig agent --uninstall\n", ""},
+	} {
+		program := win
+		if c.goos == "linux" {
+			program = "/usr/local/sbin/hcimig"
+		}
+		text, exit := installText(installOutcome{State: c.state, Reason: "no answer", Seconds: 4}, program, c.goos)
+		if exit != c.exit || !strings.Contains(text, c.has) || c.not != "" && strings.Contains(text, c.not) {
+			t.Errorf("%s on %s: exit %d, %q", c.state, c.goos, exit, text)
+		}
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -22,17 +23,19 @@ import (
 	"unicode/utf16"
 	"unsafe"
 
+	"hcimig/internal/ownthread"
 	"hcimig/internal/statedir"
 	"hcimig/internal/transfer"
 )
 
 var (
-	advapi32          = syscall.NewLazyDLL("advapi32.dll")
-	procStartTraceW   = advapi32.NewProc("StartTraceW")
-	procControlTraceW = advapi32.NewProc("ControlTraceW")
-	procOpenTraceW    = advapi32.NewProc("OpenTraceW")
-	procProcessTrace  = advapi32.NewProc("ProcessTrace")
-	procCloseTrace    = advapi32.NewProc("CloseTrace")
+	advapi32           = syscall.NewLazyDLL("advapi32.dll")
+	procStartTraceW    = advapi32.NewProc("StartTraceW")
+	procControlTraceW  = advapi32.NewProc("ControlTraceW")
+	procOpenTraceW     = advapi32.NewProc("OpenTraceW")
+	procProcessTrace   = advapi32.NewProc("ProcessTrace")
+	procCloseTrace     = advapi32.NewProc("CloseTrace")
+	procEnableTraceEx2 = advapi32.NewProc("EnableTraceEx2") // Windows 7 and later
 
 	kernel32                              = syscall.NewLazyDLL("kernel32.dll")
 	procQueryPerformanceCounter           = kernel32.NewProc("QueryPerformanceCounter")
@@ -42,6 +45,9 @@ var (
 	procGetVolumeNameForVolumeMountPointW = kernel32.NewProc("GetVolumeNameForVolumeMountPointW")
 	procGetDiskFreeSpaceW                 = kernel32.NewProc("GetDiskFreeSpaceW")
 	procGetVolumeInformationW             = kernel32.NewProc("GetVolumeInformationW")
+	procGlobalMemoryStatusEx              = kernel32.NewProc("GlobalMemoryStatusEx")
+	procGetCurrentThread                  = kernel32.NewProc("GetCurrentThread")
+	procSetThreadPriority                 = kernel32.NewProc("SetThreadPriority")
 )
 
 const (
@@ -54,6 +60,10 @@ const (
 	processTraceModeRealTime     = 0x00000100
 	processTraceModeRawTimestamp = 0x00001000
 	processTraceModeEventRecord  = 0x10000000
+
+	enableProvider    = 1 // EVENT_CONTROL_CODE_ENABLE_PROVIDER
+	traceLevelVerbose = 5
+	enableWaitMS      = 10000
 
 	controlQuery = 0
 	controlStop  = 1
@@ -152,13 +162,18 @@ var eventCallback = syscall.NewCallback(func(r *eventRecord) uintptr {
 	if r.UserData != nil && r.UserDataLength > 0 {
 		data = unsafe.Slice(r.UserData, int(r.UserDataLength))
 	}
-	t.Record(Record{Provider: r.ProviderID, Opcode: r.Opcode, Version: r.Version, Time: r.TimeStamp, Data: data})
+	t.Record(Record{Provider: r.ProviderID, ID: r.ID, Opcode: r.Opcode, Version: r.Version, Time: r.TimeStamp, Data: data})
 	return 0
 })
 
 // Start starts the ETW session, its reader and the self-test. An error
 // means tracking is not in use in this run, and says why.
 func Start(cfg Config) (*Tracker, error) {
+	var m [8]uint64 // MEMORYSTATUSEX: its size and the load, then the memory
+	m[0] = uint64(unsafe.Sizeof(m))
+	if r, _, _ := procGlobalMemoryStatusEx.Call(uintptr(unsafe.Pointer(&m[0]))); r != 0 {
+		cfg.Memory = m[1]
+	}
 	t := newTracker(cfg)
 	s, err := openETW(t)
 	if err != nil {
@@ -179,6 +194,7 @@ type etw struct {
 	namePtr  *uint16
 	freq     int64
 	owned    string // marker file saying this program started the NT Kernel Logger
+	ordinary error  // set: not one of the kernel's sessions, and why (startOrdinarySession)
 	pf       *probeFile
 	done     chan struct{}
 	once     sync.Once
@@ -195,16 +211,14 @@ func dirExists(p string) bool {
 	return err == nil && st.IsDir()
 }
 
-// StopLeftover stops a kernel trace session that an hcimig left running on
+// StopLeftover stops a trace session that an hcimig left running on
 // this machine when it was ended without stopping it (a session outlives
 // the process that started it), and deletes the tracker's two files. The
 // NT Kernel Logger is only stopped when the marker file says hcimig started
 // it. For the removal of hcimig: nothing of it keeps tracing the disks.
 // Not for a process whose own tracker still runs (Tracker.Close first).
 func StopLeftover() {
-	if privatePossible(windowsVersion()) {
-		control(0, privateName, controlStop)
-	}
+	stopLeft()
 	// The marker is believed only in a folder that is safe; nothing is
 	// made when the folder is not there.
 	dir := statedir.Path()
@@ -230,19 +244,15 @@ func newProps(name string, guid GUID, mode uint32) []byte {
 	copy(b[24:40], guid[:])             // Wnode.Guid
 	le.PutUint32(b[40:], clientContextQPC)
 	le.PutUint32(b[44:], wnodeFlagTracedGUID)
-	minBuf := 2 * runtime.NumCPU()
-	if minBuf < 8 {
-		minBuf = 8
+	least, most := traceBuffers(runtime.NumCPU())
+	le.PutUint32(b[48:], bufferKB)      // BufferSize
+	le.PutUint32(b[52:], uint32(least)) // MinimumBuffers
+	le.PutUint32(b[56:], uint32(most))  // MaximumBuffers
+	le.PutUint32(b[64:], mode)          // LogFileMode
+	le.PutUint32(b[68:], 1)             // FlushTimer, seconds
+	if guid == SystemTraceControlGUID || mode&eventTraceSystemLoggerMode != 0 {
+		le.PutUint32(b[72:], eventTraceFlagDiskIO) // EnableFlags: a kernel session's
 	}
-	if minBuf > 256 {
-		minBuf = 256
-	}
-	le.PutUint32(b[48:], 64)               // BufferSize, KB
-	le.PutUint32(b[52:], uint32(minBuf))   // MinimumBuffers
-	le.PutUint32(b[56:], uint32(minBuf*2)) // MaximumBuffers: at most 32 MiB
-	le.PutUint32(b[64:], mode)             // LogFileMode
-	le.PutUint32(b[68:], 1)                // FlushTimer, seconds
-	le.PutUint32(b[72:], eventTraceFlagDiskIO)
 	le.PutUint32(b[116:], propsSize) // LoggerNameOffset
 	for i, c := range u {
 		le.PutUint16(b[propsSize+2*i:], c)
@@ -285,6 +295,32 @@ func control(h uint64, name string, code uint32) ([]byte, error) {
 	return p, nil
 }
 
+// stopLeft stops a session of hcimig's own name that an earlier run left. Before
+// Windows 8 there is seldom one (startOrdinarySession), and it is stopped only
+// when Windows says that it runs: the lab's Windows 7 lost a session of its own
+// (controlProps) when stopping one by this name was tried and there was none.
+func stopLeft() {
+	if !privatePossible(windowsVersion()) && !runs(privateName) {
+		return
+	}
+	control(0, privateName, controlStop)
+}
+
+// runs: there is a session of this name. The answer names the session it is
+// about, and only the very same name counts.
+func runs(name string) bool {
+	p, err := control(0, name, controlQuery)
+	if err != nil {
+		return false
+	}
+	for i, c := range utf16.Encode([]rune(name + "\x00")) {
+		if binary.LittleEndian.Uint16(p[propsSize+2*i:]) != c {
+			return false
+		}
+	}
+	return true
+}
+
 func startTrace(name string, guid GUID, mode uint32) (uint64, syscall.Errno) {
 	p := newProps(name, guid, mode)
 	np, _ := syscall.UTF16PtrFromString(name)
@@ -307,9 +343,57 @@ func windowsVersion() (major, minor uint32) {
 	return v.Major, v.Minor
 }
 
-// startSession starts a private kernel session (Windows 8 and later), or
-// the NT Kernel Logger when that is not possible and the logger is free.
+var errNoRights = errors.New("starting a kernel trace session needs Administrator rights")
+
+// startSession starts one of the kernel's own trace sessions or, where none is
+// to be had, an ordinary one with the same events.
 func (e *etw) startSession() error {
+	err := e.startKernelSession()
+	if err == nil || err == errNoRights {
+		return err
+	}
+	if oerr := e.startOrdinarySession(); oerr != nil {
+		return fmt.Errorf("%v; nor did an ordinary trace session start: %v", err, oerr)
+	}
+	e.ordinary = err
+	return nil
+}
+
+// startOrdinarySession: before Windows 8 a machine has one kernel session, and
+// any tool may hold it (Process Monitor, xperf, powercfg, tasks of Windows
+// itself). Any number of ordinary sessions can listen to
+// Microsoft-Windows-Kernel-Disk beside it, and nobody else ends this one. What
+// it is worth is found out on each machine (session.strict).
+func (e *etw) startOrdinarySession() error {
+	if err := procEnableTraceEx2.Find(); err != nil {
+		return err
+	}
+	var g GUID
+	rand.Read(g[:])
+	h, r := startTrace(privateName, g, eventTraceRealTimeMode)
+	if r == errAlreadyExists {
+		// Left by an earlier run of this program that did not stop it.
+		control(0, privateName, controlStop)
+		h, r = startTrace(privateName, g, eventTraceRealTimeMode)
+	}
+	if r != 0 {
+		return r
+	}
+	provider := KernelDiskGUID
+	// Every level and every keyword: the ids tell the events apart (decode).
+	// It waits until the provider is switched on, for the self-test's sake.
+	ret, _, _ := procEnableTraceEx2.Call(uintptr(h), uintptr(unsafe.Pointer(&provider)), enableProvider, traceLevelVerbose, ^uintptr(0), 0, enableWaitMS, 0)
+	if ret != 0 {
+		control(h, privateName, controlStop)
+		return fmt.Errorf("its provider Microsoft-Windows-Kernel-Disk: %v", syscall.Errno(ret))
+	}
+	e.handle, e.name = h, privateName
+	return nil
+}
+
+// startKernelSession starts a private kernel session (Windows 8 and later), or
+// the NT Kernel Logger when that is not possible and the logger is free.
+func (e *etw) startKernelSession() error {
 	var g GUID
 	rand.Read(g[:])
 	// A private kernel session (EVENT_TRACE_SYSTEM_LOGGER_MODE) exists from
@@ -331,7 +415,7 @@ func (e *etw) startSession() error {
 			return nil
 		}
 		if r == errAccessDenied {
-			return errors.New("starting a kernel trace session needs Administrator rights")
+			return errNoRights
 		}
 		private = r
 	}
@@ -341,9 +425,10 @@ func (e *etw) startSession() error {
 		return fmt.Errorf("the NT Kernel Logger session is not used: %v", err)
 	}
 	e.owned = filepath.Join(dir, "kernel-logger-started")
+	stopLeft()
 	h, r := startTrace(kernelLoggerName, SystemTraceControlGUID, eventTraceRealTimeMode)
 	if r == errAccessDenied {
-		return errors.New("starting a kernel trace session needs Administrator rights")
+		return errNoRights
 	}
 	if r == errAlreadyExists {
 		if _, err := os.Stat(e.owned); err != nil {
@@ -401,8 +486,16 @@ func openETW(t *Tracker) (*etw, error) {
 		return nil, fmt.Errorf("cannot read the kernel trace session: %v", cerr)
 	}
 	e.consumer = uint64(r)
-	go func() {
+	// Windows hands the events over on the thread that asks for them. The rest
+	// of the agent runs below the machine's programs (cmd/hcimig/prio.go); on a
+	// server whose CPUs are all busy this thread got its turn too late with it,
+	// and the buffers ran over. The highest priority in a program of the class
+	// "below normal" is 8, what a thread of any normal program has.
+	ownthread.Go(func() {
 		defer close(e.done)
+		const threadPriorityHighest = 2
+		this, _, _ := procGetCurrentThread.Call()
+		procSetThreadPriority.Call(this, threadPriorityHighest)
 		r, _, _ := procProcessTrace.Call(uintptr(unsafe.Pointer(&e.consumer)), 1, 0, 0)
 		var err error
 		if r != 0 {
@@ -415,7 +508,7 @@ func openETW(t *Tracker) (*etw, error) {
 			e.gone.Store(true)
 			e.dropOwned()
 		}
-	}()
+	})
 	return e, nil
 }
 
@@ -464,6 +557,14 @@ func (e *etw) written(disk uint32) (uint64, error) {
 	return binary.LittleEndian.Uint64(out[8:]), nil
 }
 
+// arrival: PhysicalDriveN stands for a device \Device\HarddiskN\DRm, and
+// Windows' disk driver counts m up with every disk that arrives, until the
+// machine starts again (DiskGenerateDeviceName in its source).
+func (e *etw) arrival(disk uint32) string {
+	dev := DosDevice(fmt.Sprintf("PhysicalDrive%d", disk))
+	return dev[strings.LastIndexByte(dev, '\\')+1:]
+}
+
 func (e *etw) probeAreas(whole bool) ([]Area, error) { return e.pf.areas(whole) }
 func (e *etw) probeWrite(whole bool) error           { return e.pf.write(whole) }
 
@@ -488,8 +589,14 @@ func (e *etw) close() error {
 	return err
 }
 
+func (e *etw) strict() bool { return e.ordinary != nil }
+
 func (e *etw) describe() string {
-	return fmt.Sprintf("kernel trace session %q, disk write events; test file %s on PhysicalDrive%d", e.name, e.pf.path, e.pf.disk)
+	s := fmt.Sprintf("kernel trace session %q, disk write events", e.name)
+	if e.ordinary != nil {
+		s = fmt.Sprintf("trace session %q, write events of Microsoft-Windows-Kernel-Disk, as %v", e.name, e.ordinary)
+	}
+	return fmt.Sprintf("%s; test file %s on PhysicalDrive%d", s, e.pf.path, e.pf.disk)
 }
 
 // ---------------------------------------------------------------------------

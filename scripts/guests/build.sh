@@ -33,7 +33,7 @@ out=$(cd "$out" && pwd)
 one() { # name el firmware
   echo "== $1 (Rocky Linux $2, $3)"
   start=$(date +%s)
-  docker volume create hcimig-guestbuild >/dev/null
+  docker volume create hcimig-guestbuild >/dev/null 2>&1 || : # podman refuses one that exists
   rc=0
   docker run --rm --privileged --platform linux/amd64 --name "hcimig-guestbuild-$1" \
     -v hcimig-guestbuild:/work -v "$root/scripts/guests":/g:ro -v "$out":/out \

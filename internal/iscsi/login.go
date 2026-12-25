@@ -29,8 +29,13 @@ type Config struct {
 	Dial func(ctx context.Context, addr string) (net.Conn, error)
 	// Timeout bounds each login step and each command (default 30s). A
 	// command that gets no answer in time ends the connection, and the
-	// command is retried once on a new login.
+	// command is retried on a new login.
 	Timeout time.Duration
+	// Relogin is how long a session whose connection was lost keeps trying
+	// to log in again, with growing pauses (default 3 minutes). A storage
+	// cluster needs time to move a target to another controller: Nutanix
+	// names 15 to 20 s for it. After that the session is over (LostError).
+	Relogin time.Duration
 	// QueueDepth is the number of commands in flight per session (default 8).
 	QueueDepth int
 	// KeepAlive is how long the connection may be idle before we send a
@@ -73,6 +78,9 @@ func (c Config) normalized() (Config, error) {
 	}
 	if c.QueueDepth <= 0 {
 		c.QueueDepth = 8
+	}
+	if c.Relogin <= 0 {
+		c.Relogin = 3 * time.Minute
 	}
 	if c.KeepAlive == 0 {
 		c.KeepAlive = 15 * time.Second

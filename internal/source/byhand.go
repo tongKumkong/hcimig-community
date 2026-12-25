@@ -1,0 +1,341 @@
+package source
+
+// What runs on this machine now and does not come back with its next start.
+//
+// A server that has run for years runs things that somebody once started by
+// hand. A migration is a restart: they are gone, and the migration is blamed.
+// So the agent looks for them while the source runs. It only reads: systemd is
+// asked what it would start, Docker's own files say what it starts again, on
+// Windows the registry. Named is only what serves a port, a container, or a
+// file system: a list of every small service that is not enabled would help
+// nobody.
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"hcimig/internal/inventory"
+)
+
+const (
+	// byHandMost: how many are told.
+	byHandMost = 24
+	// byHandAge: how long a container has run before it is named: those of a
+	// build server come and go.
+	byHandAge = time.Hour
+)
+
+// runsByHand: what is found below root ("/": this machine). listens: the
+// ports it serves; show asks systemd ("systemctl show" with these words), nil
+// where there is none. On a node of a cluster nothing is said: there the
+// cluster starts and mounts, and the units are left disabled on purpose.
+func runsByHand(root string, listens []inventory.Listen, show func(args ...string) string, now time.Time) []inventory.ByHand {
+	for _, p := range []string{"etc/corosync/corosync.conf", "etc/cluster/cluster.conf"} {
+		if _, err := os.Stat(filepath.Join(root, p)); err == nil {
+			return nil
+		}
+	}
+	out := unitsByHand(listens, show)
+	out = append(out, containersByHand(root, now)...)
+	out = append(out, mountsByHand(root)...)
+	if len(out) > byHandMost {
+		out = out[:byHandMost]
+	}
+	return out
+}
+
+// unitsByHand: the programs behind these ports that systemd would not start.
+func unitsByHand(listens []inventory.Listen, show func(args ...string) string) (out []inventory.ByHand) {
+	if show == nil {
+		return nil
+	}
+	ports, ask := map[string]string{}, []string{}
+	for _, p := range inventory.Programs(listens) {
+		switch {
+		case p.Unit == "", strings.HasPrefix(p.By, "sshd"):
+			// A container's, or a port that somebody's SSH login forwards.
+		case strings.HasSuffix(p.Unit, ".scope"):
+			out = append(out, inventory.ByHand{What: "a program started in somebody's login (" + p.Named() + ")", Fix: "give it a service of its own"})
+		case ports[p.Unit] != "":
+			ports[p.Unit] += "; " + p.Named()
+		default:
+			ports[p.Unit] = p.Named()
+			ask = append(ask, p.Unit)
+		}
+	}
+	if len(ask) == 0 {
+		return out
+	}
+	args := []string{"show", "-p", "Id", "-p", "UnitFileState", "-p", "SourcePath"}
+	for _, by := range broughtBy {
+		args = append(args, "-p", by)
+	}
+	for _, b := range strings.Split(show(append(args, ask...)...), "\n\n") {
+		p := map[string]string{}
+		for _, l := range strings.Split(b, "\n") {
+			if k, v, ok := strings.Cut(l, "="); ok {
+				p[k] = strings.TrimSpace(v)
+			}
+		}
+		if n := p["Id"]; ports[n] != "" && !startsWithSystem(p) {
+			h := inventory.ByHand{What: n + " (" + ports[n] + ")", Fix: "systemctl enable " + n}
+			if s := p["UnitFileState"]; s == "transient" || s == "" && p["SourcePath"] == "" {
+				h.Fix = "give it a service of its own" // systemd-run, or its file is gone: there is nothing to enable
+			}
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// broughtBy: a unit that is not enabled is started all the same by another
+// one that stands in one of these.
+var broughtBy = []string{"WantedBy", "RequiredBy", "BoundBy", "UpheldBy", "TriggeredBy"}
+
+// servicesByHand: on Windows, the programs behind these ports that it would
+// not start. look: a service's start type, and whether an event starts it;
+// needed: does a service that starts with Windows depend on it? server: on a
+// client, people start many programs of their own.
+func servicesByHand(listens []inventory.Listen, look func(name string) (start uint32, event bool), needed func(name string) bool, server bool) (out []inventory.ByHand) {
+	const manual = 3
+	said := map[string]bool{} // one program in the sessions of many people
+	line := map[string]int{}  // a service's place in out: more than one program can serve ports for it
+	for _, p := range inventory.Programs(listens) {
+		if p.Unit == "" {
+			continue
+		}
+		if strings.HasPrefix(p.Unit, "session-") {
+			if server && !said[p.By] {
+				said[p.By] = true
+				out = append(out, inventory.ByHand{What: "a program in somebody's session (" + p.Named() + ")", Fix: "give it a service of its own, or it starts again only when that person signs in"})
+			}
+			continue
+		}
+		if i, ok := line[p.Unit]; ok {
+			out[i].What = strings.TrimSuffix(out[i].What, ")") + "; " + p.Named() + ")"
+		} else if start, event := look(p.Unit); start == manual && !event && !needed(p.Unit) {
+			line[p.Unit] = len(out)
+			out = append(out, inventory.ByHand{What: "service " + p.Unit + " (" + p.Named() + ")", Fix: "set its start type to automatic"})
+		}
+	}
+	return out
+}
+
+// startsWithSystem: does systemd start this unit by itself? Only a plain
+// "no" counts as one: "static" and "indirect" units are started by ways that
+// this does not see. "generated" is an init script; an older systemd calls
+// that one, and a unit without a file, "bad" or nothing.
+func startsWithSystem(p map[string]string) bool {
+	switch p["UnitFileState"] {
+	case "disabled", "transient", "linked", "generated", "bad", "":
+	default:
+		return true
+	}
+	for _, by := range broughtBy {
+		if p[by] != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// dockerWords: the words of the units and scripts of this system that have to
+// do with Docker. The usual unit for a container leaves Docker's own restart
+// policy at "no".
+func dockerWords(root string) (words []string) {
+	for _, p := range []string{"etc/systemd/system/*.service", "etc/systemd/system/*.service.d/*.conf", "usr/lib/systemd/system/*.service", "lib/systemd/system/*.service",
+		"etc/init.d/*", "etc/rc.local", "etc/rc.d/rc.local", "etc/crontab", "etc/cron.d/*", "var/spool/cron/*", "var/spool/cron/crontabs/*"} {
+		files, _ := filepath.Glob(filepath.Join(root, p))
+		for _, f := range files {
+			if st, err := os.Stat(f); err != nil || !st.Mode().IsRegular() || st.Size() > 1<<20 {
+				continue
+			}
+			if t := readSmall(f); strings.Contains(t, "docker") {
+				words = append(words, strings.FieldsFunc(t, func(r rune) bool { return strings.ContainsRune(" \t\r\n\"'=;", r) })...)
+			}
+		}
+	}
+	return words
+}
+
+// startedBy: is a container of this name, or of the compose project in this
+// folder, named by one of these words?
+func startedBy(words []string, name, project string) bool {
+	for _, w := range words {
+		if w == name || project != "" && (w == project || strings.HasPrefix(w, project+"/")) {
+			return true
+		}
+	}
+	return false
+}
+
+// orchestrated: the labels of containers that something else starts again.
+var orchestrated = []string{"io.kubernetes.", "com.docker.swarm.", "com.hashicorp.nomad.", "com.amazonaws.ecs."}
+
+// containersByHand: the running containers that Docker does not start again
+// (its default), and nothing else either.
+func containersByHand(root string, now time.Time) (out []inventory.ByHand) {
+	dir := "/var/lib/docker"
+	var daemon struct {
+		Root  string `json:"data-root"`
+		Graph string `json:"graph"` // its name before Docker 17.05
+	}
+	if json.Unmarshal([]byte(readSmall(filepath.Join(root, "etc/docker/daemon.json"))), &daemon) == nil {
+		if daemon.Graph != "" {
+			dir = daemon.Graph
+		}
+		if daemon.Root != "" {
+			dir = daemon.Root
+		}
+	}
+	files, _ := filepath.Glob(filepath.Join(root, dir, "containers/*/config.v2.json"))
+	if len(files) == 0 {
+		return nil
+	}
+	words := dockerWords(root)
+next:
+	for _, f := range files {
+		var c struct {
+			Name  string
+			State struct {
+				Running   bool
+				StartedAt time.Time
+			}
+			Config struct {
+				Image  string
+				Labels map[string]string
+			}
+		}
+		var h struct {
+			RestartPolicy struct{ Name string }
+			AutoRemove    bool
+		}
+		if json.Unmarshal([]byte(readSmall(f)), &c) != nil || !c.State.Running || now.Sub(c.State.StartedAt) < byHandAge ||
+			json.Unmarshal([]byte(readSmall(filepath.Join(filepath.Dir(f), "hostconfig.json"))), &h) != nil {
+			continue
+		}
+		name := strings.TrimPrefix(c.Name, "/")
+		if p := h.RestartPolicy.Name; p != "" && p != "no" || name == "" || startedBy(words, name, c.Config.Labels["com.docker.compose.project.working_dir"]) {
+			continue
+		}
+		for l := range c.Config.Labels {
+			for _, o := range orchestrated {
+				if strings.HasPrefix(l, o) {
+					continue next
+				}
+			}
+		}
+		b := inventory.ByHand{What: "container " + name + " (" + c.Config.Image + ")", Fix: "docker update --restart unless-stopped " + name}
+		if h.AutoRemove {
+			b.Fix = "make it anew without --rm, with a restart policy" // Docker refuses to change the policy of such a one
+		}
+		out = append(out, b)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].What < out[j].What })
+	return out
+}
+
+// diskOrShare: the file systems worth a word; the others are the system's own.
+var diskOrShare = map[string]bool{"ext2": true, "ext3": true, "ext4": true, "xfs": true, "btrfs": true, "jfs": true, "reiserfs": true,
+	"nfs": true, "nfs4": true, "cifs": true, "smb3": true, "ceph": true, "fuse.glusterfs": true, "fuse.sshfs": true}
+
+// notByHand: below these the system or a program mounts for itself.
+var notByHand = []string{"/run/", "/media/", "/tmp/", "/snap/", "/var/snap/", "/dev/", "/var/lib/docker/", "/var/lib/containers/", "/var/lib/containerd/", "/var/lib/kubelet/", "/var/lib/machines/", "/var/lib/lxd/", "/var/lib/incus/", "/var/lib/hcimig/"}
+
+// mountsByHand: the mounted file systems that no line of /etc/fstab and no
+// unit names.
+func mountsByHand(root string) (out []inventory.ByHand) {
+	known := map[string]bool{"/": true, "/usr": true} // mounted before the system runs
+	for _, l := range strings.Split(readSmall(filepath.Join(root, "etc/fstab")), "\n") {
+		if f := strings.Fields(l); len(f) >= 2 && !strings.HasPrefix(f[0], "#") {
+			known[mountName(f[1])] = true
+		}
+	}
+	var auto []string // mount points that the automounter watches
+	type mount struct{ at, dev, id string }
+	var found []mount
+	rootID := ""                // the file system of "/": an image-based system shows it a second time
+	shares := map[string]bool{} // by mount id
+	for _, l := range strings.Split(readSmall(filepath.Join(root, "proc/self/mountinfo")), "\n") {
+		f := strings.Fields(l) // id parent dev root mountpoint options [optional ...] - type source options
+		k := 6
+		for k < len(f) && f[k] != "-" {
+			k++
+		}
+		if k+2 >= len(f) {
+			continue
+		}
+		at, typ := mountName(f[4]), f[k+1]
+		if typ == "autofs" {
+			auto = append(auto, at)
+		}
+		if at == "/" {
+			rootID = f[2]
+		}
+		shares[f[0]] = strings.HasPrefix(typ, "nfs") || typ == "cifs" || typ == "smb3"
+		if shares[f[0]] && shares[f[1]] {
+			continue // the kernel mounts by itself what the server has below a share
+		}
+		// Another root than "/" is a folder shown a second time, on Btrfs a
+		// subvolume when the options name it so.
+		if diskOrShare[typ] && (f[3] == "/" || k+3 < len(f) && strings.Contains(","+f[k+3]+",", ",subvol="+f[3]+",")) {
+			found = append(found, mount{at, mountName(f[k+2]), f[2]})
+		}
+	}
+next:
+	for _, m := range found {
+		if known[m.at] || m.id == rootID || unitFileOf(root, m.at) {
+			continue
+		}
+		for _, p := range notByHand {
+			if strings.HasPrefix(m.at+"/", p) {
+				continue next
+			}
+		}
+		for _, a := range auto {
+			if m.at == a || strings.HasPrefix(m.at, a+"/") {
+				continue next
+			}
+		}
+		known[m.at] = true
+		out = append(out, inventory.ByHand{What: "file system " + m.at + " (" + m.dev + ")", Fix: "a line in /etc/fstab"})
+	}
+	return out
+}
+
+// mountName: a name as /etc/fstab and mountinfo write it, with \040 for a
+// blank.
+func mountName(s string) string {
+	s = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\134`, `\`).Replace(s)
+	if len(s) > 1 {
+		s = strings.TrimSuffix(s, "/")
+	}
+	return s
+}
+
+// unitFileOf: has systemd a file for this mount (data-pg\x2dmain.mount for
+// /data/pg-main)?
+func unitFileOf(root, at string) bool {
+	var b strings.Builder
+	for i, c := range []byte(strings.Trim(at, "/")) {
+		switch {
+		case c == '/':
+			b.WriteByte('-')
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == ':', c == '_', c == '.' && i > 0:
+			b.WriteByte(c)
+		default:
+			fmt.Fprintf(&b, `\x%02x`, c)
+		}
+	}
+	for _, d := range []string{"etc/systemd/system", "run/systemd/system", "run/systemd/generator", "run/systemd/generator.late", "usr/lib/systemd/system", "lib/systemd/system"} {
+		if _, err := os.Stat(filepath.Join(root, d, b.String()+".mount")); err == nil {
+			return true
+		}
+	}
+	return false
+}

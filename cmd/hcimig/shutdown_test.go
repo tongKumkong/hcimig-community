@@ -2,11 +2,14 @@ package main
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
 
 	"hcimig/internal/manager"
+	"hcimig/internal/trace"
 )
 
 // "Shut the source down after cutover" must never switch off the computer
@@ -87,6 +90,23 @@ func TestDisconnectNeverHitsTheReadersOwnComputer(t *testing.T) {
 	}}
 	if offIn, err := disconnectSource(vm, manager.Command{Job: "j", Pass: 1}); err != nil || !called || offIn != 0 {
 		t.Fatalf("the platform's call was not used: err=%v called=%v in=%v", err, called, offIn)
+	}
+	// Not all came off: those that did are said, to be connected again.
+	trace.SetDefault(trace.New(trace.Options{Node: "t", Role: "source", Stderr: io.Discard}))
+	vm.disconnect = func() (string, []manager.NetCard, error) {
+		return "", []manager.NetCard{{ID: "vif1", Name: "02:00:00:00:00:01"}}, errors.New("scp: no answer for the second card")
+	}
+	if _, err := disconnectSource(vm, manager.Command{Job: "j", Pass: 1}); err == nil {
+		t.Fatal("the failure is not said")
+	}
+	var said interface{}
+	for _, e := range tl().Recent(50) {
+		if e.Step == "power.source-off" && e.Ph == trace.PhFail {
+			said = e.F["net_cards"]
+		}
+	}
+	if got := fmt.Sprint(said); got != "[map[id:vif1 name:02:00:00:00:00:01]]" {
+		t.Fatalf("the cards that came off: %s", got)
 	}
 	nx := &passSource{name: "vm", platform: "nutanix"}
 	if _, err := disconnectSource(nx, manager.Command{Job: "j", Pass: 1}); err == nil || !strings.Contains(err.Error(), "by hand") {

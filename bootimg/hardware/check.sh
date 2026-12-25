@@ -27,13 +27,15 @@ NETWORK="e1000 e1000e igb igc ixgbe i40e ice iavf tg3 bnx2 bnx2x bnxt_en mlx4_en
 # Keyboard at the console (also a remote console's virtual keyboard) and the
 # sticks and virtual drives the image is started from.
 CONSOLE="xhci_pci ehci_pci uhci_hcd ohci_pci usbhid hid_generic isofs vfat"
+# For links that lose packets (modules-load.d/hcimig-net.conf).
+LINK="tcp_bbr"
 # Drivers whose cards do not work, or only partly, without their files.
 FIRMWARE="bnx2 bnx2x tg3 qed ice qla2xxx cxgb4 r8169 nfp"
 # Named by a driver, but not in Ubuntu's packages (seen 2026-12-06); these do
 # not fail the build. Old revisions of a card whose current file is there.
 KNOWN_MISSING="tn40xx qt2025 xhci-pci-renesas wd719x aic94xx"
 
-for m in $STORAGE $NETWORK $CONSOLE; do
+for m in $STORAGE $NETWORK $CONSOLE $LINK; do
   if ! out=$(modprobe -S "$KVER" --show-depends --ignore-install "$m" 2>&1); then
     echo "hardware check: driver $m cannot be loaded in this image: $(echo "$out" | tail -1)"; fails=$((fails+1)); continue
   fi

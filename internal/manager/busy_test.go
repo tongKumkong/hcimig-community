@@ -68,7 +68,7 @@ func TestManagerAnswersWhileThePlatformIsSlow(t *testing.T) {
 		t.Fatalf("platform call: %q", got)
 	}
 	answers("creating a VM")
-	if err := m.Action("j1", "delete", ""); err == nil || !strings.Contains(err.Error(), "busy (creating the VM)") {
+	if err := m.Action("j1", "delete", ""); err == nil || !strings.Contains(err.Error(), "at work on this machine (creating the VM)") {
 		t.Fatalf("an action on the busy job: %v, want it refused as busy", err)
 	}
 	if err := m.Action("j2", "interval", "30"); err != nil {

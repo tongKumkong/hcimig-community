@@ -126,4 +126,18 @@ func TestMachinesPipelineFields(t *testing.T) {
 	if r.StatusCode != 200 || sum.Tests != 1 || sum.Unseen != 1 {
 		t.Fatalf("summary: %d, test_vms %d (want 1), unseen_vms %d (want 1)", r.StatusCode, sum.Tests, sum.Unseen)
 	}
+	// "Copying now" counts the copies that run, not one that waits its turn.
+	m.mu.Lock()
+	m.Jobs["p1"].State, m.Jobs["p2"].State, m.Jobs["p2"].Paused = "ready", "syncing", false
+	m.save()
+	atomic.StoreInt32(&m.mc.stale, 1)
+	m.mu.Unlock()
+	_, body = get(t, srv.URL+"/api/summary", hdr)
+	var runs struct {
+		Copying int `json:"copying"`
+	}
+	json.Unmarshal([]byte(body), &runs)
+	if runs.Copying != 1 || q("queued=1").Total != 1 {
+		t.Fatalf("summary: copying %d (want 1), %d queued (want 1)", runs.Copying, q("queued=1").Total)
+	}
 }

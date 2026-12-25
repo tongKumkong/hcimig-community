@@ -80,8 +80,10 @@ The manager calls out to nothing on the internet by itself. It talks to:
   Nothing is called until an admin sets one.
 
 A **backup** (`GET /api/backup`) is the state (job tokens, node secrets,
-account hashes), the archive and the job logs. The admin token is always
-left out. When sign-ins are kept the file also carries `signins.json`
+account hashes), the archive, the job logs and the manager's certificate
+with its private key (without it every agent refuses a restored manager).
+The admin token and the console's own certificate are always left out.
+When sign-ins are kept the file also carries `signins.json`
 and its key, i.e. every platform password. The file says so in its
 `notice` field. Backups made by releases before this one carry the admin
 token when sign-ins were kept (the default): after upgrading, replace the
@@ -223,7 +225,8 @@ one) are admin only.
 - `POST /api/restore` (admin): must be an hcimig backup whose state
   belongs to its manager id, and every job, machine record and job log in
   it must have a plain id (letters, digits, `-`, `_`) equal to the id its
-  record holds, since the ids become file names; otherwise the whole file
+  record holds, since the ids become file names, and a certificate in it
+  must belong to its key; otherwise the whole file
   is refused (`400`) and nothing is staged. Staged in
   `restore-pending.json` (0600), applied at the next start. A restore an
   earlier release staged that fails the same check is not applied: it is
@@ -288,6 +291,10 @@ one) are admin only.
 - **The relay**: before a connection has proved the job's token, a frame
   may be at most 4 KiB (checked before anything is set aside), and the
   relay port holds at most 1024 such connections (128 from one address).
+  Then the first message of a source says the number of its copy, and only
+  the copy that is under way is handed on to the new VM. The new VM checks
+  that number too, for a source that reaches it directly: the job's token
+  alone lets nobody write to it after a copy has ended.
 - **Files a person gives the manager**: an imported list is limited to a
   64 MiB file, 1 GiB unpacked, 100,000 rows, 4 MiB per row and 256 MiB of
   kept text, and at most two are read at once. Disk images read as a
@@ -354,7 +361,9 @@ one) are admin only.
   NTFS volume with the ntfs-3g driver; the `icacls` lines were run as the
   system account on a real Windows 7. Not yet seen: the offline setting
   with the ntfs3 driver (the one used first). **Limit**: Windows before Vista (XP, Server 2003) has no
-  `icacls` with these switches, so only the offline setting protects it.
+  `icacls` with these switches, so only the offline setting protects it; where
+  that is not possible (a FAT32 volume) no report code is put there and the new VM does
+  not report.
 - **TLS, decided plainly**: a report is sent over HTTPS to the manager's
   addresses. The manager's key is checked where the system's tool can:
   curl with `--pinnedpubkey` (the manager's and the console certificate's
@@ -393,12 +402,12 @@ its own kind of node.
 |---|---|---|---|
 | **install code** (agent code) | the commands under *Add a machine* (`/api/enroll`), made for the person who opens it | agents only, any number, in the source scope of the account that made it (`Node.Account`); an agent bound to a platform VM only for a connection in that scope | 24 h, or 7 / 30 days ("valid for"); revocable; listed for admins in Settings (`/api/wan/codes`); revoked when its account is disabled, made read-only or removed, and refused while that account is not active |
 | **source image code** | the image a person downloads for powered-off sources (`/dl/site.iso`, `hcimig manager --iso`) | agents only (scoped like the account that downloaded it) | 30 days; the date is in the download (`X-Hcimig-Code-Expires`); ends with its account, as the install code |
-| **job code** | the image for the hand-made VM of a *manual* destination (`/dl/site.iso?job=ID`) | one receiver, bound to that job | one use, 7 days |
+| **job code** | the image for the hand-made VM of a *manual* destination (`/dl/site.iso?job=ID`) | one receiver, bound to that job; that machine again after a restart (below) | one use, 7 days; for the machine that used it until its migration is finished |
 | **new VMs' key** (receiver key) | only in the boot image the manager uploads itself: to a destination, and to the datastore of an HCI cluster whose VM is added as a source (the same image starts that VM; it stays on that datastore) | receivers only, and only with the MAC addresses of a new VM (below); on the public listener only while *New VMs report in through the public address* is on (Settings → Other sites, off by default) | renews by itself every 30 days and on demand (`POST /api/enroll/renew`); an older generation stays only while new VMs created with it remain |
 | **HCI source code** | the role answer to an HCI source VM started from the boot image | that one agent; only the machine that enrols with the code given for that VM is bound to its record | one use, 24 h |
 | manager's own key | given by the manager to its own local readers (agentless VMware) | agents only, never from the public listener | permanent, never shown |
-| collector / Hyper-V codes | the console's commands to add a collector or a Hyper-V host; a Hyper-V code is made per account, like the install code | that collector / one Hyper-V host. A Hyper-V code made for an account binds only a Hyper-V connection in that account's scope, and a host it adds is that account's connection; an admin's binds any | one use, 24 h. The same node may use it again after a restart, only while that node is silent (no report for 90 s) and from the network it last reported from (/24, /64); each such reclaim is audited (`node.reclaimed`, by join code) and shown as a warning |
-| **node secret** | each node's own, given at enrolment; kept in its node file (agent, Hyper-V host), or in memory (receiver, collector: `/run/hcimig/collector-node.json`) | proves that node only | as long as the node; a source agent inside its machine is given a new one after each copy of that machine, so the one copied onto the new VM stops working |
+| collector / Hyper-V codes | the console's commands to add a collector or a Hyper-V host; a Hyper-V code is made per account, like the install code | that collector / one Hyper-V host, or so many when asked for. A Hyper-V code made for an account binds only a Hyper-V connection in that account's scope, and a host it adds is that account's connection; an admin's binds any | one use, 24 h (a Hyper-V code: as many hosts as the caller asked for with `hyperv_hosts`, at most 64). The same node may use it again after a restart, only while that node is silent (no report for 90 s) and from the network it last reported from (/24, /64); each such reclaim is audited (`node.reclaimed`, by join code) and shown as a warning |
+| **node secret** | each node's own, given at enrolment; kept in its node file (agent, Hyper-V host), or in memory (receiver, collector: `/run/hcimig/collector-node.json`) | proves that node only | as long as the node; a source agent inside its machine is given a new one after each copy of that machine, so the one copied onto the new VM stops working. An agent sends nothing else with it before the manager has accepted its registration |
 
 **The Hyper-V host agent as a service.** The Hyper-V code is used
 once, in memory, by the install command. The host's own id and secret are
@@ -452,18 +461,55 @@ not reported yet.
 - A new VM is never taken back by name and address. A new VM that restarted
   (it runs from memory and lost its secret) is taken back only with its
   image's key and its MACs, only while the bound receiver is silent, and
-  only from the very address the bound receiver reported from (the new
-  VM's MACs are the ones the manager gave it, so it gets the same address
-  again). From any other address, the same /24 included, the job pauses
-  as for a second machine; the bound node keeps its secret and the job's
-  token is not handed out. A new VM whose address really changed is
-  recreated. A claim from the right address while the bound receiver's last
-  report is under 90 seconds old is refused and waits (a quick restart):
-  nothing is stopped, unless the bound receiver asks for work after the
-  claim came; then there are two machines and the job pauses.
-- An agent may still be taken back from the same network (/24, /64).
+  only when one of these holds:
+  - it reports from the very address the bound receiver reported from;
+  - hcimig itself restarted it (*Start it from the boot image again*, or
+    after a cutover that was given up) and it has not reported since: from
+    any address, like a first report. The manager writes this down before
+    it asks the platform, so its own restart does not lose it. It ends with
+    the report that is taken, or when the bound receiver asks for work
+    after all;
+  - a person said that it is the new VM (*It is the same VM*):
+    from the address that person was shown only.
+- From any other address, the same /24 included, the job pauses and a
+  person is asked; the bound node keeps its secret and the job's token is
+  not handed out. A claim while hcimig restarts the VM, or from the right
+  address while the bound receiver's last report is under 90 seconds old,
+  is refused and waits: nothing is stopped, unless the bound receiver asks
+  for work after the claim came; then there are two machines and the job
+  pauses. A claim is not counted as a failed enrolment of its address.
+- The hand-made new VM of a *manual* destination comes back with the code of
+  its own image, which is good for that one migration. It is taken back only
+  while its earlier start is silent and only with one of its network cards:
+  with the image it was started from, from the network it reported from (/24,
+  /64); with one downloaded since, from any. A machine with other network
+  cards takes its place only with an image downloaded after it went silent,
+  with empty disks that are large enough, and not while a copy or a cutover
+  to it is open. A refusal is shown on the migration and does not count as a
+  failed enrolment.
+- An agent that was installed again (it brings an install command, not
+  its own id and secret) goes on as the source it was, with its
+  migration: with the command that enrolled it, by its name and a
+  network card; with another command, by the machine's identity (the
+  hardware UUID and the system's own id; the id that Windows gave itself
+  at setup is in every copy of its disks and counts alone only with a
+  network card; an image file: that file, not written since; a machine
+  started from the boot image: a network card and a disk). Only in
+  the scope of the account that made the command, and while it has a
+  migration only from the network it reported from (/24, /64): a refusal
+  from another one is in the migration's record and pauses nothing. With
+  another command it never takes the place of one that runs: if that one
+  reported in the last 90 seconds, a network card of the machine has to
+  be the same too, and hcimig asks it. When it answers, they are two
+  machines and the second gets an entry of its own; when it does not,
+  the second waits until the 90 seconds are over. An agent that said
+  that it was removed counts as stopped at once. It is asked all the
+  same before its place is taken: a machine with a copy of its disks (a
+  clone, a test VM) has its id and secret and can say it too. A source
+  that reports in after a removal by hand is not marked as removed.
 - A collector or Hyper-V host is taken back by its join code only while
-  it is silent (90 s) and from the network it reported from, and each such
+  it is silent (90 s; a host agent that said that it was removed: at once)
+  and from the network it reported from, and each such
   reclaim is audited. A collector keeps its id and secret in memory
   (`/run`) while its VM runs, so a restart of its program proves itself
   with them; only a restart of the VM needs the code. One that comes back
@@ -484,7 +530,10 @@ not reported yet.
   that knows the command is given a new node secret (`rekey`). It writes
   it to its node file before it uses it; the manager takes the present
   secret until the new one is first used, then only the new one
-  (`node.rekeyed` in the audit). An agent whose writes are paused for a
+  (`node.rekeyed` in the audit). A machine that comes with an earlier one
+  (the source set back to a snapshot, a clone of it, a new VM with the copied
+  node file) is refused, and the source's row says so while the source itself
+  does not report. An agent whose writes are paused for a
   cutover takes it when they go on; when the agent is removed before
   that, the manager ends the old secret with the cutover. A source
   agent's own word that its
@@ -512,7 +561,8 @@ not reported yet.
 
 - Can: add agents (sources) inside the code's account scope until it
   expires or is revoked. They appear in the console and nothing happens to
-  them until a person starts a migration.
+  them until a person starts a migration. Go on as a source of that scope
+  that was there before, by the rule for an agent installed again (above).
 - Cannot: create a receiver, a collector or a Hyper-V host; pose as a new
   VM; reach the console API; add sources outside its account's scope;
   bind its agent to a VM of a connection outside its account's scope (the
@@ -530,11 +580,19 @@ source)
   reports, the job pauses and a person chooses.
 - Cannot: create anything else; be admitted without the MACs of a waiting
   new VM; take a bound new VM's place (the job pauses instead), also while
-  it is silent, from another address; join a job's relay with a token
+  it is silent, from another address, unless hcimig has just restarted
+  that VM (then as for a first report); join a job's relay with a token
   given to a new VM that was replaced since; be used from the internet;
   outlive the generations still in use.
 
-**Job code**: one receiver for one job's hand-made VM, once.
+**Job code** (in the image downloaded for one job's hand-made VM)
+
+- Can: enrol one receiver for that job, once; take that VM's place while it
+  is silent, with its MAC addresses and from its network.
+- Cannot: take its place while it reports, or with other MACs; be used for
+  another job. An image downloaded after that VM went silent can bring
+  another machine in its place, with empty disks: treat the file as a secret
+  until the job is finished.
 
 **Collector or Hyper-V code** (in the collector's ISO; in the command a
 person ran on the host)
@@ -548,6 +606,26 @@ person ran on the host)
 **A node's own secret**: that node only. A source agent's is renewed
 after each copy, so the copy on the new VM's disks no longer works once
 the source took its new one.
+
+### Windows machines where programs are controlled
+
+hcimig's programs carry no publisher's signature. Where Windows only runs what is allowed, allow hcimig
+before the install command is run:
+
+| What controls it | What to allow |
+|---|---|
+| App Control for Business (WDAC), AppLocker | A rule made from the file itself, for App Control `New-CIPolicyRule -Level Hash -DriverFilePath .\hcimig-windows-amd64.exe`. Both compare a hash of the program's code (Authenticode), not the SHA-256 that hcimig shows. Each release needs its own rule. Or a path rule for `C:\Program Files\hcimig\*` (App Control: Windows 10 1903 and newer), where only administrators can write: create that folder and run the install command in it |
+| Defender's rule "Block executable files from running unless they meet a prevalence, age, or trusted list criterion" (`01443614-cd74-433a-b99e-2ecdc07bfc25`) | An exclusion of this rule for the same folder; run the install command in it |
+| Smart App Control (Windows 11) | It has no exception for a single program. Read the machine powered off with the boot image, or have its owner switch Smart App Control off (Windows Security, App & browser control). Whether it can be switched on again without a new installation depends on the Windows version |
+| An endpoint product that reports or refuses new filters of the Windows Filtering Platform | The program `hcimig net-shut`, which the agent starts for the final copy of a source that is to be shut down or taken off the network, where the machine's setting `net_shut` says so. It blocks every connection but hcimig's own and the few that the machine cannot do without ([changes.md](changes.md), 2.5). The filters are in memory only and end with that program. Refused, the network stays open and the record says so |
+
+Under App Control, PowerShell runs in its Constrained Language Mode, which refuses calls of .NET:
+
+- The install command for Windows 10, Server 2016 and newer uses only what that mode allows. The command
+  for another site does not, as it checks the manager's certificate: open *The command cannot fetch the
+  program?* below it and take the steps shown there.
+- What the agent asks PowerShell for on the source works in that mode: a volume's own shadow copy,
+  stopping and starting services, switching the network cards off.
 
 ### What is left open
 
@@ -563,12 +641,14 @@ the source took its new one.
   and the console shows a warning, and a person puts the VM back.
 - Old images are marked removable but not deleted (HCI's call to delete an
   ISO is not known yet).
-- A restarted new VM is taken back only from the address its receiver
-  reported from. Someone who holds the key and the VM's MACs **and** can
-  take that exact address on its network (or sits behind the same NAT as
-  the new VMs on the public listener) can still claim it while it is
-  silent. A real new VM that comes back from another address (a lost DHCP
-  lease) pauses its job; a person chooses, and *recreate* is the way out.
+- Someone who holds the key and the VM's MACs can still claim a new VM that
+  is silent when they take its exact address on its network (or sit behind
+  the same NAT as the new VMs on the public listener), and from any address
+  between hcimig restarting that VM and its next report. The real VM then
+  reports as a second machine, and the job pauses. A new VM that something
+  else restarted and that comes back from another address (a lost DHCP
+  lease) pauses its job too: a person compares the address with the VM's
+  console and takes it, with what was copied.
 - A collector's ISO carries its join code for as long as the collector
   lives, because its VM may restart at any time (HA included). Someone
   with a copy of that ISO who is on the collector's own network (or behind
@@ -576,6 +656,11 @@ the source took its new one.
   silent, for example while its VM is off, and then receives the
   connection's sign-in with its readers' orders. The reclaim is audited
   and shown as a warning that says what to do if it was not a restart.
+- A running clone of a source (made with its memory while a copy ran) that
+  wakes up during that same copy holds the token and the number of the copy
+  that is under way. When the source's own connection is broken at that
+  moment, the clone's session is taken for it. After that copy it is
+  refused.
 - A source agent of a build before this one does not know `rekey` and
   keeps its node secret, so the node file on a new VM copied from it
   works until that agent updates itself (the service updates between

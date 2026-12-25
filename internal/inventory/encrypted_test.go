@@ -2,7 +2,9 @@ package inventory
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
+	"strings"
 	"testing"
 )
 
@@ -151,5 +153,54 @@ func TestProbeEncryptedSuspended(t *testing.T) {
 	copy(d[40000*ss+160:], make([]byte, 16))
 	if got := ProbeEncrypted(bytes.NewReader(d), ss); got != "BitLocker, partition 2" {
 		t.Fatalf("a header without the Windows 7 identifier: %q", got)
+	}
+}
+
+// A BitLocker volume that the running Windows does not have open is told
+// apart: the agent there copies it encrypted, every other one decrypted.
+func TestBitLockerVolumeThatIsLocked(t *testing.T) {
+	vs := []EncVolume{{Kind: "BitLocker", Part: 2, Start: 1 << 20}, {Kind: "BitLocker", Part: 3, Start: 9 << 20}, {Kind: BitLockerSuspended, Part: 4, Start: 20 << 20}, {Kind: "LUKS", Part: 5, Start: 30 << 20}}
+	got := EncryptedText(NotOpen(vs, func(start int64) bool { return start == 1<<20 || start == 20<<20 }))
+	if want := "BitLocker, partition 2; BitLocker locked, partition 3; BitLocker suspended, partition 4; LUKS, partition 5"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if got := EncryptedText(NotOpen([]EncVolume{{Kind: "BitLocker"}}, func(int64) bool { return false })); got != "BitLocker locked, whole disk" {
+		t.Fatalf("a disk that is one volume: %q", got)
+	}
+}
+
+// Who keeps the key of a LUKS volume: its header names it in the clear. A TPM
+// does not travel; a passphrase and a Tang server on the network do.
+func TestLUKSKeyInTheTPM(t *testing.T) {
+	clevis := func(pin string) string {
+		return `{"type":"clevis","keyslots":["1"],"jwe":{"protected":"` + base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"dir","clevis":{"pin":"`+pin+`"},"enc":"A256GCM"}`)) + `"}}`
+	}
+	volume := func(version uint16, size uint64, tokens string) []byte {
+		b := make([]byte, 5<<20)
+		copy(b, "LUKS\xba\xbe")
+		binary.BigEndian.PutUint16(b[6:], version)
+		binary.BigEndian.PutUint64(b[8:], size)
+		copy(b[4096:], `{"keyslots":{"0":{"type":"luks2"}},"tokens":{`+tokens+`},"segments":{}}`)
+		return b
+	}
+	long := `"0":{"type":"other","note":"` + strings.Repeat("x", 200<<10) + `"},"1":{"type":"ubuntu-fde"}` // longer than one read
+	for name, c := range map[string]struct {
+		vol  []byte
+		want string
+	}{
+		"systemd-cryptenroll": {volume(2, 16384, `"0":{"type":"systemd-recovery"},"1":{"type":"systemd-tpm2","keyslots":["1"]}`), LUKSTPM},
+		"Ubuntu's own":        {volume(2, 2<<20, `"0":{"type":"ubuntu-fde-recovery"},"1":{"type":"ubuntu-fde"}`), LUKSTPM},
+		"clevis with a TPM":   {volume(2, 16384, `"0":`+clevis("tpm2")), LUKSTPM},
+		"clevis with Tang":    {volume(2, 16384, `"0":`+clevis("tang")), "LUKS"},
+		"a long header":       {volume(2, 4<<20, long), LUKSTPM},
+		"a passphrase":        {volume(2, 16384, ""), "LUKS"},
+		"a security key":      {volume(2, 16384, `"0":{"type":"systemd-fido2"}`), "LUKS"},
+		"version 1":           {volume(1, 16384, `"0":{"type":"systemd-tpm2"}`), "LUKS"},
+		"no size":             {volume(2, 0, `"0":{"type":"systemd-tpm2"}`), "LUKS"},
+		"cut off":             {volume(2, 16384, `"0":{"type":"systemd-tpm2"}`)[:4100], "LUKS"},
+	} {
+		if got := ProbeEncrypted(bytes.NewReader(c.vol), 512); got != c.want+", whole disk" {
+			t.Errorf("%s: %q", name, got)
+		}
 	}
 }

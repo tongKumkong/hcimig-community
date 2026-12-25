@@ -38,7 +38,7 @@ const ctlNotifyHelp = `  notify [list]                  who is told when hcimig 
                                  point: before-cutover, before-start (gates: only 2xx lets the cutover go on),
                                  after-cutover (told, tried three times). Without --wave / --job: for all machines
   hooks none <point> --wave W | --job J
-                                 no hook at this point for that wave or machine, whatever is set more widely
+                                 no hook at this point for that wave or machine, even if the wave or the manager has one
   hooks remove <point> [--wave W | --job J]
   hooks test <point> [--wave W | --job J]
                                  call it now with "test": true and say what came back
@@ -80,6 +80,7 @@ func (c *ctl) notifyCmd(args []string) {
 		action, args = args[0], args[1:]
 	}
 	fs := newFlags("ctl notify " + action)
+	fs.Usage = flagHelp("notify")
 	name := fs.String("name", "", "")
 	urlF := fs.String("url", "", "")
 	urlFile := fs.String("url-file", "", "")
@@ -192,9 +193,9 @@ func (c *ctl) notifyCmd(args []string) {
 				if d["off"] == true {
 					state = "switched off"
 				} else if l, _ := d["last"].(map[string]interface{}); l != nil {
-					state = "last sent " + str(l, "at")
+					state = "last sent " + localWhen(l["at"])
 					if l["ok"] != true {
-						state = "last try FAILED " + str(l, "at") + ": " + str(l, "error")
+						state = "last try failed " + localWhen(l["at"]) + ": " + localTimes(str(l, "error"))
 					}
 				}
 				ev := "everything"
@@ -204,7 +205,7 @@ func (c *ctl) notifyCmd(args []string) {
 				fmt.Printf("%-8s %-20s %-8s %s\n         tells: %s; %s\n", str(d, "id"), str(d, "name"), str(d, "kind"), where, ev, state)
 			}
 			if s, _ := out["settings"].(map[string]interface{}); s != nil {
-				fmt.Printf("gathers for %v s, at most %v messages an hour per destination, offline is told after %v min\n", s["gather_seconds"], s["per_hour"], s["offline_minutes"])
+				fmt.Println(notifyLimits(s))
 			}
 		})
 	case "add-webhook":
@@ -223,7 +224,7 @@ func (c *ctl) notifyCmd(args []string) {
 			if out["ok"] == true {
 				fmt.Printf("the test message reached %s\n", str(d, "name"))
 			} else {
-				fmt.Printf("the test message did NOT reach %s: %s\n", str(d, "name"), str(out, "error"))
+				fmt.Printf("the test message did not reach %s: %s\n", str(d, "name"), str(out, "error"))
 			}
 		})
 		if out["ok"] != true {
@@ -253,11 +254,17 @@ func (c *ctl) notifyCmd(args []string) {
 		}
 		s, _ := out["settings"].(map[string]interface{})
 		c.emit(s, func() {
-			fmt.Printf("gathers for %v s, at most %v messages an hour per destination, offline is told after %v min\n", s["gather_seconds"], s["per_hour"], s["offline_minutes"])
+			fmt.Println(notifyLimits(s))
 		})
 	default:
 		fatal("notify: list, add-webhook, add-email, set, test, remove or limits")
 	}
+}
+
+// notifyLimits: how often messages are sent, in one line.
+func notifyLimits(s map[string]interface{}) string {
+	return fmt.Sprintf("what happens within %v s goes into one message; at most %v messages an hour to each destination; a machine that is not reporting in is told after %v min",
+		s["gather_seconds"], s["per_hour"], s["offline_minutes"])
 }
 
 // hooksCmd: hcimig ctl hooks ...
@@ -267,6 +274,7 @@ func (c *ctl) hooksCmd(args []string) {
 		action, args = args[0], args[1:]
 	}
 	fs := newFlags("ctl hooks " + action)
+	fs.Usage = flagHelp("hooks")
 	wave := fs.String("wave", "", "")
 	jobF := fs.String("job", "", "")
 	urlF := fs.String("url", "", "")
@@ -306,7 +314,7 @@ func (c *ctl) hooksCmd(args []string) {
 			return fmt.Sprintf("  %-15s no hook", p)
 		}
 		if h["off"] == true {
-			return fmt.Sprintf("  %-15s none here", p)
+			return fmt.Sprintf("  %-15s no hook here (set so)", p)
 		}
 		s := fmt.Sprintf("  %-15s %s, waits %v s", p, str(h, "where"), h["timeout_seconds"])
 		if os := str(h, "on_silent"); os != "" {
@@ -406,7 +414,7 @@ func (c *ctl) hooksCmd(args []string) {
 			if out["ok"] == true {
 				fmt.Printf("the hook at %s answered HTTP %v in %v ms: %s\n", str(out, "where"), out["status"], out["took_ms"], str(out, "answer"))
 			} else if s, _ := out["status"].(float64); s > 0 {
-				fmt.Printf("the hook at %s did NOT agree: HTTP %v: %s\n", str(out, "where"), out["status"], str(out, "answer"))
+				fmt.Printf("the hook at %s did not allow it: HTTP %v: %s\n", str(out, "where"), out["status"], str(out, "answer"))
 			} else {
 				fmt.Printf("the hook at %s gave no answer: %s\n", str(out, "where"), str(out, "error"))
 			}

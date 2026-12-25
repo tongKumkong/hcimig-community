@@ -99,7 +99,7 @@ func TestWaveWords(t *testing.T) {
 	} {
 		var n waveCounts
 		for _, j := range c.jobs {
-			n.add(j, false)
+			n.add(j, false, nil)
 		}
 		if got := waveStateOf(n); got != c.state {
 			t.Errorf("%s: %s, want %s (%+v)", c.what, got, c.state, n)

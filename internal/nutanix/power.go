@@ -2,6 +2,7 @@ package nutanix
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -34,9 +35,22 @@ func (c *Client) setPower(ctx context.Context, uuid, transition, what string) er
 	return nil
 }
 
+// refused: Prism said that an order is not carried out. When it did not answer,
+// or nobody saw the order's task end, it may have been.
+func refused(err error) bool {
+	var te *TaskError
+	if errors.As(err, &te) {
+		return !te.TimedOut
+	}
+	var ae *APIError
+	return errors.As(err, &ae) && ae.Method != "GET" && !transient(err)
+}
+
 // Shutdown switches a VM off: it asks the guest to shut down (ACPI) and
 // waits up to wait for the VM to be off; a VM that still runs then (no
-// guest answer to ACPI) is powered off. A VM that is off already is left
+// guest answer to ACPI) is powered off, and so is one at once whose shutdown
+// Prism refuses. An order without an answer is waited for like any other: the
+// guest may be in the middle of its shutdown. A VM that is off already is left
 // alone.
 func (c *Client) Shutdown(ctx context.Context, uuid string, wait time.Duration) error {
 	st, err := c.powerState(ctx, uuid)
@@ -46,29 +60,38 @@ func (c *Client) Shutdown(ctx context.Context, uuid string, wait time.Duration) 
 	if st == "off" {
 		return nil
 	}
-	if err := c.setPower(ctx, uuid, "ACPI_SHUTDOWN", "asking the guest to shut down"); err != nil {
+	deadline := time.Now().Add(wait) // the guest's time runs from the order on
+	if err := c.setPower(ctx, uuid, "ACPI_SHUTDOWN", "asking the guest to shut down"); refused(err) {
 		c.logf("nutanix: %v; powering the VM off", err)
 	} else {
-		deadline := time.Now().Add(wait)
-		for time.Now().Before(deadline) {
+		if err != nil {
+			c.logf("nutanix: %v; the guest may have been asked, and gets its time", err)
+		}
+		for {
+			if st, err = c.powerState(ctx, uuid); err == nil && st == "off" {
+				return nil
+			}
+			if !time.Now().Before(deadline) {
+				break
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-time.After(powerPoll):
 			}
-			if st, err = c.powerState(ctx, uuid); err == nil && st == "off" {
-				return nil
-			}
 		}
 		c.logf("nutanix: VM %s still runs %s after the shutdown request; powering it off", uuid, wait)
 	}
-	if err := c.setPower(ctx, uuid, "OFF", "powering the VM off"); err != nil {
+	// What the VM shows counts: an order without an answer may have been carried
+	// out, and one for a VM that went off by itself in that moment is refused.
+	off := c.setPower(ctx, uuid, "OFF", "powering the VM off")
+	switch st, err = c.powerState(ctx, uuid); {
+	case err == nil && st == "off":
+		return nil
+	case off != nil:
+		return off
+	case err != nil:
 		return err
 	}
-	if st, err = c.powerState(ctx, uuid); err != nil {
-		return err
-	} else if st != "off" {
-		return fmt.Errorf("nutanix: VM %s is %q after the power-off", uuid, st)
-	}
-	return nil
+	return fmt.Errorf("nutanix: VM %s is %q after the power-off", uuid, st)
 }

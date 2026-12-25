@@ -162,7 +162,7 @@ func pageFixture(t *testing.T) *Manager {
 		ev("manager", "boot.switch-to-disk", trace.PhOK, "info", "VM boots from disk 1"),
 		ev("manager", "power.source-off", trace.PhOK, "info", "the source is off: it was shut down before the final copy, as chosen, so nothing was written on it after what the new VM holds"),
 		ev("manager", "power.dest-on", trace.PhOK, "info", "the new VM is started"),
-		ev("manager", "hook.after-cutover", trace.PhFail, "warn", "automation.example.internal could not be told (3 tries): connection refused. The cutover is finished all the same: do by hand what that hook does"),
+		ev("manager", "hook.after-cutover", trace.PhFail, "warn", "automation.example.internal could not be told (3 tries): connection refused. The cutover is finished all the same: do yourself what that hook does"),
 	)
 	return m
 }
@@ -188,23 +188,23 @@ func TestReportPageSaysWhatEachStateIs(t *testing.T) {
 		never   []string
 	}
 	for id, x := range map[string]want{
-		"sql": {resLook, "bad", []string{"Needs a look", "Set the address of the network cards on the new VM", "192.0.2.149/25", "MAC fe:fc:fe:3a:10:99",
-			"The system reported 1 of 2 cards set", "ordered by somchai", "Time without the machine", "nobody answered", "SQL Server", "finance-erp · Tier 1", "wave7.csv",
-			"lowest seen 412 GiB free", "It was shut down before the final copy", "Do by hand what the hook after the cutover does", "could not be told (3 tries)",
-			"Ask the application team to confirm that SQL Server", "PROD-A", "vm-1041", "vc-bkk.example.internal", "Same address", "Not reported",
+		"sql": {resLook, "bad", []string{"Needs a look", "Set the IP addresses of the new VM&#39;s network cards", "192.0.2.149/25", "MAC fe:fc:fe:3a:10:99",
+			"The system reported 1 of 2 cards set", "ordered by somchai", "Downtime", "nobody answered", "SQL Server", "finance-erp · Tier 1", "wave7.csv",
+			"lowest seen 412 GiB free", "It was shut down before the final copy", "Do yourself what the hook after the cutover does", "could not be told (3 tries)",
+			"Ask the application team to confirm that SQL Server", "PROD-A", "vm-1041", "vc-bkk.example.internal", "Same IP address", "Not reported",
 			"hcimig does not test applications", "Looked through by", "community-supported tool, not a Sangfor product", "a record, not a guarantee"},
 			[]string{`class="verdict ok"`, "SECRET-sql", "addr-probe="}},
-		"app": {resChecked, "ok", []string{"the check after the cutover found it up", "192.0.2.22 answered the manager", "2 of 2 disks are online", "Nothing needs you now"},
+		"app": {resChecked, "ok", []string{"the check after the cutover found its system up", "192.0.2.22 answered the manager", "2 of 2 disks are online", "Nothing needs you now"},
 			[]string{`class="need bad"`, `class="need warn"`, `class="check bad"`}},
-		"rpt": {resPending, "warn", []string{"Not checked yet", "Nothing has confirmed yet that the new system is up", "No check after the cutover is on record", "Check that the new system is up",
+		"rpt": {resPending, "warn", []string{"Not checked yet", "Nothing has confirmed yet that its new system is up", "The record has no check after the cutover for this machine", "Check that the new system is up",
 			"Pool-A · finance · erp", "done: the VM is in its tenant"}, []string{`class="verdict ok"`, `class="need bad"`}},
-		"win": {resPending, "warn", []string{"the new system has not reported yet", "The source said it stopped: SQLSERVERAGENT, MSSQLSERVER", "Left stopped on the source, as chosen: SQLSERVERAGENT, MSSQLSERVER. The new VM starts them by itself",
-			"2 writer(s) took part", "Network cards disconnected, as chosen", "The check after the cutover did not look at this"},
+		"win": {resPending, "warn", []string{"the new system has not reported yet", "The source said it stopped: SQLSERVERAGENT, MSSQLSERVER", "Still stopped on the source, as chosen: SQLSERVERAGENT, MSSQLSERVER. The new VM starts them by itself",
+			"2 writer(s) took part", "Taken off the network (its cards), as chosen", "The check after the cutover did not look at this"},
 			[]string{`class="verdict ok"`}},
 		"dc": {resLook, "bad", []string{"It is a domain controller: the source was off before the final copy", "a person chose to cut over that way", "Check what this machine&#39;s role needs on the new VM",
 			"The source was left running, as chosen", "Found to be", "domain controller: NTDS service and SYSVOL share"}, []string{`class="verdict ok"`}},
-		"gw": {"failed", "bad", []string{"Waits for a person", "An address of the source answers on the new VM&#39;s network", "answered by 00:50:56:8a:10:06", "The new VM has not been started by this cutover"},
-			[]string{`class="verdict ok"`, `class="verdict warn"`, "Time without the machine"}},
+		"gw": {"failed", "bad", []string{"Waits for a person", "An IP address of the source answers on the new VM&#39;s network", "answered by 00:50:56:8a:10:06", "This cutover has not started the new VM"},
+			[]string{`class="verdict ok"`, `class="verdict warn"`, "Downtime"}},
 		"etl": {"failed", "bad", []string{"Waits for a person", "A hook stopped the cutover", "change window not open"}, []string{`class="verdict ok"`}},
 		"web": {"cutover", "none", []string{"This machine is not cut over yet", "It waits for the other machines of its application group"}, []string{`class="verdict ok"`, `class="need bad"`}},
 		"file": {"failed", "bad", []string{"Not finished: failed", "Find why it failed and start it again", "the connection to the new VM was lost", "disk.send", "connection lost"},
@@ -255,7 +255,7 @@ func TestReportPageSaysWhatEachStateIs(t *testing.T) {
 	r = m.reportData("app")[0]
 	m.mu.Unlock()
 	m.reportTrails([]*reportMachine{r})
-	if !r.sourceOffAt().IsZero() || strings.Contains(reportPageOf(t, m, "job=app"), "Time without the machine") {
+	if !r.sourceOffAt().IsZero() || strings.Contains(reportPageOf(t, m, "job=app"), "Downtime") {
 		t.Error("app: a time without the machine is given although nothing says the source went off first")
 	}
 }
@@ -339,7 +339,7 @@ func TestReportHoldsNoExternalResource(t *testing.T) {
 		}
 	}
 	th := reportPageOf(t, m, "job=sql&lang=th")
-	for _, s := range []string{"ตรวจแล้ว", "ต้องดู", "ไม่ใช่ผลิตภัณฑ์ของ Sangfor", "สิ่งที่ต้องทำ", "ตั้ง address ของการ์ดเครือข่ายบน VM ใหม่", "line-height:1.75", "ถามหาบนเครือข่ายของ VM ใหม่ก่อนเปิด: ไม่มีใครตอบ"} {
+	for _, s := range []string{"ตรวจแล้ว", "ต้องให้คนตรวจ", "ไม่ใช่ผลิตภัณฑ์ของ Sangfor", "สิ่งที่ต้องทำ", "ตั้ง IP ของการ์ดเครือข่ายบน VM ใหม่", "line-height:1.75", "ถามหา IP บนเครือข่ายของ VM ใหม่ก่อนเปิด: ไม่มีเครื่องใดตอบ"} {
 		if !strings.Contains(th, s) {
 			t.Errorf("the Thai page lacks %q", s)
 		}
@@ -357,8 +357,8 @@ func TestReportHoldsNoExternalResource(t *testing.T) {
 func TestReportOfAWave(t *testing.T) {
 	m := pageFixture(t)
 	h := reportPageOf(t, m, "wave=W07+Finance&tz=420")
-	for _, s := range []string{"W07 Finance", "10 of 11 not closed", "6 of 11 machines are cut over.", "2 need a look, 3 are not checked yet, 5 are not finished.",
-		"What needs a person", "Set the address of the network cards on the new VM", "Check that the new system is up", "fin-rpt02 · fin-old01 · fin-arch01",
+	for _, s := range []string{"W07 Finance", "10 of 11 still open", "6 of 11 machines are cut over.", "2 need a look, 3 are not checked yet, 5 are not finished.",
+		"What needs a person", "Set the IP addresses of the new VM&#39;s network cards", "Check that the new system is up", "fin-rpt02 · fin-old01 · fin-arch01",
 		"Looked through by", "For the owner of the machines", "All 11 machines", "Application groups", "<b>finance-erp</b>", "SCP · finance",
 		"Cutover per machine", "8<small> min </small>26<small> s</small>", "SQL Server", "domain controller (1)", "community-supported tool, not a Sangfor product"} {
 		if !strings.Contains(h, s) {
@@ -509,10 +509,10 @@ func TestReportOfAMachineThatWentBack(t *testing.T) {
 	j.Passes[len(j.Passes)-1].GivenUp = true // what going back does to the cutover's pass
 	j.Back = &WentBack{At: j.Passes[len(j.Passes)-1].Start.Add(time.Hour), By: "somchai", ByHand: true,
 		VM:     `the new VM "fin-app01" was powered off through its platform (not deleted; its disks are as they were at that moment)`,
-		Source: "THE SOURCE IS STILL OFF: its reader is not reporting, so hcimig cannot start it. Start it on its own platform by hand"}
+		Source: "THE SOURCE IS STILL OFF: its reader is not reporting, so hcimig cannot start it. Start it on its own platform"}
 	for lang, want := range map[string][]string{
-		"en": {"Went back to the source", "Bring the source back by hand: hcimig could not", "was powered off through its platform", "THE SOURCE IS STILL OFF", "needs a person to bring it back", "cut over 2026-", "taken back 2026-"},
-		"th": {"ย้อนกลับไปใช้ต้นทาง", "นำต้นทางกลับมาด้วยมือ", "THE SOURCE IS STILL OFF", "ย้อนกลับ 2026-"},
+		"en": {"Went back to the source", "Bring the source back yourself: hcimig could not", "was powered off through its platform", "THE SOURCE IS STILL OFF", "a person has to bring it back", "cut over 2026-", "taken back 2026-"},
+		"th": {"ย้อนกลับไปใช้ต้นทาง", "นำต้นทางกลับมาด้วยตนเอง", "THE SOURCE IS STILL OFF", "ย้อนกลับ 2026-"},
 	} {
 		h := reportPageOf(t, m, "job=app&tz=420&lang="+lang)
 		for _, s := range want {
@@ -520,15 +520,15 @@ func TestReportOfAMachineThatWentBack(t *testing.T) {
 				t.Errorf("%s: the page of a machine that went back lacks %q", lang, s)
 			}
 		}
-		for _, s := range []string{`class="verdict ok"`, "Find why it failed and start it again", "runs; not cut over", "หาสาเหตุที่ล้มเหลว", "FAILED", "not cut over yet", "ล้มเหลว", "ยังไม่ได้ Cutover"} {
+		for _, s := range []string{`class="verdict ok"`, "Find why it failed and start it again", "runs; not cut over", "หาสาเหตุที่ล้มเหลว", ">failed<", "Not cut over", "not cut over yet", "ล้มเหลว", "ยังไม่ได้ Cutover"} {
 			if strings.Contains(h, s) {
 				t.Errorf("%s: the page of a machine that went back says %q", lang, s)
 			}
 		}
 	}
-	// The source was brought back by its reader: a person checks it, nothing by hand.
-	j.Back.ByHand, j.Back.Source = false, "The source's reader was told to start the source VM again (the record says whether it did)"
-	if h := reportPageOf(t, m, "job=app&tz=420"); !strings.Contains(h, "Check that the source works again, then decide what is next") || strings.Contains(h, "Bring the source back by hand") {
+	// The source was brought back by its reader: a person checks it, and has nothing to bring back.
+	j.Back.ByHand, j.Back.Source = false, "The source VM is started again through its platform"+goBackAsked
+	if h := reportPageOf(t, m, "job=app&tz=420"); !strings.Contains(h, "Check that the source works again, then decide what is next") || strings.Contains(h, "Bring the source back yourself") {
 		t.Error("a source that its reader brought back is not said so")
 	}
 	if h := reportPageOf(t, m, "wave=W07+Finance&tz=420"); !strings.Contains(h, "Went back to the source") {
@@ -606,7 +606,7 @@ func TestReportAtThousandsOfMachines(t *testing.T) {
 	if n := strings.Count(h, `class="need `); n < reportFullMax || strings.Count(h[:strings.Index(h, "All 6000 machines")], `class="need `) > 8 {
 		t.Errorf("the first page lists more than 8 things that need a person")
 	}
-	if !strings.Contains(h, "4800 of 6000 machines are cut over.") || !strings.Contains(h, "Not closed and without a page of their own in this report: 1600 more machines.") || !strings.Contains(h, ">srv-05999<") {
+	if !strings.Contains(h, "4800 of 6000 machines are cut over.") || !strings.Contains(h, "Still open and without a page of their own in this report: 1600 more machines.") || !strings.Contains(h, ">srv-05999<") {
 		t.Error("the first page or the list of 6000 machines is not whole")
 	}
 	if len(b) > 12<<20 {
@@ -646,6 +646,46 @@ func TestReportRenderSamples(t *testing.T) {
 		"machine-held-en": "job=gw&tz=420", "wave-th": "wave=W07+Finance&tz=420&lang=th"} {
 		if err := os.WriteFile(filepath.Join(dir, name+".html"), []byte(reportPageOf(t, m, q)), 0o644); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+// The lab, 25 December 2026: a Linux machine whose writes stayed paused until it
+// was taken off its network, and which runs on there. Its report said "Source shut
+// down" and "No: the source was shut down after the final copy", so somebody would have looked
+// for a machine that is off; and that all of its disks had been compared, of which
+// most was free space.
+func TestReportOfASourceThatRunsOnWithoutItsNetwork(t *testing.T) {
+	for _, after := range []string{"disconnect", "shutdown"} {
+		m := pageFixture(t)
+		m.mu.Lock()
+		j := m.Jobs["app"]
+		p := &j.Passes[len(j.Passes)-1]
+		p.NotRead, p.Unchanged, p.FSFree, p.FSFiles = 0, false, 70<<30, 4<<30
+		j.SourceAfter, j.ShutdownSrc, j.OffBeforeFinal = after, after == "shutdown", ""
+		end := p.Start.Add(time.Duration(p.Seconds) * time.Second)
+		j.RanOn = &RanOn{Kept: true, From: p.Start, To: end, How: after}
+		pass := j.PassNo
+		m.mu.Unlock()
+		ev := func(n int, role, step, msg string) *trace.Event {
+			return &trace.Event{T: end, RT: end, Seq: uint64(9000 + n), Role: role, Job: "app", Pass: pass, Step: step, Ph: trace.PhOK, Level: trace.Info, Msg: msg}
+		}
+		m.store.append(ev(1, "source", "source.freeze", "writes paused"), ev(2, "source", "power.source-off", "the source goes off"))
+		h := reportPageOf(t, m, "job=app&tz=0")
+		off, on := []string{"Source shut down", "No: the source was shut down after the final copy", "until it was shut down ("},
+			[]string{"Source taken off its network", "hcimig lets the writes go on once the source is off its network", "until it was taken off its network ("}
+		if after == "shutdown" {
+			off, on = on, off
+		}
+		for _, s := range append(on, "74.0 GiB of that is free space, page files and the like") {
+			if !strings.Contains(h, s) {
+				t.Errorf("%s: the page does not say %q", after, s)
+			}
+		}
+		for _, s := range off {
+			if strings.Contains(h, s) {
+				t.Errorf("%s: the page says %q", after, s)
+			}
 		}
 	}
 }
@@ -742,6 +782,33 @@ func TestReportDCHeldThenReleased(t *testing.T) {
 			if strings.Contains(h, "The new VM is older than its source") {
 				t.Error("a source kept off is said to be newer than the new VM")
 			}
+		}
+	}
+}
+
+// A source whose own system did not run while it was copied (the lab, 2026-12-25): the
+// report said "The source was left running, as chosen", and to shut it down before the
+// new VM is used.
+func TestReportOfASourceAtRest(t *testing.T) {
+	m := pageFixture(t)
+	src := m.Nodes["n-dc"]
+	for _, c := range []struct {
+		set       func()
+		row, todo string
+	}{
+		{func() { src.Machine.BootImage = true }, "not its own system, so nothing was written on it", "The source still runs hcimig's boot image; its own system is off"},
+		{func() { src.Machine.BootImage, src.Machine.Platform = false, "image" }, "The source is a disk image file", "Keep it until you are satisfied"},
+		{func() { src.Machine.Platform = "vmware" }, "The source was left running, as chosen", "The source was left running"},
+	} {
+		c.set()
+		r := m.reportOf(m.Jobs["dc"])
+		todo := strings.Join(r.todo(reportWords["en"]), "\n")
+		if !strings.Contains(todo, c.todo) {
+			t.Errorf("to do: want %q in\n%s", c.todo, todo)
+		}
+		page := reportPageOf(t, m, "job=dc&tz=420")
+		if !strings.Contains(page, strings.ReplaceAll(c.row, "'", "&#39;")) {
+			t.Errorf("the page does not say %q", c.row)
 		}
 	}
 }

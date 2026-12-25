@@ -42,6 +42,14 @@ const (
 	SecretKey           = "fedcba9876543210fedcba9876543210"
 )
 
+// Busy500 and LogLost are SCP 6.12's words for an order it was too busy to
+// answer (HTTP 500; it may be under way), and for the end of a task whose record
+// it no longer finds (failed; it may have been carried out): 2026-12-25.
+const (
+	Busy500 = "Service is unavailable, possibly because system is busy. Please reload the page and try again."
+	LogLost = "任务日志未找到，请确认查询的任务ID是否正确！"
+)
+
 // TB is the part of testing.TB the fake uses.
 type TB interface {
 	Errorf(format string, args ...interface{})
@@ -50,6 +58,14 @@ type TB interface {
 
 // Fake is a running fake SCP.
 type Fake struct {
+	// Lose, when set, says what happens to one call: "" (answered), "cut"
+	// (the line drops before SCP has it), "502" (a server in front of SCP
+	// answers for it), "500" (SCP's own error, as 6.12 was seen giving it),
+	// "done-cut", "done-502" and "done-500" (SCP does it, the answer is
+	// lost), "late" and "done-late" (HTTP 403 "Request timed out", as 6.12 was
+	// seen giving it), "403" (SCP's own no), "later" (its no while something else
+	// is under way on the VM), "500:" and a text (its no, as HTTP 500).
+	Lose func(method, path string) string
 	// OtherImageFiles: the files of distributed images are not where
 	// scp.ImagePath says (a CD drive then takes an image only by id).
 	OtherImageFiles bool
@@ -68,6 +84,11 @@ type Fake struct {
 	// RefuseModel: an edit that sets a network card to this model is
 	// refused (the SCP route sets the model at the switch to disk).
 	RefuseModel string
+	// OldDisks: an SCP that refuses the disks' allocation (format_type).
+	// KeepRefused: it keeps an empty VM of every creation it refused.
+	OldDisks, KeepRefused bool
+	// Hosts: the nodes, as SCP lists them; none unless a test sets them.
+	Hosts []map[string]interface{}
 	// FailCores: an edit of a VM's cores is refused with this text.
 	FailCores string
 	// FailStops: the next N power-offs are refused the way SCP 6.12.0 did
@@ -75,6 +96,26 @@ type Fake struct {
 	// StopsAnyway: such a refused power-off still powers the VM off.
 	FailStops   int
 	StopsAnyway bool
+	// SlowStart: the status a VM shows from the order to start it until Start
+	// ("": it runs at once). Another order is refused meanwhile. What a real
+	// SCP shows and says then has not been seen.
+	SlowStart string
+	// Chokes: an order with this word in its body is not carried out, and is
+	// answered with an error of SCP's own as FailStops is.
+	Chokes string
+	// TasksStay: SCP carries out its orders and leaves their tasks on "waiting"
+	// for good, as SCP 6.12 was seen doing (2026-12-25). A failed one fails.
+	TasksStay bool
+	// TaskSays: what SCP says of a task that it has carried out, instead of
+	// "finish": a status and a text. "500": it cannot show the task (HTTP 500,
+	// seen on SCP 6.12, 2026-12-25). nil: the truth.
+	TaskSays func() (status, desc string)
+	// KeepSnaps: the next N removals of a snapshot are taken and not carried out;
+	// HideSnaps: the next N lists of a VM's snapshots are empty (both seen
+	// together on SCP 6.12, 2026-12-25; what TaskSays gives is said of the task).
+	KeepSnaps, HideSnaps int
+	// NotTracked: a disk whose writes are not recorded, although the VM's are.
+	NotTracked string
 	// VM tags (the client's tags.go; the fake follows the document, no
 	// real SCP was seen doing this). TagsBare: the tag list is answered
 	// as a bare list, as the document's sample, not paged. NoTagAPI: the
@@ -114,6 +155,9 @@ type Fake struct {
 	ca         []byte
 	transports []string
 	areaWindow int64
+	areaStop   *int64
+	portLimit  int
+	stores     []map[string]interface{} // SetDatastore
 }
 
 type fq struct {
@@ -383,6 +427,48 @@ func (f *Fake) checkSignature(r *http.Request, body []byte) string {
 }
 
 func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	how := ""
+	if f.Lose != nil {
+		how = f.Lose(r.Method, r.URL.Path)
+	}
+	f.mu.Unlock()
+	if how == "" {
+		f.answer(w, r)
+		return
+	}
+	if how == "403" {
+		f.reply(w, 403, 403, "The account is not allowed to do this.", nil)
+		return
+	}
+	if how == "later" {
+		f.reply(w, 400, -1, "Updating this VM, please try again later.", nil)
+		return
+	}
+	if strings.HasPrefix(how, "500:") {
+		f.reply(w, 500, -1, how[len("500:"):], nil)
+		return
+	}
+	if strings.HasPrefix(how, "done-") {
+		f.answer(httptest.NewRecorder(), r)
+	}
+	if strings.HasSuffix(how, "500") {
+		f.reply(w, 500, -1, Busy500, nil)
+		return
+	}
+	if strings.HasSuffix(how, "late") {
+		f.reply(w, 403, 403, "Request timed out", nil)
+		return
+	}
+	if strings.HasSuffix(how, "502") {
+		w.WriteHeader(http.StatusBadGateway)
+		io.WriteString(w, "<html><h1>502 Bad Gateway</h1></html>")
+		return
+	}
+	panic(http.ErrAbortHandler) // the connection ends without an answer
+}
+
+func (f *Fake) answer(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -409,6 +495,10 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if f.Chokes != "" && strings.Contains(string(body), f.Chokes) {
+		f.reply(w, 500, -1, "<attribute 'message' of 'exceptions.BaseException' objects>", nil)
+		return
+	}
 	q := r.URL.Query()
 	parts := strings.Split(strings.Trim(p, "/"), "/")
 	if f.backup(w, r, p, parts, in) {
@@ -425,7 +515,7 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "GET" && p == "/janus/20210725/clusters":
 		f.page(w, q, f.clusters)
 	case r.Method == "GET" && p == "/janus/20190725/hosts":
-		f.page(w, q, nil)
+		f.page(w, q, f.Hosts)
 	case r.Method == "GET" && p == "/janus/20190725/projects":
 		f.page(w, q, f.projects)
 	case r.Method == "GET" && p == "/janus/20180725/vpcs":
@@ -475,7 +565,17 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		st, prog := tk.status, 100
-		if tk.left > 0 {
+		if f.TaskSays != nil && st == "finish" {
+			st, desc := f.TaskSays()
+			if st == "500" {
+				f.reply(w, 500, -1, "Failed to obtain the task.", nil)
+				return
+			}
+			f.reply(w, 200, 0, "", map[string]interface{}{"task_id": parts[3], "status": st, "progress": "51", "description": desc})
+			return
+		} else if f.TasksStay && st == "finish" {
+			st, prog = "waiting", 0
+		} else if tk.left > 0 {
 			tk.left--
 			st, prog = "doing", 50
 		} else if st == "failure" {
@@ -505,7 +605,13 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.reply(w, 500, -1, "<attribute 'message' of 'exceptions.BaseException' objects>", nil)
 			return
 		}
-		if parts[4] == "start" {
+		if parts[4] == "start" && s["_starting"] == true {
+			f.reply(w, 400, 400, "The VM is being operated. Try again later.", nil)
+			return
+		}
+		if parts[4] == "start" && f.SlowStart != "" {
+			s["_starting"], s["status"] = true, f.SlowStart
+		} else if parts[4] == "start" {
 			s["status"], s["power_state"] = "running", "on"
 		} else {
 			s["status"], s["power_state"] = "stopped", "off"
@@ -520,9 +626,15 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (f *Fake) Start(name string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.StartNow(name)
+}
+
+// StartNow is Start from within Lose, which is called with the stand-in locked.
+func (f *Fake) StartNow(name string) {
 	for _, s := range f.servers {
 		if s["name"] == name {
 			s["status"], s["power_state"] = "running", "on"
+			delete(s, "_starting")
 		}
 	}
 }
@@ -735,6 +847,10 @@ func (f *Fake) edit(w http.ResponseWriter, id string, in map[string]interface{})
 				}
 				card["model"] = strings.ToLower(m)
 				changes = append(changes, fmt.Sprintf("NIC%v model -> %s", nm["vif_id"], m))
+			}
+			if v, has := nm["connect"].(float64); has && fmt.Sprint(v) != fmt.Sprint(card["connect"]) {
+				card["connect"] = v
+				changes = append(changes, fmt.Sprintf("NIC%v connect -> %v", nm["vif_id"], v))
 			}
 			if v, _ := nm["vpc_id"].(string); v != "" {
 				card["vpc_id"], card["subnet_id"], card["network_type"], card["device_id"], card["name"] = v, nm["subnet_id"], "vpc", nil, ""

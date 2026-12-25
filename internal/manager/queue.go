@@ -19,6 +19,9 @@ import (
 //
 //   - the platform host it reads from (an ESXi host), when the reader says
 //     which (inventory.Machine.Host): starts at 1 at once;
+//   - the cluster it reads from, where the hosts share one storage (a Nutanix
+//     cluster: inventory.Machine.StorageCluster): every number of a host,
+//     once for each node of the cluster;
 //   - the datastore the new VM writes to (an HCI destination's storage;
 //     destinations on the same datastore share it): starts at 4;
 //   - the site, when the source is read through a collector or reaches the
@@ -33,7 +36,11 @@ import (
 // fixed number instead). A machine that waits says what it waits for and
 // its place in that line.
 //
-// A cutover never waits: neither its final copy nor the copy before it.
+// A cutover never waits for another machine's copy: neither its final copy, nor
+// the copies before it (its own or its application group's: forCutover), nor
+// the one made ahead of its planned time (aheadDue). The machines of one group
+// take turns among themselves: forty that are cut over together do not read one
+// host at once while they all still serve.
 
 // turnKey is what the turns of a host go by: the platform and the host of a
 // source, or "" when the source does not say.
@@ -46,10 +53,28 @@ func turnKey(n *Node) string {
 
 const (
 	gateHost = iota
+	gateCluster
 	gateStore
 	gateSite
 	gateTotal
 )
+
+// clusterKey: the cluster a source is read from, "" for any other source. A
+// gate of its own and not turnKey: a cutover's final copy has the host it
+// reads for itself (cutoverfirst.go), and a cluster is too much for that. A
+// first copy of days would be stopped by every cutover of another machine.
+func clusterKey(n *Node) string {
+	if n == nil || n.Machine == nil || n.Machine.StorageCluster == "" {
+		return ""
+	}
+	return "@cluster:" + n.Machine.Platform + "/" + n.Machine.StorageCluster
+}
+
+// perHost: the gate goes by the numbers for one host.
+func perHost(key string) bool {
+	k := gateKind(key)
+	return k == gateHost || k == gateCluster
+}
 
 const totalKey = "@total"
 
@@ -57,6 +82,8 @@ func gateKind(key string) int {
 	switch {
 	case key == totalKey:
 		return gateTotal
+	case strings.HasPrefix(key, "@cluster:"):
+		return gateCluster
 	case strings.HasPrefix(key, "@ds:"):
 		return gateStore
 	case strings.HasPrefix(key, "@site:"):
@@ -73,12 +100,22 @@ const (
 	totalCeil             = 100
 )
 
-func gateStart(key string) int {
+// gateStart: m.mu held.
+func (m *Manager) gateStart(key string) int {
 	switch gateKind(key) {
 	case gateStore:
 		return storeStart
 	case gateSite:
 		return siteStart
+	}
+	return m.gateNodes(key)
+}
+
+// gateNodes: how many hosts stand behind a gate that goes by the numbers for
+// one. m.mu held.
+func (m *Manager) gateNodes(key string) int {
+	if hp := m.pace[key]; hp != nil && hp.nodes > 1 {
+		return hp.nodes
 	}
 	return 1
 }
@@ -93,7 +130,7 @@ func (m *Manager) gateCeil(key string) int {
 	case gateTotal:
 		return orDefault(m.Options.CopiesTotalMax, totalCeil)
 	}
-	return m.paceCeil()
+	return m.paceCeil() * m.gateNodes(key)
 }
 
 func orDefault(v, def int) int {
@@ -106,12 +143,15 @@ func orDefault(v, def int) int {
 // gateLimit is how many copies may pass a gate at once now. m.mu held.
 func (m *Manager) gateLimit(key string) int {
 	switch gateKind(key) {
-	case gateHost:
+	case gateHost, gateCluster:
 		return m.hostLimit(key)
 	case gateTotal:
 		return m.gateCeil(key)
 	}
 	n := m.paceLimit(key)
+	if hp := m.pace[key]; hp != nil {
+		n += hp.extra
+	}
 	if c := m.gateCeil(key); n > c {
 		n = c
 	}
@@ -121,6 +161,8 @@ func (m *Manager) gateLimit(key string) int {
 // gateLabel says a gate in words.
 func gateLabel(key string) string {
 	switch gateKind(key) {
+	case gateCluster:
+		return "cluster " + paceHost(key)
 	case gateStore:
 		return "datastore " + strings.TrimPrefix(key, "@ds:")
 	case gateSite:
@@ -201,6 +243,10 @@ func siteKey(n *Node) string {
 func (m *Manager) gatesOf(j *Job, src *Node) []string {
 	g := make([]string, 0, 4)
 	if k := turnKey(src); k != "" {
+		g = append(g, k)
+	}
+	if k := clusterKey(src); k != "" {
+		m.paceOf(k).nodes = src.Machine.StorageNodes
 		g = append(g, k)
 	}
 	g = append(g, m.storeKey(j))
@@ -285,6 +331,8 @@ func (m *Manager) blockedBy(j *Job, src *Node) (string, []*Job) {
 	return full[0], busy[full[0]]
 }
 
+// fullGates: the gates of j that are full, and the copies in them that it takes
+// turns with. m.mu held.
 func (m *Manager) fullGates(j *Job, src *Node) ([]string, map[string][]*Job) {
 	idx := m.idx
 	if idx == nil {
@@ -292,14 +340,38 @@ func (m *Manager) fullGates(j *Job, src *Node) ([]string, map[string][]*Job) {
 	}
 	var full []string
 	busy := map[string][]*Job{}
+	first := m.goesFirst(j)
 	for _, k := range m.gatesOf(j, src) {
 		b := busyAt(idx, k, j)
-		if len(b) >= m.gateLimit(k) {
+		if first {
+			b = m.ofItsGroup(j, b)
+		}
+		if len(b) >= m.gateLimit(k) || !m.flowTakes(j, k, len(b)) {
 			full = append(full, k)
 			busy[k] = b
 		}
 	}
 	return full, busy
+}
+
+// goesFirst: the copy that j makes now does not stand in the line behind other
+// machines' copies. m.mu held.
+func (m *Manager) goesFirst(j *Job) bool { return j.AheadOfLine || m.forCutover(j) || m.aheadDue(j) }
+
+// ofItsGroup: those of js that a copy of j takes turns with all the same: the
+// others that the cutover of its application group makes before the final
+// copies. Not the copy right before j's own final one: the application may be
+// down by then. m.mu held.
+func (m *Manager) ofItsGroup(j *Job, js []*Job) (out []*Job) {
+	if j.AheadOfLine || j.ThenCutover || j.cutoverNow || !m.groupKeepsCopies(j) {
+		return nil
+	}
+	for _, o := range js {
+		if o.AppGroup == j.AppGroup && m.groupKeepsCopies(o) {
+			out = append(out, o)
+		}
+	}
+	return out
 }
 
 // queueIfBusy makes j wait when a gate it passes is full, and reports
@@ -309,9 +381,10 @@ func (m *Manager) queueIfBusy(j *Job, src *Node) bool {
 	if len(full) == 0 {
 		return false
 	}
-	// One gate full and it is time to try one more there: the copy starts
-	// as that try.
-	if len(full) == 1 && len(busy[full[0]]) > 0 && m.paceTry(j, full[0], busy[full[0]]) {
+	// It is time to try one more at every gate that is full: the copy starts
+	// as that try. Gates that let as many copies through are full together,
+	// for ever if each waited to be the only one.
+	if m.paceTry(j, full, busy) {
 		return false
 	}
 	key := full[0]
@@ -320,10 +393,16 @@ func (m *Manager) queueIfBusy(j *Job, src *Node) bool {
 		behind = b[0].Name
 	}
 	limit := m.gateLimit(key)
+	if n := len(busy[key]); n < limit && n > 0 {
+		limit = n // one more only after a look at those (flowTakes)
+	}
 	if j.QueuedAt == nil {
 		now := time.Now()
 		j.QueuedAt, j.WaitFrom = &now, nil
-		auto := gateKind(key) == gateStore || gateKind(key) == gateSite || gateKind(key) == gateHost && m.paceAuto()
+		if j.State != "failed" {
+			j.Detail = "" // of something before this copy; queueTick says the place in the line
+		}
+		auto := gateKind(key) == gateStore || gateKind(key) == gateSite || perHost(key) && m.paceAuto()
 		how := map[bool]string{true: "as far as the manager has found (it tries one more from time to time)", false: "(the number set in Settings)"}[auto]
 		var msg string
 		f := trace.F{"waits_for": gateLabel(key), "behind": behind, "at_once": limit, "automatic": auto}
@@ -340,9 +419,31 @@ func (m *Manager) queueIfBusy(j *Job, src *Node) bool {
 	return true
 }
 
-// queueTick starts the waiting copies whose gates have room, the one that
-// waited longest first, and gives each one still waiting its place in its
-// line. m.mu held.
+// sayInLine adds to the answer of an order to copy that the copy waits its
+// turn, for what, and its place in that line.
+func (m *Manager) sayInLine(id string, out map[string]interface{}) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j := m.Jobs[id]
+	if j == nil || j.QueuedAt == nil {
+		return
+	}
+	pos, n := 1, 0
+	for _, o := range m.Jobs {
+		if o.QueuedAt == nil || o.Paused || o.queueKey != j.queueKey {
+			continue
+		}
+		n++
+		if o.QueuedAt.Before(*j.QueuedAt) || o.QueuedAt.Equal(*j.QueuedAt) && o.ID < j.ID {
+			pos++
+		}
+	}
+	out["queued"], out["queue_for"], out["queue_pos"], out["queue_len"] = true, j.QueueFor, pos, n
+}
+
+// queueTick starts the waiting copies whose gates have room, those of a cutover
+// first and then the one that waited longest, and gives each one still waiting
+// its place in its line. m.mu held.
 func (m *Manager) queueTick() {
 	var q []*Job
 	for _, j := range m.Jobs {
@@ -357,13 +458,20 @@ func (m *Manager) queueTick() {
 		m.idx = m.buildRunIdx()
 		defer func() { m.idx = nil }()
 	}
+	first := map[*Job]bool{}
+	for _, j := range q {
+		first[j] = m.goesFirst(j)
+	}
 	sort.Slice(q, func(a, b int) bool {
+		if first[q[a]] != first[q[b]] {
+			return first[q[a]]
+		}
 		if !q[a].QueuedAt.Equal(*q[b].QueuedAt) {
 			return q[a].QueuedAt.Before(*q[b].QueuedAt)
 		}
 		return q[a].ID < q[b].ID
 	})
-	lines := map[string][]*Job{}
+	lines, away := map[string][]*Job{}, map[*Job]bool{}
 	var order []string
 	for _, j := range q {
 		if j.busy != "" {
@@ -379,7 +487,9 @@ func (m *Manager) queueTick() {
 		if j.WaitFrom != nil {
 			since = *j.WaitFrom // a paused copy: only its waiting counts
 		}
-		if err := m.startPass(j, false); err != nil {
+		if away[j] = m.pcAway(j, false); away[j] {
+			// It keeps its place, and the next one goes.
+		} else if err := m.startPass(j, false); err != nil {
 			// The source or the new VM is not there any more: the turn is
 			// given up; a schedule tries again at its next time.
 			j.QueuedAt, j.QueuedBehind, j.QueueFor, j.QueuePos, j.QueueLen = nil, "", "", 0, 0
@@ -395,6 +505,10 @@ func (m *Manager) queueTick() {
 			j.logStep(trace.Info, "copy.wait-turn", trace.PhOK, fmt.Sprintf("its turn came after %s: the copy starts", m.now().Sub(since).Round(time.Second)), nil)
 			continue
 		}
+		if j.queueKey == "" { // a PC away since before this manager started
+			j.Detail = awayInLine
+			continue
+		}
 		if _, ok := lines[j.queueKey]; !ok {
 			order = append(order, j.queueKey)
 		}
@@ -403,11 +517,18 @@ func (m *Manager) queueTick() {
 	for _, k := range order {
 		js := lines[k]
 		limit := m.gateLimit(k)
+		if n := len(busyAt(m.idx, k, nil)); flowGate(k) && n < limit && n >= m.paceLimit(k) {
+			limit = n // as above
+		}
 		for i, j := range js {
-			if j.QueuePos != i+1 || j.QueueLen != len(js) {
+			if j.QueuePos != i+1 || j.QueueLen != len(js) || away[j] != (j.Detail == awayInLine) && j.State != "failed" {
 				j.QueuePos, j.QueueLen = i+1, len(js)
-				if j.State != "failed" && (j.Detail == "" || strings.HasPrefix(j.Detail, "waits its turn")) {
+				// "waits: ...": what it waited for before it came into the line.
+				if j.State != "failed" && (j.Detail == "" || strings.HasPrefix(j.Detail, "waits its turn") || strings.HasPrefix(j.Detail, "waits: ") && j.SourceWait == nil && j.CollectorWait == nil && j.ReaderWait == nil) {
 					j.Detail = fmt.Sprintf("waits its turn: %s takes %d at once; place %d of %d in its line", gateLabel(k), limit, i+1, len(js))
+				}
+				if away[j] && j.State != "failed" {
+					j.Detail = awayInLine
 				}
 				m.save()
 			}

@@ -47,7 +47,7 @@ type TargetInfo struct {
 // most tests; the rest provokes the situations a real target can create.
 type Config struct {
 	TargetName string            // default DefaultTargetName
-	LUNs       map[uint64][]byte // backing data per LUN; never written
+	LUNs       map[uint64][]byte // backing data per LUN; never written. nil: no target of its own, only those of AddTarget
 	BlockSizes map[uint64]int    // block size per LUN (default 512); data length must be a multiple
 
 	// Redirect adds a second listener that acts as the portal: it
@@ -78,8 +78,8 @@ type Config struct {
 	LoginTextChunk           int  // split login answers into PDUs of this many text bytes (C bit)
 	TextChunk                int  // split the SendTargets answer the same way
 	ProposeVendorKey         bool // propose X-com.example.Probe=Yes in the operational stage
-	// Targets is the discovery answer. Default: this target at the
-	// target listener's address.
+	// Targets is the discovery answer. Default: every target served, at
+	// the target listener's address.
 	Targets []TargetInfo
 
 	NOPInterval    time.Duration    // send NOP-In pings this often
@@ -127,6 +127,52 @@ type Target struct {
 	tsih        uint16
 	closed      bool
 	wg          sync.WaitGroup
+	served      []served // in the order they were added
+}
+
+// served is one target name and its LUNs.
+type served struct {
+	name string
+	luns map[uint64][]byte
+	at   string // where the portal redirects its logins
+}
+
+// AddTarget serves another target name on the same listeners, as a storage
+// cluster does that shows every volume through one portal. at is the
+// address the portal redirects its logins to ("": Config.RedirectAddress).
+func (tg *Target) AddTarget(name string, luns map[uint64][]byte, at string) {
+	tg.mu.Lock()
+	defer tg.mu.Unlock()
+	if at == "" {
+		at = tg.cfg.RedirectAddress
+	}
+	tg.served = append(tg.served, served{name, luns, at})
+}
+
+// find is the target of a login; nil: not served here.
+func (tg *Target) find(name string) *served {
+	tg.mu.Lock()
+	defer tg.mu.Unlock()
+	for i := range tg.served {
+		if tg.served[i].name == name {
+			return &tg.served[i]
+		}
+	}
+	return nil
+}
+
+// targets is the discovery answer.
+func (tg *Target) targets() []TargetInfo {
+	if tg.cfg.Targets != nil {
+		return tg.cfg.Targets
+	}
+	tg.mu.Lock()
+	defer tg.mu.Unlock()
+	var l []TargetInfo
+	for _, s := range tg.served {
+		l = append(l, TargetInfo{Name: s.name, Addresses: []string{tg.ln.Addr().String() + ",1"}})
+	}
+	return l
 }
 
 // Start starts a fake target and closes it when the test ends.
@@ -155,16 +201,16 @@ func Start(t testing.TB, cfg Config) *Target {
 	}
 	tg := &Target{t: t, cfg: cfg, ln: ln, unitAttention: int32(cfg.UnitAttentions),
 		conns: map[net.Conn]bool{}, fconns: map[*fconn]bool{}}
-	if tg.cfg.Targets == nil {
-		tg.cfg.Targets = []TargetInfo{{Name: cfg.TargetName, Addresses: []string{ln.Addr().String() + ",1"}}}
+	if tg.cfg.RedirectAddress == "" {
+		tg.cfg.RedirectAddress = ln.Addr().String() + ",1"
+	}
+	if cfg.LUNs != nil {
+		tg.AddTarget(cfg.TargetName, cfg.LUNs, "")
 	}
 	if cfg.Redirect || cfg.RedirectFrom {
 		if tg.portal, err = net.Listen("tcp", "127.0.0.1:0"); err != nil {
 			ln.Close()
 			t.Fatalf("iscsitest: %v", err)
-		}
-		if tg.cfg.RedirectAddress == "" {
-			tg.cfg.RedirectAddress = ln.Addr().String() + ",1"
 		}
 		tg.wg.Add(1)
 		go tg.serve(tg.portal, true)
@@ -463,6 +509,7 @@ type fconn struct {
 	discover bool
 	initRecv int
 	maxBurst int
+	luns     map[uint64][]byte // of the target logged in to
 
 	smu        sync.Mutex
 	statSN     uint32
@@ -676,7 +723,7 @@ func (fc *fconn) text(p *pdu) {
 			tg.problem("text request without SendTargets=All: %v", kvs)
 		}
 		var all []kv
-		for _, t := range tg.cfg.Targets {
+		for _, t := range tg.targets() {
 			all = append(all, kv{"TargetName", t.Name})
 			for _, a := range t.Addresses {
 				all = append(all, kv{"TargetAddress", a})
@@ -779,17 +826,22 @@ func (fc *fconn) login() bool {
 					tg.mu.Lock()
 					tg.redirects++
 					tg.mu.Unlock()
-					status := uint16(0x0101)
+					status, at := uint16(0x0101), cfg.RedirectAddress
 					if cfg.RedirectPermanent {
 						status = 0x0102
 					}
-					fc.answer(p, isid, status, false, cur, 0, []kv{{"TargetAddress", cfg.RedirectAddress}}, 0)
+					if to := tg.find(value(kvs, "TargetName")); to != nil {
+						at = to.at
+					}
+					fc.answer(p, isid, status, false, cur, 0, []kv{{"TargetAddress", at}}, 0)
 					return false
 				}
-				if value(kvs, "TargetName") != cfg.TargetName {
+				to := tg.find(value(kvs, "TargetName"))
+				if to == nil {
 					fc.answer(p, isid, 0x0203, false, cur, 0, nil, 0)
 					return false
 				}
+				fc.luns = to.luns
 				tg.mu.Lock()
 				tg.attempts++
 				n := tg.attempts
@@ -1003,7 +1055,7 @@ func (fc *fconn) data(itt uint32, data []byte, edtl uint32, dropAfter int) {
 
 func (fc *fconn) scsi(itt uint32, lun uint64, cdb [16]byte, edtl uint32) {
 	tg := fc.tg
-	data, ok := tg.cfg.LUNs[lun]
+	data, ok := fc.luns[lun]
 	bs := blockSize(&tg.cfg, lun)
 	switch cdb[0] {
 	case 0x00: // TEST UNIT READY
@@ -1014,7 +1066,7 @@ func (fc *fconn) scsi(itt uint32, lun uint64, cdb [16]byte, edtl uint32) {
 		fc.data(itt, nil, edtl, 0)
 	case 0xa0: // REPORT LUNS
 		var nums []uint64
-		for n := range tg.cfg.LUNs {
+		for n := range fc.luns {
 			nums = append(nums, n)
 		}
 		sort.Slice(nums, func(a, b int) bool { return nums[a] < nums[b] })

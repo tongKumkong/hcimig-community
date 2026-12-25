@@ -454,6 +454,10 @@ async function walk(n, base, token, opts) {
   // send them (it had neither until 2026-12-22, and no run noticed).
   await step(op, 'operator: Add a Linux machine', async () => {
     await visit(op, '#/add/linux', 2500);
+    // The command comes with the card of the machine's system.
+    if (main(op).querySelector('pre')) throw new Error('a command is shown before the system is chosen');
+    const card = main(op).querySelector('[data-systems="linux"]').querySelectorAll('input').filter((x) => x.value === 'now')[0];
+    card.checked = true; card.dispatchEvent(mkEvent('change')); await op.timers.advance(50);
     const cmd = main(op).querySelector('pre');
     if (!cmd || !/HCIMIG_ENROLL=/.test(cmd.textContent)) throw new Error('no install command for an operator: ' + main(op).textContent.slice(0, 300));
     if (!op.HC.app.S || !op.HC.app.S.scoped) throw new Error('the operator does not start from the scoped shell');

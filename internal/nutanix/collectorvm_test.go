@@ -183,7 +183,7 @@ func TestCollectorVMCreatePowerRemove(t *testing.T) {
 	}
 	b := vm.created
 	got := fmt.Sprint(b)
-	if b["num_vcpus"] != 2.0 || b["num_cores_per_vcpu"] != 1.0 || b["memory_mb"] != 4096.0 || b["description"] != CollectorNote {
+	if b["num_vcpus"] != 4.0 || b["num_cores_per_vcpu"] != 1.0 || b["memory_mb"] != 4096.0 || b["description"] != CollectorNote {
 		t.Fatalf("sizes: %s", got)
 	}
 	disks := b["vm_disks"].([]interface{})

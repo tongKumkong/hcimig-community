@@ -126,7 +126,7 @@ func TestSourceOffFirstWhatFollows(t *testing.T) {
 	m.Action(j.ID, "stop", "")
 	m.report(src.ID, src.Secret, &Report{Job: j.ID, Pass: j.PassNo, Done: true, Stopped: true, Error: "stopped by the operator"})
 	m.mu.Lock()
-	if !strings.Contains(j.Detail, "is asked to start again") {
+	if !strings.Contains(j.Detail, "is started again through its platform") {
 		t.Fatalf("detail after the stop: %q", j.Detail)
 	}
 	m.srcBackOnTick()
@@ -138,12 +138,12 @@ func TestSourceOffFirstWhatFollows(t *testing.T) {
 	m, j, src = rig()
 	m.report(src.ID, src.Secret, &Report{Job: j.ID, Pass: j.PassNo, Done: true, Error: "the guest could not be adapted"})
 	m.mu.Lock()
-	src.LastSeen = time.Now().Add(-time.Hour)
+	src.LastSeen, m.upSince = time.Now().Add(-time.Hour), time.Now().Add(-time.Hour)
 	n := len(src.queue)
 	m.srcBackOnTick()
 	said := false
 	for _, l := range j.Log {
-		said = said || strings.Contains(l, "THE SOURCE IS STILL OFF")
+		said = said || strings.Contains(l, stillOff)
 	}
 	if !said || len(src.queue) != n {
 		t.Fatalf("with a silent reader: said %v, %d new command(s)", said, len(src.queue)-n)
@@ -176,7 +176,9 @@ func TestShutdownFirstOnlyWhereItFits(t *testing.T) {
 		{"Hyper-V, shut down", &Job{SourceAfter: "shutdown"}, &Node{Machine: &inventory.Machine{Platform: "hyperv"}}, true},
 		{"Hyper-V, kept", &Job{SourceAfter: "keep"}, &Node{Machine: &inventory.Machine{Platform: "hyperv"}}, false},
 		{"Hyper-V, the old order by the job's setting", &Job{SourceAfter: "shutdown", Params: map[string]string{"shutdown_order": "after"}}, &Node{Machine: &inventory.Machine{Platform: "hyperv"}}, false},
-		{"Nutanix", &Job{SourceAfter: "shutdown"}, &Node{Machine: &inventory.Machine{Platform: "nutanix"}}, false},
+		{"Nutanix, shut down", &Job{SourceAfter: "shutdown"}, &Node{Machine: &inventory.Machine{Platform: "nutanix", OffFirst: true}}, true},
+		{"Nutanix, kept", &Job{SourceAfter: "keep"}, &Node{Machine: &inventory.Machine{Platform: "nutanix", OffFirst: true}}, false},
+		{"Nutanix, a reader of an earlier release, which could not start it again", &Job{SourceAfter: "shutdown"}, &Node{Machine: &inventory.Machine{Platform: "nutanix"}}, false},
 		{"SCP, shut down", &Job{SourceAfter: "shutdown"}, &Node{Machine: &inventory.Machine{Platform: "scp"}}, true},
 		{"SCP, kept", &Job{SourceAfter: "keep"}, &Node{Machine: &inventory.Machine{Platform: "scp"}}, false},
 		{"no source", &Job{SourceAfter: "shutdown"}, nil, false},
@@ -295,11 +297,11 @@ func TestDisconnectBeforeTheFinalCopy(t *testing.T) {
 	m, j, src = rig("vmware")
 	m.report(src.ID, src.Secret, &Report{Job: j.ID, Pass: j.PassNo, Done: true, Error: "the guest could not be adapted"})
 	m.mu.Lock()
-	src.LastSeen = time.Now().Add(-time.Hour)
+	src.LastSeen, m.upSince = time.Now().Add(-time.Hour), time.Now().Add(-time.Hour)
 	n := len(src.queue)
 	m.srcBackOnTick()
-	if logged(j, "THE SOURCE IS STILL OFF THE NETWORK") != 1 || len(src.queue) != n {
-		t.Fatalf("with a silent reader: %d line(s), %d new command(s)", logged(j, "THE SOURCE IS STILL OFF THE NETWORK"), len(src.queue)-n)
+	if logged(j, "The source is still off the network") != 1 || len(src.queue) != n {
+		t.Fatalf("with a silent reader: %d line(s), %d new command(s)", logged(j, "The source is still off the network"), len(src.queue)-n)
 	}
 	m.mu.Unlock()
 }
@@ -323,7 +325,8 @@ func TestDisconnectFirstOnlyWhereItFits(t *testing.T) {
 		{"the old order by the job's setting", &Job{SourceAfter: "disconnect", Params: map[string]string{"shutdown_order": "after"}}, hv, false},
 		{"a machine with the agent", &Job{SourceAfter: "disconnect"}, &Node{Machine: &inventory.Machine{Platform: "windows"}, AgentFiles: &inventory.AgentFiles{}}, false},
 		{"a machine on the boot image", &Job{SourceAfter: "disconnect"}, &Node{Machine: &inventory.Machine{Platform: "linux", BootImage: true}}, false},
-		{"Nutanix", &Job{SourceAfter: "disconnect"}, &Node{Machine: &inventory.Machine{Platform: "nutanix"}}, false},
+		{"Nutanix, disconnect", &Job{SourceAfter: "disconnect"}, &Node{Machine: &inventory.Machine{Platform: "nutanix", OffFirst: true}}, true},
+		{"Nutanix, a reader of an earlier release", &Job{SourceAfter: "disconnect"}, &Node{Machine: &inventory.Machine{Platform: "nutanix"}}, false},
 		{"no source", &Job{SourceAfter: "disconnect"}, nil, false},
 	} {
 		if got := disconnectFirst(c.j, c.src); got != c.want {

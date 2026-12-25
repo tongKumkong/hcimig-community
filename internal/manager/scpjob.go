@@ -88,7 +88,7 @@ func (m *Manager) scpConnFor(name string) (*Connection, error) {
 	}
 	switch len(all) {
 	case 0:
-		return nil, errors.New("there is no SCP connection: add one first (Connections, kind scp)")
+		return nil, errors.New("there is no SCP connection: add one first (Destinations, \"Add an SCP\")")
 	case 1:
 		return all[0], nil
 	}
@@ -591,7 +591,7 @@ func (m *Manager) handOver(j *Job) error {
 	}
 	cfg := m.scpConfig(c)
 	if j.VM == nil {
-		return m.handOverEnd(j, errors.New("the job has no new VM"))
+		return m.handOverEnd(j, errors.New("this machine has no new VM"))
 	}
 	name, pool, tenant := j.VM.Name, t.Pool, t.Tenant
 	var macs []string
@@ -620,6 +620,7 @@ func (m *Manager) handOver(j *Job) error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), findWait+3*scpStepTimeout)
 		defer cancel()
+		ctx = scp.Telling(ctx, func(msg string) { m.locked(func() { j.logf("%s", msg) }) })
 		// scp.find
 		var sp *trace.Span
 		m.locked(func() {
@@ -930,15 +931,18 @@ func handOverOpen(j *Job) bool {
 // then nothing of the machine runs: that is said, not "was not touched"
 // (2026-12-22).
 func handOverSrc(j *Job) string {
-	const either = "hand over again, or start it under the admin project (Start outside the tenant)"
-	const giveUp = "hand over again, start it under the admin project (Start outside the tenant), or give the cutover up, which brings the source back"
+	const either = "hand over again, or start the new VM under the admin project (Start outside the tenant). What the source writes after the final copy is not on the new VM: if it was in use since, give this cutover up and cut over again"
+	const giveUp = "hand over again, start the new VM under the admin project (Start outside the tenant), or give this cutover up, which brings the source back"
 	switch {
 	case j.SrcOffFirst:
-		return "THE SOURCE IS OFF: it was shut down before the final copy, so nothing of this machine runs now: " + giveUp
+		return "the source is off: it was shut down before the final copy, so nobody can use this machine now. " + sentenceStart(giveUp)
 	case j.SrcNetOffFirst:
-		return "THE SOURCE IS OFF THE NETWORK: its network cards were disconnected before the final copy, so nobody reaches this machine now: " + giveUp
+		return "the source is off the network since before the final copy, so nobody can use this machine now. " + sentenceStart(giveUp)
 	}
-	return "the source was not touched: " + either
+	if s := servicesOut(j); s != "" {
+		return s + ". " + sentenceStart(giveUp)
+	}
+	return "nothing was done to the source. " + sentenceStart(either)
 }
 
 // handOverGiveUp ends a cutover whose hand-over failed without starting the
@@ -957,14 +961,9 @@ func (m *Manager) handOverGiveUp(j *Job, why, step string, f trace.F) {
 // handOverFailed: the cutover stays done; what is missing is said, and the
 // rest of the cutover waits for "Hand over again". m.mu held.
 func (m *Manager) handOverFailed(j *Job, err error) {
-	t := j.Target
-	where := "tenant " + orText(t.TenantName, t.Tenant)
-	if t.Tenant == "" {
-		where = "its SCP group and networks"
-	}
 	j.State = "done"
 	j.SCP.Pending = true
-	j.Detail = fmt.Sprintf("cut over; not yet in %s: %s. The new VM is ready but not started, and %s", where, poolNamed(t, err.Error()), handOverSrc(j))
+	j.Detail = fmt.Sprintf("cut over; not yet in %s: %s. The new VM is ready but not started, and %s", handOverTo(j), poolNamed(j.Target, err.Error()), handOverSrc(j))
 	j.logStep(trace.Warn, "scp.place", trace.PhFail, j.Detail, trace.F{"error": err.Error()})
 	m.save()
 }
@@ -1008,7 +1007,7 @@ func (m *Manager) verifyRunning(j *Job) {
 			host = "" // "<自动选择>": automatic, not a node
 		}
 		j.logStep(trace.Info, "scp.verify", trace.PhOK, fmt.Sprintf("SCP says the new VM runs (on %s)", orText(host, "a node of the pool")), nil)
-		m.checkStarted(j, "SCP took the order to start the new VM")
+		m.checkStarted(j, "SCP took the order to start the new VM at")
 		m.checkRow(j, rowStarted, rowChecked, "SCP says the new VM runs (asked "+vt.Format(checkTime)+")")
 	} else {
 		why := "it says " + orText(st.Status, "nothing")
@@ -1017,7 +1016,7 @@ func (m *Manager) verifyRunning(j *Job) {
 		}
 		h.Verify = why
 		j.logStep(trace.Warn, "scp.verify", trace.PhFail, fmt.Sprintf("SCP does not say that the new VM runs (%s): look at it in SCP", why), nil)
-		m.checkRow(j, rowStarted, rowLook, fmt.Sprintf("SCP does not say that the new VM runs (%s; asked %s): look at it in SCP", why, vt.Format(checkTime)))
+		m.checkRow(j, rowStarted, rowLook, fmt.Sprintf("SCP does not say that the new VM runs (%s; asked %s). Look at it in SCP", why, vt.Format(checkTime)))
 	}
 	m.save()
 }
@@ -1026,46 +1025,116 @@ func (m *Manager) verifyRunning(j *Job) {
 // rest of the cutover when it waited for it. m.mu held.
 func (m *Manager) handOverAgain(j *Job) error {
 	if j.Target == nil || j.Target.Pool == "" || j.SCP == nil {
-		return errors.New("this job is not handed to SCP")
+		return errors.New("this machine does not go to an SCP tenant: there is nothing to hand over")
+	}
+	if j.SCP.State == "running" {
+		return errors.New("the new VM is being handed over to SCP already")
 	}
 	if j.State != "done" {
-		return errors.New("the hand-over to SCP happens at the cutover: this job is not cut over yet")
+		return errors.New("the hand-over to SCP is part of the cutover: this machine is not cut over yet")
+	}
+	// The last failure's words do not stand there while SCP works (the lab,
+	// 2026-12-25: for a minute and a half, and it succeeded).
+	waits := j.SCP.Pending
+	if waits {
+		if _, err := m.lastSteps(j); err != nil {
+			return err // SCP is not asked for what could not go on
+		}
+		j.State, j.Detail = "cutover", "the last steps of the cutover: the new VM is handed over to "+handOverTo(j)
+	} else {
+		j.Detail = "cut over and started; the new VM is handed over to " + handOverTo(j) + " now"
 	}
 	t0 := time.Now()
 	if err := m.routeFor(j).place(j); err != nil {
-		m.handOverFailed(j, err)
+		if waits {
+			m.handOverFailed(j, err)
+		} else {
+			handOverLater(j, poolNamed(j.Target, err.Error()))
+			m.save()
+		}
 		return err
 	}
 	j.logf("hand-over to SCP done (%s)", time.Since(t0).Round(time.Second))
-	if !j.SCP.Pending {
+	if !waits {
+		j.Detail = "cut over and started; handed over to " + handOverTo(j)
+		m.save()
 		return nil
 	}
-	j.SCP.Pending = false
+	j.State = "done" // (handOverGoesOn begins there)
 	stale := m.noteFinalAge(j, "handover")
-	src := m.Nodes[j.SourceNode]
-	told := m.sourceOff(j, src)
-	if j.StartDest {
-		st := m.starterFor(j)
-		if st == nil {
-			return errors.New("the destination cannot start the new VM: start it on the platform")
-		}
-		if err := m.startDestination(j, st, told); err != nil {
-			j.Detail = "handed over to SCP, but the new VM could not be started: " + err.Error()
-			m.save()
-			return err
-		}
-		m.verifyRunning(j)
-	} else {
-		drv, err := m.driverFor(j)
-		if err == nil {
-			m.cutoverDone(j, drv, false)
-		}
+	if err := m.handOverGoesOn(j, nil); err != nil {
+		return err
 	}
 	if stale != "" {
 		j.Detail = strings.TrimSpace(j.Detail + ". Note: " + stale)
 	}
 	m.save()
 	return nil
+}
+
+// handOverTo: where the new VM goes, in words.
+func handOverTo(j *Job) string {
+	if j.Target.Tenant == "" {
+		return "its SCP group and networks"
+	}
+	return "tenant " + orText(j.Target.TenantName, j.Target.Tenant)
+}
+
+// startedWhere: where a new VM is that was started without its hand-over.
+func startedWhere(j *Job) string {
+	if j.SCP.Allocated {
+		return "in " + handOverTo(j) + " without its network (SCP detached the card at the hand-over)"
+	}
+	return "under the admin project"
+}
+
+// handOverLater: a hand-over failed whose new VM runs since "start anyway". It is not
+// pending: called "ready but not started" (until 2026-12-25) it could be given up in use.
+func handOverLater(j *Job, why string) {
+	j.Detail = fmt.Sprintf("cut over and started %s; not yet placed in SCP: %s. Hand over again when SCP can take it", startedWhere(j), strings.TrimRight(why, "."))
+	j.logStep(trace.Warn, "scp.place", trace.PhFail, j.Detail, trace.F{"error": why})
+}
+
+// handOverGoesOn is the rest of a cutover that waited for its hand-over to
+// SCP: what was chosen for the source, then the start, as at the end of every
+// cutover (cutoverEnds). The machine counts as cutting over meanwhile: hours
+// may have passed, so the source is looked at first; a source that does not
+// go off, a start that fails and a manager that is stopped in between are
+// dealt with as anywhere else. Until 2026-12-24 it stayed "done" in all of
+// these, with both machines off, or both on. m.mu held; released during the
+// platform calls.
+func (m *Manager) handOverGoesOn(j *Job, scpErr error) error {
+	st, err := m.lastSteps(j)
+	if err != nil {
+		return err
+	}
+	j.SCP.Pending = false
+	j.State, j.Detail = "cutover", "the last steps of the cutover: the source, then the new VM"
+	m.save()
+	ended := m.cutoverEnds(j, &j.Passes[len(j.Passes)-1], st, true, scpErr, 0, nil)
+	m.save()
+	if !ended {
+		return errors.New(j.Detail)
+	}
+	return nil
+}
+
+// lastSteps: what starts the new VM at the end of such a cutover (nil: nothing
+// does), or why that end cannot be reached now. Known before the source is told
+// to go off. m.mu held.
+func (m *Manager) lastSteps(j *Job) (dest.Starter, error) {
+	st := m.starterFor(j)
+	switch {
+	case len(j.Passes) == 0:
+		return nil, errors.New("this machine has no final copy to go on from")
+	case st == nil && j.StartDest:
+		return nil, errors.New("the destination cannot start the new VM: start it on the platform")
+	case st == nil:
+		if _, err := m.driverFor(j); err != nil {
+			return nil, fmt.Errorf("the last steps of the cutover need the destination, and hcimig cannot use it now: %w. Nothing was done to the source", err)
+		}
+	}
+	return st, nil
 }
 
 // startAnyway is the action "start-anyway": a hand-over that failed is
@@ -1076,21 +1145,9 @@ func (m *Manager) startAnyway(j *Job) error {
 	if j.SCP == nil || !j.SCP.Pending || j.State != "done" {
 		return errors.New("only a cutover whose hand-over to SCP failed waits to be started")
 	}
-	where := "under the admin project"
-	if j.SCP.Allocated {
-		where = "in tenant " + orText(j.Target.TenantName, j.Target.Tenant) + " without its network (SCP detached the card at the hand-over)"
-	}
-	j.SCP.Pending = false
+	where := startedWhere(j)
 	stale := m.noteFinalAge(j, "start-anyway")
-	src := m.Nodes[j.SourceNode]
-	told := m.sourceOff(j, src)
-	st := m.starterFor(j)
-	if st == nil {
-		return errors.New("the destination cannot start the new VM: start it on the platform")
-	}
-	if err := m.startDestination(j, st, told); err != nil {
-		j.Detail = "the new VM could not be started: " + err.Error()
-		m.save()
+	if err := m.handOverGoesOn(j, errors.New(orText(j.SCP.Error, "the hand-over failed"))); err != nil {
 		return err
 	}
 	j.Detail = fmt.Sprintf("cut over and started %s; not yet placed in SCP: hand over again when SCP can take it", where)
@@ -1108,13 +1165,14 @@ func scpRestarted(j *Job) bool {
 	if j.SCP == nil || j.SCP.State != "running" {
 		return false
 	}
-	j.SCP.State, j.SCP.Error, j.SCP.Pending = "failed", "the manager restarted during the hand-over", true
-	where := "tenant " + orText(j.Target.TenantName, j.Target.Tenant)
-	if j.Target.Tenant == "" {
-		where = "its SCP group and networks"
+	const why = "the manager restarted during the hand-over"
+	j.SCP.State, j.SCP.Error = "failed", why
+	if j.State == "done" && !j.SCP.Pending {
+		handOverLater(j, why) // a later try, the new VM runs
+		return true
 	}
-	j.State = "done"
-	j.Detail = fmt.Sprintf("cut over; not yet in %s: the manager restarted during the hand-over. The new VM is ready but not started, and %s", where, handOverSrc(j))
+	j.State, j.SCP.Pending = "done", true
+	j.Detail = fmt.Sprintf("cut over; not yet in %s: %s. The new VM is ready but not started, and %s", handOverTo(j), why, handOverSrc(j))
 	j.logf("%s", j.Detail)
 	return true
 }

@@ -22,7 +22,7 @@ func TestTurnCameCountsOnlyTheWaiting(t *testing.T) {
 	w.start(b)
 	w.now = w.now.Add(20 * time.Minute) // it runs 20 minutes
 	b.pacePaused = "with 2 copies at once host esx01 answered 7.1 times slower than with one"
-	if err := m.stopPass(b, false); err != nil {
+	if err := m.stopPass(b); err != nil {
 		t.Fatal(err)
 	}
 	m.passStopped(b, true, "")

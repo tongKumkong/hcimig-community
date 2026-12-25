@@ -200,10 +200,20 @@ func (c *Client) setNICs(vm string, want func(key string, running bool) (start, 
 	if connecting {
 		what = "connecting the network cards of " + vm
 	}
-	if _, err := c.runTask("ReconfigVM_Task", vmRef(vm).xml("_this")+"<spec>"+spec.String()+"</spec>", what, timeout); err != nil {
-		return nil, fmt.Errorf("vmware: %w", err)
+	// The order says how the cards are to be, so it can be given twice: without
+	// an answer, and while another task holds the VM, it is given again. Taken for
+	// failed, cards that are disconnected would stay so when the cutover does not
+	// happen.
+	end, _ := ctx.Deadline()
+	for {
+		_, err := c.runTask("ReconfigVM_Task", vmRef(vm).xml("_this")+"<spec>"+spec.String()+"</spec>", what, time.Until(end))
+		if err == nil {
+			return changed, nil
+		}
+		if !unanswered(err) && !IsFault(err, "TaskInProgress") || !sleepCtx(ctx, c.pollMax) {
+			return nil, fmt.Errorf("vmware: %w", err)
+		}
 	}
-	return changed, nil
 }
 
 // PowerLook is what vSphere says of a VM right now: its power state, when

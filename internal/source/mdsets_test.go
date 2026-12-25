@@ -118,8 +118,8 @@ func TestMdLeftOut(t *testing.T) {
 	delete(all, "sdc")
 	delete(all, "sdf")
 	got := mdLeftOut(sets, all)
-	if len(got) != 2 || !strings.Contains(got[0], "md0 (raid1") || !strings.Contains(got[0], "has members on sdc, which is not in this migration (copied: sdb)") ||
-		!strings.Contains(got[1], "md1 (raid5") || !strings.Contains(got[1], "members on sdf, which is not in this migration (copied: sdd, sde)") {
+	if len(got) != 2 || !strings.Contains(got[0], "md0 (raid1") || !strings.Contains(got[0], "has parts on disks that are not in this migration: sdc (copied: sdb)") ||
+		!strings.Contains(got[1], "md1 (raid5") || !strings.Contains(got[1], "parts on disks that are not in this migration: sdf (copied: sdd, sde)") {
 		t.Fatalf("two disks left out: %q", got)
 	}
 	// A set with none of its disks in the copy is the operator's choice.
@@ -127,7 +127,7 @@ func TestMdLeftOut(t *testing.T) {
 		t.Fatalf("only the system disk copied: %q", got)
 	}
 	// Two disks of one set missing: "are".
-	if got := mdLeftOut(sets, map[string]bool{"sdd": true}); len(got) != 1 || !strings.Contains(got[0], "on sde, sdf, which are not in this migration") {
+	if got := mdLeftOut(sets, map[string]bool{"sdd": true}); len(got) != 1 || !strings.Contains(got[0], "not in this migration: sde, sdf (copied") {
 		t.Fatalf("two of three missing: %q", got)
 	}
 }

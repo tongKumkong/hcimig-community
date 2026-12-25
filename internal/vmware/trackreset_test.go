@@ -25,7 +25,7 @@ func TestTrackingThatDoesNotAnswerIsFoundAndReset(t *testing.T) {
 	if err := d.ProbeChanges(); err == nil || !IsFault(err, "FileFault") {
 		t.Fatalf("a record that cannot be read: %v", err)
 	}
-	if _, err := d.AskChangedSince(old); err == nil || !IsFault(err, "FileFault") || !strings.Contains(err.Error(), "still the same tracking") {
+	if _, err := d.ChangedSince(old); err == nil || !IsFault(err, "FileFault") || !strings.Contains(err.Error(), "still the same tracking") {
 		t.Fatalf("the refusal in words: %v", err)
 	}
 	if err := s.Close(); err != nil {
@@ -35,9 +35,13 @@ func TestTrackingThatDoesNotAnswerIsFoundAndReset(t *testing.T) {
 		t.Fatal("the tracking was touched without an order")
 	}
 
-	s, err = c.Open("vm-1", Options{EnableCBT: true, ResetCBT: true})
+	said := ""
+	s, err = c.Open("vm-1", Options{EnableCBT: true, ResetCBT: true, ResetSaid: func(how string) { said = how }})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if n := s.SnapshotName(); n == "" || strings.Contains(n, "tracking") || said != "done" {
+		t.Fatalf("the copy's own snapshot after the reset is named %q, the reset is said to be %q", n, said)
 	}
 	if s.TrackingReset() != "done" || vm.cbtOff != 1 || !vm.cbt || len(vm.snaps) != 1 {
 		t.Fatalf("reset %q, off %d time(s), on %v, %d snapshot(s)", s.TrackingReset(), vm.cbtOff, vm.cbt, len(vm.snaps))
@@ -46,7 +50,7 @@ func TestTrackingThatDoesNotAnswerIsFoundAndReset(t *testing.T) {
 	if err := d.ProbeChanges(); err != nil {
 		t.Fatalf("after the reset: %v", err)
 	}
-	if _, err := d.AskChangedSince(old); err == nil || !strings.Contains(err.Error(), "started anew") {
+	if _, err := d.ChangedSince(old); err == nil || !strings.Contains(err.Error(), "started anew") {
 		t.Fatalf("asked from before the reset: %v", err)
 	}
 	if err := s.Close(); err != nil {

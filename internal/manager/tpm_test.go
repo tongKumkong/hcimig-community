@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"hcimig/internal/dest"
+	"hcimig/internal/inventory"
 )
 
 // The new VM gets a TPM 2.0 when the source has a TPM (2.0 or 1.2); the
@@ -103,5 +104,25 @@ func TestTPMSetting(t *testing.T) {
 	// Unchanged is not a change, also once the VM is made.
 	if err := m.setSettings(j, `{"tpm": "source"}`); err != nil {
 		t.Fatalf("as it is: %v", err)
+	}
+}
+
+// What a PC kept in its TPM is more than BitLocker's key: its people cannot sign
+// in to Microsoft 365. Said of a PC however it is read, and of no server.
+func TestTPMOfAPC(t *testing.T) {
+	for _, c := range []struct {
+		platform, os string
+		tpm, said    bool
+	}{
+		{"windows", "Windows 11 Pro", true, true},
+		{"windows", "Windows 11 Pro", false, true},
+		{"vmware", "Microsoft Windows 10 (64-bit)", true, true},
+		{"windows", "Windows Server 2022 Standard", true, false},
+		{"linux", "Ubuntu 24.04", true, false},
+	} {
+		l := tpmLine(&Job{Spec: &dest.VMSpec{TPM: c.tpm}, Params: map[string]string{}}, &inventory.Machine{Platform: c.platform, OS: c.os, TPM: "2.0"})
+		if l == "" || strings.Contains(l, "dsregcmd /forcerecovery") != c.said {
+			t.Errorf("%+v: %s", c, l)
+		}
 	}
 }

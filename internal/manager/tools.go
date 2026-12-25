@@ -78,7 +78,7 @@ func (m *Manager) toolsExpect(j *Job, drv dest.Driver) {
 		// SCP and other platforms: hcimig does not know a call that says
 		// what the platform sees of its tools in a VM.
 		j.Tools = "not-known"
-		j.Detail += "; guest tools: whether the system started is not known from this platform: open the VM's console"
+		j.Detail += "; guest tools: this platform does not say whether they run. Open the VM's console to see whether its system started"
 		return
 	}
 	j.Tools, j.toolsAsked = "waiting", now
@@ -211,13 +211,13 @@ func (m *Manager) toolsAnswer(j *Job, running bool, err error) {
 		msg := fmt.Sprintf("the new VM started its system: the platform reports its guest tools from inside VM %q (seen %s after its start)", j.VM.Name, after.Round(time.Second))
 		said := "installed, seen at " + now.UTC().Format("2006-01-02 15:04") + " UTC"
 		if j.ToolsRestart = toolsNeedRestart(adaptedOS(j)); j.ToolsRestart {
-			said += " (restart this Windows once: the tools' own devices start working then)"
+			said += ". Restart this Windows once: the tools' own devices start working then"
 			msg += ". Restart this Windows once when it suits: on Windows Vista and Server 2008 the tools' devices (memory, serial port) and their service start working only then, and the installer may not end before"
 		}
 		set(said)
 		lt.Event(trace.Info, "tools.running", msg, trace.F{"vmid": j.VM.ID, "after_s": int64(after.Seconds())})
 		j.addLog(msg)
-		m.checkUp(j, fmt.Sprintf("the platform reports its guest tools from inside the VM (seen %s, %s after its start)", now.UTC().Format(checkTime), after.Round(time.Second)))
+		m.checkUp(j, fmt.Sprintf("the platform reports its guest tools from inside the VM (seen %s, %s after its start)", now.UTC().Format(checkTime), durWords(after.Round(time.Second).Seconds(), nil)))
 	case after >= toolsWait && !j.toolsHinted:
 		// Once: what to look at. The state stays "not reported yet".
 		j.toolsHinted = true
@@ -230,9 +230,9 @@ func (m *Manager) toolsAnswer(j *Job, running bool, err error) {
 			msg += fmt.Sprintf(". The platform could not be asked at the last try (%v)", err)
 		}
 		if j.ToolsReport == nil {
-			set("not reported yet: open the VM's console; no report received from the new VM either (the install's log in the guest: " + j.ToolsLog + ")")
+			set("not reported yet, and no report from the new VM either. Open the VM's console (the log of the install is in the VM: " + j.ToolsLog + ")")
 		} else {
-			set("not reported yet by the platform (the new VM's last report: " + j.ToolsReport.Event + "): open the VM's console")
+			set("not reported yet by the platform (the new VM's last report: " + j.ToolsReport.Event + "). Open the VM's console")
 		}
 		lt.Event(trace.Info, "tools.waiting", msg, trace.F{"vmid": j.VM.ID, "after_s": int64(after.Seconds())})
 		j.addLog(msg)

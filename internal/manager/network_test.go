@@ -39,21 +39,24 @@ func TestNetworkResultOnTheJob(t *testing.T) {
 	if p := j.Passes[len(j.Passes)-1]; p.Network != "scheduled (Ethernet0: 192.0.2.10/24 gw 192.0.2.1)" {
 		t.Fatalf("pass: %q", p.Network)
 	}
-	if !strings.Contains(j.Detail, "fixed IP settings: given back by themselves at the first start (Ethernet0: 192.0.2.10/24 gw 192.0.2.1)") {
+	if !strings.Contains(j.Detail, "fixed IP settings: the new system sets them at its first start (Ethernet0: 192.0.2.10/24 gw 192.0.2.1)") {
 		t.Fatalf("detail: %q", j.Detail)
+	}
+	if !strings.Contains(j.Detail, "hcimig-net.log; this system does not report it: look at its network cards on the VM's console") {
+		t.Fatalf("a system that will not say what it set: %q", j.Detail)
 	}
 	// The tools note is rewritten as the platform answers; the network
 	// note stays.
 	j.Tools, j.ToolsSince = "waiting", func() *time.Time { n := time.Now(); return &n }()
 	m.toolsAnswer(j, true, nil)
-	if !strings.Contains(j.Detail, "fixed IP settings: given back") || !strings.Contains(j.Detail, "; guest tools: installed, seen at ") {
+	if !strings.Contains(j.Detail, netScheduled) || !strings.Contains(j.Detail, "; guest tools: installed, seen at ") {
 		t.Fatalf("after the tools answer: %q", j.Detail)
 	}
 	j = cut("blind", "[finalize] RESULT network=not-restored (this VM has 2 network cards and nothing says which fixed configuration belongs to which card)")
-	if !strings.Contains(j.Detail, "fixed IP settings NOT given back (this VM has 2 network cards") || !strings.Contains(strings.Join(j.Log, "\n"), "TYPE THE FIXED IP SETTINGS BY HAND") {
+	if !strings.Contains(j.Detail, "fixed IP settings: not given back (this VM has 2 network cards") || !strings.Contains(strings.Join(j.Log, "\n"), "set the fixed IP settings yourself") {
 		t.Fatalf("not restored: %q %v", j.Detail, j.Log)
 	}
-	if j = cut("dhcp", "[finalize] RESULT network=dhcp (nothing to restore)"); !strings.Contains(j.Detail, "DHCP, nothing to give back") || strings.Contains(strings.Join(j.Log, "\n"), "BY HAND") {
+	if j = cut("dhcp", "[finalize] RESULT network=dhcp (nothing to restore)"); !strings.Contains(j.Detail, "IP settings: DHCP, as on the source") || strings.Contains(strings.Join(j.Log, "\n"), "set the fixed IP settings yourself") {
 		t.Fatalf("dhcp: %q", j.Detail)
 	}
 	if j = cut("linux", "[finalize] RESULT virtio=yes"); strings.Contains(j.Detail, "IP settings") {

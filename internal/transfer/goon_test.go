@@ -90,6 +90,12 @@ func (d *goDisk) ReadAt(p []byte, off int64) (int, error) {
 // what the pass compared, as the reading program keeps it.
 func brokenPass(t *testing.T, r *Receiver, d *goDisk, o SendOptions) *Unfinished {
 	t.Helper()
+	return brokenDisk(t, r, d, d, o)
+}
+
+// brokenDisk: the same for a source disk built on d.
+func brokenDisk(t *testing.T, r *Receiver, d *goDisk, src SourceDisk, o SendOptions) *Unfinished {
+	t.Helper()
 	snd, rcv, err := pair(t, "secret", "secret")
 	if err != nil {
 		t.Fatal(err)
@@ -103,13 +109,13 @@ func brokenPass(t *testing.T, r *Receiver, d *goDisk, o SendOptions) *Unfinished
 	}()
 	d.cut = func() { snd.Close() }
 	o.Seen = NewSeen()
-	_, err = Send(snd, &inventory.Machine{Hostname: "test", OS: "test", Firmware: "bios"}, []SourceDisk{d}, o)
+	_, err = Send(snd, &inventory.Machine{Hostname: "test", OS: "test", Firmware: "bios"}, []SourceDisk{src}, o)
 	snd.Close()
 	wg.Wait()
 	if err == nil {
 		t.Fatal("the cut pass ended well")
 	}
-	u := Unfinish(o.Seen, []SourceDisk{d}, time.Now())
+	u := Unfinish(o.Seen, []SourceDisk{src}, time.Now())
 	if u == nil {
 		t.Fatal("the cut pass kept nothing of what it compared")
 	}
@@ -272,6 +278,75 @@ func TestStoppedCompareGoesOnWithTheRecordOfWrites(t *testing.T) {
 	passDisks(t, r, []SourceDisk{d}, o)
 	if d.reads != blocks {
 		t.Fatalf("an unproven record: read %d of %d blocks, want all", d.reads, blocks)
+	}
+}
+
+// A copy by the record goes on from one that was stopped. That one had read the
+// check blocks already, which test the record: they are read again. The record
+// left out what was written after the stopped copy had read it, and one of those
+// places is in a check block: nothing counts any more that was taken over on the
+// record's word.
+func TestGoingOnStillTestsTheRecord(t *testing.T) {
+	const bs, size = 64 << 10, 64 << 20
+	src, dst, r, open := goOnWorld(t)
+	o := SendOptions{BlockSize: bs, Workers: 1}
+	d := open()
+	d.change = "cid-1"
+	first, _ := passDisks(t, r, []SourceDisk{d}, o)
+	o.Last = first.Memo
+
+	var named []Extent
+	for b := int64(100); b < 200; b++ {
+		poke(t, src, b*bs+10)
+		named = append(named, Extent{Offset: b * bs, Length: bs})
+	}
+	d = open()
+	d.change, d.written = "cid-2", map[string][]Extent{"cid-1": named}
+	d.cutAt = unchangedCheck + 50
+	u := brokenPass(t, r, d, o)
+
+	check := checkBlocks(size / bs)[200]
+	poke(t, src, check*bs+5000)
+	poke(t, src, 101*bs+5000) // the stopped copy has brought what was there before
+	d = open()
+	d.change, d.written = "cid-3", map[string][]Extent{"cid-1": named, "cid-2": {}}
+	o.Before, o.Seen, o.Final = u, NewSeen(), true
+	res, _ := passDisks(t, r, []SourceDisk{d}, o)
+	same(t, src, dst, size)
+	if !res.ReportWrong {
+		t.Fatalf("the record left out a write in block %d, a check block, and counts as right: %+v", check, res.Disks)
+	}
+}
+
+// The same where the copy that goes on compares every block. What it finds
+// changed in a check block it has sent, so no later copy would see it. And it
+// may end early itself, before it has judged that.
+func TestGoingOnWholeTestsTheRecord(t *testing.T) {
+	const bs, size = 64 << 10, 64 << 20
+	const blocks = size / bs
+	for _, twice := range []bool{false, true} {
+		src, dst, r, open := goOnWorld(t)
+		o := SendOptions{BlockSize: bs, Workers: 1}
+		d := open()
+		d.change, d.cutAt = "cid-1", blocks*3/4
+		o.Before = brokenPass(t, r, d, o)
+		check := checkBlocks(blocks)[50]
+		poke(t, src, check*bs+5000)
+		poke(t, src, (check+1)*bs+5000)
+		d = open()
+		d.change, d.written = "cid-2", map[string][]Extent{"cid-1": {}}
+		if twice {
+			d.cutAt = 100
+			o.Before = brokenPass(t, r, d, o)
+			d = open()
+			d.change, d.written = "cid-3", map[string][]Extent{"cid-2": {}}
+		}
+		o.Seen = NewSeen()
+		res, _ := passDisks(t, r, []SourceDisk{d}, o)
+		same(t, src, dst, size)
+		if !res.ReportWrong || res.Memo != nil {
+			t.Errorf("twice %v: the record left out a write in block %d, a check block, and counts as right: %+v", twice, check, res.Disks)
+		}
 	}
 }
 

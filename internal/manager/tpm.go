@@ -1,6 +1,8 @@
 package manager
 
 import (
+	"strings"
+
 	"hcimig/internal/inventory"
 )
 
@@ -36,9 +38,19 @@ func tpmFor(j *Job, mach *inventory.Machine) bool {
 // its recovery key at the first start, which is expected).
 func tpmMeans(mach *inventory.Machine) string {
 	if byWindowsAgent(mach) {
-		return "It is a new, empty TPM: keys that the source's TPM holds do not move. The agent inside Windows copies BitLocker volumes decrypted: turn BitLocker on again on the new VM, with this TPM"
+		return "It is a new, empty TPM: keys that the source's TPM holds do not move. The agent inside Windows copies BitLocker volumes decrypted: turn BitLocker on again on the new VM, with this TPM" + tpmOfAPC(mach)
 	}
-	return "It is a new, empty TPM: keys that the source's TPM holds do not move. A Windows system volume under BitLocker read through the platform arrives encrypted, and Windows asks for the recovery key at its first start, with this TPM or without: have the recovery key at hand. Suspended on the source before the final copy (Suspend-BitLocker -MountPoint C: -RebootCount 0; a data volume without -RebootCount, which Windows refuses for it), it started without a key on a lab run, and Resume-BitLocker on the new VM sealed it to this TPM"
+	return "It is a new, empty TPM: keys that the source's TPM holds do not move. A Windows system volume under BitLocker read through the platform arrives encrypted, and Windows asks for the recovery key at its first start, with this TPM or without: have the recovery key at hand. Suspended on the source before the final copy (Suspend-BitLocker -MountPoint C: -RebootCount 0; a data volume without -RebootCount, which Windows refuses for it), it started without a key on a lab run, and Resume-BitLocker on the new VM sealed it to this TPM" + tpmOfAPC(mach)
+}
+
+// tpmOfAPC: what else the TPM of a PC holds, as its people notice it on their
+// first day ("": this is no PC). Whether it is joined to Entra ID is not looked
+// up: the line says for which PC the step is.
+func tpmOfAPC(mach *inventory.Machine) string {
+	if mach == nil || !strings.Contains(mach.OS, "Windows") || strings.Contains(mach.OS, "Server") {
+		return ""
+	}
+	return ". This is a PC: when it is joined to Entra ID and to no domain, nobody can sign in to Microsoft 365 on the new VM until an administrator has run \"dsregcmd /forcerecovery\" there; Windows Hello PINs are set up again; files under Personal Data Encryption cannot be opened there. See the guide after-migration.md, section 11"
 }
 
 // tpmLine is the pre-check's line about the new VM's TPM (when the job is
@@ -56,9 +68,9 @@ func tpmLine(j *Job, mach *inventory.Machine) string {
 		return "the new VM gets a TPM 2.0 of its own because the source has one" + v12 + ". " + tpmMeans(mach)
 	case src:
 		if byWindowsAgent(mach) {
-			return "the new VM gets no TPM although the source has one: this machine's setting says off. BitLocker, turned on again on the new VM, cannot use a TPM protector there, and Windows 11 needs a TPM"
+			return "the new VM gets no TPM although the source has one: this machine's setting says off. BitLocker, turned on again on the new VM, cannot use a TPM protector there, and Windows 11 needs a TPM" + tpmOfAPC(mach)
 		}
-		return "the new VM gets no TPM although the source has one: this machine's setting says off. Windows with BitLocker asks for the recovery key at the first start, and Windows 11 needs a TPM"
+		return "the new VM gets no TPM although the source has one: this machine's setting says off. Windows with BitLocker asks for the recovery key at the first start, and Windows 11 needs a TPM" + tpmOfAPC(mach)
 	}
 	return ""
 }

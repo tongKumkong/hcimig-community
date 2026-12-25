@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -412,5 +413,136 @@ func TestTLS(t *testing.T) {
 	plain := &fakeServer{data: testDisk()}
 	if _, err := Dial(context.Background(), plain.start(t), Options{TLS: &tls.Config{RootCAs: pool}}); err == nil {
 		t.Fatal("the reader went on in the clear")
+	}
+}
+
+// crowdServer answers reads only when n of them are open, the last one first,
+// and counts how many it had at one time.
+type crowdServer struct {
+	fakeServer
+	n    int
+	most int32
+}
+
+func (f *crowdServer) transmitCrowd(c net.Conn) {
+	var open [][28]byte
+	for {
+		var rq [28]byte
+		if _, err := io.ReadFull(c, rq[:]); err != nil {
+			return
+		}
+		if binary.BigEndian.Uint16(rq[6:]) == cmdDisc {
+			return
+		}
+		open = append(open, rq)
+		if len(open) < f.n {
+			continue
+		}
+		atomic.StoreInt32(&f.most, int32(len(open)))
+		for i := len(open) - 1; i >= 0; i-- {
+			off, n := int64(binary.BigEndian.Uint64(open[i][16:])), int64(binary.BigEndian.Uint32(open[i][24:]))
+			b := make([]byte, 16)
+			binary.BigEndian.PutUint32(b, magicSimple)
+			copy(b[8:], open[i][8:16])
+			c.Write(append(b, f.data[off:off+n]...))
+		}
+		open = nil
+	}
+}
+
+// Reads of several goroutines are open at the same time, and each gets its own
+// answer whatever the order they come in.
+func TestSeveralReadsAreOpenAtOnce(t *testing.T) {
+	cli, srv := net.Pipe()
+	defer srv.Close()
+	f := &crowdServer{fakeServer: fakeServer{data: testDisk()}, n: 4}
+	go f.transmitCrowd(srv)
+	c := &Conn{c: cli, size: int64(len(f.data)), maxRead: defaultMaxRead, ioTimeout: 2 * time.Second}
+	defer c.Close()
+	errs := make(chan error, f.n)
+	for i := 0; i < f.n; i++ {
+		go func(off int64) {
+			p := make([]byte, 8<<10)
+			for round := 0; round < 3; round++ {
+				if _, err := c.ReadAt(p, off); err != nil {
+					errs <- err
+					return
+				}
+				if !bytes.Equal(p, f.data[off:off+int64(len(p))]) {
+					errs <- fmt.Errorf("the read at %d got another one's answer", off)
+					return
+				}
+			}
+			errs <- nil
+		}(int64(i) * 9000)
+	}
+	for i := 0; i < f.n; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := atomic.LoadInt32(&f.most); n != 4 {
+		t.Errorf("%d reads were open at one time", n)
+	}
+}
+
+// A connection that breaks ends every read that waits, and one that says
+// nothing for IOTimeout is given up. Close ends them too.
+func TestOpenReadsEndWithTheConnection(t *testing.T) {
+	for _, how := range []string{"cut", "silent", "closed"} {
+		cli, srv := net.Pipe()
+		c := &Conn{c: cli, size: 1 << 20, maxRead: defaultMaxRead, ioTimeout: time.Minute}
+		if how == "silent" {
+			c.ioTimeout = 30 * time.Millisecond
+		}
+		errs := make(chan error, 3)
+		for i := 0; i < 3; i++ {
+			go func(off int64) {
+				_, err := c.ReadAt(make([]byte, 512), off)
+				errs <- err
+			}(int64(i) * 512)
+		}
+		io.ReadFull(srv, make([]byte, 3*28)) // all three are open
+		switch how {
+		case "cut":
+			srv.Close()
+		case "closed":
+			go io.Copy(io.Discard, srv)
+			c.Close()
+		}
+		for i := 0; i < 3; i++ {
+			select {
+			case err := <-errs:
+				if err == nil || err == io.EOF {
+					t.Errorf("%s: a read without an answer ended with %v", how, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: a read still waits", how)
+			}
+		}
+		if _, err := c.ReadAt(make([]byte, 512), 0); err == nil {
+			t.Errorf("%s: the connection was used again", how)
+		}
+		c.Close()
+		srv.Close()
+	}
+}
+
+// Time that nobody reads does not count: a connection may rest between two
+// reads for longer than IOTimeout.
+func TestAConnectionMayRest(t *testing.T) {
+	f := &fakeServer{data: testDisk(), structured: true}
+	c, err := Dial(context.Background(), f.start(t), Options{IOTimeout: 500 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	p := make([]byte, 512)
+	if _, err := c.ReadAt(p, 0); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(700 * time.Millisecond)
+	if _, err := c.ReadAt(p, 0); err != nil {
+		t.Fatalf("after a rest: %v", err)
 	}
 }

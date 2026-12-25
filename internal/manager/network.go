@@ -51,13 +51,16 @@ func (m *Manager) networkNote(j *Job) {
 	switch what {
 	case "scheduled":
 		j.Detail += "; " + netScheduled + rest + "), result in %SystemRoot%\\Temp\\hcimig-net.log"
+		if j.ToolsKey == nil {
+			j.Detail += "; this system does not report it: " + netLookYourself
+		}
 	case "dhcp":
-		j.Detail += "; IP settings: DHCP, nothing to give back"
+		j.Detail += "; IP settings: DHCP, as on the source"
 	case "platform":
 		j.Detail += "; IP settings: " + rest
 	case "not-restored":
-		j.Detail += "; fixed IP settings NOT given back (" + rest + "): type them on the console, the record lists them"
-		j.addLog("TYPE THE FIXED IP SETTINGS BY HAND on the new VM's console: " + rest + ". The lines \"network: NOT given back\" above list them")
+		j.Detail += "; fixed IP settings: not given back (" + rest + "). Set them on the new VM's console, the log lists them"
+		j.addLog("set the fixed IP settings yourself on the new VM's console: " + rest + ". The lines \"network: not given back\" above list them")
 	case "off":
 		if rest == "" {
 			rest = "switched off in Settings"
@@ -69,10 +72,18 @@ func (m *Manager) networkNote(j *Job) {
 // What the job's line says of scheduled settings before and after the new
 // system has spoken.
 const (
-	netScheduled = "fixed IP settings: given back by themselves at the first start ("
-	netSetSaid   = "fixed IP settings: set at the first start, as the new system itself reports ("
-	netBadSaid   = "fixed IP settings: NOT all set at the first start, as the new system itself reports ("
+	netScheduled = "fixed IP settings: the new system sets them at its first start ("
+	netSetSaid   = "fixed IP settings: in place, as the new system reports ("
+	netBadSaid   = "fixed IP settings: not all in place, as the new system reports ("
 )
+
+// netSaidBefore: how releases before 2026-12-26 began it, in a line that is
+// still there.
+var netSaidBefore = []string{"fixed IP settings: given back by themselves at the first start (", "fixed IP settings: set at the first start, as the new system itself reports (",
+	"fixed IP settings: NOT all set at the first start, as the new system itself reports ("}
+
+// netLookYourself: what to do where the new system does not report.
+const netLookYourself = "look at its network cards on the VM's console (ipconfig /all)"
 
 // networkFirstStart: the new Windows said what its first-start script found
 // after it gave the cards their fixed settings (the RESULT line of
@@ -87,7 +98,7 @@ func (m *Manager) networkFirstStart(j *Job, said string) {
 	if ok {
 		to = netSetSaid
 	}
-	for _, from := range []string{netScheduled, netSetSaid, netBadSaid} {
+	for _, from := range append([]string{netScheduled, netSetSaid, netBadSaid}, netSaidBefore...) {
 		if from != to && strings.Contains(j.Detail, from) {
 			j.Detail = strings.Replace(j.Detail, from, to, 1)
 			break
@@ -98,8 +109,8 @@ func (m *Manager) networkFirstStart(j *Job, said string) {
 		j.logStep(trace.Info, "network.first-start", trace.PhOK, "fixed IP settings: the new system reports from its first start: "+said, trace.F{"said": said})
 		return
 	}
-	j.logStep(trace.Warn, "network.first-start", trace.PhFail, "LOOK AT THE FIXED IP SETTINGS on the new VM: its first start reports \""+said+
-		"\". Look at its cards (ipconfig /all) and at %SystemRoot%\\Temp\\hcimig-net.log there, which names the card and has netsh's answers; type what is missing by hand, the lines \"network:\" above list the settings", trace.F{"said": said})
+	j.logStep(trace.Warn, "network.first-start", trace.PhFail, "look at the fixed IP settings on the new VM: its first start reports \""+said+
+		"\". Look at its cards (ipconfig /all) and at %SystemRoot%\\Temp\\hcimig-net.log there, which names the card and has netsh's answers. Set what is missing yourself; the lines \"network:\" above list the settings", trace.F{"said": said})
 }
 
 // cardAddr is what the adaptation is told of one card of the new VM: the
@@ -148,6 +159,18 @@ func (m *Manager) cardAddrList(j *Job) ([]cardAddr, bool) {
 		known = known || out[i].IP != "" || out[i].CIDR != ""
 	}
 	return out, known
+}
+
+// onlyTenant: every card of the new VM goes to a subnet of an SCP tenant,
+// into which the manager has a way only where somebody made one. m.mu held.
+func (m *Manager) onlyTenant(j *Job) bool {
+	cards, _ := m.cardAddrList(j)
+	for _, c := range cards {
+		if c.CIDR == "" {
+			return false
+		}
+	}
+	return len(cards) > 0
 }
 
 // tenantAway: every card of the new VM goes to a subnet of an SCP tenant

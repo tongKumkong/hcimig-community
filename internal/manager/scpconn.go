@@ -247,11 +247,27 @@ func (m *Manager) scpReadInventory(conn string, maxAge time.Duration) (*scpInv, 
 	if err != nil {
 		return nil, err
 	}
+	var inv *scpInv
+	for try := 0; inv == nil && try < 3; try++ { // none: another's read, thrown away since (forget)
+		inv = m.scpInventoryOnce(conn, cfg, maxAge)
+	}
+	if inv == nil {
+		return nil, errors.New("SCP could not be read")
+	}
+	if inv.Err != "" {
+		return inv, errors.New(inv.Err)
+	}
+	return inv, nil
+}
+
+func (m *Manager) scpInventoryOnce(conn string, cfg scp.Config, maxAge time.Duration) (got *scpInv) {
 	m.scpc.once("inv|"+conn, func() {
 		if inv := m.scpc.inventory(conn); inv != nil && time.Since(inv.At) < maxAge && inv.Err == "" {
+			got = inv
 			return
 		}
 		inv := &scpInv{}
+		defer func() { got = inv }()
 		t0 := time.Now()
 		cl, err := m.scpClient(conn, cfg)
 		if err == nil {
@@ -276,14 +292,10 @@ func (m *Manager) scpReadInventory(conn string, maxAge time.Duration) (*scpInv, 
 		m.scpc.entry(conn).inv = inv
 		m.scpc.mu.Unlock()
 	})
-	inv := m.scpc.inventory(conn)
-	if inv == nil {
-		return nil, errors.New("SCP could not be read")
+	if inv := m.scpc.inventory(conn); inv != nil {
+		got = inv
 	}
-	if inv.Err != "" {
-		return inv, errors.New(inv.Err)
-	}
-	return inv, nil
+	return got
 }
 
 // scpReadPlace reads the groups, networks and quota of a tenant ("": the
@@ -297,11 +309,27 @@ func (m *Manager) scpReadPlace(conn, tenant, pool string, maxAge time.Duration) 
 	if err != nil {
 		return nil, err
 	}
+	var pl *scpPlace
+	for try := 0; pl == nil && try < 3; try++ {
+		pl = m.scpPlaceOnce(conn, cfg, tenant, pool, maxAge)
+	}
+	if pl == nil {
+		return nil, errors.New("SCP could not be read")
+	}
+	if pl.Err != "" {
+		return pl, errors.New(pl.Err)
+	}
+	return pl, nil
+}
+
+func (m *Manager) scpPlaceOnce(conn string, cfg scp.Config, tenant, pool string, maxAge time.Duration) (got *scpPlace) {
 	m.scpc.once("place|"+conn+"|"+placeKey(tenant, pool), func() {
 		if pl := m.scpc.place(conn, tenant, pool); pl != nil && time.Since(pl.At) < maxAge && pl.Err == "" {
+			got = pl
 			return
 		}
 		pl := &scpPlace{}
+		defer func() { got = pl }()
 		cl, err := m.scpClient(conn, cfg)
 		if err == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -337,14 +365,10 @@ func (m *Manager) scpReadPlace(conn, tenant, pool string, maxAge time.Duration) 
 		m.scpc.entry(conn).places[placeKey(tenant, pool)] = pl
 		m.scpc.mu.Unlock()
 	})
-	pl := m.scpc.place(conn, tenant, pool)
-	if pl == nil {
-		return nil, errors.New("SCP could not be read")
+	if pl := m.scpc.place(conn, tenant, pool); pl != nil {
+		got = pl
 	}
-	if pl.Err != "" {
-		return pl, errors.New(pl.Err)
-	}
-	return pl, nil
+	return got
 }
 
 // scpFetch reads what a *needSCP asks for. Not with m.mu held.
@@ -666,9 +690,10 @@ func (scpKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interface
 // them is called too old: one VM may have been deleted since the list.
 const scpProbes = 3
 
-// scpPoolRule: which of SCP's VMs cannot be read from outside because of
-// the resource pool they are in, as the interface's key and the reason in
-// words ("" = nothing speaks against it). A resource pool is a cluster of
+// scpPoolRule: which of SCP's VMs cannot be read from outside, because their
+// disks are encrypted or because of the resource pool they are in, as the
+// interface's key and the reason in words ("" = nothing speaks against it).
+// A resource pool is a cluster of
 // its own, with its own release: one SCP can hold clusters that can be read
 // from outside, older ones that cannot, and VMware it only manages. Each VM
 // says which it is. (The list of VMs does not always say that a VM is
@@ -690,6 +715,8 @@ func scpPoolRule(ctx context.Context, cl *scp.Client) func(scp.Server) (string, 
 			return "ss.blk.vmware", scp.ErrOnVMware.Error()
 		case old[v.PoolID] != "":
 			return "ss.blk.old", "its cluster runs HCI " + old[v.PoolID] + ": a running VM can be read from outside from " + scp.MinSourceVersion + " on. Use the agent inside the VM instead"
+		case v.Encrypted:
+			return "ss.blk.enc", scp.ErrEncryptedVM.Error()
 		}
 		return "", ""
 	}
@@ -787,7 +814,7 @@ func (m *Manager) scpLiveReadCheck(c *Connection) compat.Check {
 				if probes = append(probes, v.ID); len(probes) == scpProbes {
 					break
 				}
-			} else if key == "ss.blk.old" && why == "" {
+			} else if key != "ss.blk.vmware" && why == "" {
 				why = reason
 			}
 		}
@@ -796,14 +823,14 @@ func (m *Manager) scpLiveReadCheck(c *Connection) compat.Check {
 	case err != nil:
 		ck.Status, ck.Detail = compat.Warn, err.Error()
 	case len(probes) == 0 && why != "":
-		ck.Status, ck.Detail, ck.Blocks = compat.Warn, "no VM of this SCP can be: "+why, "picking this SCP's VMs as sources without an agent"
+		ck.Status, ck.Detail, ck.Blocks = compat.Warn, "no VM of this SCP can be read from outside: "+why, "this SCP's VMs cannot be picked as sources without an agent"
 	case len(probes) == 0:
 		ck.Status, ck.Detail = compat.Skip, "this SCP lists no VM of a Sangfor cluster to ask about"
 	default:
 		if why := scpLiveRead(ctx, cl, probes); why != "" {
-			ck.Status, ck.Detail, ck.Blocks = compat.Warn, why, "picking this SCP's VMs as sources without an agent"
+			ck.Status, ck.Detail, ck.Blocks = compat.Warn, why, "this SCP's VMs cannot be picked as sources without an agent"
 		} else {
-			ck.Status, ck.Detail = compat.OK, "SCP answered that it can (it has the backup interface of "+scp.MinSourceVersion+" and newer)"
+			ck.Status, ck.Detail = compat.OK, "SCP answered that it can (it has the backup interface of "+scp.MinSourceVersion+" and newer). It does not say whether the cluster hands the disks out: "+scp.PortService+", before the first copy"
 		}
 	}
 	ck.DurMS = time.Since(t0).Milliseconds()

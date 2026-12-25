@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,11 +14,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/ownthread"
 	"hcimig/internal/track"
 	"hcimig/internal/transfer"
 )
@@ -104,21 +107,105 @@ func localFirmware() string {
 }
 
 // localNICs lists interfaces backed by a device (physical or virtual
-// hardware), not bridges, bonds members' masters, tunnels or containers.
-func localNICs() []inventory.NIC {
-	return goNICs(func(name string) bool {
-		_, err := os.Stat("/sys/class/net/" + name + "/device")
-		return err == nil
-	})
+// hardware), not bridges, bonds, tunnels or containers: those are followed
+// down to their cards (nicstack.go).
+func localNICs() ([]inventory.NIC, []string, []cardFacts) {
+	var ifs []netIf
+	l, _ := net.Interfaces()
+	for _, i := range l {
+		if len(i.HardwareAddr) != 6 || i.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		n := netIf{name: i.Name, mac: i.HardwareAddr.String()}
+		if addrs, err := i.Addrs(); err == nil {
+			for _, a := range addrs {
+				n.addrs = append(n.addrs, a.String())
+			}
+		}
+		ifs = append(ifs, n)
+	}
+	nics, notes := nicStack{root: "/", perm: permMAC}.nics(ifs)
+	facts := make([]cardFacts, len(nics))
+	for i, n := range nics {
+		facts[i] = sysCard("/sys/class/net", n.Name)
+	}
+	return nics, notes, facts
 }
+
+// permMAC asks a card's driver for the address the card was built with
+// ("": it does not say).
+func permMAC(card string) string {
+	const (
+		siocEthtool       = 0x8946
+		ethtoolGPermAddr  = 0x20
+		cmdAndSize, bytes = 8, 32
+	)
+	if len(card) > 15 {
+		return ""
+	}
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return ""
+	}
+	defer syscall.Close(fd)
+	var ask [cmdAndSize + bytes]byte // struct ethtool_perm_addr
+	*(*uint32)(unsafe.Pointer(&ask[0])) = ethtoolGPermAddr
+	*(*uint32)(unsafe.Pointer(&ask[4])) = bytes
+	var ifr struct { // struct ifreq
+		name [16]byte
+		data unsafe.Pointer
+		_    [16]byte
+	}
+	copy(ifr.name[:], card)
+	ifr.data = unsafe.Pointer(&ask[0])
+	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), siocEthtool, uintptr(unsafe.Pointer(&ifr))); e != 0 {
+		return ""
+	}
+	mac := net.HardwareAddr(ask[cmdAndSize : cmdAndSize+6]).String()
+	if *(*uint32)(unsafe.Pointer(&ask[4])) != 6 || mac == "00:00:00:00:00:00" || mac == "ff:ff:ff:ff:ff:ff" {
+		return ""
+	}
+	return mac
+}
+
+func localPhysical(m *inventory.Machine) bool { return m.Hardware != nil && m.Hardware.Physical }
 
 var skipPrefixes = []string{"loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd", "zd", "pmem", "mtdblock", "rbd"}
 
 func localDisks(o *Options) ([]inventory.Disk, error) {
-	ents, err := os.ReadDir("/sys/block")
+	out, err := listDisks(sysBlock, "/dev", "/proc/self/mountinfo", o)
 	if err != nil {
 		return nil, err
 	}
+	// Ask the running system which disk it booted from.
+	boot := map[string]bool{}
+	for _, mp := range []string{"/boot/efi", "/boot", "/"} {
+		if dev := mountSource(mp); dev != "" {
+			for _, w := range wholeDisks(dev, 0) {
+				boot[w] = true
+			}
+			if len(boot) > 0 {
+				break
+			}
+		}
+	}
+	for i := range out {
+		if boot[sysDev(sysBlock, out[i].Name)] && out[i].Bootable {
+			out[i].Boot = true
+			break
+		}
+	}
+	return out, nil
+}
+
+// listDisks: the disks among the block devices in sysBlock, and the views of
+// them (inventory.Disk.View; blockdev_linux.go).
+func listDisks(sysBlock, dev, mountinfo string, o *Options) ([]inventory.Disk, error) {
+	ents, err := os.ReadDir(sysBlock)
+	if err != nil {
+		return nil, err
+	}
+	mpath, isPath := mpathDisks(sysBlock, ents, o)
 	var out []inventory.Disk
 	for _, e := range ents {
 		name := e.Name()
@@ -128,10 +215,14 @@ func localDisks(o *Options) ([]inventory.Disk, error) {
 				skip = true
 			}
 		}
-		if skip {
+		paths := mpath[name]
+		if isPath[name] || (skip && len(paths) == 0) {
 			continue
 		}
-		sys := "/sys/block/" + name
+		sys := filepath.Join(sysBlock, name)
+		if hiddenDev(sys) {
+			continue
+		}
 		sectors, _ := strconv.ParseInt(readTrim(sys+"/size"), 10, 64)
 		if sectors <= 0 {
 			continue
@@ -140,9 +231,15 @@ func localDisks(o *Options) ([]inventory.Disk, error) {
 			Name:      strings.ReplaceAll(name, "!", "/"),
 			Size:      sectors * 512,
 			Removable: readTrim(sys+"/removable") == "1",
-			Model:     strings.TrimSpace(readTrim(sys+"/device/vendor") + " " + readTrim(sys+"/device/model")),
 		}
-		d.Path = "/dev/" + d.Name
+		hw := sys
+		if len(paths) > 0 {
+			d.Name = "mapper/" + readTrim(sys+"/dm/name")
+			hw, name = filepath.Join(sysBlock, paths[0]), paths[0]
+		}
+		d.Model = strings.TrimSpace(readTrim(hw+"/device/vendor") + " " + readTrim(hw+"/device/model"))
+		d.Path = dev + "/" + d.Name
+		d.Place = diskPlace(sys, d.Name)
 		d.SectorSize, _ = strconv.Atoi(readTrim(sys + "/queue/logical_block_size"))
 		if d.SectorSize == 0 {
 			d.SectorSize = 512
@@ -175,25 +272,62 @@ func localDisks(o *Options) ([]inventory.Disk, error) {
 		out = append(out, d)
 	}
 	sort.Slice(out, func(i, j int) bool { return natLess(out[i].Name, out[j].Name) })
-	// Ask the running system which disk it booted from.
-	boot := map[string]bool{}
-	for _, mp := range []string{"/boot/efi", "/boot", "/"} {
-		if dev := mountSource(mp); dev != "" {
-			for _, w := range wholeDisks(dev, 0) {
-				boot[w] = true
-			}
-			if len(boot) > 0 {
-				break
-			}
+	markViews(sysBlock, dev, mountinfo, out)
+	ownSerials(sysBlock, out)
+	return followPlaces(out, o, natLess)
+}
+
+// ownSerials: a VirtIO disk is known by its serial number where its platform
+// gives each disk one of its own. It stays with the disk when the platform
+// counts the places anew after another disk was taken away.
+func ownSerials(sysBlock string, disks []inventory.Disk) {
+	of, n := map[int]string{}, map[string]int{}
+	for i, d := range disks {
+		if d.Bus == "virtio" {
+			of[i] = readTrim(filepath.Join(sysBlock, sysDev(sysBlock, d.Name), "serial"))
+			n[of[i]]++
 		}
 	}
-	for i := range out {
-		if boot[strings.ReplaceAll(out[i].Name, "/", "!")] && out[i].Bootable {
-			out[i].Boot = true
-			break
+	for i, s := range of {
+		if s != "" && n[s] == 1 {
+			disks[i].Place = "serial " + s
 		}
 	}
-	return out, nil
+}
+
+// diskPlace: what stays with a disk over a restart (inventory.Disk.Place). The
+// kernel looks at SCSI, SATA and NVMe disks all at once (5.3 and later) and
+// names them as they answer: sdb can be another disk at every start. VirtIO disks
+// have their names in the order of their places: one that is added before
+// others moves theirs. The names of the other kinds stay.
+func diskPlace(sys, name string) string {
+	p, _ := filepath.EvalSymlinks(sys)
+	if i := strings.LastIndex(p, "/virtio"); i > 0 && strings.HasPrefix(name, "vd") {
+		return p[:i] // ".../0000:00:0a.0" of ".../0000:00:0a.0/virtio3/block/vda"
+	}
+	if !strings.HasPrefix(name, "sd") && !strings.HasPrefix(name, "nvme") {
+		return name
+	}
+	for _, f := range []string{"/device/wwid", "/wwid"} {
+		if id := readTrim(sys + f); id != "" {
+			return id
+		}
+	}
+	// No id (VMware shows a VM none unless it is told to): the controller and
+	// the disk's address on it, ".../host2/target2:0:1/2:0:1:0/block/sdb"
+	// without the number of the host, which is given anew as well. With more
+	// than that between the two (SAS, FC, iSCSI), or a controller that has only
+	// a number itself, nothing is known to stay.
+	e := strings.Split(p, "/")
+	n := len(e)
+	if n < 7 || !strings.HasPrefix(e[n-5], "host") || !strings.HasPrefix(e[n-4], "target") || strings.HasPrefix(e[n-6], "vmbus_") {
+		return ""
+	}
+	i := strings.IndexByte(e[n-3], ':')
+	if i < 0 {
+		return ""
+	}
+	return strings.Join(e[:n-5], "/") + e[n-3][i:]
 }
 
 // localNotes lists things an operator should know before migrating this
@@ -221,20 +355,34 @@ func localNotes(disks []inventory.Disk) []string {
 		notes = append(notes, "network mounts are not copied; the new VM reconnects to them if it can reach the server: "+strings.Join(net, ", "))
 	}
 	for _, d := range disks {
-		sys := "/sys/block/" + strings.ReplaceAll(d.Name, "/", "!")
+		if f, err := os.Open(d.Path); err == nil {
+			f.Close()
+		} else if !os.IsPermission(err) {
+			notes = append(notes, "disk "+d.Name+" ("+transfer.Human(d.Size)+") cannot be opened ("+err.Error()+"): every copy that includes it will end with this error. Leave it out when you add this machine, if nothing on it is needed")
+		}
+		sys := filepath.Join(sysBlock, sysDev(sysBlock, d.Name))
+		if softDev(sys) {
+			notes = append(notes, "disk "+d.Name+" ("+transfer.Human(d.Size)+"): the system names no hardware behind it. If it is another way to what lies on the disks listed here (DRBD, PowerPath), leave it out when you add this machine: its data arrives with them")
+		}
+		how := "; without the system's multipath service a LUN seen through several paths shows up as several disks: then leave out all but one"
+		if paths := mpathPaths(sys); len(paths) > 0 {
+			how = ". It is read through the system's multipath service (" + strconv.Itoa(len(paths)) + " paths: " + strings.Join(paths, ", ") + ")"
+			sys = filepath.Join(sysBlock, paths[0])
+		}
 		if tgt, _ := filepath.EvalSymlinks(sys + "/device"); strings.Contains(tgt, "/session") || strings.Contains(tgt, "/rport-") {
 			kind := "iSCSI"
 			if strings.Contains(tgt, "/rport-") {
 				kind = "Fibre Channel"
 			}
-			notes = append(notes, "disk "+d.Name+" ("+transfer.Human(d.Size)+") is a "+kind+" SAN LUN: it is copied like a local disk unless you leave it out; a LUN seen through several paths shows up as several disks")
+			l := "disk " + d.Name + " (" + transfer.Human(d.Size) + ") is a " + kind + " SAN LUN: it is copied like a local disk unless you leave it out" + how
+			if kind == "iSCSI" {
+				l += ". Copied, the new VM no longer signs in to its target by itself"
+			}
+			notes = append(notes, l)
 		}
 	}
-	for _, p := range []string{"/etc/corosync/corosync.conf", "/etc/cluster/cluster.conf", "/etc/oracle/olr.loc"} {
-		if _, err := os.Stat(p); err == nil {
-			notes = append(notes, "cluster software is configured here ("+p+"): shared disks and the other nodes need a migration plan of their own")
-			break
-		}
+	if p := clusterHere(); p != "" {
+		notes = append(notes, "cluster software is configured here ("+p+"): shared disks and the other nodes need a migration plan of their own. What another node writes to a shared disk is in no record of this machine: when such a disk was with another node, make a copy after it is mounted here again, before the cutover")
 	}
 	notes = append(notes, mdNotes(mdSets("/sys"))...)
 	notes = append(notes, hardwareBoundNotes()...)
@@ -271,7 +419,7 @@ func lowSpaceNotes(free func(string) (int64, string, bool)) []string {
 		}
 		seen[id] = true
 		if n < toolsNeedFree {
-			notes = append(notes, fmt.Sprintf("the file system of %s has only %s free: the new VM will have the same, and the platform's guest tools need about %s there to install at its first start. Free some space before the cutover, or install the tools by hand afterwards", p, transfer.Human(n), transfer.Human(toolsNeedFree)))
+			notes = append(notes, fmt.Sprintf("the file system of %s has only %s free: the new VM will have the same, and the platform's guest tools need about %s there to install at its first start. Free some space before the cutover, or install the tools yourself afterwards", p, transfer.Human(n), transfer.Human(toolsNeedFree)))
 		}
 	}
 	return notes
@@ -287,6 +435,10 @@ func localAliases(disks []inventory.Disk) map[string]string {
 		mine[filepath.Base(strings.ReplaceAll(d.Name, "/", "!"))] = true
 	}
 	out := map[string]string{}
+	parts := mpathParts(sysBlock, disks)
+	for dm, p := range parts {
+		out["/dev/mapper/"+readTrim(filepath.Join(sysBlock, dm, "dm/name"))] = p
+	}
 	for _, dir := range []string{"/dev/disk/by-id", "/dev/disk/by-path"} {
 		ents, err := os.ReadDir(dir)
 		if err != nil {
@@ -301,6 +453,10 @@ func localAliases(disks []inventory.Disk) map[string]string {
 				continue
 			}
 			k := strings.TrimPrefix(tgt, "/dev/")
+			if p := parts[k]; p != "" {
+				out[filepath.Join(dir, e.Name())] = p
+				continue
+			}
 			sys := "/sys/class/block/" + strings.ReplaceAll(k, "/", "!")
 			disk := filepath.Base(sys)
 			if _, err := os.Stat(sys + "/partition"); err == nil {
@@ -355,7 +511,7 @@ func hardwareBoundNotes() []string {
 	rules, _ := filepath.Glob("/etc/udev/rules.d/*.rules")
 	if hit := grepAny(rules, "ID_SERIAL", "ID_WWN", "ATTRS{serial}", "ATTRS{wwid}", "scsi_id", "oracleasm", "ENV{DM_UUID}"); len(hit) > 0 {
 		notes = append(notes, "udev rules match disks by serial number or WWN ("+strings.Join(hit, ", ")+
-			"): the disks get new serial numbers on HCI, so check these rules (typical for Oracle ASM and raw devices) after cutover")
+			"), typical for Oracle ASM and raw devices. The disks get new serial numbers on HCI: rules for partitions are written anew at the cutover, those for whole disks have to be changed on the new VM")
 	}
 	if _, err := os.Stat("/etc/sysconfig/oracleasm"); err == nil {
 		notes = append(notes, "Oracle ASMLib is configured: ASM disks are found by their own labels and normally survive, but verify the disk groups after cutover")
@@ -382,7 +538,8 @@ func mountSource(mp string) string {
 }
 
 // wholeDisks resolves a device (partition, LVM volume, md array) to the
-// names of the whole disks underneath it, as they appear in /sys/block.
+// names of the whole disks underneath it, as they appear in /sys/block. For a
+// disk with several paths it names both, the disk and its paths.
 func wholeDisks(dev string, depth int) []string {
 	if depth > 6 {
 		return nil
@@ -401,6 +558,9 @@ func wholeDisks(dev string, depth int) []string {
 		for _, s := range slaves {
 			out = append(out, wholeDisks("/dev/"+strings.ReplaceAll(s.Name(), "!", "/"), depth+1)...)
 		}
+		if len(mpathPaths(sys)) > 0 {
+			out = append(out, filepath.Base(sys))
+		}
 		return out
 	}
 	if _, err := os.Stat(sys + "/partition"); err == nil {
@@ -417,16 +577,21 @@ func natLess(a, b string) bool {
 	return a < b
 }
 
+// ShadowBusy: shadow copies are a Windows matter.
+func ShadowBusy(Options, time.Duration) error { return nil }
+
 func openLocal(s *Session, o *Options) error {
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("reading raw disks needs root")
 	}
+	direct := true
 	for _, info := range s.Machine.Disks {
 		// Direct I/O keeps hundreds of gigabytes of reads out of the page
 		// cache of a production machine. Fall back to buffered reads where
 		// the device does not support it.
 		f, err := os.OpenFile(info.Path, os.O_RDONLY|syscall.O_DIRECT, 0)
 		if err != nil {
+			direct = false
 			f, err = os.OpenFile(info.Path, os.O_RDONLY, 0)
 		}
 		if err != nil {
@@ -491,21 +656,51 @@ func openLocal(s *Session, o *Options) error {
 			}
 			if err := tr.Add(d.trackAs); err != nil {
 				trackingOff(o, d.DiskInfo.Name, err)
-				d.compareAll = true
+				d.compareAll, d.whyNot = true, err.Error()
 				continue
 			}
 			tracked = append(tracked, d)
 		}
 	}
-	if o.Freeze {
+	// The end of a final copy of a running machine (transfer/settle.go). A
+	// pause of all writes that was asked for is made there, for the moment
+	// that is left to read, when every disk's writes are recorded until then.
+	// Services are stopped there too, but never within a pause: they could
+	// not end on file systems that take no writes.
+	settles := o.Final && !s.Machine.BootImage
+	recorded := settles && direct && len(tracked) == len(s.Disks)
+	late := recorded && o.Freeze && o.LatePause && len(pausable()) > 0
+	s.LateStop = recorded && o.Stop != nil && (late || !o.Freeze)
+	paused := false
+	pause := func() error {
+		if o.Turn != nil {
+			if err := o.Turn(); err != nil {
+				return err
+			}
+		}
 		thaw, held, err := freezeAll(o)
 		if err != nil {
 			return err
 		}
-		s.Held = held
+		s.Held, paused = held, held != nil
 		s.onClose(func() error { thaw(); return nil })
-	} else if len(o.Images) == 0 {
+		return nil
+	}
+	// hold does what is not left for the end of the copy.
+	hold := func() error {
+		if o.Stop != nil && !s.LateStop {
+			if err := o.Stop(); err != nil {
+				return err
+			}
+		}
+		if o.Freeze && !late {
+			return pause()
+		}
 		flushOnly(o)
+		return nil
+	}
+	if err := hold(); err != nil {
+		return err
 	}
 	// The cut that this pass's written areas are counted from, and the
 	// state of each disk (see writeState). Both come before the pass reads
@@ -515,11 +710,12 @@ func openLocal(s *Session, o *Options) error {
 	// (it reads the areas of the generation before) and the next pass does
 	// not ask for; a state named before that would call a disk unchanged
 	// that is about to change.
-	if len(tracked) > 0 {
+	cut := func() (all bool) {
 		names := make([]string, len(tracked))
 		for i, d := range tracked {
 			names[i] = d.trackAs
 		}
+		all = true
 		toks, errs := tr.CutDisks(names)
 		for i, d := range tracked {
 			var rep *track.Replaced
@@ -539,23 +735,148 @@ func openLocal(s *Session, o *Options) error {
 			}
 			if errs[i] != nil {
 				trackingOff(o, d.DiskInfo.Name, errs[i])
-				d.compareAll = true
+				d.tracker, d.change, d.compareAll, d.whyNot = nil, "", true, errs[i].Error()
+				all = false
 				continue
 			}
 			d.tracker, d.change = tr, toks[i]
+		}
+		return all
+	}
+	if len(tracked) > 0 && !cut() && (late || s.LateStop) {
+		// A disk's writes are not recorded after all: the services have to
+		// be stopped, and the pause has to last, for as long as the copy.
+		late, s.LateStop = false, false
+		if err := hold(); err != nil {
+			return err
+		}
+		cut()
+	}
+	if clusterHere() != "" {
+		threads := mountThreads("/proc")
+		for _, d := range tracked {
+			d.mounted = lastMount(threads, sysBlock, sysName(d.trackAs))
 		}
 	}
 	for _, sd := range s.Disks {
 		if d, ok := sd.(*localDisk); ok {
 			// A disk the tracker gave up on is compared in full, as its line
 			// says: the reason is often that the kernel does not count its
-			// writes, and then unmoved counters are no proof either.
-			if !d.compareAll {
+			// writes, and then unmoved counters are no proof either. Nor are
+			// they where a program wrote with commands of its own.
+			if !d.compareAll && (d.tracker == nil || !d.tracker.OwnWrites(d.trackAs)) {
 				d.state = diskState(sysBlock, d.DiskInfo)
 			}
 		}
 	}
+	// unrecorded: why it is not known what is written to a disk while this
+	// copy reads ("": it is recorded).
+	unrecorded := func(d *localDisk) string {
+		switch {
+		case !direct:
+			// Read again through the system's memory it could show what was
+			// there before.
+			return "this machine's disks cannot be read past its memory"
+		case d.change != "":
+			return ""
+		case d.whyNot == "" && tr == nil:
+			return trackingWhyNot()
+		}
+		return d.whyNot
+	}
+	if o.TrackWrites && !s.Machine.BootImage {
+		s.Live = true
+		for _, sd := range s.Disks {
+			d := sd.(*localDisk)
+			if why := unrecorded(d); why != "" {
+				s.Unrecorded = append(s.Unrecorded, d.DiskInfo.Name+" ("+why+")")
+			}
+		}
+	}
+	// What the mounted file systems call free is left out (fsmap.go) by a copy
+	// that another one follows, and by a final one whose end reads again what was
+	// written while it ran.
+	if !s.Machine.BootImage && !paused && (!o.Final || o.TrackWrites && !o.NoRecord && len(s.Unrecorded) == 0) {
+		for _, sd := range s.Disks {
+			d := sd.(*localDisk)
+			d.free = func() []transfer.Extent { return freeOn(trackedAs(d.DiskInfo), o.logf) }
+			d.onlyWhole = o.Final && !o.Audit
+		}
+	}
+	if settles {
+		z := &settler{step: tr.Step, flush: syncFor, late: late, allHeld: paused && len(unheld()) == 0,
+			room:   func() int64 { return roomFor(memAvailable(readTrim("/proc/meminfo"))) },
+			whole:  func() error { return flushDisks(readTrim(mountInfo), s.Disks, flushOne, syncAll) },
+			freeze: func() (func(), func() error, error) { return freezeAll(o) }}
+		for _, sd := range s.Disks {
+			d := sd.(*localDisk)
+			q := settleDisk{name: d.DiskInfo.Name, as: trackedAs(d.DiskInfo), cut: d.change, why: unrecorded(d), opened: d.state, wants: d.notBlank}
+			if q.why != "" {
+				q.cut = ""
+			}
+			z.disks = append(z.disks, q)
+		}
+		z.state = func(i int) string { return diskState(sysBlock, s.Disks[i].(*localDisk).DiskInfo) }
+		z.past = pastPause(sysBlock, "/proc", z.disks)
+		s.Settle, s.LatePause = z, late
+		if late {
+			s.Held = z.stillHeld
+			s.onClose(func() error { z.Resume(false); return nil })
+		}
+		if o.Freeze {
+			if l := unheld(); len(l) > 0 {
+				o.logf("freeze: the pause does not hold %s: such a file system cannot be paused. What is written there meanwhile is read again as long as the writes are recorded", strings.Join(l, ", "))
+			}
+		}
+	}
 	return nil
+}
+
+func unheld() []string { return notHeld(readTrim("/proc/self/mounts")) }
+
+// freezeSync: how long the flush before a pause is waited for. The pause
+// itself writes out what each file system holds; this one keeps it short.
+const freezeSync = 30 * time.Second
+
+// syncing is 1 while a flush of syncFor runs.
+var syncing int32
+
+var syncAll = syscall.Sync // the tests take another
+
+// syncFor writes out what the file systems hold in memory and waits for it no
+// longer than limit; false: it has not ended. One that did not end in time (a
+// network mount whose server is gone holds every flush) is not waited for a
+// second time.
+func syncFor(limit time.Duration) bool {
+	if !atomic.CompareAndSwapInt32(&syncing, 0, 1) {
+		return false
+	}
+	done := make(chan struct{})
+	go func() { syncAll(); atomic.StoreInt32(&syncing, 0); close(done) }()
+	t := time.NewTimer(limit)
+	defer t.Stop()
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
+// flushShort flushes until little is left to write out: a pause of a file
+// system begins with writing out what is left, and every program waits that
+// long. So one flush that still runs is waited for, and one that took long is
+// followed by another: it went on while new data came. false: not within limit.
+func flushShort(limit time.Duration) bool {
+	for end := time.Now().Add(limit); time.Now().Before(end); {
+		began := time.Now()
+		if !syncFor(time.Until(end)) {
+			time.Sleep(20 * time.Millisecond) // another one runs, or limit is over
+		} else if time.Since(began) < time.Second {
+			return true
+		}
+	}
+	return false
 }
 
 // trackedAs: the kernel's name of the device a disk is read from, which is
@@ -572,6 +893,9 @@ func trackedAs(d inventory.Disk) string {
 	if p := d.Plain; p != nil && strings.HasPrefix(p.Dev, "/dev/") && len(p.Dev) > len("/dev/") {
 		return strings.TrimPrefix(p.Dev, "/dev/")
 	}
+	if strings.HasPrefix(d.Name, "mapper/") {
+		return sysDev(sysBlock, d.Name)
+	}
 	return d.Name
 }
 
@@ -583,13 +907,24 @@ type localDisk struct {
 	state   string
 	tracker *track.Tracker
 	change  string // the cut of this pass; "" = not tracked
-	// compareAll: write tracking is not in use for this disk (trackingOff).
+	mounted uint64 // clusterdisk.go; 0 on a machine without cluster software
+	// compareAll: write tracking is not in use for this disk (trackingOff),
+	// and whyNot.
 	compareAll bool
+	whyNot     string
 	// trackAs: the name the tracker knows this disk by (trackedAs).
 	trackAs string
 	// blank: parts that are not copied and read as zeros (the members of
 	// sets that travel as plain disks of their own), sorted.
 	blank []transfer.Extent
+	probe []byte // for ProbeRead, which one goroutine calls
+	// free asks what is free on the disk (nil: this copy reads that too),
+	// onlyWhole: not when the copy goes by the record of writes. named: what
+	// that says was written since the last copy, when it was asked (answered).
+	free      func() []transfer.Extent
+	onlyWhole bool
+	answered  bool
+	named     []transfer.Extent
 }
 
 // ReadAt answers zeros for the blank parts, whatever the disk holds there.
@@ -640,16 +975,20 @@ func zeroParts(p []byte, off int64, parts []transfer.Extent) {
 // diskState: writeState for a disk of the source; for a RAID set read as a
 // plain disk, the states of the disks under it together (every write to
 // the set is a write to them, and their counters are the ones known to be
-// kept by every kernel). "" as soon as one of them gives no proof.
+// kept by every kernel). The same for a disk with several paths. "" as soon as
+// one of them gives no proof.
 func diskState(sys string, d inventory.Disk) string {
-	if d.Plain == nil {
+	kind, under := "mpath v1", mpathPaths(filepath.Join(sys, sysDev(sys, d.Name)))
+	if d.Plain != nil {
+		kind, under = "plain v1", d.Plain.Under
+	} else if len(under) == 0 {
 		return writeState(sys, d)
 	}
-	if len(d.Plain.Under) == 0 {
+	if len(under) == 0 {
 		return ""
 	}
-	parts := []string{"plain v1", d.Name, strconv.FormatInt(d.Size, 10)}
-	for _, u := range d.Plain.Under {
+	parts := []string{kind, d.Name, strconv.FormatInt(d.Size, 10)}
+	for _, u := range under {
 		st := writeState(sys, inventory.Disk{Name: u, Size: sysBytes(filepath.Join(sys, sysName(u), "size"))})
 		if st == "" {
 			return ""
@@ -660,22 +999,110 @@ func diskState(sys string, d inventory.Disk) string {
 }
 
 // StateToken: two passes that see the same token read the same bytes.
-func (d *localDisk) StateToken() string { return d.state }
+func (d *localDisk) StateToken() string { return withMount(d.state, d.mounted) }
+
+// ProbeRead (transfer.SharedDisk): one small read past the page cache, as a
+// database reads.
+func (d *localDisk) ProbeRead(off int64) (time.Duration, error) {
+	if d.probe == nil {
+		d.probe = transfer.AlignedBuf(transfer.ProbeBytes)
+	}
+	_, took, err := ownthread.ReadAt(d.F, d.probe, off)
+	return took, err
+}
+
+// DiskLoad (transfer.SharedDisk): what the kernel has counted on the device
+// that is read.
+func (d *localDisk) DiskLoad() (transfer.DiskLoad, bool) { return loadOf(sysBlock, d.DiskInfo) }
+
+// loadOf: diskLoad of what a disk of the source is read from. The writes to a RAID
+// set are those to its disks: for the set itself many kernels count neither how long
+// they take nor which are not finished.
+func loadOf(sys string, d inventory.Disk) (l transfer.DiskLoad, ok bool) {
+	l, ok = diskLoad(sys, trackedAs(d))
+	if p := d.Plain; ok && p != nil && len(p.Under) > 0 {
+		l.Writes, l.WriteMS, l.Waiting = 0, 0, 0
+		for _, u := range p.Under {
+			m, counted := diskLoad(sys, u)
+			ok, l.Timed = ok && counted, l.Timed && m.Timed
+			l.Writes, l.WriteMS, l.Waiting = l.Writes+m.Writes, l.WriteMS+m.WriteMS, l.Waiting+m.Waiting
+		}
+	}
+	return l, ok
+}
+
+// diskLoad reads /sys/block/<disk>/stat: sectors read (field 3), writes finished
+// (field 5), the ms these took (field 8) and requests that are not finished (field
+// 9). Which of those are writes tells the file inflight, where the driver counts it.
+// ok is false when the kernel was told not to count.
+func diskLoad(sys, name string) (l transfer.DiskLoad, ok bool) {
+	dir := filepath.Join(sys, sysName(name))
+	if readTrim(filepath.Join(dir, "queue", "iostats")) == "0" {
+		return l, false
+	}
+	f := strings.Fields(readTrim(filepath.Join(dir, "stat")))
+	if len(f) < 11 {
+		return l, false
+	}
+	sectors, err1 := strconv.ParseUint(f[2], 10, 64)
+	writes, err2 := strconv.ParseUint(f[4], 10, 64)
+	l = transfer.DiskLoad{Writes: writes, ReadBytes: sectors * 512}
+	ms, err3 := strconv.ParseUint(f[7], 10, 64)
+	waiting, err4 := strconv.Atoi(f[8])
+	if l.Timed = err3 == nil && err4 == nil; l.Timed {
+		l.WriteMS, l.Waiting = uint32(ms), waiting
+		if q := strings.Fields(readTrim(filepath.Join(dir, "inflight"))); len(q) == 2 {
+			reads, e1 := strconv.Atoi(q[0])
+			if w, e2 := strconv.Atoi(q[1]); e1 == nil && e2 == nil && reads+w > 0 {
+				l.Waiting = w
+			}
+		}
+	}
+	return l, err1 == nil && err2 == nil
+}
 
 // ChangeToken names the cut this pass reads from.
 // ReadsLive: the disk is read while the machine runs (transfer.LiveReader).
 func (d *localDisk) ReadsLive() bool { return true }
 
-func (d *localDisk) ChangeToken() string { return d.change }
+func (d *localDisk) ChangeToken() string { return withMount(d.change, d.mounted) }
 
 // ChangedSince returns what was written between an earlier pass's cut and
 // this pass's.
 func (d *localDisk) ChangedSince(token string) ([]transfer.Extent, error) {
+	ext, err := d.AskChangedSince(token)
+	d.answered, d.named = err == nil, ext
+	return ext, err
+}
+
+// AskChangedSince (transfer.ChangeAsker) only asks. A copy that goes on from one
+// that did not end does so, and may compare the whole disk all the same: what is
+// free is left out then as in any other (FreeAreas).
+func (d *localDisk) AskChangedSince(token string) ([]transfer.Extent, error) {
 	if d.tracker == nil {
 		return nil, errors.New("writes to this disk are not tracked in this run of the agent")
 	}
+	token, again := mountedSince(token, d.mounted)
+	if again {
+		return nil, errors.New("this machine is a node of a cluster, and a file system on this disk was mounted here after that copy: another node can have written to the disk before")
+	}
 	ext, err := d.tracker.Since(d.trackAs, token)
 	return d.notBlank(ext), err
+}
+
+// FreeAreas (transfer.FreeSpaceHinter): whole blocks that are free in a mounted
+// file system. What was written since the last copy is read all the same, and a
+// final copy that goes by the record leaves nothing out: a record that proves
+// wrong only then has nothing to make it good.
+func (d *localDisk) FreeAreas() []transfer.Extent {
+	if d.free == nil || d.onlyWhole && d.answered {
+		return nil
+	}
+	free := leftOutFree(d.free(), append(append([]transfer.Extent(nil), d.named...), d.blank...))
+	if d.tracker != nil {
+		d.tracker.LeftOut(d.trackAs, free)
+	}
+	return free
 }
 
 // notBlank takes the parts that are not copied out of a list of written
@@ -688,8 +1115,20 @@ func (d *localDisk) notBlank(ext []transfer.Extent) []transfer.Extent {
 	return subtractExtents(mergeExtents(ext), d.blank)
 }
 
+// LiveAreas (transfer.LiveAreaHinter): blocks in which a file system gave
+// something up, or that a copy left out as free, and that were not written all
+// over since. They read otherwise than what the copies brought, and the record
+// missed nothing.
+func (d *localDisk) LiveAreas() []transfer.Extent {
+	if d.tracker == nil {
+		return nil
+	}
+	return d.tracker.Discarded(d.trackAs)
+}
+
 // WrittenSinceCut: what was written since this pass's cut, up to now (a
-// new cut; the next pass still asks from this pass's cut, which covers it).
+// new cut; the next pass still asks from this pass's cut, which covers it), and
+// what can read otherwise without a write (LiveAreas).
 func (d *localDisk) WrittenSinceCut() ([]transfer.Extent, error) {
 	if d.tracker == nil || d.change == "" {
 		return nil, errors.New("writes to this disk are not tracked in this run of the agent")
@@ -698,13 +1137,20 @@ func (d *localDisk) WrittenSinceCut() ([]transfer.Extent, error) {
 		return nil, err
 	}
 	ext, err := d.tracker.Since(d.trackAs, d.change)
-	return d.notBlank(ext), err
+	if err != nil {
+		return nil, err
+	}
+	return mergeExtents(append(d.notBlank(ext), d.LiveAreas()...)), nil
 }
 
 var (
-	_ transfer.Stater        = (*localDisk)(nil)
-	_ transfer.ChangeTracker = (*localDisk)(nil)
-	_ transfer.DuringTracker = (*localDisk)(nil)
+	_ transfer.Stater          = (*localDisk)(nil)
+	_ transfer.ChangeTracker   = (*localDisk)(nil)
+	_ transfer.ChangeAsker     = (*localDisk)(nil)
+	_ transfer.DuringTracker   = (*localDisk)(nil)
+	_ transfer.LiveAreaHinter  = (*localDisk)(nil)
+	_ transfer.FreeSpaceHinter = (*localDisk)(nil)
+	_ transfer.SharedDisk      = (*localDisk)(nil)
 )
 
 // tracking is the one write tracker of this process (internal/track). It is
@@ -712,33 +1158,63 @@ var (
 // ran without a break since the last pass can say what that pass missed.
 var tracking struct {
 	sync.Mutex
-	started bool
-	t       *track.Tracker
-	logf    func(string, ...interface{})
-	said    map[string]bool
+	ended  bool // StopTracking: never started again in this process
+	t      *track.Tracker
+	said   map[string]bool
+	whyNot string
 }
 
+// trackingLog is where the tracker's own messages go: the current pass's log.
+// It has its own lock: the tracker speaks while it is being started, with the
+// lock of tracking held by whoever starts it.
+var trackingLog struct {
+	sync.Mutex
+	logf func(string, ...interface{})
+}
+
+// trackingWhyNot: why this process records no writes.
+func trackingWhyNot() string {
+	tracking.Lock()
+	defer tracking.Unlock()
+	if tracking.whyNot != "" {
+		return tracking.whyNot
+	}
+	return "this copy was made without a record"
+}
+
+// trackerNow is tracking.t for RecordSession, without the lock.
+var trackerNow atomic.Pointer[track.Tracker]
+
+// startTrack is replaced in tests.
+var startTrack = track.Start
+
 // localTracker returns the process's write tracker, starting it at the
-// first call; nil when tracking is not possible here (said once in the log).
+// first call; nil when tracking is not possible in this pass.
 func localTracker(o *Options) *track.Tracker {
 	tracking.Lock()
 	defer tracking.Unlock()
-	tracking.logf = o.Logf // the tracker's own messages go to the current pass's log
-	if !tracking.started {
-		tracking.started = true
-		t, err := track.Start(track.Config{Logf: func(f string, a ...interface{}) {
-			tracking.Lock()
-			l := tracking.logf
-			tracking.Unlock()
+	trackingLog.Lock()
+	trackingLog.logf = o.Logf // the tracker's own messages go to the current pass's log
+	trackingLog.Unlock()
+	if tracking.t == nil && !tracking.ended {
+		t, err := startTrack(track.Config{Instance: o.TrackName, Mounted: mountedNow, Logf: func(f string, a ...interface{}) {
+			trackingLog.Lock()
+			l := trackingLog.logf
+			trackingLog.Unlock()
 			if l != nil {
 				l(f, a...)
 			}
 		}})
 		if err != nil {
-			o.logf("write tracking is not in use: %v. Every later pass compares the whole disks, as before.", err)
+			// Tried again at the next pass: what stood in the way (no memory
+			// for the trace buffer, a machine too busy to answer in time) may
+			// be gone by then.
+			tracking.whyNot = err.Error()
+			o.logf("write tracking is not in use in this pass: %v. The next pass compares the whole disks, as before, and tries again.", err)
 			return nil
 		}
-		tracking.t = t
+		tracking.t, tracking.whyNot = t, ""
+		trackerNow.Store(t)
 		o.logf("write tracking: later passes read only the areas written since the pass before (%s)", t.Describe())
 	}
 	return tracking.t
@@ -750,7 +1226,8 @@ func localTracker(o *Options) *track.Tracker {
 func StopTracking() {
 	tracking.Lock()
 	t := tracking.t
-	tracking.t, tracking.started = nil, true
+	tracking.t, tracking.ended = nil, true
+	trackerNow.Store(nil)
 	tracking.Unlock()
 	if t != nil {
 		t.Close()
@@ -781,7 +1258,9 @@ var sysBlock = "/sys/block"
 // written to it since this boot: the counters of completed write and discard
 // requests and of the sectors they covered (/sys/block/<disk>/stat), with
 // the boot's own id. Every write that goes through the kernel's block layer,
-// from any partition, volume or RAID set on the disk, moves them. So two
+// from any partition, volume or RAID set on the disk, moves them. A disk put
+// in the place of another under the same name has another number (diskseq,
+// kernel 5.15+), also when nobody wrote to either of them. So two
 // passes that find the same counters read the same bytes, and the second
 // one need not read the disk again (transfer.PassMemo): the cutover of a
 // machine started from the hcimig image, whose disks nobody writes to, is a
@@ -823,7 +1302,11 @@ func writeState(sys string, d inventory.Disk) string {
 	if len(f) >= 15 {
 		discards = f[11] + "/" + f[13]
 	}
-	return fmt.Sprintf("linux-writes v1|boot=%s|%s|%d|w=%s/%s|d=%s", boot, d.Name, d.Size, f[4], f[6], discards)
+	st := fmt.Sprintf("linux-writes v1|boot=%s|%s|%d|w=%s/%s|d=%s", boot, d.Name, d.Size, f[4], f[6], discards)
+	if seq := readTrim(filepath.Join(dir, "diskseq")); seq != "" {
+		st += "|seq=" + seq
+	}
+	return st
 }
 
 // ---------------------------------------------------------------------------
@@ -833,8 +1316,6 @@ const (
 	fiFreeze = 0xC0045877 // _IOWR('X', 119, int)
 	fiThaw   = 0xC0045878 // _IOWR('X', 120, int)
 )
-
-var freezable = map[string]bool{"ext3": true, "ext4": true, "xfs": true, "btrfs": true, "reiserfs": true, "jfs": true, "f2fs": true, "ext2": true}
 
 func ioctlFS(mount string, req uintptr) error {
 	f, err := os.Open(mount)
@@ -866,8 +1347,7 @@ func frozenMounts() []string {
 			continue
 		}
 		seen[fs[0]] = true
-		mp := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\134`, `\`).Replace(fs[1])
-		mounts = append(mounts, mp)
+		mounts = append(mounts, mountPath(fs[1]))
 	}
 	sort.SliceStable(mounts, func(i, j int) bool {
 		return strings.Count(filepath.Clean(mounts[i]), "/")+len(mounts[i]) > strings.Count(filepath.Clean(mounts[j]), "/")+len(mounts[j])
@@ -879,7 +1359,7 @@ func frozenMounts() []string {
 
 // freezeAll freezes every local filesystem. A separate guard process holds
 // the list and thaws when this process dies or the time limit passes, so a
-// crash can never leave the machine frozen.
+// crash can never leave the machine frozen (thawguard_linux.go).
 //
 // held says whether the freeze is still in place. The guard thaws after the
 // limit without a word to this process, which went on reading a system that
@@ -887,7 +1367,7 @@ func frozenMounts() []string {
 // one moment (found by reading the code after a CentOS 6.6 run whose final
 // copy read every disk under the freeze, 2026-12-05). A final pass asks.
 func freezeAll(o *Options) (thaw func(), held func() error, err error) {
-	mounts := frozenMounts()
+	mounts := pausable()
 	if len(mounts) == 0 {
 		o.logf("freeze: no freezable filesystems are mounted")
 		return func() {}, nil, nil
@@ -905,7 +1385,14 @@ func freezeAll(o *Options) (thaw func(), held func() error, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	ready := make(guardReady, 1)
+	guard.Stdout = ready
 	guard.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	list := notePaused(mounts)
+	if list != nil {
+		defer list.Close() // the guard keeps it open, and with it the lock
+		guard.ExtraFiles = []*os.File{list}
+	}
 	if err := guard.Start(); err != nil {
 		return nil, nil, fmt.Errorf("freeze: cannot start the thaw guard: %v", err)
 	}
@@ -913,6 +1400,31 @@ func freezeAll(o *Options) (thaw func(), held func() error, err error) {
 	// below closed its pipe.
 	exited := make(chan struct{})
 	go func() { guard.Wait(); close(exited) }()
+	// One that comes after all would let go what a later copy paused.
+	giveUp := func() { pipe.Close(); guard.Process.Kill() }
+	began, said := time.Now(), false
+	look := time.NewTicker(200 * time.Millisecond)
+	defer look.Stop()
+	for there := false; !there; {
+		select {
+		case <-ready:
+			there = true
+		case <-exited:
+			return nil, nil, errors.New("freeze: the thaw guard ended at once; nothing was paused")
+		case <-look.C:
+			switch late := time.Since(began); {
+			case o.Stopped != nil && o.Stopped():
+				giveUp()
+				return nil, nil, errors.New("freeze: the copy was stopped before the thaw guard was there; nothing was paused")
+			case late >= guardStart:
+				giveUp()
+				return nil, nil, fmt.Errorf("freeze: the thaw guard did not start within %s; nothing was paused", guardStart)
+			case late >= guardLate && !said:
+				said = true
+				o.logf("freeze: the thaw guard is not there yet, %s after its start: this machine is slow to start programs now. Nothing is paused before it is; waiting for up to %s", late.Round(time.Second), guardStart)
+			}
+		}
+	}
 	var mu sync.Mutex
 	done := false
 	thaw = func() {
@@ -924,7 +1436,7 @@ func freezeAll(o *Options) (thaw func(), held func() error, err error) {
 		done = true
 		mu.Unlock()
 		for i := len(mounts) - 1; i >= 0; i-- {
-			ioctlFS(mounts[i], fiThaw)
+			fsCall(mounts[i], fiThaw)
 		}
 		pipe.Close()
 		<-exited
@@ -943,42 +1455,17 @@ func freezeAll(o *Options) (thaw func(), held func() error, err error) {
 			return nil
 		}
 	}
-	syscall.Sync()
+	if !flushShort(freezeSync) {
+		o.logf("freeze: the system still writes out what it held in memory, after %s: the pause lasts until that is done", freezeSync)
+	}
 	o.logf("freeze: stopping writes on %s (auto-thaw after %d min)", strings.Join(mounts, ", "), limit)
 	for _, m := range mounts {
-		if err := ioctlFS(m, fiFreeze); err != nil && err != syscall.EBUSY {
+		if err := fsCall(m, fiFreeze); err != nil && err != syscall.EBUSY {
 			thaw()
 			return nil, nil, fmt.Errorf("freeze %s: %v", m, err)
 		}
 	}
 	return thaw, held, nil
-}
-
-// ThawGuard is the body of the internal "thaw-guard" command: wait until the
-// parent closes the pipe (or dies) or the limit passes, then thaw.
-func ThawGuard(args []string) {
-	if len(args) < 2 {
-		return
-	}
-	mins, _ := strconv.Atoi(args[0])
-	mounts := args[1:]
-	gone := make(chan struct{})
-	go func() {
-		buf := make([]byte, 16)
-		for {
-			if _, err := os.Stdin.Read(buf); err != nil {
-				close(gone)
-				return
-			}
-		}
-	}()
-	select {
-	case <-gone:
-	case <-time.After(time.Duration(mins) * time.Minute):
-	}
-	for i := len(mounts) - 1; i >= 0; i-- {
-		ioctlFS(mounts[i], fiThaw)
-	}
 }
 
 // flushOnly writes out what the filesystems still hold in memory, without
@@ -988,13 +1475,10 @@ func ThawGuard(args []string) {
 // pass does when it does not freeze. A system that cannot finish in a
 // minute is read as it is.
 func flushOnly(o *Options) {
-	done := make(chan struct{})
 	t0 := time.Now()
-	go func() { syscall.Sync(); close(done) }()
-	select {
-	case <-done:
+	if syncFor(time.Minute) {
 		o.logf("flushed the filesystems to disk in %s (writes are not paused)", time.Since(t0).Round(time.Millisecond))
-	case <-time.After(time.Minute):
-		o.logf("flushing the filesystems to disk is still running after a minute: reading on (writes are not paused)")
+		return
 	}
+	o.logf("flushing the filesystems to disk is still running after a minute: reading on (writes are not paused)")
 }

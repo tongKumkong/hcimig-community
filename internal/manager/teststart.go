@@ -89,6 +89,9 @@ func (m *Manager) testStart(j *Job) error {
 	if j.Test != nil {
 		return fmt.Errorf("this machine has a test VM already (%s): end that test first", j.Test.VM.Name)
 	}
+	if err := j.strayWrote(); err != nil {
+		return err
+	}
 	if j.State != "synced" {
 		return fmt.Errorf("a test start needs a finished copy and no copy running (the job is %s): run a copy, then try again", j.State)
 	}
@@ -113,12 +116,18 @@ func (m *Manager) testStart(j *Job) error {
 	if !ok {
 		return errors.New("no copy of this machine has ended well yet")
 	}
+	if !j.Passes[len(j.Passes)-1].OK {
+		return errors.New("the last copy was stopped before its end, and parts of it are on the new VM's disks: a test VM would have data of two different times. Run a copy, then try again")
+	}
+	if why, _ := m.disksWait(j); why != "" {
+		return errors.New(why + ": start the test when that is over")
+	}
 	asOf := &ended
 	m.traceDriver(drv, j)
 	name := testName(j)
 	t := &TestRun{State: "cloning", Started: time.Now(), DataAsOf: asOf, Machine: st.Machine, VM: &dest.VM{Name: name}}
 	j.Test = t
-	j.logStep(trace.Info, "test.clone", trace.PhStart, fmt.Sprintf("TEST START: the platform makes a copy of the new VM %q, named %q. The source is not asked anything and keeps running; the test VM will hold the data of the copy that ended at %s",
+	j.logStep(trace.Info, "test.clone", trace.PhStart, fmt.Sprintf("test start: the platform makes a copy of the new VM %q, named %q. The source is not asked anything and keeps running; the test VM will hold the data of the copy that ended at %s",
 		j.VM.Name, name, m.shownClock(*asOf)), trace.F{"vmid": j.VM.ID, "name": name, "data_as_of": asOf})
 	// Busy from here until the clone is made: no copy writes to the disks
 	// being cloned, and no other action on the job comes in between.
@@ -318,7 +327,7 @@ func (m *Manager) testBoot(j *Job) {
 	// system comes up with them (its cards stay disconnected).
 	bo.NICModel, _ = dest.CutoverNICModel(j.Params["nic_model"], t.VirtioNet, t.OwnNIC)
 	bo.Display, bo.DisplaySet = j.cutoverDisplay(t.Displays) // what the test's console shows is what the cutover gives
-	if dest.CopyCores(j.Spec) != j.Spec.CPUs {
+	if dest.OtherCores(j.VM, j.Spec) {
 		bo.CPUs = j.Spec.CPUs
 	}
 	if lim := m.ideDisks(j); bo.Virtio && lim > 0 && len(j.Spec.DiskMB) > lim {
@@ -354,12 +363,12 @@ func (m *Manager) testBoot(j *Job) {
 		// What the platform did with the disk type, read back by the
 		// driver: a cutover of this job would end the same way.
 		t.Detail = vm.DiskNote
-		j.addLog("WARNING (test VM): " + vm.DiskNote)
+		j.addLog("warning (test VM): " + vm.DiskNote)
 	}
 	// The boot image in it is gone: its node goes with it.
 	m.testForget(j)
 	t.Node = ""
-	j.logStep(trace.Info, "test.start", trace.PhOK, fmt.Sprintf("TEST VM RUNNING: %q is started from its own disk with its network cards disconnected. Look at it on the platform (its console). The source was not touched and the migration goes on; end the test when you have seen enough", vm.Name),
+	j.logStep(trace.Info, "test.start", trace.PhOK, fmt.Sprintf("the test VM %q runs: it was started from its own disk, with its network cards disconnected. Look at it on its console. The source was not touched and the migration goes on. End the test when you have seen enough", vm.Name),
 		trace.F{"vmid": vm.ID, "seconds": int(now.Sub(t.Started).Seconds())})
 	m.save()
 }
@@ -405,7 +414,7 @@ func (m *Manager) testEnd(j *Job) error {
 	if j.Test == t {
 		j.Test = nil
 	}
-	j.logStep(trace.Info, "test.end", trace.PhOK, fmt.Sprintf("TEST ENDED: the test VM %q was powered off and removed%s. The new VM and the source were not touched", vm.Name, kept), trace.F{"vmid": vm.ID})
+	j.logStep(trace.Info, "test.end", trace.PhOK, fmt.Sprintf("the test ended: the test VM %q was powered off and removed%s. The new VM and the source were not touched", vm.Name, kept), trace.F{"vmid": vm.ID})
 	m.save()
 	return nil
 }

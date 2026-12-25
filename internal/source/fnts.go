@@ -18,11 +18,16 @@ import (
 // made with the applications' writers (the Shadow Copy Optimization Writer
 // does it, after the snapshot): Windows Update's download store
 // (%windir%\SoftwareDistribution, "WUA"), the heat files of Storage Spaces
-// tiering, Outlook's .ost caches. The deletion happens in the shadow copy
-// only, so no write reaches the disk and the record of writes cannot name
-// what it changes there: the index of each folder those files were in, their
-// file records ($MFT, read at every such copy already), $Bitmap, $LogFile and
-// $UsnJrnl (read too, writerareas.go).
+// tiering, Outlook's .ost files. For an IMAP account the .ost holds the only
+// copy of calendar and contacts, and for every account what was not sent yet,
+// so a session leaves that writer out (deletingWriter): the files stay in the
+// shadow copy and are copied as all others. The rest of this file is for a set
+// in which the writer took part all the same (shadowSet.emptied).
+//
+// The deletion happens in the shadow copy only, so no write reaches the disk
+// and the record of writes cannot name what it changes there: the index of each
+// folder those files were in, their file records ($MFT, read at every such copy
+// already), $Bitmap, $LogFile and $UsnJrnl (read too, writerareas.go).
 //
 // Seen on the lab (release 141 and 142, 2026-12-11, Windows Server 2022, a
 // domain controller): the compare before the cutover found ONE block that
@@ -31,7 +36,7 @@ import (
 // \Windows\SoftwareDistribution\DataStore\Logs ($I30:$INDEX_ALLOCATION).
 // Short cutovers went off for the machine.
 //
-// So at every copy read from a set with the writers, the key is read; for
+// So at every copy read from a set with that writer, the key is read; for
 // each of its lines the folder part is taken (the last part is a file
 // pattern), the tokens expanded (%windir% and the other variables as the
 // system has them, $UserProfile$ as every profile folder, $AllVolumes$ and a
@@ -41,13 +46,12 @@ import (
 // ($I30:$INDEX_ALLOCATION, $I30:$BITMAP and an attribute list kept outside
 // the record) is read and compared at that copy and the next whatever the
 // record says, as the other places the writers rewrite. The walk is bounded
-// (fntsMaxDirs folders, fntsMaxTime per volume): past it, that volume is read
-// and compared in full at every copy, as when its record is not trusted,
-// and the record says so.
+// (fntsMaxDirs folders, fntsMaxTime per volume): past it, and when a folder
+// cannot be listed, that volume is read and compared in full at every copy, as
+// when its record is not trusted, and the record says so.
 //
-// The files themselves are not on the new VM: their clusters are free in the
-// shadow copy's bitmap and are not read. Windows rebuilds them (Windows
-// Update downloads again, Outlook resynchronises its .ost).
+// The files themselves are then not on the new VM: their clusters are free in
+// the shadow copy's bitmap and are not read.
 
 const fntsKey = `SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToSnapshot`
 
@@ -194,8 +198,8 @@ var errFNTSBound = errors.New("bound reached")
 
 // fntsWalk lists the folders to place on one volume: each folder of dirs and,
 // with Sub, every folder below it that list finds (the shadow copy), breadth
-// first, each once. It stops at maxDirs folders or when expired says so: cut
-// then says where (the list so far is returned).
+// first, each once. It stops at maxDirs folders, when expired says so, or at a
+// folder that cannot be listed: cut then says where (the list so far is returned).
 func fntsWalk(dirs []fntsDir, list dirLister, maxDirs int, expired func() bool) (out []string, cut string) {
 	seen := map[string]bool{}
 	type item struct {
@@ -224,7 +228,10 @@ func fntsWalk(dirs []fntsDir, list dirLister, maxDirs int, expired func() bool) 
 		if !it.sub {
 			continue
 		}
-		_, subs := list(it.rel)
+		_, subs, err := list(it.rel)
+		if err != nil {
+			return out, fmt.Sprintf("%s: %v", strings.TrimPrefix(it.rel, `\`)+`\`, err)
+		}
 		sort.Strings(subs)
 		for _, s := range subs {
 			child := strings.TrimRight(it.rel, `\`) + `\` + s
@@ -306,16 +313,13 @@ func fntsPlace(dirs []fntsDir, list dirLister, ways rewriteWays, maxDirs int, ma
 // fntsLine is the record's line for one volume ("" when the key named no
 // folder there). whole: the volume's size, for the line when a bound was hit.
 func fntsLine(label string, r fntsResult, whole int64) string {
-	if r.Dirs == 0 && len(r.Failed) == 0 && r.Cut == "" && len(r.Skipped) == 0 {
+	if r.Dirs == 0 && r.Cut == "" && len(r.Skipped) == 0 {
 		return ""
 	}
 	l := label + " " + strconv.Itoa(r.Indexes) + " folder index(es) of files Windows leaves out of shadow copies (FilesNotToSnapshot: " + strings.Join(r.What, ", ") + "; " + strconv.Itoa(r.Dirs) + " folder(s) looked at): " + transfer.Human(r.Bytes) +
-		" are read and compared at this copy and the next whatever the record of writes says: Windows deletes those files inside a shadow copy made with the applications' writers, which rewrites these indexes there and nowhere on the disk. The files themselves are not on the new VM (Windows Update's downloads, Outlook's .ost caches: they are made again)"
+		" are read and compared at this copy and the next whatever the record of writes says: Windows deletes those files inside a shadow copy made with the applications' writers, which rewrites these indexes there and nowhere on the disk. The files themselves are not on the new VM. Windows Update loads its downloads again; of Outlook's .ost files the calendar and contacts of an IMAP account, and what was not sent yet, are only on this machine: export them from Outlook before the cutover"
 	if r.Cut != "" {
 		l += ". The walk below these folders stopped (" + r.Cut + "): the whole volume (" + transfer.Human(whole) + ", its free space still not read) is read and compared at every copy whatever the record says"
-	}
-	if len(r.Failed) > 0 {
-		l += ". Not placed, so left to the compare before the cutover: " + strings.Join(r.Failed, "; ")
 	}
 	if len(r.Skipped) > 0 {
 		l += ". Not followed (a wildcard in the folder part): " + strings.Join(r.Skipped, "; ")

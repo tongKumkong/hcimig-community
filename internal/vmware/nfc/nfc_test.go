@@ -53,6 +53,7 @@ type fakeHost struct {
 	sessionTok string            // the ticket's session ID ("token-1" when empty)
 	esxi67     bool              // behave as ESXi 6.7 (NBD-0005): no SHA-256 in the greeting, NFC version 2
 	version    uint32            // NFC version to answer (0: 9, or 2 with esxi67)
+	esxi65     bool              // answer version 0, as a real ESXi 6.5 did, and no message after it
 	endOnPool  bool              // end the session on the resource pool request, as ESXi 7.0 GA does (openvddk/openvddk#1)
 	gotFeature bool              // a features message arrived
 
@@ -262,9 +263,18 @@ func (f *fakeHost) session(c net.Conn) error {
 			ver = 2
 		}
 	}
+	if f.esxi65 {
+		ver = 0
+	}
 	v := classic(msgVersion)
 	binary.LittleEndian.PutUint32(v[4:], ver)
 	c.Write(v)
+	if f.esxi65 {
+		if n, _ := io.Copy(io.Discard, rd); n > 0 {
+			return fmt.Errorf("%d bytes sent to a host that is too old", n)
+		}
+		return nil
+	}
 	if ver >= 3 {
 		cd, err := next(msgConnectionData)
 		if err != nil {
@@ -534,6 +544,21 @@ func TestParseAIOHeaderSessionComplete(t *testing.T) {
 	_, _, _, err = ParseAIOHeader(h)
 	if errors.Is(err, ErrSessionEnded) || !errors.Is(err, ErrProtocol) {
 		t.Fatalf("magic 7: %v", err)
+	}
+}
+
+// ESXi 6.5 takes the ticket and answers version 0. That is an error of its own:
+// nothing is wrong with the port, the account or what was asked for.
+func TestESXi65IsTooOld(t *testing.T) {
+	f := newFakeHost(t)
+	f.esxi67, f.esxi65 = true, true
+	tk, addr, done := startFake(t, f)
+	_, err := Dial(context.Background(), addr, tk, Options{Timeout: 10 * time.Second})
+	if !errors.Is(err, ErrOldHost) || errors.Is(err, ErrProtocol) || errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "version 0") {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1273,6 +1298,79 @@ func TestSocketOptions(t *testing.T) {
 		}
 		conn.CloseDisk(h)
 		conn.Close()
+	}
+}
+
+// Buffers of 1 MiB, zeros left out and a stream inside TLS, together, as
+// hcimig reads a disk: several reads at once, every byte the disk's.
+func TestReadAsHcimigAsks(t *testing.T) {
+	f := newFakeHost(t)
+	f.ssl, f.sparse = true, true
+	c, h, done := openRead(t, f, Options{SSL: true, SkipZeros: true, AIOBufSize: 1 << 20, AIOBufCount: 4})
+	buf := bytes.Repeat([]byte{0xEE}, 12*IOChunk)
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(off int) {
+			defer wg.Done()
+			if err := c.Read(h, uint64(off), buf[off:off+4*IOChunk]); err != nil {
+				t.Error(err)
+			}
+		}(i * 4 * IOChunk)
+	}
+	wg.Wait()
+	for i := range buf {
+		if want := f.byteAt(uint64(i)); buf[i] != want {
+			t.Fatalf("byte %d is %#x, want %#x", i, buf[i], want)
+		}
+	}
+	if f.skipzSent == 0 {
+		t.Error("no piece came with its zeros left out")
+	}
+	if err := c.CloseDisk(h); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("host side: %v", err)
+	}
+}
+
+// A host that has gone quiet in the middle of the handshake, or while it
+// opens the disk, does not hold a caller whose context is over.
+func TestOpeningEndsWithItsContext(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			defer c.Close()
+			cancel()
+			io.Copy(io.Discard, c) // no greeting
+		}
+	}()
+	t0 := time.Now()
+	if _, err := Dial(ctx, "127.0.0.1", Ticket{Port: ln.Addr().(*net.TCPAddr).Port}, Options{}); err == nil {
+		t.Fatal("no error")
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	a, b := net.Pipe()
+	defer b.Close()
+	go io.Copy(io.Discard, b)
+	c := &Conn{c: a, timeout: time.Minute}
+	c.start(1)
+	if _, err := c.OpenDiskContext(ctx, "[ds] a/a.vmdk"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("got %v, want ErrClosed", err)
+	}
+	if d := time.Since(t0); d > 5*time.Second {
+		t.Fatalf("it took %s", d)
 	}
 }
 

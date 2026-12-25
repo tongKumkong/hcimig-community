@@ -12,7 +12,8 @@ package manager
 //	         new system itself reported at its first start, or it accepts
 //	         a connection on its address
 //	answers  a few TCP connects from the manager to the machine's main
-//	         address, compared with one look before the cutover
+//	         address, compared with one look before the cutover: what
+//	         accepted then has to accept again (answerports.go)
 //	cards    what the adaptation scheduled, what the first start said of
 //	         it, the addresses the new system reports
 //	disks    what the adaptation set; nothing looks inside afterwards
@@ -36,17 +37,16 @@ package manager
 // len(answerAt) times at most.
 
 import (
-	"errors"
 	"fmt"
 	"net"
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"hcimig/internal/addrlook"
 	"hcimig/internal/dest"
+	"hcimig/internal/inventory"
 	"hcimig/internal/trace"
 )
 
@@ -90,33 +90,23 @@ type AnswerLook struct {
 	Port int       `json:"port,omitempty"` // the port that accepted or refused
 	How  string    `json:"how"`            // accepted | refused | none
 	At   time.Time `json:"at"`
+	// Open: every port that accepted, where all were asked.
+	Open []AnswerPort `json:"open,omitempty"`
 }
 
 func (a *AnswerLook) words() string {
-	switch a.How {
-	case "accepted":
+	switch {
+	case a.How == "accepted" && len(a.Open) > 0:
+		if len(a.Open) == 1 {
+			return fmt.Sprintf("%s accepted a connection on %s", a.Addr, portWords(a.Open))
+		}
+		return fmt.Sprintf("%s accepted connections on %s", a.Addr, portWords(a.Open))
+	case a.How == "accepted":
 		return fmt.Sprintf("%s accepted a connection on port %d", a.Addr, a.Port)
-	case "refused":
-		return fmt.Sprintf("%s refused a connection on port %d (a machine that is on the network and has nothing listening there does that)", a.Addr, a.Port)
+	case a.How == "refused":
+		return fmt.Sprintf("%s refused a connection on port %d", a.Addr, a.Port)
 	}
 	return a.Addr + " did not answer"
-}
-
-// answerLook connects to each port in turn. An accepted connection ends
-// the look; a refused one is remembered.
-func answerLook(addr string, ports []int) AnswerLook {
-	res := AnswerLook{Addr: addr, How: "none", At: time.Now().UTC()}
-	for _, p := range ports {
-		err := answerDial(addr, p, answerTimeout)
-		if err == nil {
-			res.Port, res.How = p, "accepted"
-			return res
-		}
-		if errors.Is(err, syscall.ECONNREFUSED) && res.How == "none" {
-			res.Port, res.How = p, "refused"
-		}
-	}
-	return res
 }
 
 // mainAddr: the address a look goes to. The first IPv4 address that is
@@ -163,12 +153,12 @@ func guestAddrs(j *Job) []string {
 func (m *Manager) answerMode(j *Job) (mode, where string) {
 	switch j.Params["answer_look"] {
 	case "off":
-		return "off", "switched off for this machine"
+		return "off", "this look is switched off for this machine"
 	case "on":
 		return "on", ""
 	}
 	if m.Options.NoAnswerLook {
-		return "off", "switched off in Settings"
+		return "off", "this look is switched off in Settings"
 	}
 	return "on", ""
 }
@@ -189,37 +179,39 @@ func (m *Manager) answerPorts(j *Job) []int {
 
 // answerBeforeStart makes the one look before the cutover, while the
 // source still has its address: what the look after the start is compared
-// with. Called when a cutover starts. Never waits: when every slot is
-// busy there is no look before, and the look after can then only say
-// "answers" or "not known". m.mu held.
+// with. Called when a cutover starts, which does not wait for it: when no
+// slot gets free within a minute there is no look before, and the look
+// after can then only say "answers" or "not known". m.mu held.
 func (m *Manager) answerBeforeStart(j *Job) {
 	if mode, _ := m.answerMode(j); mode == "off" {
 		j.AnswerBefore = nil
 		return
 	}
 	addr := mainAddr(nodeIPs(m.Nodes[j.SourceNode]))
-	if addr == "" {
-		j.AnswerBefore = nil
+	if addr == "" || m.onImage(j) {
+		j.AnswerBefore = nil // the hcimig image answers there, not the machine's own system
 		return
 	}
 	if b := j.AnswerBefore; b != nil && b.Addr == addr && time.Since(b.At) < 10*time.Minute {
 		return // a second try of the same cutover
 	}
 	j.AnswerBefore = nil
-	select {
-	case answerSem <- struct{}{}:
-	default:
-		return
-	}
-	id, ports := j.ID, m.answerPorts(j)
+	id, ports := j.ID, m.portsBefore(j)
 	go func() {
-		res := answerLook(addr, ports)
+		free := time.NewTimer(time.Minute)
+		defer free.Stop()
+		select {
+		case answerSem <- struct{}{}:
+		case <-free.C:
+			return
+		}
+		res := answerLook(addr, ports, true)
 		<-answerSem
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		j := m.Jobs[id]
-		if j == nil || j.State == "done" {
-			return // too late to be a look "before"
+		if j == nil || j.State == "done" || j.AnswerBefore != nil {
+			return // too late to be a look "before", or for a cutover that was refused
 		}
 		j.AnswerBefore = &res
 		j.logStep(trace.Info, "check.before", trace.PhOK, "before the cutover, from the manager: "+res.words()+". The same look is made after the new VM is started, and the two are compared",
@@ -241,17 +233,63 @@ func (m *Manager) answerTarget(j *Job) (addr, why string) {
 // through its platform reports none of its own (lab, 2026-12-11, Hyper-V:
 // "hcimig knows no address" although the copy named 192.168.77.20 and
 // 10.0.5.245).
-func copiedAddrs(j *Job) []string {
+func copiedAddrs(j *Job) (out []string) {
+	for _, it := range addrlook.ItemsOf(nil, finalLog(j)) {
+		out = append(out, it.IP)
+	}
+	return out
+}
+
+// finalLog: what the adaptation of j's last final copy said.
+func finalLog(j *Job) string {
 	for i := len(j.Passes) - 1; i >= 0; i-- {
 		if p := &j.Passes[i]; p.Final && p.Finalize != "" {
-			var out []string
-			for _, it := range addrlook.ItemsOf(nil, p.Finalize) {
-				out = append(out, it.IP)
-			}
-			return out
+			return p.Finalize
 		}
 	}
-	return nil
+	return ""
+}
+
+// onImage: j's machine was started from the hcimig image and is read there.
+// The addresses it reports are the image's (from DHCP, or typed at its
+// console), not the machine's: its own are in the settings of the copied
+// system (copiedAddrs). m.mu held.
+func (m *Manager) onImage(j *Job) bool {
+	src := m.Nodes[j.SourceNode]
+	return src != nil && src.Machine != nil && src.Machine.BootImage
+}
+
+// srcCardAddrs: the addresses of the source's cards as its own system has them,
+// card by card, for the report and the hand-off: as when the cutover started,
+// else now. Of a machine started from the hcimig image those set in the copied
+// system: its card's when it has one; with more cards they are rest, because
+// which card has which is not known. m.mu held.
+func (m *Manager) srcCardAddrs(j *Job, mc *inventory.Machine) (cards [][]string, rest []string) {
+	for i, c := range mc.NICs {
+		as := c.Addrs
+		if i < len(j.SrcAddrsCut) {
+			as = j.SrcAddrsCut[i]
+		}
+		cards = append(cards, append([]string(nil), as...))
+	}
+	if !m.onImage(j) {
+		return cards, nil
+	}
+	rest = copiedAddrs(j)
+	for i := range cards {
+		cards[i] = nil
+	}
+	if len(cards) == 1 {
+		return [][]string{rest}, nil
+	}
+	return cards, rest
+}
+
+// imageAddr: addr is the hcimig image's on the old machine and not one of the
+// copied system's: the adaptation has read that system's settings, and it is
+// not among them. m.mu held.
+func (m *Manager) imageAddr(j *Job, addr string) bool {
+	return m.onImage(j) && strings.Contains(finalLog(j), "RESULT os=") && !contains(copiedAddrs(j), addr)
 }
 
 // givenIP: the platform hands the new VM this address itself (a fixed IP
@@ -268,20 +306,31 @@ func givenIP(j *Job, addr string) bool {
 	return false
 }
 
-// leaseEnds: the copied system has no fixed IPv4 address (the adaptation
-// read its settings), its new card has a MAC address of its own, and the
-// platform does not hand it addr: the new VM will not hold the address the
-// source had from DHCP.
-func leaseEnds(j *Job, addr string) bool {
+// leaseWord: how the DHCP server that gave the source addr will know the new
+// VM (addrlook.LeaseCard, LeaseSame, LeaseID). "": addr is not known to be from
+// DHCP, or the new VM holds it whatever the server thinks. m.mu held.
+func (m *Manager) leaseWord(j *Job, addr string) string {
+	if j.KeepMAC || givenIP(j, addr) {
+		return ""
+	}
+	return addrlook.LeaseOf(finalLog(j), addr)
+}
+
+// leaseEnds: the source has addr from DHCP (the adaptation read the copied
+// system's settings: a Windows without a fixed address, or this address of a
+// Linux), or addr is only the hcimig image's; the new VM's card has a MAC
+// address of its own, and the platform does not hand it addr: the new VM will
+// not hold the address the source reported. m.mu held.
+func (m *Manager) leaseEnds(j *Job, addr string) bool {
 	what, _ := lastNetwork(j)
-	return what == "dhcp" && !j.KeepMAC && !givenIP(j, addr)
+	return (what == "dhcp" || m.imageAddr(j, addr)) && !j.KeepMAC && !givenIP(j, addr) || m.leaseWord(j, addr) == addrlook.LeaseCard
 }
 
 // answerTargetFrom is answerTarget, and says whether the address is one
 // set in the copied system's settings (the source reported none).
 func (m *Manager) answerTargetFrom(j *Job) (addr, why string, fromCopy bool) {
 	if mode, where := m.answerMode(j); mode == "off" {
-		return "", "the look at its address is " + where, false
+		return "", where, false
 	}
 	src := m.Nodes[j.SourceNode]
 	// The address the source had when the cutover started: a person may
@@ -299,16 +348,19 @@ func (m *Manager) answerTargetFrom(j *Job) (addr, why string, fromCopy bool) {
 		fromCopy = srcAddr != ""
 	}
 	if srcAddr == "" {
-		return "", "hcimig knows no address of this machine to look at: the source reported none, the copied system's settings fix none (an address from DHCP cannot be known before the new system reports), and the new system has not reported its own", false
+		return "", "hcimig knows no IP address of this machine: neither the source nor the copied system's settings name one, and the new system has not reported yet", false
 	}
-	if len(rep) == 0 && leaseEnds(j, srcAddr) {
+	if len(rep) == 0 && m.leaseEnds(j, srcAddr) {
 		// New card, new lease: the source's old address may already be
 		// another machine's (the lab, 2026-12-15: it was, and its answer
 		// was taken for the new VM's).
 		return "", "the source had " + srcAddr + " from DHCP, and the new VM's card, which has a MAC address of its own, gets another one: hcimig knows it when the new system reports it", false
 	}
-	if len(rep) == 0 && j.after() == "keep" && src != nil && src.Machine != nil && !src.Machine.BootImage && src.online() {
-		return "", "the source was left on the network with the address " + srcAddr + ": an answer would not say which of the two machines gave it", false
+	// (A reader that was ended with its migration, or an agent that was
+	// removed, says nothing of the source any more: it was left on the network,
+	// and the new VM can be started long after its cutover.)
+	if len(rep) == 0 && j.after() == "keep" && src != nil && src.Machine != nil && !src.Machine.BootImage && (src.online() || src.Rest != nil || src.removed()) {
+		return "", "the source was left on the network with the IP address " + srcAddr + ": an answer would not say which of the two machines gave it", false
 	}
 	return srcAddr, "", fromCopy
 }
@@ -323,6 +375,9 @@ func (c *AfterCheck) worst() (state, why string) {
 	}
 	up := c.row(rowUp)
 	if up != nil && up.State == rowChecked {
+		if c.Waits != "" {
+			return checkPending, c.Waits
+		}
 		return checkOK, ""
 	}
 	if up != nil {
@@ -331,7 +386,7 @@ func (c *AfterCheck) worst() (state, why string) {
 	return checkPending, "nothing has said yet that its system is up"
 }
 
-var checkRowOrder = map[string]int{rowStarted: 0, rowUp: 1, rowAnswers: 2, rowCards: 3, rowDisks: 4, rowAddr: 5, rowHook: 6, rowLive: 7, rowReport: 8}
+var checkRowOrder = map[string]int{rowStarted: 0, rowUp: 1, rowAnswers: 2, rowCards: 3, rowDisks: 4, rowAddr: 5, rowSource: 6, rowServices: 6, rowHook: 7, rowLive: 8, rowMoment: 9, rowUnwritten: 10, rowReport: 11}
 
 // set puts a row in its place and reports whether anything changed.
 func (c *AfterCheck) set(key, state, text string, now time.Time) bool {
@@ -386,8 +441,8 @@ func (m *Manager) checkJudge(j *Job, now time.Time) {
 	}
 	switch st {
 	case checkLook:
-		j.logStep(trace.Warn, "check.state", trace.PhFail, "LOOK AT THE NEW VM"+vm[len("the new VM"):]+": the check after the cutover found: "+why+
-			". hcimig changes nothing by itself: the new VM is left as it is and the source is left as it is. Look at the new VM's console; if the migration must be undone, choose Go back on the machine's page",
+		j.logStep(trace.Warn, "check.state", trace.PhFail, "look at "+vm+": the check after the cutover found: "+why+
+			". hcimig changes nothing by itself, neither on the new VM nor on the source. Look at the new VM's console; if the migration must be undone, choose Go back on the machine's page",
 			trace.F{"state": st, "was": was})
 		if c.Told != checkLook {
 			c.Told = checkLook
@@ -399,10 +454,22 @@ func (m *Manager) checkJudge(j *Job, now time.Time) {
 		if up := c.row(rowUp); up != nil {
 			how = up.Text
 		}
-		took := now.Sub(c.Since)
-		j.logStep(trace.Info, "check.state", trace.PhOK, fmt.Sprintf("checked after the cutover, %s after the start of %s: %s", took.Round(time.Second), vm, how),
-			trace.F{"state": st, "was": was, "after_s": int64(took.Seconds())})
-		m.upTookAdd(j.Destination, took)
+		took, away := now.Sub(c.Since), ""
+		f := trace.F{"state": st, "was": was, "after_s": int64(took.Seconds())}
+		up := now // of one that needed a look: when that was over
+		if was != checkLook {
+			up = c.upAt(now)
+		}
+		c.UpAt = &up
+		if n := len(j.Passes); n > 0 && j.Passes[n-1].Final && j.Passes[n-1].Away == 0 {
+			if since := awaySince(j, &j.Passes[n-1]); !since.IsZero() && up.After(since) {
+				j.Passes[n-1].Away = up.Sub(since).Seconds()
+				away = fmt.Sprintf(". Its users were without it for %s, from %s on", up.Sub(since).Round(time.Second), clockAt(since))
+				f["away_s"] = int64(j.Passes[n-1].Away)
+			}
+		}
+		j.logStep(trace.Info, "check.state", trace.PhOK, fmt.Sprintf("checked after the cutover, %s after the start of %s: %s%s", took.Round(time.Second), vm, how, away), f)
+		m.upTookAdd(j.Destination, up.Sub(c.Since))
 		m.waveHoldFixed(j, "its check after the cutover now says: checked")
 	default:
 		j.logStep(trace.Info, "check.state", "", "the check after the cutover: not checked yet: "+why, trace.F{"state": st, "was": was})
@@ -411,6 +478,21 @@ func (m *Manager) checkJudge(j *Job, now time.Time) {
 		}
 	}
 	m.save()
+}
+
+// upAt: when the first sign came that the system is up or, where ports of the source are
+// waited for and answer, when they did. Not when the looks end: at the source's address they
+// go on for minutes beside a new VM that has another one from DHCP (the lab, 2026-12-25: its
+// users were said to be without it for 7 min 18 s; it was 1 min 44 s).
+func (c *AfterCheck) upAt(now time.Time) time.Time {
+	up, a := c.row(rowUp), c.row(rowAnswers)
+	switch {
+	case up == nil || up.State != rowChecked:
+		return now
+	case a != nil && a.State == rowChecked && a.At.After(up.At):
+		return a.At
+	}
+	return up.At
 }
 
 // checkUp: something said that the system of the new VM is up. The first
@@ -424,6 +506,9 @@ func (m *Manager) checkUp(j *Job, text string) {
 		return
 	}
 	m.checkRow(j, rowUp, rowChecked, text)
+	if c.Waits != "" && c.answerOpen() {
+		j.checkNext = time.Now() // its ports are asked at once
+	}
 }
 
 // upTookAdd keeps how long the last new VMs of a destination took from
@@ -441,6 +526,39 @@ func (m *Manager) upTookAdd(destName string, took time.Duration) {
 		t = t[len(t)-20:]
 	}
 	m.upTook[destName] = t
+}
+
+// upTookUsual: the middle one of those times; 0 until three are known. m.mu
+// held.
+func (m *Manager) upTookUsual(destName string) time.Duration {
+	t := append([]time.Duration(nil), m.upTook[destName]...)
+	if len(t) < 3 {
+		return 0
+	}
+	sort.Slice(t, func(a, b int) bool { return t[a] < t[b] })
+	return t[len(t)/2]
+}
+
+// awaySince: since when the users of j's machine were without it at its
+// cutover: from the start of the final copy when the machine was stopped for
+// that, from the first stop of its services when those were, from the pause of
+// its writes when that was kept, else from when the source went off after it.
+// Zero: it was left running, or was off before the cutover.
+func awaySince(j *Job, final *Pass) time.Time {
+	switch r := j.RanOn; {
+	case j.OffBeforeFinal != "":
+		return final.Start
+	case len(j.SrcSvcStopped)+len(j.SvcLeftStopped) > 0:
+		if j.SvcDownAt != nil {
+			return *j.SvcDownAt
+		}
+		return final.Start // its agent's record of it did not come
+	case r != nil && r.Kept:
+		return r.From
+	case r != nil:
+		return r.To
+	}
+	return time.Time{}
 }
 
 // checkTellAfter: how long a new VM of this destination may stay "not
@@ -482,12 +600,12 @@ func (m *Manager) checkBegin(j *Job, drv dest.Driver, started bool) {
 	leftOff := false
 	switch {
 	case started:
-		c.set(rowStarted, rowDone, "the platform took hcimig's order to start the new VM at "+ts+"; nothing has asked the platform since whether it runs", now)
+		c.set(rowStarted, rowDone, "the platform took the order to start the new VM at "+ts+". It was not asked yet whether the VM runs", now)
 	case manual:
 		c.set(rowStarted, rowUnknown, "hcimig does not operate this destination: a person starts the new VM there, and hcimig does not know when", now)
 	default:
 		leftOff = true
-		c.set(rowStarted, rowUnknown, "hcimig did NOT start the new VM, as set for this machine: nothing can be checked until it is started", now)
+		c.set(rowStarted, rowUnknown, "hcimig did not start the new VM, as set for this machine: nothing can be checked until it is started", now)
 	}
 	if leftOff {
 		c.set(rowUp, rowUnknown, "the new VM is not started", now)
@@ -496,7 +614,7 @@ func (m *Manager) checkBegin(j *Job, drv dest.Driver, started bool) {
 		// Seen on the lab (2026-12-10): a scheduled task of the source ran
 		// on the new VM from its first start. One line, for whoever checks.
 		note := "what ran by itself on the source (scheduled tasks, timers, cron jobs) runs on the new VM too, from its first start"
-		if a := cutAfter(j); (a == "keep" || a == "disconnect") && !m.srcKnownOff(j) {
+		if a := cutAfter(j); (a == "keep" || a == "disconnect") && m.srcServes(j) {
 			note += "; the source keeps running, so both run it now: what such a job writes elsewhere is written twice until one of them is stopped"
 		}
 		j.logStep(trace.Info, "check.note", "", note, nil)
@@ -506,7 +624,10 @@ func (m *Manager) checkBegin(j *Job, drv dest.Driver, started bool) {
 	m.cardsRowBegin(j, now)
 	m.disksRowBegin(j, now)
 	m.startedAnywayRow(j, now)
+	m.srcUnsureRow(j, now)
+	m.svcUnsureRow(j, now)
 	m.liveRowBegin(j, now)
+	m.momentRowBegin(j, now)
 	m.verdictWanted(j)
 	c.State = "" // so that the first judgement is recorded when it is "look"
 	st, why := c.worst()
@@ -532,9 +653,15 @@ const rowAddr = "addr"
 func (m *Manager) startedAnywayRow(j *Job, now time.Time) {
 	switch v := j.StartedAnyway; {
 	case v == "cards-off":
-		j.Check.set(rowAddr, rowLook, "a person started the new VM with its network cards DISCONNECTED, because an address of the source answered on its network: connect them on the platform when that machine is off the network", now)
+		j.Check.set(rowAddr, rowLook, "a person started the new VM without its network, because an IP address of the source answered there. When that machine is off the network, choose Connect the network (or connect the cards on the platform)", now)
+	case strings.HasPrefix(v, startedNoNet):
+		j.Check.set(rowAddr, rowUnknown, "a person started the new VM without its network, and it was connected "+strings.TrimPrefix(v, startedNoNet)+" later. A service that needs the network when it starts (a domain account, a mounted share) may not run: look at it, or restart the new VM once", now)
+	case strings.HasPrefix(v, startedUnfit):
+		if !j.Check.Closed { // it was started; stands until something says that its system is up (checkUp)
+			j.Check.set(rowUp, rowLook, "a person let the cutover go on although "+strings.TrimPrefix(v, startedUnfit)+". Open the VM's console on the platform and look whether its system starts", now)
+		}
 	case strings.HasPrefix(v, "start:"):
-		j.Check.set(rowAddr, rowLook, "a person started the new VM although "+strings.TrimPrefix(v, "start:")+" on its network: make sure that machine is off the network now, or two machines hold one address", now)
+		j.Check.set(rowAddr, rowLook, "a person started the new VM although "+strings.TrimPrefix(v, "start:")+" on its network. Make sure that machine is off the network now, or two machines have one IP address", now)
 	}
 }
 
@@ -550,7 +677,7 @@ func (m *Manager) checkStarted(j *Job, how string) {
 		return // it was started before: this start is only in the record
 	}
 	c.Since, c.Looks, c.Closed, c.Told = now, 0, false, ""
-	c.set(rowStarted, rowDone, how+" at "+now.UTC().Format(checkTime)+"; nothing has asked the platform since whether it runs", now)
+	c.set(rowStarted, rowDone, how+" "+now.UTC().Format(checkTime)+". It was not asked yet whether the VM runs", now)
 	c.set(rowUp, rowUnknown, m.upAwaits(j), now)
 	m.answerRowBegin(j, now)
 	j.checkNext = time.Time{}
@@ -564,36 +691,48 @@ func (m *Manager) checkStarted(j *Job, how string) {
 // upAwaits: what could say that the system is up, for the "not checked
 // yet" sentence. m.mu held.
 func (m *Manager) upAwaits(j *Job) string {
-	var by []string
-	if j.Tools == "waiting" {
-		by = append(by, "the platform's guest tools, once they are installed and answer from inside the VM")
+	tools, self := j.Tools == "waiting", j.ToolsKey != nil
+	a, _ := m.answerTarget(j)
+	by := ""
+	switch { // whole sentences: the console has each in Thai (core.js, SAID)
+	case tools && self && a != "":
+		by = "hcimig waits for the platform's guest tools or the new system's own report or an answer at " + a
+	case tools && self:
+		by = "hcimig waits for the platform's guest tools or the new system's own report"
+	case tools && a != "":
+		by = "hcimig waits for the platform's guest tools or an answer at " + a
+	case self && a != "":
+		by = "hcimig waits for the new system's own report or an answer at " + a
+	case tools:
+		by = "hcimig waits for the platform's guest tools"
+	case self:
+		by = "hcimig waits for the new system's own report"
+	case a != "":
+		by = "hcimig waits for an answer at " + a
+	default:
+		return "hcimig cannot tell for this machine whether its system is up: open the VM's console on the platform"
 	}
-	if j.ToolsKey != nil {
-		by = append(by, "the new system's own report at its first start, when it can reach the manager")
-	}
-	if a, _ := m.answerTarget(j); a != "" {
-		by = append(by, "an answer on its address "+a)
-	}
-	if len(by) == 0 {
-		return "nothing in hcimig can tell for this machine whether its system is up: open the VM's console on the platform"
-	}
-	return "nothing has said yet that its system is up. It would be said by: " + strings.Join(by, "; ")
+	return "nothing has said yet that its system is up. " + by
 }
 
 func (m *Manager) answerRowBegin(j *Job, now time.Time) {
 	c := j.Check
 	addr, why, fromCopy := m.answerTargetFrom(j)
+	c.Waits = ""
 	if addr == "" {
-		c.set(rowAnswers, rowUnknown, "not looked at: "+why, now)
+		c.set(rowAnswers, rowUnknown, notLookedAt+why, now)
 		c.Looks = len(answerAt)
 		return
+	}
+	if b := j.AnswerBefore; b != nil && len(b.Open) > 0 && !m.onlyTenant(j) {
+		c.Waits = "its system is up. hcimig looks whether it accepts connections as before the cutover, on " + portWords(b.Open)
 	}
 	c.Looks = 0
 	from := ""
 	if fromCopy {
-		from = " (set in the copied system's own network settings; the source, read through its platform, reported no address)"
+		from = " (from the copied system's network settings: the source reported no IP address)"
 	}
-	c.set(rowAnswers, rowUnknown, fmt.Sprintf("not looked at yet: the manager looks at %s%s from %s after the start", addr, from, answerAt[0]), now)
+	c.set(rowAnswers, rowUnknown, fmt.Sprintf("not looked at yet: the manager looks at %s%s from %s after the start", addr, from, durWords(answerAt[0].Seconds(), nil)), now)
 	j.checkNext = c.Since.Add(answerAt[0])
 }
 
@@ -616,20 +755,24 @@ func (m *Manager) cardsRowBegin(j *Job, now time.Time) {
 	what, rest := lastNetwork(j)
 	switch what {
 	case "scheduled":
-		c.set(rowCards, rowDone, "the adaptation scheduled the fixed IP settings for the first start ("+rest+"); the new system has not said yet what it set", now)
+		if j.ToolsKey == nil { // nothing in the new system will report
+			c.set(rowCards, rowUnknown, "its fixed IP settings are set at its first start ("+rest+"). This system does not report what it set: "+netLookYourself, now)
+			return
+		}
+		c.set(rowCards, rowDone, "its fixed IP settings are set at its first start ("+rest+"). It has not reported yet what it set", now)
 	case "dhcp":
-		c.set(rowCards, rowDone, "the source had no fixed IP settings (DHCP): there was nothing to give back", now)
+		c.set(rowCards, rowDone, "the source had no fixed IP settings (DHCP): there was nothing to set", now)
 	case "platform":
-		c.set(rowCards, rowUnknown, rest+"; what its cards have is known when the new system reports its addresses", now)
+		c.set(rowCards, rowUnknown, rest+". What its cards have is known when the new system reports its IP addresses", now)
 	case "not-restored":
-		c.set(rowCards, rowLook, "its fixed IP settings were NOT given back ("+rest+"): type them on the new VM's console, the record lists them", now)
+		c.set(rowCards, rowLook, "its fixed IP settings were not given back ("+rest+"): set them on the new VM's console. The log lists them", now)
 	case "off":
 		if rest == "" {
 			rest = "switched off in Settings"
 		}
 		c.set(rowCards, rowUnknown, "its fixed IP settings were not given back, as chosen ("+rest+"): hcimig does not know what its cards have", now)
 	default:
-		c.set(rowCards, rowUnknown, "the adaptation changed no IP settings in this system (it keeps its own network configuration); hcimig knows what its cards have only when the new system reports its addresses", now)
+		c.set(rowCards, rowUnknown, "this system keeps its own network settings. hcimig knows what its cards have only when the new system reports its IP addresses", now)
 	}
 }
 
@@ -670,7 +813,7 @@ func (m *Manager) checkCardsSaid(j *Job, said string) {
 	}
 	sched := ""
 	if rest != "" {
-		sched = "; scheduled were: " + rest
+		sched = "; to be set were: " + rest
 	}
 	switch {
 	case strings.HasPrefix(said, "set:") && len(missing) == 0:
@@ -682,14 +825,11 @@ func (m *Manager) checkCardsSaid(j *Job, said string) {
 	case len(have) > 0 && len(missing) == 0 && strings.Contains(said, "other setting(s) FAILED"):
 		// The addresses are there; a setting given back besides them (IPv6
 		// DNS, WINS, the connection's suffix ...) is not: the log names it.
-		m.checkRow(j, rowCards, rowLook, "its first start reports \""+said+"\" ("+at+"): the new system has every fixed address ("+strings.Join(have, ", ")+
-			"), and a setting given back besides them is not in place"+sched+". %SystemRoot%\\Temp\\hcimig-net.log in the new system names it (\"FAILED: ... has not got ...\") with netsh's answer; set it by hand")
+		m.checkRow(j, rowCards, rowLook, "the new system has its fixed IP addresses ("+strings.Join(have, ", ")+"), but another network setting is missing. %SystemRoot%\\Temp\\hcimig-net.log in it names the setting: set it there yourself. Its first start said at "+at+": \""+said+"\""+sched)
 	case len(missing) > 0:
-		m.checkRow(j, rowCards, rowLook, "its first start reports \""+said+"\" ("+at+"), and the new system does not have "+strings.Join(missing, ", ")+
-			" (it has: "+strings.Join(have, ", ")+")"+sched+". Look at its cards and at %SystemRoot%\\Temp\\hcimig-net.log there; type what is missing by hand")
+		m.checkRow(j, rowCards, rowLook, "the new system does not have "+strings.Join(missing, ", ")+" (it has: "+strings.Join(have, ", ")+"). Set what is missing on the new VM's console; %SystemRoot%\\Temp\\hcimig-net.log there says why it failed. Its first start said at "+at+": \""+said+"\""+sched)
 	default:
-		m.checkRow(j, rowCards, rowLook, "its first start reports \""+said+"\" ("+at+"): only the count is known here, not which card"+sched+
-			". %SystemRoot%\\Temp\\hcimig-net.log in the new system names the card; type what is missing by hand")
+		m.checkRow(j, rowCards, rowLook, "not every fixed IP setting is in place on the new VM. %SystemRoot%\\Temp\\hcimig-net.log in it names the card: set what is missing on its console. Its first start said at "+at+": \""+said+"\""+sched)
 	}
 }
 
@@ -712,11 +852,11 @@ func (m *Manager) checkAddrsSaid(j *Job) {
 		return
 	}
 	var want, missing []string
-	srcIPs, whose := m.cutIPs(j), "the source had"
+	srcIPs, every := m.cutIPs(j), "every IP address the source had"
 	if len(srcIPs) == 0 {
-		// A source read through its platform: the addresses the copied
-		// system's own settings fix.
-		srcIPs, whose = copiedAddrs(j), "the copied system's settings fix"
+		// A source read through its platform or from the hcimig image: the
+		// addresses the copied system's own settings fix.
+		srcIPs, every = copiedAddrs(j), "every IP address the copied system's settings fix"
 	}
 	for _, a := range srcIPs {
 		ip := net.ParseIP(a)
@@ -729,14 +869,35 @@ func (m *Manager) checkAddrsSaid(j *Job) {
 		}
 	}
 	at := time.Now().UTC().Format(checkTime)
+	m.sameLeaseRow(j, have)
+	ended := len(missing) > 0
+	for _, a := range missing {
+		ended = ended && m.leaseEnds(j, a)
+	}
 	switch {
+	case ended:
+		m.checkRow(j, rowCards, rowChecked, "the new system reports ("+at+") the IP addresses "+strings.Join(have, ", ")+"; the source had "+strings.Join(missing, ", ")+
+			" from DHCP, and the new VM's card, which has a MAC address of its own, gets another one")
 	case len(want) == 0:
-		m.checkRow(j, rowCards, rowUnknown, "the new system reports ("+at+") the addresses "+strings.Join(have, ", ")+"; hcimig knows no address of the source to compare them with")
+		m.checkRow(j, rowCards, rowUnknown, "the new system reports ("+at+") the IP addresses "+strings.Join(have, ", ")+"; hcimig knows no IP address of the source to compare them with")
 	case len(missing) == 0:
-		m.checkRow(j, rowCards, rowChecked, "the new system reports ("+at+") every address "+whose+": "+strings.Join(want, ", "))
+		m.checkRow(j, rowCards, rowChecked, "the new system reports ("+at+") "+every+": "+strings.Join(want, ", "))
 	default:
-		m.checkRow(j, rowCards, rowUnknown, "the new system reports ("+at+") the addresses "+strings.Join(have, ", ")+"; of the source's, it does not have "+strings.Join(missing, ", ")+
-			". hcimig does not know whether that was a fixed address (one given by DHCP may change): look if this machine is reached by it")
+		m.checkRow(j, rowCards, rowUnknown, "the new system reports ("+at+") the IP addresses "+strings.Join(have, ", ")+". It does not have "+strings.Join(missing, ", ")+
+			", which the source had. If this machine is reached by that one, set it on the new VM (one given by DHCP may change)")
+	}
+}
+
+// sameLeaseRow: the source was left on the network with an address from DHCP,
+// the cutover did not wait because of it (addrlook.LeaseID), and the new system
+// reports that it was given the same one. m.mu held.
+func (m *Manager) sameLeaseRow(j *Job, have []string) {
+	r, _ := addrlook.LastResult(finalLog(j))
+	for _, a := range addrAnswers(r, m.Nodes[j.SourceNode]) {
+		if j.after() == "keep" && m.leaseWord(j, a.IP) == addrlook.LeaseID && contains(have, a.IP) && j.Check.row(rowAddr) == nil {
+			m.checkRow(j, rowAddr, rowLook, "two machines have one IP address, "+a.IP+": the DHCP server gave it to the new VM, and the source still answered with it before the start. Take the source off the network, unless it is off by now. "+
+				"Or let the new VM tell the DHCP server its card's MAC address (netplan: dhcp-identifier: mac, systemd-networkd: ClientIdentifier=mac) and start its network again: it gets another one")
+		}
 	}
 }
 
@@ -755,13 +916,13 @@ func (m *Manager) disksRowBegin(j *Job, now time.Time) {
 	}
 	switch {
 	case j.IDEHidden > 0:
-		c.set(rowDisks, rowLook, fmt.Sprintf("%d of its %d disks are NOT visible to its system: the new VM runs on IDE, which shows only %d", j.IDEHidden, n, n-j.IDEHidden), now)
+		c.set(rowDisks, rowLook, fmt.Sprintf("%d of its %d disks are not visible to its system: the new VM runs on IDE, which shows only %d. They were copied, and appear when its disks are VirtIO (on HCI: \"Support VirtIO\"), which needs the VirtIO disk driver in the system", j.IDEHidden, n, n-j.IDEHidden), now)
 	case strings.Contains(log, "For the first start the policy is \"online\""):
-		c.set(rowDisks, rowDone, fmt.Sprintf("the adaptation set this Windows to bring its %d data disk(s) online at the first start; nothing has looked inside the system since (its list of disks is in %%SystemRoot%%\\Temp\\hcimig-disks.log there)", n-1), now)
+		c.set(rowDisks, rowDone, fmt.Sprintf("this Windows brings its %d data disk(s) online at its first start. hcimig has not looked since; its list of disks is in %%SystemRoot%%\\Temp\\hcimig-disks.log there", n-1), now)
 	case strings.Contains(log, "fix_disks_online=0"):
-		c.set(rowDisks, rowUnknown, fmt.Sprintf("the new-disk policy of this Windows was left as it is, as chosen: its %d data disk(s) may come up offline; bring them online in Disk Management", n-1), now)
+		c.set(rowDisks, rowUnknown, fmt.Sprintf("the %d data disk(s) of this Windows may be offline, because its policy for new disks was left as it is, as chosen. Bring them online in Disk Management", n-1), now)
 	default:
-		c.set(rowDisks, rowUnknown, fmt.Sprintf("the adaptation had nothing to change for its %d data disk(s), and nothing has looked inside the system", n-1), now)
+		c.set(rowDisks, rowUnknown, fmt.Sprintf("nothing had to be changed for its %d data disk(s), and hcimig has not looked inside the system", n-1), now)
 	}
 }
 
@@ -808,14 +969,19 @@ func (m *Manager) checkTick() {
 	}
 }
 
+// answersPartly begins the row of a new VM that answers while a port is
+// missing.
+const answersPartly = "it answers, but not with everything yet: "
+
 // answerLookStart makes the next look at the machine's address, outside
 // the lock. m.mu held.
 func (m *Manager) answerLookStart(j *Job, now time.Time) {
 	c := j.Check
 	addr, why := m.answerTarget(j)
 	if addr == "" {
-		c.Looks = len(answerAt)
-		m.checkRow(j, rowAnswers, rowUnknown, "not looked at: "+why)
+		c.Looks, c.Waits = len(answerAt), ""
+		c.set(rowAnswers, rowUnknown, notLookedAt+why, now)
+		m.checkJudge(j, now)
 		return
 	}
 	select {
@@ -825,10 +991,13 @@ func (m *Manager) answerLookStart(j *Job, now time.Time) {
 		return
 	}
 	j.checkLooking = true
-	c.Looks++
-	n, id, since, ports := c.Looks, j.ID, c.Since, m.answerPorts(j)
+	if !now.Before(c.Since.Add(answerAt[c.Looks])) {
+		c.Looks++ // else one between two of the times (nextLook)
+	}
+	n, id, since := c.Looks, j.ID, c.Since
+	ports, all := m.portsAfter(j)
 	go func() {
-		res := answerLook(addr, ports)
+		res := answerLook(addr, ports, all)
 		<-answerSem
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -845,54 +1014,88 @@ func (m *Manager) answerLookStart(j *Job, now time.Time) {
 	}()
 }
 
-// answerSaid takes the result of look n. m.mu held.
+// answerSaid takes the result of a look, the nth of those at their times or
+// one after it. m.mu held.
 func (m *Manager) answerSaid(j *Job, res AnswerLook, n int) {
 	c := j.Check
 	after := res.At.Sub(c.Since).Round(time.Second)
+	took := durWords(after.Seconds(), nil)
 	at := res.At.Format(checkTime)
 	before := j.AnswerBefore
+	missing := before.missing(res)
 	if before != nil && before.Addr != res.Addr {
 		before = nil // another address than the one looked at before
 	}
-	ports := fmt.Sprint(m.answerPorts(j))
+	ports := strings.Trim(strings.ReplaceAll(fmt.Sprint(m.answerPorts(j)), " ", ", "), "[]")
 	f := trace.F{"addr": res.Addr, "port": res.Port, "how": res.How, "look": n, "after_s": int64(after.Seconds())}
 	last := n >= len(answerAt)
+	if last || res.How == "none" && n >= answerMute {
+		c.Waits = ""
+	}
 	switch {
 	case res.How == "accepted":
-		c.Looks = len(answerAt)
-		text := fmt.Sprintf("%s, from the manager, at %s (%s after the start)", res.words(), at, after)
-		if before != nil && before.How == "accepted" {
-			text += "; before the cutover the source accepted there too"
-		}
-		j.logStep(trace.Info, "check.answers", trace.PhOK, "the new VM answers on its address: "+text, f)
-		c.set(rowAnswers, rowChecked, text, time.Now())
+		text := fmt.Sprintf("%s (asked by the manager at %s, %s after the start)", res.words(), at, took)
 		if r := c.row(rowUp); r == nil || r.State != rowChecked {
 			c.set(rowUp, rowChecked, fmt.Sprintf("it answers on the network (%s port %d, %s), which a system that did not start does not", res.Addr, res.Port, at), time.Now())
 		}
+		switch {
+		case len(missing) > 0 && last:
+			text = fmt.Sprintf("the new VM does not accept connections on %s, as the source did before the cutover. Its system is up: look at that service on the new VM, and at its firewall. hcimig looked %d times in %s (%s at %s; the source: %s at %s)",
+				portWords(missing), n, took, res.words(), at, j.AnswerBefore.Addr, j.AnswerBefore.At.Format(checkTime))
+			f["missing"] = portWords(missing)
+			j.logStep(trace.Warn, "check.answers", trace.PhFail, text, f)
+			c.set(rowAnswers, rowLook, text, time.Now())
+		case len(missing) > 0:
+			if c.State != checkOK { // checked already by what else said so: only the last look changes that
+				c.Waits = "its system is up, but " + portWords(missing) + ", which accepted connections before the cutover, does not yet"
+				if len(missing) > 1 {
+					c.Waits = "its system is up, but " + portWords(missing) + ", which accepted connections before the cutover, do not yet"
+				}
+			}
+			if r := c.row(rowAnswers); r == nil || !strings.HasPrefix(r.Text, answersPartly) {
+				j.logStep(trace.Info, "check.answers", "", "the new VM answers, not yet with everything: "+text+"; not yet on "+portWords(missing)+", which accepted before the cutover. It is looked at again until "+durWords(answerAt[len(answerAt)-1].Seconds(), nil)+" after the start", f)
+			}
+			m.nextLook(j, n, time.Now())
+			c.set(rowAnswers, rowUnknown, answersPartly+text+". Not yet on "+portWords(missing)+", which accepted before the cutover. hcimig looks again", time.Now())
+		default:
+			c.Looks, c.Waits = len(answerAt), ""
+			if j.AnswerBefore != nil && len(j.AnswerBefore.Open) > 0 {
+				text += ". That is every port on which the source accepted before the cutover"
+			} else if before != nil && before.How == "accepted" {
+				text += ". The source accepted there too before the cutover"
+			}
+			j.logStep(trace.Info, "check.answers", trace.PhOK, "the new VM answers on its address: "+text, f)
+			c.set(rowAnswers, rowChecked, text, time.Now())
+		}
 		m.checkJudge(j, time.Now())
 	case res.How == "refused" && (before == nil || before.How != "accepted"):
-		c.Looks = len(answerAt)
+		c.Looks, c.Waits = len(answerAt), ""
 		j.logStep(trace.Info, "check.answers", trace.PhOK, "the new VM's address answers: "+res.words()+" at "+at, f)
-		m.checkRow(j, rowAnswers, rowChecked, fmt.Sprintf("%s, from the manager, at %s (%s after the start): the address is on the network. That alone does not say that its system is up", res.words(), at, after))
+		m.checkRow(j, rowAnswers, rowChecked, fmt.Sprintf("%s (asked by the manager at %s, %s after the start). The machine is on the network, but that alone does not say that its system is up", res.words(), at, took))
 	case !last:
-		j.checkNext = c.Since.Add(answerAt[n])
-		m.checkRow(j, rowAnswers, rowUnknown, fmt.Sprintf("no answer yet: %s at %s (look %d of %d, %s after the start); the next look is %s after the start", res.words(), at, n, len(answerAt), after, answerAt[n]))
+		m.nextLook(j, n, time.Now())
+		c.set(rowAnswers, rowUnknown, fmt.Sprintf("no answer yet: %s (asked by the manager at %s, %s after the start). The next look is %s after the start", res.words(), at, took, durWords(j.checkNext.Sub(c.Since).Seconds(), nil)), time.Now())
+		m.checkJudge(j, time.Now())
 	case before != nil && before.How == "accepted" && res.How == "refused":
-		text := fmt.Sprintf("before the cutover %s accepted connections on port %d (%s); since the new VM was started it has not accepted one in %d looks over %s (the last at %s: refused on port %d). The machine is on the network, and what answered there before does not: look at its services and its firewall",
-			res.Addr, before.Port, before.At.Format(checkTime), n, after, at, res.Port)
+		text := fmt.Sprintf("the new VM does not accept connections on port %d, as the source did before the cutover. It is on the network: look at its services and its firewall. hcimig looked %d times in %s at %s (the last at %s: refused on port %d; the source accepted at %s)",
+			before.Port, n, took, res.Addr, at, res.Port, before.At.Format(checkTime))
 		j.logStep(trace.Warn, "check.answers", trace.PhFail, text, f)
 		m.checkRow(j, rowAnswers, rowLook, text)
+	case m.leaseWord(j, res.Addr) == addrlook.LeaseID:
+		text := fmt.Sprintf("nobody answers at %s (%d looks in %s, ports %s). The source had it from DHCP, which may have given the new VM another one: hcimig knows it when the new system reports it", res.Addr, n, took, ports)
+		j.logStep(trace.Info, "check.answers", trace.PhSkip, text, f)
+		m.checkRow(j, rowAnswers, rowUnknown, text)
 	case before != nil && (before.How == "accepted" || before.How == "refused"):
-		text := fmt.Sprintf("before the cutover the manager reached %s (port %d %s, %s); since the new VM was started it has not answered in %d looks over %s (the last at %s, ports %s). Open the new VM's console: its card may have no address, or its firewall may refuse now",
-			res.Addr, before.Port, before.How, before.At.Format(checkTime), n, after, at, ports)
+		text := fmt.Sprintf("the new VM does not answer at %s, as the source did before the cutover. Open its console: its network card may have no IP address, or its firewall blocks. hcimig looked %d times in %s (the last at %s, ports %s; the source: port %d %s at %s)",
+			res.Addr, n, took, at, ports, before.Port, before.How, before.At.Format(checkTime))
 		j.logStep(trace.Warn, "check.answers", trace.PhFail, text, f)
 		m.checkRow(j, rowAnswers, rowLook, text)
 	case before != nil:
-		text := fmt.Sprintf("the manager gets no answer from %s (%d looks over %s, ports %s), and it got none before the cutover either: it probably cannot reach that network, so this says nothing about the machine", res.Addr, n, after, ports)
+		text := fmt.Sprintf("the manager gets no answer from %s (%d looks in %s, ports %s), and got none before the cutover either. It probably cannot reach that network, so this says nothing about the machine", res.Addr, n, took, ports)
 		j.logStep(trace.Info, "check.answers", trace.PhSkip, text, f)
 		m.checkRow(j, rowAnswers, rowUnknown, text)
 	default:
-		text := fmt.Sprintf("the manager gets no answer from %s (%d looks over %s, ports %s), and there is no look from before the cutover to compare with: this says nothing about the machine by itself", res.Addr, n, after, ports)
+		text := fmt.Sprintf("the manager gets no answer from %s (%d looks in %s, ports %s), and did not look before the cutover. By itself this says nothing about the machine", res.Addr, n, took, ports)
 		j.logStep(trace.Info, "check.answers", trace.PhSkip, text, f)
 		m.checkRow(j, rowAnswers, rowUnknown, text)
 	}
@@ -931,9 +1134,9 @@ func (m *Manager) checkPendingLong(j *Job, waited time.Duration, how string) {
 					case p == "running":
 						m.checkRow(j, rowStarted, rowChecked, "the platform says the new VM runs (asked "+at+")")
 					case p == "stopped":
-						m.checkRow(j, rowStarted, rowLook, fmt.Sprintf("the platform says the new VM is NOT running (stopped; asked %s, %s after hcimig started it)", at, time.Since(since).Round(time.Minute)))
+						m.checkRow(j, rowStarted, rowLook, fmt.Sprintf("the new VM is off, %s after hcimig started it: its platform says so (asked %s). Look there why, and start it", durWords(time.Since(since).Round(time.Minute).Seconds(), nil), at))
 					default:
-						m.checkRow(j, rowStarted, rowDone, fmt.Sprintf("the platform took hcimig's order to start the new VM; asked %s whether it runs, it says %q", at, p))
+						m.checkRow(j, rowStarted, rowDone, fmt.Sprintf("the platform took the order to start the new VM. Asked at %s whether it runs, it said %q", at, p))
 					}
 					if j.Check.State == checkPending {
 						m.checkTellPending(j, waited, how)
@@ -958,9 +1161,16 @@ func (m *Manager) checkTellPending(j *Job, waited time.Duration, how string) {
 	if r := c.row(rowStarted); r != nil && r.State == rowChecked {
 		runs = " The platform says the VM runs."
 	}
-	text := fmt.Sprintf("not checked yet, %s after its new VM was started: %s.%s That is not a failure by itself: open the VM's console on the platform to see whether its system started",
-		time.Since(c.Since).Round(time.Minute), c.Why, runs)
-	j.logStep(trace.Info, "check.state", trace.PhSkip, fmt.Sprintf("%s (told after %s: %s). hcimig changes nothing by itself", text, waited.Round(time.Minute), how),
+	text := fmt.Sprintf("not checked yet, %s after its new VM was started: %s.%s That is not a failure by itself: ", durWords(time.Since(c.Since).Round(time.Minute).Seconds(), nil), c.Why, runs)
+	if r := c.row(rowUp); c.Waits != "" && r != nil && r.State == rowChecked {
+		text += "look at that service on the new VM"
+	} else {
+		text += "open the VM's console on the platform to see whether its system started"
+		if l := m.cardsRule(j); l != "" {
+			text += ". If its screen stays black: " + l + ". Turn the VM off there, give it more memory or take out a card it does not need, and start it"
+		}
+	}
+	j.logStep(trace.Info, "check.state", trace.PhSkip, fmt.Sprintf("%s (told after %s: %s). hcimig changes nothing by itself", text, durWords(waited.Round(time.Minute).Seconds(), nil), how),
 		trace.F{"state": c.State, "waited_s": int64(waited.Seconds())})
 	m.notify("problem", "check.pending", j, "migrated, "+text)
 	m.save()

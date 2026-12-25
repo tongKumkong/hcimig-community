@@ -4,6 +4,7 @@ package track
 
 import (
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -57,7 +58,8 @@ func mkdev(major, minor uint32) int {
 }
 
 // blockNode returns a device node for a block device listed in /sys/block
-// (or a partition under it), making one where the container has none.
+// (or a partition under it), making one where the container has none. Its /dev
+// is a copy from its start: a name there can stand for another disk by now.
 func blockNode(t *testing.T, sysDir, name string) string {
 	t.Helper()
 	dev, err := readDev(filepath.Join(sysDir, "dev"))
@@ -65,7 +67,8 @@ func blockNode(t *testing.T, sysDir, name string) string {
 		t.Fatal(err)
 	}
 	p := "/dev/" + name
-	if _, err := os.Stat(p); err == nil {
+	var st syscall.Stat_t
+	if syscall.Stat(p, &st) == nil && uint64(st.Rdev) == uint64(mkdev(dev.major, dev.minor)) {
 		return p
 	}
 	p = filepath.Join(t.TempDir(), name)
@@ -181,7 +184,7 @@ func directWrite(t *testing.T, path string, off int64, n int) {
 
 // On a real kernel: writes to known places of a loop device (O_DIRECT,
 // through the page cache with fdatasync, through a partition, a discard)
-// are exactly what Since reports between two cuts, at 64 KiB alignment;
+// are exactly what Since reports between two cuts, at 4 KiB alignment;
 // reads are not; a generation without writes is empty; Close removes the
 // instance; a leftover instance of a crashed run is taken over. Runs as
 // root with tracefs and loop devices (scripts/test-track-linux.sh).
@@ -263,10 +266,10 @@ func realKernelRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []transfer.Extent{
-		{Offset: 1 << 20, Length: 64 << 10},
-		{Offset: 10 << 20, Length: 128 << 10},
-		{Offset: 21 << 20, Length: 64 << 10},
-		{Offset: 30 << 20, Length: 64 << 10},
+		{Offset: 1 << 20, Length: 4 << 10},
+		{Offset: 10<<20 + 4096, Length: 64 << 10},
+		{Offset: 21 << 20, Length: 4 << 10},
+		{Offset: 30 << 20, Length: 8 << 10},
 	}
 	if discarded {
 		want = append(want, transfer.Extent{Offset: 40 << 20, Length: 1 << 20})
@@ -293,6 +296,88 @@ func realKernelRun(t *testing.T) {
 	closed = true
 	if _, err := os.Stat(inst); !os.IsNotExist(err) {
 		t.Fatalf("the instance is still there after Close: %v", err)
+	}
+}
+
+// A burst that the buffer does not hold, on a real kernel: that pass compares
+// the disk, the buffer grows while something keeps writing, and the record goes
+// on. Current kernels record nothing while they enlarge a buffer.
+func TestRealKernelAfterALoss(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	name, node, _ := testDisk(t)
+	root, _, err := findTracefs(Config{})
+	if err != nil {
+		t.Skipf("no tracefs: %v", err)
+	}
+	tr, err := Start(Config{Instance: "hcimig-test", BufferKB: 8, Logf: t.Logf})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer tr.Close()
+	if err := tr.Add(name); err != nil {
+		t.Fatal(err)
+	}
+	cut := func() string {
+		t.Helper()
+		tok, err := tr.Cut(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	t1 := cut()
+	lost0, _ := tr.lostNow()
+	for i := 0; ; i++ {
+		if n, _ := tr.lostNow(); n != lost0 {
+			break
+		}
+		if i == 40 {
+			t.Fatal("no event was lost")
+		}
+		var wg sync.WaitGroup
+		tr.mu.Lock() // the reader waits: on a quiet machine it keeps up with this
+		for w := 0; w < 4; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for k := 0; k < 100; k++ {
+					directWrite(t, node, int64(w*100+k)<<12, 4096)
+				}
+			}(w)
+		}
+		wg.Wait()
+		tr.mu.Unlock()
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for k := 0; ; k++ {
+			select {
+			case <-stop:
+				return
+			default:
+				directWrite(t, node, int64(8<<20+k%256<<12), 4096)
+			}
+		}
+	}()
+	cut()
+	close(stop)
+	<-done
+	if _, err := tr.Since(name, t1); err == nil || !strings.Contains(err.Error(), "lost") {
+		t.Fatalf("events were lost: %v", err)
+	}
+	var kb int // the kernel rounds up
+	if fmt.Sscan(readTrim(filepath.Join(root, "instances", "hcimig-test", "buffer_size_kb")), &kb); kb < 32 {
+		t.Fatalf("the buffer has %d KiB for each CPU, want 32", kb)
+	}
+	cut() // the writer went on during the cut before: this generation may lack events too
+	t2 := cut()
+	directWrite(t, node, 5<<20, 4096)
+	cut()
+	if e, err := tr.Since(name, t2); err != nil || !reflect.DeepEqual(e, []transfer.Extent{{Offset: 5 << 20, Length: Granularity}}) {
+		t.Fatalf("one write later: %v %v", e, err)
 	}
 }
 
@@ -356,11 +441,10 @@ func TestRealKernelCopyWhileWriting(t *testing.T) {
 	pause := make(chan chan struct{})
 	resume := make(chan struct{})
 	stop := make(chan struct{})
+	ended := make(chan struct{})
 	var writes int64
-	var wg sync.WaitGroup
-	wg.Add(1)
 	go func() {
-		defer wg.Done()
+		defer close(ended)
 		w, err := os.OpenFile(node, os.O_WRONLY|syscall.O_DIRECT, 0)
 		if err != nil {
 			t.Error(err)
@@ -381,7 +465,11 @@ func TestRealKernelCopyWhileWriting(t *testing.T) {
 				return
 			case ack := <-pause:
 				close(ack)
-				<-resume
+				select {
+				case <-resume:
+				case <-stop: // the test has failed meanwhile
+					return
+				}
 			default:
 			}
 			seed = seed*6364136223846793005 + 1442695040888963407
@@ -400,7 +488,7 @@ func TestRealKernelCopyWhileWriting(t *testing.T) {
 			atomic.AddInt64(&writes, 1)
 		}
 	}()
-	defer func() { close(stop); wg.Wait() }()
+	defer func() { close(stop); <-ended }()
 
 	tok, err := tr.Cut(name)
 	if err != nil {
@@ -413,8 +501,12 @@ func TestRealKernelCopyWhileWriting(t *testing.T) {
 		quiet := pass%2 == 0
 		if quiet {
 			ack := make(chan struct{})
-			pause <- ack
-			<-ack
+			select {
+			case pause <- ack:
+				<-ack
+			case <-ended:
+				t.FailNow() // the writer has said why
+			}
 		}
 		next, err := tr.Cut(name)
 		if err != nil {
@@ -435,4 +527,149 @@ func TestRealKernelCopyWhileWriting(t *testing.T) {
 		}
 	}
 	t.Logf("%d writes; the copy equalled the disk after every quiet pass; the later passes read %d MiB in all", atomic.LoadInt64(&writes), read>>20)
+}
+
+// The steps at the end of a final copy (transfer/settle.go) on a real kernel.
+// A program writes to one place after another, each write begun when the one
+// before has ended. What was written up to a step is read again; a round in
+// which no write to those places was handed to the disk gives a copy that
+// holds the writes up to some moment and none after it: read out of it, the
+// numbers of the writes have no gap. How long a step takes is logged.
+func TestRealKernelStepsShowOneMoment(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	if _, _, err := findTracefs(Config{}); err != nil {
+		t.Skipf("no tracefs: %v", err)
+	}
+	name, node, _ := testDisk(t)
+	tr, err := Start(Config{Instance: "hcimig-test", Logf: t.Logf})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer tr.Close()
+	if err := tr.Add(name); err != nil {
+		t.Fatal(err)
+	}
+	const places, first = 2000, 8 << 20 // 4 KiB each, one after the other
+	// Another test may have left something in them.
+	empty, err := os.OpenFile(node, os.O_WRONLY|syscall.O_DIRECT, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = empty.WriteAt(transfer.AlignedBuf(places*4096), first)
+	if empty.Close(); err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.OpenFile(node, os.O_RDONLY|syscall.O_DIRECT, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		w, err := os.OpenFile(node, os.O_WRONLY|syscall.O_DIRECT, 0)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer w.Close()
+		b := transfer.AlignedBuf(4096)
+		for n := uint64(1); ; n++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			binary.LittleEndian.PutUint64(b, n)
+			if _, err := w.WriteAt(b, first+int64(n%places)*4096); err != nil {
+				t.Error(err)
+				return
+			}
+			time.Sleep(200 * time.Microsecond)
+		}
+	}()
+	defer func() { close(stop); wg.Wait() }()
+	time.Sleep(50 * time.Millisecond)
+
+	exact, rounds := 0, 0
+	var longest time.Duration
+	for copyNo := 0; copyNo < 12; copyNo++ {
+		toks, errs := tr.CutDisks([]string{name})
+		if errs[0] != nil {
+			t.Fatal(errs[0])
+		}
+		replica := make([]byte, places*4096)
+		buf := transfer.AlignedBuf(64 << 10)
+		read := func(off, n int64) {
+			for n > 0 {
+				k := int64(len(buf))
+				if k > n {
+					k = n
+				}
+				if _, err := src.ReadAt(buf[:k], off); err != nil {
+					t.Fatal(err)
+				}
+				for i := int64(0); i < k; i++ {
+					if at := off + i - first; at >= 0 && at < int64(len(replica)) {
+						replica[at] = buf[i]
+					}
+				}
+				off, n = off+k, n-k
+			}
+		}
+		// The copy itself: slow, from the last place to the first, so that
+		// it shows no one moment.
+		for i := places/16 - 1; i >= 0; i-- {
+			read(first+int64(i)*64<<10, 64<<10)
+			time.Sleep(time.Millisecond)
+		}
+		step := func(since string) Stepped {
+			t0 := time.Now()
+			st := tr.Step([]string{name}, []string{since})[0]
+			if d := time.Since(t0); d > longest {
+				longest = d
+			}
+			if st.Err != nil {
+				t.Fatal(st.Err)
+			}
+			return st
+		}
+		for st, tries := step(toks[0]), 0; tries < 200; tries++ {
+			for _, e := range st.Written {
+				read(e.Offset, e.Length)
+			}
+			rounds++
+			next := step(st.Token)
+			hit := false
+			for _, a := range st.Written {
+				for _, b := range next.Begun {
+					hit = hit || a.Offset < b.Offset+b.Length && b.Offset < a.Offset+a.Length
+				}
+			}
+			if st = next; !hit {
+				exact++
+				break
+			}
+		}
+		var top uint64
+		for i := 0; i < places; i++ {
+			if n := binary.LittleEndian.Uint64(replica[i*4096:]); n > top {
+				top = n
+			}
+		}
+		for i := uint64(0); i < places && i < top; i++ {
+			n := top - i
+			if got := binary.LittleEndian.Uint64(replica[n%places*4096:]); got != n {
+				t.Fatalf("copy %d holds write %d but not write %d, which had ended before it (its place holds %d)", copyNo, top, n, got)
+			}
+		}
+	}
+	if exact != 12 {
+		t.Errorf("%d of 12 copies came to one moment", exact)
+	}
+	t.Logf("%d rounds for 12 copies; the longest step took %s", rounds, longest.Round(10*time.Microsecond))
 }

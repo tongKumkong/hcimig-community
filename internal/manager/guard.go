@@ -8,6 +8,7 @@ package manager
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"math"
 	"net"
@@ -48,6 +49,10 @@ type failRec struct {
 	// who: how many of n were tried under which account name, so that a
 	// good sign-in of one account ends its own failures only (okAs).
 	who map[string]int
+	// why: what the last refusal said, to a caller with the credential whose
+	// digest is whyTo.
+	why   string
+	whyTo [sha256.Size]byte
 }
 
 // failWhoMax: names counted apart per address; tries under further names
@@ -124,6 +129,29 @@ func (g *guard) failAs(cat, ip, who string) time.Duration {
 	}
 	r.until = now.Add(d)
 	return d
+}
+
+// failWhy is fail for a refusal, with the credential that was refused and
+// what the answer said: the lockout after it says it too (whyFor).
+func (g *guard) failWhy(cat, ip, cred, why string) time.Duration {
+	d := g.fail(cat, ip)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if r := g.fails[cat+"|"+ip]; r != nil {
+		r.why, r.whyTo = why, sha256.Sum256([]byte(cred))
+	}
+	return d
+}
+
+// whyFor is what the last refusal of the address said, for a caller with the
+// same credential: another machine behind that address learns nothing of it.
+func (g *guard) whyFor(cat, ip, cred string) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if r := g.fails[cat+"|"+ip]; r != nil && r.whyTo == sha256.Sum256([]byte(cred)) {
+		return r.why
+	}
+	return ""
 }
 
 // ok clears the failures of an address after a success.

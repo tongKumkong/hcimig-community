@@ -60,10 +60,21 @@ type waveCounts struct {
 	Done        int `json:"done"`
 	Problems    int `json:"problems"`
 	Paused      int `json:"paused"`
-	// Planned cutovers that wait past their time, and that did not start.
+	// ToStart: the machines "start the copies" starts (waveStarts).
+	ToStart int `json:"to_start"`
+	// Planned: the machines whose cutover has a time, their own or their
+	// application group's; PlannedAt: the first of these times.
+	Planned   int        `json:"planned"`
+	PlannedAt *time.Time `json:"planned_at,omitempty"`
+	// Planned cutovers that would be refused as the machine is now
+	// (planheld.go), that wait past their time, and that did not start.
+	PlanHeld    int `json:"plan_held"`
 	PlanWaiting int `json:"plan_waiting"`
 	PlanMissed  int `json:"plan_missed"`
 }
+
+// toPlan: the machines a cutover can still be planned for.
+func (c waveCounts) toPlan() int { return c.Machines - c.Done - c.CuttingOver }
 
 // waveState: planned / copying / ready / cutting-over / done. m.mu held.
 func (m *Manager) waveState(name string) (string, waveCounts) {
@@ -75,7 +86,7 @@ func (m *Manager) waveStateFor(name string, sees func(*Job) bool) (string, waveC
 	var c waveCounts
 	for _, j := range m.Jobs {
 		if j.Wave == name && (sees == nil || sees(j)) {
-			c.add(j, m.manualDest(j))
+			c.add(j, m.manualDest(j), m.plannedAt(j))
 		}
 	}
 	return waveStateOf(c), c
@@ -93,7 +104,7 @@ func (m *Manager) waveCountsAll(sees ...func(*Job) bool) map[string]waveCounts {
 	for _, j := range m.Jobs {
 		if j.Wave != "" && (keep == nil || keep(j)) {
 			c := out[j.Wave]
-			c.add(j, m.manualDest(j))
+			c.add(j, m.manualDest(j), m.plannedAt(j))
 			out[j.Wave] = c
 		}
 	}
@@ -125,39 +136,83 @@ func (m *Manager) waveFor(w *Wave, sees func(*Job) bool) *Wave {
 	return &c
 }
 
-func (c *waveCounts) add(j *Job, manual bool) {
-	{
-		c.Machines++
-		handoverOpen := j.SCP != nil && j.SCP.State == "failed" && j.SCP.Pending
-		switch {
-		case j.State == "done" && !handoverOpen:
-			c.Done++
-		case handoverOpen:
-			c.CuttingOver++ // cut over, not yet in its tenant
-		case j.State == "cutover" || j.ThenCutover:
-			c.CuttingOver++
-		case j.State == "synced":
-			c.Ready++
-		case j.State == "failed" && j.RetryAt == nil && !copyWaits(j):
-			c.Problems++ // needs a person; one that tries again by itself is copying
-		case j.State == "syncing" || j.State == "failed" || !j.Paused && waveStarted(j, manual):
-			c.Copying++
-		default:
-			c.New++ // also one stopped or paused in its first copy: to start, not ready
-		}
-		if handoverOpen {
-			c.Problems++
-		}
-		if j.Paused {
-			c.Paused++
-		}
-		switch planState(j) {
-		case "waiting":
-			c.PlanWaiting++
-		case "missed":
-			c.PlanMissed++
+func (c *waveCounts) add(j *Job, manual bool, planned *time.Time) {
+	c.Machines++
+	stage := waveStage(j, manual)
+	if planned != nil && stage != "done" && stage != "cutover" {
+		c.Planned++
+		if c.PlannedAt == nil || planned.Before(*c.PlannedAt) {
+			c.PlannedAt = planned
 		}
 	}
+	switch stage {
+	case "done":
+		c.Done++
+	case "cutover":
+		c.CuttingOver++
+	case "ready":
+		c.Ready++
+	case "problem":
+		c.Problems++
+	case "copying":
+		c.Copying++
+	default:
+		c.New++
+	}
+	if waveHandoverOpen(j) {
+		c.Problems++
+	}
+	if j.Paused {
+		c.Paused++
+	}
+	if waveStarts(j, manual) {
+		c.ToStart++
+	}
+	switch planState(j) {
+	case "held":
+		c.PlanHeld++
+	case "waiting":
+		c.PlanWaiting++
+	case "missed":
+		c.PlanMissed++
+	}
+}
+
+// waveHandoverOpen: cut over, not yet in its tenant. m.mu held.
+func waveHandoverOpen(j *Job) bool { return j.SCP != nil && j.SCP.State == "failed" && j.SCP.Pending }
+
+// waveStage: where a machine of a wave is; it is in one of them. m.mu held.
+func waveStage(j *Job, manual bool) string {
+	switch {
+	case waveHandoverOpen(j):
+		return "cutover"
+	case j.State == "done":
+		return "done"
+	case j.State == "cutover" || j.ThenCutover:
+		return "cutover"
+	case j.State == "synced":
+		return "ready"
+	case j.State == "failed" && j.RetryAt == nil && !copyWaits(j):
+		return "problem" // needs a person; one that tries again by itself is copying
+	case j.State == "syncing" || j.State == "failed" || !j.Paused && waveStarted(j, manual):
+		return "copying"
+	}
+	return "new" // also one stopped or paused in its first copy: to start, not ready
+}
+
+// waveStarts: "start the copies" of a wave is for this machine: one not
+// copied yet, one with a problem, one paused. One in sync, one whose copy
+// runs, waits its turn or is tried again by itself, and one cut over have
+// nothing to start: a copy of them would read production again for
+// nothing. m.mu held.
+func waveStarts(j *Job, manual bool) bool {
+	switch waveStage(j, manual) {
+	case "new", "problem":
+		return true
+	case "ready", "copying":
+		return j.Paused
+	}
+	return false
 }
 
 // copyWaits: a copy of a machine whose last one failed was asked for again
@@ -211,6 +266,17 @@ type waveView struct {
 	Counts waveCounts `json:"counts"`
 }
 
+// groupNotReady: the first machine of an application group that is still to
+// cut over and not in sync, or nil. m.mu held.
+func groupNotReady(js []*Job) *Job {
+	for _, j := range js {
+		if j.State != "done" && j.State != "synced" {
+			return j
+		}
+	}
+	return nil
+}
+
 // waveWindows: the waves with a cutover window still to come, soonest
 // first (for /api/summary). m.mu held.
 func (m *Manager) waveWindows(a *Account) []interface{} {
@@ -229,7 +295,11 @@ func (m *Manager) waveWindows(a *Account) []interface{} {
 	for _, w := range ws {
 		c := all[w.Name]
 		st := waveStateOf(c)
-		out = append(out, map[string]interface{}{"name": w.Name, "window_start": w.WindowStart, "window_end": w.WindowEnd, "state": st, "machines": c.Machines})
+		x := map[string]interface{}{"name": w.Name, "window_start": w.WindowStart, "window_end": w.WindowEnd, "state": st, "machines": c.Machines, "to_plan": c.toPlan(), "planned": c.Planned}
+		if c.PlannedAt != nil {
+			x["planned_at"] = c.PlannedAt
+		}
+		out = append(out, x)
 	}
 	return out
 }
@@ -240,7 +310,7 @@ func (m *Manager) waveRoom(j *Job) bool {
 	if w == nil || w.MaxCopies <= 0 {
 		return true
 	}
-	if m.waveRun != nil {
+	if m.idx != nil { // during a round only: nothing keeps the count up after it
 		return m.waveRun[j.Wave] < w.MaxCopies
 	}
 	n := 0
@@ -518,6 +588,11 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 	var in struct {
 		IDs []string   `json:"ids"`
 		At  *time.Time `json:"at"`
+		// plan-cutover: only the machines in sync now; the others are left
+		// as they are.
+		OnlyReady bool `json:"only_ready"`
+		// plan-cutover: take the planned cutovers back instead.
+		Cancel bool `json:"cancel"`
 	}
 	json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&in)
 	m.mu.Lock()
@@ -574,14 +649,28 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 		ids = in.IDs
 	} else {
 		for _, j := range m.Jobs {
-			if j.Wave == name && sees(j) {
-				ids = append(ids, j.ID)
+			if j.Wave != name || !sees(j) {
+				continue
 			}
+			// A machine the action has nothing to do for is left out: it is
+			// neither done nor refused, as the console's question counts.
+			manual := m.manualDest(j)
+			switch stage := waveStage(j, manual); action {
+			case "start-copies":
+				if !waveStarts(j, manual) {
+					continue
+				}
+			case "plan-cutover":
+				if stage == "done" || stage == "cutover" || in.OnlyReady && stage != "ready" || in.Cancel && m.plannedAt(j) == nil {
+					continue
+				}
+			}
+			ids = append(ids, j.ID)
 		}
 	}
 	sort.Strings(ids)
 	var at time.Time
-	if action == "plan-cutover" {
+	if action == "plan-cutover" && !in.Cancel {
 		switch {
 		case in.At != nil:
 			at = *in.At
@@ -630,31 +719,37 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 			err = m.Action(id, "start", "")
 		case "plan-cutover":
 			m.mu.Lock()
-			skip := m.Jobs[id] != nil && m.Jobs[id].State == "done"
 			// A machine of an application group is not planned alone: its
 			// group's cutover is planned for that time (once), when all of
 			// the group's machines that are still to cut over are in this
 			// wave (appgroup.go). Only by an account that sees every
 			// machine of the group, as the group's own plan.
 			grouped := false
-			if j := m.Jobs[id]; j != nil && !skip && j.AppGroup != "" && m.AppGroups[j.AppGroup] != nil {
+			if j := m.Jobs[id]; j != nil && j.AppGroup != "" && m.AppGroups[j.AppGroup] != nil {
 				grouped = true
 				g := m.AppGroups[j.AppGroup]
-				if !m.groupSees(acct, g, m.groupJobs(g.Name)) {
+				js := m.groupJobs(g.Name)
+				if !m.groupSees(acct, g, js) {
 					err = fmt.Errorf("it is in application group %s, which has machines outside your scope: an admin plans that group's cutover", g.Name)
+				} else if in.Cancel {
+					err = m.waveUnplansGroup(name, g)
+					grouped = j.CutoverPlan == nil // a plan of its own is taken back below
+				} else if late := groupNotReady(js); in.OnlyReady && late != nil {
+					err = fmt.Errorf("it is in application group %s, whose machines cut over together, and %s is not in sync yet: plan the whole wave, or the group on its page", g.Name, late.Name)
 				} else {
 					err = m.wavePlansGroup(name, g, at)
 				}
 			}
 			m.mu.Unlock()
-			if skip {
-				continue
-			}
-			if grouped {
+			if grouped || err != nil {
 				break
 			}
-			if err = m.Action(id, "cutover-at", at.Format(time.RFC3339)); err == nil {
-				m.noteCutoverBy(id, "cutover-at", at.Format(time.RFC3339), whoOf(r)) // for the hand-off record
+			when := at.Format(time.RFC3339)
+			if in.Cancel {
+				when = "off"
+			}
+			if err = m.Action(id, "cutover-at", when); err == nil {
+				m.noteCutoverBy(id, "cutover-at", when, whoOf(r)) // for the hand-off record
 			}
 		case "pause", "resume":
 			err = m.Action(id, action, "")
@@ -670,7 +765,7 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 	}
 	m.audit(r, "wave."+action, name, trace.F{"done": done, "refused": len(refused)})
 	out := map[string]interface{}{"action": action, "wave": name, "done": done, "refused": refused}
-	if action == "plan-cutover" {
+	if action == "plan-cutover" && !in.Cancel {
 		// Machines whose record is not proven compare everything first
 		// (trust.go): when those compares start, and which cannot end
 		// before the window opens (they start at once and the cutover

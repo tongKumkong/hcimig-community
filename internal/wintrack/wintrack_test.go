@@ -24,14 +24,18 @@ type fake struct {
 	lostN   uint64
 	lostErr error
 	counts  map[uint32]uint64
-	noCount bool
+	// arrivals: which disk has a number ("" = not known).
+	arrivals map[uint32]string
+	noCount  bool
 	// how the probe's write comes back: "ok", "none", "shift", "other",
 	// "half", "elsewhere"
 	echo string
 	// onMarker runs at each marker write, before its echo: the test can
 	// feed events while a cut drains.
 	onMarker func()
+	onRead   func() // runs before a disk's counters are read
 	closed   bool
+	ordinary bool // not one of the kernel's sessions (session.strict)
 }
 
 const probeOff = 100 << 20
@@ -65,6 +69,11 @@ func (f *fake) probeWrite(whole bool) error {
 	switch f.echo {
 	case "ok":
 		f.t.Record(writeRec(0, probeOff, n, ts))
+	case "twice":
+		f.t.Record(writeRec(0, probeOff, n, ts))
+		f.t.Record(writeRec(0, probeOff, n, ts))
+	case "disk provider":
+		f.t.Record(diskProviderRec(0, probeOff, n, ts))
 	case "shift":
 		f.t.Record(writeRec(0, probeOff-volStart, n, ts))
 	case "other":
@@ -83,6 +92,9 @@ func (f *fake) lost() (uint64, error) {
 	return f.lostN, f.lostErr
 }
 func (f *fake) written(d uint32) (uint64, error) {
+	if f.onRead != nil {
+		f.onRead()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.noCount {
@@ -90,8 +102,10 @@ func (f *fake) written(d uint32) (uint64, error) {
 	}
 	return f.counts[d], nil
 }
-func (f *fake) close() error     { f.closed = true; return nil }
-func (f *fake) describe() string { return "fake" }
+func (f *fake) arrival(d uint32) string { return f.arrivals[d] }
+func (f *fake) strict() bool            { return f.ordinary }
+func (f *fake) close() error            { f.closed = true; return nil }
+func (f *fake) describe() string        { return "fake" }
 
 const (
 	markerSizeT = 4096
@@ -176,7 +190,7 @@ func TestDecode(t *testing.T) {
 }
 
 func TestBitmap(t *testing.T) {
-	b := newBitmap()
+	b := newBitmap(0)
 	b.mark(0, 1)
 	b.mark(Granularity, 3*Granularity)
 	b.mark(10*Granularity+5, 1)
@@ -185,7 +199,7 @@ func TestBitmap(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v want %v", got, want)
 	}
-	b2 := newBitmap()
+	b2 := newBitmap(0)
 	b2.mark(0, 64*Granularity*2) // whole words
 	if e := b2.extents(1 << 40); len(e) != 1 || e[0].Length != 128*Granularity {
 		t.Fatalf("whole words: %v", e)
@@ -320,6 +334,91 @@ func TestPassesAndAnswers(t *testing.T) {
 	}
 	if _, err := tr.Since(5, a0); err == nil {
 		t.Error("untracked disk accepted")
+	}
+}
+
+// A disk that is made larger while it is tracked keeps its number. What is
+// written behind its old end is in every answer after that.
+func TestADiskMadeLargerIsAnsweredToItsNewEnd(t *testing.T) {
+	f := newFake()
+	tr, _ := start(t, f, Config{})
+	if err := tr.Add(1, gib); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.Cut(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Add(1, 2*gib); err != nil { // as every copy does before its cut
+		t.Fatal(err)
+	}
+	tok, err := tr.Cut(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.Record(writeRec(1, 3*gib/2, 4096, f.now()))
+	f.mu.Lock()
+	f.counts[1] = 4096
+	f.mu.Unlock()
+	if _, err := tr.Cut(1); err != nil {
+		t.Fatal(err)
+	}
+	want := []transfer.Extent{ext(3*gib/2, Granularity)}
+	if got, err := tr.Since(1, tok); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("%v (%v), want %v", got, err, want)
+	}
+}
+
+// A LUN is taken away and another one of the same size gets its number, as when
+// a reporting database is refreshed from a clone of last night. The record of the
+// one is no answer for the other, and the other has its own from then on.
+func TestANumberThatPassesToAnotherDisk(t *testing.T) {
+	f := newFake()
+	f.arrivals = map[uint32]string{2: "DR2"}
+	tr, _ := start(t, f, Config{})
+	add := func() {
+		t.Helper()
+		if err := tr.Add(2, 10*gib); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cut := func() string {
+		t.Helper()
+		tok, err := tr.Cut(2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	write := func(off, n uint64) {
+		tr.Record(writeRec(2, off, n, f.now()))
+		f.mu.Lock()
+		f.counts[2] += n
+		f.mu.Unlock()
+	}
+	add()
+	before := cut()
+	write(gib, 4096)
+	f.arrivals[2], f.counts[2] = "DR5", 0
+	write(2*gib, 1<<20) // more than the first was written
+	add()
+	now := cut()
+	if got, err := tr.Since(2, before); err == nil {
+		t.Fatalf("answered for another disk: %v", got)
+	}
+	write(3*gib, 4096)
+	cut()
+	if got, err := tr.Since(2, now); err != nil || !reflect.DeepEqual(got, []transfer.Extent{ext(3*gib, Granularity)}) {
+		t.Fatalf("its own record: %v (%v)", got, err)
+	}
+	// Taken away between Add and the cut: that pass has no record either.
+	f.arrivals[2] = "DR6"
+	if tok, err := tr.Cut(2); err == nil {
+		t.Fatalf("a cut of a disk that is gone: %s", tok)
+	}
+	add()
+	cut()
+	if got, err := tr.Since(2, now); err == nil {
+		t.Fatalf("answered for the disk before: %v", got)
 	}
 }
 
@@ -514,10 +613,17 @@ func TestLostEventsWhileClosingAreNotAnAlarm(t *testing.T) {
 	}
 	f.noCount = true
 	tr.Add(0, gib)
-	if _, err := tr.Cut(0); err != nil {
+	tok, err := tr.Cut(0)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if s := tr.Session(); s == "" || !strings.Contains(tok, "sess="+s+"|") {
+		t.Errorf("the session is %q, the token %q", s, tok)
+	}
 	tr.Close()
+	if s := tr.Session(); s != "" {
+		t.Errorf("a record that ended is named: %q", s)
+	}
 	tr.Record(Record{Provider: EventTraceGUID, Opcode: opRTLostEvent})
 	time.Sleep(50 * time.Millisecond)
 	lmu.Lock()
@@ -542,6 +648,94 @@ func TestMarkerNotBack(t *testing.T) {
 	_ = logs
 }
 
+// Events that were lost are missing in the trace's sum for good and in the
+// disk's own count they are not: the two are compared anew after it. Until
+// 2026-12-25 the gap was taken for a trace that misses writes on this system: one
+// burst of writes ended the record of the disk for as long as the agent ran. The
+// same when a cut's marker came too late, with events still on their way.
+func TestTheRecordGoesOnAfterLostEvents(t *testing.T) {
+	f := newFake()
+	tr, _ := start(t, f, Config{DrainTimeout: 20 * time.Millisecond})
+	write := func(off, n uint64, shown bool) {
+		f.mu.Lock()
+		f.counts[1] += n
+		f.mu.Unlock()
+		if shown {
+			tr.Record(writeRec(1, off, n, f.now()))
+		}
+	}
+	cut := func(what string) string {
+		tok, err := tr.Cut(1)
+		if err != nil {
+			t.Fatalf("%s: the disk is no longer on record: %v", what, err)
+		}
+		return tok
+	}
+	known := func(what, from string, off, n int64) {
+		got, err := tr.Since(1, from)
+		if want := []transfer.Extent{{Offset: off, Length: n}}; err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: %v, %v; want %v", what, got, err, want)
+		}
+	}
+	if err := tr.Add(1, gib); err != nil {
+		t.Fatal(err)
+	}
+	a := cut("the first cut")
+	for i, lose := range []func(){
+		func() { f.lostN += 5 },
+		func() { f.lostErr = errors.New("query failed") },
+	} {
+		what := fmt.Sprintf("loss %d", i)
+		write(0, 4096, true)
+		write(512<<20, 1<<20, false)
+		f.mu.Lock()
+		lose()
+		f.mu.Unlock()
+		b := cut(what)
+		if _, err := tr.Since(1, a); err == nil {
+			t.Fatalf("%s: what was lost is not said", what)
+		}
+		f.mu.Lock()
+		f.lostErr = nil
+		f.mu.Unlock()
+		write(8<<20, 8192, true)
+		a = cut(what + ", the next copy")
+		if i == 0 { // (unread counters leave the next stretch in doubt as well)
+			known(what, b, 8<<20, 8192)
+		}
+	}
+	a = cut("in order again")
+	write(16<<20, 4096, true)
+	b := cut("in order again")
+	known("in order again", a, 16<<20, 4096)
+
+	// The marker does not come back, and an event is still on its way.
+	f.echo = "none"
+	write(24<<20, 4096, false)
+	cut("the marker is late")
+	f.echo = "ok"
+	tr.Record(writeRec(1, 24<<20, 4096, f.now()))
+	a = cut("the marker is back")
+	if _, err := tr.Since(1, b); err == nil {
+		t.Fatal("a stretch without its marker is trusted")
+	}
+	write(32<<20, 4096, true)
+	cut("after the late marker")
+	known("after the late marker", a, 32<<20, 4096)
+
+	// A trace that does miss writes is still found out, also when it misses one
+	// while the cut after a loss is being made: the next copy is told of nothing
+	// there, and would go by it.
+	f.mu.Lock()
+	f.lostN++
+	f.mu.Unlock()
+	f.onMarker = func() { f.onMarker = nil; write(40<<20, 4096, false) }
+	cut("one more loss")
+	if _, err := tr.Cut(1); err == nil || !strings.Contains(err.Error(), "misses writes") {
+		t.Fatalf("a write that the trace never showed: %v", err)
+	}
+}
+
 func TestCountersCrossCheck(t *testing.T) {
 	f := newFake()
 	tr, _ := start(t, f, Config{})
@@ -559,24 +753,51 @@ func TestCountersCrossCheck(t *testing.T) {
 	}
 }
 
+// The bound of memory is kept, also by the generations that are kept in case,
+// and the record goes on: with it the record of a disk used to end there.
 func TestMemoryBound(t *testing.T) {
+	const max = 32
 	f := newFake()
-	tr, _ := start(t, f, Config{MaxPages: 2})
+	tr, _ := start(t, f, Config{MaxPages: max})
 	f.noCount = true
-	tr.Add(0, 100*gib)
-	a, _ := tr.Cut(0)
-	for i := uint64(0); i < 4; i++ {
-		tr.Record(writeRec(0, i*gib, 512, f.now()))
+	tr.Add(0, 1000*gib)
+	var toks []string
+	for c := uint64(0); c < 9; c++ {
+		a, err := tr.Cut(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		toks = append(toks, a)
+		for i := uint64(0); i < 200; i++ {
+			tr.Record(writeRec(0, i*4*gib+c*gib, 512, f.now()))
+		}
 	}
 	tr.Cut(0)
-	if _, err := tr.Since(0, a); err == nil || !strings.Contains(err.Error(), "beyond what is kept") {
-		t.Fatalf("over the bound: %v", err)
+	for c := range toks {
+		got, err := tr.Since(0, toks[c])
+		if err != nil {
+			t.Fatalf("from cut %d: %v", c, err)
+		}
+		for k := c; k < len(toks); k++ {
+			for i := uint64(0); i < 200; i++ {
+				if w := (wrote{off: i*4*gib + uint64(k)*gib, n: 512}); !holds(got, w) {
+					t.Fatalf("from cut %d: the write at %d is not in the answer", c, w.off)
+				}
+			}
+		}
 	}
-	tr.mu.Lock()
-	g := tr.disks[0].hist[len(tr.disks[0].hist)-1]
-	tr.mu.Unlock()
-	if g.own != nil {
-		t.Fatal("the bitmap over the bound was kept")
+	h := tr.disks[0].hist
+	if len(h) != len(toks)+1 {
+		t.Fatalf("%d generations kept", len(h))
+	}
+	for i, g := range h {
+		want := max
+		if i < len(h)-fineCuts {
+			want = max / 16
+		}
+		if n := len(g.own.pages); n > want {
+			t.Errorf("generation %d of %d: %d pages, at most %d are allowed", i+1, len(h), n, want)
+		}
 	}
 }
 
@@ -661,6 +882,22 @@ func TestPrivateSessionOnlyFromWindows8(t *testing.T) {
 	}{{6, 0, false}, {6, 1, false}, {6, 2, true}, {6, 3, true}, {10, 0, true}, {5, 2, false}, {0, 0, true}} {
 		if got := privatePossible(c.major, c.minor); got != c.want {
 			t.Errorf("Windows %d.%d: private session possible = %v, want %v", c.major, c.minor, got, c.want)
+		}
+	}
+}
+
+// The session's buffers hold what a busy server reads and writes while the
+// reader of the trace waits for a CPU, from the start: Windows adds none for
+// events that a driver reports at a high interrupt level, as it does here.
+// Until 2026-12-25 a server with 4 CPUs had 512 KiB, some 6500 events.
+func TestTheSessionHasRoomForAReaderThatWaits(t *testing.T) {
+	for _, cpus := range []int{1, 2, 4, 8, 32, 64, 128, 1000} {
+		least, most := traceBuffers(cpus)
+		if kb := least * bufferKB; kb < 4<<10 || least < 2*cpus && kb < 16<<10 {
+			t.Errorf("%d CPUs: %d KB from the start", cpus, kb)
+		}
+		if kb := most * bufferKB; kb < 16<<10 || kb > 32<<10 || most < least {
+			t.Errorf("%d CPUs: %d KB at the most", cpus, kb)
 		}
 	}
 }

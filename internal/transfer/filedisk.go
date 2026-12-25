@@ -1,7 +1,10 @@
 package transfer
 
 import (
+	"fmt"
+	"io"
 	"os"
+	"strings"
 
 	"hcimig/internal/inventory"
 )
@@ -38,9 +41,36 @@ func OpenImage(path string, index int) (*FileDisk, error) {
 		f.Close()
 		return nil, err
 	}
+	if k := imageFormat(f, st.Size()); k != "" {
+		f.Close()
+		return nil, fmt.Errorf("%s is a %s image, not a raw one: the file would be copied and not the disk in it, and the new VM could not start. Make a raw image of it first: qemu-img convert -f %s -O raw %q %q", path, k, qemuFormat[k], path, path+".raw")
+	}
 	d := &FileDisk{F: f, DiskInfo: inventory.Disk{Index: index, Name: st.Name(), Path: path, Size: st.Size(), SectorSize: 512, Bus: "image"}}
 	d.DiskInfo.Table, d.DiskInfo.HasESP, d.DiskInfo.Bootable, d.DiskInfo.BIOSBoot = inventory.ProbeDisk(f, 512)
 	return d, nil
+}
+
+// qemuFormat: qemu-img's names of them. It has to be told: it takes a VHD of
+// fixed size for a raw disk, and its copy ends with the footer as well.
+var qemuFormat = map[string]string{"VHDX": "vhdx", "VHD": "vpc", "VMDK": "vmdk", "QCOW2": "qcow2"}
+
+// imageFormat: the format of a disk image that is not raw, by its first
+// bytes (a VHD of fixed size is a raw disk with a footer: by its last); ""
+// for a raw one.
+func imageFormat(f io.ReaderAt, size int64) string {
+	b := make([]byte, 21)
+	f.ReadAt(b, 0)
+	for magic, k := range map[string]string{"vhdxfile": "VHDX", "conectix": "VHD", "KDMV": "VMDK", "COWD": "VMDK", "# Disk DescriptorFile": "VMDK", "QFI\xfb": "QCOW2"} {
+		if strings.HasPrefix(string(b), magic) {
+			return k
+		}
+	}
+	if size >= 1024 {
+		if f.ReadAt(b[:8], size-512); string(b[:8]) == "conectix" {
+			return "VHD"
+		}
+	}
+	return ""
 }
 
 // OpenImageTarget opens (and if needed creates and sizes) a raw image file

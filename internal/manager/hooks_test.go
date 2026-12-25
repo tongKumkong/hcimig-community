@@ -162,7 +162,7 @@ func TestHookBeforeCutoverGatesTheCutover(t *testing.T) {
 	m.mu.Unlock()
 	waitSoon(t, "the plan to be dropped", func() bool { m.mu.Lock(); defer m.mu.Unlock(); return j.PlanMissed != nil })
 	m.mu.Lock()
-	if j.CutoverPlan != nil || !strings.Contains(j.PlanMissed.Why, "did not agree: HTTP 409: freeze period") || j.State != "synced" || !logHas(j, "was NOT started: the cutover hook before the cutover") {
+	if j.CutoverPlan != nil || !strings.Contains(j.PlanMissed.Why, "did not agree: HTTP 409: freeze period") || j.State != "synced" || !logHas(j, "was not started: the cutover hook before the cutover") {
 		t.Fatalf("a planned cutover the hook refused: plan=%v missed=%+v", j.CutoverPlan, j.PlanMissed)
 	}
 	m.mu.Unlock()
@@ -206,7 +206,7 @@ func TestHookBeforeStartHoldsTheNewVM(t *testing.T) {
 	m.Dests["o"] = &Destination{Name: "o", Driver: "hook-test"}
 	run := func(id string, start bool) (*Job, *Node) {
 		calls = nil
-		src := &Node{ID: "src-" + id, Name: id, Kind: "agent", LastSeen: time.Now(), Machine: &inventory.Machine{Platform: "linux"}, wake: make(chan struct{}, 1)}
+		src := &Node{ID: "src-" + id, Name: id, Kind: "agent", LastSeen: time.Now(), tookAt: takesOrders, Machine: &inventory.Machine{Platform: "linux"}, wake: make(chan struct{}, 1)}
 		m.Nodes[src.ID] = src
 		drv = orderDriver{calls: &calls, src: src}
 		j := &Job{ID: id, Name: id, Destination: "o", State: "cutover", StartDest: start, ShutdownSrc: true, SourceNode: src.ID,
@@ -256,7 +256,7 @@ func TestHookBeforeStartHoldsTheNewVM(t *testing.T) {
 		t.Fatalf("held: the destination was asked: %s", got)
 	}
 	if j.State != "failed" || j.FailedStep != "hook.before-start" || j.HookHold == nil || j.HookHold.Why != "refused" || j.HookHold.Status != 503 || j.HookHold.Answer != "the DNS change failed" ||
-		!told(src) || !strings.Contains(j.Detail, "was not started: the cutover hook before the start did not agree (HTTP 503: the DNS change failed)") || !logHas(j, "The new VM was NOT started") {
+		!told(src) || !strings.Contains(j.Detail, "was not started: the cutover hook before the start did not agree (HTTP 503: the DNS change failed)") || !logHas(j, "The new VM was not started") {
 		t.Fatalf("held: %q step=%q hold=%+v told=%v\n%s", j.State, j.FailedStep, j.HookHold, told(src), j.Detail)
 	}
 	if len(after.calls()) != 0 {
@@ -281,7 +281,7 @@ func TestHookBeforeStartHoldsTheNewVM(t *testing.T) {
 	}
 	m.hookWG.Wait()
 	m.mu.Lock()
-	if j.State != "done" || j.HookHold != nil || !strings.Contains(strings.Join(calls, "; "), "switch+start") || len(h.calls()) != 3 || len(after.calls()) != 1 {
+	if j.State != "done" || j.HookHold != nil || !strings.Contains(strings.Join(calls, "; "), "start") || len(h.calls()) != 3 || len(after.calls()) != 1 {
 		t.Fatalf("asked again and agreed: %q hold=%+v %v hook=%d after=%d", j.State, j.HookHold, calls, len(h.calls()), len(after.calls()))
 	}
 

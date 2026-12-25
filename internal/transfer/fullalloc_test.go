@@ -91,6 +91,50 @@ func TestCompareEverythingSkipsNeverWritten(t *testing.T) {
 	}
 }
 
+// A machine with several thin disks: what is left to read counts the disks to
+// come by what they hold, from the first report on. With their full size the
+// time left was up to six times too long.
+func TestReadLeftOfTheDisksToCome(t *testing.T) {
+	dir := t.TempDir()
+	const bs, mb = 64 << 10, int64(1 << 20)
+	var disks []SourceDisk
+	r := &Receiver{Finalize: func(*inventory.Machine, []TargetInfo, map[string]string) (string, error) { return "", nil }}
+	sizes, used, asked := []int64{4 * mb, 64 * mb, 16 * mb}, []int64{2 * mb, 6 * mb, 4 * mb}, []*fullAllocDisk{}
+	for i, size := range sizes {
+		p := filepath.Join(dir, string(rune('a'+i)))
+		if err := os.WriteFile(p, make([]byte, size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fd, err := OpenImage(p, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { fd.Close() })
+		d := &fullAllocDisk{trackDisk: &trackDisk{FileDisk: fd}, ext: []Extent{{Offset: mb, Length: used[i]}}}
+		td, err := OpenImageTarget(p+".new", size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { td.Close() })
+		disks, asked, r.Disks = append(disks, d), append(asked, d), append(r.Disks, td)
+	}
+	left := map[int]int64{} // as each disk ends
+	passDisks(t, r, disks, SendOptions{BlockSize: bs, Workers: 2, Progress: func(p Progress) {
+		if p.Phase == "syncing" {
+			left[p.Disk] = p.ReadLeft
+		}
+	}})
+	holds := func(i int) int64 { return used[i] + (sizes[i]-used[i])/allocCheckEvery }
+	if left[0] != holds(1)+holds(2) || left[1] != holds(2) || left[2] != 0 {
+		t.Fatalf("left as the disks end: %v, want %d, %d and 0", left, holds(1)+holds(2), holds(2))
+	}
+	for i, d := range asked {
+		if d.reads > used[i]/bs+allocCheckFirst+sizes[i]/bs/allocCheckEvery+1 {
+			t.Errorf("disk %d: %d blocks read", i, d.reads)
+		}
+	}
+}
+
 // The time left of such a pass follows from what is still to read.
 func TestReadLeft(t *testing.T) {
 	s := &sender{bs: 1 << 20}

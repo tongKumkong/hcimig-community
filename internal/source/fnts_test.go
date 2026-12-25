@@ -105,7 +105,7 @@ func fntsTree() dirLister {
 		`\Windows\softwaredistribution\Download\a1\x`:           nil,
 		`\Windows\softwaredistribution\PostRebootEventCache.V2`: nil,
 	}
-	return func(rel string) ([]string, []string) { return []string{"f"}, tree[rel] }
+	return func(rel string) ([]string, []string, error) { return []string{"f"}, tree[rel], nil }
 }
 
 func TestFNTSWalkBounds(t *testing.T) {
@@ -124,6 +124,25 @@ func TestFNTSWalkBounds(t *testing.T) {
 	got, cut = fntsWalk(dirs, fntsTree(), 100, func() bool { n++; return n > 3 })
 	if len(got) != 3 || !strings.Contains(cut, "time") {
 		t.Fatalf("time bound: %q %q", got, cut)
+	}
+	// What lies below a folder that cannot be listed is not known: the volume
+	// is read whole, and the note names the folder.
+	tree := fntsTree()
+	closed := func(rel string) ([]string, []string, error) {
+		if rel == `\Windows\softwaredistribution\Download` {
+			return nil, nil, errors.New("Access is denied.")
+		}
+		return tree(rel)
+	}
+	ways := rewriteWays{refOf: func(string) (int64, error) { return 0, errFileMissing }, byRecord: func(int64) ([]transfer.Extent, error) { return nil, nil }}
+	still := func() time.Time { return time.Unix(0, 0) }
+	r := fntsPlace(dirs, closed, ways, 100, time.Second, still)
+	if r.Cut != `Windows\softwaredistribution\Download\: Access is denied.` || !strings.Contains(fntsLine("C:", r, 40<<30), "("+r.Cut+"): the whole volume (40.0 GiB") {
+		t.Fatalf("a closed folder: %+v", r)
+	}
+	// Without /s nobody has to look into it: its own index is all that changes.
+	if r = fntsPlace([]fntsDir{{Rel: `\Windows\softwaredistribution\Download`}}, closed, ways, 100, time.Second, still); r.Cut != "" {
+		t.Fatalf("a folder that is not looked into: %+v", r)
 	}
 }
 
@@ -172,7 +191,7 @@ func TestFNTSPlaceTheLabFolder(t *testing.T) {
 		t.Fatalf("failed %v", r.Failed)
 	}
 	l := fntsLine("C:", r, 40<<30)
-	for _, w := range []string{"2 folder index(es)", "FilesNotToSnapshot: ModernOutlookOAB, ModernOutlookOST, OutlookOST, Storage Tiers Management, WUA", "12.0 KiB", "not on the new VM", "Download\\b2"} {
+	for _, w := range []string{"2 folder index(es)", "FilesNotToSnapshot: ModernOutlookOAB, ModernOutlookOST, OutlookOST, Storage Tiers Management, WUA", "12.0 KiB", "not on the new VM"} {
 		if !strings.Contains(l, w) {
 			t.Errorf("line lacks %q: %s", w, l)
 		}

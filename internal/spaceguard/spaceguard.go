@@ -1,8 +1,8 @@
 // Package spaceguard keeps hcimig's own snapshot from filling a production
 // datastore.
 //
-// A running VM is read from a snapshot (VMware) or a checkpoint (Hyper-V).
-// While it is held, everything the VM writes goes into a file that grows
+// A running VM is read from a snapshot (VMware, Nutanix, SCP) or a checkpoint
+// (Hyper-V). While it is held, everything the VM writes goes into a file that grows
 // on the datastore of its disks, for as long as the copy runs: hours for a
 // first copy of a large VM. A datastore that fills up stops every VM on it,
 // not only the one being copied. So a reader looks at the free space of
@@ -113,15 +113,32 @@ func (c Config) Rule() string {
 	return fmt.Sprintf("%d %% of it, at least %d GiB", c.share(), c.amount()>>30)
 }
 
+// floorOf and ruleOf are Floor and Rule for a store that stops taking writes
+// before it is full.
+func (c Config) floorOf(s Store) int64 { return c.Floor(s.Capacity) + s.ReadOnly }
+
+func (c Config) ruleOf(s Store) string {
+	if s.ReadOnly <= 0 {
+		return c.Rule()
+	}
+	return fmt.Sprintf("%s, above the %s at which it takes no writes any more", c.Rule(), Human(s.ReadOnly))
+}
+
 // Store is what the platform says of one datastore (or volume) a snapshot
 // of the VM grows on.
 type Store struct {
 	Name     string
-	Kind     string // the platform's word: "datastore", "volume"
+	Kind     string // the platform's word: "datastore", "volume", "storage container"
 	Capacity int64
 	Free     int64
 	// Stale: the platform's numbers may be old and could not be refreshed.
 	Stale bool
+	// Memory: a standard checkpoint of a running VM writes the VM's memory
+	// here when it is taken.
+	Memory int64
+	// ReadOnly: free space that is of no use, because the platform takes no
+	// writes any more once less is left. The floor lies above it.
+	ReadOnly int64
 }
 
 func (s Store) kind() string {
@@ -183,10 +200,21 @@ func (e *LowError) Error() string {
 	k := e.Store.kind()
 	what := fmt.Sprintf("%s has %s free of %s", e.Store.named(), Human(e.Store.Free), Human(e.Store.Capacity))
 	keeps := fmt.Sprintf("hcimig keeps %s free on it (%s)", Human(e.Floor), e.Rule)
+	plus := ""
 	if e.Need > 0 {
-		keeps = fmt.Sprintf("hcimig keeps %s free on it (%s, plus %s this VM is expected to write while it is copied)", Human(e.Floor), e.Rule, Human(e.Need))
+		plus += fmt.Sprintf(", plus %s this VM is expected to write while it is copied", Human(e.Need))
 	}
-	cure := fmt.Sprintf("Free space on the %s (or move the VM to one with room), or lower the floor in Settings; the copy is tried again by itself", k)
+	if e.When == Before && e.Store.Memory > 0 {
+		plus += fmt.Sprintf(", plus %s for the memory of this VM, which its checkpoint writes there", Human(e.Store.Memory))
+	}
+	if plus != "" {
+		keeps = fmt.Sprintf("hcimig keeps %s free on it (%s%s)", Human(e.Floor), e.Rule, plus)
+	}
+	move := " (or move the VM to one with room)"
+	if e.Store.ReadOnly > 0 {
+		move = "" // the storage containers of a cluster share its storage
+	}
+	cure := fmt.Sprintf("Free space on the %s%s, or lower the floor in Settings; the copy is tried again by itself", k, move)
 	if e.Final {
 		cure = fmt.Sprintf("The cutover did not happen and nothing was switched. Free space on the %s (or lower the floor in Settings), then cut over again", k)
 	}
@@ -213,7 +241,8 @@ func IsShort(text string) bool { return strings.Contains(text, ShortText) }
 func IsStopped(text string) bool { return IsShort(text) && strings.Contains(text, StoppedText) }
 
 // CheckBefore looks at the stores before a snapshot is taken: nil, or the
-// store that is furthest under its floor (the floor here includes Need).
+// store that is furthest under its floor (the floor here includes Need and the
+// memory the snapshot writes at once).
 func CheckBefore(c Config, vm string, stores []Store) *LowError {
 	var worst *LowError
 	var short int64
@@ -221,13 +250,13 @@ func CheckBefore(c Config, vm string, stores []Store) *LowError {
 		if s.Capacity <= 0 {
 			continue // the platform gave no numbers for it: nothing to judge
 		}
-		fl := c.Floor(s.Capacity) + c.Need
+		fl := c.floorOf(s) + c.Need + s.Memory
 		if s.Free >= fl {
 			continue
 		}
 		if d := fl - s.Free; worst == nil || d > short {
 			short = d
-			worst = &LowError{When: Before, VM: vm, Store: s, Floor: fl, Rule: c.Rule(), Need: c.Need}
+			worst = &LowError{When: Before, VM: vm, Store: s, Floor: fl, Rule: c.ruleOf(s), Need: c.Need}
 		}
 	}
 	return worst
@@ -268,14 +297,14 @@ func (g *Guard) Look(now time.Time, stores []Store, left, took time.Duration) (*
 		if s.Capacity <= 0 {
 			continue
 		}
-		fl := g.cfg.Floor(s.Capacity)
+		fl := g.cfg.floorOf(s)
 		room := s.Free - fl
 		if !g.seen || room < g.LowestRoom {
 			g.seen, g.Lowest, g.LowestRoom = true, s, room
 		}
 		if room < 0 {
 			if stop == nil || stop.When != During {
-				stop = &LowError{When: During, VM: g.vm, Store: s, Floor: fl, Rule: g.cfg.Rule()}
+				stop = &LowError{When: During, VM: g.vm, Store: s, Floor: fl, Rule: g.cfg.ruleOf(s)}
 			}
 			continue
 		}
@@ -292,7 +321,7 @@ func (g *Guard) Look(now time.Time, stores []Store, left, took time.Duration) (*
 		perSec := float64(first.free-s.Free) / span.Seconds()
 		in := time.Duration(float64(room) / perSec * float64(time.Second))
 		if in < Lead && (left <= 0 || in < left) && stop == nil {
-			stop = &LowError{When: Forecast, VM: g.vm, Store: s, Floor: fl, Rule: g.cfg.Rule(),
+			stop = &LowError{When: Forecast, VM: g.vm, Store: s, Floor: fl, Rule: g.cfg.ruleOf(s),
 				PerMin: int64(perSec * 60), In: in, Left: left}
 		}
 		// Four looks before the floor at this rate.
@@ -329,12 +358,15 @@ func (g *Guard) Summary() string {
 // Note is the line of a store that is under the floor when nothing is being
 // copied yet (a machine's notes when it is added, a connection's check).
 func Note(c Config, s Store) string {
-	fl := c.Floor(s.Capacity)
+	fl, rule := c.floorOf(s)+s.Memory, c.ruleOf(s)
 	if s.Capacity <= 0 || s.Free >= fl {
 		return ""
 	}
+	if s.Memory > 0 {
+		rule += fmt.Sprintf(", plus %s for the memory of the VM", Human(s.Memory))
+	}
 	return fmt.Sprintf("%s has %s free of %s, less than the %s hcimig keeps free on a source %s (%s): while it is so, a running VM on it is not copied (a copy takes a %s that grows there). Free space on it first, or lower the floor in Settings",
-		s.named(), Human(s.Free), Human(s.Capacity), Human(fl), s.kind(), c.Rule(), s.grows())
+		s.named(), Human(s.Free), Human(s.Capacity), Human(fl), s.kind(), rule, s.grows())
 }
 
 func mins(d time.Duration) string {

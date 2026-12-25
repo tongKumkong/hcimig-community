@@ -13,6 +13,7 @@ import (
 
 	"hcimig/internal/hyperv"
 	"hcimig/internal/manager"
+	"hcimig/internal/proto"
 	"hcimig/internal/trace"
 )
 
@@ -22,7 +23,7 @@ import (
 // (address, VLAN, team) is changed: enabling it again brings everything
 // back. Windows before 2012 has no Disable-NetAdapter: there the adapters'
 // own Disable is called.
-const windowsCardsOff = `$ErrorActionPreference='SilentlyContinue'
+const windowsCardsOff = proto.PSSay + `$ErrorActionPreference='SilentlyContinue'
 if (Get-Command Disable-NetAdapter) { Get-NetAdapter -Physical | Where-Object { $_.Status -ne 'Disabled' } | Disable-NetAdapter -Confirm:$false }
 else { Get-WmiObject Win32_NetworkAdapter -Filter 'PhysicalAdapter=true and NetEnabled=true' | ForEach-Object { [void]$_.Disable() } }
 $left = 0
@@ -31,7 +32,7 @@ for ($i = 0; $i -lt 5; $i++) {
   $left = @(Get-WmiObject Win32_NetworkAdapter -Filter 'PhysicalAdapter=true and NetEnabled=true').Count
   if ($left -eq 0) { break }
 }
-[Console]::Out.WriteLine('LEFT|' + $left)
+Say ('LEFT|' + $left)
 `
 
 // pendingOff is what a Windows machine still has to do after it has told
@@ -138,12 +139,18 @@ func disconnectSource(src *passSource, cmd manager.Command) (offIn time.Duration
 	switch {
 	case src.disconnect != nil:
 		var did string
-		if did, _, err = src.disconnect(); err != nil {
+		var cards []manager.NetCard
+		if did, cards, err = src.disconnect(); err != nil {
 			logf("taking the source off the network failed: %v", err)
 		} else {
 			logf("source network cards: %s", did)
 			sp.Set("cards", did)
 			msg += ": " + did
+		}
+		if len(cards) > 0 {
+			// Also those of an order that failed half way: the manager has them
+			// connected again when the cutover does not happen.
+			sp.Set("net_cards", cards)
 		}
 	case !shutsDownThisMachine(src):
 		// Disabling cards here would cut off the computer that runs the

@@ -111,7 +111,7 @@ func (c *Client) withRetryStop(what string, stop <-chan struct{}, f func(ctx con
 				attempt--
 				continue
 			}
-			return fmt.Errorf("%s: %w (still refused after logging in again: the user may lack the Datastore.Browse privilege)", what, err)
+			return fmt.Errorf("%s: %w (still refused after logging in again: %s)", what, err, folderRights)
 		case clsTransient:
 			if attempt < c.retries {
 				c.logf("vmware: %s: %v (retry %d)", what, err, attempt+1)
@@ -210,6 +210,11 @@ func httpErr(resp *http.Response) error {
 // file; reading on would return the wrong bytes.
 var ErrRangeIgnored = errors.New("the server ignored the HTTP Range header (answered 200 with the whole file instead of 206 Partial Content); refusing to read disk data from it")
 
+// folderRights: what an account may lack that /folder refuses. vCenter 7.0.3
+// answers 401 without the first and 404 without the second; no release
+// promises which is which, so both answers name both.
+const folderRights = `the account may lack "Low level file operations" (Datastore.FileManagement) or "Browse datastore" (Datastore.Browse) on the datastore`
+
 // getRange reads exactly len(buf) bytes at off of the file at u, whose total
 // size must be total (if total > 0).
 // stop: the reads end at once when it is closed (the session's, nil: none).
@@ -228,7 +233,7 @@ func (c *Client) getRange(u string, off int64, buf []byte, total int64, stop <-c
 		case resp.StatusCode == 200:
 			return clsFatal, ErrRangeIgnored
 		case resp.StatusCode == 404:
-			return clsFatal, fmt.Errorf("%v (file not found on the datastore)", httpErr(resp))
+			return clsFatal, fmt.Errorf("%v (the file is not on the datastore, or %s)", httpErr(resp), folderRights)
 		default:
 			return classifyStatus(resp.StatusCode), httpErr(resp)
 		}
@@ -285,8 +290,9 @@ func parseContentRange(s string) (a, b, total int64, err error) {
 // descriptorExtent reads a VMDK descriptor and returns the file name of its
 // single flat extent, relative to the descriptor's directory.
 // fetched is false when the descriptor could not be downloaded (as opposed
-// to downloaded and rejected).
-func (c *Client) descriptorExtent(u string, capacity int64) (ext, cid string, fetched bool, err error) {
+// to downloaded and rejected). once: it is not needed, so a server that does
+// not give it is not asked again.
+func (c *Client) descriptorExtent(u string, capacity int64, once bool) (ext, cid string, fetched bool, err error) {
 	var data []byte
 	err = c.withRetry("reading the disk descriptor", func(ctx context.Context) (class, error) {
 		resp, cls, err := c.get(ctx, u, "")
@@ -296,9 +302,13 @@ func (c *Client) descriptorExtent(u string, capacity int64) (ext, cid string, fe
 		defer resp.Body.Close()
 		if resp.StatusCode != 200 {
 			if resp.StatusCode == 404 {
-				return clsFatal, fmt.Errorf("%v (descriptor not found)", httpErr(resp))
+				return clsFatal, fmt.Errorf("%v (the descriptor is not there, or %s)", httpErr(resp), folderRights)
 			}
-			return classifyStatus(resp.StatusCode), httpErr(resp)
+			cls := classifyStatus(resp.StatusCode)
+			if once && cls == clsTransient {
+				cls = clsFatal
+			}
+			return cls, httpErr(resp)
 		}
 		if resp.ContentLength > 64<<10 {
 			fetched = true
@@ -402,13 +412,16 @@ type Disk struct {
 	url      string
 	size     int64
 	snapshot moRef // zero for a cold (powered-off) read
-	// nfc: the disk is read over the host's NFC service, because /folder
-	// refused it (nfcread.go); nil: read through url.
-	nfc      *nfcDisk
+	// nfc: the disk is read over the host's NFC service (nfcread.go); nil:
+	// through url. noURL: it has to be, url does not serve it.
+	nfc      atomic.Pointer[nfcDisk]
+	noURL    bool
 	changeID string
 	useCBT   bool
-	// skipUnused: Options.SkipUnused, and tracking is in use.
+	// skipUnused: Options.SkipUnused, and tracking is in use. doubted: that
+	// tracking is not trusted (JudgeRecord).
 	skipUnused bool
+	doubted    atomic.Bool
 	// state names the content of the disk of a powered-off VM (StateToken).
 	state string
 	// descCID is the content id from the disk's descriptor file ("" when
@@ -436,110 +449,174 @@ type Disk struct {
 	raPos int64
 	// fetched counts the bytes asked of the server (tests and the trail).
 	fetched int64
-	// plan: the areas this pass reads, once the copy engine asked what was
-	// written since the last pass (ChangedSince). Read-ahead then fetches
-	// only those: on a small pass of a running VM it fetched 8 MiB chunks
-	// and three more ahead around every written area (round 11: 881 MiB
-	// asked of the server for 23 MiB written and the check blocks).
-	plan atomic.Value // []transfer.Extent
-	// pre: blocks the copy said it reads next (Prefetch), fetched several
-	// at once, as many as the read-ahead tune allows; under raMu.
-	pre                      map[int64]*preEntry
+	// run: the blocks the copy said it reads (Prefetch); nil: it reads the
+	// whole disk. pre: those of them being fetched, or fetched and not read
+	// yet, by their offset. preInflight: requests out; preBuffered: buffers
+	// in memory for them. Under raMu.
+	run                      *preRun
+	pre                      map[int64]*raChunk
 	preInflight, preBuffered int64
-	preClimb                 *preClimb
+	// leftOut: what the copy most likely does not read (SkipAhead), in order.
+	// Replaced under raMu, never changed.
+	leftOut []transfer.Extent
 }
 
-// preEntry: a block announced by Prefetch. state 0: waiting; 1: being
-// fetched or fetched (c.done says which). A reader that comes to a waiting
-// one fetches it itself (the entry goes).
-type preEntry struct {
-	c     *raChunk
-	state int
+// preRun is one announcement (Prefetch). left, own: under raMu.
+type preRun struct {
+	left  []transfer.Extent  // not looked at by the fetcher yet, in the order they are read
+	own   map[int64]struct{} // read by a reader itself before their turn came
+	climb *preClimb
+	wake  chan struct{} // a place may be free, or the run is over
 }
 
-// Prefetch fetches the blocks at offs (n bytes each, in this order) ahead
-// of the readers (transfer.Prefetcher): as many at once as the read-ahead
-// tune allows, and never more than that and raKeepExtra fetched but not
-// read yet. One request delivers ~9 MB/s on the lab and many at once
-// deliver many times that: 256 check blocks one per worker were seconds of
-// every pass.
-func (d *Disk) Prefetch(offs []int64, n int64) {
-	if !readAhead || n <= 0 {
+func (r *preRun) look() {
+	if r != nil {
+		select {
+		case r.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Prefetch: the pass reads these areas, each with one read and in this order,
+// and no others of this disk (transfer.Prefetcher). They are fetched ahead
+// of the readers, as many at once as pays (preClimb), and never more than
+// that and raKeepExtra fetched but not read yet. One request delivers ~9 MB/s
+// on the lab and many at once deliver many times that: 256 check blocks one
+// per worker were seconds of every pass. What is around a block is not read
+// ahead then: on a small pass of a running VM that was 881 MiB asked of the
+// server for 23 MiB written and the check blocks (round 11).
+//
+// No areas: the pass reads the whole disk after all, and reading ahead
+// goes on as in a first copy.
+//
+// An area gets its buffer when its fetch starts. Until 2026-12-24 all of
+// them got theirs at the announcement, so a pass needed as much memory as
+// it read: 3 GiB named, a reader killed on a collector with 4 GB, in a
+// cutover with the source off already.
+func (d *Disk) Prefetch(areas []transfer.Extent) {
+	if len(areas) == 0 {
+		d.chooseWay()
+	}
+	d.raMu.Lock()
+	defer d.raMu.Unlock()
+	d.run.look() // the one before is over
+	d.run = nil
+	if len(d.pre) > 0 {
+		// Left by a try that ended with its connection: what this one
+		// reads too stays, and is not fetched again.
+		again, others := map[int64]*raChunk{}, make([]transfer.Extent, 0, len(areas))
+		for _, e := range areas {
+			if c := d.pre[e.Offset]; c != nil && int64(len(c.buf)) >= e.Length {
+				again[e.Offset] = c
+			} else {
+				others = append(others, e)
+			}
+		}
+		d.preBuffered -= int64(len(d.pre) - len(again))
+		d.pre, areas = again, others
+	}
+	if !readAhead || len(areas) == 0 && len(d.pre) == 0 {
 		return
 	}
-	var order []int64
-	d.raMu.Lock()
 	if d.pre == nil {
-		d.pre = map[int64]*preEntry{}
+		d.pre = map[int64]*raChunk{}
 	}
-	for _, off := range offs {
-		if off < 0 || off >= d.size || d.pre[off] != nil {
-			continue
-		}
-		l := n
-		if off+l > d.size {
-			l = d.size - off
-		}
-		// buf is made at its size here and only filled by the fetch: its
-		// length is read by takePre while the fetch runs.
-		d.pre[off] = &preEntry{c: &raChunk{lo: off, buf: make([]byte, l), done: make(chan struct{})}}
-		order = append(order, off)
-	}
-	d.raMu.Unlock()
 	// The number at once climbs by itself while a step makes the blocks
 	// arrive faster (measured over each level's own requests: a pass of a
 	// few hundred blocks is over before the read-ahead's 10-second window
 	// would decide), and stops at the first step that does not pay.
-	cl := &preClimb{limit: d.tune.get() + 1}
+	d.run = &preRun{left: areas, own: map[int64]struct{}{}, climb: &preClimb{limit: d.tune.get() + 1}, wake: make(chan struct{}, 1)}
+	go d.prefetch(d.run)
+}
+
+// SkipAhead: a copy of the whole disk that goes on from an earlier one most
+// likely does not read these areas (transfer.AheadSkipper). The lab, 2026-12-25:
+// between the few blocks written since, all that the paused part had read was
+// fetched ahead once more: 2.2 GiB of a VM of 6.
+func (d *Disk) SkipAhead(areas []transfer.Extent) {
 	d.raMu.Lock()
-	d.preClimb = cl
+	d.leftOut = areas
 	d.raMu.Unlock()
-	go func() {
-		for _, off := range order {
-			var e *preEntry
-			for {
-				if d.s != nil && atomic.LoadInt32(&d.s.closed) != 0 {
-					return
-				}
-				limit := cl.get()
-				d.raMu.Lock()
-				e = d.pre[off]
-				if e == nil || e.state != 0 {
-					d.raMu.Unlock()
-					e = nil
-					break
-				}
-				if d.preInflight < limit && d.preBuffered < limit+raKeepExtra {
-					e.state = 1
-					d.preInflight++
-					d.preBuffered++
-					d.raMu.Unlock()
-					break
-				}
-				d.raMu.Unlock()
-				time.Sleep(2 * time.Millisecond)
-			}
-			if e == nil {
-				continue
-			}
-			go func(e *preEntry) {
-				c := e.c
-				buf := c.buf
-				atomic.AddInt64(&d.reads, 1)
-				atomic.AddInt64(&d.fetched, int64(len(buf)))
-				t0 := time.Now()
-				c.err = d.fetch(c.lo, buf)
-				if c.err == nil {
-					d.tune.done(int64(len(buf)), time.Since(t0), time.Now())
-					cl.done(int64(len(buf)), time.Now())
-				}
-				d.raMu.Lock()
-				d.preInflight--
-				d.raMu.Unlock()
-				close(c.done)
-			}(e)
+}
+
+// passedOver: the copy most likely reads less than half of chunk idx. It is not
+// fetched ahead, and what is read of it is fetched by itself.
+func (d *Disk) passedOver(idx int64) bool {
+	d.raMu.Lock()
+	l := d.leftOut
+	d.raMu.Unlock()
+	from, to, out := idx*raSize, (idx+1)*raSize, int64(0)
+	if to > d.size {
+		to = d.size
+	}
+	for i := sort.Search(len(l), func(i int) bool { return l[i].Offset+l[i].Length > from }); i < len(l) && l[i].Offset < to; i++ {
+		a, b := l[i].Offset, l[i].Offset+l[i].Length
+		if a < from {
+			a = from
 		}
-	}()
+		if b > to {
+			b = to
+		}
+		out += b - a
+	}
+	return 2*out > to-from
+}
+
+// prefetch fetches the blocks of r until all are fetched or it is over.
+func (d *Disk) prefetch(r *preRun) {
+	var stop <-chan struct{}
+	if d.s != nil {
+		stop = d.s.done
+	}
+	for {
+		limit := r.climb.get()
+		d.raMu.Lock()
+		if d.run != r || len(r.left) == 0 || d.s != nil && atomic.LoadInt32(&d.s.closed) != 0 {
+			d.raMu.Unlock()
+			return
+		}
+		off, l := r.left[0].Offset, r.left[0].Length
+		if _, own := r.own[off]; own || d.pre[off] != nil || off < 0 || off >= d.size {
+			delete(r.own, off)
+			r.left = r.left[1:]
+			d.raMu.Unlock()
+			continue
+		}
+		if d.preInflight >= limit || d.preBuffered >= limit+raKeepExtra {
+			d.raMu.Unlock()
+			select {
+			case <-r.wake:
+			case <-stop:
+				return
+			}
+			continue
+		}
+		if off+l > d.size {
+			l = d.size - off
+		}
+		c := &raChunk{lo: off, buf: make([]byte, l), done: make(chan struct{})}
+		d.pre[off] = c
+		r.left = r.left[1:]
+		d.preInflight++
+		d.preBuffered++
+		d.raMu.Unlock()
+		go func() {
+			atomic.AddInt64(&d.reads, 1)
+			atomic.AddInt64(&d.fetched, l)
+			t0 := time.Now()
+			c.err = d.fetch(off, c.buf)
+			if c.err == nil {
+				d.took(l, time.Since(t0))
+				r.climb.done(l, time.Now())
+			}
+			close(c.done)
+			d.raMu.Lock()
+			d.preInflight--
+			d.run.look()
+			d.raMu.Unlock()
+		}()
+	}
 }
 
 // preClimb: how many prefetch requests at once. A level is measured over
@@ -592,64 +669,29 @@ func (p *preClimb) done(b int64, now time.Time) {
 	p.since, p.bytes, p.n = now, 0, 0
 }
 
-// takePre: the prefetched block at off for a read of n bytes, or nil (the
-// reader fetches it itself; a waiting entry is dropped so it is not
-// fetched twice).
-func (d *Disk) takePre(off, n int64) *raChunk {
+// takePre: the prefetched block at off for a read of n bytes; nil: the
+// reader fetches it itself. announced: the pass reads single blocks only
+// (Prefetch), so nothing around this one is read ahead.
+func (d *Disk) takePre(off, n int64) (c *raChunk, announced bool) {
 	d.raMu.Lock()
 	defer d.raMu.Unlock()
-	e := d.pre[off]
-	if e == nil {
-		return nil
+	if d.run == nil {
+		return nil, false
+	}
+	c = d.pre[off]
+	if c == nil {
+		if len(d.run.left) > 0 {
+			d.run.own[off] = struct{}{} // not to be fetched twice
+		}
+		return nil, true
 	}
 	delete(d.pre, off)
-	if e.state == 0 || int64(len(e.c.buf)) < n {
-		if e.state != 0 {
-			d.preBuffered-- // fetched for nothing
-		}
-		return nil
+	if int64(len(c.buf)) < n {
+		d.preBuffered-- // fetched for nothing
+		d.run.look()
+		return nil, true
 	}
-	return e.c
-}
-
-// planned: the areas of this pass (nil: the whole disk).
-func (d *Disk) planned() []transfer.Extent {
-	p, _ := d.plan.Load().([]transfer.Extent)
-	return p
-}
-
-// clipToPlan: the span [lo, hi) of the plan inside [start, end); ok false
-// when nothing of the plan is there. plan: sorted, not overlapping.
-func clipToPlan(plan []transfer.Extent, start, end int64) (lo, hi int64, ok bool) {
-	i := sort.Search(len(plan), func(i int) bool { return plan[i].Offset+plan[i].Length > start })
-	for ; i < len(plan) && plan[i].Offset < end; i++ {
-		s, e := plan[i].Offset, plan[i].Offset+plan[i].Length
-		if s < start {
-			s = start
-		}
-		if e > end {
-			e = end
-		}
-		if !ok {
-			lo, ok = s, true
-		}
-		hi = e
-	}
-	return lo, hi, ok
-}
-
-// inPlan: all of [off, off+n) lies inside the plan's areas.
-func inPlan(plan []transfer.Extent, off, n int64) bool {
-	end := off + n
-	i := sort.Search(len(plan), func(i int) bool { return plan[i].Offset+plan[i].Length > off })
-	for off < end {
-		if i >= len(plan) || plan[i].Offset > off {
-			return false
-		}
-		off = plan[i].Offset + plan[i].Length
-		i++
-	}
-	return true
+	return c, true
 }
 
 // readAhead can be turned off (tests that assert exactly one request per
@@ -677,14 +719,18 @@ const (
 // deliver, nothing changes.
 type raTune struct {
 	mu    sync.Mutex
-	key   string        // remembers the level across passes (see raStart)
-	ahead int64         // chunks fetched ahead right now
-	since time.Time     // start of the current window
-	bytes int64         // fetched in the window
-	busy  time.Duration // time spent inside requests in the window
-	base  float64       // bytes/s at the level before the step being tried
-	try   bool          // the last change was a step up that is on trial
-	hold  int           // saturated windows to sit still before the next try
+	key   string // remembers the level across passes (see raStart)
+	ahead int64  // the level: chunks fetched ahead right now
+	// sessions: the level is the number of NFC sessions a disk is read with
+	// instead, 1, 2 or 4, this many at most (nfcread.go). The chunks fetched
+	// ahead stay at raAheadMin then, which keeps four sessions busy.
+	sessions int64
+	since    time.Time     // start of the current window
+	bytes    int64         // fetched in the window
+	busy     time.Duration // time spent inside requests in the window
+	base     float64       // bytes/s at the level before the step being tried
+	try      bool          // the last change was a step up that is on trial
+	hold     int           // saturated windows to sit still before the next try
 }
 
 // raStart remembers, for each disk of this process, the number of requests
@@ -696,12 +742,47 @@ func (t *raTune) init() {
 	if t.ahead != 0 {
 		return
 	}
-	t.ahead = raAheadMin
+	lo, hi := t.reach()
+	t.ahead = lo
 	if v, ok := raStart.Load(t.key); ok && t.key != "" {
-		if a := v.(int64); a >= raAheadMin && a <= raAheadMax {
-			t.ahead = a
+		if t.ahead = v.(int64); t.ahead < lo {
+			t.ahead = lo
+		} else if t.ahead > hi {
+			t.ahead = hi
 		}
 	}
+}
+
+// reach: the lowest and the highest level.
+func (t *raTune) reach() (lo, hi int64) {
+	if t.sessions > 0 {
+		return 1, t.sessions
+	}
+	return raAheadMin, raAheadMax
+}
+
+// back: the host gave no more than level sessions. most: and will not in this
+// copy (0: tried again after a while).
+func (t *raTune) back(level, most int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.init()
+	if most > 0 {
+		t.sessions = most
+	}
+	if t.ahead > level {
+		t.ahead = level
+	}
+	t.try, t.hold, t.base = false, raHold, 0
+	t.since, t.bytes, t.busy = time.Time{}, 0, 0
+	raStart.Store(t.key, t.ahead)
+}
+
+// fresh begins a new window: the level that was asked for is reached now.
+func (t *raTune) fresh() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.since, t.bytes, t.busy = time.Time{}, 0, 0
 }
 
 func (t *raTune) get() int64 {
@@ -732,44 +813,58 @@ func (t *raTune) done(n int64, took time.Duration, now time.Time) (changed bool,
 		return false, t.ahead, 0
 	}
 	rate = float64(t.bytes) / w.Seconds()
+	lo, hi := t.reach()
+	reqs, gain := t.ahead+1, 1.05
+	if t.sessions > 0 {
+		reqs, gain = raAheadMin+1, nfcGain
+	}
 	// All requests busy most of the time: reading is the slow part.
-	saturated := t.busy.Seconds() >= 0.7*w.Seconds()*float64(t.ahead+1)
+	saturated := t.busy.Seconds() >= 0.7*w.Seconds()*float64(reqs)
 	t.since, t.bytes, t.busy = now, 0, 0
 	if !saturated {
 		return false, t.ahead, rate
 	}
 	old := t.ahead
-	step := func(d int64) {
-		t.ahead += d
-		if t.ahead > raAheadMax {
-			t.ahead = raAheadMax
+	step := func(up bool) {
+		switch {
+		case t.sessions > 0 && up:
+			t.ahead *= 2
+		case t.sessions > 0:
+			t.ahead /= 2
+		case up:
+			t.ahead += 2
+		default:
+			t.ahead -= 2
 		}
-		if t.ahead < raAheadMin {
-			t.ahead = raAheadMin
+		if t.ahead > hi {
+			t.ahead = hi
+		}
+		if t.ahead < lo {
+			t.ahead = lo
 		}
 	}
 	switch {
-	case t.try && rate >= t.base*1.05:
+	case t.try && rate >= t.base*gain:
 		// The step paid off: keep it and try the next one.
 		t.base = rate
-		if t.ahead < raAheadMax {
-			step(2)
+		if t.ahead < hi {
+			step(true)
 		} else {
 			t.try = false
 		}
 	case t.try:
 		// It bought nothing: back, and leave it alone for a while.
-		step(-2)
+		step(false)
 		t.try, t.hold = false, raHold
 	case t.hold > 0:
 		t.hold--
 		if t.base > 0 && rate < t.base*0.6 {
-			step(-2) // much slower than when this level was chosen
+			step(false) // much slower than when this level was chosen
 			t.base = rate
 		}
-	case t.ahead < raAheadMax:
+	case t.ahead < hi:
 		t.base, t.try = rate, true
-		step(2)
+		step(true)
 	default:
 		t.hold = raHold
 	}
@@ -877,14 +972,6 @@ func (d *Disk) chunkFor(idx, at int64, need bool) *raChunk {
 	if start+n > d.size {
 		n = d.size - start
 	}
-	if plan := d.planned(); plan != nil {
-		// Only the part of the chunk this pass reads.
-		lo, hi, ok := clipToPlan(plan, start, start+n)
-		if !ok {
-			return nil
-		}
-		start, n = lo, hi-lo
-	}
 	c := &raChunk{lo: start, done: make(chan struct{})}
 	d.ra[idx] = c
 	go func() {
@@ -903,11 +990,20 @@ func (d *Disk) chunkFor(idx, at int64, need bool) *raChunk {
 			return
 		}
 		c.buf = buf
-		if changed, now, rate := d.tune.done(n, time.Since(t0), time.Now()); changed {
-			d.c.logf("vmware: disk %q: %d read requests at once now (%.0f MB/s with the number before)", d.info.Name, now+1, rate/1e6)
-		}
+		d.took(n, time.Since(t0))
 	}()
 	return c
+}
+
+// took notes a request of n bytes that was answered. Over NFC the sessions
+// are what is tuned, not the requests at once (nfcDisk.read).
+func (d *Disk) took(n int64, took time.Duration) {
+	if d.nfc.Load() != nil || d.s != nil && d.s.eased.Load() != 0 {
+		return // a copy that holds back measures itself (vmwait.go)
+	}
+	if changed, now, rate := d.tune.done(n, took, time.Now()); changed {
+		d.c.logf("vmware: disk %q: %d read requests at once now (%.0f MB/s with the number before)", d.info.Name, now+1, rate/1e6)
+	}
 }
 
 // cached reports whether chunk idx is already there or on its way.
@@ -932,7 +1028,8 @@ var _ transfer.AllocHinter = (*Disk)(nil)
 var _ transfer.Stater = (*Disk)(nil)
 var _ transfer.ChangeTracker = (*Disk)(nil)
 var _ transfer.LateChangeTracker = (*Disk)(nil)
-var _ transfer.ChangeAsker = (*Disk)(nil)
+var _ transfer.Prefetcher = (*Disk)(nil)
+var _ transfer.AheadSkipper = (*Disk)(nil)
 var _ transfer.StrictReader = (*Disk)(nil)
 
 // StateToken names the state of this disk's content when that can be
@@ -985,16 +1082,69 @@ func (d *Disk) ChangeID() string { return d.changeID }
 var ErrClosed = errors.New("vmware: session is closed (the snapshot was removed)")
 
 // fetch reads len(buf) bytes at off from the server: a ranged GET of the
-// flat file, or over NFC when /folder refused the disk.
+// flat file, or over NFC (way.go says when). What NFC fails at although the
+// file is served is read from the file, and all that follows.
 func (d *Disk) fetch(off int64, buf []byte) error {
-	if d.nfc != nil {
-		return d.nfc.read(off, buf)
-	}
 	var stop <-chan struct{}
 	if d.s != nil {
 		stop = d.s.done
+		d.s.rest()
+		defer func(t0 time.Time) { d.s.took(time.Since(t0)) }(time.Now())
+	}
+	if n := d.nfc.Load(); n != nil {
+		err := n.read(off, buf)
+		if err == nil || d.noURL || stopped(stop) || errors.Is(err, ErrClosed) {
+			return err
+		}
+		if d.nfc.CompareAndSwap(n, nil) {
+			n.later()
+			d.c.ways.Store(d.s.info.Host, false)
+			d.c.logf("vmware: disk %s is read through %s from here on: %v", d.dev.FileName, d.c.host(), err)
+		}
 	}
 	return d.c.getRange(d.url, off, buf, d.size, stop)
+}
+
+// lookReader is for the look at a disk's content when it is opened (the
+// partition tables, the first sectors of the partitions): it asks for
+// pieces of 64 KiB, each once, and for nothing ahead. Read through the disk
+// itself, the second of these small reads looked like the start of a run,
+// and 32 MiB were fetched ahead at every opening; only a first copy had a
+// use for them (found 2026-12-24).
+type lookReader struct {
+	d   *Disk
+	got map[int64][]byte
+}
+
+const lookPiece = 64 << 10
+
+func (l *lookReader) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("vmware: negative offset %d", off)
+	}
+	n := 0
+	for n < len(p) {
+		at := off + int64(n)
+		if at >= l.d.size {
+			return n, io.EOF
+		}
+		i := at / lookPiece
+		b := l.got[i]
+		if b == nil {
+			b = make([]byte, lookPiece)
+			if left := l.d.size - i*lookPiece; left < lookPiece {
+				b = b[:left]
+			}
+			atomic.AddInt64(&l.d.reads, 1)
+			atomic.AddInt64(&l.d.fetched, int64(len(b)))
+			if err := l.d.fetch(i*lookPiece, b); err != nil {
+				return n, fmt.Errorf("vmware: disk %q: %w", l.d.info.Name, err)
+			}
+			l.got[i] = b
+		}
+		n += copy(p[n:], b[at-i*lookPiece:])
+	}
+	return n, nil
 }
 
 // ReadAt reads from the flat file with one ranged GET. It is safe for
@@ -1018,13 +1168,17 @@ func (d *Disk) ReadAt(p []byte, off int64) (int, error) {
 		n = d.size - off
 		eof = io.EOF
 	}
-	if c := d.takePre(off, n); c != nil {
+	c, announced := d.takePre(off, n)
+	if c != nil {
 		<-c.done
-		d.raMu.Lock()
-		d.preBuffered--
-		d.raMu.Unlock()
 		if c.err == nil {
 			copy(p[:n], c.buf)
+		}
+		d.raMu.Lock()
+		d.preBuffered--
+		d.run.look()
+		d.raMu.Unlock()
+		if c.err == nil {
 			return int(n), eof
 		}
 		// Failed: fetched again below (with its own retries).
@@ -1044,13 +1198,7 @@ func (d *Disk) ReadAt(p []byte, off int64) (int, error) {
 		i := sort.Search(len(ext), func(i int) bool { return ext[i].Offset+ext[i].Length > off })
 		unused = ok && (i >= len(ext) || ext[i].Offset >= off+n)
 	}
-	// A pass that reads only what was written: a read outside those
-	// areas (a check block) is fetched alone, exactly.
-	outside := false
-	if plan := d.planned(); plan != nil && !inPlan(plan, off, n) {
-		outside = true
-	}
-	if !readAhead || unused || outside || (!run && !d.cached(first)) {
+	if !readAhead || unused || announced || (!run || d.passedOver(first)) && !d.cached(first) {
 		atomic.AddInt64(&d.reads, 1)
 		atomic.AddInt64(&d.fetched, n)
 		if err := d.fetch(off, p[:n]); err != nil {
@@ -1065,10 +1213,9 @@ func (d *Disk) ReadAt(p []byte, off int64) (int, error) {
 		c := d.chunkFor(idx, idx, true)
 		// Keep the next chunks coming while this one is being used.
 		for a, ahead := int64(1), d.tune.get(); a <= ahead && (idx+a)*raSize < d.size; a++ {
-			d.chunk(idx+a, idx)
-		}
-		if c == nil {
-			return int(done), fmt.Errorf("vmware: disk %q: no chunk for offset %d", d.info.Name, pos)
+			if !d.passedOver(idx + a) {
+				d.chunk(idx+a, idx)
+			}
 		}
 		<-c.done
 		if c.err != nil {
@@ -1082,16 +1229,6 @@ func (d *Disk) ReadAt(p []byte, off int64) (int, error) {
 		}
 		if d.s != nil && atomic.LoadInt32(&d.s.closed) != 0 {
 			return int(done), ErrClosed
-		}
-		if pos < c.lo || pos >= c.lo+int64(len(c.buf)) {
-			// Not in the part fetched (cannot happen for a read inside the
-			// plan): fetched alone.
-			if err := d.fetch(pos, p[done:n]); err != nil {
-				return int(done), fmt.Errorf("vmware: disk %q: %w", d.info.Name, err)
-			}
-			atomic.AddInt64(&d.reads, 1)
-			atomic.AddInt64(&d.fetched, n-done)
-			break
 		}
 		k := int64(copy(p[done:n], c.buf[pos-c.lo:]))
 		done += k
@@ -1110,8 +1247,13 @@ func (d *Disk) ReadAt(p []byte, off int64) (int, error) {
 
 // Allocated returns the allocated ranges reported by changed-block tracking
 // (QueryChangedDiskAreas with changeId "*"), or ok=false when CBT is off or
-// the query fails, in which case everything is read.
+// the query fails, in which case everything is read. So it is when the tracking
+// is in doubt: the list comes from it, and after a disk was resized it left out
+// areas that hold data (VMware's KB 2090639).
 func (d *Disk) Allocated() ([]transfer.Extent, bool) {
+	if d.doubted.Load() {
+		return nil, false
+	}
 	d.allocOnce.Do(func() {
 		if !d.useCBT || !d.skipUnused {
 			return
@@ -1129,31 +1271,13 @@ func (d *Disk) Allocated() ([]transfer.Extent, bool) {
 }
 
 // ChangedSince returns the areas written since changeID (from an earlier
-// pass's ChangeID), up to the state frozen by this session.
+// pass's ChangeID), up to the state frozen by this session. The answer
+// changes nothing in how the pass reads: that is Prefetch's word. (The lab,
+// release 144: the question a pass asks to go on from a stopped one, a few
+// MiB written since, became the plan of a pass that compared the whole disk,
+// and it read at 8.5 MB/s instead of 60 to 100. The same was left, until
+// 2026-12-24, in every copy that knew the record and compared everything.)
 func (d *Disk) ChangedSince(changeID string) ([]transfer.Extent, error) {
-	if changeID == "" {
-		return nil, errors.New("vmware: no change id")
-	}
-	if d.s != nil && atomic.LoadInt32(&d.s.closed) != 0 {
-		return nil, ErrClosed
-	}
-	if !d.useCBT {
-		return nil, errors.New("vmware: changed-block tracking is not in use for this disk")
-	}
-	ext, err := d.AskChangedSince(changeID)
-	if err == nil {
-		d.plan.Store(append([]transfer.Extent{}, ext...))
-	}
-	return ext, err
-}
-
-// AskChangedSince answers as ChangedSince does and changes nothing in how
-// this pass reads (transfer.ChangeAsker). ChangedSince makes its answer the
-// pass's plan: a read outside it is a check block and is fetched alone.
-// The lab, release 144: the question a pass asks to go on from a stopped
-// one (a few MiB written since) became the plan of a pass that compared the
-// whole disk, and it read at 8.5 MB/s instead of 60 to 100.
-func (d *Disk) AskChangedSince(changeID string) ([]transfer.Extent, error) {
 	if changeID == "" {
 		return nil, errors.New("vmware: no change id")
 	}
@@ -1204,6 +1328,10 @@ func (d *Disk) ProbeChanges() error {
 	_, err := d.c.call(ctx, "QueryChangedDiskAreas", d.s.vm.xml("_this")+d.snapshot.xml("snapshot")+
 		tag("deviceKey", strconv.Itoa(int(d.dev.Key)))+tag("startOffset", "0")+tag("changeId", d.changeID))
 	if err != nil && IsFault(err, "FileFault") {
+		d.s.holderOnce.Do(func() { d.s.holder = d.c.Holders(d.s.vm.Value) })
+		if h := d.s.holder; h != "" {
+			return fmt.Errorf("%w. %s: VMware cannot read the tracking of such a disk. Take the disk off that VM in vSphere, without deleting its files", err, h)
+		}
 		return err
 	}
 	return nil

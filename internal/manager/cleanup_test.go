@@ -57,8 +57,21 @@ const finalizeLogWithCleanup = `[finalize] Linux root on /dev/sda1: Debian GNU/L
 [finalize] finished: guest adapted, no warnings
 `
 
+// atOnce: a cutover of j makes its final copy at once, also where j was never
+// copied (its first copy would come before that: rounds_test.go).
+func atOnce(m *Manager, j *Job) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := map[string]string{"catch_up": "off"}
+	for k, v := range j.Params {
+		p[k] = v
+	}
+	j.Params = p
+}
+
 func cutover(t *testing.T, m *Manager, src *Node, j *Job, finalizeLog string) Command {
 	t.Helper()
+	atOnce(m, j)
 	if err := m.Action(j.ID, "cutover", ""); err != nil {
 		t.Fatal(err)
 	}

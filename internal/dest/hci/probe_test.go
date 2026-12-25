@@ -123,6 +123,20 @@ func (f *fakeHCI) probeCall(w http.ResponseWriter, r *http.Request) bool {
 			fail(f.failCreate)
 			return true
 		}
+		for k := range r.Form {
+			gb, rest := 0, r.Form.Get(k)
+			if i := strings.Index(rest, ":"); isSlot(k, "ide") && i > 0 {
+				fmt.Sscan(strings.SplitN(rest[i+1:], ",", 2)[0], &gb)
+			}
+			if f.dynamicEndsGB > 0 && gb > f.dynamicEndsGB && strings.Contains(rest, "preallocate=metadata") {
+				fail("The disk size exceeds the maximum.")
+				return true
+			}
+		}
+		if f.refuseCores != "" && f.refuseCores == r.Form.Get("cores") {
+			fail("The number of vCPUs exceeds the limit.")
+			return true
+		}
 		f.mu.Lock()
 		f.nextVM++
 		id := fmt.Sprint(1000 + f.nextVM)
@@ -196,7 +210,7 @@ func (f *fakeHCI) probeCall(w http.ResponseWriter, r *http.Request) bool {
 		defer f.mu.Unlock()
 		cfg := f.vms[id]
 		if cfg == nil {
-			fail("VM not found")
+			fail("VM (" + id + ") does not exist.")
 			return true
 		}
 		switch what {
@@ -396,6 +410,12 @@ func TestProbeDestinationObjects(t *testing.T) {
 	if b := bad.Blocking(compat.NeedCreate); b == nil {
 		t.Fatal("a missing datastore must block creating VMs")
 	}
+	// A policy that was renamed since: no other one is taken for it.
+	old := Probe(ProbeOptions{URL: u, User: "admin", Password: probePass, Target: "to-hci",
+		Params: map[string]string{"storage": "DS1", "network": "DefaultEdge", "storage_policy": "gold"}})
+	if b := old.Blocking(compat.NeedCreate); b == nil || b.ID != "storage-policy" || !strings.Contains(b.Detail, `has no storage policy "gold" (it has: 2_replica, 3_replica)`) {
+		t.Errorf("a missing storage policy: %+v", b)
+	}
 	// A destination without a network cannot create VMs.
 	nonet := byID(Probe(ProbeOptions{URL: u, User: "admin", Password: probePass, Target: "to-hci", Params: map[string]string{"storage": "DS1"}}))
 	if nonet["networks"].Status != compat.Fail {
@@ -426,9 +446,10 @@ func TestCPUModelComesFromTheCluster(t *testing.T) {
 	if created["cpu"] != "EPYC" {
 		t.Fatalf("created with cpu=%q, want the cluster's EPYC", created["cpu"])
 	}
-	// The destination's own setting wins when the nodes run it.
+	// The destination's own setting wins when the nodes run it. This one is
+	// older than current systems need, which is said.
 	r = run(map[string]string{"cpu": "Opteron_G3"})
-	if cm := byID(r)["cpu-model"]; cm.Status != compat.OK || !strings.Contains(cm.Detail, "set in the destination") || created["cpu"] != "Opteron_G3" {
+	if cm := byID(r)["cpu-model"]; cm.Status != compat.Warn || !strings.Contains(cm.Detail, "set in the destination") || !strings.Contains(cm.Detail, "do not start on it") || created["cpu"] != "Opteron_G3" {
 		t.Fatalf("%+v created cpu=%q", cm, created["cpu"])
 	}
 	// A model no node runs: said by the read-only check, with what to do.
@@ -536,7 +557,7 @@ func TestProbeDeepCreatesAndRemovesTestVM(t *testing.T) {
 	vc = byID(Probe(ProbeOptions{URL: u, User: "admin", Password: probePass, Target: "to-hci", Deep: true,
 		Params: map[string]string{"storage": "DS1", "network": "DefaultEdge"}}))["vm-config"]
 	f.failEdit = nil
-	if vc.Status != compat.OK || !strings.Contains(vc.Detail, "did NOT take a VirtIO disk for a Windows guest type (") || !strings.Contains(vc.Detail, "only after vmTools is installed") ||
+	if vc.Status != compat.OK || !strings.Contains(vc.Detail, "did not take a VirtIO disk for a Windows guest type (") || !strings.Contains(vc.Detail, "only after vmTools is installed") ||
 		!strings.Contains(vc.Detail, "edited as for a Windows system (IDE)") || len(f.vms) != 0 {
 		t.Fatalf("an HCI that refuses VirtIO for Windows: %+v", vc)
 	}

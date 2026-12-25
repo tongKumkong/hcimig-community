@@ -115,9 +115,22 @@ func ParseLook(b []byte) (*inventory.GuestLook, error) {
 	g.Hostname, g.OS, g.Platform = cleanText(g.Hostname, 63), cleanText(g.OS, 80), cleanText(g.Platform, 16)
 	g.Encrypted = "" // said by this side only (encryptedOn)
 	if f := g.Facts; f != nil {
-		f.ProductType = cleanText(f.ProductType, 16)
+		f.ProductType, f.SoldAs, f.WriteFilter = cleanText(f.ProductType, 16), cleanText(f.SoldAs, 3), cleanText(f.WriteFilter, 4)
+		f.LastDisk = cleanText(f.LastDisk, 6)
+		f.CPUShort = cleanText(f.CPUShort, 80)
 		f.Services, f.Units, f.Procs = cleanNames(f.Services, inventory.InterestingService), cleanNames(f.Units, inventory.InterestingUnit), nil
-		if f.ProductType == "" && len(f.Services) == 0 && len(f.Units) == 0 && !f.Oratab {
+		var dead []string
+		for _, d := range f.DeadFilters {
+			class, name, _ := strings.Cut(d, ": ")
+			if n := cleanNames([]string{name}, func(string) bool { return true }); len(n) == 1 && len(dead) < 16 {
+				dead = append(dead, cleanText(class, 24)+": "+n[0])
+			}
+		}
+		f.DeadFilters = dead
+		if f.FreeMB != nil && *f.FreeMB < 0 {
+			f.FreeMB = nil
+		}
+		if f.ProductType == "" && len(f.Services) == 0 && len(f.Units) == 0 && !f.Oratab && len(f.Notes()) == 0 {
 			g.Facts = nil
 		}
 	}

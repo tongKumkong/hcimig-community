@@ -3,6 +3,7 @@ package manager
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -305,9 +306,18 @@ func TestSettingsAfterSetUp(t *testing.T) {
 		}
 	}
 	m.mu.Unlock()
-	// Back off: the cards lose the source's addresses again.
-	if err := m.Action("a", "settings", `{"keep_mac": false}`); err != nil {
-		t.Fatal(err)
+	// Back off: the cards lose the source's addresses again. Compression can
+	// be switched off, and on again, on a job that exists.
+	for _, off := range []bool{true, false} {
+		if err := m.Action("a", "settings", fmt.Sprintf(`{"keep_mac": false, "no_compress": %v}`, off)); err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		now, said := j.NoCompress, j.Log[len(j.Log)-1]
+		m.mu.Unlock()
+		if now != off || off != strings.Contains(said, "blocks are sent without compression") {
+			t.Fatalf("no_compress %v: %v, %s", off, now, said)
+		}
 	}
 	// One wrong value: nothing of the request is applied.
 	for arg, want := range map[string]string{

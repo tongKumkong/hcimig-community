@@ -54,13 +54,12 @@ import (
 	"hcimig/internal/collector"
 	"hcimig/internal/inventory"
 	"hcimig/internal/manager"
-	"hcimig/internal/proto"
 	"hcimig/internal/statedir"
 )
 
 // hostTask is the Hyper-V host agent's startup task.
-var hostTask = winTask{name: manager.HostAgentTask, desc: "hcimig Hyper-V host agent (remove: hcimig.exe hyperv-host --uninstall)",
-	what: "host agent", lock: "hyperv-host.lock", mutex: `Global\hcimig-hyperv-host-service`}
+var hostTask = winTask{name: manager.HostAgentTask, desc: "hcimig Hyper-V host agent", what: "host agent", verb: "hyperv-host",
+	lock: "hyperv-host.lock", mutex: `Global\hcimig-hyperv-host-service`}
 
 // hostNodeFile is where the host service keeps its identity: beside the
 // agent's node file, under another name.
@@ -316,16 +315,11 @@ func newHostInstallFlow(c *mgrClient, mgr, name string) *installFlow {
 		env:      installEnvRecord}
 }
 
-// hostRemoveCommand removes the host service by hand (PowerShell).
-func hostRemoveCommand(program string) string {
-	return "& " + proto.PSQuote(program) + " hyperv-host --uninstall"
-}
-
 // hostInstallText is what the installer says at its end, and its exit
 // status; -1: the install failed, and the host agent goes on in this
 // window (no service exists, so nothing runs twice).
 func hostInstallText(o installOutcome, program string) (string, int) {
-	rm := "To remove it: " + hostRemoveCommand(program) + "\n"
+	rm := "To remove it, " + hostTask.removal(program) + "\n"
 	switch o.State {
 	case "failed":
 		return o.Reason + ": hcimig goes on in this window; it stops when the window is closed", -1
@@ -334,7 +328,7 @@ func hostInstallText(o installOutcome, program string) (string, int) {
 	case "unconfirmed":
 		return fmt.Sprintf("hcimig is enrolled and its service (task %s) is in place, but whether the service reached the manager could not be checked: %s. Look at this host in the console. This window can be closed.\n", hostTask.name, o.Reason) + rm, 0
 	}
-	return fmt.Sprintf("hcimig is enrolled, but its service (task %s) has NOT reached the manager: %s.\nWhat was seen of it is sent to the manager (the host's events). Look at the task %s in Task Scheduler, then run the command again.\n", hostTask.name, o.Reason, hostTask.name) + rm, 1
+	return fmt.Sprintf("hcimig is enrolled, but its service (task %s) has not reached the manager: %s.\nWhat was seen of it is sent to the manager (the host's events). Look at the task %s in Task Scheduler, then run the command again.\n", hostTask.name, o.Reason, hostTask.name) + rm, 1
 }
 
 // finishHostInstall prints the outcome and ends the installer (afterEnrol),
@@ -376,7 +370,7 @@ func hostStop(c *mgrClient, sup *collector.Supervisor) {
 }
 
 // hostCheckpointNote says what becomes of the readers' checkpoints.
-const hostCheckpointNote = "Checkpoints: a reader that is stopped removes the checkpoint of the copy it was making before it ends. A reader that was ended by force (Task Manager, or Windows ending it with the service) leaves it on its VM, named hcimig-<job>-...: the next copy of the same migration removes it; if there is none, delete it in Hyper-V Manager."
+const hostCheckpointNote = "Checkpoints: a reader that is stopped removes the checkpoint of the copy it was making before it ends. A reader that was ended by force (Task Manager, or Windows ending it with the service) leaves it on its VM, named hcimig-<job>-...: the next copy of the same migration removes it, and so does this removal when it is on this host's record. To look for one yourself, in PowerShell on the host: Get-VM | Get-VMSnapshot | Where-Object Name -like 'hcimig-*' and to remove it: add | Remove-VMSnapshot (Hyper-V Manager has no Delete for a recovery checkpoint)."
 
 // hostUninstallByHand is "hcimig hyperv-host --uninstall": the removal on a
 // host whose manager is gone. A running service is asked to remove hcimig
@@ -415,8 +409,10 @@ func hostUninstallByHand() {
 	// account's record (the service) and in this account's (an earlier
 	// run in a window).
 	leftRP := 0
+	var leftCP []string
 	for _, d := range uniqDirs([]string{hypervLedgerDirIn(systemCacheBase()), hypervLedgerDir()}) {
 		if dirExists(d) {
+			leftCP = dropCheckpoints(hypervClientIn(d)) // each time the whole host is looked at
 			n := hypervClientIn(d).DropAll(context.Background())
 			leftRP += n
 			if n == 0 {
@@ -428,6 +424,9 @@ func hostUninstallByHand() {
 	if leftRP > 0 {
 		res.Left = append(res.Left, fmt.Sprintf("%d reference point(s) could not be removed; they are listed in %s", leftRP, hypervLedgerDirIn(systemCacheBase())))
 		res.State = "partial"
+	}
+	if len(leftCP) > 0 {
+		res.Left, res.State = append(res.Left, leftCP...), "partial"
 	}
 	printUninstall(res)
 	fmt.Println(hostCheckpointNote)

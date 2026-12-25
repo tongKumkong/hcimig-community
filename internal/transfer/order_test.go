@@ -188,7 +188,7 @@ func TestTwoFramesOfOneBlockLandInArrivalOrder(t *testing.T) {
 // (2) A write racing the hash answer on one block: the table holds what is
 // on the disk (the writer's hash), never the hash of what the reader saw.
 func TestWriteRacingTheHasherOnOneBlock(t *testing.T) {
-	tab := &table{blockSize: 4096, hashes: make([]proto.Hash, 4), known: make([]bool, 4)}
+	tab := &table{blockSize: 4096, hashes: make([]proto.Hash, 4), known: make([]bool, 4), unsynced: make([]uint64, 1)}
 	old, cur := proto.HashBlock([]byte("old")), proto.HashBlock([]byte("new"))
 
 	// The hasher starts reading block 1; a frame for it arrives and is
@@ -200,7 +200,7 @@ func TestWriteRacingTheHasherOnOneBlock(t *testing.T) {
 	if prev != nil {
 		t.Fatal("no earlier frame")
 	}
-	tab.endWrite(1, me, true, cur)
+	tab.endWrite(1, me, true, cur, nil)
 	tab.endHash(1, true, old)
 	if !tab.known[1] || tab.hashes[1] != cur {
 		t.Fatalf("block 1: known=%v hash=%x, want the writer's", tab.known[1], tab.hashes[1][:4])
@@ -215,14 +215,14 @@ func TestWriteRacingTheHasherOnOneBlock(t *testing.T) {
 		t.Fatal("the hasher read a block while it was being written")
 	case <-time.After(50 * time.Millisecond):
 	}
-	tab.endWrite(2, me, true, cur)
+	tab.endWrite(2, me, true, cur, nil)
 	if <-got || tab.hashes[2] != cur {
 		t.Fatal("after the write the writer's hash is the answer")
 	}
 
 	// A failed write: the block is unknown again and is read.
 	_, me = tab.beginWrite(3)
-	tab.endWrite(3, me, false, cur)
+	tab.endWrite(3, me, false, cur, nil)
 	if tab.known[3] || !tab.beginHash(3) {
 		t.Fatal("a block whose write failed must be read again")
 	}
@@ -237,8 +237,8 @@ func TestWriteRacingTheHasherOnOneBlock(t *testing.T) {
 	if p1 != nil || p2 != a {
 		t.Fatal("the second frame must wait for the first")
 	}
-	tab.endWrite(0, a, true, old)
-	tab.endWrite(0, b, true, cur)
+	tab.endWrite(0, a, true, old, nil)
+	tab.endWrite(0, b, true, cur, nil)
 	if tab.hashes[0] != cur || len(tab.inflight) != 0 {
 		t.Fatalf("last frame's hash: %x, in flight %d", tab.hashes[0][:4], len(tab.inflight))
 	}

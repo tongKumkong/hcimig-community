@@ -2,6 +2,7 @@ package manager
 
 import (
 	"encoding/json"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -186,5 +187,161 @@ func TestMovedWaveWindowCancelsItsPlannedCutovers(t *testing.T) {
 	// Saved again as it is: nothing more is cancelled, and nothing is said.
 	if code, b := apiDo(t, m, "PUT", srv.URL+"/api/waves/w-erp", wave(start.Add(2*time.Hour), end.Add(2*time.Hour))); code != 200 || strings.Contains(string(b), "plans_cancelled") {
 		t.Fatalf("same window again: %d %s", code, b)
+	}
+}
+
+// "Start the copies" of a wave is for machines that have something to
+// start; the count the console shows says how many. Planning it plans every
+// machine not cut over yet, or, asked so, only the ones in sync.
+func TestWaveStartsAndPlansWhatItSays(t *testing.T) {
+	m, srv := testManager(t)
+	m.mu.Lock()
+	m.Dests["hci-a"] = &Destination{Name: "hci-a", Driver: "auto-test"}
+	kinds := []string{"new", "synced", "paused", "copying", "failed", "again", "cutover", "then", "done"}
+	for _, k := range kinds {
+		mapNode(m, k, "mix-"+k, &Origin{Site: "local"})
+	}
+	m.mu.Unlock()
+	start := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	body, _ := json.Marshal(map[string]interface{}{"name": "w-mix", "window_start": start, "window_end": start.Add(2 * time.Hour)})
+	if code, b := apiPost(t, m, srv.URL+"/api/waves", string(body)); code != 200 {
+		t.Fatalf("create: %d %s", code, b)
+	}
+	js := map[string]*Job{}
+	for _, k := range kinds {
+		j, err := m.CreateJob(&Job{SourceNode: k, Destination: "hci-a", Wave: "w-mix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		js[k] = j
+	}
+	again := time.Now().Add(time.Hour)
+	m.mu.Lock()
+	for k, st := range map[string]string{"synced": "synced", "paused": "synced", "copying": "syncing", "failed": "failed", "again": "failed", "cutover": "cutover", "then": "synced", "done": "done"} {
+		js[k].State = st
+	}
+	js["paused"].Paused, js["again"].RetryAt, js["then"].ThenCutover = true, &again, true
+	_, c := m.waveState("w-mix")
+	m.mu.Unlock()
+	name := map[string]string{}
+	for k, j := range js {
+		name[j.ID] = k
+	}
+	// asked: which machines the call acted on, done or refused, by name.
+	asked := func(b []byte) string {
+		var r struct {
+			Done    []string
+			Refused []struct{ ID string }
+		}
+		if err := json.Unmarshal(b, &r); err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, id := range r.Done {
+			out = append(out, name[id])
+		}
+		for _, x := range r.Refused {
+			out = append(out, name[x.ID])
+		}
+		sort.Strings(out)
+		return strings.Join(out, " ")
+	}
+	if c.ToStart != 3 || c.Machines != 9 || c.Done != 1 || c.CuttingOver != 2 {
+		t.Fatalf("counts: %+v", c)
+	}
+	planned := func() string {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		var out []string
+		for k, j := range js {
+			if j.CutoverPlan != nil {
+				out = append(out, k)
+			}
+			j.CutoverPlan = nil
+		}
+		sort.Strings(out)
+		return strings.Join(out, " ")
+	}
+	code, b := apiPost(t, m, srv.URL+"/api/waves/w-mix/plan-cutover", `{"only_ready":true}`)
+	if got, plans := asked(b), planned(); code != 200 || got != "paused synced" || plans != got {
+		t.Fatalf("only those in sync: %d asked %q planned %q", code, got, plans)
+	}
+	code, b = apiPost(t, m, srv.URL+"/api/waves/w-mix/plan-cutover", `{}`)
+	if got, plans := asked(b), planned(); code != 200 || got != "again copying failed new paused synced" || plans != got {
+		t.Fatalf("the whole wave: %d asked %q planned %q", code, got, plans)
+	}
+	// One whose cutover has started takes no plan: it would only be dropped.
+	if err := m.Action(js["then"].ID, "cutover-at", start.Format(time.RFC3339)); err == nil {
+		t.Fatal("a cutover was planned for a machine whose cutover goes on")
+	}
+	code, b = apiPost(t, m, srv.URL+"/api/waves/w-mix/start-copies", `{}`)
+	if got := asked(b); code != 200 || got != "failed new paused" {
+		t.Fatalf("start the copies: %d asked %q\n%s", code, got, b)
+	}
+}
+
+// A planned wave says so: how many of its machines have a time and the first
+// of them, in the wave, in the summary's windows and in the rows, also of
+// those planned with their application group; and one call takes it all back.
+func TestWaveSaysItIsPlannedAndTakesItBack(t *testing.T) {
+	m, srv := testManager(t)
+	start := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	m.mu.Lock()
+	m.Dests["hci-a"] = &Destination{Name: "hci-a", Driver: "auto-test"}
+	for _, k := range []string{"a", "b", "c", "d"} {
+		mapNode(m, k, "plan-"+k, &Origin{Site: "local"})
+	}
+	m.mu.Unlock()
+	body, _ := json.Marshal(map[string]interface{}{"name": "w-plan", "window_start": start, "window_end": start.Add(2 * time.Hour)})
+	if code, b := apiPost(t, m, srv.URL+"/api/waves", string(body)); code != 200 {
+		t.Fatalf("create: %d %s", code, b)
+	}
+	js := map[string]*Job{}
+	for _, k := range []string{"a", "b", "c", "d"} {
+		j, err := m.CreateJob(&Job{SourceNode: k, Destination: "hci-a", Wave: "w-plan"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		js[k] = j
+	}
+	m.mu.Lock()
+	js["a"].State, js["b"].State, js["c"].State, js["d"].State = "synced", "synced", "synced", "done"
+	m.AppGroups = map[string]*AppGroup{"shop": {Name: "shop"}}
+	js["c"].AppGroup = "shop"
+	m.mu.Unlock()
+	look := func() (waveCounts, map[string]interface{}, int) {
+		t.Helper()
+		_, b := apiDo(t, m, "GET", srv.URL+"/api/summary", "")
+		var s struct{ Waves []map[string]interface{} }
+		if err := json.Unmarshal(b, &s); err != nil || len(s.Waves) != 1 {
+			t.Fatalf("summary: %v %s", err, b)
+		}
+		_, b = apiDo(t, m, "GET", srv.URL+"/api/machines?wave=w-plan", "")
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		_, c := m.waveState("w-plan")
+		return c, s.Waves[0], strings.Count(string(b), `"cutover_plan":"`+start.Format(time.RFC3339)+`"`)
+	}
+	if c, w, rows := look(); c.Planned != 0 || c.PlannedAt != nil || w["planned"] != 0.0 || w["to_plan"] != 3.0 || rows != 0 {
+		t.Fatalf("before: %+v %v, %d rows", c, w, rows)
+	}
+	if code, b := apiPost(t, m, srv.URL+"/api/waves/w-plan/plan-cutover", `{}`); code != 200 || !strings.Contains(string(b), `"refused":[]`) {
+		t.Fatalf("plan: %d %s", code, b)
+	}
+	if c, w, rows := look(); c.Planned != 3 || c.PlannedAt == nil || !c.PlannedAt.Equal(start) || w["planned"] != 3.0 || w["planned_at"] != start.Format(time.RFC3339) || rows != 3 {
+		t.Fatalf("planned: %+v %v, %d rows", c, w, rows)
+	}
+	if code, b := apiPost(t, m, srv.URL+"/api/waves/w-plan/plan-cutover", `{"cancel":true}`); code != 200 || !strings.Contains(string(b), `"refused":[]`) || strings.Count(string(b), js["d"].ID) != 0 {
+		t.Fatalf("take back: %d %s", code, b)
+	}
+	if c, _, rows := look(); c.Planned != 0 || rows != 0 || js["a"].CutoverPlan != nil || m.AppGroups["shop"].Plan != nil {
+		t.Fatalf("taken back: %+v, %d rows", c, rows)
+	}
+	// A group with a machine outside the wave is not touched by the wave.
+	m.mu.Lock()
+	m.AppGroups["shop"].Plan, js["b"].AppGroup, js["b"].Wave = &start, "shop", ""
+	m.mu.Unlock()
+	if _, b := apiPost(t, m, srv.URL+"/api/waves/w-plan/plan-cutover", `{"cancel":true}`); !strings.Contains(string(b), "on the group's page") || m.AppGroups["shop"].Plan == nil {
+		t.Fatalf("a group that reaches out of the wave: %s", b)
 	}
 }

@@ -28,8 +28,10 @@ type agentFlags struct {
 	final, freeze, rehash, noComp bool
 	noSnapshot, list              bool
 	noShadowSet                   bool
+	acceptMixed                   bool
 	tryOpen                       bool
 	plainDisks                    bool
+	normalPrio                    bool // this pass runs beside the machine's own programs, not below them (managedPass)
 	limitMbps, blockKB, workers   int
 	retries, freezeMax            int
 	manager, enroll, name         string
@@ -113,20 +115,21 @@ func agentMain(args []string) {
 	fs.StringVar(&a.target, "target", "", "receiver or relay address host:port (direct mode, no manager)")
 	fs.StringVar(&a.job, "job", "default", "job name, must match the receiver")
 	fs.StringVar(&a.token, "token", envOr("HCIMIG_TOKEN", ""), "job token (or env HCIMIG_TOKEN)")
-	fs.Var(&a.disks, "disk", "disk to send, repeatable (default: every fixed disk)")
-	fs.Var(&a.exclude, "exclude", "disk to leave out, repeatable")
+	fs.Var(&a.disks, "disk", "disk to send, repeatable (default: every fixed disk). The installed service keeps this flag")
+	fs.Var(&a.exclude, "exclude", "disk to leave out, repeatable. The installed service keeps this flag")
 	fs.Var(&a.images, "image", "send a raw image file instead of local disks, repeatable")
 	fs.BoolVar(&a.final, "final", false, "final (cutover) pass: the receiver adapts the guest afterwards")
 	fs.BoolVar(&a.freeze, "freeze", false, "Linux: flush and freeze filesystems during the pass (use with --final)")
-	fs.IntVar(&a.freezeMax, "freeze-max", 60, "minutes after which frozen filesystems are thawed no matter what")
-	fs.BoolVar(&a.noSnapshot, "no-snapshot", false, "Windows: read live disks without a VSS shadow copy")
-	fs.BoolVar(&a.noShadowSet, "no-shadow-set", false, "Windows: a shadow copy per volume, one after the other, instead of one set of all volumes with the applications' writers")
+	fs.IntVar(&a.freezeMax, "freeze-max", freezeMinutes, "minutes after which frozen filesystems are thawed no matter what")
+	fs.BoolVar(&a.acceptMixed, "accept-mixed", false, "Linux, with --final: go on although the copy does not show the running machine as it was at one moment (its writes could not be recorded, or were too many to follow); without it such a copy ends before the guest is adapted")
+	fs.BoolVar(&a.noSnapshot, "no-snapshot", false, "Windows: make no VSS shadow copies, read every volume while Windows runs. What is written while a copy reads may not fit together on the new VM, so the manager holds the cutover until a person accepts that. The installed service keeps this flag")
+	fs.BoolVar(&a.noShadowSet, "no-shadow-set", false, "Windows: a shadow copy per volume, one after the other, instead of one set of all volumes with the applications' writers. The installed service keeps this flag")
 	fs.BoolVar(&a.rehash, "rehash", false, "make the receiver re-read its disks (verify / repair)")
 	fs.BoolVar(&a.noComp, "no-compress", false, "do not compress (faster on a fast LAN)")
 	fs.IntVar(&a.limitMbps, "limit-mbps", 0, "network rate limit in megabits per second (0 = unlimited)")
-	fs.IntVar(&a.blockKB, "block-kb", 1024, "block size in KiB (power of two, 64..8192)")
-	fs.IntVar(&a.workers, "workers", 0, "parallel read/hash workers (default: CPUs, max 8)")
-	fs.IntVar(&a.retries, "retries", 20, "reconnect attempts when the connection breaks")
+	fs.IntVar(&a.blockKB, "block-kb", blockKBDefault, "block size in KiB (power of two, 64..8192)")
+	fs.IntVar(&a.workers, "workers", 0, "workers that read, hash and compress; no more reads at once than that (0: by the CPUs, 4 to 8, and more where the disk takes more reads at once)")
+	fs.IntVar(&a.retries, "retries", retriesDefault, "reconnect attempts when the connection breaks")
 	fs.BoolVar(&a.list, "list", false, "print the inventory of this machine as JSON and exit")
 	fs.BoolVar(&a.plainDisks, "plain-disks", false, "without a manager (--try-open, or a copy straight to a receiver): read this machine with its software RAID turned into plain disks, as a migration through the manager does by default; \"plain\" in --list shows the disks that gives. With a manager the migration's own choice decides")
 	fs.BoolVar(&a.tryOpen, "try-open", false, "open this machine's disks as a copy would (Windows: make the shadow copies and run the checks before a copy), print what was found, release everything and exit; nothing is sent and no manager is needed")
@@ -162,6 +165,7 @@ func agentMain(args []string) {
 	proxy := proxyFlag(fs)
 	a.log.flags(fs, true)
 	fs.Parse(args)
+	left := source.ThawLeft() // before the first line is written: that would wait too
 	trace.Secret(a.token, a.enroll, proto.NormJoinCode(a.enroll))
 	setProxy(*proxy)
 	spool := ""
@@ -169,8 +173,12 @@ func agentMain(args []string) {
 		spool = a.spoolDir()
 	}
 	moved := moveOldSpool(a.oldSpoolDir(), spool)
+	a.log.passing = a.wantService()
 	startTrace("source", nodeName(a.name), &a.log, spool)
 	moved()
+	if len(left) > 0 {
+		tl().Event(trace.Warn, "source.thaw", "the writes on "+strings.Join(left, ", ")+" were still paused, and go on now: the hcimig agent before this one was killed during a final copy, together with the process that lets them go on", trace.F{"mounts": left})
+	}
 	if a.hyperv && a.via != "" {
 		markReaderSpool(spool, a.via) // the host's removal takes this spool with it
 	}
@@ -192,7 +200,13 @@ func agentMain(args []string) {
 	// unproven record that makes the manager compare everything before
 	// the cutover (lab, CentOS 5.4: an unneeded whole compare).
 	so := source.Options{Disks: a.disks, Exclude: a.exclude, Images: a.images, Freeze: a.freeze,
-		FreezeMaxMinutes: a.freezeMax, NoSnapshot: a.noSnapshot, NoShadowSet: a.noShadowSet, Build: Version, Logf: logf, TrackWrites: a.manager != "" && os.Getenv("HCIMIG_BOOT_IMAGE") != "1"}
+		FreezeMaxMinutes: a.freezeMax, NoSnapshot: a.noSnapshot, NoShadowSet: a.noShadowSet, Build: Version, Logf: logf, TrackWrites: (a.manager != "" || a.final) && os.Getenv("HCIMIG_BOOT_IMAGE") != "1"}
+	if a.manager == "" {
+		// One final copy by hand: what is written while it reads is recorded
+		// for its end (transfer/settle.go), beside the record a service on
+		// this machine may be keeping.
+		so.TrackName = "hcimig-final"
+	}
 	// With a manager the migration's choice decides, per copy; the
 	// inventory it is sent is the machine as it is, with the plan beside.
 	so.Plain = a.plainDisks && a.manager == ""
@@ -273,12 +287,13 @@ func agentMain(args []string) {
 		fmt.Println(string(b))
 		return
 	}
-	// On a running production machine (its own disks, or a Hyper-V host),
-	// below that machine's own programs (prio.go); a pass given --final by
+	// Below the machine's own programs (prio.go); a pass given --final by
 	// hand runs at normal priority, as a managed final pass does.
-	onProduction := os.Getenv("HCIMIG_BOOT_IMAGE") != "1" && (a.hyperv || (a.vsphere == "" && a.nutanix == "" && a.scp == "" && len(a.images) == 0))
-	if onProduction && !a.final {
+	if a.onProduction() && !a.final {
 		prioLowAtStart()
+	}
+	if os.Getenv("HCIMIG_BOOT_IMAGE") != "1" || a.vsphere != "" || a.nutanix != "" || a.scp != "" {
+		endFirst() // when memory runs out: this program, not the machine's own (memory_linux.go)
 	}
 	if a.manager != "" {
 		managedAgent(&a, src)
@@ -288,7 +303,9 @@ func agentMain(args []string) {
 	if a.target == "" || a.token == "" {
 		fatal("agent needs --target and --token (direct mode) or --manager and --enroll (managed mode)")
 	}
+	src.lateMoment = true
 	res, err := runPass(tl().With(a.job, 0), src, a.target, a.job, a.token, a.freeze, nil, a.sendOptions(nil), a.retries, nil)
+	source.StopTracking()
 	if err != nil {
 		tl().SyncFiles(5 * time.Second)
 		fatal("%v", err)
@@ -333,9 +350,18 @@ func tryOpen(a *agentFlags, so source.Options) {
 	say("everything opened for this was released")
 }
 
+// onProduction: this program runs on the running machine whose disks it reads
+// (its own, or a Hyper-V host's): not on one that the boot image started, and
+// not beside a platform that it reads from outside.
+func (a *agentFlags) onProduction() bool {
+	return os.Getenv("HCIMIG_BOOT_IMAGE") != "1" && (a.hyperv || (a.vsphere == "" && a.nutanix == "" && a.scp == "" && len(a.images) == 0))
+}
+
 func (a *agentFlags) sendOptions(progress func(transfer.Progress)) transfer.SendOptions {
 	o := transfer.SendOptions{BlockSize: a.blockKB << 10, Workers: a.workers, Compress: !a.noComp,
-		LimitBytesPerSec: int64(a.limitMbps) * 1000 * 1000 / 8, Rehash: a.rehash, Final: a.final, Logf: logf, Trace: tl(),
+		// Not when the applications wait for the copy, their writes paused.
+		Yield:            a.onProduction() && !a.final && !a.normalPrio && !a.freeze,
+		LimitBytesPerSec: int64(a.limitMbps) * 1000 * 1000 / 8, Rehash: a.rehash, Final: a.final, RefuseMixed: a.final && !a.acceptMixed, Logf: logf, Trace: tl(),
 		FinalizeOptions: map[string]string{}}
 	for _, kv := range a.fixOpts {
 		for i := 0; i < len(kv); i++ {
@@ -426,7 +452,11 @@ func diskSetFirst(lt *trace.Logger, src *passSource, disks []string, o transfer.
 	if !src.checkFirst || len(o.Expect) == 0 || src.plain || src.inventory == nil {
 		return nil
 	}
-	mc, err := src.inventory()
+	see := src.inventory
+	if src.lightLook != nil {
+		see = src.lightLook // the disks are the VM's own description
+	}
+	mc, err := see()
 	if err != nil || mc == nil || len(mc.Disks) == 0 {
 		return nil
 	}
@@ -460,8 +490,66 @@ func nameIn(l []string, s string) bool {
 	return false
 }
 
+// sourceOff: the source VM is off right now, says its platform.
+func sourceOff(src *passSource) bool {
+	if src.isOff == nil {
+		return false
+	}
+	off, err := src.isOff()
+	return err == nil && off
+}
+
+// closedFree is what is free on the disks (transfer.SendOptions.Free) of a source
+// whose own system does not run: it was started from the boot image, or it is off, by
+// its platform's word from before its disks were opened (wasOff) and by another one
+// now. nil: not known.
+func closedFree(src *passSource, m *inventory.Machine, wasOff bool, sd []transfer.SourceDisk, blockSize int, logf func(string, ...interface{})) [][]transfer.Extent {
+	if !m.BootImage && (!wasOff || !sourceOff(src)) {
+		return nil
+	}
+	return source.ClosedFree(sd, blockSize, logf)
+}
+
+// openingLong: an opening of the source that takes longer says in the machine's
+// line what it waits for; again every openingAgain, with how long it has.
+var openingLong, openingAgain = 30 * time.Second, 30 * time.Second
+
+// tellOpening does that until done is called, which takes back what was said: the
+// copy itself reports only when the new VM has answered.
+func tellOpening(src *passSource, tell func(transfer.Progress)) (done func()) {
+	src.opening.Store("")
+	if tell == nil {
+		return func() {}
+	}
+	over, ended, began, said := make(chan struct{}), make(chan struct{}), time.Now(), false
+	go func() {
+		defer close(ended)
+		for wait := openingLong; ; wait = openingAgain {
+			t := time.NewTimer(wait)
+			select {
+			case <-over:
+				t.Stop()
+				return
+			case <-t.C:
+			}
+			if what := src.opening.Load().(string); what != "" {
+				said = true
+				tell(transfer.Progress{Phase: "opening", Opening: fmt.Sprintf("waiting for %s (%s so far)", what, time.Since(began).Round(time.Second))})
+			}
+		}
+	}()
+	return func() {
+		close(over)
+		<-ended
+		if said {
+			tell(transfer.Progress{Phase: "opening"})
+		}
+	}
+}
+
 func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, quiesce bool, disks []string, o transfer.SendOptions, retries int, cs *trace.Span, ctl *passCtl) (*transfer.SendResult, error) {
 	o.Trace = lt
+	tell := o.Progress
 	if lt != nil {
 		// The engine's lines belong to this job and pass (not to the
 		// process): they carry its id and pass number in the trail.
@@ -474,7 +562,10 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 			pl.line(p)
 		}
 	}
-	src.final = o.Final
+	defer stayAwake.hold(lt, o.Final)()
+	src.final, src.audit, src.noRecord = o.Final, o.Audit, o.NoRecord
+	_, known := passMemos.Load(job)
+	src.short = (known && job != "" || o.Last != nil) && !o.NoRecord && !o.Rehash && !o.Audit
 	src.copied.Store(false)
 	src.stoppedPart.Store(nil)
 	if err := diskSetFirst(lt, src, disks, o); err != nil {
@@ -484,20 +575,74 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 		return nil, err
 	}
 	// A source whose writes the opening pauses is paused only with a
-	// working connection to the new VM (connectfirst.go).
+	// working connection to the new VM (connectfirst.go); services are
+	// stopped and the network is shut only with one.
 	var first *dataLink
-	if src.pauses != nil && src.pauses(quiesce) {
+	if pauses := src.pauses != nil && src.pauses(quiesce); pauses || src.stopServices != nil || src.shutNet != nil {
+		what := beforeNetwork
+		switch {
+		case pauses:
+			what = beforePause
+		case src.stopServices != nil:
+			what = beforeServices
+		}
 		if cs == nil {
 			cs = lt.Step("connect", trace.F{"target": target, "mode": "direct"})
 		}
-		l, err := connectBeforePause(lt, target, job, token, retries, cs, ctl)
+		l, err := connectBeforePause(lt, target, job, token, retries, cs, ctl, what)
 		if err != nil {
 			return nil, err
 		}
 		first = l
 		defer first.closeUnused(ctl)
 	}
+	src.stopped = ctl.stopped
+	if src.shutNet != nil {
+		if src.netReady(); ctl.stopped() {
+			if cs != nil && !cs.Ended() {
+				cs.Skip("the pass was stopped by the operator before this machine's network was shut")
+			}
+			return nil, errStopped
+		}
+	}
+	if src.stopServices != nil && !src.stopLate {
+		err := src.stopServices()
+		if ctl.stopped() {
+			if cs != nil && !cs.Ended() {
+				cs.Skip("the pass was stopped by the operator while the services were being stopped; those stopped are started again")
+			}
+			return nil, errStopped
+		}
+		if err != nil {
+			if cs != nil && !cs.Ended() {
+				cs.Skip("a service chosen to be stopped before the final copy could not be stopped")
+			}
+			return nil, err
+		}
+	}
+	if src.shutNet != nil {
+		src.shutNet()
+		if ctl.stopped() {
+			if cs != nil && !cs.Ended() {
+				cs.Skip("the pass was stopped by the operator while this machine's network was being shut; it is opened again")
+			}
+			return nil, errStopped
+		}
+	}
+	if src.shutNet != nil && retries > servicesRetries {
+		retries = servicesRetries // (with services stopped: sendAttempts)
+	}
+	wasOff := sourceOff(src)
+	opened := tellOpening(src, tell)
 	m, sd, closeFn, err := src.open(lt, quiesce, disks)
+	opened()
+	if ctl.stopped() && err != nil {
+		src.left.Store(leftOnSource(err)) // the stopped copy's report names it
+		if cs != nil && !cs.Ended() {
+			cs.Skip("the pass was stopped by the operator while the source was being opened")
+		}
+		return nil, errStopped
+	}
 	if err != nil {
 		if cs != nil && !cs.Ended() {
 			cs.Skip("the source could not be opened")
@@ -505,6 +650,7 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 		return nil, err
 	}
 	src.sawDisks(m)
+	o.Free = closedFree(src, m, wasOff, sd, o.BlockSize, lt.Logf)
 	// The source's storage is looked at for as long as the copy holds a
 	// snapshot on it (space.go).
 	watch := startSpaceWatch(lt, src, o.Final)
@@ -531,11 +677,15 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 			if closeErr = closeFn(); closeErr != nil {
 				logf("CLEANUP PROBLEM: %v", closeErr)
 			}
+			src.left.Store(src.leftWord(closeErr))
 			releasing(false)
 			pz.gone()
 		})
 	}
-	if o.Final && quiesce && src.held != nil && src.held() == nil {
+	switch {
+	case o.Final && src.settle != nil && src.latePause:
+		pz = &pauseWatch{release: closeOnce, released: true} // it begins later (settling.go)
+	case o.Final && quiesce && src.held != nil && src.held() == nil:
 		pz = newPauseWatch(closeOnce)
 	}
 	parked := false // the pause outlives this copy (hold.go)
@@ -586,6 +736,13 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 			logf("every disk is stored on the new VM: this machine's writes stay paused, as chosen, until it is taken off the network")
 		}
 	}
+	if o.Final && src.settle != nil {
+		st := &passSettler{Settler: src.settle, lt: lt, src: src, pz: pz, keep: hold, ctl: ctl, services: src.stopServices != nil}
+		if src.stopLeft {
+			st.stop = src.stopServices
+		}
+		o.Settle = st
+	}
 	// Counted as a running copy until it has let go of the connection: a
 	// stop of this program waits for that before the source is released.
 	passEnd := passBegin()
@@ -611,9 +768,10 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 		// Some sources can only tell after reading whether what they read
 		// was consistent (a Hyper-V VM that was off and got started).
 		closeOnce()
-		if passInvalid(closeErr) {
+		if passInvalid(closeErr, o.Final) {
 			return nil, closeErr
 		}
+		lostRecords(lt, job, res, src.recordKept)
 	}
 	return res, err
 }
@@ -637,7 +795,11 @@ func sendWithRetryCtl(lt *trace.Logger, target, job, token string, m *inventory.
 	o.Before = unfinished.take(job)
 	res, err := sendAttempts(lt, target, job, token, m, disks, o, retries, cs, ctl, pz, first)
 	if err != nil {
-		unfinished.keep(job, transfer.Unfinish(o.Seen, disks, time.Now()))
+		if u := transfer.Unfinish(o.Seen, disks, time.Now()); u != nil {
+			unfinished.keep(job, u)
+		} else {
+			unfinished.putBack(job, o.Before.Untouched())
+		}
 	}
 	return res, err
 }
@@ -650,7 +812,7 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 		// A pass not ordered by a manager: its own final pass id.
 		o.FinalID = proto.NewToken()[:12]
 	}
-	reached := o.ResumeFinal              // a resumed pass (the manager's retry) reached it before
+	reached := o.ResumeFinal              // the new VM answered this final pass before (a resumed one: the manager's retry)
 	o.Stopped = ctl.stopped               // a step a person's stop ended is recorded as stopped, not as failed
 	o.Paused = ctl.pausedStop             // ... and one the manager paused, as paused
 	o.PersonPaused = ctl.personPausedStop // ... and a person's pause, as paused by the operator
@@ -682,6 +844,9 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 	// must not be reported as one that compared nothing (lab, 2026-12-03:
 	// "pass done in 194s: 0 B compared").
 	var sentBefore []transfer.DiskStats
+	// Nor does that answer of an older boot image say what moment the copy
+	// shows, or that it shows none and only a person's word had it used.
+	var moment *transfer.Moment
 	// What the attempts that lost their connection sent, per disk: the
 	// pass's figures are those of all its attempts, not of the last one.
 	earlier := map[int]transfer.DiskStats{}
@@ -690,7 +855,7 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 	passStart := time.Now()
 	badOff, badTimes := int64(-1), 0 // the place the source last failed to deliver, and how often in a row
 	broughtNew := false              // the last attempt brought something new across (a paused source's window starts again)
-	var lastHeard time.Time          // when the new VM was last heard on the connection of the last attempt
+	var lastHeard time.Time          // when the new VM was last heard on the connection of the last attempt (its start: not at all)
 	// Set when the source was released (SendOptions.Stored): an attempt
 	// after that only fetches the answer, it cannot read the source.
 	var stored *int32
@@ -710,6 +875,16 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 		lt.Event(trace.Warn, "connect", "this program was told to stop while the copy ran: the data connection is closed before the source is released, and nothing is retried", trace.F{"target": target})
 		return nil, errInterrupted
 	}
+	// From when services are stopped for this copy on, it does not try for as
+	// long as another one.
+	fewer := func() bool {
+		if !o.Final || retries <= servicesRetries || !servicesStillStopped(job) {
+			return false
+		}
+		retries = servicesRetries
+		return true
+	}
+	fewer()
 	for attempt := 0; attempt <= retries; attempt++ {
 		if ctl.stopped() {
 			return stopped()
@@ -728,7 +903,7 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 			return interrupted()
 		}
 		pausedNow := pz.paused()
-		windowLeft := time.Duration(0) // > 0: what is left of a paused source's window
+		var windowEnds time.Time // of a paused source's window
 		if noWait {
 			noWait = false
 		} else if attempt > 0 && pausedNow {
@@ -736,7 +911,7 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 			// attempts. One short window, then they are let go on.
 			left := pz.lost(lt, target, lastErr, broughtNew, time.Now(), lastHeard)
 			broughtNew = false
-			windowLeft = left
+			windowEnds = time.Now().Add(left)
 			if left <= 0 {
 				isStored := stored != nil && atomic.LoadInt32(stored) == 1
 				if lerr := pz.letGo(lt, lastErr, isStored); lerr != nil {
@@ -778,9 +953,11 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 		}
 		start := time.Now()
 		if reached && o.Final {
-			// An earlier attempt of THIS final pass reached the receiver: the
+			// The receiver answered an earlier attempt of THIS final pass: the
 			// guest may already have been adapted before the link broke. The
 			// receiver answers with that result only for this pass's FinalID.
+			// (Not answered yet, it may still hold the result of an earlier
+			// try of the cutover, which this pass was told not to take.)
 			o.ResumeFinal = true
 		}
 		var c net.Conn
@@ -796,9 +973,7 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 				// A dial that hangs must not use up the window by itself.
 				dialFor = pausedReconnect / 2
 			}
-			if windowLeft > 0 && windowLeft < dialFor {
-				dialFor = windowLeft // nor outlast it
-			}
+			dialFor = withinWindow(dialFor, windowEnds) // nor outlast it
 			var fp string
 			var err error
 			c, fp, err = dataDial(target, dialFor)
@@ -824,8 +999,6 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 				return nil, cs.End(fmt.Errorf("handshake with %s: %v", target, err)) // wrong token or job: retrying will not help
 			}
 		}
-		reached = true
-		pz.reached()
 		pz.use(pc) // watched tightly while the writes are paused
 		ctl.setProto(pc)
 		if !cs.Ended() {
@@ -843,21 +1016,45 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 		// since is read (transfer.PassMemo). This process remembers it; after
 		// a restart the manager's copy (already in o.Last) is used. A memo
 		// that no longer fits is harmless: the destination's seal decides.
-		if v, ok := passMemos.Load(job); ok && job != "" && !o.NoRecord {
+		v, known := passMemos.Load(job)
+		if known && job != "" && !o.NoRecord {
 			o.Last = v.(*transfer.PassMemo)
 		}
 		if atomic.LoadInt32(&memoDistrust) == 1 {
 			o.Last = nil
 		}
-		if stored != nil && atomic.LoadInt32(stored) == 1 {
+		if !known && undone(o.Last, source.RecordSession()) {
+			o.Last = nil
+			lt.Event(trace.Warn, "source.changed-areas", "this machine was set back to a snapshot with its memory after the last good copy: the record of writes in that memory does not know what was undone, so every disk is compared in full", nil)
+		}
+		if v, ok := passRecords.Load(job); ok && job != "" {
+			o.Records = v.(map[string]string)
+		}
+		isStored := stored != nil && atomic.LoadInt32(stored) == 1
+		if isStored {
 			o.SourceReleased = true
 		}
 		o.Progress = progressWithEarlier(progress, earlier)
+		if o.HelloWithin = 0; pz.paused() && !isStored {
+			o.HelloWithin = withinWindow(pausedReconnect, windowEnds)
+		}
 		res, err := transfer.Send(pc, m, disks, o)
-		lastHeard = pc.Heard()
+		reached = reached || res != nil
+		if lastHeard = pc.Heard(); res != nil || isStored {
+			pz.reached()
+		} else {
+			// Only the handshake was answered. A relay does that also when
+			// no new VM is there any more: the window goes on. (With every
+			// disk stored it is enough: a new VM that adapts the system
+			// answers when it is through, and the pause is to be kept.)
+			lastHeard = start
+		}
 		if err != nil {
 			if res != nil && len(res.Disks) > 0 {
 				sentBefore = transfer.WithEarlier(res.Disks, earlier)
+			}
+			if res != nil && res.Moment != nil {
+				moment = res.Moment
 			}
 			transfer.AddEarlier(earlier, res)
 		}
@@ -871,6 +1068,15 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 			} else {
 				passMemos.Delete(job)
 			}
+			if res != nil && len(res.Records) > 0 {
+				passRecords.Store(job, res.Records)
+			}
+		}
+		if no := (notStopped{}); errors.As(err, &no) && !ctl.stopped() {
+			// Not a lost connection: the copy is not made without them.
+			c.Close()
+			ctl.setConn(nil)
+			return res, no.error
 		}
 		if transfer.IsSourceGone(err) && !ctl.stopped() {
 			// The opened source is gone (its snapshot or checkpoint was
@@ -886,6 +1092,17 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 			}
 			return res, err
 		}
+		if transfer.IsRecordLost(err) && !ctl.stopped() {
+			// The record that this pass's cut belongs to has failed: every
+			// further attempt on the opened source hears the same. The next
+			// final copy starts a record anew.
+			c.Close()
+			ctl.setConn(nil)
+			if !cs.Ended() {
+				cs.End(err)
+			}
+			return res, err
+		}
 		if low := asSpaceLow(err); low != nil {
 			// Not a lost connection: the reader gives its snapshot up
 			// (space.go). Nothing is tried again on it.
@@ -896,8 +1113,12 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 			}
 			return res, err
 		}
-		if transfer.IsReleased(err) {
+		var told *transfer.ReceiverError
+		if transfer.IsReleased(err) || stored != nil && atomic.LoadInt32(stored) == 1 && errors.As(err, &told) {
 			// Not a lost connection either: this pass cannot read again.
+			// Nor when the new VM said why it cannot finish the copy that it
+			// holds: the next attempt would only hear that there is no
+			// result, and the job would name that and not the reason.
 			c.Close()
 			ctl.setConn(nil)
 			if !cs.Ended() {
@@ -955,7 +1176,7 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 			c.Close()
 			ctl.setConn(nil)
 			if transfer.IsDiskPlanRefused(err) {
-				err = fmt.Errorf("%v. The disks of this source no longer fit the new VM made for it (a disk was added, such as a mounted virtual disk file or a newly attached disk, or one grew): detach it, or delete the job and add the machine again so that the new VM gets the same disks", err)
+				err = fmt.Errorf("%v. The source's disks no longer fit its new VM: a disk was added (also a mounted virtual disk file) or grew. Take that disk away again, or remove this machine in the console and add it again, so that its new VM gets the same disks", err)
 			}
 			if !cs.Ended() {
 				cs.End(err)
@@ -994,6 +1215,9 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 			if allocCaught && res != nil {
 				res.AllocWrong = true
 			}
+			if res != nil && res.Moment == nil {
+				res.Moment = moment // a boot image that does not say it with its answer
+			}
 			if res != nil && len(res.Disks) == 0 && len(sentBefore) > 0 {
 				res.Disks = sentBefore
 				res.Duration = time.Since(passStart).Seconds()
@@ -1022,6 +1246,9 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 			attempt = 0
 			broughtNew = true
 		}
+		if fewer() {
+			attempt = 0
+		}
 	}
 	if pz.paused() {
 		// The attempts ran out (a window longer than they last): the
@@ -1040,7 +1267,11 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 		cs.Set("attempts", retries+1)
 		cs.End(err)
 	}
-	return nil, err
+	var sre *transfer.SourceReadError
+	if errors.As(lastErr, &sre) {
+		return nil, err
+	}
+	return nil, linkLostError{err}
 }
 
 // progressWithEarlier: the live figures of an attempt after a reconnect go
@@ -1076,6 +1307,28 @@ var retryStep = 5 * time.Second
 
 // passMemos: job id -> *transfer.PassMemo of its last pass that ended well.
 var passMemos sync.Map
+
+// passRecords: job id -> transfer.SendResult.Records of the same pass; not
+// dropped with the memo. (A manager of the release before does not keep them.)
+var passRecords sync.Map
+
+// undone: last, the manager's memo of the last good copy, is by the record of
+// writes that this very process keeps (session), and the process knows of no
+// such copy. The machine was set back since to a snapshot with its memory. That
+// record goes on counting its cuts from there: the number that the memo names
+// comes again, for a later moment, and the answer would leave out all that was
+// undone.
+func undone(last *transfer.PassMemo, session string) bool {
+	if last == nil || session == "" {
+		return false
+	}
+	for _, c := range last.Changes {
+		if strings.Contains(c, "|sess="+session+"|") {
+			return true
+		}
+	}
+	return false
+}
 
 func printResult(res *transfer.SendResult, final bool) {
 	var sent, wire, size int64

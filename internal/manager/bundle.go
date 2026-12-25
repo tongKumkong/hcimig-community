@@ -57,9 +57,9 @@ long it took, whether it worked, and the first error of each failed step.
                      by side with the same file from other sites
   README.txt         this file
 
-Source platforms marked "untested" in versions.txt (Hyper-V and Nutanix AHV
-agentless) were built from the vendor's documentation and have not yet been
-run against a real system: this bundle is exactly what is needed to fix them.
+A source platform marked "untested" in versions.txt was built from the
+vendor's documentation and has not been run against a real system yet: this
+bundle is exactly what is needed to fix it.
 
 What it contains: host names, IP and MAC addresses, disk layouts and sizes,
 operating system names, user names of platform logins, VM names and ids.
@@ -409,7 +409,7 @@ func (t *stepTable) write(w io.Writer, snap *bundleSnap, id string) {
 	if len(failed) > 0 {
 		fmt.Fprintf(w, "\nFAILED STEPS (%d):\n", len(failed))
 		for _, r := range failed {
-			fmt.Fprintf(w, "  pass %d  %s%s on %s: %s\n", r.pass, r.step, map[bool]string{true: " disk " + r.disk, false: ""}[r.disk != ""], r.where, oneLine(r.firstError))
+			fmt.Fprintf(w, "  copy %d  %s%s on %s: %s\n", r.pass, r.step, map[bool]string{true: " disk " + r.disk, false: ""}[r.disk != ""], r.where, oneLine(r.firstError))
 		}
 	}
 	fmt.Fprintln(w)

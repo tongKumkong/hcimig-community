@@ -155,7 +155,7 @@ func TestAppGroupAfterGoingBack(t *testing.T) {
 			t.Fatalf("group: %s", st)
 		}
 		m.backReimaged(db)
-		if strings.Contains(db.Detail, "is powered off") || !strings.Contains(db.Detail, "restarted from the hcimig image") || db.Back.Reimaged == nil {
+		if strings.Contains(db.Detail, "is powered off") || !strings.Contains(db.Detail, "started from the boot image again") || db.Back.Reimaged == nil {
 			t.Fatalf("after the reimage: %q", db.Detail)
 		}
 	})
@@ -205,14 +205,28 @@ func TestReportDoesNotAskForToolsWhileTheyInstall(t *testing.T) {
 		t.Fatal("the install said it tries: still at work")
 	}
 	j.ToolsReport.Event = "gave-up"
-	if !has("do.tools") {
+	if !has("do.tools") || has("do.tools.look") {
 		t.Fatal("the install gave up: a person installs them")
 	}
 	j.ToolsReport = nil
 	old := time.Now().Add(-toolsWait - time.Minute)
 	j.ToolsSince = &old
+	if !has("do.tools.look") || has("do.tools") {
+		t.Fatal("nothing reported long after the start: a person looks whether they run")
+	}
+	// A platform that never says (SCP): the same. A new VM that hcimig did
+	// not start installs them when a person starts it.
+	j.Tools, j.ToolsSince = "not-known", nil
+	if !has("do.tools.look") || has("do.tools") {
+		t.Fatal("a platform that does not say whether they run: a person looks")
+	}
+	j.Tools = ""
+	if !has("do.tools.first") || has("do.tools") || has("do.tools.look") {
+		t.Fatal("a new VM that was not started: its first start installs them")
+	}
+	j.Passes[0].Tools = false
 	if !has("do.tools") {
-		t.Fatal("nothing reported long after the start: a person installs them")
+		t.Fatal("nothing was set to install them: a person installs them")
 	}
 }
 
@@ -238,17 +252,44 @@ func TestGroupReportAwayAndMoments(t *testing.T) {
 	})
 	code, b := apiGet(t, f.m, f.srv.URL+"/api/migration-report?view=1&lang=en&app_group=shop&tz=0")
 	page := string(b)
-	for _, want := range []string{"Service away", "18:28:12 – 18:32:20 (4 min 8 s)", "Tier 1: 18:30:40 – 18:32:00 (1 min 20 s)", "Tier 2: 18:28:12 – 18:32:20",
-		"Held for a person", "18:29:00 UTC&#43;00:00 – 18:30:30 (1 min 30 s): web: its final copy failed", "writes paused 3 min 8 s", "ran on 1 min 0 s after it"} {
+	for _, want := range []string{"Downtime", "18:28:12 – 18:32:20 (4 min 8 s)", "Tier 1: 18:30:40 – 18:32:00 (1 min 20 s)", "Tier 2: 18:28:12 – 18:32:20",
+		"Waited for a person", "18:29:00 UTC&#43;00:00 – 18:30:30 (1 min 30 s): web: its final copy failed", "writes paused for 3 min 8 s", "ran on for 1 min after it"} {
 		if code != 200 || !strings.Contains(page, want) {
 			t.Errorf("the group's report lacks %q", want)
 		}
 	}
 	_, b = apiGet(t, f.m, f.srv.URL+"/api/migration-report?view=1&lang=th&app_group=shop&tz=420")
 	th := string(b)
-	for _, want := range []string{"ช่วงที่บริการหยุด", "01:28:12 – 01:32:20 (4 นาที 8 วินาที)", "หยุดรอให้คนตัดสินใจ"} {
+	for _, want := range []string{"ช่วงที่ระบบหยุด", "01:28:12 – 01:32:20 (4 นาที 8 วินาที)", "รอคนตัดสินใจ:"} {
 		if !strings.Contains(th, want) {
 			t.Errorf("the Thai group report lacks %q", want)
 		}
 	}
+}
+
+// A machine whose source was told to start again after a cutover that did not
+// happen is cut over with its group at once: that source runs by now. The
+// machines it works with keep theirs until this one is off.
+func TestAGroupWaitsForASourceThatWasComingBack(t *testing.T) {
+	f := newGroupFix(t)
+	f.add("db", "shop", 1, "shutdown", "vmware", "esx-1")
+	app := f.add("app", "shop", 2, "shutdown", "vmware", "esx-2")
+	f.with(func(m *Manager) {
+		m.Nodes["s-db"].VMRef, m.Nodes["s-app"].VMRef = "vm-1", "vm-2"
+		m.srcBackAsked(app, "the cutover did not happen", "", false, nil)
+	})
+	if code, out := f.post("/api/app-groups/shop/cutover", ""); code != 200 {
+		t.Fatalf("%d %v", code, out)
+	}
+	f.until("the final copy of app is ordered", func(*Manager) bool { return app.State == "cutover" })
+	for i := 0; i < 5; i++ {
+		f.tick()
+	}
+	if n := f.finals("db"); n != 0 {
+		t.Fatal("the source of db is told to go off while the one of app works")
+	}
+	if err := f.m.report("s-app", "ss-app", &Report{Job: "app", Pass: app.PassNo, SourceOff: true}); err != nil {
+		t.Fatal(err)
+	}
+	f.until("the final copy of db is ordered", func(m *Manager) bool { return m.Jobs["db"].State == "cutover" })
 }

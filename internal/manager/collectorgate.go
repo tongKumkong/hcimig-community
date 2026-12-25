@@ -61,14 +61,18 @@ func updating(col *Collector) *CollectorUpdate {
 // it may start). A cutover (cutover) puts off an update that has not
 // touched the collector yet. m.mu held.
 func (m *Manager) collectorGate(j *Job, src *Node, cutover bool) string {
-	// A Hyper-V host service that is replacing its program (hostupdate.go).
-	if why := m.hostUpdateGate(src); why != "" {
-		if !cutover && j.collWait == nil {
+	// waits: until the reader's place is back (collectorWaitTick).
+	waits := func(why string) string {
+		if !cutover && j.CollectorWait == nil {
 			now := time.Now()
-			j.collWait = &now
+			j.CollectorWait = &now
 			m.jt(j).Event(trace.Info, "copy.wait-collector", "this copy waits: "+why, nil)
 		}
 		return why
+	}
+	// A Hyper-V host service that is replacing its program (hostupdate.go).
+	if why := m.hostUpdateGate(src); why != "" {
+		return waits(why)
 	}
 	c, col := m.readerCollector(src)
 	if col != nil && !cutover {
@@ -78,14 +82,14 @@ func (m *Manager) collectorGate(j *Job, src *Node, cutover bool) string {
 	}
 	u := updating(col)
 	if u == nil {
-		j.collWait = nil
+		j.CollectorWait = nil
 		return ""
 	}
 	if u.committed {
-		return fmt.Sprintf("the collector %s of %s is being replaced by its update (step %s): the copy starts by itself when it reports in again", col.Name, c.Name, u.Step)
+		return waits(fmt.Sprintf("the collector %s of %s is being replaced by its update: the copy starts by itself when it reports in again", col.Name, c.Name))
 	}
 	if u.putOff != "" {
-		j.collWait = nil
+		j.CollectorWait = nil
 		return "" // it will not touch the collector: copies go on the old one
 	}
 	if cutover {
@@ -93,24 +97,24 @@ func (m *Manager) collectorGate(j *Job, src *Node, cutover bool) string {
 			u.putOff = "the cutover of " + j.Name + " was asked for"
 			m.jt(j).Event(trace.Info, "collector.update", fmt.Sprintf("the update of collector %s is put off: a cutover goes first", col.Name), trace.F{"collector": col.Name})
 		}
-		j.collWait = nil
+		j.CollectorWait = nil
 		return ""
 	}
 	now := time.Now()
-	if j.collWait == nil {
-		j.collWait = &now
+	if j.CollectorWait == nil {
+		j.CollectorWait = &now
 		m.jt(j).Event(trace.Info, "copy.wait-collector", fmt.Sprintf("this copy waits: the collector %s of %s is being updated; it starts after the update, at the latest at %s on the old collector",
-			col.Name, c.Name, now.Add(collectorWaitMax).Format("15:04")), trace.F{"collector": col.Name, "until": now.Add(collectorWaitMax).UTC()})
+			col.Name, c.Name, clockAt(now.Add(collectorWaitMax))), trace.F{"collector": col.Name, "until": now.Add(collectorWaitMax).UTC()})
 	}
-	if now.Sub(*j.collWait) >= collectorWaitMax {
+	if now.Sub(*j.CollectorWait) >= collectorWaitMax {
 		if u.putOff == "" {
 			u.putOff = fmt.Sprintf("a copy of %s waited %s for it", j.Name, collectorWaitMax)
 		}
-		j.collWait = nil
+		j.CollectorWait = nil
 		return ""
 	}
-	return fmt.Sprintf("waits: the collector %s of %s is being updated (step %s); the copy starts after it, at the latest at %s on the old collector",
-		col.Name, c.Name, u.Step, j.collWait.Add(collectorWaitMax).Format("15:04"))
+	return fmt.Sprintf("waits: the collector %s of %s is being updated; the copy starts after it, at the latest at %s on the old collector",
+		col.Name, c.Name, clockAt(j.CollectorWait.Add(collectorWaitMax)))
 }
 
 // collectorKeep: why the collector must stay as it is now ("": it may be
@@ -126,12 +130,12 @@ func (m *Manager) collectorKeep(col *Collector, interrupt bool) string {
 			continue
 		}
 		switch {
-		case j.State == "cutover" || j.ThenCutover:
+		case j.State == "cutover" || m.forCutover(j): // also a machine of a group that waits for its tier
 			return "the cutover of " + j.Name + " runs"
 		case j.State == "syncing" && !interrupt:
 			return "a copy of " + j.Name + " runs through it"
 		case j.CutoverPlan != nil && j.CutoverPlan.Before(now.Add(cutoverSoonWindow)):
-			return fmt.Sprintf("the cutover of %s is planned for %s", j.Name, j.CutoverPlan.Format("15:04"))
+			return fmt.Sprintf("the cutover of %s is planned for %s", j.Name, clockAt(*j.CutoverPlan))
 		}
 	}
 	return ""
@@ -141,21 +145,30 @@ func (m *Manager) collectorKeep(col *Collector, interrupt bool) string {
 // over or their time is up. m.mu held.
 func (m *Manager) collectorWaitTick() {
 	for _, j := range m.Jobs {
-		if j.collWait == nil || j.Paused || j.busy != "" {
+		if j.CollectorWait == nil || j.Paused || j.busy != "" {
 			continue
 		}
 		switch j.State {
 		case "ready", "synced", "failed":
 		default:
-			j.collWait = nil
+			j.CollectorWait = nil
 			continue
 		}
-		src := m.Nodes[j.SourceNode]
+		src, since := m.Nodes[j.SourceNode], *j.CollectorWait
 		if m.collectorGate(j, src, false) != "" {
 			continue
 		}
+		if src != nil && src.Via != "" && !src.online() && time.Since(since) < collectorWaitMax {
+			if _, _, hn, _ := m.readerHost(src); hn == nil || !hn.online() {
+				j.CollectorWait = &since // neither has reported in since the manager's restart
+				continue
+			}
+		}
 		if err := m.startPass(j, false); err != nil {
-			m.jt(j).Event(trace.Warn, "copy.wait-collector", "the copy that waited for the collector could not start: "+err.Error(), nil)
+			j.noCutoverAfter()
+			j.Detail = "the copy that waited for the collector could not start: " + err.Error()
+			j.logStep(trace.Warn, "copy.wait-collector", trace.PhFail, j.Detail, nil)
+			m.save()
 		}
 	}
 }

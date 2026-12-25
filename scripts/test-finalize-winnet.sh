@@ -37,7 +37,7 @@ label_like() { :; }
 declare -A OPT
 opt()  { local v=${OPT[$1]:-}; echo "${v:-$2}"; }
 eval "$(sed -n '/^ci() {/,/^}/p' "$FIN")"
-for b in nics winvirtio guesttools cardaddrs winnet; do
+for b in nics winwrite winvirtio guesttools cardaddrs winnet; do
   eval "$(sed -n "/^# BEGIN $b/,/^# END $b/p" "$FIN")"
 done
 type win_network >/dev/null 2>&1 && type firstboot_windows >/dev/null 2>&1 && ok "the winnet block loads on its own" || { fail "block not found"; exit 1; }
@@ -68,6 +68,7 @@ G1='{11111111-1111-1111-1111-111111111111}'; G2='{22222222-2222-2222-2222-222222
 
 # win NAME: a Windows volume with the seeded SYSTEM hive; JOB with $2.
 win() {
+  win_volume_begin   # as fix_windows does for each
   R=$T/$1; rm -rf "$R"; mkdir -p "$R/Windows/System32/config" "$R/Windows/Temp" "$R/Windows/System32/WindowsPowerShell/v1.0"; : > "$R/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
   python3 "$T/mkhive.py" "$R/Windows/System32/config/SYSTEM" && hivexregedit --merge --prefix "$S" "$R/Windows/System32/config/SYSTEM" "$REGF" 2>"$T/seed.err" || fail "$1: hive not made: $(cat "$T/seed.err")"
   H=$R/Windows/System32/config/SYSTEM
@@ -205,13 +206,39 @@ win twoblind '{"machine":{"platform":"vmware","nics":[{"name":"Network adapter 1
 OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01 fe:fc:fe:00:00:02" run
 is "$NET_SCHEDULED" "" "two cards, no addresses per card: nothing scheduled"
 case "$NET_RESULT" in "not-restored (this VM has 2 network cards and nothing says which"*) ok "the RESULT says why" ;; *) fail "RESULT: $NET_RESULT" ;; esac
-has 'WARN: network: NOT given back, type it on the console after the first start: "LAN-A": address 10.1.0.5/24, gateway 10.1.0.1, DNS 10.1.0.53' "$T/log" "the record names the first configuration to type"
-has 'WARN: network: NOT given back, type it on the console after the first start: "LAN-B": address 10.2.0.5/16, gateway none, DNS none' "$T/log" "and the second"
-has '##hcimig step=network status=skip msg=fixed IP settings NOT given back' "$T/log" "the step ends as not done, with the reason"
+has 'WARN: network: not given back, set it on the console after the first start: "LAN-A": address 10.1.0.5/24, gateway 10.1.0.1, DNS 10.1.0.53' "$T/log" "the record names the first configuration to type"
+has 'WARN: network: not given back, set it on the console after the first start: "LAN-B": address 10.2.0.5/16, gateway none, DNS none' "$T/log" "and the second"
+has '##hcimig step=network status=skip msg=fixed IP settings not given back' "$T/log" "the step ends as not done, with the reason"
 [ ! -e "$NETC_F" ] && ok "no network script" || fail "network script placed although the cards cannot be told apart"
 # One card but two different configurations: the same answer.
 win oneblind "$NOJOB"; OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
 case "$NET_RESULT" in "not-restored (this VM has one network card and the system has 2 different"*) ok "one card, two different configurations: not guessed" ;; *) fail "RESULT: $NET_RESULT" ;; esac
+
+# 4b. Two cards of a machine read from the boot image: the image says where
+#     each card sits and what it is, Windows where the card of each
+#     configuration sat, and in the registry's order they are the other way
+#     round. The words of XP and Server 2003 are in the system's language.
+C1='PCI\VEN_8086&DEV_100F&SUBSYS_075015AD&REV_01\3&61AAA01&0&28'; C2='PCI\VEN_8086&DEV_100F&SUBSYS_075015AD&REV_01\3&61AAA01&0&30'; C3='PCI\VEN_14E4&DEV_1648&SUBSYS_0&REV_10\4&1&0&30'
+at() { v "ControlSet001\\Enum\\$1" "$(sz LocationInformation "$2")"; } # DEVICE PLACE
+NOWWHERE='{"machine":{"platform":"windows","boot_image":true,"nics":[{"name":"eth0","mac":"00:50:56:aa:00:01","addrs":["192.0.2.200/24"],"pci":"0000:0b:06.0 8086:100f"},{"name":"eth1","mac":"00:50:56:aa:00:02","pci":"0000:0b:05.0 8086:100f"}]},"options":{}}'
+two() { seed; iface "$G1" 0 "10.1.0.5" "255.255.255.0" "10.1.0.1" "10.1.0.53" "LAN-A" "$C1"; iface "$G2" 0 "10.2.0.5" "255.255.0.0" "" "" "LAN-B" "${1:-$C2}"; }
+macs() { printf '%s\n' "$NET" | grep -A2 -x "set MAC=$1" | sed -n 's/^set OLD=//p'; }
+for w in 'PCI-Bus 11, Geraet 5, Funktion 0|PCI-Bus 11, Geraet 6, Funktion 0' '@system32\drivers\pci.sys,#65536;PCI bus %1, device %2, function %3;(11,5,0)|@system32\drivers\pci.sys,#65536;PCI bus %1, device %2, function %3;(11,6,0)'; do
+  two; at "$C1" "${w%|*}"; at "$C2" "${w#*|}"; win "placed${#w}" "$NOWWHERE" # a folder is made fresh once in a run
+  OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01 fe:fc:fe:00:00:02" run
+  is "$(macs FE-FC-FE-00-00-02)/$(macs FE-FC-FE-00-00-01)" "LAN-A/LAN-B" "read from the boot image, each configuration goes to the card in its place (${w%%[ ,]*})"
+  has '"LAN-A" was the source'"'"'s card 2 (the card at the same place of its PCI bus: 0000:0b:05.0 8086:100f): its settings go to the new card 2 (fe:fc:fe:00:00:02)' "$T/log" "and the record says why"
+done
+blind() { win unplaced "$NOWWHERE"; OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01 fe:fc:fe:00:00:02" run; }
+two; at "$C1" 'PCI bus 11, device 5, function 0'; blind
+is "$NET_SCHEDULED/$NET_RESULT" '/not-restored (this VM has 2 network cards and nothing says which fixed configuration belongs to which card ("LAN-B" fits none of the source'"'"'s cards by its place on the PCI bus))' "one whose place is not known: nothing is given back, and the reason is said"
+two "$C3"; at "$C1" 'PCI bus 11, device 5, function 0'; at "$C3" 'PCI bus 11, device 6, function 0'; blind
+case "$NET_SCHEDULED/$NET_RESULT" in '/not-restored'*'"LAN-B" fits none of'*) ok "another card in the same place (hardware changed since) is not taken for it" ;; *) fail "another card: $NET_RESULT" ;; esac
+two; at "$C1" 'PCI bus 11, device 5, function 0'; at "$C2" 'PCI bus 11, device 5, function 0'; blind
+case "$NET_SCHEDULED/$NET_RESULT" in '/not-restored'*"two different fixed configurations belong to the source's card 2"*) ok "two configurations for one place: not guessed" ;; *) fail "one place twice: $NET_RESULT" ;; esac
+two; iface "$G3" 0 "10.2.0.5" "255.255.0.0" "" "" "LAN-B old" "$C3"; at "$C1" 'PCI bus 11, device 5, function 0'; at "$C2" 'PCI bus 11, device 6, function 0'; at "$C3" 'PCI bus 3, device 1, function 0'; win replaced "$NOWWHERE"
+OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01 fe:fc:fe:00:00:02" run
+is "$(macs FE-FC-FE-00-00-02)/$(macs FE-FC-FE-00-00-01)" "LAN-A/LAN-B" "the same settings on a card that was replaced do not stand in the way"
 
 # 5. Several addresses, two gateways, three DNS servers on one interface;
 #    the same settings also on the adapter of earlier hardware (counted once).
@@ -264,6 +291,15 @@ has 'if defined NGUID reg add "HKLM\SYSTEM\CurrentControlSet\Services\NetBT\Para
 has '/v RegistrationEnabled /t REG_DWORD /d 0 /f' "$NETC_F" "DNS registration off on the new adapter"
 printf '%s\n' "$NET" | grep -qxF "for /f \"tokens=2 delims={}\" %%g in ('getmac /v /fo csv /nh 2^>nul ^| find /i \"%MAC%\"') do set NGUID={%%g}" && ok "the new adapter's id comes from getmac's transport name, by MAC address" || fail "guid line: $(printf '%s\n' "$NET" | grep NGUID)"
 printf '%s\n' "$NET" | grep -qxF 'reg query "HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\%NGUID%" >nul 2>&1 || set NGUID=' && ok "an id whose key is not there is not used" || fail "no key check for NGUID"
+# A new VM started without its network (or whose card has no link): getmac
+# gives its name and MAC address, and "Media disconnected" for the
+# transport name. The id is then found by the name.
+BYNAME='for /f "tokens=4 delims={}" %%g in ('"'"'reg query "HKLM\SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}" /s /f "%NIC%" /d /e 2^>nul ^| find /i "\Connection"'"'"') do set NGUID={%%g}& set /a NGN+=1'
+GUIDSUB=$(printf '%s\n' "$NET" | sed -n '/^:guid$/,/^exit \/b 0$/p')
+GL() { printf '%s\n' "$GUIDSUB" | grep -n -F -x -- "$1" | head -1 | cut -d: -f1; }
+[ -n "$(GL "$BYNAME")" ] && [ "$(GL 'if defined NGUID goto guid_key')" -lt "$(GL "$BYNAME")" ] && [ "$(GL "$BYNAME")" -lt "$(GL 'if not "%NGN%"=="1" set NGUID=')" ] && [ "$(GL 'if not "%NGN%"=="1" set NGUID=')" -lt "$(GL ':guid_key')" ] && ok "a card without a link: its id comes from the registry by its name, when one connection has that name" || fail "by name: $GUIDSUB"
+is "$(printf '%s\n' 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}\{A1B2C3D4-0000-1111-2222-333344445555}\Connection' | tr -s '{}' '\n\n' | sed -n 4p)" "A1B2C3D4-0000-1111-2222-333344445555" "the fourth part of the key's name is the card's id"
+is "$(printf '%s\n' '"Ethernet 2","Red Hat VirtIO Ethernet Adapter","FE-FC-FE-00-00-01","Media disconnected"' | grep -c '[{}]')" 0 "getmac's line of such a card has no id in it"
 [ -n "$(nline 'call :card set1')" ] && [ "$(nline 'call :card set1')" -lt "$(nline 'if defined NIC call :more1')" ] && ok "the other settings come after the card was found and has its address" || fail "more1 call: $NET"
 MORE1=$(printf '%s\n' "$NET" | sed -n '/^:more1$/,/^exit \/b 0$/p')
 for w in 'WINS server 192.0.2.40' 'WINS server 192.0.2.41' 'DNS suffix of the connection corp.example' 'NetBIOS over TCP/IP off' 'its addresses not registered in DNS'; do
@@ -274,7 +310,7 @@ printf '%s\n' "$MORE1" | grep -qxF 'if %XWAIT% LSS 10 goto more1_look' && printf
 printf '%s\n' "$NET" | grep -q 'RESULT not all set: %NOK% of 1 card(s) have their fixed addresses, %NXBAD% other setting(s) FAILED' && printf '%s\n' "$NET" | grep -qxF 'if %NBAD% EQU 0 if %NXBAD% EQU 0 echo %DATE% %TIME% hcimig: network: RESULT set: %NOK% of 1 card(s) have their fixed settings >> "%NLOG%"' && ok "a setting that failed makes the RESULT 'not all set'" || fail "RESULT lines: $(printf '%s\n' "$NET" | grep RESULT)"
 has 'address=192.0.2.10 mask=255.255.255.0 gateway=192.0.2.1 gwmetric=5 >>' "$NETC_F" "the gateway's metric goes with the gateway"
 has 'netsh interface ipv4 set interface interface="%NIC%" metric=15 >>' "$NETC_F" "the interface metric set by hand is given back"
-has 'NOT given back (not a network card but a virtual adapter (COMPOSITEBUS: a team' "$T/log" "a team adapter is named and not applied"
+has 'not given back (not a network card but a virtual adapter (COMPOSITEBUS: a team' "$T/log" "a team adapter is named and not applied"
 lacks '10.9.9.9' "$NETC_F" "the team's address is not put on the card"
 
 # 6b. A domain controller: its own address as IPv6 DNS server (dcpromo sets
@@ -331,18 +367,48 @@ has 'WARN: network: this Windows has fixed IPv6 address(es) in its settings that
 lacks 'fe80::1' "$T/log" "a link-local address is not named"
 lacks 'ipv6 add address' "$NETC_F" "no IPv6 address is set"
 
-# 6e. Windows older than Vista: its netsh has no "interface ipv4/ipv6"
-#     contexts for these, so the other settings are named for a person.
-seed
-iface "$G1" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "" "Ethernet0"
-v "$TCPIP\\$G1" "$(sz Domain corp.example)"
-v "ControlSet001\\Services\\NetBT\\Parameters\\Interfaces\\Tcpip_$G1" "$(ms NameServerList 192.0.2.40)"
-win xp "$NOJOB"
+# 6e. Windows older than Vista: its netsh knows neither "interface ipv4" nor
+#     the word address=, and nothing about IPv6 DNS servers. The addresses,
+#     the DNS and the WINS servers go into its own words; what is kept in
+#     the registry goes there too.
+G=$G1; seed
+iface "$G" 0 "192.0.2.10 192.0.2.11" "255.255.255.0 255.255.255.0" "192.0.2.1 192.0.2.2" "192.0.2.53,192.0.2.54" "Ethernet0"
+v "$TCPIP\\$G" "$(sz Domain corp.example)" "$(ms DefaultGatewayMetric 0 20)" "$(dw InterfaceMetric 30)"
+v "ControlSet001\\Services\\NetBT\\Parameters\\Interfaces\\Tcpip_$G" "$(ms NameServerList 192.0.2.40 192.0.2.41)" "$(dw NetbiosOptions 2)"
+v "ControlSet001\\Services\\Tcpip6\\Parameters\\Interfaces\\$G" "$(sz NameServer '2001:db8::53')"
+win xp "$NOJOB"; : > "$R/Windows/System32/getmac.exe"
 wn_old() { echo 1; }
 OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+is "$NET_SCHEDULED" 1 "before Vista: scheduled"
+printf '%s\n' "$NET" | grep -n 'interface ipv4\|dnsservers\|winsservers\|validate=\|[^d]address=' && fail "before Vista: words its netsh does not know" || ok "before Vista: no word its netsh does not know"
+for l in 'netsh interface ip set address name="%NIC%" source=static addr=192.0.2.10 mask=255.255.255.0 gateway=192.0.2.1 gwmetric=1 >> "%NLOG%" 2>&1 || set /a SBAD+=1' \
+  'netsh interface ip add address name="%NIC%" addr=192.0.2.11 mask=255.255.255.0 >> "%NLOG%" 2>&1 || call :has 192.0.2.11 || set /a SBAD+=1' \
+  'netsh interface ip add address name="%NIC%" gateway=192.0.2.2 gwmetric=20 >> "%NLOG%" 2>&1' \
+  'netsh interface ip set dns name="%NIC%" source=static addr=192.0.2.53 >> "%NLOG%" 2>&1 || set /a SBAD+=1' \
+  'netsh interface ip add dns name="%NIC%" addr=192.0.2.54 index=2 >> "%NLOG%" 2>&1 || set /a SBAD+=1' \
+  'netsh interface ip show address name="%NIC%" 2>nul | findstr /r /c:"[ :]%1 *$" >nul' \
+  'netsh interface ip set wins name="%NIC%" source=static addr=192.0.2.40 >> "%NLOG%" 2>&1' \
+  'netsh interface ip add wins name="%NIC%" addr=192.0.2.41 index=2 >> "%NLOG%" 2>&1' \
+  'netsh interface ip show wins name="%NIC%" 2>nul | findstr /r /c:"[ :]192.0.2.41 *$" >nul 2>&1 || set /a XBAD+=1'; do
+  [ -n "$(nline "$l")" ] && ok "before Vista: ${l%% >*}" || fail "before Vista: missing: $l"
+done
+# reg.exe of XP puts tabs between name, kind and value, and knows no /f.
+IFX='HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\%NGUID%'
+for l in "if defined NGUID reg add \"$IFX\" /v InterfaceMetric /t REG_DWORD /d 30 /f >> \"%NLOG%\" 2>&1" "reg query \"$IFX\" /v InterfaceMetric 2>nul | find \"0x1e\" >nul 2>&1 || set /a XBAD+=1" \
+  "reg query \"$IFX\" /v Domain 2>nul | find /i \"corp.example\" >nul 2>&1 || set /a XBAD+=1"; do
+  [ -n "$(nline "$l")" ] && ok "before Vista: ${l%% 2>*}" || fail "before Vista: missing: $l"
+done
+has 'network: also given back on "Ethernet0" at the first start, each checked there afterwards: WINS servers 192.0.2.40 192.0.2.41; DNS suffix of the connection corp.example; NetBIOS over TCP/IP off; interface metric 30' "$T/log" "before Vista: the other settings are given back too"
+has 'WARN: network: given back on "Ethernet0" except: IPv6 DNS servers 2001:db8::53 (type them by hand' "$T/log" "before Vista: IPv6 DNS servers are named to type"
+# Without a gateway: "none", or one that the card has already would stay.
+seed; iface "$G" 0 "192.0.2.10" "255.255.255.0" "" "" "Ethernet0"; win xpnogw "$NOJOB"; : > "$R/Windows/System32/getmac.exe"
+OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+[ -n "$(nline 'netsh interface ip set address name="%NIC%" source=static addr=192.0.2.10 mask=255.255.255.0 gateway=none >> "%NLOG%" 2>&1 || set /a SBAD+=1')" ] && ok "before Vista: no gateway" || fail "before Vista, no gateway: $(printf '%s\n' "$NET" | grep 'set address')"
+# XP Home and Windows 2000 have no getmac: nothing there finds the new card.
+rm "$R/Windows/System32/getmac.exe"; OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+is "$NET_RESULT" "not-restored (this Windows has no getmac.exe, with which its first start finds the new card)" "without getmac: said before the first start, not after it"
+has 'WARN: network: not given back, set it on the console after the first start: "Ethernet0": address 192.0.2.10/24' "$T/log" "without getmac: the settings are named to type"
 eval "$(sed -n '/^wn_old() {/,/^}/p' "$FIN")"
-has 'WARN: network: given back on "Ethernet0" except: type these by hand, Windows older than Vista / Server 2008: WINS servers 192.0.2.40; DNS suffix of the connection corp.example' "$T/log" "before Vista: WINS and suffix are named to type"
-lacks 'call :more1' "$NETC_F" "and nothing else is scheduled there"
 mkdir -p "$T/xpsw/config"; python3 "$T/mkhive.py" "$T/xpsw/config/SOFTWARE"
 printf 'Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft]\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT]\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion]\r\n"CurrentVersion"="5.2"\r\n"CurrentBuildNumber"="3790"\r\n\r\n' > "$T/sw.reg"
 hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$T/xpsw/config/SOFTWARE" "$T/sw.reg" 2>/dev/null
@@ -352,6 +418,69 @@ is "$(wn_old "$H")" 0 "without a SOFTWARE hive: not taken for old"
 seed; iface "$G2" 0 "10.9.9.9" "255.255.255.0" "" "" "Team1" 'COMPOSITEBUS\MS_IMPLAT_MP\5&1'
 win teamonly "$NOJOB"; OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
 case "$NET_RESULT" in "not-restored (the fixed settings are on virtual adapters only"*) ok "settings on a team only: not restored, with the reason" ;; *) fail "RESULT: $NET_RESULT" ;; esac
+
+# A card of XenServer / XCP-ng (its driver's own bus) is a card.
+seed; iface "$G1" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "" "Ethernet0" 'XENVIF\VEN_XSC000&DEV_NET&REV_09000008\0'
+win xencard "$NOJOB"; OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+is "$NET_RESULT" "scheduled (Ethernet0: 192.0.2.10/24 gw 192.0.2.1)" "a card of XenServer or XCP-ng: its settings are given back"
+
+# 6c. A team the source's agent listed as a card. IDs: Windows' own team, one
+#     of a card maker (any other id), a VPN client's adapter.
+LBFO='COMPOSITEBUS\MS_IMPLAT_MP\5&1'; OTHER='ROOT\XYZTEAM\0000'
+listed() { # ADDR...: the agent's list, one card per argument (addresses with commas)
+  local a i=0 o=""
+  for a in "$@"; do i=$((i+1)); o="$o${o:+,}{\"name\":\"C$i\",\"mac\":\"00:50:56:aa:00:0$i\",\"addrs\":[\"$(printf '%s' "$a" | sed 's/,/","/g')\"]}"; done
+  printf '{"machine":{"platform":"windows","nics":[%s]},"options":{}}' "$o"
+}
+teams() { # NAME LIST MACS: runs with the interfaces of the seed
+  win "$1" "$2"; OPT=(); HCIMIG_LOCAL_MACS="$3" run
+}
+for id in "$LBFO" "$OTHER"; do
+  seed; iface "$G2" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "192.0.2.53" "Team1" "$id"
+  teams "team${id%%\\*}" "$(listed 192.0.2.10/24,fe80::1/64 169.254.7.7/16)" "fe:fc:fe:00:00:01 fe:fc:fe:00:00:02"
+  is "$NET_RESULT" "scheduled (Team1: 192.0.2.10/24 gw 192.0.2.1 dns 192.0.2.53)" "a team the agent listed as a card gets its settings on the new card (${id%%\\*})"
+  is "$WARNINGS" 0 "and nothing is left to type"; has 'FE-FC-FE-00-00-01' "$NETC_F" "on the card made for it"; lacks 'FE-FC-FE-00-00-02' "$NETC_F" "and on no other"
+done
+teams team2 "$NOJOB" "fe:fc:fe:00:00:01"
+case "$NET_RESULT" in "not-restored (the fixed settings are on virtual adapters only"*) ok "without an agent's list: as before, named" ;; *) fail "RESULT: $NET_RESULT" ;; esac
+seed; iface "$G1" 0 "198.51.100.9" "255.255.255.0" "" "" "Backup"; iface "$G2" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "" "Team1" "$LBFO"
+teams team3 "$(listed 192.0.2.10/24 198.51.100.9/24)" "fe:fc:fe:00:00:01 fe:fc:fe:00:00:02"
+is "$NET_RESULT" "scheduled (Backup: 198.51.100.9/24; Team1: 192.0.2.10/24 gw 192.0.2.1)" "a team beside a card: both"
+seed; iface "$G1" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "" "LAN"; iface "$G2" 0 "10.9.9.9" "255.255.255.0" "10.9.9.1" "" "VPN" 'ROOT\NET\0000'
+teams vpn1 "$(listed 192.0.2.10/24 10.9.9.9/24)" "fe:fc:fe:00:00:01 fe:fc:fe:00:00:02"
+is "$NET_RESULT" "scheduled (LAN: 192.0.2.10/24 gw 192.0.2.1)" "a VPN beside a card with fixed settings stays out"; lacks '10.9.9.9' "$NETC_F" "its address is on no card"
+has 'not given back (not a network card but a virtual adapter (ROOT: a team' "$T/log" "and it is named"
+seed; iface "$G2" 0 "10.9.9.9" "255.255.255.0" "10.9.9.1" "" "VPN" 'ROOT\NET\0000'
+teams vpn2 "$(listed 192.0.2.77/24 10.9.9.9/24)" "fe:fc:fe:00:00:01 fe:fc:fe:00:00:02"
+case "$NET_RESULT" in "not-restored (the fixed settings are on virtual adapters only"*) ok "a VPN beside a card with DHCP stays out" ;; *) fail "RESULT: $NET_RESULT" ;; esac
+# An adapter of a program that the agent left out of its list: nobody has to type its
+# address (the lab, 2026-12-25: "look at the new VM" for a PC with DHCP and a VPN).
+seed; iface "$G2" 0 "192.0.2.1" "255.255.255.0" "" "" "VMnet1" 'ROOT\VMWARE\0000'
+teams prog1 "$(listed 192.0.2.77/24)" "fe:fc:fe:00:00:01"
+is "$NET_RESULT" "dhcp (nothing to restore)" "a card with DHCP beside an adapter of a program: nothing to give back"
+is "$WARNINGS" 0 "and nothing to look at"; has 'an adapter of a program (a VPN, virtual machines), nothing to give back: "VMnet1"' "$T/log" "the adapter is in the log"
+seed; iface "$G1" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "" "LAN"; iface "$G2" 0 "198.51.100.1" "255.255.255.0" "" "" "VMnet1" 'ROOT\VMWARE\0000'
+teams prog2 "$(listed 192.0.2.10/24)" "fe:fc:fe:00:00:01"
+is "$NET_RESULT" "scheduled (LAN: 192.0.2.10/24 gw 192.0.2.1)" "beside a card with fixed settings: the card gets its own"; is "$WARNINGS" 0 "and nothing is said of the program's adapter"
+seed; iface "$G2" 0 "10.9.9.9" "255.255.255.0" "10.9.9.1" "" "VPN" 'ROOT\NET\0000'
+teams prog2g "$(listed 192.0.2.77/24)" "fe:fc:fe:00:00:01"
+case "$NET_RESULT" in "not-restored (the fixed settings are on virtual adapters only"*) ok "with a gateway it may be a card maker's team: named" ;; *) fail "RESULT: $NET_RESULT" ;; esac
+seed; iface "$G2" 0 "192.0.2.10" "255.255.255.0" "" "" "USB LAN" 'USB\VID_0BDA&PID_8153\0001'
+teams prog2u "$(listed 192.0.2.77/24)" "fe:fc:fe:00:00:01"
+case "$NET_RESULT" in not-restored*) ok "a USB card is no program's adapter: named" ;; *) fail "RESULT: $NET_RESULT" ;; esac
+seed; iface "$G2" 0 "192.0.2.1" "255.255.255.0" "" "" "vEthernet (WSL)" 'ROOT\VMS_MP\0000'
+for p in vmware hyperv nutanix scp; do
+  teams "prog-$p" "{\"machine\":{\"platform\":\"$p\",\"nics\":[{\"name\":\"1\",\"mac\":\"00:50:56:aa:00:01\"}]},\"options\":{}}" "fe:fc:fe:00:00:01"
+  is "$NET_RESULT $WARNINGS" "dhcp (nothing to restore) 0" "a VM read through its platform ($p) with DHCP and WSL: nothing to give back"
+done
+teams prog-boot '{"machine":{"platform":"windows","boot_image":true,"nics":[{"name":"eth0","mac":"00:50:56:aa:00:01","addrs":["192.0.2.200/24"]}]},"options":{}}' "fe:fc:fe:00:00:01"
+case "$NET_RESULT" in not-restored*) ok "from the boot image nobody listed the cards: named" ;; *) fail "RESULT: $NET_RESULT" ;; esac
+seed; iface "$G2" 0 "192.0.2.1" "255.255.255.0" "" "" "VMnet1" 'ROOT\VMWARE\0000'
+teams prog3 "$(listed 169.254.7.7/16)" "fe:fc:fe:00:00:01"
+case "$NET_RESULT" in "not-restored (the fixed settings are on virtual adapters only"*) ok "no card of the source had an address: a person looks" ;; *) fail "RESULT: $NET_RESULT" ;; esac
+seed; iface "$G2" 0 "10.9.9.9" "255.255.255.0" "10.9.9.1" "" "Team1" "$LBFO"
+teams prog4 "$(listed 192.0.2.77/24)" "fe:fc:fe:00:00:01"
+case "$NET_RESULT" in "not-restored (the fixed settings are on virtual adapters only"*) ok "a team that is not in use beside a card: named" ;; *) fail "RESULT: $NET_RESULT" ;; esac
 
 # 7. Switched off in Settings.
 seed; iface "$G1" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "" "Ethernet0"
@@ -391,7 +520,7 @@ set FB=%SystemRoot%\Temp\hcimig-firstboot
 set OWN=ok
 set OFF=no
 set PARTS=1
-ver | find "Version 5." >nul && set OWN=none
+ver | find " 5." >nul && set OWN=none
 if not exist "%SystemRoot%\System32\icacls.exe" set OWN=none
 if "%OWN%"=="ok" icacls "%FB%" /setowner *S-1-5-32-544 /T /Q >> "%LOG%" 2>&1 || set OWN=failed
 if "%OWN%"=="ok" icacls "%FB%" /reset /T /Q >> "%LOG%" 2>&1 || set OWN=failed
@@ -400,7 +529,7 @@ if "%OWN%"=="ok" icacls "%FB%\*" /reset /T /Q >> "%LOG%" 2>&1 || set OWN=failed
 if "%OWN%"=="none" echo %DATE% %TIME% hcimig: first start: this Windows is older than Vista or has no icacls: the rights of %FB% stay as the adaptation left them (set offline: %OFF%) >> "%LOG%"
 if "%OWN%"=="failed" echo %DATE% %TIME% hcimig: first start: the rights of %FB% could not be limited to the system account and the Administrators (icacls, see above; set offline: %OFF%). No guest tools install, no report to the manager, no uninstall of the old platform tools. Install the tools by hand >> "%LOG%"
 if "%OWN%"=="failed" if "%OFF%"=="no" set PARTS=
-if not defined PARTS echo %DATE% %TIME% hcimig: first start: the rights were not set offline either, so nothing at all is run from %FB%: the fixed network settings, the disk policy, the shadow storage and the device settings are NOT done. Do them by hand >> "%LOG%"
+if not defined PARTS echo %DATE% %TIME% hcimig: first start: the rights were not set offline either, so nothing at all is run from %FB%: the fixed network settings, the disk policy, the shadow storage and the device settings are not done. Do them by hand >> "%LOG%"
 if defined PARTS if exist "%FB%\hcimig-net.cmd" call "%FB%\hcimig-net.cmd"
 if exist "%FB%\hcimig-net.cmd" del /f /q "%FB%\hcimig-net.cmd"
 :remove
@@ -442,6 +571,8 @@ HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
 is "$TOOLS_SCHEDULED" "" "up report: no tools install is scheduled (guest_tools=0)"
 is "$NET_SCHEDULED" 1 "up report: the network settings are scheduled, so there is a first-start script"
 [ -n "$(RN "$UPLINE")" ] && [ "$(RN "$CALLN")" -lt "$(RN "$UPLINE")" ] && [ "$(RN "$UPLINE")" -lt "$(RN ':remove')" ] && ok "up report: sent once, after the network part and before the script removes itself" || fail "up report: line missing or out of place: $RUNS"
+LATE='if not "%OWN%"=="failed" if exist "%FB%\hcimig-late.flag" if exist "%FB%\report.conf" "%FB%\hcimig-report.exe" later "%FB%" %REP% <nul >> "%LOG%" 2>&1'
+[ -n "$(RN "$LATE")" ] && [ "$(RN ':late')" -lt "$(RN "$LATE")" ] && [ "$(RN "$LATE")" -lt "$(RN 'sc delete hcimig-vmtools >> "%LOG%" 2>&1')" ] && [ -n "$(RN 'if exist "%FB%\hcimig-late.flag" goto late')" ] && ok "up report: one that reached nobody is said again later, before the script removes itself" || fail "up report: no later report: $RUNS"
 printf '%s\n' "$RUNS" | grep -qxF 'set REP=rem' && printf '%s\n' "$RUNS" | grep -qF 'if exist "%FB%\report.conf" if exist "%FB%\hcimig-report.ps1" set REP=' && ok "up report: without the settings or the reporter the line does nothing" || fail "up report: REP is not guarded"
 printf '%s\n' "$RUNS" | grep -qF 'icacls "%FB%\report.conf" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F' && ok "up report: the report code is readable by SYSTEM and Administrators only, or removed" || fail "up report: no icacls line"
 [ -s "$FB/report.conf" ] && grep -qx 'job=job1' "$FB/report.conf" && grep -qx 'token=0123456789abcdef0123456789abcdef' "$FB/report.conf" && [ -s "$FB/hcimig-report.ps1" ] && ok "up report: the settings and the reporter are placed" || fail "up report: report.conf or hcimig-report.ps1 missing"
@@ -452,7 +583,7 @@ lacks 'step=tools status=fact key=report' "$T/log" "up report: it is not recorde
 seed; iface "$G1" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "192.0.2.53" "Ethernet0"
 win upnone "$NOJOB"
 OPT=([guest_tools]=0); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
-[ -z "$(RN "$UPLINE")" ] && [ ! -e "$FB/report.conf" ] && [ ! -e "$FB/hcimig-report.ps1" ] && ok "no report code: no line, no settings, no reporter" || fail "no report code: something was placed"
+[ -z "$(RN "$UPLINE")$(RN ':late')" ] && [ ! -e "$FB/report.conf" ] && [ ! -e "$FB/hcimig-report.ps1" ] && ok "no report code: no line, no settings, no reporter" || fail "no report code: something was placed"
 # A report code that does not look as expected: placed nowhere, said.
 seed; iface "$G1" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "192.0.2.53" "Ethernet0"
 win upbad "$NOJOB"
@@ -508,5 +639,30 @@ has 'fixed address(es) 192.0.2.10 in its own network settings' "$T/log" "which n
 WARNINGS=0; GUEST_ADDRS="198.51.100.23"; ca_linux; GUEST_ADDRS="198.51.100.40"; OPT=([card_addrs]="[{$SUBN}]"); ca_linux; GUEST_ADDRS=""; ca_linux; GUEST_ADDRS=192.0.2.10; OPT=([card_addrs]="[{$SUBN},{}]"); ca_linux; OPT=(); ca_linux
 is "$WARNINGS" 0 "none when it fits, when it uses DHCP, when a card's network is not known, or with no such networks"
 GUEST_ADDRS=""
+
+# The services that hcimig stopped on the source before the final copy are
+# started as soon as the network is set, in the order given.
+rline() { printf '%s\n' "$RUNS" | grep -n -F -- "$1" | head -1 | cut -d: -f1; }
+SL='>> "%SystemRoot%\Temp\hcimig-services.log" 2>&1'
+seed; iface "$G1" 0 "192.0.2.10" "255.255.255.0" "192.0.2.1" "192.0.2.53" "Ethernet0"
+win svcs "$NOJOB"
+OPT=([start_services]='MSSQL$ERP SQLAgent$ERP bad&calc a"b %PATH%'); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+[ -n "$(rline 'sc start "SQLAgent$ERP"')" ] && [ "$(rline 'call "%FB%\hcimig-net.cmd"')" -lt "$(rline 'sc start "MSSQL$ERP"'" $SL")" ] && [ "$(rline 'sc start "MSSQL$ERP"')" -lt "$(rline 'sc start "SQLAgent$ERP"')" ] && [ "$(rline 'sc start "SQLAgent$ERP"')" -lt "$(rline ':remove')" ] && ok "stopped services: started after the network part, the first of them first" || fail "stopped services: $RUNS"
+[ "$(printf '%s\n' "$RUNS" | grep -c '^sc start ')" = 2 ] && ! printf '%s\n' "$RUNS" | grep -q 'calc\|PATH%' && ok "a name that is no service's name never reaches the script" || fail "names: $RUNS"
+has 'as soon as the network is set: MSSQL$ERP SQLAgent$ERP' "$T/log" "the record names them"
+[ "$(grep -c $'\r$' "$RUNC_F")" = "$(wc -l < "$RUNC_F")" ] && ok "the script keeps its Windows line ends" || fail "Unix line ends"
+seed; iface "$G1" 1 "0.0.0.0" "0.0.0.0" "" "" "Ethernet0"
+win svconly "$NOJOB"
+OPT=([start_services]=MSSQLSERVER [guest_tools]=0); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+is "$FIRSTBOOT_PLACED" 1 "nothing else to do at the first start: the services alone place the script"
+[ -n "$(rline 'sc start "MSSQLSERVER"')" ] && has 'set LOG=%SystemRoot%\Temp\hcimig-services.log' "$RUNC_F" "its log is the services' log"
+# A node of a failover cluster: what the cluster starts is left to it.
+v 'ControlSet001\Services\ClusSvc' "$(dw Start 2)"; v 'ControlSet001\Services\MSSQLSERVER' "$(dw Start 3)"; v 'ControlSet001\Services\AppSvc' "$(dw Start 2)"
+win svcclus "$NOJOB"
+OPT=([start_services]="MSSQLSERVER AppSvc" [guest_tools]=0); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+[ -n "$(rline 'sc start "AppSvc"')" ] && [ -z "$(rline 'sc start "MSSQLSERVER"')" ] && ok "a cluster node: its manual services are left to the cluster" || fail "cluster: $RUNS"
+win svcnone "$NOJOB"
+OPT=([guest_tools]=0); HCIMIG_LOCAL_MACS="fe:fc:fe:00:00:01" run
+is "$FIRSTBOOT_PLACED" "" "no service was stopped: nothing is placed for it"
 
 [ "$FAILS" = 0 ] && echo "PASS" || { echo "$FAILS check(s) failed"; exit 1; }

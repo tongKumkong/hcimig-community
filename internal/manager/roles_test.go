@@ -2,6 +2,7 @@ package manager
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -72,8 +73,233 @@ func TestRolesOfAnAgentSourceAreSaidOnce(t *testing.T) {
 		t.Fatalf("cluster line: %q", l)
 	}
 	// A Linux database: what the pause gives, and the unit to stop.
-	if l := roleLine(inventory.GuestFacts{Units: []string{"postgresql-15.service"}}.Roles()[0], nil); !strings.Contains(l, "systemctl stop postgresql-15.service") || !strings.Contains(l, "keep writes paused") {
+	if l := roleLine(inventory.GuestFacts{Units: []string{"postgresql-15.service"}}.Roles()[0], nil); !strings.Contains(l, "(postgresql-15.service)") || !strings.Contains(l, "Keep writes paused") {
 		t.Fatalf("database line: %q", l)
+	}
+}
+
+// Nobody is told to stop a database and then to confirm a cutover that begins
+// with an ordinary copy: all of that copy was outage (32 minutes instead of 2
+// for 169 GB). Where hcimig stops it at the right moment, that is the advice.
+func TestNobodyIsToldToStopADatabaseTooEarly(t *testing.T) {
+	db := inventory.GuestFacts{Units: []string{"postgresql.service"}}.Roles()
+	note := func(platform string, params map[string]string, knows ...string) string {
+		m, _ := testManager(t)
+		n := agentOf(t, m, "db01", "00:11:22:33:44:09", platform, false)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		n.Knows, n.Machine.Roles = knows, db
+		j := &Job{ID: "j1", SourceNode: n.ID, Params: params, GuestRoles: &GuestRoles{Roles: db}}
+		r, _ := m.cutoverRoles(j)
+		return r[0].Note
+	}
+	for _, c := range []struct{ got, want string }{
+		{note("linux", nil, KnowsServices), "name its services (postgresql.service) under \"Services to stop for the final copy\", and do not stop them yourself"},
+		{note("linux", map[string]string{"stop_services": "postgresql"}, KnowsServices), "These services are stopped right before it, as chosen: postgresql"},
+		{note("linux", nil), "a cutover whose last copy is over 10 minutes old brings over the rest first"},
+		{note("vmware", nil), "a cutover whose last copy is over 10 minutes old brings over the rest first"},
+		{roleLine(db[0], &inventory.Machine{Platform: "linux"}), "name its services (postgresql.service) under \"Services to stop for the final copy\""},
+		{roleLine(db[0], &inventory.Machine{Platform: "vmware"}), "copy once more first"},
+	} {
+		if !strings.Contains(c.got, c.want) || strings.Contains(c.got, "before you confirm") {
+			t.Errorf("%q\nwants %q", c.got, c.want)
+		}
+	}
+}
+
+// A domain controller read by its agent is cut over without a word when its
+// directory service is stopped for the final copy and it goes off after it.
+// Neither half is enough, nor is an agent that does not look after what it
+// stopped.
+func TestDomainControllerWithItsDirectoryStopped(t *testing.T) {
+	dc := inventory.GuestFacts{ProductType: "LanmanNT", Services: []string{"NTDS"}, Running: []string{"NTDS"}, TakesStop: []string{"NTDS"}}.Roles()
+	old := inventory.GuestFacts{ProductType: "LanmanNT", Services: []string{"NTDS"}, Running: []string{"NTDS"}}.Roles()
+	for _, c := range []struct {
+		name, platform, after, stop string
+		knows                       []string
+		roles                       []inventory.Role
+		holds, offered              bool
+	}{
+		{"stopped, then shut down", "windows", "shutdown", "DNS,ntds", []string{KnowsServices}, dc, false, true},
+		{"stopped, then off the network", "windows", "disconnect", "NTDS", []string{KnowsServices}, dc, false, true},
+		{"stopped, and it stays on", "windows", "keep", "NTDS", []string{KnowsServices}, dc, true, true},
+		{"not stopped", "windows", "shutdown", "", []string{KnowsServices}, dc, true, true},
+		{"another service is stopped", "windows", "shutdown", "DNS", []string{KnowsServices}, dc, true, true},
+		{"an older agent", "windows", "shutdown", "NTDS", nil, dc, true, false},
+		{"a directory that cannot be stopped", "windows", "shutdown", "NTDS", []string{KnowsServices}, old, true, false},
+	} {
+		m, _ := testManager(t)
+		n := agentOf(t, m, "dc01", "00:11:22:33:44:29", c.platform, false)
+		m.mu.Lock()
+		n.Knows, n.Machine.Roles = c.knows, c.roles
+		j := &Job{ID: "j1", SourceNode: n.ID, SourceAfter: c.after, Params: map[string]string{"stop_services": c.stop}, GuestRoles: &GuestRoles{Roles: c.roles}}
+		why := m.dcHold(j)
+		r, hold := m.cutoverRoles(j)
+		m.mu.Unlock()
+		if (why != "") != c.holds || hold == nil || hold.Holds != c.holds || (len(hold.SafeStop) > 0) != c.offered {
+			t.Errorf("%s: refused %q, hold %+v", c.name, why, hold)
+			continue
+		}
+		if c.holds && strings.Contains(why, "NTDS under") != c.offered {
+			t.Errorf("%s: the way out: %q", c.name, why)
+		}
+		if !c.holds && !strings.Contains(r[0].Note, "is stopped right before the final copy") {
+			t.Errorf("%s: %q", c.name, r[0].Note)
+		}
+	}
+}
+
+// With the directory stopped Windows makes no shadow copy set. That is said
+// before the cutover: how the volumes are read, and which other database of the
+// controller has to be named too. (It promised one set with all writers.)
+func TestAStoppedDirectoryMeansNoShadowCopySet(t *testing.T) {
+	roles := inventory.GuestFacts{ProductType: "LanmanNT", Services: []string{"NTDS", "MSSQLSERVER", "DHCPServer"},
+		Running: []string{"NTDS", "MSSQLSERVER", "DHCPServer"}, TakesStop: []string{"NTDS", "MSSQLSERVER", "DHCPServer"}}.Roles()
+	said := func(stop string, knows ...string) (dc, sql, line, instead string) {
+		m, _ := testManager(t)
+		n := agentOf(t, m, "dc01", "00:11:22:33:44:29", "windows", false)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		n.Knows, n.Machine.Roles = append(knows, KnowsServices), roles
+		j := &Job{ID: "j1", SourceNode: n.ID, SourceAfter: "shutdown", Params: map[string]string{"stop_services": stop}, GuestRoles: &GuestRoles{Roles: roles},
+			Shadow: &ShadowNote{Mode: "writers", Volumes: []string{`\\?\Volume{1}\`, "C:", "L:"}, Writers: []string{"NTDS", "SqlServerWriter"}}}
+		out, _ := m.cutoverRoles(j)
+		for _, r := range out {
+			switch r.Kind {
+			case inventory.RoleDC:
+				dc = r.Note
+			case inventory.RoleSQL:
+				sql = r.Note
+			}
+		}
+		for _, r := range roles {
+			if r.Kind == inventory.RoleSQL {
+				line = roleLineOf(j, r, n.Machine)
+			}
+		}
+		return dc, sql, line, freezeInstead(j, n)
+	}
+	dc, sql, line, instead := said("NTDS")
+	for name, got := range map[string]string{"the controller": dc, "SQL Server": sql, "its line": line, "what stands for the pause": instead} {
+		if !strings.Contains(got, "Windows makes no shadow copy set") || !strings.Contains(got, "the 3 volumes (C:, L: and 1 without a letter)") || strings.Contains(got, "of one point in time") {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+	for name, got := range map[string]string{"the controller": dc, "what stands for the pause": instead} {
+		if !strings.Contains(got, "Not named yet: ") || !strings.Contains(got, "(MSSQLSERVER)") || !strings.Contains(got, "(DHCPServer)") {
+			t.Errorf("%s does not name what else has to be stopped: %q", name, got)
+		}
+	}
+	dc, sql, line, instead = said("NTDS, MSSQLSERVER, DHCPServer", KnowsNetShut)
+	if strings.Contains(dc, "Not named yet") || !strings.Contains(dc, "Every other program here that keeps a database") || !strings.Contains(instead, "network is shut") {
+		t.Errorf("all are named: %q, %q", dc, instead)
+	}
+	for name, got := range map[string]string{"SQL Server": sql, "its line": line} {
+		if !strings.Contains(got, "its databases are closed when they are read") || strings.Contains(got, "not among") {
+			t.Errorf("%s, stopped as well: %q", name, got)
+		}
+	}
+	// With the directory running nothing changes: one set, with the writers.
+	if dc, sql, _, instead = said("MSSQLSERVER"); strings.Contains(dc+sql, "makes no shadow copy set") || !strings.Contains(instead, "one shadow copy set") {
+		t.Errorf("the directory runs: %q, %q, %q", dc, sql, instead)
+	}
+}
+
+// What users save on a file server after its final copy is lost: the dialog
+// says which ways there are, and nothing of it once one is chosen.
+func TestFileServerBeforeACutover(t *testing.T) {
+	files := func(state ...string) []inventory.Role {
+		return inventory.GuestFacts{Services: []string{"LanmanServer"}, Stopped: state, Shares: 2}.Roles()
+	}
+	note := func(after string, params map[string]string, roles []inventory.Role) string {
+		m, _ := testManager(t)
+		n := agentOf(t, m, "files01", "00:11:22:33:44:19", "windows", false)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		n.Knows = []string{KnowsNetShut}
+		r, hold := m.cutoverRoles(&Job{ID: "j1", SourceNode: n.ID, SourceAfter: after, Params: params, GuestRoles: &GuestRoles{Roles: roles}})
+		if len(r) != 1 || hold != nil || len(r[0].Stop) != 1 {
+			t.Fatalf("roles %+v, held %+v", r, hold)
+		}
+		return r[0].Note
+	}
+	const lost = "is not on the new VM. To lose nothing"
+	for _, c := range []struct {
+		name, got, want string
+		lost            bool
+	}{
+		{"it stays on", note("keep", nil, files()), "name LanmanServer under \"Services to stop for the final copy\"", true},
+		{"its service is stopped for the copy", note("keep", map[string]string{"stop_services": "MSSQLSERVER, lanmanserver"}, files()), "stopped right before the final copy, as chosen. Nobody can open the shared folders", false},
+		{"it goes off", note("shutdown", map[string]string{"net_shut": "on"}, files()), "network is shut right before the final copy", false},
+		{"it stays on, and could go off", note("keep", map[string]string{"net_shut": "on"}, files()), "To lose nothing, have the source shut down or taken off the network, or name LanmanServer", true},
+		{"it goes off with its network open", note("shutdown", map[string]string{"net_shut": "off"}, files()), "To lose nothing, name LanmanServer under", true},
+		{"it goes off after the cutover", note("shutdown", map[string]string{"shutdown_order": "after"}, files()), "To lose nothing, name LanmanServer under", true},
+		{"nobody uses it", note("keep", nil, files("LanmanServer")), "its service is stopped", false},
+	} {
+		if !strings.Contains(c.got, c.want) || strings.Contains(c.got, lost) != c.lost {
+			t.Errorf("%s: %q", c.name, c.got)
+		}
+	}
+	if l := roleLine(files()[0], &inventory.Machine{Platform: "windows"}); !strings.Contains(l, "is a file server (2 shared folders, service LanmanServer)") || !strings.Contains(l, "name its services (LanmanServer)") || strings.Contains(l, "shut") && !strings.Contains(l, "whatever is done to the source") {
+		t.Errorf("the check before starting: %q", l)
+	}
+	j := &Job{GuestRoles: &GuestRoles{Roles: files()}}
+	if got := ranOnRoles(j, nil); got != "file server" {
+		t.Errorf("work that went on after the final copy: %q", got)
+	}
+	if j.SrcSvcStopped = []string{"LanmanServer"}; ranOnRoles(j, nil) != "" {
+		t.Error("its service was stopped: no work was lost")
+	}
+}
+
+// SAP's licence is tied to the machine: said before the cutover, with what
+// to do and by when.
+func TestSAPLicenceIsSaidBeforeTheCutover(t *testing.T) {
+	r := inventory.GuestFacts{SAP: []string{"H01", "C11", "hostctrl"}}.Roles()
+	l := roleLine(r[0], &inventory.Machine{Platform: "linux"})
+	for _, want := range []string{"SAP (C11, H01)", "saplikey -get", "30 minutes", "28 days", "with SAP's own tools"} {
+		if !strings.Contains(l, want) {
+			t.Errorf("%q wants %q", l, want)
+		}
+	}
+	m, _ := testManager(t)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c, _ := m.cutoverRoles(&Job{GuestRoles: &GuestRoles{Roles: r}}); len(c) != 1 || !strings.Contains(c[0].Note, "right after the cutover") {
+		t.Errorf("%+v", c)
+	}
+}
+
+// Redis confirms from memory: only a clean stop brings everything over, and
+// a pause of the writes is not offered as if it did.
+func TestRedisIsStoppedNotPaused(t *testing.T) {
+	r := inventory.GuestFacts{Units: []string{"redis.service"}}.Roles()
+	for platform, want := range map[string]string{"linux": "name its services (redis.service)", "vmware": "have the source shut down before the final copy"} {
+		l := roleLine(r[0], &inventory.Machine{Platform: platform})
+		if !strings.Contains(l, "on no copy, also when writes are paused") || !strings.Contains(l, want) {
+			t.Errorf("%s: %q", platform, l)
+		}
+	}
+	if db := dbRoleOf(&Job{GuestRoles: &GuestRoles{Roles: r}}, nil); db != "" {
+		t.Errorf("the kept pause is preselected for %s", db)
+	}
+}
+
+// The line of a role names the role and its service once each. On the lab
+// (2026-12-25) it read "Windows Internal Database (MICROSOFT##WID) (service
+// MSSQL$MICROSOFT##WID (Windows Internal Database))".
+func TestRoleLineNamesARoleOnce(t *testing.T) {
+	f := inventory.GuestFacts{ProductType: "ServerNT", Services: []string{"MSSQL$MICROSOFT##WID", "MSSQLSERVER", "ClusSvc"}, Running: []string{"MSSQL$MICROSOFT##WID", "MSSQLSERVER"}}
+	var got []string
+	for _, r := range f.Roles() {
+		got = append(got, strings.SplitN(strings.Replace(roleLineOf(nil, r, nil), "): ", "). ", 1), "). ", 2)[0]+")")
+	}
+	if want := []string{
+		"this machine runs Windows Internal Database (service MSSQL$MICROSOFT##WID)",
+		"this machine runs SQL Server (default instance) (service MSSQLSERVER)",
+		"this machine is a Windows failover cluster node (service ClusSvc)",
+	}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
 
@@ -113,7 +339,7 @@ func TestRoleLineFollowsTheWriterSetAndTheServiceState(t *testing.T) {
 	}
 	// It failed: as after a power cut, and said why.
 	j.Shadow = &ShadowNote{Mode: "writers", Writers: []string{"NTDS"}, Failed: []string{"SqlServerWriter (no longer answered after the snapshot: its program may have ended)"}}
-	if l := roleLineOf(j, express, win); !strings.Contains(l, "did NOT do its part") || !strings.Contains(l, "as after a power cut") {
+	if l := roleLineOf(j, express, win); !strings.Contains(l, "did not do its part") || !strings.Contains(l, "as after a power cut") {
 		t.Fatalf("failed: %q", l)
 	}
 	// A set without writers, and the set switched off.
@@ -126,7 +352,7 @@ func TestRoleLineFollowsTheWriterSetAndTheServiceState(t *testing.T) {
 		t.Fatalf("off: %q", l)
 	}
 	// A stopped service is not said to run.
-	if l := roleLineOf(nil, wid, win); strings.Contains(l, "runs") || !strings.Contains(l, "NOT running now") {
+	if l := roleLineOf(nil, wid, win); strings.Contains(l, "runs") || !strings.Contains(l, "not running now") {
 		t.Fatalf("stopped: %q", l)
 	}
 	// Windows Internal Database has its own writer (release 141 named the
@@ -430,8 +656,8 @@ func TestEncryptedSystemRolesAreNotKnownNotAbsent(t *testing.T) {
 		if e.Step != "guest.roles" {
 			continue
 		}
-		if e.Level == "warn" && strings.Contains(e.Msg, "system volume is encrypted (/dev/sdb: BitLocker, partition 3)") && strings.Contains(e.Msg, "could NOT be looked at") &&
-			strings.Contains(e.Msg, "rules for such machines were not applied. You decide") && strings.Contains(e.Msg, "if it is a domain controller") {
+		if e.Level == "warn" && strings.Contains(e.Msg, "system volume is encrypted (/dev/sdb: BitLocker, partition 3)") && strings.Contains(e.Msg, "could not see what this machine runs") &&
+			strings.Contains(e.Msg, "has no advice for it") && strings.Contains(e.Msg, "If it is a domain controller") {
 			warns++
 		}
 		if strings.Contains(e.Msg, "no domain controller") || strings.Contains(e.Msg, "nothing can be said") {
@@ -442,7 +668,7 @@ func TestEncryptedSystemRolesAreNotKnownNotAbsent(t *testing.T) {
 		t.Fatalf("the record: %d warning(s), %d line(s) saying nothing was found", warns, nothing)
 	}
 	h := reportPageOf(t, m, "job="+j.ID)
-	if !strings.Contains(h, "Decide how this machine may be cut over") || !strings.Contains(h, "not known: the system volume is encrypted") || strings.Contains(h, "nothing found that decides") {
+	if !strings.Contains(h, "Decide how this machine may be cut over") || !strings.Contains(h, "not known: the system volume is encrypted") || strings.Contains(h, "an ordinary machine") {
 		t.Fatal("the report does not say it under what needs you, as the source keeps running")
 	}
 	// Shut down before the final copy: no rule would change the cutover.
@@ -518,10 +744,22 @@ func TestLookIsAskedWithTheCopy(t *testing.T) {
 	if o := opts(true); o[transfer.LookOption] != "" {
 		t.Fatalf("a final copy must not: %v", o)
 	}
-	// A source hcimig runs in says it itself: never asked.
-	src.Machine.Platform = "windows"
+	// A source hcimig runs in says it itself; a Windows is looked at all
+	// the same, for what will keep it from its next start (lookNotes).
+	src.Machine.Platform = "linux"
 	if o := opts(false); o[transfer.LookOption] != "" {
-		t.Fatalf("an agent's copy must not ask: %v", o)
+		t.Fatalf("a Linux agent's copy must not ask: %v", o)
+	}
+	rcv.Hardware = &inventory.Hardware{CPULevel: 2}
+	if o := opts(false); o[transfer.LookOption] != "1" {
+		t.Fatalf("it asks when the new VM has an old CPU: %v", o)
+	}
+	if o := opts(true); o[transfer.LookOption] != "" {
+		t.Fatalf("its final copy must not: %v", o)
+	}
+	src.Machine.Platform = "windows"
+	if o := opts(false); o[transfer.LookOption] != "1" {
+		t.Fatalf("a Windows agent's copy asks: %v", o)
 	}
 	// It turns out to be a domain controller: a final copy asked for in
 	// any way is refused before anything is touched, a copy is not.
@@ -539,5 +777,321 @@ func TestLookIsAskedWithTheCopy(t *testing.T) {
 	j.RoleAck = &RoleAck{Kind: inventory.RoleDC, At: time.Now()}
 	if err := m.startPass(j, true); err != nil {
 		t.Fatalf("with the person's word: %v", err)
+	}
+}
+
+// Every backup knows a machine by an id that is new after the move: the
+// report says once that the new VM is in none.
+func TestReportSaysThatTheNewVMIsInNoBackup(t *testing.T) {
+	for _, lang := range []string{"en", "th"} {
+		w, n := reportWords[lang], 0
+		for _, l := range (&reportMachine{Done: true}).todo(w) {
+			if l != "" && l == w["do.backup"] {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("%s: said %d times", lang, n)
+		}
+	}
+}
+
+// What will keep a Windows from its next start is found on the copied disks
+// of a source with an agent too: asked for once a day, said once each.
+func TestWhatKeepsAWindowsFromItsNextStartIsSaidOnce(t *testing.T) {
+	m, _ := testManager(t)
+	m.mu.Lock()
+	m.Dests["d"] = &Destination{Name: "d", Driver: "auto-test"}
+	n := mapNode(m, "src", "app-01", &Origin{Site: "local"})
+	n.Conn, n.VMRef = "", ""
+	n.Machine.Platform, n.Machine.OS = "windows", "Windows Server 2016 Standard"
+	n.AgentFiles = &inventory.AgentFiles{}
+	n.Machine.Roles = dcRoles()
+	m.mu.Unlock()
+	j, err := m.CreateJob(&Job{SourceNode: "src", Destination: "d"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.lookWanted(j, n, false) || m.lookWanted(j, n, true) {
+		t.Fatal("a Windows with an agent: its copied disks are looked at after a copy, never after the final one")
+	}
+	n.Machine.Platform = "linux"
+	if m.lookWanted(j, n, false) {
+		t.Fatal("a Linux with an agent says itself what is known")
+	}
+	n.Machine.Platform = "windows"
+	rcv := &Node{ID: "r", Kind: "receiver", Name: "vm", LastSeen: time.Now(), JobID: j.ID}
+	m.Nodes["r"] = rcv
+	j.Receiver = "r"
+	report := func(at time.Time, g *inventory.GuestLook) {
+		raw, err := json.Marshal(&transfer.Status{Phase: "idle", Guest: g, GuestAt: &at})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rcv.Status = raw
+		m.lookStatus(rcv)
+	}
+	free, at := int64(300), time.Now().UTC().Add(-time.Hour)
+	bad := &inventory.GuestLook{Platform: "windows", Facts: &inventory.GuestFacts{ProductType: "ServerNT", DeadFilters: []string{"disks: xyzflt"}, FreeMB: &free}}
+	report(at, bad)
+	if preflightLines(j, `through the driver "xyzflt", which is gone`) != 1 || preflightLines(j, "has 300 MB free") != 1 {
+		t.Fatalf("both are said before the cutover:\n%s", strings.Join(j.Log, "\n"))
+	}
+	if m.lookWanted(j, n, false) {
+		t.Fatal("the look is recent: the next copy does not ask again")
+	}
+	if j.GuestRoles == nil || j.GuestRoles.From != "source" || len(j.GuestRoles.Roles) != 2 {
+		t.Fatalf("the roles stay the agent's: %+v", j.GuestRoles)
+	}
+	// The next day, a little more room: nothing is said twice. A look that
+	// recognised no system says nothing at all.
+	free = 310
+	report(at.Add(time.Minute), bad)
+	report(at.Add(2*time.Minute), &inventory.GuestLook{})
+	if preflightLines(j, "xyzflt") != 1 || preflightLines(j, "MB free") != 1 || len(j.LookSaid) != 2 {
+		t.Fatalf("said twice or forgotten: %v\n%s", j.LookSaid, strings.Join(j.Log, "\n"))
+	}
+	// Oracle: named, unless the agent kept its writer out of the copy.
+	ora := &inventory.GuestLook{Platform: "windows", Facts: &inventory.GuestFacts{ProductType: "ServerNT", Services: []string{"OracleVssWriterERP"}}}
+	m.shadowSaid(j, &ShadowNote{Mode: "writers", Volumes: []string{"C:"}, LeftOut: []string{"Oracle VSS Writer - ERP"}})
+	report(at.Add(150*time.Second), ora)
+	if preflightLines(j, "Oracle database ERP") != 0 {
+		t.Fatal("the agent keeps Oracle's writer out: nothing to do for a person")
+	}
+	m.shadowSaid(j, &ShadowNote{Mode: "writers", Volumes: []string{"C:"}})
+	report(at.Add(160*time.Second), ora)
+	if preflightLines(j, "Oracle database ERP") != 1 {
+		t.Fatal("an older agent does not: the way out is named")
+	}
+	// Repaired, then broken again: said again.
+	report(at.Add(3*time.Minute), &inventory.GuestLook{Platform: "windows", Facts: &inventory.GuestFacts{ProductType: "ServerNT"}})
+	if len(j.LookSaid) != 0 {
+		t.Fatalf("repaired: %v", j.LookSaid)
+	}
+	report(at.Add(4*time.Minute), bad)
+	if preflightLines(j, "xyzflt") != 2 {
+		t.Fatal("a fault that came back is said again")
+	}
+}
+
+// Windows' partitions on a disk with 4096-byte sectors cannot be used on a
+// new VM: said before the first copy. A Linux disk is cured at the cutover.
+func TestPreflightNamesADiskWithOtherSectors(t *testing.T) {
+	platform, system, kernel, image, line := "windows", "Windows Server 2022 Standard", "", false, ""
+	lines := func(table string, sector int) int {
+		n := 0
+		for _, l := range Preflight(&inventory.Machine{Platform: platform, OS: system, Kernel: kernel, BootImage: image, Disks: []inventory.Disk{{Name: "PhysicalDrive1", Size: 1 << 40, Boot: true, Bootable: true, Table: table, SectorSize: sector}}}) {
+			if strings.Contains(l, "PhysicalDrive1 has sectors of 4096 bytes") && strings.Contains(l, "n the source, move its files to a disk with 512-byte sectors") {
+				n, line = n+1, l
+			}
+		}
+		return n
+	}
+	if lines("gpt", 4096) != 1 || lines("mbr", 4096) != 1 {
+		t.Fatal("a disk with a partition table and 4096-byte sectors must be named")
+	}
+	if lines("gpt", 512) != 0 || lines("none", 4096) != 0 || lines("gpt", 0) != 0 {
+		t.Fatal("named without need")
+	}
+	platform = "hyperv"
+	if lines("gpt", 4096) != 1 {
+		t.Fatal("a Windows read through its platform must be named too")
+	}
+	if system = ""; lines("gpt", 4096) != 1 {
+		t.Fatal("a system that is not known may be a Windows")
+	}
+	// Before the first copy nobody has looked at the table of a VM that is
+	// read through its host, and its guest may not say which system it is.
+	for _, system = range []string{"", inventory.UnnamedGuest(2), "Windows Server 2022 Standard"} {
+		if lines("", 4096) != 1 || !strings.Contains(line, "the first copy is refused when the disk has any") || lines("", 512) != 0 || lines("none", 4096) != 0 {
+			t.Fatalf("%q, the table not known yet: %s", system, line)
+		}
+	}
+	if system = "Debian GNU/Linux 12"; lines("gpt", 4096) != 0 || lines("", 4096) != 0 {
+		t.Fatal("the cutover makes a Linux disk usable: nothing to do for a person")
+	}
+	if platform, kernel, image = "linux", "6.1.0-18-amd64", true; lines("gpt", 4096) != 1 {
+		t.Fatal("the boot image's own name is not the name of the system on the disks")
+	}
+	if kernel = ""; lines("gpt", 4096) != 0 {
+		t.Fatal("the boot image named the system on the disks: a Linux")
+	}
+}
+
+// A licence service is named while its owner can still act: before starting
+// and in the Cut over dialog. It holds nothing up, and the report names it
+// in the place of the general line on licences.
+func TestALicenceServiceIsNamedBeforeTheCutover(t *testing.T) {
+	m, _ := testManager(t)
+	m.mu.Lock()
+	m.Dests["d"] = &Destination{Name: "d", Driver: "auto-test"}
+	n := mapNode(m, "src", "cad-lic", &Origin{Site: "local"})
+	n.Conn, n.VMRef = "", ""
+	n.Machine.Platform, n.Machine.OS = "windows", "Windows Server 2019 Standard"
+	n.AgentFiles = &inventory.AgentFiles{}
+	n.Machine.Roles = inventory.GuestFacts{ProductType: "ServerNT", Services: []string{"hasplms"}}.Roles()
+	m.mu.Unlock()
+	j, err := m.CreateJob(&Job{SourceNode: "src", Destination: "d"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if preflightLines(j, "licence service (Sentinel) (service hasplms)") != 1 || preflightLines(j, "keep_mac") != 1 {
+		t.Fatalf("the check before starting:\n%s", strings.Join(j.Log, "\n"))
+	}
+	roles, hold := m.cutoverRoles(j)
+	if len(roles) != 1 || hold != nil || !strings.Contains(roles[0].Note, "before that is switched off") || strings.Contains(roles[0].Note, "database") {
+		t.Fatalf("the dialog: %+v %+v", roles, hold)
+	}
+	j.State = "done"
+	r := m.reportOf(j)
+	for _, lang := range []string{"en", "th"} {
+		w := reportWords[lang]
+		todo := strings.Join(r.todo(w), "\n")
+		if !strings.Contains(todo, "licence service (Sentinel)") || strings.Contains(todo, w["do.licence"]) || len(r.RoleAsk) != 0 {
+			t.Errorf("%s: what is left to do:\n%s", lang, todo)
+		}
+	}
+}
+
+// A file server with DFS Replication and an etcd member are told what is at
+// stake when their source goes on after the final copy, and the Cut over
+// dialog says whether that is dealt with; the cutover itself is a person's.
+func TestMachinesWithPartnersAreToldWhatIsAtStake(t *testing.T) {
+	m, j, src, _ := retryRig(t)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	roles := inventory.GuestFacts{ProductType: "ServerNT", Services: []string{"DFSR"}}.Roles()
+	src.Machine.Platform, src.Machine.Roles = "windows", roles
+	j.GuestRoles, j.Params = &GuestRoles{Roles: roles, From: "source"}, map[string]string{}
+	line := roleLineOf(j, roles[0], src.Machine)
+	for _, want := range []string{"DFS Replication", "name its services (DFSR) under \"Services to stop for the final copy\"", "never reach the others"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("the check before starting lacks %q: %s", want, line)
+		}
+	}
+	if c := StopServiceCandidates(src); len(c) != 1 || c[0] != "DFSR" {
+		t.Errorf("services offered to be stopped: %v", c)
+	}
+	note := func() string {
+		r, hold := m.cutoverRoles(j)
+		if len(r) != 1 || hold != nil {
+			t.Fatalf("%+v, hold %+v", r, hold)
+		}
+		return r[0].Note
+	}
+	if n := note(); !strings.Contains(n, "the new VM does not have. Have it stopped for the final copy (\"Services to stop for the final copy\"): DFSR") {
+		t.Errorf("not dealt with: %s", n)
+	}
+	j.Params["stop_services"] = "DFSR"
+	if n := note(); !strings.Contains(n, "it is stopped on the source for the final copy, so the members of its replicated folders have seen nothing newer") {
+		t.Errorf("stopped for it: %s", n)
+	}
+	etcd := inventory.GuestFacts{Units: []string{"etcd.service"}}.Roles()[0]
+	if l := roleLineOf(j, etcd, nil); !strings.Contains(l, "stop its services yourself (etcd.service)") || !strings.Contains(l, "A cluster of one member needs none of this") {
+		t.Errorf("etcd: %s", l)
+	}
+	boxed := etcd
+	boxed.Stop = nil
+	if l := roleLineOf(j, boxed, &inventory.Machine{Platform: "linux"}); !strings.Contains(l, "stop its container for the final copy") || strings.Contains(l, "name its services") {
+		t.Errorf("etcd in a container: %s", l)
+	}
+	pg := inventory.GuestFacts{Units: []string{"postgresql.service"}, Partners: map[string]string{inventory.RolePostgres: "it sends its changes to another server"}}.Roles()[0]
+	if l := roleLineOf(j, pg, nil); !strings.Contains(l, "It replicates with other servers (it sends its changes to another server)") {
+		t.Errorf("PostgreSQL with a standby: %s", l)
+	}
+	// The pause that is kept until the source is off the network does it too:
+	// preselected for a machine with a database, and for one with etcd.
+	src.Machine.Platform = "linux"
+	for _, r := range []inventory.Role{etcd, pg} {
+		src.Machine.Roles, j.GuestRoles.Roles = nil, []inventory.Role{r}
+		j.Freeze, j.Params, j.SourceAfter = true, map[string]string{}, "keep"
+		if n := note(); !strings.Contains(n, "the new VM does not have") {
+			t.Errorf("%s, its source goes on: %s", r.Kind, n)
+		}
+		j.SourceAfter = "shutdown"
+		if n := note(); !holdPause(j, src) || strings.Contains(n, "the new VM does not have") {
+			t.Errorf("%s, its writes stay paused: %s", r.Kind, n)
+		}
+	}
+	pg.Partners = ""
+	if l := roleLineOf(j, pg, nil); strings.Contains(l, "replicates") {
+		t.Errorf("PostgreSQL alone: %s", l)
+	}
+}
+
+// Whether the new VM's CPU is new enough for a Linux is known only there: when
+// it is an old one, the copied disks are looked at also for a Linux with an
+// agent or read from the boot image. The answer is about the VM, so a person
+// can cure it between two copies: while the note stands, every copy asks again.
+func TestLinuxLooksForTheCPUOfItsNewVM(t *testing.T) {
+	m, _ := testManager(t)
+	m.mu.Lock()
+	m.Dests["d"] = &Destination{Name: "d", Driver: "auto-test"}
+	n := mapNode(m, "src", "app-01", &Origin{Site: "local"})
+	n.Machine.Platform, n.Machine.OS = "linux", "Rocky Linux 10.0 (Red Quartz)"
+	n.AgentFiles = &inventory.AgentFiles{}
+	m.mu.Unlock()
+	j, err := m.CreateJob(&Job{SourceNode: "src", Destination: "d"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rcv := &Node{ID: "r", Kind: "receiver", Name: "vm", LastSeen: time.Now(), JobID: j.ID, Hardware: &inventory.Hardware{CPULevel: 2}}
+	m.Nodes["r"] = rcv
+	j.Receiver = "r"
+	if !m.lookWanted(j, n, false) || m.lookWanted(j, n, true) {
+		t.Fatal("a Linux with an agent, an old CPU: looked at after a copy, never after the final one")
+	}
+	n.Machine.BootImage = true
+	if !m.lookWanted(j, n, false) {
+		t.Fatal("a Linux read from the boot image: the same")
+	}
+	for _, level := range []int{0, 3, 4} {
+		rcv.Hardware.CPULevel = level
+		if m.lookWanted(j, n, false) {
+			t.Fatalf("level %d: not known, or new enough for every Linux", level)
+		}
+	}
+	rcv.Hardware.CPULevel = 2
+	n.Machine.Platform = "windows"
+	if m.lookWanted(j, n, false) {
+		t.Fatal("a Windows read from the boot image was looked at there already")
+	}
+	n.Machine.Platform, n.Machine.BootImage = "linux", false
+	report := func(at time.Time, said string) {
+		raw, err := json.Marshal(&transfer.Status{Phase: "idle", GuestAt: &at, Guest: &inventory.GuestLook{Platform: "linux", Facts: &inventory.GuestFacts{CPUShort: said}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rcv.Status = raw
+		m.lookStatus(rcv)
+	}
+	at := time.Now().UTC().Add(-time.Hour)
+	report(at, "Fatal glibc error: CPU does not support x86-64-v3")
+	if preflightLines(j, "give it a newer CPU model (HCI: vCPU type; x86-64-v3 needs Haswell or newer)") != 1 {
+		t.Fatalf("said before the cutover, with the way out:\n%s", strings.Join(j.Log, "\n"))
+	}
+	if !m.lookWanted(j, n, false) || m.lookWanted(j, n, true) {
+		t.Fatal("while it stands every copy asks again, except the final one")
+	}
+	rcv.Hardware.CPULevel = 3
+	if !m.lookWanted(j, n, false) {
+		t.Fatal("a newer CPU model: the next copy asks whether that was enough")
+	}
+	report(at.Add(time.Minute), "")
+	if len(j.LookSaid) != 0 || m.lookWanted(j, n, false) {
+		t.Fatalf("cured: %v", j.LookSaid)
+	}
+	// Said when the new VM reported in (bind): not a second time.
+	rcv.Hardware.CPULevel = 2
+	j.addLog("preflight: " + cpuShort(j, rcv))
+	report(at.Add(2*time.Minute), "Fatal glibc error: CPU does not support x86-64-v3")
+	if preflightLines(j, "this system needs it and will not start") != 1 || preflightLines(j, "will not start on its new VM") != 1 || !m.lookWanted(j, n, false) {
+		t.Fatalf("known already: said once, and looked at again: %v\n%s", j.LookSaid, strings.Join(j.Log, "\n"))
 	}
 }

@@ -15,8 +15,8 @@ func TestLeftOut(t *testing.T) {
 	}
 	have := map[string]bool{"vda": true, "vdb": true, "vdc": true}
 	got := LeftOut(sets, have)
-	if len(got) != 1 || !strings.HasPrefix(got[0], "md RAID set md5 (raid5) has parts on vdd, which is NOT among the disks of this migration (copied: vdb, vdc)") ||
-		!strings.Contains(got[0], "Add the missing disk(s)") {
+	if len(got) != 1 || !strings.HasPrefix(got[0], "md RAID set md5 (raid5) has parts on disks that are not in this migration: vdd (copied: vdb, vdc)") ||
+		!strings.Contains(got[0], "Add the missing disks") {
 		t.Fatalf("%q", got)
 	}
 	if got := LeftOut(sets, map[string]bool{"vda": true, "vdb": true, "vdc": true, "vdd": true, "PhysicalDrive1": true, "PhysicalDrive2": true}); len(got) != 0 {
@@ -25,8 +25,8 @@ func TestLeftOut(t *testing.T) {
 	if got := LeftOut(sets, map[string]bool{"vda": true}); len(got) != 0 {
 		t.Fatalf("none of a set's disks copied is the operator's choice: %q", got)
 	}
-	if got := LeftOut(sets, map[string]bool{"vdb": true, "PhysicalDrive2": true}); len(got) != 3 || !strings.Contains(got[0], "on vdc, vdd, which are NOT") ||
-		!strings.Contains(got[2], "volume M:") || !strings.Contains(got[2], "on PhysicalDrive1, which is NOT") {
+	if got := LeftOut(sets, map[string]bool{"vdb": true, "PhysicalDrive2": true}); len(got) != 3 || !strings.Contains(got[0], "not in this migration: vdc, vdd (copied") ||
+		!strings.Contains(got[2], "volume M:") || !strings.Contains(got[2], "not in this migration: PhysicalDrive1 (copied") {
 		t.Fatalf("%q", got)
 	}
 	if got := LeftOut(nil, have); got != nil {

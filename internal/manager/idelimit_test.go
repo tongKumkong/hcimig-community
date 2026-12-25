@@ -95,8 +95,12 @@ func TestDisksThatIDEDoesNotShow(t *testing.T) {
 	}
 	// Adapted, but the adaptation found no driver: IDE, and it is said.
 	end(adapted, "[finalize] RESULT virtio=no (the disk stays on IDE)\n[finalize] finished\n")
-	if got.Virtio || adapted.IDEHidden != 1 || !strings.Contains(adapted.Detail, "1 of its 4 disks are NOT visible") {
+	if got.Virtio || adapted.IDEHidden != 1 || !strings.Contains(adapted.Detail, "1 of its 4 disks are not visible") {
 		t.Fatalf("four disks ending on IDE: virtio=%v hidden=%d detail=%q", got.Virtio, adapted.IDEHidden, adapted.Detail)
+	}
+	// Each of the two ends has one line in the log, not a second one without its mark.
+	if n := logCount(adapted, ideHiddenText(4, 3)); n == 0 || n != logCount(adapted, "WARNING: "+ideHiddenText(4, 3)) {
+		t.Fatalf("said %d times:\n%s", n, strings.Join(adapted.Log, "\n"))
 	}
 	warned := false
 	for _, e := range m.tr.Recent(3000) {
@@ -113,7 +117,7 @@ func TestDisksThatIDEDoesNotShow(t *testing.T) {
 			t.Errorf("the report's to-do (%s) does not name the missing disk:\n%s", lang, todo)
 		}
 	}
-	if todo := strings.Join(m.reportOf(adapted).todo(reportWords["en"]), "\n"); !strings.Contains(todo, "DISKS MISSING IN THE SYSTEM: 1 of the new VM's 4 disks") {
+	if todo := strings.Join(m.reportOf(adapted).todo(reportWords["en"]), "\n"); !strings.Contains(todo, "Disks missing in the new VM's system: it does not see 1 of its 4 disks") {
 		t.Errorf("to-do:\n%s", todo)
 	}
 }

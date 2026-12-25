@@ -56,6 +56,8 @@ Operations guide: [docs/operations.md](docs/operations.md) · Reference: [docs/r
   kernel 2.6.32, appliances and anything else that has disks.
 - **The copied system is made to start on its new hardware.** The boot image adapts Linux and Windows
   offline: start-up drivers, VirtIO, disk and network names, UEFI loader, fixed IP settings, guest tools.
+  Any other system (FreeBSD, pfSense, an appliance) is copied as it is and starts on an IDE disk and an
+  E1000 card; hcimig says so when the machine is set up, with what to prepare.
 - **Built for thousands of machines.** Batches, mapping rules, waves, cutover windows, accounts with
   scopes, limits that adapt to what each host and link can carry.
 - **No licence key, no VM quota, nothing that expires.**
@@ -69,7 +71,7 @@ Operations guide: [docs/operations.md](docs/operations.md) · Reference: [docs/r
 |---|---|---|---|
 | **Linux server** (kernel 2.6.32 and newer; VM or physical) | hcimig agent, one command | a program file, removed after cutover; no driver, no restart | Run on Debian 12, Ubuntu 16.04 / 18.04 / 20.04 / 22.04 / 24.04 / 26.04, Red Hat Enterprise Linux 9.4, Rocky Linux 9.6, AlmaLinux 9.5, CentOS 6.6 / 7, Oracle Linux 9.4, Anolis OS 8.9, openEuler 24.03 |
 | **Windows server or PC** (Windows 7 / Server 2008 R2 and newer) | hcimig agent with VSS shadow copies, one PowerShell line | a program file, removed after cutover; no driver, no restart | Run on Windows Server 2008 R2, 2016, 2019, 2022, 2025, Windows 7 SP1, Windows 10 22H2 and Windows 11 24H2 |
-| **Any machine, switched off** (old Windows and Linux, appliances, physical servers) | started from the boot ISO in SOURCE mode, or its disk image files | nothing | Run for Windows Server 2003 R2 and 2008 SP2, Windows Server 2012 R2 (image file), CentOS 3.9 / 4.8 / 5.4, Ubuntu, Fedora, openSUSE |
+| **Any machine, switched off** (old physical machines, appliances; an old VM on a platform below is copied while it runs) | started from the boot ISO in SOURCE mode, or its disk image files | nothing | Run for Windows Server 2003 R2 and 2008 SP2, Windows Server 2012 R2 (image file), CentOS 3.9 / 4.8 / 5.4, Ubuntu, Fedora, openSUSE |
 | **VMware vSphere VM** (vCenter or ESXi) | agentless: snapshot, read over HTTPS, changed-block tracking | nothing | Run against ESXi 6.5 and vCenter 6.7 |
 | **VMware site on a slow or remote link** | a small collector VM at the VMware site reads the VMs there | nothing | Run through vCenter 6.7 |
 | **Microsoft Hyper-V VM** | agentless: a service on the Hyper-V host, checkpoints, built-in VHDX/VHD reader | nothing | One Windows Server 2022 host: running Windows Server 2022 and Linux guests, generation 1 and 2, with change tracking |
@@ -137,8 +139,9 @@ The manager also runs as a program on Linux, macOS or Windows:
 - A broken connection is retried by itself and continues where it stopped; nothing is sent twice. A
   copy that was paused or stopped part way goes on from there at the next copy.
 - The boot disk is always sent first and lands on the VM's first disk slot.
-- Agents run below the machine's own programs (CPU and disk priority) during copies; only the final copy
-  runs at normal priority.
+- Agents run below the machine's own programs during copies (CPU priority; on Linux disk priority too); only
+  the final copy runs at normal priority. The agent also measures how long those programs wait for the disk,
+  and reads less at once when the copy makes them wait longer.
   A machine whose copy is too slow that way can be set to normal priority (*Copy priority on the source*).
 - Older vCenter and ESXi that offer only old TLS settings (RSA cipher suites, TLS 1.0/1.1) are reached:
   hcimig steps down by itself, still checking the certificate, and says that it did.
@@ -149,7 +152,8 @@ The manager also runs as a program on Linux, macOS or Windows:
 - **Application groups**: the machines of one service are cut over as one order: sources off in reverse
   start order, no new VM started until every final copy is good, then the new VMs tier by tier; a failure
   holds the group and asks.
-- Final copy with the source quiesced: Linux filesystem freeze with an automatic thaw guard, Windows VSS
+- Final copy of **one moment**: on a running Linux machine what is written meanwhile is read again until
+  it is so (writes can also be paused for the last moment, with an automatic thaw guard); Windows VSS
   shadow copies, quiesced VMware snapshots, Hyper-V production checkpoints.
 - **What happens to the source is your choice**: keep it running (default), disable its network cards
   in place, or shut it down.
@@ -160,11 +164,11 @@ The manager also runs as a program on Linux, macOS or Windows:
 
 **Guest adaptation (done offline by the boot image, at cutover)**
 
-- Linux: rebuilds the initramfs only where the VirtIO or IDE/AHCI driver is missing (dracut,
-  update-initramfs, mkinitrd, mkinitcpio, mkinitfs); `fstab` and boot loader entries moved to `UUID=`;
-  network interface names pinned to the new cards; SELinux labels kept; old systems with kudzu. The
-  kernel the system starts decides VirtIO; the leftover files of a removed kernel (no package owns them)
-  are moved aside, reversibly, so the platform's tools install.
+- Linux: a VirtIO or IDE/AHCI driver that the initramfs lacks is added to it, or it is built anew
+  (dracut, update-initramfs, mkinitrd, mkinitcpio, mkinitfs); `fstab` and boot loader entries moved to
+  `UUID=`; network interface names pinned to the new cards; SELinux labels kept; old systems with kudzu.
+  The kernel the system starts decides VirtIO; the leftover files of a removed kernel (no package owns
+  them) are moved aside, reversibly, so the platform's tools install.
 - Windows: inbox IDE/AHCI drivers set to start at boot in the offline registry; the **VirtIO disk
   driver** put in from the platform's tools image; **fixed IPv4 settings restored** on the new card at
   the first start; disks brought online as on the source.
@@ -245,10 +249,11 @@ The manager also runs as a program on Linux, macOS or Windows:
 1. The source reports its inventory: CPU, memory, disks, network cards, BIOS or UEFI, its boot disk.
 2. A VM with matching hardware is created on the destination and started from the boot image, which
    runs entirely from memory.
-3. The new VM tells the sender the hash of every block it holds. The sender reads its own disk and
-   sends only the blocks that differ.
+3. The new VM tells the sender the hash of every block it holds, or, when a change record names what was
+   written, of the blocks that are compared then. The sender reads its own disk and sends only the blocks
+   that differ.
 4. This repeats on a schedule. Each copy sends only what changed.
-5. **Cutover:** the source is quiesced, the last changes are copied, the boot image adapts the copied
+5. **Cutover:** the last changes are copied, so that the copy shows the source at one moment, the boot image adapts the copied
    system to its new hardware, the source gets what you chose, and the VM starts from its own disk.
 
 ## Requirements and ports
@@ -271,7 +276,7 @@ The manager also runs as a program on Linux, macOS or Windows:
 | Manager → Sangfor HCI / SCP, vCenter / ESXi | TCP 443 |
 | Manager or collector → ESXi host, for a running VM on ESXi 7 and later | TCP 902 |
 | Manager → Prism Element | TCP 9440 |
-| The reader (manager or collector) → a Nutanix cluster's Data Services IP, which hands it on to a controller VM | TCP 3260 to the Data Services IP and TCP 3205 to every controller VM (without both, disks are read through Prism, more slowly) |
+| The reader (manager or collector) → a Nutanix cluster's Data Services IP, which hands it on to a controller VM | TCP 3260 to the Data Services IP and TCP 3205 to every controller VM (without both, disks are read through Prism, more slowly). A cluster with a network of its own for iSCSI: the same ports in that network; the reader needs a network card in it, or a route to it |
 | Manager → a Sangfor cluster node, when a running Sangfor VM is the source | the disk port SCP names for each copy |
 
 For VMware, the manager signs in to vCenter or ESXi itself (to list the VMs and to place a collector),
@@ -312,7 +317,7 @@ hcimig says plainly what has run on real systems and what is only built and test
 |---|---|---|
 | VMware → Sangfor HCI | ESXi 6.5 and vCenter 6.7 to HCI 6.12: Ubuntu and Windows Server end to end, changed-block tracking, the collector | Distributed port groups, other vSphere versions |
 | Agents | Debian 12, Ubuntu 16.04 / 18.04 / 20.04 / 22.04 / 24.04 / 26.04, Red Hat Enterprise Linux 9.4, Rocky Linux 9.6, AlmaLinux 9.5, CentOS 6.6 / 7, Oracle Linux 9.4, Anolis OS 8.9, openEuler 24.03, SUSE Linux Enterprise 11 / 12 / 15 / 16.1, Ubuntu 14.04 (32-bit); Windows Server 2008 R2, 2016, 2019, 2025, Windows 7, 8, 8.1, 10 and 11, Windows Server 2022 (a domain controller with SQL Server under load: VSS writers, services stopped for the final copy) | Windows Server 2012 / 2012 R2 |
-| Application groups | Three Rocky Linux 9.6 machines with the agent (database, application, web): order, start by tier, give up, try again, start the good ones; no confirmed request lost | Machines read without an agent, an SCP member |
+| Application groups | Three Rocky Linux 9.6 machines with the agent (database, application, web): order, start by tier, give up, try again, start the good ones; three tiers on SUSE Linux Enterprise 16.1, Oracle Linux 9.4 and Ubuntu 24.04 under load in 5 min 22 s; no confirmed request lost | Machines read without an agent, an SCP member |
 | Old systems, switched off | Windows XP SP3, Vista SP2, Server 2003 R2 and 2008 SP2, CentOS 3.9 / 4.8 / 5.4 | Other distributions of that age |
 | Hyper-V | One Windows Server 2022 host: running Windows Server 2022 guests (generation 2 with two disks, generation 1) migrated whole under steady writes, Linux guests of generation 1 and 2, the host service (it also updates itself with the manager), change tracking, a paused or stopped copy that goes on where it stopped, left-over reference points listed and removed, the source shut down or taken off the network before the final copy | Failover clusters and shared storage, other host versions, older Windows guests read this way |
 | Sangfor SCP | SCP 6.12: tenants, VPC subnets, fixed IP, hand-over, UEFI systems, a running SCP VM as a source, that source shut down or taken off the network before the final copy | Other SCP versions, a second pool |
@@ -358,9 +363,12 @@ For VMware the manager must be able to reach vCenter or ESXi.
 
 ### Can I migrate Windows Server 2003, Windows XP or CentOS 5?
 
-Yes, switched off: start the machine from the boot ISO in SOURCE mode or send its disk image. The
-copied system is adapted like any other, including the VirtIO driver for Windows Server 2003. Windows
-Server 2003 R2, Windows XP, Vista and CentOS 3 to 5 have run on the lab.
+Yes. A VM on VMware, Hyper-V, Nutanix or SCP is copied while it runs, whatever system is in it: its
+platform is read, and nothing is installed in the VM. A physical machine is copied switched off: start
+it from the boot ISO in SOURCE mode, or send its disk image. If that takes too long, [copy it
+twice](docs/hardware.md#shorter-outage-for-a-physical-machine-copy-it-twice). The copied system is
+adapted like any other, including the VirtIO driver for Windows Server 2003. Windows Server 2003 R2,
+Windows XP, Vista and CentOS 3 to 5 have run on the lab.
 
 ### Can I migrate a physical server (P2V)?
 
@@ -439,7 +447,7 @@ make e2e SRC=/path/to/some-linux-disk.raw    # a full rehearsal in QEMU, no HCI 
 |---|---|
 | `hcimig-linux-amd64`, `-arm64` | Linux kernel 3.2 and newer (ARM: not as a machine to migrate, the new VM is x86) |
 | `hcimig-linux-amd64-legacy`, `-386-legacy` | Linux kernel 2.6.32 and newer (RHEL / CentOS 6, SLES 11 SP1) |
-| `hcimig-windows-amd64.exe` | Windows 10 / 11, Server 2016 to 2025 |
+| `hcimig-windows-amd64.exe` | Windows 10 / 11, Server 2016 to 2025 (on ARM: not as a machine to migrate, the new VM is x86) |
 | `hcimig-windows-amd64-legacy.exe`, `-386-legacy.exe` | Windows 7, Server 2008 R2, 2012, 2012 R2 |
 | `hcimig-darwin-arm64`, `-amd64` | macOS (manager and `hcimig ctl`) |
 

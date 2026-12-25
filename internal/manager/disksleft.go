@@ -106,6 +106,7 @@ func (m *Manager) freezeDisks(j *Job, src *Node) {
 			c.Copied = append(c.Copied, r)
 		}
 	}
+	c.Left = append(c.Left, stayLeft(mc)...)
 	j.DisksCut = c
 }
 
@@ -156,6 +157,9 @@ func diskSplit(j *Job, mc *inventory.Machine) (copied, left []HandoffDisk) {
 			continue
 		}
 		copied = append(copied, HandoffDisk{Name: d.Name, Bytes: d.Size})
+	}
+	for _, d := range stayLeft(mc) {
+		left = append(left, HandoffDisk{Name: d.Name, Bytes: d.Size})
 	}
 	if j.State == "done" {
 		// Cut over before the disks were kept at the cutover: a disk left

@@ -78,7 +78,7 @@ func TestPauseIsNeverClaimedWhereThereIsNone(t *testing.T) {
 			if err := m.setSettings(j, `{"freeze":true,"limit_mbps":50}`); err != nil {
 				t.Fatalf("%s: settings: %v", c.name, err)
 			}
-			if j.Freeze || j.LimitMbps != 50 || !loggedIn(j, "writes are NOT paused during the final copy, although that was asked") {
+			if j.Freeze || j.LimitMbps != 50 || !loggedIn(j, "writes are not paused during the final copy, although that was asked") {
 				t.Errorf("%s: after the settings: pause %v, limit %d, log %v", c.name, j.Freeze, j.LimitMbps, j.Log)
 			}
 		}
@@ -112,7 +112,7 @@ func TestWindowsFinalCopyOrderSaysNoPause(t *testing.T) {
 	if !c.Final || c.Freeze || c.HoldPause || j.Freeze {
 		t.Fatalf("final order: final %v, freeze %v, hold %v; job %v", c.Final, c.Freeze, c.HoldPause, j.Freeze)
 	}
-	if !loggedIn(j, "quiesce source: false") || loggedIn(j, "quiesce source: true") {
+	if !loggedIn(j, "the final copy, while the source writes on") || loggedIn(j, "with the source's writes paused") {
 		t.Fatalf("the cutover's first line: %v", j.Log)
 	}
 }
@@ -127,13 +127,30 @@ func TestPauseKeptForAMachineOfUnknownKind(t *testing.T) {
 	}
 }
 
-// Services to stop before the final copy: taken for a Windows agent only,
+// Services to stop for the final copy: taken for a Windows agent only,
 // names only, and put into one spelling.
 func TestStopServicesSetting(t *testing.T) {
 	m, _ := testManager(t)
 	lin := agentOf(t, m, "lin", "00:11:22:33:44:01", "linux", false)
-	if _, err := m.CreateJob(&Job{SourceNode: lin.ID, Params: map[string]string{"stop_services": "MSSQLSERVER"}}); err == nil || !strings.Contains(err.Error(), "only for a Windows machine") {
-		t.Fatalf("a Linux source took it: %v", err)
+	if _, err := m.CreateJob(&Job{SourceNode: lin.ID, Params: map[string]string{"stop_services": "mysqld"}}); err == nil || !strings.Contains(err.Error(), "update it first") {
+		t.Fatalf("a Linux agent from before the setting took it: %v", err)
+	}
+	vm := agentOf(t, m, "vm", "00:11:22:33:44:03", "vmware", false)
+	if _, err := m.CreateJob(&Job{SourceNode: vm.ID, Params: map[string]string{"stop_services": "mysqld"}}); err == nil || !strings.Contains(err.Error(), "only for a machine with the hcimig agent on its own system") {
+		t.Fatalf("a VM read through its platform took it: %v", err)
+	}
+	m.locked(func() { lin.Knows = []string{KnowsServices} })
+	for _, bad := range []string{"MSSQL$PAYROLL", "-x", "a'b", "a|b"} {
+		if _, err := m.CreateJob(&Job{SourceNode: lin.ID, Params: map[string]string{"stop_services": bad}}); err == nil {
+			t.Fatalf("a Linux source took %q", bad)
+		}
+	}
+	lj, err := m.CreateJob(&Job{SourceNode: lin.ID, Params: map[string]string{"stop_services": `postgresql@14-main, tomcat.service sap\x2dhost`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lj.Params["stop_services"]; got != `postgresql@14-main,tomcat.service,sap\x2dhost` {
+		t.Fatalf("kept as %q", got)
 	}
 	win := agentOf(t, m, "win", "00:11:22:33:44:02", "windows", false)
 	for _, bad := range []string{"SQL Server (MSSQLSERVER)x'y", "a|b", "x`y", "$(calc)", strings.Repeat("a", 81)} {
@@ -182,6 +199,26 @@ func TestStopServicesSetting(t *testing.T) {
 	}
 	if err := checkJobParams(map[string]string{"shadow_set": "maybe"}); err == nil {
 		t.Fatal("shadow_set=maybe was taken")
+	}
+}
+
+// What a job says of the set reaches the order of its copies.
+func TestShadowSetInTheOrder(t *testing.T) {
+	for v, want := range map[string]Command{"": {}, "on": {}, "off": {NoShadowSet: true}, "read-only": {ReadOnlySet: true}} {
+		m, j, src := winRig(t)
+		if err := checkJobParams(map[string]string{"shadow_set": v}); v != "" && err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		j.Params = map[string]string{"shadow_set": v}
+		err := m.startPass(j, false)
+		m.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c := lastCmd(m, src); c.Cmd != "sync" || c.NoShadowSet != want.NoShadowSet || c.ReadOnlySet != want.ReadOnlySet {
+			t.Fatalf("shadow_set=%q: %q, no set %v, read-only %v", v, c.Cmd, c.NoShadowSet, c.ReadOnlySet)
+		}
 	}
 }
 
@@ -367,7 +404,7 @@ func TestServicesStayStoppedAfterTheCutover(t *testing.T) {
 		t.Fatalf("the report: %v, %v", r.StopSvc, r.SvcLeftStop)
 	}
 	// The new VM starts them: said first, the old machine second.
-	if !loggedIn(j, "the new VM starts the services that were stopped before the final copy (SQLSERVERAGENT, MSSQLSERVER) by itself") {
+	if !loggedIn(j, "the new VM starts the services that were stopped for the final copy (SQLSERVERAGENT, MSSQLSERVER) by itself") {
 		t.Fatalf("the log does not say that the new VM starts them: %v", j.Log)
 	}
 	// A source that was shut down: nothing stays stopped on it (stopping
@@ -386,6 +423,13 @@ func TestServicesStayStoppedAfterTheCutover(t *testing.T) {
 	// not say what it stopped" although it had: the word is kept past done.
 	if !r.SvcHeard || strings.Join(r.SvcStopped, ",") != "SQLSERVERAGENT,MSSQLSERVER" || !j.SvcFinalHeard {
 		t.Fatalf("the report after the cutover: heard %v, stopped %v", r.SvcHeard, r.SvcStopped)
+	}
+	// The adaptation placed their start at the first start: said so.
+	j.SrcServices, j.SrcSvcStopped = []string{"MSSQLSERVER"}, []string{"MSSQLSERVER"}
+	j.Passes = append(j.Passes, Pass{Final: true, OK: true, Finalize: "[finalize] Windows: the first start starts the services that hcimig stopped before the final copy, as soon as the network is set: MSSQLSERVER"})
+	m.srcServicesTick()
+	if !loggedIn(j, "(MSSQLSERVER) at its first start, as soon as its network is set") {
+		t.Fatalf("not said that the first start starts them: %v", j.Log)
 	}
 	n := len(j.Log)
 	m.srcServicesTick()
@@ -425,7 +469,7 @@ func TestServicesWhenTheSourceIsSilent(t *testing.T) {
 	m.srcServicesTick()
 	warned := 0
 	for _, l := range j.Log {
-		if strings.Contains(l, "SERVICES MAY STILL BE STOPPED ON THE SOURCE") && strings.Contains(l, `net start "MSSQLSERVER"`) {
+		if strings.Contains(l, "services may still be stopped on the source") && strings.Contains(l, `net start "MSSQLSERVER"`) {
 			warned++
 		}
 	}
@@ -456,7 +500,7 @@ func TestServicesNeverSaidStopped(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.mu.Lock()
-	if !loggedIn(j, "THE CHOSEN SERVICES WERE NOT STOPPED, as far as hcimig knows") {
+	if !loggedIn(j, "the chosen services were not stopped, as far as hcimig knows") {
 		t.Fatalf("not said: %v", j.Log)
 	}
 	m.mu.Unlock()
@@ -471,7 +515,7 @@ func TestServicesNeverSaidStopped(t *testing.T) {
 	m.report(src.ID, src.Secret, &Report{Job: j.ID, Pass: j.PassNo, Done: true})
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if loggedIn(j, "WERE NOT STOPPED") {
+	if loggedIn(j, "were not stopped") {
 		t.Fatalf("a source that said \"none was running\" is warned about: %v", j.Log)
 	}
 }
@@ -515,7 +559,7 @@ func TestShadowNoteOfACopy(t *testing.T) {
 	if j.Shadow == nil || j.Shadow.Mode != "volumes" || len(j.Passes) == 0 || j.Passes[len(j.Passes)-1].Shadow != "volumes" {
 		t.Fatalf("not kept: %+v, passes %+v", j.Shadow, j.Passes)
 	}
-	if loggedIn(j, "the FINAL copy of this Windows machine") {
+	if loggedIn(j, "the final copy of this Windows machine") {
 		t.Fatal("an ordinary copy is warned about as a final one")
 	}
 	if err := m.startPass(j, true); err != nil {
@@ -526,7 +570,7 @@ func TestShadowNoteOfACopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.mu.Lock()
-	if !loggedIn(j, "the FINAL copy of this Windows machine was read from a shadow copy per volume") || !loggedIn(j, "seconds apart") {
+	if !loggedIn(j, "the final copy of this Windows machine was read from a shadow copy per volume") || !loggedIn(j, "seconds apart") {
 		t.Fatalf("no warning: %v", j.Log)
 	}
 	m.mu.Unlock()
@@ -543,10 +587,10 @@ func TestShadowNoteOfACopy(t *testing.T) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if j.Shadow == nil || j.Shadow.Mode != "writers" || loggedIn(j, "the FINAL copy of this Windows machine") {
+	if j.Shadow == nil || j.Shadow.Mode != "writers" || loggedIn(j, "the final copy of this Windows machine") {
 		t.Fatalf("a set with its writers is warned about: %+v, %v", j.Shadow, j.Log)
 	}
-	if w := shadowWords(&ShadowNote{Mode: "writers", Volumes: []string{"C:"}, Writers: []string{"a"}, Failed: []string{"SqlServerWriter: failed while freezing"}}); !strings.Contains(w, "did NOT do their part: SqlServerWriter") {
+	if w := shadowWords(&ShadowNote{Mode: "writers", Volumes: []string{"C:"}, Writers: []string{"a"}, Failed: []string{"SqlServerWriter: failed while freezing"}}); !strings.Contains(w, "did not do their part: SqlServerWriter") {
 		t.Fatalf("words: %s", w)
 	}
 	if !shadowWeak(&ShadowNote{Mode: "set"}) || shadowWeak(good) || !shadowWeak(&ShadowNote{Mode: "writers", Apart: []string{"F:"}}) {
@@ -561,13 +605,18 @@ func TestStopServiceCandidates(t *testing.T) {
 	if got := StopServiceCandidates(win); len(got) != 2 || got[0] != "MSSQLSERVER" || got[1] != "W3SVC" {
 		t.Fatalf("%v", got)
 	}
-	if got := StopServiceCandidates(&Node{Machine: &inventory.Machine{Platform: "linux", StopCandidates: []string{"mysql"}}}); got != nil {
-		t.Fatalf("offered for Linux: %v", got)
+	lin := &Node{Machine: &inventory.Machine{Platform: "linux", StopCandidates: []string{"postgresql@14-main.service"}}}
+	if got := StopServiceCandidates(lin); got != nil {
+		t.Fatalf("offered for a Linux agent that stops nothing: %v", got)
+	}
+	lin.Knows = []string{KnowsServices}
+	if got := StopServiceCandidates(lin); len(got) != 1 {
+		t.Fatalf("not offered for Linux: %v", got)
 	}
 }
 
 // The services of the roles found on a Windows agent source are offered
-// for "Services to stop before the final copy" when nothing else named
+// for "Services to stop for the final copy" when nothing else named
 // any, in the order to stop them; never for another kind of source.
 func TestStopCandidatesComeFromTheRolesFound(t *testing.T) {
 	roles := []inventory.Role{{Kind: inventory.RoleSQL, Name: "MSSQLSERVER", Evidence: "service MSSQLSERVER", Stop: []string{"SQLSERVERAGENT", "MSSQLSERVER"}}}

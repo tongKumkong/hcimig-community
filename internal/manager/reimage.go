@@ -23,12 +23,23 @@ import (
 // first copy was cut short is not: what it has of that copy would be
 // compared again from the start.
 
-// RecordLost is Job.RecordLost: when the new VM lost its record of what is
-// on its disks, and whether hcimig restarted it from the boot image
-// (reimage) or something else did (its platform, a person).
+// RecordLost is Job.RecordLost: when the record the next copy would have gone
+// by was lost. It is the new VM's record of what is on its disks, and Reimage
+// says whether hcimig restarted it from the boot image or something else did
+// (its platform, a person); or it is the source's (Source).
 type RecordLost struct {
 	At      time.Time `json:"at"`
 	Reimage bool      `json:"reimage,omitempty"`
+	// Source: it is not the new VM's record of its disks that is gone, but
+	// the record of what was written that the agent on the source held in
+	// its memory (agentrecord.go).
+	Source bool `json:"source,omitempty"`
+	// Moved (with Source): the VM is on another Hyper-V host, and the record
+	// stayed on the old one (vmmoved.go).
+	Moved bool `json:"moved,omitempty"`
+	// Stray: a copy that this manager did not order wrote to the new VM
+	// (notordered.go).
+	Stray bool `json:"stray,omitempty"`
 	// Copy: the manager started a copy by itself to make the record again
 	// (receiverRun). A person's pause stops it or takes it out of its line;
 	// resume starts it again (the lab, release 144: after pause and resume
@@ -36,23 +47,12 @@ type RecordLost struct {
 	Copy bool `json:"copy,omitempty"`
 }
 
-// owedCopyAgain starts again, after a person's resume, the copy the manager
-// had started by itself to make the new VM's record again (RecordLost.Copy)
-// when the pause stopped it or took it out of its line. m.mu held.
-func (m *Manager) owedCopyAgain(j *Job) {
-	r := j.RecordLost
-	if r == nil || !r.Copy || j.busy != "" || j.QueuedAt != nil || j.State != "synced" && j.State != "ready" {
-		return
+// copyWords: the copy that the manager starts by itself (Copy).
+func (r *RecordLost) copyWords() string {
+	if r.Stray {
+		return "the copy that puts the new VM's disks right"
 	}
-	if err := m.startPass(j, false); err != nil {
-		j.logStep(trace.Warn, "destination.restarted", trace.PhFail, "the copy that makes the new VM's record of its disks again (it was paused) could not be started again: "+err.Error()+". Run a copy before the cutover, or the cutover compares everything first, with the source on", nil)
-		return
-	}
-	what := "started again"
-	if j.QueuedAt != nil {
-		what = "back in the line: it waits its turn and then starts by itself"
-	}
-	j.logStep(trace.Info, "destination.restarted", trace.PhOK, "resumed: the copy that makes the new VM's record of its disks again (the pause stopped it) is "+what, nil)
+	return "the copy that makes the new VM's record of its disks again"
 }
 
 // hadGoodCopy: a copy onto the new VM ended well (not a final one).
@@ -73,12 +73,21 @@ func (m *Manager) recordLost(j *Job) {
 	}
 }
 
-// recordLostWords: why the new VM has no record, in words ("" when it has
-// one).
+// recordLostWords: why there is no record the next copy could go by, in
+// words ("" when none was lost).
 func recordLostWords(j *Job) string {
 	r := j.RecordLost
 	if r == nil {
 		return ""
+	}
+	if r.Stray {
+		return "a copy that this manager did not order wrote to the new VM (seen at " + r.At.Format("15:04 MST") + "; the source was set back to a snapshot with its memory, a copy of it was started, or it had stood still for long)"
+	}
+	if r.Moved {
+		return "the record of what was written since the last copy stayed on the Hyper-V host the VM was on before (it was found on another one at " + r.At.Format("15:04 MST") + ")"
+	}
+	if r.Source {
+		return "the agent on the source has no record any more of what was written since the last copy (since " + r.At.Format("15:04 MST") + ": its program was started anew, or the record was ended there)"
 	}
 	how := "the new VM was restarted"
 	if r.Reimage {
@@ -120,6 +129,12 @@ func (m *Manager) receiverOlder(j *Job) string {
 	return n.Version
 }
 
+// vmOlderText: the final copy of a new VM of the older build v begins.
+func vmOlderText(j *Job, v, mv string) string {
+	return fmt.Sprintf("the new VM still runs the boot image of build %s, this manager is build %s: the older one adapts the copied system. To use the current one, restart the new VM from the current image before a cutover "+
+		"(hcimig ctl reimage %s; the next copy then compares the disks once in full)", v, mv, j.Name)
+}
+
 // reimage restarts the job's new VM from the current boot image. m.mu held;
 // released during the platform calls.
 func (m *Manager) reimage(j *Job, why string) error {
@@ -129,10 +144,10 @@ func (m *Manager) reimage(j *Job, why string) error {
 	switch j.State {
 	case "provisioned", "ready", "synced", "failed":
 	default:
-		return fmt.Errorf("the new VM cannot be restarted while the job is %s", j.State)
+		return fmt.Errorf("the new VM cannot be restarted now: this machine is %s", stateWords(j.State))
 	}
 	if j.busy != "" {
-		return errors.New("the new VM is busy: " + j.busy)
+		return errBusy(j.busy)
 	}
 	drv, err := m.driverFor(j)
 	if err != nil {
@@ -140,7 +155,7 @@ func (m *Manager) reimage(j *Job, why string) error {
 	}
 	ri, ok := drv.(dest.Reimager)
 	if !ok || drv.Manual() {
-		return errors.New("hcimig does not operate this destination: restart the VM from the current hcimig ISO on the platform")
+		return errors.New("hcimig does not operate this destination: download its boot image again on the machine's page and start the VM from it on the platform. What was copied stays, and the next copy compares everything once")
 	}
 	m.traceDriver(drv, j)
 	from := m.receiverOlder(j)
@@ -148,23 +163,42 @@ func (m *Manager) reimage(j *Job, why string) error {
 	j.logStep(trace.Info, "provision.reimage", trace.PhStart, fmt.Sprintf("the new VM %q is restarted from the current boot image (%s): it runs build %s, this manager is build %s",
 		j.VM.Name, why, orUnknown(from), m.cfg.Version), trace.F{"vmid": j.VM.ID, "from": from, "to": m.cfg.Version})
 	rcv := m.Nodes[j.Receiver]
-	if err := m.platform(j, "restarting the new VM from the current boot image", func() error { return ri.Reimage(j.VM) }); err != nil {
+	j.VM.OwnDisk = false
+	// Whatever address it has afterwards, it is this VM (newvmback.go): on
+	// disk first, for a manager that is stopped meanwhile.
+	silent, back := m.newVMSilent(j), j.NewVMBack
+	j.NewVMBack = &NewVMBack{At: time.Now().UTC()}
+	m.durable(j)
+	if err := m.platform(j, "restarting the new VM from the current boot image", func() error {
+		if err := m.cardsBack(j, drv); err != nil {
+			return err
+		}
+		return ri.Reimage(j.VM)
+	}); err != nil {
+		j.NewVMBack = back
 		j.logStep(trace.Warn, "provision.reimage", trace.PhFail, "the new VM could not be restarted from the current boot image: "+err.Error(), nil)
-		return fmt.Errorf("the new VM could not be restarted from the current boot image: %v", err)
+		return fmt.Errorf("the new VM could not be restarted from the current boot image: %w", err)
 	}
+	j.VMCardsOff = nil
 	if rcv != nil {
 		rcv.switchedOff() // what reported in until now no longer runs
+	}
+	j.NewVMBack = &NewVMBack{At: time.Now().UTC()}
+	if silent {
+		j.Claimed = nil // most likely this VM; another one is noticed when both report
 	}
 	m.newJobToken(j, "its new VM was restarted from the current boot image")
 	if td, ok := drv.(dest.ToolsDropper); ok && td.ReimageDropsTools() && j.VM != nil {
 		j.VM.NoTools = true // said on the machine's page before the cutover
 	}
 	j.logStep(trace.Info, "provision.reimage", trace.PhOK, "the new VM was restarted from the current boot image; it reports in by itself", nil)
-	j.GivenUpSwitched = false
+	j.GivenUpSwitched, j.ImageAgain, j.ImageTries = false, nil, 0
 	if hadGoodCopy(j) {
 		// Its record of what is on its disks went with the restart: a
 		// cutover now compares everything first, with the source on.
-		j.Memo, j.RecordLost = nil, &RecordLost{At: time.Now().UTC(), Reimage: true}
+		if j.Memo = nil; j.strayWrote() == nil {
+			j.RecordLost = &RecordLost{At: time.Now().UTC(), Reimage: true}
+		}
 	}
 	m.backReimaged(j)
 	if j.State == "failed" && j.Receiver == "" {

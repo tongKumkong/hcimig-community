@@ -62,7 +62,13 @@ type Connection struct {
 	// Local: the VMs of this connection that the manager reads itself (no
 	// collector): kept so that reading starts again after a restart of the
 	// manager, without anybody adding them a second time.
-	Local    []CollectorVM `json:"local_vms,omitempty"`
+	Local []CollectorVM `json:"local_vms,omitempty"`
+	// Kept (nutanix): VMs that are no longer read, for which the cluster still
+	// holds something of hcimig's (keptthere.go).
+	Kept []*KeptThere `json:"kept_there,omitempty"`
+	// MemMost (Hyper-V): the most memory, in MB, that each VM of the host
+	// with dynamic memory was ever seen with, by its id (hypervmem.go).
+	MemMost  map[string]int64 `json:"mem_most,omitempty"`
 	checking bool
 	// hostCheckWhen: the time (the host's clock) of the last check report
 	// taken from this connection's Hyper-V host (nodeChecks).
@@ -70,6 +76,8 @@ type Connection struct {
 	password      string
 	// signedAt: when a person signed in to it again (signin.go).
 	signedAt time.Time
+	// worked: when the platform last took the manager's own sign-in.
+	worked time.Time
 	// fresh: a sign-in a person is entering now (not yet kept): always
 	// tried, whatever was noted for the one held before (signin.go).
 	fresh bool
@@ -100,11 +108,18 @@ type child struct {
 	done    bool
 	err     string
 	renew   bool // told to end for the connection's new sign-in: started again (renewReaders)
+	// A reader that ended by itself is started again (localreaders.go).
+	password string // the sign-in it was started with
+	tries    int    // starts again in a row
+	lastErr  string // why the one before it ended
+	quit     bool   // the manager ends: not started again
+	full     bool   // not started: no memory for it (readerWaits)
 }
 
 type connState struct {
 	mu       sync.Mutex
 	children map[string]*child // key: connection + "/" + vm ref
+	fullSaid time.Time         // when it was last said that there is no memory for more
 }
 
 var conns connState
@@ -454,6 +469,7 @@ func (m *Manager) hConnection(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, map[string]interface{}{"ok": true, "removing": pending, "command": manual})
 			return
 		}
+		m.keptGoodbye(c)
 		delete(m.Conns, c.Name)
 		m.forgetListing(c.Name)
 		m.scpc.forget(c.Name)
@@ -511,7 +527,17 @@ func (m *Manager) hConnection(w http.ResponseWriter, r *http.Request) {
 	case len(parts) == 2 && (parts[1] == "collector" || parts[1] == "collector/update"):
 		m.hCollector(w, r, c)
 	case len(parts) == 2 && parts[1] == "attach" && r.Method == http.MethodPost:
-		if err := m.attachVM(c, r.URL.Query().Get("vm"), r.URL.Query().Get("name")); err != nil {
+		word := ""
+		if r.URL.Query().Get("disk_may_move") == "yes" {
+			word = whoOf(r)
+		}
+		err := m.attachOnWord(c, r.URL.Query().Get("vm"), r.URL.Query().Get("name"), word)
+		var ask *diskMayMove
+		if errors.As(err, &ask) {
+			writeJSON(w, 409, map[string]string{"error": err.Error(), "code": "disk_may_move", "vm": ask.vm})
+			return
+		}
+		if err != nil {
 			failKind(w, err)
 			return
 		}
@@ -539,6 +565,12 @@ func (m *Manager) hConnection(w http.ResponseWriter, r *http.Request) {
 // manager that enrolls like any other source. The login is handed to it on
 // its standard input, not on the command line or in the environment.
 func (m *Manager) attachVM(c *Connection, ref, name string) error {
+	return m.attachOnWord(c, ref, name, "")
+}
+
+// attachOnWord is attachVM with the name of the person who said that an HCI
+// VM is started although its disks may be moved to IDE by it (hciSourceAdd).
+func (m *Manager) attachOnWord(c *Connection, ref, name, word string) error {
 	if ref == "" {
 		return errors.New("which VM?")
 	}
@@ -557,13 +589,20 @@ func (m *Manager) attachVM(c *Connection, ref, name string) error {
 		return err
 	}
 	if c.Kind == "hci" {
-		return m.hciSourceAdd(c, ref, name) // started from the boot image (hcisource.go)
+		return m.hciSourceAdd(c, ref, name, word) // started from the boot image (hcisource.go)
 	}
 	if c.Kind == "hyperv" {
 		// Only the host agent on that host can read its VMs.
+		id := strings.ToLower(ref)
+		m.mu.Lock()
+		l := m.followTo(c, map[string]bool{id: true})[id]
+		m.mu.Unlock()
+		if l.job != "" {
+			return errors.New("this VM is added already: " + l.text)
+		}
 		handled, err := m.attachViaCollector(c, ref, name)
 		if !handled && err == nil {
-			err = fmt.Errorf("the hcimig host agent on %s is not reporting: run the command from Add a machine > Hyper-V VM on it again", c.Name)
+			err = errors.New(hostSilentText(c.Name))
 		}
 		return err
 	}
@@ -588,9 +627,15 @@ func (m *Manager) attachVM(c *Connection, ref, name string) error {
 	}
 	if ch := conns.children[key]; ch != nil && !ch.done {
 		conns.mu.Unlock()
-		return errors.New("this VM is already added")
+		return errAlreadyAdded
 	}
 	conns.mu.Unlock()
+	m.mu.Lock()
+	ran := m.readerRan(c, ref)
+	m.mu.Unlock()
+	if err := readersFull(); err != nil && !ran {
+		return err
+	}
 	self, err := os.Executable()
 	if err != nil {
 		return err
@@ -604,28 +649,15 @@ func (m *Manager) attachVM(c *Connection, ref, name string) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	ch := &child{cmd: cmd, conn: c.Name, vm: ref, name: name, started: time.Now()}
+	ch := &child{cmd: cmd, conn: c.Name, vm: ref, name: name, started: time.Now(), password: c.password}
 	conns.mu.Lock()
+	if old := conns.children[key]; old != nil {
+		ch.tries, ch.lastErr = old.tries, old.err
+	}
 	conns.children[key] = ch
 	conns.mu.Unlock()
 	m.rememberLocal(c, ref, name)
-	go func() {
-		err := cmd.Wait()
-		conns.mu.Lock()
-		ch.done = true
-		if err != nil {
-			ch.err = err.Error() + ": " + logw.last
-		}
-		renew := ch.renew && conns.children[key] == ch
-		conns.mu.Unlock()
-		if renew {
-			m.ResumeLocal(ch.conn)
-			return
-		}
-		if err != nil {
-			m.tr.Event(trace.Warn, "connection", fmt.Sprintf("agentless source for VM %s ended", ref), trace.F{"vm": ref, "error": ch.err})
-		}
-	}()
+	go func() { m.readerEnded(ch, cmd.Wait(), logw.last) }()
 	return nil
 }
 
@@ -640,7 +672,19 @@ func (m *Manager) detachVM(c *Connection, ref string) error {
 		return m.hciSourceRemove(c, ref) // put back as it was (hcisource.go)
 	}
 	m.mu.Lock()
-	found := false
+	found := m.endReader(c, ref)
+	m.mu.Unlock()
+	if !found {
+		return errors.New("this VM is not being read")
+	}
+	m.tr.Done("collector.detach", fmt.Sprintf("stopped reading VM %s of %s", ref, c.Name), trace.F{"vm": ref, "connection": c.Name})
+	return nil
+}
+
+// endReader ends the reader of one VM and takes it from the lists of those
+// started again after a restart; false when it was on none. m.mu held.
+func (m *Manager) endReader(c *Connection, ref string) (found bool) {
+	c = m.curConn(c)
 	if col, n := m.collectorOf(c); col != nil {
 		var keep []CollectorVM
 		for _, v := range col.VMs {
@@ -656,15 +700,11 @@ func (m *Manager) detachVM(c *Connection, ref string) error {
 		}
 		m.save()
 	}
-	m.mu.Unlock()
-	if m.forgetLocal(c, ref) {
+	if m.forgetLocalLocked(c, ref) {
 		found = true // listed for after a restart, even if its reader is not running now
 	}
 	if c.Kind == "nutanix" {
-		m.mu.Lock()
-		cc := *m.curConn(c)
-		m.mu.Unlock()
-		go m.nutanixRelease(&cc, ref)
+		m.nutanixRelease(c, ref)
 	}
 	conns.mu.Lock()
 	if ch := conns.children[c.Name+"/"+ref]; ch != nil {
@@ -675,11 +715,7 @@ func (m *Manager) detachVM(c *Connection, ref string) error {
 		delete(conns.children, c.Name+"/"+ref)
 	}
 	conns.mu.Unlock()
-	if !found {
-		return errors.New("this VM is not being read")
-	}
-	m.tr.Done("collector.detach", fmt.Sprintf("stopped reading VM %s of %s", ref, c.Name), trace.F{"vm": ref, "connection": c.Name})
-	return nil
+	return found
 }
 
 // rememberLocal notes that the manager itself reads this VM, for after a
@@ -701,6 +737,11 @@ func (m *Manager) rememberLocal(c *Connection, ref, name string) {
 func (m *Manager) forgetLocal(c *Connection, ref string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.forgetLocalLocked(c, ref)
+}
+
+// forgetLocalLocked is forgetLocal with m.mu held.
+func (m *Manager) forgetLocalLocked(c *Connection, ref string) bool {
 	c = m.curConn(c)
 	var keep []CollectorVM
 	for _, v := range c.Local {
@@ -745,11 +786,14 @@ func (m *Manager) ResumeLocal(only string) {
 			continue
 		}
 		err := m.attachVM(t.c, t.vm, t.nm)
+		var full *noRoomError
 		switch {
+		case errors.As(err, &full):
+			m.readerWaits(t.c, t.vm, t.nm, err)
 		case err == nil:
 			m.tr.Event(trace.Info, "connection", fmt.Sprintf("reading VM %s of %s again (it was being read before the manager restarted)", t.nm, t.c.Name),
 				trace.F{"vm": t.vm, "connection": t.c.Name})
-		case strings.Contains(err.Error(), "already added"):
+		case errors.Is(err, errAlreadyAdded):
 		default:
 			m.tr.Event(trace.Warn, "connection", fmt.Sprintf("VM %s of %s could not be read again after the restart: %v", t.nm, t.c.Name, err),
 				trace.F{"vm": t.vm, "connection": t.c.Name, "error": err.Error()})
@@ -784,17 +828,6 @@ func (l *lineLog) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// StopChildren ends the agentless sources when the manager exits.
-func StopChildren() {
-	conns.mu.Lock()
-	defer conns.mu.Unlock()
-	for _, ch := range conns.children {
-		if !ch.done && ch.cmd.Process != nil {
-			ch.cmd.Process.Signal(os.Interrupt)
-		}
-	}
-}
-
 // addConnection stores a signed-in connection; its password is registered
 // as a secret so it is masked in every log.
 func (m *Manager) addConnection(c *Connection) {
@@ -810,6 +843,7 @@ func (m *Manager) addConnection(c *Connection) {
 		if c.Local == nil {
 			c.Local = old.Local // and the VMs the manager reads itself
 		}
+		c.Kept = old.Kept // and what is still to be taken off the cluster
 	}
 	c.fresh = false
 	old := m.Conns[c.Name]

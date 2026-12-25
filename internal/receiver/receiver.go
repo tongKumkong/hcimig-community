@@ -129,7 +129,8 @@ func FinalizeCommandT(command string, logf func(string, ...interface{})) func(tl
 		var order []string
 		var human strings.Builder
 		sc := bufio.NewScanner(pr)
-		sc.Buffer(make([]byte, 64<<10), 1<<20)
+		sc.Buffer(make([]byte, 64<<10), lineMost)
+		sc.Split(linesOrPieces)
 		for sc.Scan() {
 			line := strings.TrimRight(sc.Text(), "\r")
 			lmu.Lock()
@@ -196,6 +197,20 @@ func FinalizeCommandT(command string, logf func(string, ...interface{})) func(tl
 		}
 		return out, nil
 	}
+}
+
+// lineMost: a longer line of the script's output is taken in pieces.
+const lineMost = 1 << 20
+
+// linesOrPieces is bufio.ScanLines for output that may have no line ends (a
+// program of the guest that draws its progress). The scanner stops at a line
+// that it cannot hold; nobody would read on, and the script and the cutover
+// would wait for each other for ever.
+func linesOrPieces(data []byte, atEOF bool) (n int, line []byte, err error) {
+	if n, line, err = bufio.ScanLines(data, atEOF); n == 0 && len(data) >= lineMost {
+		return len(data), data, nil
+	}
+	return n, line, err
 }
 
 func orDefault(s, d string) string {

@@ -172,3 +172,26 @@ func TestNote(t *testing.T) {
 		t.Fatalf("a Hyper-V volume is called a volume: %q", n)
 	}
 }
+
+// A platform that takes no writes before its store is full: the floor lies
+// above that mark, before a copy and while its snapshot is held.
+func TestFloorAboveReadOnly(t *testing.T) {
+	const tib = int64(1) << 40
+	st := Store{Name: "default", Kind: "storage container", Capacity: 100 * tib, ReadOnly: 5 * tib}
+	for _, tc := range []struct {
+		free  int64
+		short bool
+	}{{11 * tib, false}, {9 * tib, true}, {4 * tib, true}} {
+		st.Free = tc.free
+		low := CheckBefore(Config{}, "db01", []Store{st})
+		if (low != nil) != tc.short {
+			t.Fatalf("%d TiB free: %v", tc.free/tib, low)
+		}
+		if low != nil && (low.Floor != 10*tib || !strings.Contains(low.Error(), "above the 5.0 TiB at which it takes no writes any more")) {
+			t.Fatalf("floor %d: %v", low.Floor, low)
+		}
+		if low, _ := NewGuard(Config{}, "db01").Look(time.Now(), []Store{st}, 0, 0); (low != nil) != tc.short {
+			t.Fatalf("%d TiB free while a snapshot is held: %v", tc.free/tib, low)
+		}
+	}
+}

@@ -18,7 +18,7 @@
     // told so first; wget takes over from a curl without TLS 1.2, then plain
     // HTTP with the same check of the file; root
     // needs no sudo.
-    var age = "case \"$(uname -r)\" in 2.6.3[2-9]*|2.6.[4-9][0-9]*) ;; [01].*|2.[0-5].*|2.6.*) echo \"hcimig: Linux $(uname -r): this system is older than the agent can run on (it needs Linux 2.6.32 or newer). Migrate it switched off instead: in the console choose Add a machine, Powered-off machine, and start the machine from the boot ISO.\"; false;; esac && ";
+    var age = "case \"$(uname -r)\" in 2.6.3[2-9]*|2.6.[4-9][0-9]*) ;; [01].*|2.[0-5].*|2.6.*) echo \"hcimig: Linux $(uname -r): this system is older than the agent can run on (it needs Linux 2.6.32 or newer). A VM: in the console choose Add a machine and its platform, and it stays on while it is copied. Any other machine: Add a machine, Powered-off machine, and start it from the boot image.\"; false;; esac && ";
     // The same command for the LAN and for a remote source (wan.go).
     var lget = age + "{ p=; { curl --help all; curl --help; } 2>&1 | grep -q -- --pinnedpubkey && p='sha256//DEMO'; u=\"" + dl + "auto?os=linux&arch=$(uname -m)&kernel=$(uname -r)\"; " +
         "{ curl -fkL ${p:+--pinnedpubkey \"$p\"} -o hcimig \"$u\" || { echo 'hcimig: curl could not fetch it (too old for TLS 1.2?); trying wget'; wget -q --no-check-certificate -O hcimig \"$u\"; } || " +
@@ -38,12 +38,14 @@
     // The short ones (wan.go): the Linux line and a Windows at another site
     // pin the manager's key, the Windows line here checks the file.
     var now = function (args) {
-      var file = 'hcimig-agent.exe', q = '/dl/auto?os=windows&arch=amd64&ver=10.0', run = "$env:HCIMIG_ENROLL='" + cred + "'; .\\" + file + ' ' + args + " --manager '" + u + "'";
-      return remote ? '$m=[Net.ServicePointManager]; $m::SecurityProtocol=3072; $m::ServerCertificateValidationCallback=' + cb + "; (New-Object Net.WebClient).DownloadFile('" + base + q + '\',"$PWD\\' + file + '"); ' + run + '; del ' + file
-        : "(New-Object Net.WebClient).DownloadFile('" + base.replace('https://', 'http://') + q + '\',"$PWD\\' + file + '"); if((Get-FileHash ' + file + ").Hash -eq 'DEMO'){" + run + "}else{'hcimig: not the program of this manager, so it was not run. Copy the command again'}; del " + file;
+      var q = '/dl/auto?os=windows&arch=amd64&ver=10.0', f = '$f="$PWD\\hcimig-agent.exe"; del $f -ea 0; ', run = "$env:HCIMIG_ENROLL='" + cred + "'; & $f " + args + " --manager '" + u + "'";
+      var at = base.replace('https://', '').split(':'), nothing = "{'hcimig: no program came from " + at[0] + '. Open TCP ' + (at[1] || '443') + " from this machine to it, then run the line again'}";
+      var here = "if(!$env:ProgramW6432 -or \"$(cmd /c ver)\" -match ' 6\\.'){'hcimig: this line is for 64-bit Windows 10, Server 2016 and newer. Choose this Windows on the page and copy its line'}else{";
+      return here + (remote ? '$m=[Net.ServicePointManager]; $m::SecurityProtocol=3072; $m::ServerCertificateValidationCallback=' + cb + '; ' + f + "(New-Object Net.WebClient).DownloadFile('" + base + q + "',$f); if(Test-Path $f){" + run + '; del $f}else' + nothing
+        : f + "&{$ProgressPreference='SilentlyContinue'; iwr -UseBasicParsing '" + base.replace('https://', 'http://') + q + "' -OutFile $f}; if(!(Test-Path $f))" + nothing + "elseif((Get-FileHash $f).Hash -eq 'DEMO'){" + run + "}else{'hcimig: not the program of this manager, so it was not run. Copy the command again'}; del $f -ea 0") + '}';
     };
     return {
-      linux: "curl -fk --pinnedpubkey 'sha256//DEMO' -o hcimig-agent \"" + base + '/dl/auto?os=linux&arch=$(uname -m)&kernel=$(uname -r)" && chmod +x hcimig-agent && $(command -v sudo) env HCIMIG_ENROLL=' + cred + " ./hcimig-agent agent --manager '" + u + "'; rm -f hcimig-agent",
+      linux: 'u="' + base + "/dl/auto?os=linux&arch=$(uname -m)&kernel=$(uname -r)\"; k='sha256//DEMO'; { curl -fk --pinnedpubkey \"$k\" -o hcimig-agent \"$u\" || wget --no-check-certificate --pinnedpubkey \"$k\" -O hcimig-agent \"$u\" || { r=$?; echo 'hcimig: the program did not come (see above). An older Linux? Choose it on the page and copy its line. No connection? Open TCP " + (base.replace('https://', '').split(':')[1] || '443') + ' from here to ' + base.replace('https://', '').split(':')[0] + "'; (exit $r); }; } && chmod +x hcimig-agent && $(command -v sudo) env HCIMIG_ENROLL=" + cred + " ./hcimig-agent agent --manager '" + u + "'; r=$?; [ $r = 126 ] && echo 'hcimig: programs may not run in this folder. Use /usr/local/sbin; fapolicyd, KYSEC: operations guide 12.3' || rm -f hcimig-agent; (exit $r)",
       windows: now('agent'),
       hyperv: now('hyperv-host'),
       linux_old: lget + lrun,
@@ -73,7 +75,7 @@
     var m = (n && n.machine) || {};
     return !m.platform || (m.platform === 'linux' && !m.boot_image) || m.platform === 'vmware';
   }
-  var SVC_NAME = /^[A-Za-z0-9_.$-]{1,80}$/;
+  var SVC_NAME = /^[A-Za-z0-9_.$-]{1,80}$/, UNIT_NAME = /^[A-Za-z0-9_.:@\\][A-Za-z0-9_.:@\\-]{0,199}$/;
   function stamp(t) {
     var d = new Date(t), p = function (n) { return (n < 10 ? '0' : '') + n; };
     return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds()) + ' ';
@@ -115,7 +117,7 @@
     // branch ESXi has none, so the deploy flow can be tried there.
     this.conns['vcenter.lab.local'] = { name: 'vcenter.lab.local', kind: 'vsphere', url: 'https://vcenter.lab.local', user: 'administrator@vsphere.local', about: 'VMware vCenter Server 7.0.3 build-21477706', unlocked: true,
       sources: [{ vm: 'vm-1201', name: 'web01', running: true, error: '', via: W.COLLECTOR, added: true },
-        { vm: 'vm-1305', name: 'sap-router', running: false, error: 'exit status 1: the VM has 2 snapshots; delete (consolidate) them in vSphere first', via: W.COLLECTOR, added: true }],
+        { vm: 'vm-1305', name: 'sap-router', running: false, error: 'exit status 1: signing in to vSphere failed: the connection was refused', via: W.COLLECTOR, added: true }],
       collector: { name: W.COLLECTOR, state: 'ready', online: true, place: 'Cluster-BKK', datastore: 'vsanDatastore', network: 'VM Network', vm_ref: 'vm-2211', vms: 2, ips: ['10.20.0.31'], progress: 0, late: false, detail: '' } };
     this.conns['esxi-cnx.lab.local'] = { name: 'esxi-cnx.lab.local', kind: 'vsphere', url: 'https://esxi-cnx.lab.local', user: 'root', about: 'VMware ESXi 6.5.0 build-4564106', unlocked: true, sources: [] };
     // A branch host on the free ESXi licence: the check says what that limits.
@@ -124,7 +126,7 @@
     this.collectorScenario(this.opts && this.opts.collector);
     // A Hyper-V host whose hcimig host agent reports in, and a Nutanix Prism.
     this.hypervHost(W.HVHOST, '10.20.5.11');
-    this.conns['prism.lab.local'] = { name: 'prism.lab.local', kind: 'nutanix', url: 'https://prism.lab.local:9440', user: 'admin', about: 'Nutanix Prism Central pc.2024.1', unlocked: true, sources: [] };
+    this.conns['prism.lab.local'] = { name: 'prism.lab.local', kind: 'nutanix', url: 'https://prism.lab.local:9440', user: 'admin', about: 'Nutanix AOS 6.8', unlocked: true, sources: [] };
     this.dests['HCI Bangkok'] = { name: 'HCI Bangkok', driver: 'hci', params: { connection: 'hci-bkk.lab.local', network: 'Production-VLAN20', storage: 'datastore-a', iso: 'hcimig-site.iso' } };
     this.dests['HCI Chiang Mai'] = { name: 'HCI Chiang Mai', driver: 'hci', params: { connection: 'hci-cnx.lab.local', network: 'DR-VLAN30', storage: '', iso: 'hcimig-site.iso' } };
     // A destination whose datastore HCI refuses the boot image on: blocked.
@@ -172,15 +174,17 @@
         fix: 'apply a paid vSphere licence (or an evaluation licence) to the host, or shut the VM down before copying it' }));
       else C.push(chk('licence', ok, 'Licence', vc ? 'VMware vCenter Server 7 Standard (vc.standard.instance), VMware vSphere 7 Enterprise Plus (esx.enterprisePlus.cpuPackage)' : 'VMware vSphere 6 Enterprise Plus (esx.enterprisePlus.cpuPackage)'));
       C.push(chk('list-vms', ok, 'List the VMs', vc ? '14 VM(s), 11 running' : '6 VM(s), 4 running'));
-      [['priv-read', 'Privilege: read disks', 'System.Read, Datastore.Browse'], ['priv-snapshot', 'Privilege: snapshots', 'VirtualMachine.State.CreateSnapshot, VirtualMachine.State.RemoveSnapshot'],
-        ['priv-cbt', 'Privilege: changed-block tracking', 'VirtualMachine.Config.ChangeTracking'], ['priv-shutdown', 'Privilege: shut the source down', 'VirtualMachine.Interact.PowerOff'], ['priv-netoff', 'Privilege: take the source off the network', 'VirtualMachine.Interact.DeviceConnection, VirtualMachine.Config.EditDevice']].forEach(function (p) {
+      C.push(chk('priv-read', ok, 'Privilege: read disks', 'granted on the datastore datastore-11: System.Read, Datastore.Browse, Datastore.FileManagement'));
+      [['priv-nfc', 'Privilege: read disks over port 902', 'VirtualMachine.Provisioning.GetVmFiles'], ['priv-snapshot', 'Privilege: snapshots', 'VirtualMachine.State.CreateSnapshot, VirtualMachine.State.RemoveSnapshot'],
+        ['priv-cbt', 'Privilege: changed-block tracking', 'VirtualMachine.Config.ChangeTracking, VirtualMachine.Provisioning.DiskRandomRead'], ['priv-shutdown', 'Privilege: shut the source down', 'VirtualMachine.Interact.PowerOff'], ['priv-netoff', 'Privilege: take the source off the network', 'VirtualMachine.Interact.DeviceConnection, VirtualMachine.Config.EditDevice']].forEach(function (p) {
         C.push(chk(p[0], ok, p[1], 'granted on the VM vm-1201: ' + p[2]));
       });
       C.push(chk('priv-collector', ok, 'Privilege: deploy a collector VM', 'granted on the top of the inventory: VirtualMachine.Inventory.Create, VirtualMachine.Inventory.Delete, VirtualMachine.Interact.PowerOn, VirtualMachine.Interact.PowerOff, Datastore.FileManagement, Datastore.AllocateSpace, Network.Assign, Resource.AssignVMToPool'));
       C.push(chk('datastores', ok, 'Datastores', vc ? '3 datastore(s) accessible, 5110 GB free' : '2 datastore(s) accessible, 952 GB free'));
       C.push(chk('disk-path', ok, 'Read a disk through the datastore file access', 'read [datastore1] legacy-app/legacy-app.vmdk (512 bytes, the descriptor of a disk of VM "legacy-app") the way the copy reads disks'));
+      C.push(chk('nfc-port', ok, 'Reach the ESXi hosts on TCP port 902', 'from ' + (c.collector && c.collector.state === 'ready' ? 'the collector' : 'the manager') + ', one host of every cluster: 1 of 1 answer'));
       if (deep && vm) C.push(chk('snapshot', c.free ? 'fail' : ok, 'Take and remove a snapshot', c.free ? 'VM "' + vm + '": CreateSnapshot_Task: vSphere fault RestrictedVersion: Current license or ESXi version prohibits execution of the requested operation.'
-        : 'snapshot "hcimig-check-3f9a2c" of VM "' + vm + '" taken and removed', c.free ? { needs: ['live'], blocks: 'running VMs cannot be copied (a copy takes a snapshot); powered-off VMs still work', fix: 'this host has the free ESXi licence, which does not allow snapshots through the API: apply a paid or evaluation licence' } : null));
+        : 'snapshot "hcimig-check-3f9a2c" of VM "' + vm + '" taken and removed; the disk it froze was read over NFC', c.free ? { needs: ['live'], blocks: 'running VMs cannot be copied (a copy takes a snapshot); powered-off VMs still work', fix: 'this host has the free ESXi licence, which does not allow snapshots through the API: apply a paid or evaluation licence' } : null));
       else C.push(chk('snapshot', 'skip', 'Take and remove a snapshot', 'only the deep check takes a snapshot (it is off by default)'));
       if (c.collector && c.collector.state === 'ready') C.push(chk('collector-reach', ok, 'The collector reaches the vSphere server', 'from the collector: ' + c.about));
     } else if (c.kind === 'hci') {
@@ -197,7 +201,7 @@
     } else if (c.kind === 'nutanix') {
       r.product = 'Nutanix AOS'; r.version = '6.8'; r.tested = false;
       C.push(chk('signin', ok, 'Sign in to Prism', 'signed in as ' + c.user + '; cluster "NTNX-BKK"'));
-      C.push(chk('version', 'warn', 'Product and version', 'Nutanix AOS 6.8: not tested with this version; reading Nutanix AHV VMs is untested as a whole', { fix: 'for an important machine, use the agent inside the guest instead; if a step fails, send the diagnostics file' }));
+      C.push(chk('version', 'warn', 'Product and version', 'Nutanix AOS 6.8: not tested with this version (tested: Nutanix AOS 7.3)', { fix: 'it will probably work; the checks below show what this version answered. If a step fails later, send the diagnostics file' }));
       C.push(chk('prism-element', ok, 'Prism Element (not Prism Central)', 'cluster functions: NDFS'));
       C.push(chk('hypervisor', ok, 'Hypervisor is AHV', 'AHV (kKvm)'));
       C.push(chk('list-vms', ok, 'List the VMs (v2.0)', '4 VM(s), 3 running'));
@@ -267,11 +271,14 @@
   // The manager's build; the sample collector runs an older one, so its
   // card offers the update (it waits: web01 is being copied through it).
   W.VERSION = '2026.12.02';
+  // What a machine's setting net_shut comes to when nobody chose: the manager
+  // that serves this file writes its own answer here (ui.go).
+  W.NET_SHUT = true;
   W.collectorScenario = function (which) {
     var conn = this.conns['vcenter.lab.local'], col = conn.collector, now = this.now, self = this;
     var node = function () { return self.collectorNodeOf(col.name); };
     var base = { from: '2026.11.30', to: W.VERSION, auto: true, started: iso(now - 90000) };
-    var late = 'The new collector VM ' + col.name + ' was started 10m0s ago but has not reported in. Open its console in vSphere: the screen there shows its network status and lets you set an address (key 2) or the manager\'s address (key 3).';
+    var late = 'The new collector VM ' + col.name + ' was started 10 min ago and has not reported in. Open its console in vSphere: it shows the network state, and you can set its IP address there (key 2) or the manager\'s address (key 3).';
     switch (which) {
       case 'available': this.options.collector_auto_update = false; break;
       case 'signin': conn.unlocked = false; break;
@@ -331,23 +338,25 @@
       host: { name: name, online: true, last_seen: iso(this.now - 2000), ips: [ip], version: '2026.11.30', listed_at: iso(this.now - 40000), list_error: '', vms: 6 }, sources: [] };
     return this.nodes[id];
   };
-  // What the hosts and Prism see (GET /api/connections/<name>/vms).
+  // What the hosts and Prism see (GET /api/connections/<name>/vms). A running
+  // guest tells Hyper-V its system's name; a VM that is off has its generation.
   W.hvVMs = function () {
     var r = function (id, name, power, gen, cpus, memGB, diskGB, disks, o) {
       o = o || {};
-      return { ref: id, name: name, power: power, guest: 'Generation ' + gen, cpus: cpus, memory_mb: memGB * 1024, disk_bytes: diskGB * GB, disks: disks, snapshots: !!o.cp, notes: o.notes || [] };
+      return { ref: id, name: name, power: power, guest: o.os || 'Generation ' + gen, cpus: cpus, memory_mb: memGB * 1024, disk_bytes: diskGB * GB, disks: disks, snapshots: !!o.cp, notes: o.notes || [] };
     };
     return [
-      r('5f1c2a90-6b1e-4c1a-9d10-0a1b2c3d4e01', 'fin-hv', 'poweredOn', 2, 4, 16, 160, 2, { notes: ['Secure Boot is on: turn it off on the new VM (or use a matching template)'] }),
-      r('5f1c2a90-6b1e-4c1a-9d10-0a1b2c3d4e02', 'dc-hv01', 'poweredOn', 2, 2, 4, 60, 1),
-      r('5f1c2a90-6b1e-4c1a-9d10-0a1b2c3d4e03', 'sql-cluster-n1', 'poweredOn', 2, 8, 32, 300, 2, { notes: ['disk 2 is a shared VHDX (C:\\ClusterStorage\\Volume1\\quorum.vhds): it is not copied'] }),
+      r('5f1c2a90-6b1e-4c1a-9d10-0a1b2c3d4e01', 'fin-hv', 'poweredOn', 2, 4, 16, 160, 2, { os: 'Windows Server 2019 Standard', notes: ['Secure Boot is on: turn it off on the new VM (or use a matching template)'] }),
+      r('5f1c2a90-6b1e-4c1a-9d10-0a1b2c3d4e02', 'dc-hv01', 'poweredOn', 2, 2, 4, 60, 1, { os: 'Windows Server 2019 Standard' }),
+      r('5f1c2a90-6b1e-4c1a-9d10-0a1b2c3d4e03', 'sql-cluster-n1', 'poweredOn', 2, 8, 32, 300, 2, { os: 'Windows Server 2019 Standard', notes: ['has a shared virtual disk (shared VHDX / VHD Set), which is not copied'] }),
       r('5f1c2a90-6b1e-4c1a-9d10-0a1b2c3d4e04', 'legacy-app', 'poweredOff', 1, 2, 4, 40, 1),
-      r('5f1c2a90-6b1e-4c1a-9d10-0a1b2c3d4e05', 'backup-proxy', 'poweredOn', 1, 2, 8, 80, 2, { notes: ['disk 2 is a pass-through (physical) disk: it is not copied'] }),
-      r('5f1c2a90-6b1e-4c1a-9d10-0a1b2c3d4e06', 'test-web', 'Saved', 2, 2, 2, 30, 1, { cp: true, notes: ['has 2 checkpoint(s): they stay as they are; hcimig removes only its own'] })
+      r('5f1c2a90-6b1e-4c1a-9d10-0a1b2c3d4e05', 'backup-proxy', 'poweredOn', 1, 2, 8, 80, 2, { os: 'Ubuntu 22.04', notes: ['has a pass-through (physical) disk, which is not copied'] }),
+      r('5f1c2a90-6b1e-4c1a-9d10-0a1b2c3d4e06', 'test-web', 'Saved', 2, 2, 2, 30, 1, { cp: true, notes: ['has 2 checkpoint(s)'] })
     ];
   };
   // Sangfor SCP as a source: running VMs of its HCI clusters, one that the
-  // platform backs up itself, and one on VMware that SCP only manages.
+  // platform backs up itself, one that it encrypts, and one on VMware that SCP
+  // only manages.
   W.scpVMs = function () {
     var r = function (i, n, power, guest, pool, more) {
       return Object.assign({ ref: '0c5e7a10-5b1d-4e2f-9a3c-0000000000' + (10 + i), name: n, power: power, guest: guest, cpus: 2 + i, memory_mb: 4096 * (1 + i % 3), disk_bytes: (40 + i * 30) * GB, disks: 1 + (i % 2), snapshots: false,
@@ -356,6 +365,7 @@
     return [r(0, 'scp-web01', 'poweredOn', 'Rocky Linux 9', 'HCI-Bangkok'), r(1, 'scp-db01', 'poweredOn', 'Windows Server 2022', 'HCI-Bangkok', { notes: ['the platform backs this VM up itself (policy "Daily 01:00"): a copy waits its turn while a backup runs'] }),
       r(2, 'scp-files', 'poweredOff', 'Ubuntu 22.04', 'HCI-Bangkok'),
       r(3, 'scp-legacy', 'poweredOn', 'Windows Server 2012', 'HCI-Old', { blocked: 'ss.blk.old', error: 'its cluster runs HCI 6.8.0: a running VM can be read from outside from 6.11.3 on. Use the agent inside the VM instead' }),
+      r(5, 'scp-hr', 'poweredOn', 'Windows Server 2022', 'HCI-Bangkok', { blocked: 'ss.blk.enc', error: 'the platform encrypts this VM\'s disks, and from outside they can only be read encrypted. Use the agent inside the VM' }),
       r(4, 'vc-app01', 'poweredOn', 'Ubuntu 22.04', 'vCenter', { blocked: 'ss.blk.vmware', error: 'this VM runs on VMware, which SCP only manages: add its vCenter or ESXi as a VMware source to migrate it' })];
   };
   W.nxVMs = function () {
@@ -386,14 +396,18 @@
     try { list = this.hciVMs(); } catch (e) { list = []; } // a list that fails: the VM is added by its ID
     var v = list.filter(function (x) { return x.ref === q.vm; })[0];
     if (!v) v = { ref: q.vm, name: 'vm-' + q.vm, power: 'poweredOff', guest: 'Linux', cpus: 2, memory_mb: 4096, disk_bytes: 40 * GB, disks: 1 };
-    if (v.blocked === 'hs.blk.running') throw fail('VM ' + v.name + ' is running. Shut it down in HCI first (from inside its system), then add it');
-    if (v.blocked) throw fail('VM ' + v.name + ' has no CD/DVD drive. Add one in HCI (Edit, Add hardware, CD/DVD) and add the VM again');
+    if (v.blocked === 'hs.blk.running') throw fail('VM ' + v.name + ' is running. Shut it down first (from inside its system), then add it: hcimig starts it from the boot image and reads its disks. To copy it while it runs, add it through SCP or install the agent in it');
+    if (v.blocked) throw fail('VM ' + v.name + ' has no CD/DVD drive. Add one in HCI (Edit, Add hardware, CD/DVD), then add the VM again: hcimig starts it from the boot image in that drive');
+    // A Windows without HCI's tools: HCI does not tell what its disk is on.
+    var ask = v.name === 'erp-app', word = q.disk_may_move === 'yes';
+    if (ask && !word) throw fail('VM ' + v.name + ' is a Windows without the guest tools, and HCI does not say whether its disk is on VirtIO or on IDE. Nothing was changed', 409, 'disk_may_move');
     this.hciSources = this.hciSources || [];
     if (this.hciSources.some(function (x) { return x.url === conn.url && x.vmid === v.ref && x.state !== 'restored'; })) throw fail('VM ' + v.name + ' is already added');
     var now = iso(Date.now());
     var rec = { id: this.id('hs'), connection: conn.name, url: conn.url, vmid: v.ref, name: v.name, macs: ['fe:fc:fe:5a:00:' + v.ref.slice(-2)], state: 'preparing', detail: 'putting hcimig\'s boot image on the VM\'s datastore',
       error: '', why: '', notes: [], node_id: '', job: '', image: 'hcimig-site-3f9a.iso', datastore: 'datastore-a', image_result: 'listed', changes: [], busy: true, late: false,
       orig: { power: 'stopped', cd: 'empty', boot: 'disk first', cd_slot: 'ide2' }, created: now, updated: now };
+    if (ask) rec.disk_word = { by: 'admin', at: now };
     this.hciSources.unshift(rec);
     conn.sources.push({ vm: v.ref, name: v.name, added: true, running: false, hci_source: rec.id });
     var steps = [
@@ -402,6 +416,7 @@
       function () {
         var n = self.agent(v.name, v.guest, 'hci', 'bios', v.cpus, v.memory_mb / 1024, [Math.round(v.disk_bytes / GB)]);
         n.machine.platform = /Windows/.test(v.guest) ? 'windows' : 'linux'; n.machine.boot_image = true; n.macs = rec.macs.slice();
+        rec.disks = ask ? 'moved' : '';
         rec.state = 'reported'; rec.node_id = n.id; rec.detail = 'reports in as a source; its disks are only read. Set up its migration on its card';
       }
     ];
@@ -413,7 +428,7 @@
     if (!rec) throw fail('hcimig has not changed this VM');
     if (rec.state === 'restored') throw fail('this VM is already put back as it was');
     var j = rec.node_id && this.nodes[rec.node_id] && this.jobs[this.nodes[rec.node_id].job_id];
-    if (j && j.state !== 'done') throw fail('this VM is the source of the migration ' + j.name + ', which is not finished: finish it, or delete that migration (the VM is then put back by itself)');
+    if (j && j.state !== 'done') throw fail('this VM is the source of the migration ' + j.name + ', which is not finished: finish that migration or remove it (the VM is then put back by itself)');
     rec.state = 'restoring'; rec.busy = true; rec.why = 'put back on request'; rec.detail = 'putting the VM back as it was';
     setTimeout(function () {
       rec.changes.forEach(function (c) { c.state = 'restored'; c.error = undefined; });
@@ -448,17 +463,17 @@
     var nc = this.conns && this.conns[conn];
     // A Nutanix cluster: one place, its storage containers and AHV networks.
     if (nc && nc.kind === 'nutanix') return { default_place: 'PE-BKK-01', places: [{ name: 'PE-BKK-01', datacenter: '', cluster: true,
-      datastores: [ds('default-container', 'container', 3100), ds('images', 'container', 820)], networks: [net('vlan20-servers', 27), net('vlan10-mgmt', 4)], default_datastore: 'default-container', default_network: 'vlan20-servers' }] };
+      datastores: [ds('default-container', 'container', 3100), ds('images', 'container', 820)], networks: [net('vlan20-servers', 27), net('vlan10-mgmt', 4)], default_datastore: 'default-container', default_network: 'vlan20-servers', default_cpus: 4 }] };
     // An SCP: its HCI resource pools, their datastores and the admin
     // project's classic networks there.
     if (nc && nc.kind === 'scp') return { default_place: 'HCI-Bangkok', places: [
-      { name: 'HCI-Bangkok', datacenter: '', cluster: true, datastores: [ds('vs-asan-1', 'vs', 2140), ds('SAN-LUN', 'iscsi', 900)], networks: [net('migration-copy', 0), net('management', 0)], default_datastore: 'vs-asan-1', default_network: 'migration-copy' },
-      { name: 'HCI-Old', datacenter: '', cluster: true, datastores: [ds('vs-asan-old', 'vs', 610)], networks: [net('management', 0)], default_datastore: 'vs-asan-old', default_network: 'management' }] };
+      { name: 'HCI-Bangkok', datacenter: '', cluster: true, datastores: [ds('vs-asan-1', 'vs', 2140), ds('SAN-LUN', 'iscsi', 900)], networks: [net('migration-copy', 0), net('management', 0)], default_datastore: 'vs-asan-1', default_network: 'migration-copy', default_cpus: 4 },
+      { name: 'HCI-Old', datacenter: '', cluster: true, datastores: [ds('vs-asan-old', 'vs', 610)], networks: [net('management', 0)], default_datastore: 'vs-asan-old', default_network: 'management', default_cpus: 4 }] };
     if (esx) return { default_place: 'esxi-cnx.lab.local', places: [{ name: 'esxi-cnx.lab.local', datacenter: 'ha-datacenter', cluster: false,
-      datastores: [ds('datastore1', 'VMFS', 812), ds('local-ssd', 'VMFS', 140)], networks: [net('Mgmt', 2), net('VM Network', 14)], default_datastore: 'datastore1', default_network: 'VM Network' }] };
+      datastores: [ds('datastore1', 'VMFS', 812), ds('local-ssd', 'VMFS', 140)], networks: [net('Mgmt', 2), net('VM Network', 14)], default_datastore: 'datastore1', default_network: 'VM Network', default_cpus: 4 }] };
     return { default_place: 'Cluster-BKK', places: [
-      { name: 'Cluster-BKK', datacenter: 'BKK', cluster: true, datastores: [ds('vsanDatastore', 'vsan', 4210), ds('nfs-backup', 'NFS', 900)], networks: [net('DPG-Servers', 41, true), net('VM Network', 12)], default_datastore: 'vsanDatastore', default_network: 'DPG-Servers' },
-      { name: 'esx-dmz01.lab.local', datacenter: 'BKK', cluster: false, datastores: [ds('dmz-local', 'VMFS', 300)], networks: [net('DMZ-VLAN40', 6)], default_datastore: 'dmz-local', default_network: 'DMZ-VLAN40' }] };
+      { name: 'Cluster-BKK', datacenter: 'BKK', cluster: true, datastores: [ds('vsanDatastore', 'vsan', 4210), ds('nfs-backup', 'NFS', 900)], networks: [net('DPG-Servers', 41, true), net('VM Network', 12)], default_datastore: 'vsanDatastore', default_network: 'DPG-Servers', default_cpus: 4 },
+      { name: 'esx-dmz01.lab.local', datacenter: 'BKK', cluster: false, datastores: [ds('dmz-local', 'VMFS', 300)], networks: [net('DMZ-VLAN40', 6)], default_datastore: 'dmz-local', default_network: 'DMZ-VLAN40', default_cpus: 4 }] };
   };
   // deployCollector walks the states the manager reports, a little faster.
   W.deployCollector = function (conn, b) {
@@ -477,7 +492,7 @@
     steps.push(function () { col.state = 'ready'; col.online = true; col.ips = [b.ip ? String(b.ip).split('/')[0] : '10.30.0.' + (20 + self.seq % 200)]; self.collectorNode(name, col.ips[0]).version = W.VERSION; });
     steps.forEach(function (f, i) { setTimeout(function () { if (conn.collector === col) { f(); self.changed(); } }, 400 * (i + 1)); });
     this.changed();
-    return { name: name, place: col.place, datastore: col.datastore, network: col.network };
+    return { name: name, place: col.place, datastore: col.datastore, network: col.network, cpus: b.cpus || 4 };
   };
   W.seedEmpty = function () {
     this.conns['hci-bkk.lab.local'] = { name: 'hci-bkk.lab.local', kind: 'hci', url: 'https://hci-bkk.lab.local', user: 'admin', about: 'Sangfor HCI 6.12.0', unlocked: true, sources: [] };
@@ -493,7 +508,9 @@
         return { index: i, name: platform === 'vmware' ? 'Hard disk ' + (i + 1) : platform === 'hyperv' ? 'SCSI 0:' + i : platform === 'nutanix' ? 'scsi.' + i : win ? 'PhysicalDrive' + i : 'sd' + 'abcdef'[i], size: g * GB, boot: i === 0, bootable: i === 0, table: fw === 'uefi' ? 'gpt' : 'mbr' };
       }),
       nics: [{ name: win ? 'Ethernet0' : platform === 'vmware' ? 'Network adapter 1' : 'ens192', mac: '00:50:56:' + ['9a', '8b', '7c'][name.length % 3] + ':' + (10 + name.length).toString(16) + ':' + (name.charCodeAt(0) % 90 + 10).toString(16), addrs: ['192.168.20.' + (20 + name.length * 3) + '/24'] }],
-      notes: /2008|2012/.test(os) ? ['legacy Windows: use the -legacy agent build'] : []
+      off_first: platform === 'nutanix' || undefined,
+      notes: /2008|2012/.test(os) ? ['legacy Windows: use the -legacy agent build'] : [],
+      domain: platform === 'windows' ? 'CORP' : undefined
     };
   };
   W.agent = function (name, os, platform, fw, cpus, memGB, disks, o) {
@@ -505,9 +522,19 @@
     // removed exactly (o.oldAgent: an older agent that did not).
     if ((platform === 'linux' || platform === 'windows') && !o.oldAgent) this.agentFiles(this.nodes[id]);
     if (platform === 'linux' || platform === 'windows') this.nodes[id].service = !o.terminal;
+    // Such an agent can stop services for the final copy, and one on Linux
+    // says which of them write to its disks, and stops them at its end.
+    if ((platform === 'linux' || platform === 'windows') && !o.oldAgent && !o.older) this.nodes[id].knows = platform === 'windows' ? ['services-back', 'net-shut'] : ['services-back', 'late-stop'];
+    if (platform === 'linux') {
+      var main = /-db|sql/.test(name) ? 'postgresql@15-main.service' : 'tomcat.service', app = { program: /^post/.test(main) ? 'postgres' : 'java', service: main, per_sec: 1048576 };
+      this.nodes[id].machine.writers = [app, { program: 'php', per_sec: 1024 }];
+      this.nodes[id].machine.stop_candidates = [main];
+      if (o.byHand) this.nodes[id].machine.by_hand = o.byHand;
+    }
     // clockOff (minutes, positive: behind the manager): the node's own
     // clock as it reports it; its trail lines carry their own time (t).
     if (o.clockOff) { this.nodes[id].clock_off_ms = o.clockOff * 60000; this.nodes[id].clock_at = iso(this.now - 2 * 60000); }
+    if (o.updateWaits) this.nodes[id].updating = { at: iso(this.now - 86400000), from: '2026.11.30', to: W.VERSION, tries: 0, cost_s: o.updateWaits, put_off: 'the copies of ' + name + ' go by the record of what was written that this agent holds in its memory: a new program starts without it' };
     if (o.updating) this.nodes[id].updating = { at: iso(this.now - 3 * 60000), from: '2026.11.30', to: W.VERSION, tries: o.updating, error: o.updateError || '' };
     // VMware VMs of the sample vCenter are read by its collector.
     if (platform === 'vmware' && this.conns['vcenter.lab.local'] && this.conns['vcenter.lab.local'].collector) this.nodes[id].via = W.COLLECTOR;
@@ -540,7 +567,7 @@
       case 'removed': src.removal = { state: 'removed', job: j.id, at: at, result: { state: 'removed', removed: all, program: af.os === 'windows' ? 'after-exit' : 'removed', shutdown: j.shutdown_source ? 'requested' : '' } }; break;
       case 'partial': src.removal = { state: 'partial', job: j.id, at: at, result: { state: 'partial', removed: [af.program, af.spool], program: 'after-exit', left: [af.dirs[0] + ': not empty, kept (log-spool-7f3e9a01c2d4)'] } }; break;
       case 'refused': src.removal = { state: 'refused', job: j.id, at: at, detail: 'the program is not named hcimig*; not deleted (delete it yourself if it is hcimig)', result: { state: 'refused', detail: 'the program is not named hcimig*; not deleted (delete it yourself if it is hcimig)' } }; break;
-      case 'unreachable': src.removal = { state: 'unreachable', job: j.id, at: at, detail: src.name + ' is not reporting, so the hcimig agent could not be removed from it', command: src.uninstall_command }; break;
+      case 'unreachable': src.removal = { state: 'unreachable', job: j.id, at: at, detail: src.name + ' is not reporting in, so the hcimig agent could not be removed from it', command: src.uninstall_command }; break;
       case 'removing': src.removal = { state: 'removing', job: j.id, at: iso(Date.now() - 20000), command: src.uninstall_command }; break;
     }
   };
@@ -556,11 +583,16 @@
     return { name: name, cpus: m.cpus, memory_mb: m.memory_mb, firmware: m.firmware, disk_mb: m.disks.map(function (d) { return Math.ceil(d.size / MB); }), disk_bus: 'virtio',
       nics: m.nics.map(function (x) { return { mac: keepMac ? x.mac : '', model: 'virtio', connect: true }; }), os: m.os, tpm: m.tpm === '2.0' || m.tpm === '1.2' || undefined };
   };
+  var NOT_ADAPTABLE = /freebsd|pfsense|opnsense|solaris/i; // as planlist.NotAdaptable
+  // As the manager (byhand.go): what the machine does not start by itself.
+  function byHand(m) { return (m.by_hand || []).map(function (h) { return h.what + ': ' + h.fix; }).join('; '); }
   W.preflight = function (m) {
     var w = [];
-    if (m.firmware === 'uefi') w.push('source boots with UEFI: the destination VM is created with UEFI firmware (Secure Boot must be off on the VM)');
-    if (/windows/i.test(m.os)) w.push('Windows: the Sangfor tools (vmTools) install themselves at the first start on HCI. The old platform\'s tools: VMware Tools, where the system has them, are then uninstalled from the new VM by hcimig (never from the source); another platform\'s tools are named on the machine\'s page for you to uninstall');
+    if (m.firmware === 'uefi') w.push('this machine boots with UEFI, and the new VM does too. If you create the new VM yourself, leave Secure Boot off');
+    if (NOT_ADAPTABLE.test(m.os)) w.push('hcimig copies this system (' + m.os + ') as it is and cannot adapt it: it adapts Linux and Windows. The new VM gets IDE disks and E1000 network cards, and the names of its disks and cards may change with them. Make a test start first, and have the new VM\'s console open at the cutover');
+    if (/windows/i.test(m.os)) w.push('Windows: at its first start on HCI, the new VM installs the guest tools of HCI (vmTools) and uninstalls VMware Tools if it has them, unless Settings say otherwise. Guest tools of another platform stay: this page names them for you to uninstall. Nothing is uninstalled on the source');
     w = w.concat(m.notes || []);
+    if (byHand(m)) w.push('this runs now but does not start by itself after a restart, so it will not run on the new VM: ' + byHand(m) + '. Make it start with the system before the final copy, or start it on the new VM. hcimig changes nothing of it');
     return w.length ? w : ['no problems found'];
   };
   W.jobLog = function (j, t, text) {
@@ -578,15 +610,16 @@
     var t0 = at, t1 = at + 4 * 60000, when = function (t) { return iso(t).slice(0, 16).replace('T', ' ') + ' UTC'; };
     var kind = o.check || (j.tools === 'running' ? 'checked' : 'pending');
     var rows = [], row = function (key, state, text, t) { rows.push({ key: key, state: state, text: text, at: iso(t) }); };
-    if (this.isManual(j)) row('started', 'unknown', 'hcimig does not operate this destination: you start the new VM yourself', t0);
-    else row('started', 'checked', 'the platform started the new VM from its own disk (' + when(t0) + ')', t0);
-    if (kind === 'pending') row('up', 'unknown', 'nothing has said yet that its system is up: no report from its first start, and the platform\'s tools do not answer', t0);
-    else row('up', 'checked', 'the platform\'s tools answer in the new system (' + when(t1) + ')', t1);
-    if (kind === 'look') row('answers', 'look', addr + ' answered on port ' + port + ' before the cutover (the source) and does not answer now, ' + Math.round((t1 + 21 * 60000 - t0) / 60000) + ' minutes after the start: no connection was accepted or refused', t1 + 21 * 60000);
-    else if (kind === 'pending') row('answers', 'unknown', addr + ' did not answer before the cutover either, so its silence now says nothing', t1);
-    else row('answers', 'checked', addr + ' accepts connections on port ' + port + ', as before the cutover (' + when(t1) + ')', t1);
-    if (kind !== 'pending') row('cards', win ? 'checked' : 'unknown', win ? 'the new system reports that every card got its settings' : 'the new system reports its addresses; one address of the source is not among them (a card on DHCP gets its own)', t1);
-    var why = kind === 'look' ? 'it answered on ' + addr + ' before the cutover and does not answer now' : kind === 'pending' ? 'nothing has said yet that its system is up' : '';
+    var ports = win ? '3389, 445, 135, 5985, 443, 80' : '22, 443, 80, 3389, 445', wait = 'nothing has said yet that its system is up. hcimig waits for the platform\'s guest tools or the new system\'s own report';
+    if (this.isManual(j)) row('started', 'unknown', 'hcimig does not operate this destination: a person starts the new VM there, and hcimig does not know when', t0);
+    else row('started', kind === 'pending' ? 'done' : 'checked', kind === 'pending' ? 'the platform took the order to start the new VM at ' + when(t0) + '. It was not asked yet whether the VM runs' : 'the platform says the new VM runs (asked ' + when(t1) + ')', t0);
+    if (kind === 'pending') row('up', 'unknown', wait, t0);
+    else row('up', 'checked', 'the platform reports its guest tools from inside the VM (seen ' + when(t1) + ', 4 min after its start)', t1);
+    if (kind === 'look') row('answers', 'look', 'the new VM does not answer at ' + addr + ', as the source did before the cutover. Open its console: its network card may have no IP address, or its firewall blocks. hcimig looked 6 times in 25 min (the last at ' + when(t0 + 25 * 60000) + ', ports ' + ports + '; the source: port ' + port + ' accepted at ' + when(t0 - 20 * 60000) + ')', t0 + 25 * 60000);
+    else if (kind === 'pending') row('answers', 'unknown', 'the manager gets no answer from ' + addr + ' (3 looks in 6 min, ports ' + ports + '), and got none before the cutover either. It probably cannot reach that network, so this says nothing about the machine', t1);
+    else row('answers', 'checked', addr + ' accepted a connection on port ' + port + ' (asked by the manager at ' + when(t1) + ', 4 min after the start). The source accepted there too before the cutover', t1);
+    if (kind !== 'pending') row('cards', win ? 'checked' : 'unknown', win ? 'the new system reports (' + when(t1) + ') every IP address the source had: ' + addr : 'the new system reports (' + when(t1) + ') the IP addresses 192.0.2.77. It does not have ' + addr + ', which the source had. If this machine is reached by that one, set it on the new VM (one given by DHCP may change)', t1);
+    var why = kind === 'look' ? rows.filter(function (x) { return x.state === 'look'; })[0].text : kind === 'pending' ? wait : '';
     var c = { state: kind, why: why || undefined, since: iso(kind === 'checked' ? t1 : t0), rows: rows };
     if (kind === 'look') c.told = 'look';
     return c;
@@ -596,8 +629,9 @@
     var j = {
       id: id, name: o.name || src.name, source_node: src.id, destination: o.dest || 'HCI Bangkok', path: o.path || 'auto', interval_min: o.interval != null ? o.interval : 30,
       keep_mac: !!o.keepMac, freeze: o.freeze !== false && canPauseSrc(src), shutdown_source: o.after ? o.after === 'shutdown' : !!o.shutdown, source_after: o.after || (o.shutdown ? 'shutdown' : ''), start_destination: o.start !== false, limit_mbps: o.limit || 0, no_compress: false, keep_agent: !!o.keepAgent,
-      queued_at: o.queuedBehind ? iso(this.now - 4 * 60000) : undefined, queued_behind: o.queuedBehind || undefined,
-      state: o.state, detail: o.detail || '', spec: this.spec(src, o.name || src.name, !!o.keepMac), receiver: '', passes: [], next_sync: ZERO, log: [], created: iso(t0)
+      queued_at: o.queuedBehind ? iso(this.now - 4 * 60000) : undefined, queued_behind: o.queuedBehind || undefined, queue_for: o.queuedBehind && src.machine.host ? 'host ' + src.machine.host : undefined,
+      state: o.state, detail: o.detail || '', spec: this.spec(src, o.name || src.name, !!o.keepMac), receiver: '', passes: [], next_sync: ZERO, log: [], created: iso(t0),
+      net_shut: W.NET_SHUT
     };
     src.job_id = id;
     var total = src.machine.disks.reduce(function (a, d) { return a + d.size; }, 0);
@@ -608,7 +642,7 @@
       j.vm = { id: 'vm-' + (4000 + this.seq), name: j.name, macs: this.dests[j.destination] && this.dests[j.destination].driver === 'hci' ? ['fe:fc:fe:' + (this.seq % 89 + 10) + ':00:01'] : [] };
       j.made = this.madeWith(j, t0 + 60000);
       if (this.isManual(j)) this.jobLog(j, t0 + 60000, 'manual destination. Create a VM named "' + j.name + '" with ' + j.spec.cpus + ' CPU, ' + j.spec.memory_mb + ' MB memory, ' + j.spec.firmware.toUpperCase() + ' firmware, disks ' + j.spec.disk_mb.map(function (x) { return Math.round(x / 1024) + ' GB'; }).join(', ') + ' on VirtIO, network card virtio; start it from hcimig-site.iso');
-      else this.jobLog(j, t0 + 60000, 'VM "' + j.name + '" created on ' + j.destination + ' and booted from the hcimig ISO');
+      else this.jobLog(j, t0 + 60000, 'VM "' + j.name + '" created on ' + j.destination + ' and started from the hcimig boot image');
     }
     var needRcv = ['ready', 'syncing', 'synced', 'cutover', 'done'].indexOf(o.state) >= 0 || (o.state === 'failed' && !o.noVm && !o.noRcv);
     if (needRcv) {
@@ -624,14 +658,15 @@
       var x = (o.passX || {})[j.passes.length];
       if (x) Object.keys(x).forEach(function (k) { pass[k] = x[k] * GB; });
       j.passes.push(pass);
-      if (pass.ok) self.jobLog(j, st + p[2] * 1000, 'pass done in ' + Math.round(p[2]) + 's: ' + HC.core.size(total) + ' compared, ' + HC.core.size(changed) + ' changed (' + HC.core.size(pass.wire) + ' on the wire)');
-      else if (pass.error) self.jobLog(j, st + p[2] * 1000, 'pass FAILED: ' + pass.error + ' (blocks already copied are kept; run it again)');
+      if (pass.ok) self.jobLog(j, st + p[2] * 1000, 'copy done in ' + Math.round(p[2]) + 's: ' + HC.core.size(total) + ' compared, ' + HC.core.size(changed) + ' changed (' + HC.core.size(pass.wire) + ' on the wire)');
+      else if (pass.error) self.jobLog(j, st + p[2] * 1000, 'the copy failed: ' + pass.error + (/kept\)$/.test(pass.error) ? '' : ' (what was copied is kept)'));
     });
     if (o.progressPct != null) {
       j.passes.push({ start: iso(this.now - (o.runningMin || 20) * 60000), seconds: 0, final: o.state === 'cutover', ok: false, compared: 0, changed: 0, wire: 0, read_errors: 0, finalized: false });
       var done = Math.round(total * o.progressPct / 100);
       j.progress = { disk: 0, disks: src.machine.disks.length, disk_size: src.machine.disks[0].size, scanned: done, sent_bytes: Math.round(done * (o.okPassSim ? 0.01 : 0.38)), wire_bytes: Math.round(done * 0.14), total_size: total, total_done: done, phase: 'syncing', read_errors: 0, mode: src.via ? 'direct' : 'direct', secure: 'TLS 1.3', read_ms: Math.round(done / 2e4), wait_ms: Math.round(done / 2e5), pack_ms: Math.round(done / 1e5), send_ms: Math.round(done / 8e4) };
-      if (o.state === 'cutover') this.jobLog(j, this.now - (o.runningMin || 2) * 60000, 'CUTOVER started: final pass (quiesce source: ' + j.freeze + ')');
+      j.left_s = this.leftS(j.progress, done / ((o.runningMin || 20) * 60));
+      if (o.state === 'cutover') this.jobLog(j, this.now - (o.runningMin || 2) * 60000, 'CUTOVER started: the final copy' + (j.freeze ? ', with the source\'s writes paused for it' : ', while the source writes on'));
     }
     if (o.heard) j.heard = { source_at: iso(this.now - o.heard * 60000), text: 'no progress for a minute; the source was last heard ' + o.heard + ' min ago', session_over: false };
     if (o.roles) {
@@ -641,7 +676,7 @@
       if (j.guest_roles.from === 'source') src.machine.roles = o.roles;
     }
     if (o.unreadable) {
-      j.unreadable = { bytes: o.unreadable * 1048576, at: iso(this.now - 40 * 60000), final: false, detail: o.unreadable + ' MiB of the source could not be read (disk 1 at 128849018880): the cutover is refused unless someone accepts zeros there', accepted: false };
+      j.unreadable = { bytes: o.unreadable * 1048576, at: iso(this.now - 40 * 60000), final: false, detail: o.unreadable + ' MiB of the source could not be read (disk 1 at 128849018880): the cutover is refused, the new VM would get zeros there. Nothing was switched. Repair or replace the source\'s disk and cut over again, or choose to go on with zeros there', accepted: false };
       this.jobLog(j, this.now - 40 * 60000, j.unreadable.detail);
     }
     if (o.interval > 0 && (o.state === 'synced' || o.nextMin != null)) j.next_sync = iso(this.now + (o.nextMin != null ? o.nextMin : 17) * 60000);
@@ -653,7 +688,7 @@
       // The cards the system got (the manager's nic_after): VirtIO where the
       // adaptation found the driver, e1000 for the odd old system.
       if (!this.isManual(j)) { var oldOS = /2003|XP|CentOS 5|RHEL 5/i.test(j.spec && j.spec.os || ''); j.nic_after = oldOS ? 'e1000' : 'virtio'; j.nic_why = oldOS ? 'no-driver' : 'driver'; }
-      j.detail = this.isManual(j) ? 'Remove the hcimig ISO from the VM\'s CD drive, set it to boot from disk 1 and start it. Then install the Sangfor tools.' : 'the new VM boots from its own disk';
+      j.detail = this.isManual(j) ? 'The new VM "' + j.name + '" switches itself off. Set it to boot from disk 1, or take the boot image out of its CD drive, then start it.' : 'the new VM boots from its own disk';
       this.jobLog(j, this.now - (o.doneMin || 600) * 60000, 'CUTOVER complete: VM "' + j.name + '" now boots from disk 1 (started: ' + j.start_destination + ')');
       // Guest tools as the platform reports them (round 11 J): no deadline.
       j.tools = o.tools || (this.isManual(j) ? 'not-known' : 'running');
@@ -727,7 +762,7 @@
         api(at + 300, '/vapi/json/public_key', 200, 41); api(at + 700, '/vapi/extjs/access/ticket', 200, 233, { method: 'POST' });
         api(at + 1200, '/vapi/extjs/vtpstorage/storagetree', 200, 88); api(at + 1500, '/vapi/extjs/network/v1.0/evswitches', 200, 52);
         if (failedStep === 'provision.check') {
-          ev(at + 1900, 'manager', 0, 'provision.check', 'fail', 'error', 'destination check failed', { dur: 1900, err: j.detail.replace(/^destination check failed: /, ''), f: { storage: 'datastore-a', need_gb: 120, free_gb: 96 } });
+          ev(at + 1900, 'manager', 0, 'provision.check', 'fail', 'error', 'destination check failed', { dur: 1900, err: j.detail.replace(/^the new VM could not be created: /, ''), f: { storage: 'datastore-a', need_gb: 120, free_gb: 96 } });
         } else {
           api(at + 1800, '/vapi/json/vtpstorage/isolist', 200, 120);
           ev(at + 2100, 'manager', 0, 'provision.check', 'ok', 'info', 'destination check passed', { dur: 2100, f: { storage: 'datastore-a', network: 'Production-VLAN20', iso: 'hcimig-site.iso', hci_version: '6.12.0' } });
@@ -778,11 +813,10 @@
         t = span(t, 'source', n, 'source.snapshot', 9000 + r() * 5000, 'temporary snapshot taken', { startMsg: 'taking a temporary snapshot', f: { snapshot: 'hcimig-' + j.id, quiesce: !!(p.final && j.freeze), cbt: false } });
         ev(t + 200, 'source', n, 'api.vsphere', '', 'debug', 'CreateSnapshot_Task → success', { dur: 8400, f: { method: 'CreateSnapshot_Task' } });
       } else if (win) {
-        t = span(t, 'source', n, 'source.vss', 4000 + r() * 6000, 'one shadow copy set of all volumes, taken at one moment with the applications\' writers', { startMsg: 'making one shadow copy set of all volumes', f: { shadow: { mode: 'writers', volumes: disks.length > 1 ? ['C:', 'D:'] : ['C:'], writers: ['System Writer', 'Registry Writer', 'SqlServerWriter'] } } });
-      } else if (p.final && j.freeze && plat === 'linux') {
-        t = span(t, 'source', n, 'source.freeze', 800, 'filesystems frozen', { startMsg: 'sync, then freezing filesystems', f: { mounts: '/, /boot', auto_thaw_min: 60 } });
+        if (p.final && HC.core.netShut(j, src)) ev(t, 'source', n, 'source.net-shut', 'ok', 'info', 'this machine\'s network is shut for everything but hcimig: open connections are cut, remote control too. It opens by itself when the cutover does not happen', { dur: 900 });
+        t = span(t, 'source', n, 'source.vss', 4000 + r() * 6000, 'one shadow copy set of all volumes, of one point in time, with the applications\' writers', { startMsg: 'making one shadow copy set of all volumes', f: { shadow: { mode: 'writers', volumes: disks.length > 1 ? ['C:', 'D:'] : ['C:'], writers: ['System Writer', 'Registry Writer', 'SqlServerWriter'] } } });
       } else {
-        ev(t, 'source', n, 'source.open', 'ok', 'info', plat === 'image' ? 'image files opened' : 'disks opened for a live read', { dur: 40, f: { disks: disks.length } });
+        ev(t, 'source', n, 'source.open', 'ok', 'info', plat === 'image' ? 'image files opened' : 'disks opened for a live read', { dur: 40, f: defined({ disks: disks.length, late_moment: p.final && plat === 'linux' ? true : undefined }) });
       }
       var curDisk = running && j.progress ? j.progress.disk : -1, failDisk = p.error ? disks.length - 1 : -1;
       disks.forEach(function (d, di) {
@@ -804,7 +838,7 @@
         if (di === curDisk) return;
         t += share;
         if (di === failDisk) {
-          ev(t, 'source', n, 'disk.send', 'fail', 'error', 'reading the source disk failed', { dur: share, err: p.error.replace(/ \(already copied blocks are kept\)$/, ''), f: Object.assign({ offset: 128849018880, read_errors: 3, first_bad_offsets: '128849018880, 128849022976, 128849027072', retries: 20 }, df) });
+          ev(t, 'source', n, 'disk.send', 'fail', 'error', 'reading the source disk failed', { dur: share, err: p.error.replace(/ \(what was copied is kept\)$/, ''), f: Object.assign({ offset: 128849018880, read_errors: 3, first_bad_offsets: '128849018880, 128849022976, 128849027072', retries: 20 }, df) });
           return;
         }
         ev(t, 'source', n, 'disk.send', 'ok', 'info', 'disk ' + (di + 1) + ' compared', { dur: share, f: Object.assign({ compared: d.size, changed: changedShare, wire: Math.round(changedShare * 0.37), rate: Math.round(d.size / Math.max(1, share / 1000)), read_errors: p.read_errors || 0 }, df) });
@@ -813,7 +847,7 @@
       });
       if (running) return;
       if (p.error) {
-        ev(t + 300, 'manager', n, 'pass.done', 'fail', 'error', 'pass FAILED', { err: p.error, f: { seconds: Math.round(sec) } });
+        ev(t + 300, 'manager', n, 'pass.done', 'fail', 'error', 'the copy failed (what was copied is kept)', { err: p.error, f: { seconds: Math.round(sec) } });
         return;
       }
       if (plat === 'vmware') ev(t + 200, 'source', n, 'source.snapshot-remove', 'ok', 'info', 'temporary snapshot removed', { dur: 3100 });
@@ -821,17 +855,29 @@
         ev(t + 100, 'source', n, 'hyperv.read', '', 'info', 'disk reads on the host', { f: { files: disks.length, read: p.compared } });
         ev(t + 200, 'source', n, 'source.snapshot-remove', 'ok', 'info', 'temporary checkpoint removed and merged', { dur: 4200, f: { checkpoint: 'hcimig-' + j.id + '-' + n } });
       }
-      if (p.final && j.freeze && plat === 'linux') ev(t + 100, 'source', n, 'source.thaw', 'ok', 'info', 'filesystems thawed', { dur: 30 });
+      if (p.final && plat === 'linux') {
+        // The end of a running Linux machine's final copy: what was written
+        // meanwhile is read again until the copy shows one moment.
+        var again = Math.min(p.changed || 0, 64 * MB), mom = { at: iso(t + 1500), exact: true, rounds: 2, again_bytes: again };
+        ev(t, 'source', n, 'source.moment', 'start', 'info', '', { f: { disks: disks.length, room: 256 * MB, pause: !!j.freeze } });
+        if (j.freeze) {
+          mom.paused_ms = 640;
+          ev(t + 1300, 'source', n, 'source.freeze', 'ok', 'info', 'writes on this machine paused', { dur: 120, f: { late: true, mounts: '/, /boot' } });
+          ev(t + 1940, 'source', n, 'source.thaw', 'ok', 'info', 'writes on this machine go on', { dur: 30 });
+        }
+        ev(t + 1960, 'source', n, 'source.moment', 'ok', 'info', 'the copy shows this machine as it was at one moment', { dur: 1960, f: { moment: mom } });
+        t += 2000;
+      }
       if (relay) ev(t + 250, 'manager', n, 'relay', 'ok', 'info', 'relay session closed', { f: { bytes_to_receiver: p.wire, bytes_to_sender: Math.round(total / MB) * 32 } });
       if (p.final) {
         t = self.trailFinalize(ev, n, t + 500, j, m, win, p.finalized === false || failedStep === 'finalize.initramfs');
-        var finOK = p.finalized !== false && failedStep.indexOf('finalize') !== 0;
+        var finOK = p.finalized !== false && (failedStep.indexOf('finalize') !== 0 || failedStep === 'finalize.starts'); // that one waits for a person after a finished adaptation
         ev(t + 200, 'receiver', n, 'log.flush', 'ok', 'info', 'trail sent to the manager before reporting the final pass', { dur: 180, f: { events: 412 } });
         ev(t + 600, 'manager', n, 'pass.done', finOK ? 'ok' : 'fail', finOK ? 'info' : 'error', finOK ? 'final pass done, guest adapted' : 'final pass done but adapting the guest failed', { err: finOK ? '' : 'finalize reported a failed step', f: { seconds: Math.round(sec), compared: p.compared, changed: p.changed, wire: p.wire } });
         if (!finOK) return;
         t += 1000;
         var rm = src.removal;
-        if (rm && rm.state === 'unreachable') ev(t, 'manager', n, 'cleanup.agent', 'skip', 'warn', src.name + ' is not reporting, so the hcimig agent could not be removed from it; run this on it: ' + rm.command, { f: { command: rm.command } });
+        if (rm && rm.state === 'unreachable') ev(t, 'manager', n, 'cleanup.agent', 'skip', 'warn', src.name + ' is not reporting in, so the hcimig agent could not be removed from it; run this on it: ' + rm.command, { f: { command: rm.command } });
         else if (rm) {
           ev(t, 'manager', n, 'cleanup.agent', 'start', 'info', 'the hcimig agent on ' + src.name + ' told to remove itself', { f: { program: src.agent_files.program } });
           if (rm.result) ev(t + 900, 'source', n, 'cleanup.agent', rm.state === 'refused' ? 'fail' : 'ok', rm.state === 'removed' ? 'info' : 'warn', rm.state === 'removed' ? 'hcimig removed from this machine' : rm.state === 'partial' ? 'hcimig removed from this machine, except what is listed' : 'hcimig not removed',
@@ -895,7 +941,7 @@
       sub('finalize.detect', 700, 'Linux root found', { lines: ['[finalize] Linux root on /dev/sda2: ' + m.os], f: { distro: m.os, kernels: kern, initramfs_tool: 'dracut', bootloader: m.firmware === 'uefi' ? 'grub2-efi' : 'grub2', root: '/dev/sda2' } });
       sub('finalize.mount', 600, 'root and /boot mounted', { f: { root: '/dev/sda2', boot: '/dev/sda1' } });
       if (fail) {
-        sub('finalize.initramfs', 48000, 'initramfs was NOT rebuilt', { lines: ['[finalize] WARN: dracut failed for kernel ' + kern + ': dracut-install: Failed to find module \'virtio_blk\'', '[finalize] WARN: initramfs was NOT rebuilt; if the guest does not find its root disk, boot its rescue kernel entry'],
+        sub('finalize.initramfs', 48000, 'the initramfs was not rebuilt (tool: dracut); see the WARN lines', { lines: ['[finalize] WARN: dracut failed for kernel ' + kern + ': dracut-install: Failed to find module \'virtio_blk\'', '[finalize] WARN: the initramfs was not rebuilt. If the new VM does not find its root disk, start its rescue kernel entry'],
           err: 'dracut failed for kernel ' + kern + ': dracut-install: Failed to find module \'virtio_blk\' (exit 1)', f: { tool: 'dracut', kernel: kern, image: '/boot/initrd-' + kern, exit: 1 } });
       } else {
         sub('finalize.initramfs', 41000, 'initramfs rebuilt with dracut', { lines: ['[finalize] initramfs rebuilt with dracut: /boot/initramfs-' + kern + '.img'], f: { tool: 'dracut', kernel: kern, image: '/boot/initramfs-' + kern + '.img' } });
@@ -943,12 +989,12 @@
     J(a('fin-hv', 'Windows Server 2019 Standard', 'hyperv', 'uefi', 4, 16, [100, 60], { vm: '5f1c2a90-6b1e-4c1a-9d10-0a1b2c3d4e01' }), { state: 'synced', interval: 60, ageMin: 600,
       passes: [[580, 74, 3100], [50, 0.9, 260]] });
     J(a('web01', 'Ubuntu 24.04.1 LTS', 'vmware', 'bios', 4, 8, [80, 200]), { state: 'syncing', progressPct: 42, runningMin: 50, ageMin: 70 });
-    J(a('ldap01', 'Oracle Linux Server 8.9', 'linux', 'bios', 2, 4, [40]), { state: 'syncing', progressPct: 70, runningMin: 3, ageMin: 2000, okPassSim: true,
+    J(a('ldap01', 'Oracle Linux Server 8.9', 'linux', 'bios', 2, 4, [40], { byHand: [{ what: 'ldap-web.service (java, port 8080)', fix: 'systemctl enable ldap-web.service' }] }), { state: 'syncing', progressPct: 70, runningMin: 3, ageMin: 2000, okPassSim: true,
       passes: [[1900, 18, 700], [61, 0.4, 90]] });
     J(a('hr-app', 'Red Hat Enterprise Linux 9.4', 'linux', 'uefi', 4, 16, [100]), { state: 'provisioned', detail: 'waiting for the new VM to boot and report in', ageMin: 3 });
     J(a('kiosk-api', 'Alpine Linux 3.19', 'linux', 'bios', 1, 1, [8]), { state: 'ready', interval: 60, nextMin: 42, ageMin: 15 });
     J(a('legacy-2008', 'Windows Server 2008 R2 Enterprise', 'windows', 'bios', 2, 8, [60], { offlineMin: 2890 }), { state: 'done', ageMin: 5000, doneMin: 2900, shutdown: true, removal: 'removed', oldTools: [{ name: 'VMware Tools', version: '10.3.10.12406962', state: 'removed', first_start: true, exit: 0, seconds: 74, method: 'edited', why: 'uninstalled at the first start by the vendor\'s own uninstaller (status 0, 74 s); the cached installer was changed first so that it runs off VMware (the parts that ask the VMware host taken out)' }],
-      detail: 'the new VM boots from its own disk (IDE disk); fixed IP settings: given back by themselves at the first start (Local Area Connection: 10.20.4.15/24 gw 10.20.4.1 dns 10.20.0.10,10.20.0.11), result in %SystemRoot%\\Temp\\hcimig-net.log',
+      detail: 'the new VM boots from its own disk (IDE disk); fixed IP settings: the new system sets them at its first start (Local Area Connection: 10.20.4.15/24 gw 10.20.4.1 dns 10.20.0.10,10.20.0.11), result in %SystemRoot%\\Temp\\hcimig-net.log',
       passes: [[4900, 41, 2600], [3000, 0.8, 200], [2905, 0.3, 140, true]] });
     J(a('intranet', 'Ubuntu 20.04.6 LTS', 'linux', 'bios', 2, 4, [40], { offlineMin: 6990 }), { state: 'done', ageMin: 9000, doneMin: 7000, removal: 'removed', oldTools: [{ name: 'open-vm-tools', version: '2:11.3.0-2ubuntu0~ubuntu20.04.7', state: 'removed', why: 'packages removed with the system\'s own dpkg: open-vm-tools' }], passes: [[8800, 22, 900], [7010, 0.2, 60, true]] });
   };
@@ -957,8 +1003,8 @@
     this.connections();
     this.hciFailedRecord();
     var a = this.agent.bind(this), J = this.job.bind(this);
-    J(a('erp-db01', 'Windows Server 2019 Standard', 'windows', 'uefi', 8, 32, [80, 200], { older: true }), { state: 'synced', interval: 30, shutdown: true, keepMac: true, ageMin: 400,
-      roles: [{ kind: 'sql-server', name: 'MSSQLSERVER', evidence: 'service MSSQLSERVER (the default instance)', stop: ['SQLSERVERAGENT', 'MSSQLSERVER'] }],
+    J(a('erp-db01', 'Windows Server 2019 Standard', 'windows', 'uefi', 8, 32, [80, 200], { older: true, updateWaits: 5400 }), { state: 'synced', interval: 30, shutdown: true, keepMac: true, ageMin: 400,
+      roles: [{ kind: 'sql-server', name: 'MSSQLSERVER', evidence: 'service MSSQLSERVER', stop: ['SQLSERVERAGENT', 'MSSQLSERVER'] }],
       passX: { 0: { unused: 61, unused_read: 1.2 }, 1: { written_during: 0.3 } }, passes: [[212, 190, 5040], [92, 1.6, 480], [28, 1.2, 420]] });
     J(a('web01', 'Ubuntu 24.04.1 LTS', 'vmware', 'bios', 4, 8, [80, 200]), { state: 'syncing', progressPct: 42, runningMin: 50, ageMin: 70, heard: 2 });
     J(a('fin-hv', 'Windows Server 2019 Standard', 'hyperv', 'uefi', 4, 16, [100, 60], { vm: '5f1c2a90-6b1e-4c1a-9d10-0a1b2c3d4e01' }), { state: 'synced', interval: 60, ageMin: 600,
@@ -970,8 +1016,8 @@
     J(a('crm-app', 'Debian GNU/Linux 12 (bookworm)', 'linux', 'bios', 2, 8, [120]), { state: 'synced', dest: 'manual', interval: 0, freeze: false, ageMin: 1500,
       passes: [[1400, 64, 2100], [600, 2.2, 310]] });
     J(a('billing', 'Windows Server 2012 R2 Standard', 'windows', 'bios', 4, 12, [100, 300]), { state: 'failed', interval: 0, ageMin: 240,
-      detail: 'read PhysicalDrive1 at offset 128849018880: The device is not ready. (already copied blocks are kept)',
-      passes: [[100, 41, 3300, false, false, 'read PhysicalDrive1 at offset 128849018880: The device is not ready. (already copied blocks are kept)']], failedStep: 'disk.send' });
+      detail: 'read PhysicalDrive1 at offset 128849018880: The device is not ready. (what was copied is kept)',
+      passes: [[100, 41, 3300, false, false, 'read PhysicalDrive1 at offset 128849018880: The device is not ready. (what was copied is kept)']], failedStep: 'disk.send' });
     // Finished machines, one per state of their Clean up block.
     J(a('legacy-2008', 'Windows Server 2008 R2 Enterprise', 'windows', 'bios', 2, 8, [60], { offlineMin: 2800 }), { state: 'done', dest: 'manual', ageMin: 5000, doneMin: 2900, removal: 'unreachable', guest: 'removed',
       passes: [[4900, 41, 2600], [3000, 0.8, 200], [2905, 0.3, 140, true]] });
@@ -986,7 +1032,7 @@
     J(a('vm-archive', 'Ubuntu 22.04.4 LTS', 'vmware', 'bios', 2, 4, [100]), { state: 'done', ageMin: 3000, doneMin: 1000, passes: [[2900, 60, 2000], [1005, 0.3, 90, true]] });
     J(a('hv-test', 'Windows Server 2019 Standard', 'hyperv', 'uefi', 2, 4, [60], { vm: '5f1c2a90-6b1e-4c1a-9d10-0a1b2c3d4e04' }), { state: 'done', ageMin: 3000, doneMin: 900, passes: [[2900, 30, 1400], [905, 0.2, 80, true]] });
     J(a('print-srv', 'Windows Server 2022 Standard', 'windows', 'uefi', 2, 4, [80]), { state: 'new', ageMin: 6 });
-    J(a('dev-box', 'Rocky Linux 9.3 (Blue Onyx)', 'linux', 'bios', 4, 8, [120, 40]), { state: 'provisioned', dest: 'manual', detail: 'waiting for you to create the VM and boot it from the hcimig ISO', ageMin: 30 });
+    J(a('dev-box', 'Rocky Linux 9.3 (Blue Onyx)', 'linux', 'bios', 4, 8, [120, 40]), { state: 'provisioned', dest: 'manual', detail: 'waiting for you to create the VM and start it from the hcimig boot image', ageMin: 30 });
     this.receiver('hcimig-3f2a', [122, 42]);
     this.receiver('hcimig-91c0', [40]);
     J(a('monitoring', 'Ubuntu 22.04.4 LTS', 'linux', 'bios', 2, 4, [50]), { state: 'ready', interval: 0, ageMin: 20 });
@@ -996,9 +1042,9 @@
     J(a('ad-dc02', 'Windows Server 2019 Standard', 'windows', 'bios', 2, 8, [60]), { state: 'cutover', progressPct: 63, runningMin: 2, ageMin: 3000, shutdown: true,
       passes: [[2900, 30, 1500], [33, 0.3, 80]] });
     J(a('wiki', 'Debian GNU/Linux 11 (bullseye)', 'linux', 'bios', 2, 4, [120]), { state: 'failed', noVm: true, ageMin: 12, dest: 'HCI Bangkok',
-      detail: 'destination check failed: datastore datastore-a has 96 GB free, the VM needs 120 GB', failedStep: 'provision.check' });
+      detail: 'the new VM could not be created: datastore datastore-a has 96 GB free but the disks need up to 120 GB', failedStep: 'provision.check' });
     J(a('pos-db', 'SUSE Linux Enterprise Server 15 SP5', 'linux', 'uefi', 4, 16, [100]), { state: 'failed', ageMin: 3000, shutdown: false,
-      detail: 'data is complete but adapting the guest failed; see the log, then run cutover again or boot manually',
+      detail: 'everything is copied, but the copied system could not be prepared for the new VM: the log says why. Cure that and cut over again, or start the new VM from its own disk as it is',
       passes: [[2900, 45, 1800], [120, 1.1, 300], [20, 0.2, 140, true, true, '', 0, true]],
       log: ['WARN dracut: module virtio_blk not found for kernel 5.14.21-150500.55.36-default', 'finalize: initramfs rebuild FAILED (exit 1)'], failedStep: 'finalize.initramfs' });
     J(a('ticketing', 'Ubuntu 22.04.4 LTS', 'linux', 'bios', 4, 8, [80]), { state: 'failed', ageMin: 3000,
@@ -1008,7 +1054,7 @@
       passes: [[2900, 51, 2400], [40, 0.9, 180]] });
     J(a('kiosk-api', 'Alpine Linux 3.19', 'linux', 'bios', 1, 1, [8]), { state: 'ready', interval: 60, nextMin: 42, ageMin: 15 });
     J(a('erp-app02', 'Windows Server 2019 Standard', 'windows', 'uefi', 8, 16, [120]), { state: 'failed', noRcv: true, ageMin: 50, dest: 'HCI Bangkok',
-      detail: 'VM created but could not be booted from the hcimig ISO: ISO "hcimig-site.iso" is not in the image library', failedStep: 'provision.attach-iso' });
+      detail: 'the new VM was created but could not be started from the boot image: ISO "hcimig-site.iso" is not in the image library', failedStep: 'provision.attach-iso' });
     a('old-scanner', 'Windows Server 2003 R2', 'image', 'bios', 1, 2, [20], { offlineMin: 180 });
     // A machine at another site (over the internet) whose pass lost its
     // connection: the manager tries again by itself.
@@ -1033,7 +1079,7 @@
     var at = Date.now() + inMin * 60000, d = new Date(at), p = function (x) { return (x < 10 ? '0' : '') + x; };
     j.retry_no = n; j.retry_max = 5; j.retry_at = iso(at);
     j.detail = 'connection lost \u2014 trying again at ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ' (' + n + ' of 5)';
-    this.jobLog(j, Date.now(), 'pass failed: the connection was lost; ' + j.detail);
+    this.jobLog(j, Date.now(), 'the copy failed: the connection was lost; ' + j.detail);
   };
 
   W.seedMany = function (count) {
@@ -1056,7 +1102,7 @@
       if (o.state === 'synced' || o.state === 'done' || o.state === 'cutover') o.passes = [[age - 20, 20 + r() * 300, 900 + r() * 8000], [30 + r() * 200, r() * 4, 60 + r() * 500]];
       if (o.state === 'done') { o.passes.push([20, 0.2, 100, true]); o.doneMin = 10; }
       if (o.state === 'syncing' || o.state === 'cutover') { o.progressPct = Math.floor(r() * 95); o.runningMin = 1 + Math.floor(r() * 60); }
-      if (o.state === 'failed') { o.detail = 'the source stopped reporting during the pass; start its agent again and retry (already copied blocks are kept)'; o.passes = [[100, 10 + r() * 40, 900, false, false, o.detail]]; o.failedStep = 'disk.send'; }
+      if (o.state === 'failed') { o.detail = 'the source stopped reporting during the copy: check that it is on and that hcimig still runs on it (what was copied is kept)'; o.passes = [[100, 10 + r() * 40, 900, false, false, o.detail]]; o.failedStep = 'disk.send'; }
       if (o.state === 'provisioned') o.detail = 'waiting for the new VM to boot and report in';
       self.job(src, o);
     }
@@ -1082,7 +1128,7 @@
     var cl = m.clusters ? m.clusters[i % m.clusters.length] : null;
     return { ref: (c.kind === 'hyperv' ? '5f1c2a90-' + pad((h % 65536).toString(16), 4) + '-4c1a-9d10-' + pad(i.toString(16), 12) : c.kind === 'nutanix' ? '0005f3c1-' + pad(i.toString(16), 8) : 'vm-' + (1000 + i)),
       name: m.site + '-' + (cl ? cl.short + '-' : '') + SCALE_ROLES[(h >>> 5) % SCALE_ROLES.length] + '-' + pad((m.base || 0) + i, 5),
-      power: h % 7 === 0 ? 'poweredOff' : 'poweredOn', guest: c.kind === 'hyperv' ? 'Generation ' + (1 + h % 2) : g[0], os: g[1],
+      power: h % 7 === 0 ? 'poweredOff' : 'poweredOn', guest: c.kind !== 'hyperv' ? g[0] : h % 7 === 0 ? 'Generation ' + (1 + h % 2) : g[1], os: g[1],
       cpus: 2 << (h % 3), memory_mb: 4096 * (1 + (h >>> 3) % 8), disk_bytes: (40 + ((h >>> 7) % 30) * 20) * GB, disks: 1 + (h >>> 11) % 3, snapshots: h % 23 === 0,
       origin: this.scaleOrigin(c, cl, h) };
   };
@@ -1209,8 +1255,8 @@
         else if (i % 3 === 2) { o.state = 'synced'; o.rcvOffline = 30 + i % 90; o.passes = [[age - 20, 50, 2000], [40, 1, 200]]; }
         else {
           o.state = 'failed';
-          o.detail = ['the source stopped reporting during the pass; start its agent again and retry (already copied blocks are kept)', 'destination check failed: datastore datastore-a has 96 GB free, the VM needs 420 GB',
-            'vSphere: the VM has 2 snapshots; delete (consolidate) them in vSphere first', 'connection lost while sending disk 2 (already copied blocks are kept)'][i % 4];
+          o.detail = ['the source stopped reporting during the copy: check that it is on and that hcimig still runs on it (what was copied is kept)', 'the new VM could not be created: datastore datastore-a has 96 GB free but the disks need up to 420 GB',
+            'vmware: creating snapshot "hcimig-20260730T020000Z": vSphere fault NoPermission (missing privilege VirtualMachine.State.CreateSnapshot)', 'connection lost while sending disk 2 (what was copied is kept)'][i % 4];
           o.passes = [[100, 10 + r() * 40, 900, false, false, o.detail]]; o.failedStep = ['disk.send', 'provision.check', 'source.snapshot', 'disk.send'][i % 4];
           if (i % 4 === 1) { o.noVm = true; o.passes = []; }
         }
@@ -1244,8 +1290,8 @@
     var places = [];
     cls.forEach(function (cl, k) {
       places.push({ name: cl.name, datacenter: c.scale.siteName, cluster: !!c.scale.clusters, datastores: [ds('vsan-' + cl.name, 'vsan', 2000 + k * 37), ds('nfs-backup', 'NFS', 900)],
-        networks: [net('DPG-Servers-' + (100 + k), 40, true), net('VM Network', 12)], default_datastore: 'vsan-' + cl.name, default_network: 'DPG-Servers-' + (100 + k) });
-      cl.hosts.forEach(function (h) { places.push({ name: h, datacenter: c.scale.siteName, cluster: false, datastores: [ds('local-' + h.split('.')[0], 'VMFS', 300)], networks: [net('VM Network', 4)], default_datastore: 'local-' + h.split('.')[0], default_network: 'VM Network' }); });
+        networks: [net('DPG-Servers-' + (100 + k), 40, true), net('VM Network', 12)], default_datastore: 'vsan-' + cl.name, default_network: 'DPG-Servers-' + (100 + k), default_cpus: 4 });
+      cl.hosts.forEach(function (h) { places.push({ name: h, datacenter: c.scale.siteName, cluster: false, datastores: [ds('local-' + h.split('.')[0], 'VMFS', 300)], networks: [net('VM Network', 4)], default_datastore: 'local-' + h.split('.')[0], default_network: 'VM Network', default_cpus: 4 }); });
     });
     return { default_place: places[0].name, places: places };
   };
@@ -1448,7 +1494,15 @@
     this.codes.push(c); this.changed();
     return c;
   };
-  W.changed = function () { var l = this.listeners; setTimeout(function () { l.forEach(function (f) { f(); }); }, 0); };
+  // As the manager (planheld.go): why a planned cutover, the machine's own or its
+  // application group's, would not start as the machine is now.
+  W.planHeldLook = function (j) {
+    var g = (this.appGroups || {})[j.app_group], u = j.unreadable, why = '';
+    if ((j.cutover_plan || (g && g.cutover_plan)) && j.state !== 'done' && j.state !== 'cutover' && !j.then_cutover && !j.paused && !j.claimed)
+      why = u && !u.accepted ? "parts of its source could not be read: decide that on the machine's page first" : this.cutoverHold(j);
+    if (why) j.plan_held = why; else delete j.plan_held;
+  };
+  W.changed = function () { var l = this.listeners, self = this; Object.keys(this.jobs).forEach(function (k) { self.planHeldLook(self.jobs[k]); }); setTimeout(function () { l.forEach(function (f) { f(); }); }, 0); };
 
   W.handle = function (path, o) {
     var self = this, method = o.method || 'GET', body = o.body || {};
@@ -1575,7 +1629,7 @@
       if (!vj.vm || this.isManual(vj)) return { power: '', can_start: false };
       return { power: vj._power || (vj.state !== 'done' ? 'running' : vj.start_destination ? 'running' : 'stopped'), can_start: true };
     }
-    if ((m = /^\/api\/jobs\/([^/]+)\/([^/]+)$/.exec(p)) && method === 'POST') { this.action(decodeURIComponent(m[1]), m[2], q.arg); return { ok: true }; }
+    if ((m = /^\/api\/jobs\/([^/]+)\/([^/]+)$/.exec(p)) && method === 'POST') { return Object.assign({ ok: true }, this.action(decodeURIComponent(m[1]), m[2], q.arg)); }
     if (p === '/api/destinations' && method === 'POST') {
       if (!body.name || !body.driver) throw fail('name and driver are required');
       var nd = this.dests[body.name] = { name: body.name, driver: body.driver, params: body.params || {} };
@@ -1667,7 +1721,7 @@
       if (!conn) throw fail('no such connection', 404);
       if (!m[2] && method === 'DELETE' && conn.kind === 'hyperv') return this.removeHost(conn);
       if (!m[2] && method === 'DELETE' && conn.kind === 'hci' && (this.hciSources || []).some(function (x) { return x.url === conn.url && x.state !== 'restored'; })) {
-        throw fail('the VM ' + this.hciSources.filter(function (x) { return x.url === conn.url && x.state !== 'restored'; })[0].name + ' on this HCI is changed by hcimig and not put back yet: put it back first (Add a machine, Sangfor HCI VM)');
+        throw fail('hcimig started the VM ' + this.hciSources.filter(function (x) { return x.url === conn.url && x.state !== 'restored'; })[0].name + ' on this HCI from the boot image and has not put it back yet: put it back first (Add a machine, Sangfor HCI VM)');
       }
       if (!m[2] && method === 'DELETE' && conn.kind === 'scp') {
         var sd = Object.keys(this.dests).filter(function (k) { return self.dests[k].driver === 'scp' && (self.dests[k].params || {}).connection === cn; });
@@ -1741,7 +1795,7 @@
         setTimeout(function () {
           var v = list.filter(function (x) { return x.ref === q.vm; })[0] || { name: q.name, guest: 'Other Linux (64-bit)', disk_bytes: 40 * GB, cpus: 2, memory_mb: 4096 };
           var os = plat === 'hyperv' ? (/dc|sql|fin/.test(v.name) ? 'Windows Server 2019 Standard' : 'Ubuntu 22.04.4 LTS') : v.guest;
-          var n = self.agent(q.name || v.name, os, plat, /Generation 2/.test(v.guest) ? 'uefi' : 'bios', v.cpus, Math.max(1, v.memory_mb / 1024), [Math.round(v.disk_bytes / GB)]);
+          var n = self.agent(q.name || v.name, os, plat, plat === 'hyperv' && !/Generation 1/.test(v.guest) && v.name !== 'backup-proxy' ? 'uefi' : 'bios', v.cpus, Math.max(1, v.memory_mb / 1024), [Math.round(v.disk_bytes / GB)]);
           if (via) n.via = via; else delete n.via;
           self.changed();
         }, 2000);
@@ -1758,7 +1812,7 @@
     var j = this.jobs[n.job_id];
     if (forget && j) throw fail('this source belongs to a migration; remove the agent from the machine page');
     if (j && (j.state === 'syncing' || j.state === 'cutover')) throw fail('a copy of ' + j.name + ' is running; remove the agent after it has finished');
-    if (!n.online) { var e = fail('the agent on ' + n.name + ' is not reporting; run this on that machine instead: ' + n.uninstall_command); e.command = n.uninstall_command; throw e; }
+    if (!n.online) { var e = fail('the agent on ' + n.name + ' is not reporting in: run this on that machine instead: ' + n.uninstall_command); e.command = n.uninstall_command; throw e; }
     n.removal = { state: 'removing', at: iso(Date.now()), command: n.uninstall_command, forget: forget };
     setTimeout(function () {
       if (forget && !self.jobs[n.job_id]) delete self.nodes[n.id];
@@ -1828,6 +1882,14 @@
     if (j.params && j.params.tpm) { if (j.params.tpm === 'on') j.spec.tpm = true; else delete j.spec.tpm; }
     if (b.auto_start && !this.isManual(j)) { j.auto_start = true; j._autoAt = Date.now() + 1500; }
     if (b.raid_as_is) j.raid_as_is = true;
+    // The cards the new VM gets one for, as the manager (cards.go).
+    var key = function (x) { return String(x.mac || '').toLowerCase() + ' ' + x.name; }, nics = n.machine.nics || [];
+    var left = nics.map(function (x, i) { return b.cards && b.cards.length ? b.cards.indexOf(key(x)) < 0 && b.cards.indexOf(x.name) < 0 : !!x.left_out; });
+    if (left.some(Boolean) && !left.every(Boolean)) {
+      if (b.cards) j.cards = b.cards;
+      j.cards_left = nics.filter(function (x, i) { return left[i]; }).map(key);
+      j.spec.nics = j.spec.nics.filter(function (x, i) { return !left[i]; });
+    }
     if (plan) {
       j.plain_disks = true; j.plain_dropped = plan.dropped || [];
       j.plain_changes = plan.changes.filter(function (c) { return !(b.disks && b.disks.length) || b.disks.indexOf(c.disk) >= 0; });
@@ -1841,13 +1903,14 @@
   // The record of what changed (round 9): per kind of source, as
   // GET /api/options change_record; the demo's VMware CBT and Hyper-V RCT
   // are not proven, as on the manager today.
-  W.REC_MECHS = { vmware: [['vmware-unchanged', 'VMware content id (VM off)', true], ['vmware-cbt', 'VMware changed-block tracking', false]], hyperv: [['hyperv-rct', 'Hyper-V resilient change tracking', false]],
-    nutanix: [['nutanix-regions', 'Nutanix changed regions', false]], linux: [['linux-trace', 'the kernel\'s block trace (managed agent)', false]], windows: [['windows-etw', 'the disk I/O event trace of Windows (ETW)', false]], image: [['image-counters', 'the kernel\'s write counters of the hcimig image', false]] };
+  // The records of each kind and what they were tested with: as the manager's
+  // table (platform.go), whose sentences the texts have.
+  W.REC_MECHS = { vmware: ['write-tracking', 'unchanged-check'], hyperv: ['write-tracking'], nutanix: ['write-tracking'], scp: ['write-tracking'], linux: ['write-tracking'], windows: ['write-tracking'], image: ['unchanged-check'] };
   W.recordModes = function () {
     var self = this, out = {};
     Object.keys(W.REC_MECHS).forEach(function (k) {
       var set = (self.options.change_record || {})[k];
-      out[k] = { mode: set || 'checked', default: 'checked', set: !!set, mechs: W.REC_MECHS[k].map(function (m) { return { id: m[0], name: m[1], proven: m[2], note: m[2] ? '' : 'not yet seen on a real system' }; }) };
+      out[k] = { mode: set || 'checked', default: 'checked', set: !!set, mechs: W.REC_MECHS[k].map(function (m) { return { id: m, name: k + ': ' + m, proven: true, note: HC.i18n.dicts.en['rec.tested.' + k + '.' + m] }; }) };
     });
     return out;
   };
@@ -1863,9 +1926,9 @@
   W.shortCutover = function (j) {
     if (!j || j.state === 'done') return null;
     var r = this.recordOf(j);
-    if (j.record_wrong) return { short: false, how: r.how, why: 'the change record missed blocks once: repaired; every copy compares the whole disk', proven: false, record: r.mode, missed: this.recordMissOpen(j) ? j.record_wrong.missed : 0 };
-    if (r.mode === 'off') return { short: false, how: r.how, why: 'the record is off for this kind of source: every copy compares the whole disk', proven: false, record: 'off' };
-    return { short: true, how: r.how, why: r.mode === 'checked' ? 'Not yet proven on real systems, so it is checked: copies sample blocks outside the record, and a cutover compares the whole disk first' : '', proven: false, record: r.mode };
+    if (j.record_wrong) return { short: false, how: r.how, why: 'the change record of ' + r.how + ' missed ' + j.record_wrong.missed + ' block(s) on ' + String(j.record_wrong.at).slice(0, 10) + ': ' + (this.recordMissOpen(j) ? 'not repaired yet, the next copy sends them' : 'repaired') + '; short cutovers are off for this machine, every copy compares the whole disks', proven: false, record: r.mode, missed: this.recordMissOpen(j) ? j.record_wrong.missed : 0 };
+    if (r.mode === 'off') return { short: false, how: r.how, why: 'the source\'s record of what changed is switched off for this kind of source (Settings) or this machine: every copy compares the whole disks', proven: false, record: 'off' };
+    return { short: true, how: r.how, why: r.mode === 'checked' ? 'Not yet proven on real systems, so it is checked: each copy also compares a random sample outside what it reports, and before the cutover hcimig compares the whole disk while the machine keeps running' : '', proven: false, record: r.mode };
   };
   // Not repaired yet: the copy that found it has not ended well.
   W.recordMissOpen = function (j) {
@@ -1902,17 +1965,24 @@
   };
   // As the manager (roles.go): what the machine was found to be, for the
   // Cut over dialog, and what holds the cutover of a domain controller.
-  var ROLE_LABEL = { 'domain-controller': 'domain controller', exchange: 'Exchange server', 'failover-cluster': 'Windows failover cluster node', postgresql: 'PostgreSQL', mysql: 'MySQL / MariaDB', oracle: 'Oracle Database', mongodb: 'MongoDB' };
+  var ROLE_LABEL = { 'licence-service': 'licence service (FlexNet)', 'domain-controller': 'domain controller', exchange: 'Exchange server', 'failover-cluster': 'Windows failover cluster node', postgresql: 'PostgreSQL', mysql: 'MySQL / MariaDB', oracle: 'Oracle Database', mongodb: 'MongoDB', redis: 'Redis / Valkey', 'dfs-replication': 'DFS Replication', etcd: 'etcd', 'dhcp-server': 'DHCP server', 'certificate-authority': 'certificate authority', 'file-server': 'file server' };
   var DC_WHY = 'this machine is a domain controller, and as set up its source keeps running on the network until after the final copy: the new VM would start with a state the other domain controllers have moved past (USN rollback). Choose that the source is shut down, or taken off the network, at the cutover where its platform does that before the final copy, or confirm that you want to go on as it is (accept-role domain-controller)';
-  W.roleLabel = function (r) { return r.kind === 'sql-server' ? (r.name === 'MSSQLSERVER' ? 'SQL Server (default instance)' : 'SQL Server (instance ' + r.name + ')') : ROLE_LABEL[r.kind] || r.kind; };
+  W.roleLabel = function (r) { return r.kind === 'sql-server' ? (r.name === 'MSSQLSERVER' ? 'SQL Server (default instance)' : 'SQL Server (instance ' + r.name + ')') : r.kind === 'sap' ? 'SAP (' + r.name + ')' : r.kind === 'iscsi' ? 'iSCSI client (' + r.name + ')' : ROLE_LABEL[r.kind] || r.kind; };
   W.isDC = function (j) { return ((j.guest_roles || {}).roles || []).some(function (r) { return r.kind === 'domain-controller'; }); };
   W.dcOffFirst = function (j, after) {
     var src = this.nodes[j.source_node];
     return HC.core.shutdownFirst(j, src, after) || HC.core.disconnectFirst(j, src, after);
   };
+  // As the manager (roles.go, dcStop): what the agent can stop to make it safe.
+  W.dcStop = function (j) {
+    if (!HC.core.stopsServices(this.nodes[j.source_node])) return [];
+    return ((j.guest_roles || {}).roles || []).filter(function (r) { return r.kind === 'domain-controller'; }).map(function (r) { return r.stop || []; })[0] || [];
+  };
   W.dcHold = function (j) {
     var src = this.nodes[j.source_node], m = (src && src.machine) || {};
     if (!this.isDC(j) || j.role_ack || m.boot_image || this.dcOffFirst(j, HC.core.sourceAfter(j))) return '';
+    var stop = this.dcStop(j), named = String((j.params || {}).stop_services || '').toLowerCase().split(/[\s,;]+/);
+    if (stop.length && named.indexOf(stop[0].toLowerCase()) >= 0 && ['shutdown', 'disconnect'].indexOf(HC.core.sourceAfter(j)) >= 0) return '';
     return DC_WHY;
   };
   // As the manager (shadowlive.go): the last copy of a Windows machine read
@@ -1924,35 +1994,84 @@
     if (l.accepted_at) { h.accepted_at = l.accepted_at; h.accepted_by = l.accepted_by || 'admin'; }
     return h;
   };
-  W.cutoverHold = function (j) { var h = this.liveHoldOf(j); return this.dcHold(j) || (h && h.holds ? h.why : ''); };
+  // As the manager (onemoment.go): a final copy of this running Linux machine
+  // would not show one moment, or the last one did not.
+  W.momentHoldOf = function (j) {
+    var o = j.one_moment, src = this.nodes[j.source_node], m = (src && src.machine) || {}, needs = pauseNeeds(j);
+    if (!o || o.used || (j.freeze && !o.paused && !needs) || m.platform !== 'linux' || m.boot_image) return null;
+    var tried = !(o.disks || []).length, h = { holds: j.freeze && needs ? !o.pause_at : !tried && !o.accepted_at, tried: tried || undefined, paused: o.paused, why: o.why, at: o.at, accepted: !!o.accepted_at };
+    if (o.accepted_at) { h.accepted_at = o.accepted_at; h.accepted_by = o.accepted_by || 'admin'; }
+    if (needs) { h.pause_needs_s = needs; h.pause_max = o.pause_max; h.pause_accepted = !!o.pause_at || undefined; }
+    return h;
+  };
+  // pauseNeeds: the shortest copy after the first, where its agent ends a pause
+  // of the writes sooner; 0: it does not.
+  function pauseNeeds(j) {
+    var o = j.one_moment, took = 0;
+    if (!o || !(o.disks || []).length || !o.pause_max) return 0;
+    j.passes.filter(function (p) { return p.ok && !p.final; }).slice(1).forEach(function (p) { if (!p.unchanged && (!took || p.seconds < took)) took = p.seconds; });
+    return took > o.pause_max * 60 ? took : 0;
+  }
+  // As the manager (staybehind.go): disks this machine uses that no copy has.
+  W.stayHoldOf = function (j) {
+    var src = this.nodes[j.source_node], l = ((src && src.machine) || {}).stay_behind || [], a = j.stay_behind;
+    if (!l.length) return null;
+    var ok = !!a && l.every(function (d) { return (a.disks || []).indexOf(d.name) >= 0; });
+    var h = { holds: !ok, why: l.map(function (d) { return d.name + ' on ' + d.on; }).join(', ') + ': this machine uses them, and they cannot be copied the way it is read. The new VM would start without them. To bring them along, migrate the machine with the agent inside it, which reads every disk its system has. If the new VM does not need them, or gets their data another way, say that they stay behind on purpose (accept-stay-behind yes)', disks: l, accepted: ok };
+    if (ok) { h.accepted_at = a.accepted_at; h.accepted_by = a.accepted_by || 'admin'; }
+    return h;
+  };
+  W.cutoverHold = function (j) {
+    var h = this.liveHoldOf(j), o = this.momentHoldOf(j), s = this.stayHoldOf(j);
+    return this.dcHold(j) || (h && h.holds ? h.why : '') || (s && s.holds ? s.why : '') || (o && o.holds && j.freeze && o.pause_needs_s ? "this machine's writes are to be paused for its final copy, and as they are not recorded, for as long as that copy reads. Its copies so far took longer than the " + o.pause_max + ' minutes after which its agent ends a pause: the final copy would not be used. Install its agent again with a longer --freeze-max and make one more copy; or migrate it powered off from the boot image; or say that the pause is to be tried anyway (accept-live pause)' : '') || (o && o.holds ? 'this machine is read while it runs, and ' + o.why + '. Parts of its final copy would be older than others, which can damage a file system or a database without any sign of it. Have its writes paused for the final copy, or migrate it powered off from the boot image; or say that you want to go on as it is (accept-live yes)' : '');
+  };
   W.cutoverRoles = function (j) {
     var self = this, src = this.nodes[j.source_node], m = (src && src.machine) || {}, hold;
     var roles = ((j.guest_roles || {}).roles || []).map(function (r) {
       var c = { kind: r.kind, label: self.roleLabel(r), evidence: r.evidence, note: self.roleLabel(r) + ' (' + r.evidence + ')' };
       if (r.name) c.name = r.name;
       if (r.stop && r.stop.length) c.stop = r.stop;
+      if (r.partners) c.partners = r.partners;
       if (r.kind === 'domain-controller' && !m.boot_image) {
         hold = { kind: r.kind, holds: !!self.dcHold(j), why: DC_WHY, safe_after: ['shutdown', 'disconnect'].filter(function (a) { return self.dcOffFirst(j, a); }), accepted: !!j.role_ack };
+        if (self.dcStop(j).length) hold.safe_stop = self.dcStop(j);
         if (j.role_ack) hold.accepted_at = j.role_ack.at;
       }
       return c;
     });
+    if (byHand(m)) roles.push({ kind: 'by-hand', label: byHand(m), evidence: '', note: byHand(m) });
     return { roles: roles, hold: hold };
   };
   W.cutoverCheck = function (j) {
     var lp = j.passes.filter(function (p) { return p.ok; }).pop(), r = this.recordOf(j), notNow = '', cr = this.cutoverRoles(j);
     if (j.state === 'done' || j.state === 'cutover') notNow = 'the cutover has started or is over';
     else if (j.state === 'syncing') notNow = 'a copy is running';
-    else if (j.state !== 'synced' && j.state !== 'ready' && j.state !== 'failed') notNow = 'the machine is not copied and ready (' + j.state + ')';
+    else if (j.state !== 'synced' && j.state !== 'ready' && j.state !== 'failed') notNow = 'the machine is not copied and ready (it is ' + this.stateWords(j.state) + ')';
     var size = (j.progress && j.progress.total_size) || 64 * 1073741824, cmp = r.mode === 'checked' && !j.record_wrong;
-    var fc = Object.assign({}, j.cutover_forecast || { reads: 'written', seconds: 90 }, { how: r.how, record: r.mode, record_proven: false, compare_first: cmp, compare_seconds: cmp ? Math.round(size / 180e6) : 0 });
+    var fc = Object.assign({}, j.cutover_forecast || { reads: 'written', seconds: 90, up_seconds: 70 }, { how: r.how, record: r.mode, record_proven: false, compare_first: cmp, compare_seconds: cmp ? Math.round(size / 180e6) : 0 });
     if (lp) { var end = Date.parse(lp.start) + (lp.seconds || 0) * 1000; fc.last_copy_at = iso(end); fc.last_copy_age_s = Math.max(0, Math.round((Date.now() - end) / 1000)); }
     // As the manager: a machine going into a pool, SCP is asked here.
     var scpAsked = !!(j.target && j.target.pool && !(j.scp && j.scp.state === 'done')), scpNo = scpAsked && j.scp_refuse ? j.scp_refuse : '';
     if (scpNo && !notNow) notNow = 'SCP would not take the new VM: ' + scpNo;
     return { job: j.id, can: !notNow, not_now: notNow, scp_asked: scpAsked || undefined, scp: scpNo || undefined, steps: notNow ? [] : (cmp ? ['compare', 'final'] : ['final']), forecast: fc, short_cutover: this.shortCutover(j),
       record: { mode: r.mode, from: (j.params || {}).change_record ? 'job' : 'default', proven: false, kind: r.kind, note: '' }, record_wrong: j.record_wrong || null, unreadable: j.unreadable || null,
-      roles: cr.roles, role_hold: cr.hold, live_hold: this.liveHoldOf(j) || undefined };
+      roles: cr.roles, role_hold: cr.hold, live_hold: this.liveHoldOf(j) || undefined, moment_hold: this.momentHoldOf(j) || undefined, stay_hold: this.stayHoldOf(j) || undefined,
+      not_adapted: j.no_system ? '?' : NOT_ADAPTABLE.test(((this.nodes[j.source_node] || {}).machine || {}).os || '') ? this.nodes[j.source_node].machine.os : undefined };
+  };
+  // As the manager (takeback.go): a stop where no copy runs takes back what
+  // waits and would start by itself.
+  W.takeBack = function (j, retried) {
+    var cut = !!j.cutover_ordered, waits = ['queued_at', 'source_wait', 'collector_wait', 'reader_wait'].filter(function (k) { return j[k]; });
+    if (!cut && !waits.length && retried) return { took_back: ['retry'], said: 'the copy is not tried again by itself' };
+    if (!cut && !waits.length) {
+      throw Object.assign(fail('no copy is running or waiting on this machine, and no cutover of it waits to begin'), { nothing: true });
+    }
+    j.detail = (cut ? 'the cutover ordered at ' + iso(j.cutover_ordered).slice(11, 16) + ' UTC' : 'the copy that waited') + ' is taken back' + (j.cutover_waits ? '. It waited: ' + j.cutover_waits : '') + (cut ? '. Nothing was done to the source' : '');
+    if (cut && j.cutover_plan === j.cutover_ordered) { delete j.cutover_plan; delete j.plan_wait; }
+    waits.concat(['cutover_ordered', 'cutover_waits', 'then_cutover', 'queued_behind', 'queue_for', 'queue_pos', 'queue_len']).forEach(function (k) { delete j[k]; });
+    this.jobLog(j, Date.now(), 'stopped by a person before it had begun: ' + j.detail);
+    this.changed();
+    return { took_back: (cut ? ['cutover'] : []).concat(waits.length ? ['copy'] : []), said: j.detail };
   };
   W.action = function (id, action, arg) {
     var j = this.jobs[id], self = this;
@@ -1971,14 +2090,23 @@
       j.params = Object.assign({}, j.params); if (arg === 'default') delete j.params.change_record; else j.params.change_record = arg;
       this.changed(); return;
     }
-    var lp = j.passes[j.passes.length - 1];
+    var lp = j.passes[j.passes.length - 1], retried = !!j.retry_at;
     // Any operator action cancels a pending automatic retry.
-    if (j.retry_at && action !== 'cutover-at' && action !== 'virtio' && action !== 'source-after' && action !== 'accept-role' && action !== 'accept-live') {
+    if (j.retry_at && action !== 'cutover-at' && action !== 'virtio' && action !== 'source-after' && action !== 'accept-role' && action !== 'accept-live' && action !== 'accept-stay-behind' && action !== 'accept-clock') {
       delete j.retry_at; delete j.retry_no; delete j.retry_max;
-      if (j.state === 'failed') j.detail = 'the connection was lost; automatic retries were stopped (blocks already copied are kept)';
-      this.jobLog(j, Date.now(), 'automatic retries cancelled by an operator action (' + action + ')');
+      if (j.state === 'failed') j.detail = 'it is not tried again by itself any more: a person chose something else';
+      this.jobLog(j, Date.now(), 'it is not tried again by itself any more: a person chose ' + action);
     }
     switch (action) {
+      case 'update-agent': {
+        const src = this.nodes[j.source_node], u = src && src.updating;
+        if (!u) throw fail('the agent on ' + j.name + ' is not older than this manager');
+        src.version = W.VERSION;
+        delete src.updating;
+        j.record_lost = { at: iso(this.now), source: true };
+        this.jobLog(j, Date.now(), 'a person ordered the update of the agent from ' + u.from + ' to ' + u.to + ': its record of what was written ends with it, so the next copy reads and compares every disk');
+        break;
+      }
       case 'reset-tracking':
         if (j.state === 'cutover' || j.state === 'done') throw fail('the cutover has started or is over');
         if (!j.tracking_fail) throw fail('only the change tracking of a VMware VM that is read through vSphere can be reset');
@@ -1987,7 +2115,7 @@
       case 'verify':
         // The copy that compares every block (round 6).
         if (j.state === 'cutover' || j.state === 'done') throw fail('the cutover has started or is over');
-        if (['ready', 'synced', 'failed'].indexOf(j.state) < 0) throw fail('job is ' + j.state + ': a pass can start when it is ready, synced or failed');
+        if (['ready', 'synced', 'failed'].indexOf(j.state) < 0) throw fail('no copy can start now: this machine is ' + this.stateWords(j.state));
         j.rehash_next = true;
         this.jobLog(j, Date.now(), 'a person asked for a copy that re-reads the new VM\'s disks and compares every block with the source');
         this.startPass(j, false);
@@ -2005,7 +2133,7 @@
         if (arg === 'domain-controller') {
           if (!this.isDC(j)) throw fail('this machine was not found to be a domain controller: there is nothing to confirm');
           j.role_ack = { kind: arg, at: iso(Date.now()) };
-          this.jobLog(j, Date.now(), 'a person chose to cut over this domain controller although its source is not shut down or taken off the network before the final copy: theirs to have checked that it is the only domain controller of its domain, or that it no longer replicates');
+          this.jobLog(j, Date.now(), 'a person chose to cut over this domain controller although its source is not shut down or taken off the network before the final copy. That is right only for the only domain controller of its domain, or one that no longer replicates');
         } else if (arg === 'off' || arg === 'no') {
           if (j.role_ack) this.jobLog(j, Date.now(), 'the word to cut over this domain controller as it is was taken back');
           delete j.role_ack;
@@ -2013,16 +2141,50 @@
         break;
       case 'accept-live':
         if (j.state === 'cutover' || j.state === 'done') throw fail('the cutover has started or is over');
-        if (arg === 'yes') {
-          if (!j.shadow_live) throw fail('the last copy of this machine read every volume from a shadow copy: there is nothing to confirm');
+        if (!j.shadow_live && j.one_moment && (arg === 'yes' || arg === 'no' || arg === 'off')) {
+          if (arg === 'yes') {
+            j.one_moment.accepted_at = iso(Date.now()); j.one_moment.accepted_by = 'admin';
+            this.jobLog(j, Date.now(), 'a person chose to cut over this machine although its final copy may not be of one point in time (' + j.one_moment.why + ')');
+          } else ['accepted_at', 'accepted_by', 'pause_at', 'pause_by'].forEach(function (k) { delete j.one_moment[k]; });
+        } else if (arg === 'pause') {
+          if (!pauseNeeds(j)) throw fail("nothing says that a pause of this machine's writes would end before its final copy does: there is nothing to confirm");
+          j.one_moment.pause_at = iso(Date.now()); j.one_moment.pause_by = 'admin';
+          this.jobLog(j, Date.now(), "a person chose to have this machine's writes paused for its final copy although no copy of it was through within the " + j.one_moment.pause_max + ' minutes after which its agent ends a pause');
+        } else if (arg === 'yes') {
+          if (!j.shadow_live) throw fail('the last copy of this machine read every volume from a shadow copy, or its writes are recorded: there is nothing to confirm');
           j.shadow_live.accepted_at = iso(Date.now()); j.shadow_live.accepted_by = 'admin';
           this.jobLog(j, Date.now(), 'a person chose to cut over this machine although its last copy read volumes while Windows was running, without a shadow copy');
         } else if (arg === 'no' || arg === 'off') {
           if (j.shadow_live) { delete j.shadow_live.accepted_at; delete j.shadow_live.accepted_by; }
         } else throw fail('arg: "yes" (go on with the volumes read without a shadow copy) or "no"');
         break;
+      case 'accept-stay-behind':
+        if (j.state === 'cutover' || j.state === 'done') throw fail('the cutover has started or is over');
+        if (arg === 'yes') {
+          var sb = this.stayHoldOf(j);
+          if (!sb) throw fail('every disk this machine uses is copied: there is nothing to confirm');
+          j.stay_behind = { disks: sb.disks.map(function (d) { return d.name; }), accepted_at: iso(Date.now()), accepted_by: 'admin' };
+          this.jobLog(j, Date.now(), 'a person chose to leave behind ' + j.stay_behind.disks.join(', ') + ': the new VM starts without them');
+        } else if (arg === 'no' || arg === 'off') delete j.stay_behind;
+        else throw fail('arg: "yes" (the disks that cannot be copied stay behind on purpose) or "no"');
+        break;
+      case 'accept-clock':
+        if (!HC.core.clockAsk(j)) throw fail('this machine\'s first copy does not wait for a word on the clock of its host');
+        this.startPass(j, false);
+        j.host_clock = Object.assign({}, j.host_clock, { accepted_at: iso(Date.now()), accepted_by: 'admin' });
+        this.jobLog(j, Date.now(), 'a person chose to copy although the clock of the VM\'s host ' + j.host_clock.host + ' differs from the reader\'s');
+        break;
+      case 'claim-take':
+        if (!j.claimed) throw fail('no second machine claims this new VM');
+        if ((this.nodes[j.receiver] || {}).online) throw fail('the first new VM still reports in, so the machine at ' + j.claimed.from + ' is another one');
+        // As the manager: bound with its next report, with what was copied.
+        this.jobLog(j, Date.now(), 'a person said that the machine at ' + j.claimed.from + ' is this migration\'s new VM, restarted: it is taken with its next report');
+        if (this.nodes[j.receiver]) Object.assign(this.nodes[j.receiver], { online: true, last_seen: iso(Date.now()), remote: j.claimed.from });
+        delete j.claimed;
+        break;
       case 'claim-keep':
         if (!j.claimed) throw fail('no second machine claims this new VM');
+        if (!(this.nodes[j.receiver] || {}).online) throw fail('there is no running new VM to keep');
         this.jobLog(j, Date.now(), 'a person kept the new VM that reported first; ' + j.claimed.from + ' stays refused');
         delete j.claimed;
         break;
@@ -2034,12 +2196,27 @@
         j.state = 'new'; j.passes = []; j.vm = null; delete j.made; j.detail = 'the new VM is created again';
         break;
       case 'stop':
-        if (j.state !== 'syncing' && j.state !== 'cutover') throw fail('no copy is running on this machine');
-        if (j.adapting) throw fail('the copy cannot be stopped now: the new VM is adapting the copied system to start on HCI');
+        if (j.state === 'failed' && (j.source_hold || j.hook_hold || j.start_refused)) {
+          // As the manager: the cutover that waited is given up, and the
+          // new VM is put back to wait for copies.
+          delete j.source_hold; delete j.hook_hold; delete j.start_refused; delete j.vm_cards_off; delete j.failed_step;
+          if (lp) lp.given_up = true;
+          j.state = 'synced'; j.detail = 'the cutover that waited for a person was given up: the new VM was not started. The source was told to start again';
+          this.jobLog(j, Date.now(), j.detail);
+          break;
+        }
+        if (j.state === 'done' && j.scp && j.scp.state === 'failed' && j.scp.pending) {
+          j.scp.pending = false; if (lp) lp.given_up = true;
+          j.state = 'failed'; j.failed_step = 'scp.place'; j.detail = 'the cutover was given up by a person after its hand-over to SCP had failed: the new VM was not started. Nothing was done to the source';
+          this.jobLog(j, Date.now(), j.detail);
+          break;
+        }
+        if (j.state !== 'syncing' && j.state !== 'cutover') return this.takeBack(j, retried);
+        if (j.adapting) throw fail('the copy cannot be stopped now: the copied system is being prepared to start on the new VM, and half of that would leave a system that does not start. It takes a few minutes; then the cutover goes on or can be given up');
         if (j.stopping) break;
         j.stopping = { at: iso(Date.now()), pass: j.passes.length };
         j.detail = 'stopping: waiting for the source to confirm';
-        this.jobLog(j, Date.now(), 'stop asked by the operator: the source ends the pass and releases what it holds');
+        this.jobLog(j, Date.now(), 'stop asked by the operator: the source ends copy ' + j.passes.length + ' and releases what it holds, and the new VM ends it too');
         setTimeout(function () {
           if (!j.stopping) return;
           var pass = j.passes[j.passes.length - 1], p = j.progress || {};
@@ -2047,11 +2224,17 @@
           pass.compared = p.total_done || 0; pass.changed = p.sent_bytes || 0; pass.wire = p.wire_bytes || 0;
           j.progress = null; delete j._speed; delete j.stopping;
           j.state = j.passes.some(function (x) { return x !== pass && x.ok && !x.final; }) ? 'synced' : 'ready';
-          j.detail = pass.final ? 'the cutover was stopped before the guest adaptation: nothing was switched and the source keeps running; blocks already copied are kept'
-            : 'the copy was stopped by the operator; blocks already copied are kept: the next copy reads again what the source wrote since the last good copy (all of it where the source keeps no record of its writes) and sends only what the new VM does not have yet';
+          j.detail = pass.final ? 'the cutover was stopped before anything was switched: the source keeps running. What was copied is kept'
+            : 'the copy was stopped by a person. What was copied is kept: the next copy reads what changed since the last good copy (everything, where the source keeps no record of its changes) and sends only what the new VM does not have';
           self.jobLog(j, Date.now(), 'copy stopped by the operator; the source confirmed and released the snapshot it held');
           self.changed();
         }, 1500);
+        break;
+      case 'tidy-source':
+        // As the manager: the reader looks again; a snapshot that is gone ends the note.
+        if (!j.source_left) throw fail('nothing of hcimig is known to be left on this source');
+        this.jobLog(j, Date.now(), j.source_left.names + ' is no longer on the source VM (' + (arg === 'gone' ? 'on a person\'s word' : 'its reader found nothing of it any more, or removed it') + ')');
+        delete j.source_left;
         break;
       case 'remove-half-made':
         // As the manager: deleted on the platform (or taken as gone on a person's word), then the VM can be made again.
@@ -2066,22 +2249,22 @@
       case 'provision':
         if (j.state !== 'new' && j.state !== 'failed') throw fail('job is ' + j.state);
         if (j.half_made_vm && !j.vm) throw fail('the last try may have left a half-made VM (id ' + j.half_made_vm + ', named "' + j.name + '") on HCI: delete it first (Delete the half-made VM on the machine\'s page; action remove-half-made), then create the VM again');
-        if (/wiki/.test(j.name) && !this.retried) { this.retried = true; throw fail('destination check failed: datastore datastore-a has 96 GB free, the VM needs 120 GB'); }
+        if (/wiki/.test(j.name) && !this.retried) { this.retried = true; throw fail('destination check failed: datastore datastore-a has 96 GB free but the disks need up to 120 GB'); }
         j.vm = { id: 'vm-' + (5000 + this.seq++), name: j.name, macs: this.isManual(j) ? [] : ['fe:fc:fe:aa:' + (this.seq % 89 + 10) + ':01'] }; j.made = this.madeWith(j, Date.now());
         j.state = 'provisioned';
         if (!this.isManual(j)) j.provisioned_at = iso(Date.now());
         if (this.isManual(j)) {
-          j.detail = 'waiting for you to create the VM and boot it from the hcimig ISO';
+          j.detail = 'waiting for you to create the VM and start it from the hcimig boot image';
           this.jobLog(j, Date.now(), 'manual destination. Create a VM named "' + j.name + '" with ' + j.spec.cpus + ' CPU, ' + j.spec.memory_mb + ' MB memory; start it from hcimig-site.iso');
         } else {
           j.detail = 'waiting for the new VM to boot and report in';
-          this.jobLog(j, Date.now(), 'VM "' + j.name + '" created on ' + j.destination + ' and booted from the hcimig ISO');
+          this.jobLog(j, Date.now(), 'VM "' + j.name + '" created on ' + j.destination + ' and started from the hcimig boot image');
           j._bootAt = Date.now() + 6000;
         }
         break;
       case 'bind':
         var r = this.nodes[arg];
-        if (!r || r.kind !== 'receiver') throw fail('no such receiver');
+        if (!r || r.kind !== 'receiver') throw fail('no such new VM');
         if (!HC.core.fits(j.spec, r)) throw fail('that VM\'s disks are too small or too few for this source');
         this.bind(j, r);
         break;
@@ -2098,7 +2281,7 @@
         if ('limit_mbps' in ch && !(ch.limit_mbps >= 0 && ch.limit_mbps <= 100000 && Math.floor(ch.limit_mbps) === ch.limit_mbps)) throw fail('limit_mbps: a whole number of Mbit/s, 0 for no limit');
         if ('keep_mac' in ch && !!ch.keep_mac !== !!j.keep_mac && j.vm && this.isManual(j)) throw fail('keep_mac: the new VM was made by hand with its cards: set their MAC addresses on the platform');
         Object.keys(ch).forEach(function (k) {
-          if (['limit_mbps', 'path', 'freeze', 'start_destination', 'keep_agent', 'keep_mac', 'virtio', 'cpus', 'memory_mb', 'nutanix_pd', 'pause_hold', 'stop_services', 'shadow_set', 'tpm', 'display', 'copy_priority'].indexOf(k) < 0) throw fail('settings: "' + k + '" cannot be changed here');
+          if (['limit_mbps', 'path', 'freeze', 'start_destination', 'keep_agent', 'keep_mac', 'virtio', 'cpus', 'memory_mb', 'nutanix_pd', 'pause_hold', 'stop_services', 'shadow_set', 'tpm', 'display', 'copy_priority', 'no_compress'].indexOf(k) < 0) throw fail('settings: "' + k + '" cannot be changed here');
         });
         if ('virtio' in ch) { j.params = j.params || {}; if (ch.virtio) delete j.params.virtio; else j.params.virtio = 'off'; delete ch.virtio; }
         // A Linux agent only: the pause kept until the source is off the network (job param).
@@ -2109,16 +2292,17 @@
         }
         // Asked for where nothing can be paused: not set (as the manager).
         if (ch.freeze && !canPauseSrc(this.nodes[j.source_node])) delete ch.freeze;
-        // A Windows agent only: services stopped before the final copy, and
-        // the shadow copy set of all volumes (job params).
+        // An agent on its own system: services stopped before the final copy;
+        // a Windows agent only: the shadow copy set of all volumes (job params).
         if ('stop_services' in ch) {
-          var wn = this.nodes[j.source_node], names = [], seen = {};
+          var wn = this.nodes[j.source_node], names = [], seen = {}, wm = (wn && wn.machine) || {};
           (Array.isArray(ch.stop_services) ? ch.stop_services.join(',') : String(ch.stop_services || '')).split(/[\s,;]+/).filter(Boolean).forEach(function (n) {
-            if (!SVC_NAME.test(n)) throw fail('stop_services: "' + n + '" is not a service\'s name: give the name "sc query" shows after SERVICE_NAME');
+            if (!(wm.platform === 'linux' ? UNIT_NAME : SVC_NAME).test(n)) throw fail('stop_services: "' + n + '" is not a service\'s name: give ' + (wm.platform === 'linux' ? 'the name systemctl shows, such as postgresql@14-main' : 'the name "sc query" shows after SERVICE_NAME'));
             if (!seen[n.toLowerCase()]) { seen[n.toLowerCase()] = 1; names.push(n); }
           });
           if (names.length > 20) throw fail('stop_services: at most 20 services');
-          if (names.length && (!wn || !wn.machine || wn.machine.platform !== 'windows' || wn.machine.boot_image)) throw fail('stop_services: only for a Windows machine with the hcimig agent on its own system');
+          if (names.length && wm.platform === 'linux' && !wm.boot_image && (wn.knows || []).indexOf('services-back') < 0) throw fail('stop_services: the hcimig agent on this machine is older than this setting for Linux: update it first (hcimig updates an installed agent by itself)');
+          if (names.length && ((wm.platform !== 'windows' && wm.platform !== 'linux') || wm.boot_image)) throw fail('stop_services: only for a machine with the hcimig agent on its own system (a VM read through its platform is shut down or disconnected before the final copy instead: source_after)');
           j.params = Object.assign({}, j.params); if (names.length) j.params.stop_services = names.join(','); else delete j.params.stop_services; delete ch.stop_services;
         }
         if ('shadow_set' in ch) { j.params = Object.assign({}, j.params); if (ch.shadow_set) delete j.params.shadow_set; else j.params.shadow_set = 'off'; delete ch.shadow_set; }
@@ -2163,38 +2347,39 @@
         break;
       case 'test-start':
         if (arg && arg !== 'isolated') throw fail('arg: empty, or "isolated" (the test VM\'s network cannot reach production: asked for a domain controller)');
-        if (this.isDC(j) && arg !== 'isolated') throw fail('this machine is a domain controller: a test copy of it that reaches the other domain controllers, or their clients, damages the directory. hcimig starts the test VM with its network cards disconnected; the test start is made only on your word that the test VM stays off every network production can reach (test-start with arg isolated)');
+        if (this.isDC(j) && arg !== 'isolated') throw fail('this machine is a domain controller: a test copy of it that reaches the other domain controllers, or their clients, damages the directory. hcimig starts the test VM without its network. Confirm that the test VM stays off every network that production can reach (test-start with arg isolated)');
         if (j.test) throw fail('this machine has a test VM already (' + j.test.vm.name + '): end that test first');
         if (j.state !== 'synced') throw fail('a test start needs a finished copy and no copy running (the job is ' + j.state + '): run a copy, then try again');
         if (!j.vm) throw fail('this machine has no new VM on a platform');
         j.test = { state: 'running', started: iso(Date.now()), running_at: iso(Date.now()), data_as_of: iso(Date.now() - 20 * 60000), vm: { id: 'demo-test', name: j.vm.name + '-test' } };
-        this.jobLog(j, Date.now(), 'TEST VM RUNNING: "' + j.test.vm.name + '" is started from its own disk with its network cards disconnected. The source was not touched and the migration goes on');
+        this.jobLog(j, Date.now(), 'the test VM "' + j.test.vm.name + '" runs: it was started from its own disk with its network cards disconnected. The source was not touched and the migration goes on');
         break;
       case 'test-end':
         if (!j.test) throw fail('this machine has no test VM');
-        this.jobLog(j, Date.now(), 'TEST ENDED: the test VM "' + j.test.vm.name + '" was powered off and removed. The new VM and the source were not touched');
+        this.jobLog(j, Date.now(), 'the test ended: the test VM "' + j.test.vm.name + '" was powered off and removed. The new VM and the source were not touched');
         delete j.test;
         break;
       case 'go-back':
         // As the manager (goback.go): the machine's name typed, the new VM
         // powered off first, then the source the way it was taken off.
         if (j.state !== 'done') throw fail('there is no finished cutover to go back from');
-        if (!this.nodes[j.source_node]) throw fail('hcimig no longer knows this machine\'s source (it was removed from hcimig): there is nothing it could bring back');
-        if (String(arg || '') !== j.name) throw fail('going back changes production machines: give the machine\'s name (' + j.name + ') as the argument to confirm');
+        if (!this.nodes[j.source_node]) throw fail('this machine\'s source was removed from hcimig: there is nothing it could bring back');
+        if (String(arg || '') !== j.name) throw fail('going back changes machines in use: type the machine\'s name (' + j.name + ') to confirm');
         var after = j.source_after || (j.shutdown_source ? 'shutdown' : 'keep'), manual = this.isManual(j);
         var bk = { at: iso(Date.now()), by: (this.session && this.session.name) || 'admin',
-          vm: manual ? 'hcimig does not operate this destination and did not power the new VM off: make sure it is off' : 'the new VM "' + ((j.vm && j.vm.name) || j.name) + '" was powered off through the platform and is kept as it is',
-          source: after === 'keep' ? 'nothing was done to the source at the cutover, so nothing was done to it now' : after === 'shutdown' ? 'the source was told to start again through its reader' : 'the source\'s network cards were told to connect again through its reader',
+          vm: manual ? 'hcimig does not operate the destination ' + j.destination + ' and did not power the new VM off: whoever went back was told to shut it down first' : 'the new VM "' + ((j.vm && j.vm.name) || j.name) + '" was powered off through its platform (not deleted; its disks are as they were at that moment)',
+          source: after === 'keep' ? 'Nothing was done to the source at the cutover: it is as it was. Check that its application answers and that nothing else took its IP address' : after === 'shutdown' ? 'The source VM is started again through its platform (the log says whether that worked)' : 'The source\'s network cards that were disconnected (1) are connected again through its platform (the log says whether that worked)',
           check: j.check ? j.check.state : undefined, why: j.check ? j.check.why : undefined };
         if (manual) bk.by_hand = true;
         j.back = bk; delete j.check; delete j.tools; delete j.tools_seen; delete j.tools_since;
         j.state = 'failed'; j.failed_step = 'cutover.go-back';
-        j.detail = 'went back after the cutover: ' + bk.vm + '. ' + bk.source + '. What was written on the new VM since the cutover is on the new VM only.';
+        j.detail = 'went back after the cutover: ' + bk.vm + '. ' + bk.source + '. To cut over again later: start the new VM from the boot image again (on this page), then copy and cut over; the next copy compares everything and sends only what differs. Until then, what was written on the new VM since the cutover is on its disks only';
         if (j.passes && j.passes.length) j.passes[j.passes.length - 1].given_up = true;
-        this.jobLog(j, Date.now(), 'WENT BACK on the order of ' + bk.by + ': ' + j.detail);
+        this.jobLog(j, Date.now(), 'going back was chosen by ' + bk.by + ': ' + j.detail);
         break;
       case 'reimage':
-        if (!j.vm || j.state === 'syncing' || j.state === 'cutover' || j.state === 'done') throw fail('the new VM cannot be restarted while the job is ' + j.state);
+        if (!j.vm || j.state === 'syncing' || j.state === 'cutover' || j.state === 'done') throw fail('the new VM cannot be restarted now: this machine is ' + this.stateWords(j.state));
+        if (j.claimed && !(this.nodes[j.receiver] || {}).online) delete j.claimed; // hcimig restarted it: it knows the VM by itself
         if (this.nodes[j.receiver]) this.nodes[j.receiver].version = W.VERSION;
         this.jobLog(j, Date.now(), 'the new VM "' + j.vm.name + '" was restarted from the current boot image; it reports in by itself');
         // As the manager: one that never reported in is waited for again.
@@ -2221,43 +2406,76 @@
         if (j.interval_min > 0) j.next_sync = iso(Date.now() + j.interval_min * 60000);
         break;
       case 'boot':
-        if (!lp || !lp.final) throw fail('no final pass yet');
+        if (!lp || !lp.final) throw fail('nothing was copied yet: the new VM has no system to start from. Run a copy, then cut over');
         if (j.source_hold && j.source_hold.why === 'address') {
           // As the manager (addrcheck.go): the cutover waits before the
           // switch because an address of the source answered.
-          var hw = (j.source_hold.addrs || []).map(function (x) { return x.ip + ' answers from ' + x.mac; }).join('; ');
+          var hw = (j.source_hold.addrs || []).map(function (x) { return x.ip + ' answers from ' + x.mac + (x.source ? ' (the source itself)' : ' (another machine, not the source)'); }).join('; ');
+          if (arg === 'cards-off' && j.source_hold.cards_off) j.vm_cards_off = { at: iso(Date.now()), runs: true };
           if (arg === 'look') {
             // In the demo the machine that answered is gone by now.
             this.jobLog(j, Date.now(), 'the new VM looked again on its network: nobody answers any more; the cutover that waited for this goes on');
           } else if (arg === 'cards-off') {
-            if (!j.source_hold.cards_off) throw fail('this destination cannot start a VM with its network cards disconnected through hcimig');
-            this.jobLog(j, Date.now(), 'a person started the new VM with its network cards disconnected, because ' + hw + ' on its network. Connect the cards on the platform when that machine is off the network');
+            if (!j.source_hold.cards_off) throw fail('hcimig cannot start a VM without its network on this destination: take the other machine off the network, then choose Look again and start');
+            this.jobLog(j, Date.now(), 'a person started the new VM without its network, because ' + hw + ' on its network. Choose Connect the network when that machine is off the network');
           } else if (!arg) {
-            this.jobLog(j, Date.now(), 'a person started the new VM although ' + hw + ' on its network: theirs to have checked');
+            this.jobLog(j, Date.now(), 'a person started the new VM although ' + hw + ' on its network');
           } else throw fail('start the new VM of a cutover that waits for its address: look, cards-off or nothing, not "' + arg + '"');
           delete j.source_hold;
           this.finishCutover(j);
           break;
         }
-        if (arg === 'look' || arg === 'cards-off') throw fail('this machine\'s cutover does not wait because of an address that answered');
-        if (j.source_hold) { this.jobLog(j, Date.now(), 'a person started the new VM although hcimig could not confirm that the source is off: theirs to have checked'); delete j.source_hold; }
+        if (j.source_hold && j.source_hold.why === 'adapt') {
+          // As the manager (adaptcheck.go): on a person's word only.
+          if (arg) throw fail('this cutover waits because the copied system may not start on the new VM: start the new VM anyway (no argument), or cut over again, not "' + arg + '"');
+          this.jobLog(j, Date.now(), 'a person let the cutover go on although the copied system may not start on the new VM (' + (j.source_hold.reason || '') + ')');
+          delete j.source_hold;
+          this.finishCutover(j);
+          break;
+        }
+        if (arg === 'cards-off' && j.source_hold) {
+          // As the manager (srcgone.go): it runs without its network, and
+          // the cutover goes on waiting for its source.
+          if (!j.source_hold.cards_off) throw fail('hcimig cannot start this new VM without its network: start it when the source is off');
+          j.vm_cards_off = { at: iso(Date.now()), cards: ['net0'], runs: true }; delete j.source_hold.cards_off;
+          j.detail = 'the new VM runs without its network: the source is not confirmed off, and the two must not be on the network together. Check the source (shut it down yourself if it is still on), then connect the network';
+          this.jobLog(j, Date.now(), 'a person started the new VM without its network (net0): its system comes up and reaches nobody. The network is connected when the source is off');
+          this.changed();
+          return;
+        }
+        if (arg === 'look' || arg === 'cards-off') throw fail('this cutover does not wait for an IP address of the source');
+        if (j.source_hold) {
+          this.jobLog(j, Date.now(), 'a person started the new VM although ' + (j.source_hold.why === 'services' ? 'the source had not confirmed that the services stopped on it for the final copy stay stopped (' + (j.source_hold.services || []).join(', ') + ')' : 'hcimig could not confirm that the source is off'));
+          delete j.source_hold;
+        }
         if (j.hook_hold) {
-          this.jobLog(j, Date.now(), arg === 'without-hook' ? 'a person started the new VM although the cutover hook before the start had not agreed: theirs to have checked'
+          this.jobLog(j, Date.now(), arg === 'without-hook' ? 'a person started the new VM although the cutover hook before the start had not agreed'
             : 'the cutover hook before the new VM is started (' + j.hook_hold.where + ', set for all machines) agreed: HTTP 200');
           delete j.hook_hold;
         }
+        delete j.start_refused;
+        this.finishCutover(j);
+        break;
+      case 'connect-cards':
+        if (!j.vm_cards_off) throw fail('hcimig did not disconnect the network cards of this new VM');
+        delete j.vm_cards_off;
+        this.jobLog(j, Date.now(), 'the network cards of the new VM are connected (net0)');
+        if (!j.source_hold) break;
+        this.jobLog(j, Date.now(), 'a person had the new VM\'s network cards connected although hcimig could not confirm that the source is off');
+        delete j.source_hold;
         this.finishCutover(j);
         break;
       case 'source-off':
         // As the manager: tell the source again, then start the new VM.
         if (!j.source_hold) throw fail('this machine does not wait for its source to go off');
-        if (j.source_hold.why === 'address') throw fail('this machine\'s cutover waits because an address of the source answered on the new VM\'s network: take the machine that answers off the network yourself, then choose Look again and start');
-        if (!j.source_hold.again) throw fail('the source cannot be told again from here (it is not reporting, or hcimig was removed from it): shut it down or disconnect it by hand, then start the new VM');
-        delete j.source_hold; this.jobLog(j, Date.now(), 'the source is off (its platform said so after 4s); the new VM was started then');
+        if (j.source_hold.why === 'adapt') throw fail('this cutover waits because the copied system may not start on the new VM, not for the source to go off. Start the new VM anyway, or cut over again');
+        if (j.source_hold.why === 'address') throw fail('this cutover waits because an IP address of the source is in use on the new VM\'s network, not for the source to go off. Take the machine that answers off the network, then choose Look again and start');
+        if (!j.source_hold.again) throw fail('the source cannot be told from here: it is not reporting in, or hcimig was removed from it. Shut it down or take it off the network yourself, then start the new VM');
+        delete j.source_hold; delete j.vm_cards_off; this.jobLog(j, Date.now(), 'the source is off (its platform said so after 4s); the new VM was started then');
         this.finishCutover(j);
         break;
       case 'delete':
-        if (j.state === 'syncing' || j.state === 'cutover') throw fail('a pass is running; wait for it to finish');
+        if (j.state === 'syncing' || j.state === 'cutover') throw fail('a copy of this machine is running: stop it first, or wait until it ends');
         if (arg === 'with-vm') {
           // As the manager: only the VM hcimig made, never a finished one.
           if (j.state === 'done') throw fail('this migration is finished: its new VM is the machine in use now, and hcimig does not delete it. Remove the machine from the list without it');
@@ -2276,20 +2494,26 @@
     j.receiver = r.id; r.job_id = j.id; j.state = 'ready'; j.detail = '';
     this.jobLog(j, Date.now(), 'destination VM "' + r.name + '" (' + r.ips.join(', ') + ') is up and bound to this job');
   };
+  // As the manager (stateWords).
+  W.stateWords = function (s) {
+    return { 'new': 'not set up yet: it has no new VM', provisioned: 'waiting for its new VM to report in', ready: 'ready for its first copy', syncing: 'copying', synced: 'copied and waiting for its cutover', cutover: 'in its cutover', done: 'cut over already', failed: 'stopped with an error' }[s] || s;
+  };
+
   W.startPass = function (j, final) {
-    if (['ready', 'synced', 'failed'].indexOf(j.state) < 0) throw fail('job is ' + j.state + ': a pass can start when it is ready, synced or failed');
+    if (['ready', 'synced', 'failed'].indexOf(j.state) < 0) throw fail('no copy can start now: this machine is ' + this.stateWords(j.state));
     var src = this.nodes[j.source_node], rcv = this.nodes[j.receiver];
-    if (!rcv) throw fail('no destination VM is bound to this job yet');
-    if (!rcv.online) throw fail('the destination VM is not reporting in; is it still booted from the hcimig ISO?');
-    if (!src || !src.online) throw fail('the source agent is not reporting in; start it again on the source');
+    if (!rcv) throw fail('this machine has no new VM yet');
+    if (!rcv.online) throw fail('the new VM is not reporting in: check that it is on and was started from the hcimig boot image');
+    if (!src || !src.online) throw fail('the source is not reporting in: check that it is on and that hcimig runs on it, then try again');
     var total = src.machine.disks.reduce(function (a, d) { return a + d.size; }, 0);
     var first = !j.passes.some(function (p) { return p.ok && !p.final; });
-    j.state = final ? 'cutover' : 'syncing'; j.detail = final ? 'final pass running' : '';
+    j.state = final ? 'cutover' : 'syncing'; j.detail = final ? 'the final copy is running' : '';
+    delete j.queued_at; delete j.queued_behind; delete j.queue_for;
     j.passes.push({ start: iso(Date.now()), seconds: 0, final: final, ok: false, compared: 0, changed: 0, wire: 0, read_errors: 0, finalized: false });
     if (j.rehash_next) { j.passes[j.passes.length - 1].rehash = true; first = true; } // both sides read in full
     j.progress = { disk: 0, disks: src.machine.disks.length, disk_size: src.machine.disks[0].size, scanned: 0, sent_bytes: 0, wire_bytes: 0, total_size: total, total_done: 0, phase: 'hashing', read_errors: 0 };
     j._speed = total / (first ? 240 : 25); // demo: a first copy takes about four minutes
-    if (final) this.jobLog(j, Date.now(), 'CUTOVER started: final pass (quiesce source: ' + j.freeze + ')');
+    if (final) this.jobLog(j, Date.now(), 'CUTOVER started: the final copy' + (j.freeze ? ', with the source\'s writes paused for it' : ', while the source writes on'));
   };
   W.finishCutover = function (j) {
     j.interval_min = 0;
@@ -2312,12 +2536,17 @@
     else this.jobLog(j, Date.now(), 'nothing is done to the source (as chosen, or nothing was chosen): it stays as it is, and a source that runs stays on the network');
     if (this.nodes[j.receiver]) { this.nodes[j.receiver].online = false; this.nodes[j.receiver].last_seen = iso(Date.now()); }
     if (this.isManual(j)) {
-      j.state = 'done'; j.detail = 'Remove the hcimig ISO from the VM\'s CD drive, set it to boot from disk 1 and start it. Then install the Sangfor tools.';
+      j.state = 'done'; j.detail = 'The new VM "' + j.name + '" switches itself off. Set it to boot from disk 1, or take the boot image out of its CD drive, then start it.';
       this.jobLog(j, Date.now(), 'CUTOVER complete. ' + j.detail);
     } else {
       j.state = 'done'; j.detail = 'the new VM boots from its own disk'; j.nic_after = 'virtio'; j.nic_why = 'driver';
       this.jobLog(j, Date.now(), 'CUTOVER complete: VM "' + j.name + '" now boots from disk 1 (started: ' + j.start_destination + ')');
     }
+  };
+  // leftS: the seconds of a copy still to come, rounded as the manager does.
+  W.leftS = function (p, perSec) {
+    var s = perSec > 0 ? (p.total_size - p.total_done) / perSec : 0, step = s >= 7200 ? 900 : s >= 600 ? 300 : 60;
+    return Math.ceil(s / step) * step || undefined;
   };
   W.tick = function () {
     // An idle collector on an older build is updated by the manager itself.
@@ -2332,7 +2561,7 @@
       // Save and start: the manager creates the VM, then starts the first copy.
       if (j.state === 'new' && j.auto_start && j._autoAt && now >= j._autoAt) {
         delete j._autoAt;
-        try { self.action(j.id, 'provision'); } catch (e) { j.state = 'failed'; j.detail = 'the new VM could not be created: ' + e.message; }
+        try { self.action(j.id, 'provision'); } catch (e) { j.state = 'failed'; j.detail = 'the new VM could not be created: ' + e.message.replace(/^destination check failed: /, ''); }
         dirty = true;
       }
       if (j.state === 'provisioned' && j._bootAt && now >= j._bootAt) {
@@ -2353,12 +2582,13 @@
         p.phase = 'syncing';
         p.total_done = Math.min(p.total_size, p.total_done + Math.round(sp * (0.7 + Math.random() * 0.6)));
         p.scanned = p.total_done; p.sent_bytes = Math.round(p.total_done * (j.passes.length > 1 ? 0.01 : 0.38)); p.wire_bytes = Math.round(p.sent_bytes * 0.4);
+        j.left_s = self.leftS(p, sp);
         if (p.total_done >= p.total_size) {
           var pass = j.passes[j.passes.length - 1];
           pass.seconds = (now - Date.parse(pass.start)) / 1000; pass.ok = true; pass.compared = p.total_size; pass.changed = p.sent_bytes; pass.wire = p.wire_bytes;
           if (pass.rehash) { delete j.rehash_next; pass.changed = Math.round(p.total_size / 4096) * 3; pass.wire = Math.round(pass.changed / 3); }
           j.progress = null; delete j._speed;
-          self.jobLog(j, now, 'pass done in ' + Math.round(pass.seconds) + 's: ' + HC.core.size(pass.compared) + ' compared, ' + HC.core.size(pass.changed) + ' changed (' + HC.core.size(pass.wire) + ' on the wire)');
+          self.jobLog(j, now, 'copy done in ' + Math.round(pass.seconds) + 's: ' + HC.core.size(pass.compared) + ' compared, ' + HC.core.size(pass.changed) + ' changed (' + HC.core.size(pass.wire) + ' on the wire)');
           if (pass.final) { pass.finalized = true; self.jobLog(j, now, 'finalize: guest adapted for HCI (initramfs rebuilt, fstab uses UUID=)'); self.finishCutover(j); }
           else { j.state = 'synced'; j.detail = ''; if (j.interval_min > 0) j.next_sync = iso(now + j.interval_min * 60000); }
         }

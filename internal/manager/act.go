@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 
 	"hcimig/internal/trace"
 )
@@ -20,6 +21,7 @@ var actActions = map[string]string{
 	"source-after": "source-after", // arg: keep | disconnect | shutdown | ""
 	"pause":        "pause",
 	"resume":       "resume",
+	"stop":         "stop", // the copy that runs, and all that would start by itself (takeback.go)
 	"remove":       "delete",
 	"set-wave":     "set-wave", // arg: the wave, or "" to take the machine out
 	// arg: "<application group>" or "<group>:<tier>"; "" takes the machine out (appgroup.go)
@@ -30,6 +32,7 @@ var actActions = map[string]string{
 	"verify":        "verify",       // the copy that compares everything (re-reads the new VM's disks)
 	"settings":      "settings",     // arg: what changes as JSON (jobsettings.go)
 	"apply-rules":   "apply-rules",  // place it again by the mapping rules as they are now (jobtarget.go)
+	"accept-clock":  "accept-clock", // copy although the clock of the VM's host is wrong (hostclock.go)
 }
 
 // ActReq is the body of POST /api/machines/act.
@@ -70,9 +73,13 @@ type actItem struct {
 	ID     string `json:"id"`
 	Name   string `json:"name"`
 	Reason string `json:"reason,omitempty"`
-	// Note (apply-rules): "unchanged" when the rules place the machine
-	// where it is already.
+	// Note: "unchanged" when the rules (apply-rules) place the machine where
+	// it is already, or nothing of it was there to stop; else what a stop or
+	// a pause took back, in words.
 	Note string `json:"note,omitempty"`
+	// TookBack, PlanStays: as in the answer of the action stop of one machine.
+	TookBack  []string   `json:"took_back,omitempty"`
+	PlanStays *time.Time `json:"plan_stays,omitempty"`
 }
 
 // ActResult says what was done and what was refused, machine by machine.
@@ -211,6 +218,12 @@ func (m *Manager) act(r *http.Request, req ActReq) (*ActResult, int, error) {
 				}
 			}
 			err = m.Action(row.ID, action, arg)
+			if action == "stop" || action == "pause" {
+				it.stopSaid(m.tookBackOf(row.ID))
+			}
+			if errors.As(err, new(nothingToStop)) {
+				it.Note, err = "unchanged", nil // of many chosen ones, not each has something to stop
+			}
 		default:
 			err = m.Action(row.ID, action, string(req.Arg))
 		}

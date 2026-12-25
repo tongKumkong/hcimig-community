@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -68,7 +69,7 @@ func TestHypervPausedCopyGoesOn(t *testing.T) {
 		return map[string]interface{}{"disks": []interface{}{map[string]interface{}{"path": disk, "rct": rct, "matched": 1, "by": "drive"}}}
 	}
 	replay := map[string]interface{}{
-		"inventory": map[string]interface{}{"id": id, "name": "erp-hv", "state": "Running", "generation": 2, "cpus": 2, "memory": 4 << 30, "version": "9.0",
+		"inventory": map[string]interface{}{"id": id, "name": "erp-hv", "state": "Running", "generation": 2, "cpus": 2, "memory": int64(4 << 30), "version": "9.0",
 			"checkpoint_type": "Production", "disks": []interface{}{drv(disk, "")},
 			"firmware": map[string]interface{}{"secure_boot": "Off", "boot": []interface{}{map[string]interface{}{"type": "Drive", "ct": "SCSI", "cn": 0, "cl": 0}}},
 			"nics":     map[string]interface{}{"name": "Network Adapter", "mac": "00155D000001", "switch": "LAN"}},
@@ -140,8 +141,9 @@ func TestHypervPausedCopyGoesOn(t *testing.T) {
 		t.Fatalf("record:\n%s", said.String())
 	}
 
-	// Which ends keep the point: a pause or a person's stop; not a failure,
-	// not the space watch, not a source released while it still read.
+	// Which ends keep the point: a pause, a person's stop, a lost connection,
+	// the space watch; not another failure, not a source released while it
+	// still read.
 	stoppedCtl := newPassCtl(job, 1)
 	stoppedCtl.abort()
 	failed := errors.New("read failed")
@@ -154,8 +156,11 @@ func TestHypervPausedCopyGoesOn(t *testing.T) {
 	if p := partEnd(failed, newPassCtl(job, 1), false, job); p != nil {
 		t.Fatalf("a failure kept a point: %+v", p)
 	}
-	if p := partEnd(failed, ctl, true, job); p != nil {
-		t.Fatalf("the space watch's end kept a point: %+v", p)
+	if p := partEnd(failed, newPassCtl(job, 1), true, job); p == nil || p.how != "broken off" || len(p.reach) != 1 {
+		t.Fatalf("ended by the space watch: %+v", p)
+	}
+	if p := partEnd(linkLostError{failed}, newPassCtl(job, 1), false, job); p == nil || p.how != "broken off" {
+		t.Fatalf("connection lost: %+v", p)
 	}
 	if p := partEnd(nil, ctl, false, job); p != nil {
 		t.Fatalf("a good end: %+v", p)
@@ -194,5 +199,137 @@ func TestHypervPausedCopyGoesOn(t *testing.T) {
 	}
 	if !strings.Contains(said.String(), "reference point Microsoft:rp-paused removed") {
 		t.Fatalf("the unfinished point was not removed:\n%s", said.String())
+	}
+}
+
+// cutLink is a line to addr that can be cut and joined again.
+type cutLink struct {
+	t    *testing.T
+	to   string
+	at   string
+	mu   sync.Mutex
+	ln   net.Listener
+	open []net.Conn
+}
+
+func (l *cutLink) join() {
+	at := l.at
+	if at == "" {
+		at = "127.0.0.1:0"
+	}
+	ln, err := net.Listen("tcp", at)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	l.mu.Lock()
+	l.ln, l.at = ln, ln.Addr().String()
+	l.mu.Unlock()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			d, err := net.Dial("tcp", l.to)
+			if err != nil {
+				c.Close()
+				continue
+			}
+			l.mu.Lock()
+			l.open = append(l.open, c, d)
+			l.mu.Unlock()
+			go func() { io.Copy(c, d); c.Close() }()
+			go func() { io.Copy(d, c); d.Close() }()
+		}
+	}()
+}
+
+func (l *cutLink) cut() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ln.Close()
+	for _, c := range l.open {
+		c.Close()
+	}
+	l.open = nil
+}
+
+// The connection to the new VM is lost part way and stays away longer than
+// the tries last. Until 2026-12-24 the copy's checkpoint was removed as after
+// any failure, and the next copy compared from the first block. Now it is
+// kept as a point to go on from; a try while the line is still down compares
+// nothing and does not cost what the first one had compared.
+func TestHypervBrokenOffCopyGoesOn(t *testing.T) {
+	defer func(d time.Duration) { retryStep = d }(retryStep)
+	retryStep = 5 * time.Millisecond
+	h := newHvReplay(t)
+	match := func(rct string) interface{} {
+		return map[string]interface{}{"disks": []interface{}{map[string]interface{}{"path": h.disk, "rct": rct, "matched": 1, "by": "drive"}}}
+	}
+	convert := func(rp, rct string) interface{} {
+		return map[string]interface{}{"ref_point": rp, "ids": []string{rct}, "drive_ids": []string{`Microsoft:` + hvReplayID + `\CTRL\0\0\L`}}
+	}
+	h.answers["rct-checkpoint"] = []interface{}{h.checkpoint("aaaaaaaa-0000-0000-0000-000000000001"), h.checkpoint("aaaaaaaa-0000-0000-0000-000000000002"), h.checkpoint("aaaaaaaa-0000-0000-0000-000000000003")}
+	h.answers["rct-convert"] = []interface{}{convert("Microsoft:rp-1", "rct-broken"), convert("Microsoft:rp-2", "rct-good")}
+	h.answers["rct-match"] = []interface{}{match("rct-broken"), match("rct-good")}
+	h.answers["remove-checkpoint"] = map[string]interface{}{"removed": true, "missing": false}
+	var mu sync.Mutex
+	var asked []string
+	limit := regexp.MustCompile(`\$in\.LimitId = '([^']*)'`)
+	h.before = func(op, script string) error {
+		if op == "rct-changes" {
+			mu.Lock()
+			asked = append(asked, limit.FindStringSubmatch(script)[1])
+			mu.Unlock()
+		}
+		return nil
+	}
+	src, c := h.source(t)
+	const job, tok = "job-hv-broken", "tok-hv-broken-0123456789"
+	out := filepath.Join(h.dir, "out.img")
+	line := &cutLink{t: t, to: e2eReceiver(t, out, e2eRawSize, job, tok)}
+	line.join()
+	defer line.cut()
+	pass := func(n, mbps int, progress func(transfer.Progress)) error {
+		a := agentFlags{blockKB: 64, workers: 1, noComp: true, limitMbps: mbps}
+		_, err := runPassCtl(h.tl.With(job, n), src, line.at, job, tok, false, nil, a.sendOptions(progress), 1, nil, newPassCtl(job, n))
+		return err
+	}
+	var once sync.Once
+	err := pass(1, 4, func(p transfer.Progress) {
+		if p.TotalDone > 2<<20 {
+			once.Do(line.cut)
+		}
+	})
+	if err == nil || !strings.Contains(err.Error(), "giving up after") {
+		t.Fatalf("the copy over the line that was cut: %v", err)
+	}
+	rps, _ := c.RefPoints()
+	if len(rps) != 1 || rps[0].Unfinished != "broken off" || rps[0].Reach["SCSI 0:0"] <= 0 || strings.Contains(h.ops(), "remove-checkpoint") {
+		t.Fatalf("on record after the line was lost: %+v; %s", rps, h.ops())
+	}
+	reached := rps[0].Reach["SCSI 0:0"]
+	// The line is still down.
+	if err := pass(2, 0, nil); err == nil {
+		t.Fatal("a copy without a line ended well")
+	}
+	rps, _ = c.RefPoints()
+	if len(rps) != 1 || rps[0].ID != "Microsoft:rp-1" || rps[0].Reach["SCSI 0:0"] != reached || strings.Count(h.ops(), "remove-checkpoint") != 1 {
+		t.Fatalf("on record after a try without a line: %+v; %s", rps, h.ops())
+	}
+	line.join()
+	if err := pass(3, 0, nil); err != nil {
+		t.Fatalf("the copy after the line came back: %v\n%s", err, h.said.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(asked) != 1 || asked[0] != "rct-broken" || !strings.Contains(h.said.String(), "this copy goes on from there") {
+		t.Fatalf("asked from %v:\n%s", asked, h.said.String())
+	}
+	if got, _ := os.ReadFile(out); !bytes.Equal(got, e2eRaw()) {
+		t.Fatal("the new VM's disk differs from the source after going on")
+	}
+	if rps, _ = c.RefPoints(); len(rps) != 1 || rps[0].Unfinished != "" {
+		t.Fatalf("on record after the good copy: %+v", rps)
 	}
 }

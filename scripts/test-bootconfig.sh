@@ -221,6 +221,23 @@ refused && ok "the checked medium cannot be read any more: refused, said on the 
 reset; dev sr0 ata; vol sr0 iso9660 "$REAL"; echo '../sda' > /etc/hcimig-medium; run
 refused && ok "a record that is not a device name: refused" || fail "odd record taken: mode $(mode)"
 
+# --- a source whose only disk the BIOS hides (Intel RST) ----------------
+S=/tmp/sys; mkdir -p "$S/bus/pci/drivers/ahci/0000:00:17.0"; echo '{}' > /tmp/menu/cfg.json; rm -f /run/hcimig/config-error
+# shown MODE DISKS: this machine's screen
+shown() {
+  local disks=$2; echo "$1" > /run/hcimig/mode
+  ( source "$MENU" >/dev/null 2>&1; cfg=/tmp/menu/cfg.json; HCIMIG_SYS=$S; lsblk() { printf '%s' "$disks"; }; gather; verdict; echo "TAG=$V_TAG"; draw ) 2>/dev/null
+}
+echo 1 > "$S/bus/pci/drivers/ahci/0000:00:17.0/remapped_nvme"
+out=$(shown source "")
+grep -q '^TAG=DISK NOT READABLE$' <<<"$out" && tr -s ' \n' ' ' <<<"$out" | grep -q 'copy it with the agent. Do not switch the BIOS to AHCI' && ok "a source whose only disk is behind Intel RST says so, before the network" || fail "Intel RST: $out"
+out=$(shown source $'sda 1T disk 0 0\n')
+! grep -q '^TAG=DISK NOT READABLE$' <<<"$out" && grep -q 'and 1 NVMe behind Intel RST' <<<"$out" && ok "with another disk: the hidden one is on the line below it" || fail "Intel RST beside a disk: $out"
+out=$(shown receiver ""); grep -q 'whose disks may be lost, switch the BIOS to AHCI' <<<"$out" && ok "a destination is told to switch the BIOS" || fail "Intel RST on a destination: $out"
+[ -z "$(sed 's/\x1b\[[0-9;]*m//g' <<<"$out" | grep 'RST\|AHCI' | awk 'length > 80')" ] && ok "within 80 columns" || fail "too wide: $out"
+echo 0 > "$S/bus/pci/drivers/ahci/0000:00:17.0/remapped_nvme"
+grep -q 'Intel RST' <<<"$(shown source "")" && fail "Intel RST named where nothing is hidden" || ok "a controller that hides nothing: not a word"
+
 echo
 [ "$FAILS" = 0 ] && echo "all checks passed" || echo "$FAILS check(s) failed"
 [ "$FAILS" = 0 ]

@@ -45,7 +45,7 @@ func TestCutoverThatAdaptedNothingSaysSo(t *testing.T) {
 	if j.NotAdapted != "bitlocker" {
 		t.Fatalf("field: %q", j.NotAdapted)
 	}
-	if l := strings.Join(j.Log, "\n"); !strings.Contains(l, "NOT ADAPTED: the system is on an encrypted volume (BitLocker)") {
+	if l := strings.Join(j.Log, "\n"); !strings.Contains(l, "not adapted: the system is on an encrypted volume (BitLocker)") {
 		t.Fatalf("log: %s", l)
 	}
 	if got.Virtio {
@@ -57,10 +57,10 @@ func TestCutoverThatAdaptedNothingSaysSo(t *testing.T) {
 		t.Fatalf("report data: %+v", rs)
 	}
 	todo := rs[0].todo(reportWords["en"])
-	if len(todo) == 0 || !strings.HasPrefix(todo[0], "NOT ADAPTED: the system is on an encrypted volume") {
+	if len(todo) == 0 || !strings.HasPrefix(todo[0], "Not adapted: the system is on an encrypted volume") {
 		t.Fatalf("report to-do: %q", todo)
 	}
-	if j = cut("ok", "[finalize] RESULT virtio=yes"); j.NotAdapted != "" || strings.Contains(strings.Join(j.Log, "\n"), "NOT ADAPTED") {
+	if j = cut("ok", "[finalize] RESULT virtio=yes"); j.NotAdapted != "" || strings.Contains(strings.Join(j.Log, "\n"), "not adapted: ") {
 		t.Fatalf("an adapted system: %q %v", j.NotAdapted, j.Log)
 	}
 	// A repeated cutover that adapts the system clears the mark.

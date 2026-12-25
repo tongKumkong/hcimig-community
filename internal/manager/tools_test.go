@@ -55,7 +55,7 @@ func TestToolsWatchAfterCutover(t *testing.T) {
 	if j := cut("off", "t", scheduled, false); j.Tools != "" {
 		t.Fatalf("VM not started: %q", j.Tools)
 	}
-	if j := cut("plain", "p", scheduled, true); j.Tools != "not-known" || !strings.Contains(j.Detail, "open the VM's console") {
+	if j := cut("plain", "p", scheduled, true); j.Tools != "not-known" || !strings.Contains(j.Detail, "Open the VM's console") {
 		t.Fatalf("a platform that cannot be asked: %q", j.Tools)
 	}
 	// An image from before the RESULT line says it in a sentence.
@@ -88,7 +88,7 @@ func TestToolsWatchAfterCutover(t *testing.T) {
 	j.ToolsSince = &late
 	m.toolsAnswer(j, false, nil)
 	m.toolsAnswer(j, false, errors.New("sign-in lost"))
-	if j.Tools != "waiting" || !strings.Contains(j.Detail, "not reported yet: open the VM's console") ||
+	if j.Tools != "waiting" || !strings.Contains(j.Detail, "not reported yet, and no report from the new VM either. Open the VM's console") ||
 		strings.Count(strings.Join(j.Log, "\n"), "Open the VM's console") != 1 {
 		t.Fatalf("a slow system: %q %q %v", j.Tools, j.Detail, j.Log)
 	}

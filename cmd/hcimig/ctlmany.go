@@ -55,6 +55,14 @@ func (c *ctl) machines(f machineFilter) ([]map[string]interface{}, int) {
 		}
 		rows := list(res, "machines")
 		out = append(out, rows...)
+		if texts, ok := res["cause_text"].(map[string]interface{}); ok {
+			if c.causes == nil {
+				c.causes = map[string]string{}
+			}
+			for k := range texts {
+				c.causes[k] = str(texts, k)
+			}
+		}
 		t, _ := res["total"].(float64)
 		total = int(t)
 		if len(rows) == 0 || len(out) >= total {
@@ -76,7 +84,7 @@ func (c *ctl) jobByRef(ref string) map[string]interface{} {
 		}
 	}
 	if len(jobs) == 0 {
-		fatal("job %q: no job has that name or id (see hcimig ctl machines)", ref)
+		fatal("job %q: there is none of that name or id (hcimig ctl machines lists them)", ref)
 	}
 	hit := find(jobs, "job", ref)
 	j, err := c.call("GET", "/api/jobs/"+str(hit, "id"), nil)
@@ -119,7 +127,9 @@ func cell(r map[string]interface{}, k string) string {
 }
 
 // printMachines writes rows as a table, or as CSV to w.
-func printMachines(rows []map[string]interface{}, asCSV bool, w io.Writer) {
+// The table says why a machine stands still in words: what stopped it, else
+// its cause (causes: the words of each key). The CSV has the key.
+func printMachines(rows []map[string]interface{}, causes map[string]string, asCSV bool, w io.Writer) {
 	if asCSV {
 		cw := csv.NewWriter(w)
 		cw.Write(machineCols)
@@ -140,9 +150,35 @@ func printMachines(rows []map[string]interface{}, asCSV bool, w io.Writer) {
 		for i, k := range keys {
 			line[i] = cell(r, k)
 		}
+		if why := str(r, "why"); why != "" {
+			line[5] = localTimes(why)
+		} else if s := causes[line[5]]; s != "" {
+			line[5] = s
+		} else if line[5] == "" {
+			line[5] = localTimes(orderedWords(r))
+		}
+		if pct := num(r, "percent"); pct > 0 {
+			line[1] += fmt.Sprintf(" %d%%%s", pct, aboutLeft(r))
+		}
 		table = append(table, line)
 	}
 	writeTable(w, table, termWidth())
+}
+
+// aboutLeft: how long the running copy of a machine or a row still takes, as
+// the manager reckons it: ", about 1 h 30 min left"; "" when it does not say.
+func aboutLeft(m map[string]interface{}) string {
+	min := num(m, "left_s") / 60
+	switch h := min / 60; {
+	case min <= 0:
+		return ""
+	case h == 0:
+		return fmt.Sprintf(", about %d min left", min)
+	case min%60 == 0:
+		return fmt.Sprintf(", about %d h left", h)
+	default:
+		return fmt.Sprintf(", about %d h %d min left", h, min%60)
+	}
 }
 
 // termWidth is the width a table may take: $COLUMNS, else 160.
@@ -269,7 +305,7 @@ func (c *ctl) actMany(action, argv string, ids []string, f machineFilter, yes bo
 		what = fmt.Sprintf("%d machine(s)", len(ids))
 	} else {
 		if f.empty() {
-			fatal("act: give --ids, --from FILE (an id column) or a filter (--group, --cluster, ...); everything is not a filter")
+			fatal("act: say which machines: --ids, --from FILE (an id column) or a filter (--group, --cluster, ...)")
 		}
 		_, total := c.machines(f)
 		body["filter"], body["expect"] = f.values(), total
@@ -297,8 +333,23 @@ func (c *ctl) actMany(action, argv string, ids []string, f machineFilter, yes bo
 	c.emit(res, func() {
 		done, refused := list(res, "done"), list(res, "refused")
 		fmt.Printf("%s: done on %d, refused on %d\n", action, len(done), len(refused))
+		if action == "stop" || action == "pause" {
+			same := 0
+			for _, r := range done {
+				switch n := str(r, "note"); n {
+				case "":
+				case "unchanged":
+					same++
+				default:
+					fmt.Printf("  %-28s %s\n", str(r, "name")+" "+str(r, "id"), localTimes(n))
+				}
+			}
+			if same > 0 {
+				fmt.Printf("  nothing to stop on %d of them\n", same)
+			}
+		}
 		for _, r := range refused {
-			fmt.Printf("  %-28s %s\n", str(r, "name")+" "+str(r, "id"), str(r, "reason"))
+			fmt.Printf("  %-28s %s\n", str(r, "name")+" "+str(r, "id"), localTimes(str(r, "reason")))
 		}
 	})
 	if len(list(res, "refused")) > 0 {
@@ -328,11 +379,11 @@ func (c *ctl) batch(conn string, body map[string]interface{}, wait bool) {
 		fmt.Printf("batch %s on %s: %s (%s)\n", id, conn, str(res, "progress"), str(res, "state"))
 		for _, it := range list(res, "items") {
 			if str(it, "state") == "refused" {
-				fmt.Printf("  refused %-24s %s\n", str(it, "name")+" "+str(it, "ref"), str(it, "reason"))
+				fmt.Printf("  refused %-24s %s\n", str(it, "name")+" "+str(it, "ref"), localTimes(str(it, "reason")))
 			} else if r := str(it, "reason"); str(it, "state") == "skipped" && r != "already added" && r != "" {
 				// Already there, with more to say (its reader is started
 				// again, or where it runs is not reporting in).
-				fmt.Printf("  already %-24s %s\n", str(it, "name")+" "+str(it, "ref"), r)
+				fmt.Printf("  already %-24s %s\n", str(it, "name")+" "+str(it, "ref"), localTimes(r))
 			}
 		}
 	})

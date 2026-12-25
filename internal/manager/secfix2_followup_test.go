@@ -40,7 +40,7 @@ func TestWaveHoldReasonFollowsTheScope(t *testing.T) {
 	m.cutoverPlanTick()
 	wait := ja.PlanWait
 	m.mu.Unlock()
-	if !strings.Contains(wait, "wave wave-alpha is held") {
+	if !strings.Contains(wait, "the planned cutovers of wave wave-alpha wait") {
 		t.Fatalf("the planned cutover does not wait for the wave: %q", wait)
 	}
 	leaks := func(s string) bool {
@@ -52,7 +52,7 @@ func TestWaveHoldReasonFollowsTheScope(t *testing.T) {
 			t.Errorf("operator reads %s: %d, names the holder: %v\n%.600s", p, code, leaks(b), b)
 		}
 	}
-	if code, b := w.call("GET", "/api/jobs/"+w.jA, w.opA, ""); code != 200 || !strings.Contains(b, "wave wave-alpha is held") {
+	if code, b := w.call("GET", "/api/jobs/"+w.jA, w.opA, ""); code != 200 || !strings.Contains(b, "the planned cutovers of wave wave-alpha wait") {
 		t.Errorf("the operator's machine does not say why it waits: %d %.400s", code, b)
 	}
 	if code, b := w.call("GET", "/api/waves/wave-alpha", m.Admin, ""); code != 200 || !strings.Contains(b, w.jB) || !strings.Contains(b, "bravo-db-vm") {

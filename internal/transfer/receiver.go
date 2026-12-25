@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,8 +46,9 @@ type Receiver struct {
 	// not final, ended well on every disk, and asked for it (LookOption).
 	// No pass writes meanwhile (the session is held). nil, or an error:
 	// the pass is answered without it; a look never fails a pass.
-	Look func(tl *trace.Logger, targets []TargetInfo) (*inventory.GuestLook, error)
-	Logf func(format string, args ...interface{})
+	Look  func(tl *trace.Logger, targets []TargetInfo) (*inventory.GuestLook, error)
+	Logf  func(format string, args ...interface{})
+	older bool // for tests: a receiver from before Msg.Again, Msg.Asked, Msg.Parts and Msg.Open
 
 	session sync.Mutex // one sender at a time
 	// lastFinal is the answer of the last final pass whose guest adaptation
@@ -57,10 +60,23 @@ type Receiver struct {
 	// seal names the last pass that ended well, while nothing has written
 	// to the disks since (see PassMemo). Guarded by mu.
 	seal   string
-	run    string // see Status.Run
+	since  sinceGood // what copies that did not end wrote after it; under session
+	former sinceGood // the good copy before it, and what it wrote itself (answerLost); under session
+	run    string    // see Status.Run
 	mu     sync.Mutex
-	tables map[string]*table
-	status Status
+	on     *proto.Conn // of the session that runs (endDead); under mu
+	onPass int         // the number of its copy; under mu
+	// over: the copies of overJob up to this number are over (passover.go);
+	// refused: the one that was refused last. Under mu.
+	over, refused int
+	overJob       string
+	tables        map[string]*table
+	status        Status
+	// blank: new disks that were called empty before they were read
+	// (blank.go); writing: how many frames wait for the disks or are being
+	// written.
+	blank   blankCheck
+	writing int32
 }
 
 // Status is a snapshot for the console and the manager.
@@ -90,6 +106,9 @@ type Status struct {
 	// whether the source's addresses answer on this machine's network
 	// (internal/addrlook; the order "addr-probe").
 	AddrLook *AddrLook `json:"addr_look,omitempty"`
+	// Blank: what is still to be read of new disks that were called empty
+	// (blank.go). nil: nothing.
+	Blank *Blank `json:"blank,omitempty"`
 }
 
 // AddrLook is the answer to one repeated address look (Status.AddrLook).
@@ -136,6 +155,11 @@ type table struct {
 	mu     sync.Mutex
 	hashes []proto.Hash
 	known  []bool
+	// unsynced: the blocks written since the disk last took everything to
+	// its storage (a good Sync), one bit each. A write only reaches the
+	// system's cache; whether the storage took it is told by the next Sync,
+	// for all of them together (synced, lost).
+	unsynced []uint64
 	// inflight: the last frame of each block whose write has not ended. A
 	// later frame for the same block waits for it, so frames of one block
 	// reach the disk in arrival order and the table keeps the hash of the
@@ -145,6 +169,83 @@ type table struct {
 	// once a frame for the block arrived meanwhile (that read may be old
 	// or torn data: the writer's hash wins).
 	hashing map[int64]bool
+	blank   *blankTable // nil: every block it knows was read or written
+	// back: the blocks that were written, are on the storage by its word,
+	// and were not read back since (readback.go).
+	back      bitset
+	backFresh bool // reads come from the storage; under the session's lock
+	parts     writtenParts
+	// sick: blocks that could not be read, and were not read since
+	// (sickMost).
+	sick map[int64]bool
+}
+
+// sickMost: how many blocks of a disk may be unreadable without ending a
+// copy. The source sends them, because a write puts a place like that right
+// (a drive takes another sector for it). A disk that does not answer at all
+// is not put right by writing it.
+const sickMost = 32
+
+// unreadable keeps block b as one that cannot be read. false: there are too
+// many of them.
+func (t *table) unreadable(b int64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.sick[b] && len(t.sick) >= sickMost {
+		return false
+	}
+	if t.sick == nil {
+		t.sick = map[int64]bool{}
+	}
+	t.sick[b] = true
+	return true
+}
+
+// inQuestion: blocks of dev that cannot be read, and that the source has not
+// sent, are to be compared by the next sender, whatever its source's record
+// names. Called under the session's lock, when the hashing is over.
+func (r *Receiver) inQuestion(dev TargetDisk, t *table) {
+	t.mu.Lock()
+	var left []int64
+	for b := range t.sick {
+		if !t.known[b] || t.hashes[b] == (proto.Hash{}) {
+			left = append(left, b)
+		}
+	}
+	t.mu.Unlock()
+	for _, b := range left {
+		r.since.note(dev.Name(), b, t.blockSize, false)
+		r.setSeal("")
+	}
+}
+
+// sickRest reads the blocks again that could not be read before they were
+// written: a final copy's writes are not read back between copies any more.
+// Called with the session's lock, when all of the copy is on the storage.
+func (r *Receiver) sickRest(disks []TargetDisk) error {
+	for _, dev := range disks {
+		t := r.tableOf(dev)
+		if t == nil || len(t.sick) == 0 {
+			continue
+		}
+		var fe *FlushError
+		if _, err := dropCache(dev); errors.As(err, &fe) {
+			r.flushFailed(dev, t)
+			return fmt.Errorf("write errors on %s: %w", dev.Name(), err)
+		}
+		buf := AlignedBuf(t.blockSize)
+		for b := range t.sick {
+			p, off := buf, b*int64(t.blockSize)
+			if rest := t.size - off; rest < int64(len(p)) {
+				p = p[:rest]
+			}
+			if n, err := dev.ReadAt(p, off); n < len(p) {
+				return fmt.Errorf("the new VM's disk has a place that cannot be read, not even after it was written again: read %s at %d: %v. Look at the storage the new VM is on", dev.Name(), off, err)
+			}
+			delete(t.sick, b)
+		}
+	}
+	return nil
 }
 
 // beginHash: block b may be read from the disk for the hash answer. While
@@ -185,7 +286,11 @@ func (t *table) endHash(b int64, ok bool, h proto.Hash) {
 
 // blockWrite is one frame's write of a block; done is closed when it ended
 // (written or failed) and the table says so.
-type blockWrite struct{ done chan struct{} }
+type blockWrite struct {
+	done chan struct{}
+	// unread: the block was called empty and nobody has read it (blank.go).
+	unread bool
+}
 
 // beginWrite is called by the reader of the connection, in arrival order,
 // for each data frame: it returns the earlier frame of the same block still
@@ -204,24 +309,114 @@ func (t *table) beginWrite(b int64) (prev, me *blockWrite) {
 	// The block is in flux until the write ends; a failure leaves it unknown
 	// so the next pass re-reads it.
 	t.known[b] = false
+	t.back.clear(b)
+	me.unread = t.blankWrote(b)
 	t.mu.Unlock()
 	return prev, me
 }
 
 // endWrite records the outcome of me (ok: the frame with hash h is on the
-// disk) and lets the next frame of the block go.
-func (t *table) endWrite(b int64, me *blockWrite, ok bool, h proto.Hash) {
+// disk) and lets the next frame of the block go. part: what the frame held,
+// when that was not the whole block, which is then not known as a whole.
+func (t *table) endWrite(b int64, me *blockWrite, ok bool, h proto.Hash, part *Extent) {
 	t.mu.Lock()
-	if ok {
+	t.unsynced[b/64] |= 1 << uint(b%64)
+	t.known[b] = false
+	switch {
+	case ok && part != nil:
+		t.parts.add(b, *part, h)
+	case ok:
 		t.hashes[b], t.known[b] = h, true
-	} else {
-		t.known[b] = false
+		t.parts.drop(b)
+	default:
+		t.parts.drop(b)
 	}
 	if t.inflight[b] == me {
 		delete(t.inflight, b)
 	}
 	t.mu.Unlock()
 	close(me.done)
+}
+
+// synced: a good Sync, with no write under way: what was written is on the
+// storage.
+func (t *table) synced() {
+	t.mu.Lock()
+	if t.back == nil {
+		t.back = make(bitset, len(t.unsynced))
+	}
+	for i, w := range t.unsynced {
+		t.back[i] |= w
+		t.unsynced[i] = 0
+	}
+	t.mu.Unlock()
+}
+
+// lost: a Sync failed, so any of the blocks written since the last good one
+// may not be on the storage. They are read again before they count as copied
+// or, when a read could still come from the cache (again), answered with a
+// hash no block has, so that the source sends them again. It returns how
+// many they are.
+func (t *table) lost(again bool) (n int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i, w := range t.unsynced {
+		for ; w != 0; w &= w - 1 {
+			b := i*64 + bits.TrailingZeros64(w)
+			t.hashes[b], t.known[b] = proto.Hash{}, again
+			t.parts.drop(int64(b))
+			n++
+		}
+		t.unsynced[i] = 0
+	}
+	return n
+}
+
+// dropCache writes out and drops what the system caches of a target disk.
+// dropped false: it cannot be dropped here (an image file, no right to), and
+// a read may come from the cache. A FlushError it met on the way is returned
+// also when the cache could be dropped after it: the disk is then read as it
+// is, but something written to it earlier is not on it.
+func dropCache(dev TargetDisk) (dropped bool, err error) {
+	cd, ok := dev.(CacheDropper)
+	if !ok {
+		return false, nil
+	}
+	if fd, ok := dev.(*FileDisk); ok && fd.DropFn == nil {
+		return false, nil
+	}
+	if err = cd.DropCache(); err == nil {
+		return true, nil
+	}
+	var fe *FlushError
+	if errors.As(err, &fe) {
+		// Told once; those pages count as clean now and can be dropped.
+		return cd.DropCache() == nil, err
+	}
+	return false, err
+}
+
+// flushFailed: the disk did not take everything written to it since its last
+// good Sync. The copy fails; the table must not call those blocks copied for
+// the next one, which would leave them out (they are the same as on the
+// source, says the hash of what was sent).
+func (r *Receiver) flushFailed(dev TargetDisk, t *table) (inDoubt int64) {
+	dropped, _ := dropCache(dev)
+	n := t.lost(!dropped)
+	how := "the next copy reads them again from the disk"
+	if !dropped {
+		how = "the next copy sends them again"
+	}
+	r.logf("%s did not take everything that was written to it: %d block(s) are in doubt, %s", dev.Name(), n, how)
+	return n
+}
+
+// workers: how many blocks are read or written at a time.
+func (r *Receiver) workers() int {
+	if r.Workers > 0 {
+		return r.Workers
+	}
+	return 4
 }
 
 // Status returns the current state.
@@ -285,12 +480,50 @@ func mapDisks(src []inventory.Disk, targets []TargetDisk) ([]TargetDisk, bool, e
 	return out, true, nil
 }
 
+// OtherSectors is how a refusal for the size of the sectors starts (the
+// manager does not try such a copy again by itself).
+const OtherSectors = "the sectors are of another size"
+
+// sameSectors refuses a disk with a partition table for a destination disk
+// whose sectors have another size. The table counts in sectors, and a GPT
+// lies in the second one: at byte 4096 of a disk with 4096-byte sectors, at
+// byte 512 of the usual kind. A copy true to the byte arrives there as an
+// empty disk. 0 = not known: taken, as before.
+//
+// One case passes, because the cutover cures it: a table made for 4096 bytes
+// is written anew for a disk with 512 (finalize.sh, sectors_512). Not for
+// Windows: NTFS itself is made for one size of sectors. A platform does not
+// always say which system its VM has, so what is on the disk counts as well.
+func sameSectors(m *inventory.Machine, targets []TargetDisk) error {
+	windows := m.Platform == "windows" || strings.Contains(strings.ToLower(m.OS), "windows")
+	for i, d := range m.Disks {
+		t, ok := targets[i].(interface{ Info() inventory.Disk })
+		if !ok || (d.Table != "gpt" && d.Table != "mbr") {
+			continue
+		}
+		ts := t.Info().SectorSize
+		if !windows && !d.Windows && d.SectorSize == 4096 && ts == 512 {
+			continue
+		}
+		if d.SectorSize > 0 && ts > 0 && d.SectorSize != ts {
+			way := "Give the new machine a disk with 512-byte sectors (512e is enough)"
+			if d.SectorSize > ts {
+				way = "On the source, move its files to a new disk with 512-byte sectors (512e is enough; a platform can make a virtual disk so) and copy that one"
+			}
+			return fmt.Errorf("%s: source disk %s has sectors of %d bytes, the new machine's disk %s has %d. The partition table counts in sectors, so the copy would arrive as an empty disk: nothing was copied. %s, or leave this disk out and copy its files another way",
+				OtherSectors, d.Name, d.SectorSize, targets[i].Name(), ts, way)
+		}
+	}
+	return nil
+}
+
 type recvDisk struct {
 	idx     int
 	dev     TargetDisk
 	tab     *table
 	size    int64
 	hashWG  sync.WaitGroup
+	hashMu  sync.Mutex // held for the answer to one question (Msg.Want)
 	writeWG sync.WaitGroup
 	stop    int32
 	_       [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
@@ -310,8 +543,21 @@ type recvDisk struct {
 	// offset; at most diffKeep blocks), for the blocks the sender names at
 	// disk_end as missed by the record.
 	diffs  bool
+	again  bool // the disk was already through in this session (Msg.Again)
 	diffMu sync.Mutex
 	diffAt map[int64]BlockDiff
+	// all, wrote: what the sender compares for certain: every block, or the
+	// areas that this side named to it (GoodCopy.Wrote).
+	all   bool
+	wrote []Extent
+}
+
+// unread is told of a block that cannot be read. True: it is answered with a
+// hash that no block has, so that the source sends it. Not when the sender
+// may take the block for what the last good copy left, and never look at it:
+// this copy ends, and the next try hears of the block (inQuestion).
+func (d *recvDisk) unread(b, off, ln int64) bool {
+	return d.tab.unreadable(b) && (d.all || overlaps(d.wrote, off, ln))
 }
 
 // diffKeep bounds the blocks a disk keeps differing pieces for: a
@@ -387,6 +633,64 @@ func (r *Receiver) wasDropped(c *proto.Conn) (why string, ok bool) {
 	return why, true
 }
 
+// deadAfter: a sender that is there pings every PingEvery, so one that has
+// sent nothing for this long, while a sender of the same job says hello on
+// another connection, has given its connection up.
+var deadAfter = 20 * time.Second
+
+// lockSession waits for the session's lock, for the session on c. The session
+// that holds it may be reading from a connection that died without a word (a
+// firewall forgot it). Its sender noticed and is here again, within seconds
+// when its machine's writes are paused, and they would stay paused until this
+// side gives the old connection up, after PingIdle.
+func (r *Receiver) lockSession(c *proto.Conn, pass int, tl *trace.Logger) {
+	locked, over := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(over)
+		t := time.NewTicker(deadAfter / 40)
+		defer t.Stop()
+		for {
+			select {
+			case <-locked:
+				return
+			case now := <-t.C:
+				if r.endDead(now) {
+					tl.Event(trace.Info, "connect", fmt.Sprintf("the sender is here on a new connection and the one before has brought nothing for %s: that one is closed, and the copy goes on here", deadAfter), nil)
+				}
+			}
+		}
+	}()
+	r.session.Lock()
+	close(locked)
+	<-over // nothing was read from c while it waited: a last look would take it for the dead one
+	r.mu.Lock()
+	r.on, r.onPass = c, pass
+	r.mu.Unlock()
+}
+
+func (r *Receiver) unlockSession() {
+	r.mu.Lock()
+	r.on = nil
+	r.mu.Unlock()
+	r.session.Unlock()
+}
+
+// endDead closes the connection of the session that runs, when it is dead. Not
+// while the guest is adapted: that goes on to its end, and its answer is kept
+// for the next connection.
+func (r *Receiver) endDead(now time.Time) bool {
+	r.mu.Lock()
+	c := r.on
+	if c == nil || r.status.Phase == "finalizing" || now.Sub(c.Heard()) < deadAfter {
+		r.mu.Unlock()
+		return false
+	}
+	r.on = nil
+	r.mu.Unlock()
+	c.Close()
+	return true
+}
+
 // ServeLogged is Serve recording the steps (disk.open, disk.hash,
 // disk.write, finalize) in tl.
 func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool, err error) {
@@ -400,22 +704,41 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 		r.dropped.Delete(c)
 		return false, fmt.Errorf("%w: %v", ErrNoSession, err) // nobody spoke: not a session, nothing to record
 	}
-	r.session.Lock()
-	defer r.session.Unlock()
+	why := r.begins(hello.Pass)
+	if why == nil {
+		r.lockSession(c, hello.Pass, tl)
+		if why = r.begins(hello.Pass); why != nil {
+			r.unlockSession() // it is over since it began to wait
+		}
+	}
+	if why != nil {
+		return false, r.refuse(c, tl, hello.Pass, why)
+	}
+	defer r.unlockSession()
+	defer r.dropped.Delete(c)
+	defer func() { r.backStart(tl) }()
 	step := "disk.open"
-	var cur *recvDisk
+	open := map[int]*recvDisk{} // by the disk's number; changed by this goroutine only
 	defer func() {
 		if err != nil {
 			c.WriteJSON(Msg{Op: "error", Error: err.Error()})
 			r.setStatus(func(s *Status) { s.Phase = "failed"; s.LastError = err.Error() })
 			why, dropped := r.wasDropped(c)
-			if cur != nil && cur.span != nil && !cur.span.Ended() {
-				cur.span.Set("written_bytes", atomic.LoadInt64(&cur.written))
-				if dropped {
-					cur.span.Skip(why)
-				} else {
-					cur.span.End(err)
+			said := false
+			for _, d := range open {
+				if d.span == nil || d.span.Ended() {
+					continue
 				}
+				said = true
+				d.span.Set("written_bytes", atomic.LoadInt64(&d.written))
+				if dropped {
+					d.span.Skip(why)
+				} else {
+					d.span.End(err)
+				}
+			}
+			if said {
+				// ... with the disks it is about.
 			} else if dropped {
 				// A person stopped the copy: said once, by the one who
 				// closed the connection (pass.stop), not as a failure.
@@ -424,10 +747,7 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 			}
 		}
 	}()
-	workers := r.Workers
-	if workers <= 0 {
-		workers = 4
-	}
+	workers := r.workers()
 
 	if hello.Op != "hello" || hello.Machine == nil {
 		return false, errors.New("expected hello")
@@ -448,6 +768,9 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 	if err != nil {
 		return false, err
 	}
+	if err := sameSectors(hello.Machine, mapped); err != nil {
+		return false, err
+	}
 	var targets []TargetInfo
 	for i, t := range mapped {
 		targets = append(targets, TargetInfo{Disk: i, Device: t.Name(), Size: t.Size()})
@@ -456,13 +779,12 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 		lf := *r.lastFinal
 		tl.Event(trace.Info, "finalize", "this final pass was already finished and the guest adapted in an earlier try; the result is sent again, nothing is adapted twice",
 			trace.F{"ok": lf.OK, "peer": c.RemoteAddr().String()})
-		ok := Msg{Op: "hello_ok", Targets: targets, BlockSize: bs, AlreadyFinal: true, OK: lf.OK, Log: lf.Log}
+		ok := Msg{Op: "hello_ok", Targets: targets, BlockSize: bs, AlreadyFinal: true, OK: lf.OK, Log: lf.Log, Moment: lf.Moment}
 		if err = c.WriteJSON(ok); err != nil {
 			return false, err
 		}
-		var bye Msg
-		c.ReadJSON(&bye)
-		return false, nil
+		r.answered(c, hello.Pass)
+		return lf.OK, nil // the try that made it may have ended before it could say so
 	}
 	if r.lastFinal != nil && hello.Final && hello.ResumeFinal {
 		tl.Event(trace.Warn, "finalize", "an earlier final pass's result is not reused: this is another final pass; everything is copied and the guest adapted again",
@@ -485,9 +807,19 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 		s.Phase, s.Machine, s.Disks, s.LastError = "syncing", hello.Machine, len(mapped), ""
 		s.Passes++
 	})
+	r.answerLost(hello.LastSeal)
 	// The seal of the last pass that ended well, if nothing has touched the
 	// disks since (PassMemo). The sender decides what to make of it.
-	if err = c.WriteJSON(Msg{Op: "hello_ok", Targets: targets, BlockSize: bs, Ping: hello.Ping, Seal: r.currentSeal()}); err != nil {
+	welcome := Msg{Op: "hello_ok", Targets: targets, BlockSize: bs, Ping: hello.Ping, Seal: r.currentSeal(), Outside: hello.Outside, Again: !r.older, Asked: !r.older, Parts: !r.older}
+	if welcome.Seal == "" && hello.Outside {
+		welcome.Good = r.since.tell(mapped, bs)
+	}
+	most := 1
+	if !r.older {
+		most = sideMost
+		welcome.Open = most
+	}
+	if err = c.WriteJSON(welcome); err != nil {
 		return false, err
 	}
 	if hello.Ping {
@@ -497,17 +829,36 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 	// Buffers: one frame can hold a full block plus the header.
 	pool := sync.Pool{New: func() interface{} { return AlignedBuf(bs + 64) }}
 	sem := make(chan struct{}, workers)
+	hashBufs := make(chan []byte, workers) // for all disks together
+	for i := 0; i < workers; i++ {
+		hashBufs <- nil
+	}
 	zh := newZeroHashes(bs)
 	defer func() {
-		if cur != nil {
-			atomic.StoreInt32(&cur.stop, 1)
-			cur.writeWG.Wait()
-			cur.hashWG.Wait()
+		for _, d := range open {
+			atomic.StoreInt32(&d.stop, 1)
+		}
+		for _, d := range open {
+			d.writeWG.Wait()
+			d.hashWG.Wait()
+			r.inQuestion(d.dev, d.tab)
 		}
 	}()
 
 	wrote := false          // a block was written in this session
 	ended := map[int]bool{} // disks of this session that ended without an error
+	// answer tells the sender what disk d holds: the hashes of the blocks in
+	// want, nil: of all.
+	answer := func(d *recvDisk, want *[]Extent) {
+		d.hashWG.Add(1)
+		go func() {
+			defer d.hashWG.Done()
+			if herr := r.streamHashes(c, d, bs, zh, hashBufs, want, tl); herr != nil {
+				r.logf("hashing %s: %v", d.dev.Name(), herr)
+				c.WriteJSON(Msg{Op: "error", Error: "hashing destination disk: " + herr.Error()})
+			}
+		}()
+	}
 	for {
 		t0 := time.Now()
 		typ, p, rerr := c.ReadFrame(func(n int) []byte {
@@ -516,8 +867,8 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 			}
 			return make([]byte, n)
 		})
-		if cur != nil {
-			atomic.AddInt64(&cur.idleNS, int64(time.Since(t0)))
+		for _, d := range open {
+			atomic.AddInt64(&d.idleNS, int64(time.Since(t0)))
 		}
 		if rerr != nil {
 			if rerr == io.EOF {
@@ -531,26 +882,33 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 			if perr != nil {
 				return false, perr
 			}
-			if cur == nil || int(h.Disk) != cur.idx {
+			d := open[int(h.Disk)]
+			if d == nil {
 				return false, errors.New("data for a disk that is not open")
 			}
-			d := cur
 			if !wrote {
 				// From the first block written, the disks are no longer
 				// what the last pass left.
 				wrote = true
 				r.setSeal("")
+				if !hello.Outside {
+					// It does not say which blocks its record did not name.
+					r.since = sinceGood{}
+				}
 			}
 			off, ln := int64(h.Offset), int64(h.RawLen)
-			if off%int64(bs) != 0 || ln <= 0 || ln > int64(bs) || off+ln > d.size {
+			if ln <= 0 || off < 0 || off+ln > d.size || off/int64(bs) != (off+ln-1)/int64(bs) || off%int64(bs) != 0 && r.older {
 				return false, fmt.Errorf("data block out of range (offset %d length %d)", off, ln)
 			}
 			t0 = time.Now()
+			atomic.AddInt32(&r.writing, 1)
 			sem <- struct{}{}
 			atomic.AddInt64(&d.queueNS, int64(time.Since(t0)))
 			d.writeProgress(false)
 			d.writeWG.Add(1)
 			blk := off / int64(bs)
+			r.since.note(d.dev.Name(), blk, bs, h.Flags&proto.FlagOutside != 0)
+			h.Flags &^= proto.FlagOutside
 			prev, me := d.tab.beginWrite(blk)
 			go func(frame []byte) {
 				w0 := time.Now()
@@ -560,6 +918,7 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 						pool.Put(frame[:cap(frame)])
 					}
 					<-sem
+					atomic.AddInt32(&r.writing, -1)
 					d.writeWG.Done()
 				}()
 				if prev != nil {
@@ -578,8 +937,23 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 				if old != nil {
 					seen = func(cur []byte) { d.noteDiff(int64(h.Offset), old, cur) }
 				}
-				werr := d.write(h, payload, bs, &pool, seen)
-				d.tab.endWrite(blk, me, werr == nil, h.Hash)
+				var part *Extent
+				if !wholeBlock(off, ln, int64(bs), d.size) {
+					part = &Extent{Offset: off, Length: ln}
+				}
+				var werr error
+				if me.unread && part != nil {
+					at := blk * int64(bs)
+					n := d.size - at
+					if n > int64(bs) {
+						n = int64(bs)
+					}
+					werr = d.dev.Zero(at, n)
+				}
+				if werr == nil {
+					werr = d.write(h, payload, bs, &pool, seen)
+				}
+				d.tab.endWrite(blk, me, werr == nil, h.Hash, part)
 				if werr != nil {
 					atomic.AddInt64(&d.werrs, 1)
 					d.errMu.Lock()
@@ -617,8 +991,8 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 				r.markDropped(c, why)
 				return false, errors.New(why)
 			case "disk_begin":
-				if cur != nil {
-					return false, errors.New("disk_begin while another disk is open")
+				if open[m.Disk] != nil || len(open) >= most {
+					return false, fmt.Errorf("disk_begin while %d disk(s) are open", len(open))
 				}
 				if m.Disk < 0 || m.Disk >= len(mapped) {
 					return false, fmt.Errorf("unknown disk %d", m.Disk)
@@ -627,33 +1001,59 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 				if m.Size <= 0 || m.Size > dev.Size() {
 					return false, fmt.Errorf("source disk %d is %d bytes, destination %s is only %d", m.Disk, m.Size, dev.Name(), dev.Size())
 				}
-				d := &recvDisk{idx: m.Disk, dev: dev, size: m.Size, lastProg: time.Now(), diffs: m.Diffs}
-				d.tab = r.tableFor(dev, bs, m.Size, m.Rehash)
-				d.span = tl.Step("disk.write", trace.F{"disk": m.Disk, "disk_name": dev.Name(), "size": m.Size, "device_size": dev.Size(), "rehash": m.Rehash})
-				cur = d
+				if m.Rehash {
+					// A verify: the disks may not be what the last good copy
+					// left.
+					r.since, r.former = sinceGood{}, sinceGood{}
+				}
+				d := &recvDisk{idx: m.Disk, dev: dev, size: m.Size, lastProg: time.Now(), diffs: m.Diffs, all: m.Rehash || welcome.Seal == "" && welcome.Good == nil}
+				if g := welcome.Good; g != nil {
+					d.wrote = g.Wrote[m.Disk]
+				}
+				if d.tab, err = r.tableFor(dev, bs, m.Size, m.Rehash, tl); err != nil {
+					return false, err
+				}
+				if d.again = m.Again; m.Again && !ended[m.Disk] {
+					return false, fmt.Errorf("disk %d is to be sent again and was not sent before", m.Disk)
+				}
+				stl := tl
+				if d.again {
+					stl = nil // no step of its own: said when it ends
+				}
+				d.span = stl.Step("disk.write", trace.F{"disk": m.Disk, "disk_name": dev.Name(), "size": m.Size, "device_size": dev.Size(), "rehash": m.Rehash})
+				open[d.idx] = d
 				r.setStatus(func(s *Status) { s.Disk = m.Disk })
 				if err = c.WriteJSON(Msg{Op: "disk_ready", Disk: m.Disk, Size: dev.Size(), BlockSize: bs}); err != nil {
 					return false, err
 				}
-				d.hashWG.Add(1)
-				go func() {
-					defer d.hashWG.Done()
-					if herr := r.streamHashes(c, d, bs, zh, workers, tl); herr != nil {
-						r.logf("hashing %s: %v", dev.Name(), herr)
-						c.WriteJSON(Msg{Op: "error", Error: "hashing destination disk: " + herr.Error()})
-					}
-				}()
+				if m.Again {
+					continue // the sender knows what the disk holds
+				}
+				answer(d, m.Want)
+			case "hashes":
+				d := open[m.Disk]
+				if d == nil || d.again {
+					return false, errors.New("a question about a disk that is not open")
+				}
+				answer(d, m.Want)
 			case "disk_end":
-				if cur == nil || m.Disk != cur.idx {
+				d := open[m.Disk]
+				if d == nil {
 					return false, errors.New("disk_end for a disk that is not open")
 				}
-				d := cur
 				d.writeWG.Wait()
 				d.hashWG.Wait()
+				r.inQuestion(d.dev, d.tab)
 				s0 := time.Now()
 				serr := d.dev.Sync()
 				atomic.AddInt64(&d.writeNS, int64(time.Since(s0)))
-				cur = nil
+				if serr == nil {
+					d.tab.synced()
+					d.tab.blankPassed()
+				} else {
+					d.span.Set("in_doubt_blocks", r.flushFailed(d.dev, d.tab))
+				}
+				delete(open, d.idx)
 				st := DiskStats{Disk: d.idx, WriteErrors: atomic.LoadInt64(&d.werrs), WrittenBytes: atomic.LoadInt64(&d.written)}
 				st.RecvIdleMS, st.WriteQueueMS, st.WriteMS = d.timesMS()
 				if d.diffs && m.Stats != nil && len(m.Stats.MissedAt) > 0 {
@@ -669,9 +1069,14 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 				}
 				if serr != nil {
 					st.WriteErrors++
-					ack.Error = "sync: " + serr.Error()
+					ack.Error = "the disk did not take everything that was written to it (sync: " + serr.Error() + "). Look at the storage the new VM is on, then copy again: what may be missing is sent again"
 				}
-				r.logf("disk %d -> %s: wrote %s", d.idx, d.dev.Name(), human(st.WrittenBytes))
+				if d.again {
+					tl.Event(trace.Debug, "disk.write", fmt.Sprintf("disk %d -> %s: %s more, written on the source while the copy ran", d.idx, d.dev.Name(), human(st.WrittenBytes)),
+						trace.F{"disk": d.idx, "again": true, "written_bytes": st.WrittenBytes, "write_errors": st.WriteErrors, "sync_ms": time.Since(s0).Milliseconds()})
+				} else {
+					r.logf("disk %d -> %s: wrote %s", d.idx, d.dev.Name(), human(st.WrittenBytes))
+				}
 				d.span.Set("written_bytes", st.WrittenBytes)
 				d.span.Set("write_errors", st.WriteErrors)
 				if st.WriteErrors > 0 {
@@ -679,6 +1084,11 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 					d.span.End(errors.New(ack.Error))
 				} else {
 					d.span.EndMsg(nil, fmt.Sprintf("disk %d -> %s: wrote %s", d.idx, d.dev.Name(), human(st.WrittenBytes)))
+				}
+				if m.Rest && st.WriteErrors == 0 {
+					if err = r.blankRest(mapped, tl); err != nil {
+						return false, err
+					}
 				}
 				if err = c.WriteJSON(ack); err != nil {
 					return false, err
@@ -691,13 +1101,18 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 				done := Msg{Op: "done", OK: true}
 				lookAfter := false
 				if m.Final {
+					if err = r.blankRest(mapped, tl); err != nil {
+						return false, err
+					}
+					if err = r.sickRest(mapped); err != nil {
+						return false, err
+					}
 					r.setSeal("") // the adaptation changes the disks
+					r.since = sinceGood{}
 					// ... behind the block tables: a later session (a cutover
 					// run again after a failed adaptation) reads the disks
 					// again instead of trusting hashes of what the copy wrote.
-					r.mu.Lock()
-					r.tables = nil
-					r.mu.Unlock()
+					r.dropTables()
 					step = "finalize"
 					r.setStatus(func(s *Status) { s.Phase = "finalizing" })
 					if r.Finalize != nil || r.FinalizeT != nil {
@@ -714,15 +1129,18 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 						fsp := tl.Step("finalize", trace.F{"options": opts, "os": hello.Machine.OS, "firmware": fw, "disks": len(targets)})
 						var log string
 						var ferr error
+						mc := withCards(hello.Machine, m.Options)
 						if r.FinalizeT != nil {
-							log, ferr = r.FinalizeT(tl, hello.Machine, targets, m.Options)
+							log, ferr = r.FinalizeT(tl, mc, targets, m.Options)
 						} else {
-							log, ferr = r.Finalize(hello.Machine, targets, m.Options)
+							log, ferr = r.Finalize(mc, targets, m.Options)
 						}
-						fsp.End(ferr)
 						// The adaptation wrote through other devices: what
 						// this device caches may be stale.
-						r.dropCaches(tl)
+						if err := r.dropCaches(tl); err != nil && ferr == nil {
+							ferr = err // what it wrote is not all on the disk
+						}
+						fsp.End(ferr)
 						done.Log = log
 						if ferr != nil {
 							done.OK = false
@@ -734,6 +1152,7 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 					}
 					if r.Finalize != nil || r.FinalizeT != nil {
 						lf := done
+						lf.Moment = m.Moment
 						r.lastFinal, r.lastFinalID = &lf, hello.FinalID
 					}
 					r.setStatus(func(s *Status) {
@@ -756,6 +1175,7 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 						// Every disk of this pass ended well: seal it.
 						done.Seal = newSeal()
 						r.setSeal(done.Seal)
+						r.former, r.since = r.since, newSince(done.Seal, bs, mapped)
 					} else {
 						r.setSeal("")
 					}
@@ -763,10 +1183,7 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 				if err = c.WriteJSON(done); err != nil {
 					return false, err
 				}
-				// The sender closes when it has read the answer; closing
-				// first, with a ping of its still unread, can cost it the
-				// answer (proto.Conn.DrainPeer).
-				c.DrainPeer(donePeerWait)
+				r.answered(c, hello.Pass)
 				if lookAfter {
 					// The pass is answered and the source has let go: the
 					// look delays nothing there. The session is still
@@ -812,9 +1229,8 @@ func (r *Receiver) Adapt(tl *trace.Logger, m *inventory.Machine, opts map[string
 		targets = append(targets, TargetInfo{Disk: i, Device: t.Name(), Size: t.Size()})
 	}
 	r.setSeal("")
-	r.mu.Lock()
-	r.tables = nil
-	r.mu.Unlock()
+	r.since = sinceGood{}
+	r.dropTables()
 	r.lastFinal, r.lastFinalID = nil, ""
 	r.setStatus(func(s *Status) {
 		s.Phase, s.Machine, s.Disks, s.LastError, s.Finalized, s.Log = "finalizing", m, len(mapped), "", false, ""
@@ -831,13 +1247,16 @@ func (r *Receiver) Adapt(tl *trace.Logger, m *inventory.Machine, opts map[string
 	}
 	fsp := tl.Step("finalize", trace.F{"options": names, "os": m.OS, "firmware": fw, "disks": len(targets), "test": true})
 	var ferr error
+	m = withCards(m, opts)
 	if r.FinalizeT != nil {
 		log, ferr = r.FinalizeT(tl, m, targets, opts)
 	} else {
 		log, ferr = r.Finalize(m, targets, opts)
 	}
+	if err := r.dropCaches(tl); err != nil && ferr == nil {
+		ferr = err
+	}
 	fsp.End(ferr)
-	r.dropCaches(tl)
 	if ferr != nil {
 		log += "\nFINALIZE FAILED: " + ferr.Error()
 	}
@@ -856,9 +1275,9 @@ func (r *Receiver) Adapt(tl *trace.Logger, m *inventory.Machine, opts map[string
 	return ok, log, nil
 }
 
-// donePeerWait: how long the receiver waits, at most, for the sender to
-// close after the pass's last answer. The sender closes at once; this only
-// bounds the wait for one that has gone.
+// donePeerWait: how long the receiver waits, at most, for the sender to say
+// that it has read the pass's last answer, or to close. It does so at once;
+// this only bounds the wait for one that has gone.
 var donePeerWait = 30 * time.Second
 
 func (r *Receiver) currentSeal() string {
@@ -881,12 +1300,14 @@ func newSeal() string {
 	return hex.EncodeToString(b)
 }
 
-// dropCaches drops the cache of every target disk (CacheDropper).
 // look runs Look, records it and puts what it found into the status (the
 // manager reads it there). A look that fails is a line in the record,
 // never a pass's failure, and leaves the last look's result as it was.
 func (r *Receiver) look(tl *trace.Logger, targets []TargetInfo) {
 	sp := tl.Step("guest.look", trace.F{"disks": len(targets)})
+	// It sets the disks to read-only meanwhile.
+	r.blank.mu.Lock()
+	defer r.blank.mu.Unlock()
 	g, err := r.Look(tl, targets)
 	// The look read through other devices (partitions, volumes): nothing
 	// of it stays in a cache the next pass or the adaptation reads through.
@@ -919,19 +1340,32 @@ func (r *Receiver) look(tl *trace.Logger, targets []TargetInfo) {
 	r.mu.Unlock()
 }
 
-func (r *Receiver) dropCaches(tl *trace.Logger) {
+// dropCaches drops the cache of every target disk (CacheDropper). The error
+// is a disk's that did not take what was written to it (FlushError); a cache
+// that cannot be dropped is only noted.
+func (r *Receiver) dropCaches(tl *trace.Logger) (flush error) {
 	for _, d := range r.Disks {
-		if cd, ok := d.(CacheDropper); ok {
-			if err := cd.DropCache(); err != nil {
-				tl.Event(trace.Warn, "finalize", fmt.Sprintf("dropping the cache of %s after the adaptation: %v", d.Name(), err), nil)
-			}
+		_, err := dropCache(d)
+		if err == nil {
+			continue
 		}
+		var fe *FlushError
+		if errors.As(err, &fe) {
+			if flush == nil {
+				flush = fmt.Errorf("write errors on %s: %w", d.Name(), err)
+			}
+			continue
+		}
+		tl.Event(trace.Warn, "finalize", fmt.Sprintf("dropping the cache of %s after the adaptation: %v", d.Name(), err), nil)
 	}
+	return flush
 }
 
-func (r *Receiver) tableFor(dev TargetDisk, bs int, size int64, rehash bool) *table {
+func (r *Receiver) tableFor(dev TargetDisk, bs int, size int64, rehash bool, tl *trace.Logger) (*table, error) {
 	r.mu.Lock()
 	t := r.tables[dev.Name()]
+	isNew := r.blank.fresh[dev.Name()] && !rehash
+	delete(r.blank.fresh, dev.Name()) // a copy writes to it from here on
 	r.mu.Unlock()
 	n := (size + int64(bs) - 1) / int64(bs)
 	fresh := t == nil || t.blockSize != bs || t.size != size || rehash
@@ -940,41 +1374,75 @@ func (r *Receiver) tableFor(dev TargetDisk, bs int, size int64, rehash bool) *ta
 		// cached before something else (an adaptation) wrote it. Not under
 		// r.mu (a sync of a whole device may take a while); one session at
 		// a time builds tables.
-		if cd, ok := dev.(CacheDropper); ok {
-			if err := cd.DropCache(); err != nil {
-				r.logf("dropping the cache of %s: %v (blocks are read through it)", dev.Name(), err)
-			}
+		var fe *FlushError
+		switch dropped, err := dropCache(dev); {
+		case err == nil:
+		case dropped:
+			r.logf("%s had not taken everything that was written to it before (%v): it is read as it is now", dev.Name(), err)
+		case errors.As(err, &fe):
+			return nil, fmt.Errorf("write errors on %s: %w", dev.Name(), err)
+		default:
+			r.logf("dropping the cache of %s: %v (blocks are read through it)", dev.Name(), err)
 		}
+		t = &table{blockSize: bs, size: size, hashes: make([]proto.Hash, n), known: make([]bool, n), unsynced: make([]uint64, (n+63)/64)}
+		if isNew && looksEmpty(dev, size, r.workers()) {
+			t.callEmpty(tl)
+		}
+		r.setTable(dev, t)
 	}
+	return t, nil
+}
+
+// setTable makes t what is known of dev. A step of the reading of new disks
+// (blank.go) that goes by an earlier table ends first.
+func (r *Receiver) setTable(dev TargetDisk, t *table) {
+	r.blank.mu.Lock()
+	defer r.blank.mu.Unlock()
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.tables == nil {
 		r.tables = map[string]*table{}
 	}
-	if fresh {
-		t = &table{blockSize: bs, size: size, hashes: make([]proto.Hash, n), known: make([]bool, n)}
-		r.tables[dev.Name()] = t
+	r.tables[dev.Name()] = t
+	r.mu.Unlock()
+	r.blankStatus()
+	if t.blank != nil && !r.blank.on {
+		r.blank.on = true
+		go r.blankRun()
 	}
-	return t
 }
 
-// streamHashes sends the hash of every block of the target, in order.
-// Blocks the receiver wrote itself are known; the rest are read from disk.
-func (r *Receiver) streamHashes(c *proto.Conn, d *recvDisk, bs int, zh *zeroHashes, workers int, tl *trace.Logger) (err error) {
+// streamHashes sends the hash of every block of the target, in order, or of
+// the blocks in want. Blocks the receiver wrote itself are known; the others
+// are read from the disk.
+func (r *Receiver) streamHashes(c *proto.Conn, d *recvDisk, bs int, zh *zeroHashes, bufs chan []byte, want *[]Extent, tl *trace.Logger) (err error) {
+	d.hashMu.Lock() // one answer after the other: no block is read for two of them at once
+	defer d.hashMu.Unlock()
 	t := d.tab
-	n := int64(len(t.hashes))
-	known := int64(0)
+	n, workers := int64(len(t.hashes)), cap(bufs)
+	f := trace.F{"disk": d.idx, "disk_name": d.dev.Name(), "blocks": n, "workers": workers, "block_size": bs}
+	runs := []blockRun{{0, n}}
+	if want != nil {
+		runs = runsOf(normExtents(*want, d.size), int64(bs), n)
+	}
+	asked, known := int64(0), int64(0)
 	t.mu.Lock()
-	for _, k := range t.known {
-		if k {
-			known++
+	for _, q := range runs {
+		asked += q.end - q.from
+		for _, k := range t.known[q.from:q.end] {
+			if k {
+				known++
+			}
 		}
 	}
 	t.mu.Unlock()
-	sp := tl.Step("disk.hash", trace.F{"disk": d.idx, "disk_name": d.dev.Name(), "blocks": n, "known_blocks": known, "workers": workers, "block_size": bs})
-	var readBlocks int64
+	f["asked_blocks"], f["known_blocks"] = asked, known
+	sp := tl.Step("disk.hash", f)
+	var readBlocks, sick int64
 	defer func() {
 		sp.Set("read_blocks", readBlocks)
+		if sick > 0 {
+			sp.Set("unreadable_blocks", sick)
+		}
 		sp.Set("read_bytes", readBlocks*int64(bs))
 		if atomic.LoadInt32(&d.stop) != 0 {
 			// Also with an error: reading for a session that has ended
@@ -987,23 +1455,29 @@ func (r *Receiver) streamHashes(c *proto.Conn, d *recvDisk, bs int, zh *zeroHash
 	}()
 	const chunk = 64
 	out := make([]byte, 0, chunk*proto.HashSize)
-	bufs := make([][]byte, workers)
-	for i := range bufs {
-		bufs[i] = AlignedBuf(bs)
-	}
-	for start := int64(0); start < n; start += chunk {
+	for told := int64(0); len(runs) > 0; {
 		if atomic.LoadInt32(&d.stop) != 0 {
 			return nil
 		}
-		end := start + chunk
-		if end > n {
-			end = n
-		}
+		// The next blocks: a piece of one run, or several short ones.
+		var part []blockRun
 		var need []int64
+		k := int64(0)
 		t.mu.Lock()
-		for b := start; b < end; b++ {
-			if !t.known[b] {
-				need = append(need, b)
+		for len(runs) > 0 && k < chunk {
+			q := runs[0]
+			if q.end-q.from > chunk-k {
+				q.end = q.from + chunk - k
+				runs[0].from = q.end
+			} else {
+				runs = runs[1:]
+			}
+			part = append(part, q)
+			k += q.end - q.from
+			for b := q.from; b < q.end; b++ {
+				if !t.known[b] {
+					need = append(need, b)
+				}
 			}
 		}
 		t.mu.Unlock()
@@ -1013,7 +1487,7 @@ func (r *Receiver) streamHashes(c *proto.Conn, d *recvDisk, bs int, zh *zeroHash
 			next := int64(-1)
 			for w := 0; w < workers && w < len(need); w++ {
 				wg.Add(1)
-				go func(buf []byte) {
+				go func() {
 					defer wg.Done()
 					for {
 						i := atomic.AddInt64(&next, 1)
@@ -1026,27 +1500,41 @@ func (r *Receiver) streamHashes(c *proto.Conn, d *recvDisk, bs int, zh *zeroHash
 						if off+ln > d.size {
 							ln = d.size - off
 						}
-						p := buf[:ln]
 						if !t.beginHash(b) {
 							continue // a frame was written: its hash is in the table
 						}
-						if m, err := d.dev.ReadAt(p, off); int64(m) != ln {
-							t.endHash(b, false, proto.Hash{})
-							if err == nil {
-								err = io.ErrUnexpectedEOF
-							}
-							firstErr.Store(fmt.Errorf("read %s at %d: %v", d.dev.Name(), off, err))
-							return
+						buf := <-bufs
+						if buf == nil {
+							buf = AlignedBuf(bs)
 						}
+						p := buf[:ln]
+						m, err := d.dev.ReadAt(p, off)
 						var hb proto.Hash
 						if IsZero(p) {
 							hb = zh.of(int(ln))
 						} else {
 							hb = proto.HashBlock(p)
 						}
+						bufs <- buf
+						if int64(m) != ln {
+							if err == nil {
+								err = io.ErrUnexpectedEOF
+							}
+							sent := d.unread(b, off, ln)
+							t.endHash(b, sent, proto.Hash{})
+							if sent {
+								if atomic.AddInt64(&sick, 1) == 1 {
+									sp.Event(trace.Warn, fmt.Sprintf("%s: the block at offset %d cannot be read (%v): the source sends it again, and writing it can put it right. Look at the storage the new VM is on", d.dev.Name(), off, err),
+										trace.F{"disk_name": d.dev.Name(), "offset": off})
+								}
+								continue
+							}
+							firstErr.Store(fmt.Errorf("read %s at %d: %v", d.dev.Name(), off, err))
+							return
+						}
 						t.endHash(b, true, hb)
 					}
-				}(bufs[w])
+				}()
 			}
 			wg.Wait()
 			if e, _ := firstErr.Load().(error); e != nil {
@@ -1054,19 +1542,43 @@ func (r *Receiver) streamHashes(c *proto.Conn, d *recvDisk, bs int, zh *zeroHash
 			}
 			r.setStatus(func(s *Status) { s.Hashed += int64(len(need)) * int64(bs) })
 			readBlocks += int64(len(need))
-			sp.Progress(fmt.Sprintf("disk %d: hashed %d of %d blocks", d.idx, start, n), trace.F{"disk": d.idx, "done": start, "total": n, "read_blocks": readBlocks}, false)
+			sp.Progress(fmt.Sprintf("disk %d: hashed %d of %d blocks", d.idx, told, asked), trace.F{"disk": d.idx, "done": told, "total": asked, "read_blocks": readBlocks}, false)
 		}
-		out = out[:0]
-		t.mu.Lock()
-		for b := start; b < end; b++ {
-			out = append(out, t.hashes[b][:]...)
+		for _, q := range part {
+			out = out[:0]
+			t.mu.Lock()
+			for b := q.from; b < q.end; b++ {
+				out = append(out, t.hashes[b][:]...)
+			}
+			t.mu.Unlock()
+			if err := c.WriteHashes(uint16(d.idx), uint64(q.from), out); err != nil {
+				return err
+			}
 		}
-		t.mu.Unlock()
-		if err := c.WriteHashes(uint16(d.idx), uint64(start), out); err != nil {
-			return err
-		}
+		told += k
 	}
 	return nil
+}
+
+// blockRun: the blocks from (the first) to end (the one after the last).
+type blockRun struct{ from, end int64 }
+
+// runsOf: the blocks of a disk of n that sorted, merged areas touch, as runs.
+func runsOf(ext []Extent, bs, n int64) (runs []blockRun) {
+	for _, e := range ext {
+		q := blockRun{e.Offset / bs, (e.Offset + e.Length + bs - 1) / bs}
+		if q.end > n {
+			q.end = n
+		}
+		if k := len(runs) - 1; k >= 0 && q.from <= runs[k].end {
+			if q.end > runs[k].end {
+				runs[k].end = q.end
+			}
+		} else if q.from < q.end {
+			runs = append(runs, q)
+		}
+	}
+	return runs
 }
 
 var inflaters = sync.Pool{New: func() interface{} { return flate.NewReader(bytes.NewReader(nil)) }}
@@ -1118,4 +1630,18 @@ func (d *recvDisk) write(h proto.DataHeader, payload []byte, bs int, pool *sync.
 		return fmt.Errorf("unknown block encoding %d", h.Flags)
 	}
 	return nil
+}
+
+// OptCardsLeft is the option that names, as a JSON list of inventory.NIC.Key,
+// the cards of the source that the new VM has none for.
+const OptCardsLeft = "cards_left"
+
+// withCards is the source as the adaptation reads it: it pairs the source's
+// cards with the new VM's by their order, so those without one are not in it.
+func withCards(m *inventory.Machine, opts map[string]string) *inventory.Machine {
+	var left []string
+	if json.Unmarshal([]byte(opts[OptCardsLeft]), &left) != nil {
+		return m
+	}
+	return m.WithoutCards(left)
 }

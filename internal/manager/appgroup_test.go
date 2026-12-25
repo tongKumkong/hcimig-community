@@ -64,6 +64,16 @@ func (d *groupDriver) Power(vm *dest.VM) (string, error) {
 	if s := d.power[vm.Name]; s != "" {
 		return s, nil
 	}
+	// A new VM is off once it was switched to its own disk, until it is started or
+	// restarted from the image.
+	for i := len(d.calls) - 1; i >= 0; i-- {
+		switch d.calls[i] {
+		case "switch " + vm.Name, "start-refused " + vm.Name, "stop " + vm.Name:
+			return "stopped", nil
+		case "start " + vm.Name, "reimage " + vm.Name:
+			return "running", nil
+		}
+	}
 	return "running", nil
 }
 func (d *groupDriver) Reimage(vm *dest.VM) error { d.note("reimage " + vm.Name); return nil }
@@ -191,6 +201,56 @@ func (f *groupFix) finish(name, errText string) {
 	}
 	m.save() // as the report of the copy's end does
 	m.groupPoke(j)
+}
+
+// offSaid: the reader says that it shut the machine's source down before the
+// final copy it was told to make, or disconnected these cards of it.
+func (f *groupFix) offSaid(name string, cards ...NetCard) {
+	f.t.Helper()
+	r := &Report{Job: name, SourceOff: true}
+	if len(cards) > 0 {
+		r.SourceOff, r.SourceNetOff = false, &NetOff{Cards: cards}
+	}
+	f.with(func(m *Manager) { r.Pass = m.Jobs[name].PassNo })
+	if err := f.m.report("s-"+name, "ss-"+name, r); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// staysOff: from now on the readers of these machines answer that their source is
+// off, whenever they are asked for it.
+func (f *groupFix) staysOff(names ...string) {
+	over := make(chan struct{})
+	f.t.Cleanup(func() { close(over) })
+	f.with(func(m *Manager) {
+		for _, n := range names {
+			m.Nodes["s-"+n].Knows = append(m.Nodes["s-"+n].Knows, KnowsSourceLook)
+		}
+	})
+	go func() {
+		for {
+			select {
+			case <-over:
+				return
+			case <-time.After(time.Millisecond):
+			}
+			for _, n := range names {
+				id := ""
+				f.with(func(m *Manager) {
+					src := m.Nodes["s-"+n]
+					for i, c := range src.queue {
+						if c.Cmd == CmdSourceLook {
+							id, src.queue = c.Options["id"], append(src.queue[:i:i], src.queue[i+1:]...)
+							break
+						}
+					}
+				})
+				if id != "" {
+					f.m.report("s-"+n, "ss-"+n, &Report{Job: n, SourceLook: &SourceLook{ID: id}})
+				}
+			}
+		}
+	}()
 }
 
 // with runs fn under the manager's lock.
@@ -373,6 +433,7 @@ func TestAppGroupCutoverOrder(t *testing.T) {
 	web1 := f.add("web1", "shop", 3, "shutdown", "vmware", "esx-a")
 	web2 := f.add("web2", "shop", 3, "shutdown", "vmware", "esx-a")
 	m := f.m
+	f.staysOff("web1", "web2", "db")
 
 	if code, out := f.post("/api/app-groups/shop/cutover", ""); code != 200 {
 		t.Fatalf("cutover: %d %v", code, out["_raw"])
@@ -395,12 +456,12 @@ func TestAppGroupCutoverOrder(t *testing.T) {
 		}
 	})
 	// Tier 2 waits until BOTH web sources are confirmed off.
-	f.with(func(m *Manager) { web1.SrcOffFirst = true; m.groupPoke(web1) })
+	f.offSaid("web1")
 	f.tick()
 	if f.finals("app")+f.finals("db") != 0 {
 		t.Fatal("tier 2 started while a web source was not confirmed off")
 	}
-	f.with(func(m *Manager) { web2.SrcOffFirst = true; m.groupPoke(web2) })
+	f.offSaid("web2")
 	if f.finals("app") != 1 || f.finals("db") != 1 {
 		t.Fatalf("with tier 3 off, tier 2 (settled at once: its source is told later) and tier 1 follow: app %d db %d", f.finals("app"), f.finals("db"))
 	}
@@ -408,8 +469,8 @@ func TestAppGroupCutoverOrder(t *testing.T) {
 		if c := f.cmds("app", "sync"); c[len(c)-1].ShutdownFirst {
 			t.Fatal("an agent's source cannot be shut down before its final copy")
 		}
-		db.SrcOffFirst = true
 	})
+	f.offSaid("db")
 
 	// Three are ready: switched, NOT started, and they wait.
 	f.finish("web1", "")
@@ -420,7 +481,7 @@ func TestAppGroupCutoverOrder(t *testing.T) {
 	}
 	f.with(func(m *Manager) {
 		for _, j := range []*Job{web1, web2, app} {
-			if j.State != "cutover" || j.GroupWait == nil || !j.GroupWait.Switched || running(j) || !logHas(j, "is NOT started") {
+			if j.State != "cutover" || j.GroupWait == nil || !j.GroupWait.Switched || running(j) || !logHas(j, "is ready but not started") {
 				t.Fatalf("%s does not wait: %s wait=%+v", j.ID, j.State, j.GroupWait)
 			}
 		}
@@ -525,7 +586,7 @@ func TestAppGroupHeldThenStartGood(t *testing.T) {
 		if groupStateOf(g, groupCountsOf(m.groupJobs("shop"))) != "held" {
 			t.Fatal("the group does not say that it is held")
 		}
-		if !logHas(db, "is held and waits for a person") || db.GroupWait == nil || db.State != "cutover" {
+		if !logHas(db, "waits for a person: ") || db.GroupWait == nil || db.State != "cutover" {
 			t.Fatalf("a ready machine while the group is held: %s %q", db.State, db.Log)
 		}
 		// However long it is held, nothing starts by itself.
@@ -553,7 +614,7 @@ func TestAppGroupHeldThenStartGood(t *testing.T) {
 		if app.State != "failed" || app.GroupWait != nil || c.Members["app"].Out == "" || len(c.Decisions) != 1 || !strings.Contains(c.Decisions[0], "an admin") || !strings.Contains(c.Decisions[0], "without app") {
 			t.Fatalf("the one left out: %s out=%q decisions=%v", app.State, c.Members["app"].Out, c.Decisions)
 		}
-		if !logHas(app, "WITHOUT this one") || web.State != "done" {
+		if !logHas(app, "without this one") || web.State != "done" {
 			t.Fatalf("records: %q", app.Log)
 		}
 		if st := groupStateOf(m.AppGroups["shop"], groupCountsOf(m.groupJobs("shop"))); st != "stopped" {
@@ -602,6 +663,79 @@ func TestAppGroupHeldThenRetry(t *testing.T) {
 	}
 }
 
+// The services a machine stopped for its final copy run again while it waits
+// for the rest of its group (its agent did not hear the manager): nothing is
+// started from that copy, the group is held, and "Try again" copies again.
+func TestAppGroupServicesRanAgain(t *testing.T) {
+	f := newGroupFix(t)
+	db := f.add("db", "shop", 1, "keep", "linux", "")
+	f.add("app", "shop", 2, "keep", "linux", "")
+	f.post("/api/app-groups/shop/cutover", "")
+	f.with(func(m *Manager) { m.servicesSaid(db, &ServicesReport{Stopped: []string{"db.service"}}) })
+	f.finish("db", "")
+	f.with(func(m *Manager) {
+		if !strings.Contains(db.Detail, "are still stopped (db.service)") || loggedIn(db, "nothing was done to the source yet") {
+			t.Fatalf("while it waits: %q\n%s", db.Detail, strings.Join(db.Log, "\n"))
+		}
+		m.servicesBackSaid(db, &ServicesReport{Back: true, Started: []string{"db.service"}, Why: "the manager was not heard for 15m0s"})
+	})
+	f.finish("app", "")
+	f.until("held", func(m *Manager) bool { return m.AppGroups["shop"].Cut.Hold != nil })
+	f.with(func(m *Manager) {
+		if h := m.AppGroups["shop"].Cut.Hold; h.Why != "member-failed" || h.Name != "db" || !strings.Contains(h.Text, "not heard for 15m0s") {
+			t.Fatalf("the hold: %+v", h)
+		}
+	})
+	if got := f.drv.did("start"); len(got) != 0 {
+		t.Fatalf("started: %v", got)
+	}
+	f.until("its new VM is restarted from the image", func(m *Manager) bool { return !db.GivenUpSwitched && db.busy == "" })
+	f.with(func(m *Manager) { m.Nodes["r-db"].LastSeen = time.Now().Add(time.Minute) }) // and reports in
+	if code, out := f.post("/api/app-groups/shop/retry", ""); code != 200 {
+		t.Fatalf("retry: %d %v", code, out["_raw"])
+	}
+	f.with(func(m *Manager) {
+		if h := m.AppGroups["shop"].Cut.Hold; h != nil || db.State != "syncing" && db.State != "cutover" {
+			t.Fatalf("not copied again: %s %q, %+v", db.State, db.Detail, h)
+		}
+	})
+}
+
+// While a group waits for a person, somebody starts one of its new VMs on the platform.
+// The cutover is not given up under it: it would be powered off, and its source started.
+func TestAGroupIsNotGivenUpUnderANewVMThatRuns(t *testing.T) {
+	f := newGroupFix(t)
+	db := f.add("db", "shop", 1, "shutdown", "vmware", "esx-b")
+	f.add("app", "shop", 2, "keep", "linux", "")
+	f.post("/api/app-groups/shop/cutover", "")
+	f.offSaid("db")
+	f.finish("db", "")
+	f.finish("app", "the destination disk is full")
+	power := func(s string) {
+		f.drv.mu.Lock()
+		defer f.drv.mu.Unlock()
+		f.drv.power["db"] = s
+	}
+	power("running")
+	if code, out := f.post("/api/app-groups/shop/give-up", ""); code != 400 || !strings.Contains(out["_raw"].(string), "these new VMs run: db. Somebody started them on the platform, not hcimig") {
+		t.Errorf("given up under a new VM that runs: %d %v", code, out["_raw"])
+	}
+	f.with(func(m *Manager) {
+		m.srcBackOnTick()
+		if db.GroupWait == nil || len(f.cmds("db", "start-source")) != 0 {
+			t.Errorf("db does not wait any more: %s %q, orders %+v", db.State, db.Detail, m.Nodes["s-db"].queue)
+		}
+	})
+	if got := f.phase("shop"); got != "waiting held:member-failed" || len(f.drv.did("reimage")) != 0 {
+		t.Fatalf("the group: %s, restarted from the image: %v", got, f.drv.did("reimage"))
+	}
+	power("stopped")
+	if code, out := f.post("/api/app-groups/shop/give-up", ""); code != 200 {
+		t.Fatalf("it is off again: %d %v", code, out["_raw"])
+	}
+	f.until("it is back on the boot image", func(*Manager) bool { return len(f.drv.did("reimage")) == 1 && db.busy == "" })
+}
+
 // "Give up this cutover": no new VM was started; the new VMs that were
 // ready go back to the boot image, and the sources that were shut down or
 // taken off the network before their final copy come back in START order
@@ -620,11 +754,9 @@ func TestAppGroupGiveUp(t *testing.T) {
 		if c := f.cmds("web", "sync"); len(c) != 1 || !c[0].DisconnectFirst {
 			t.Fatalf("web's final copy: %+v", c)
 		}
-		web.SrcNetOffFirst = true
-		m.groupPoke(web)
-		db.SrcOffFirst = true
-		m.groupPoke(db)
 	})
+	f.offSaid("web", NetCard{ID: "4000"})
+	f.offSaid("db")
 	f.finish("db", "")
 	f.finish("web", "")
 	f.finish("app", "the destination disk is full")
@@ -642,7 +774,11 @@ func TestAppGroupGiveUp(t *testing.T) {
 	if code, out := f.post("/api/app-groups/shop/give-up", ""); code != 200 {
 		t.Fatalf("give-up: %d %v", code, out["_raw"])
 	}
-	f.until("the switched VMs are back on the boot image", func(m *Manager) bool { return len(f.drv.did("reimage")) == 2 })
+	// Until those calls have returned as well: a machine that is still busy with
+	// one is left out of the round that gives sources back.
+	f.until("the switched VMs are back on the boot image", func(m *Manager) bool {
+		return len(f.drv.did("reimage")) == 2 && db.busy == "" && web.busy == ""
+	})
 	f.with(func(m *Manager) {
 		for _, j := range []*Job{db, web} {
 			if j.State != "failed" || j.GroupWait != nil || !j.Passes[len(j.Passes)-1].GivenUp || !strings.Contains(j.Detail, "given up") {
@@ -774,7 +910,7 @@ func TestAppGroupStartFails(t *testing.T) {
 	f := newGroupFix(t)
 	db := f.add("db", "shop", 1, "keep", "linux", "")
 	f.add("app", "shop", 2, "keep", "linux", "")
-	f.drv.startErr["db"] = errors.New("no memory on the host")
+	f.drv.startErr["db"], f.drv.power["db"] = errors.New("no memory on the host"), "stopped"
 	f.post("/api/app-groups/shop/cutover", "")
 	f.finish("db", "")
 	f.finish("app", "")
@@ -796,6 +932,9 @@ func TestAppGroupStartFails(t *testing.T) {
 	if code, out := f.post("/api/app-groups/shop/retry", ""); code != 200 {
 		t.Fatalf("retry: %d %v", code, out["_raw"])
 	}
+	f.drv.mu.Lock()
+	delete(f.drv.power, "db") // it runs
+	f.drv.mu.Unlock()
 	f.until("through", func(m *Manager) bool { return m.AppGroups["shop"].Cut.Phase == "done" })
 	if got := strings.Join(f.drv.did("start"), ","); got != "db,app" {
 		t.Fatalf("started: %s", got)
@@ -821,7 +960,7 @@ func TestAppGroupHeldWhenTooLong(t *testing.T) {
 		m.AppGroups["shop"].Cut.FirstReady = &old
 		m.appGroupTick()
 		h := m.AppGroups["shop"].Cut.Hold
-		if h == nil || h.Why != "too-long" || !strings.Contains(h.Text, "app") || !strings.Contains(h.Text, "5m0s") {
+		if h == nil || h.Why != "too-long" || !strings.Contains(h.Text, "app") || !strings.Contains(h.Text, "5 min") {
 			t.Fatalf("not held after the group's own 5 minutes: %+v", h)
 		}
 	})
@@ -1269,7 +1408,7 @@ func TestAppGroupSummaryReportAndRule(t *testing.T) {
 	}
 	code, b = apiGet(t, m, f.srv.URL+"/api/migration-report?view=1&lang=en")
 	page := string(b)
-	for _, want := range []string{"Application groups", "<b>shop</b>", "held, waits for a person", "ready, not started", "app: the destination disk is full", "an admin", "Held for a person"} {
+	for _, want := range []string{"Application groups", "<b>shop</b>", "waits for a person", "ready, not started", "app: the destination disk is full", "an admin", "Waited for a person"} {
 		if code != 200 || !strings.Contains(page, want) {
 			t.Fatalf("the report lacks %q (%d)", want, code)
 		}

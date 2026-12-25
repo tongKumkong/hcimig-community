@@ -138,6 +138,9 @@ func runCollector(c *mgrClient, sup *collector.Supervisor, name string) {
 			if cmd.CheckURL != "" {
 				go reach.try(cmd.CheckURL, cmd.CheckThumbprint)
 			}
+			if len(cmd.CheckHosts) > 0 {
+				go reach.hosts(cmd.CheckURL, cmd.CheckHosts)
+			}
 		case "attach":
 			if cmd.Attach == nil {
 				return
@@ -174,12 +177,24 @@ func (rs *reachSet) try(u, thumb string) {
 	}
 	ck.DurMS = time.Since(start).Milliseconds()
 	tl().Event(trace.Info, "check.collector-reach", "reach "+u+": "+ck.Status+" "+ck.Detail, trace.F{"url": u, "status": ck.Status})
+	rs.keep(u, ck)
+}
+
+// hosts looks whether the ESXi hosts of that server answer on their NFC
+// port: this machine reads their VMs, so its answer replaces the manager's.
+func (rs *reachSet) hosts(u string, l []vmware.NFCHost) {
+	ck := vmware.CheckNFCHosts(l, "the collector")
+	tl().Event(trace.Info, "check.nfc-port", "the hosts of "+u+": "+ck.Status+" "+ck.Detail, trace.F{"url": u, "status": ck.Status})
+	rs.keep(u, ck)
+}
+
+func (rs *reachSet) keep(u string, ck compat.Check) {
 	rs.mu.Lock()
+	defer rs.mu.Unlock()
 	if rs.got == nil {
 		rs.got = map[string]collector.Reach{}
 	}
-	rs.got[u] = collector.Reach{URL: u, At: time.Now().UTC(), Check: ck}
-	rs.mu.Unlock()
+	rs.got[u+" "+ck.ID] = collector.Reach{URL: u, At: time.Now().UTC(), Check: ck}
 }
 
 func (rs *reachSet) list() []collector.Reach {
@@ -189,7 +204,7 @@ func (rs *reachSet) list() []collector.Reach {
 	for _, r := range rs.got {
 		out = append(out, r)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].URL < out[j].URL })
+	sort.Slice(out, func(i, j int) bool { return out[i].URL+out[i].Check.ID < out[j].URL+out[j].Check.ID })
 	return out
 }
 

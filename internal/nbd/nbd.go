@@ -13,9 +13,16 @@
 //   - a reply chunk that says "these bytes are zeros".
 //
 // A server that knows none of them (an ordinary NBD server) works too.
+//
+// Reads of several goroutines are on their way at the same time over the one
+// connection, as the protocol allows: a server answers them in any order.
+// Until 2026-12-24 each one waited for the answer to the one before, so a disk
+// gave one block for every trip over the network, whatever the storage could
+// do.
 package nbd
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -107,27 +114,44 @@ type Options struct {
 	// SkipZero asks for holes instead of zeros. A server that does not
 	// know the option is not an error.
 	SkipZero bool
-	// DialTimeout bounds connecting and the negotiation (default 30 s);
-	// IOTimeout bounds one read request (default 2 minutes).
+	// DialTimeout bounds connecting and the negotiation (default 30 s).
+	// IOTimeout: when nothing came for this long while reads wait for their
+	// answer, the connection is given up (default 2 minutes).
 	DialTimeout time.Duration
 	IOTimeout   time.Duration
 	// Dial replaces net.Dialer.DialContext (tests, tunnels).
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
-// Conn is one opened export. ReadAt may be called from several goroutines;
-// requests go out one at a time.
+// Conn is one opened export. ReadAt may be called from several goroutines:
+// their requests are open at the same time.
 type Conn struct {
-	mu         sync.Mutex
 	c          net.Conn
 	size       int64
 	maxRead    int64
 	structured bool
 	skipZero   bool
 	ioTimeout  time.Duration
-	handle     uint64
-	err        error // set once the connection is unusable
-	hdr        [32]byte
+
+	sending sync.Mutex // one request is written at a time
+
+	mu        sync.Mutex
+	handle    uint64
+	open      map[uint64]*request // sent, or about to be, and not answered
+	answering bool                // answers runs
+	err       error               // set once the connection is unusable
+}
+
+// request is one read that waits for its answer. Only the goroutine that reads
+// the answers writes into p, and it ends the request (done), also when the
+// connection breaks: whoever waits may use p for something else right after.
+type request struct {
+	p      []byte
+	off    int64
+	zeroed bool  // p was set to zeros: structured replies may leave out what is zero
+	said   error // an error chunk of its reply
+	err    error
+	done   chan struct{}
 }
 
 // Size is the size of the export in bytes.
@@ -385,128 +409,223 @@ func (c *Conn) ReadAt(p []byte, off int64) (int, error) {
 }
 
 // fail marks the connection unusable: after a broken or misread reply the
-// stream cannot be trusted to be at a reply boundary.
-func (c *Conn) fail(err error) error {
+// stream cannot be trusted to be at a reply boundary. The requests that are
+// open are ended by answers, which meets the closed connection.
+func (c *Conn) fail(err error) {
+	if err == io.EOF {
+		// The server closed the connection between two replies, as one that
+		// ends in good order does. For a reader of a disk io.EOF is the end
+		// of the disk, and this is not.
+		err = fmt.Errorf("nbd: the server closed the connection: %w", io.ErrUnexpectedEOF)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.err == nil {
 		c.err = err
 		c.c.Close()
 	}
-	return err
 }
 
+// read sends one request and waits for its answer.
 func (c *Conn) read(p []byte, off int64) error {
+	r := &request{p: p, off: off, done: make(chan struct{})}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.err != nil {
+		defer c.mu.Unlock()
 		return c.err
 	}
 	c.handle++
 	h := c.handle
-	c.c.SetDeadline(time.Now().Add(c.ioTimeout))
-	rq := c.hdr[:28]
-	binary.BigEndian.PutUint32(rq, magicRequest)
-	binary.BigEndian.PutUint16(rq[4:], 0)
-	binary.BigEndian.PutUint16(rq[6:], cmdRead)
+	if c.open == nil {
+		c.open = map[uint64]*request{}
+	}
+	c.open[h] = r
+	if len(c.open) == 1 {
+		c.c.SetReadDeadline(time.Now().Add(c.ioTimeout)) // nothing was waited for until now
+	}
+	if !c.answering {
+		c.answering = true
+		go c.answers()
+	}
+	c.mu.Unlock()
+	if err := c.send(cmdRead, h, off, len(p), c.ioTimeout); err != nil {
+		c.fail(err)
+	}
+	<-r.done
+	return r.err
+}
+
+func (c *Conn) send(cmd uint16, h uint64, off int64, n int, limit time.Duration) error {
+	var rq [28]byte
+	binary.BigEndian.PutUint32(rq[:], magicRequest)
+	binary.BigEndian.PutUint16(rq[6:], cmd)
 	binary.BigEndian.PutUint64(rq[8:], h)
 	binary.BigEndian.PutUint64(rq[16:], uint64(off))
-	binary.BigEndian.PutUint32(rq[24:], uint32(len(p)))
-	if _, err := c.c.Write(rq); err != nil {
-		return c.fail(err)
+	binary.BigEndian.PutUint32(rq[24:], uint32(n))
+	c.sending.Lock()
+	defer c.sending.Unlock()
+	c.c.SetWriteDeadline(time.Now().Add(limit))
+	_, err := c.c.Write(rq[:])
+	return err
+}
+
+// answers reads what the server sends and ends the requests with it, until the
+// connection is given up.
+func (c *Conn) answers() {
+	in := bufio.NewReaderSize(c.c, 64<<10)
+	var err error
+	for err == nil {
+		err = c.answer(in)
 	}
-	// Structured replies may leave out what is zero: start from zeros.
-	filled := false
-	var readErr error
-	for {
-		if _, err := io.ReadFull(c.c, c.hdr[:4]); err != nil {
-			return c.fail(err)
+	c.fail(err)
+	c.mu.Lock()
+	open, why := c.open, c.err
+	c.open = nil
+	c.mu.Unlock()
+	for _, r := range open {
+		r.err = why
+		close(r.done)
+	}
+}
+
+// asked is the open request that a reply names. The server is at work: it gets
+// the whole IOTimeout again.
+func (c *Conn) asked(h uint64) (*request, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.open[h]
+	if r == nil {
+		return nil, errors.New("nbd: reply to another request")
+	}
+	c.c.SetReadDeadline(time.Now().Add(c.ioTimeout))
+	return r, nil
+}
+
+// answered ends the request h, which r is.
+func (c *Conn) answered(h uint64, r *request, err error) {
+	c.mu.Lock()
+	delete(c.open, h)
+	if len(c.open) == 0 {
+		c.c.SetReadDeadline(time.Time{}) // nothing is waited for
+	}
+	c.mu.Unlock()
+	r.err = err
+	close(r.done)
+}
+
+// answer reads one reply, or one chunk of a structured one. An error means that
+// the connection cannot be used any more.
+func (c *Conn) answer(in io.Reader) error {
+	var hdr [20]byte
+	if _, err := io.ReadFull(in, hdr[:4]); err != nil {
+		return err
+	}
+	switch binary.BigEndian.Uint32(hdr[:4]) {
+	case magicSimple:
+		if _, err := io.ReadFull(in, hdr[4:16]); err != nil {
+			return unexpected(err)
 		}
-		switch binary.BigEndian.Uint32(c.hdr[:4]) {
-		case magicSimple:
-			if _, err := io.ReadFull(c.c, c.hdr[:12]); err != nil {
-				return c.fail(err)
-			}
-			if binary.BigEndian.Uint64(c.hdr[4:]) != h {
-				return c.fail(errors.New("nbd: reply to another request"))
-			}
-			if e := binary.BigEndian.Uint32(c.hdr[:4]); e != 0 {
-				return &Error{Errno: e}
-			}
-			if _, err := io.ReadFull(c.c, p); err != nil {
-				return c.fail(err)
-			}
+		h := binary.BigEndian.Uint64(hdr[8:])
+		r, err := c.asked(h)
+		if err != nil {
+			return err
+		}
+		if e := binary.BigEndian.Uint32(hdr[4:]); e != 0 {
+			c.answered(h, r, &Error{Errno: e})
 			return nil
-		case magicStructured:
-			if _, err := io.ReadFull(c.c, c.hdr[:16]); err != nil {
-				return c.fail(err)
-			}
-			flags := binary.BigEndian.Uint16(c.hdr[:2])
-			typ := binary.BigEndian.Uint16(c.hdr[2:])
-			if binary.BigEndian.Uint64(c.hdr[4:]) != h {
-				return c.fail(errors.New("nbd: reply to another request"))
-			}
-			n := int64(binary.BigEndian.Uint32(c.hdr[12:]))
-			if !filled {
-				for i := range p {
-					p[i] = 0
-				}
-				filled = true
-			}
-			switch {
-			case typ == chunkNone:
-				if n != 0 {
-					return c.fail(errors.New("nbd: an empty chunk with a payload"))
-				}
-			case typ == chunkOffsetData:
-				if n < 8 {
-					return c.fail(errors.New("nbd: short data chunk"))
-				}
-				if _, err := io.ReadFull(c.c, c.hdr[:8]); err != nil {
-					return c.fail(err)
-				}
-				n -= 8
-				at, ok := inRequest(binary.BigEndian.Uint64(c.hdr[:8]), uint64(n), off, len(p))
-				if !ok {
-					return c.fail(errors.New("nbd: data outside the request"))
-				}
-				if _, err := io.ReadFull(c.c, p[at:at+int(n)]); err != nil {
-					return c.fail(err)
-				}
-			case typ == chunkOffsetHole || typ == chunkReadZero:
-				if n != 12 {
-					return c.fail(errors.New("nbd: malformed hole chunk"))
-				}
-				if _, err := io.ReadFull(c.c, c.hdr[:12]); err != nil {
-					return c.fail(err)
-				}
-				if _, ok := inRequest(binary.BigEndian.Uint64(c.hdr[:8]), uint64(binary.BigEndian.Uint32(c.hdr[8:])), off, len(p)); !ok {
-					return c.fail(errors.New("nbd: hole outside the request"))
-				}
-				// p is zeros there already
-			case typ&chunkErrBit != 0:
-				if n < 6 || n > maxOptReply {
-					return c.fail(errors.New("nbd: malformed error chunk"))
-				}
-				b := make([]byte, n)
-				if _, err := io.ReadFull(c.c, b); err != nil {
-					return c.fail(err)
-				}
-				e := &Error{Errno: binary.BigEndian.Uint32(b)}
-				if tl := int(binary.BigEndian.Uint16(b[4:])); 6+tl <= len(b) {
-					e.Text = string(b[6 : 6+tl])
-				}
-				if readErr == nil {
-					readErr = e
-				}
-			default:
-				return c.fail(fmt.Errorf("nbd: reply chunk of unknown type %#x", typ))
-			}
-			if flags&chunkFlagDone != 0 {
-				return readErr
-			}
-		default:
-			return c.fail(errors.New("nbd: not a reply"))
 		}
+		if _, err := io.ReadFull(in, r.p); err != nil {
+			return unexpected(err)
+		}
+		c.answered(h, r, nil)
+		return nil
+	case magicStructured:
+		if _, err := io.ReadFull(in, hdr[4:20]); err != nil {
+			return unexpected(err)
+		}
+		h := binary.BigEndian.Uint64(hdr[8:])
+		r, err := c.asked(h)
+		if err != nil {
+			return err
+		}
+		if err := r.chunk(in, binary.BigEndian.Uint16(hdr[6:]), int64(binary.BigEndian.Uint32(hdr[16:]))); err != nil {
+			return unexpected(err)
+		}
+		if binary.BigEndian.Uint16(hdr[4:])&chunkFlagDone != 0 {
+			c.answered(h, r, r.said)
+		}
+		return nil
 	}
+	return errors.New("nbd: not a reply")
+}
+
+// unexpected: the end of the stream inside a reply.
+func unexpected(err error) error {
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+// chunk reads the n bytes of one chunk of the request's reply.
+func (r *request) chunk(in io.Reader, typ uint16, n int64) error {
+	if !r.zeroed {
+		for i := range r.p {
+			r.p[i] = 0
+		}
+		r.zeroed = true
+	}
+	var b [12]byte
+	switch {
+	case typ == chunkNone:
+		if n != 0 {
+			return errors.New("nbd: an empty chunk with a payload")
+		}
+	case typ == chunkOffsetData:
+		if n < 8 {
+			return errors.New("nbd: short data chunk")
+		}
+		if _, err := io.ReadFull(in, b[:8]); err != nil {
+			return err
+		}
+		n -= 8
+		at, ok := inRequest(binary.BigEndian.Uint64(b[:]), uint64(n), r.off, len(r.p))
+		if !ok {
+			return errors.New("nbd: data outside the request")
+		}
+		if _, err := io.ReadFull(in, r.p[at:at+int(n)]); err != nil {
+			return err
+		}
+	case typ == chunkOffsetHole || typ == chunkReadZero:
+		if n != 12 {
+			return errors.New("nbd: malformed hole chunk")
+		}
+		if _, err := io.ReadFull(in, b[:]); err != nil {
+			return err
+		}
+		if _, ok := inRequest(binary.BigEndian.Uint64(b[:]), uint64(binary.BigEndian.Uint32(b[8:])), r.off, len(r.p)); !ok {
+			return errors.New("nbd: hole outside the request")
+		}
+		// p is zeros there already
+	case typ&chunkErrBit != 0:
+		if n < 6 || n > maxOptReply {
+			return errors.New("nbd: malformed error chunk")
+		}
+		b := make([]byte, n)
+		if _, err := io.ReadFull(in, b); err != nil {
+			return err
+		}
+		e := &Error{Errno: binary.BigEndian.Uint32(b)}
+		if tl := int(binary.BigEndian.Uint16(b[4:])); 6+tl <= len(b) {
+			e.Text = string(b[6 : 6+tl])
+		}
+		if r.said == nil {
+			r.said = e
+		}
+	default:
+		return fmt.Errorf("nbd: reply chunk of unknown type %#x", typ)
+	}
+	return nil
 }
 
 // inRequest checks that a chunk of ln bytes at the export offset at lies
@@ -525,21 +644,17 @@ func inRequest(at, ln uint64, off int64, plen int) (int, bool) {
 	return int(rel), true
 }
 
-// Close tells the server the reader is done and closes the connection.
+// Close tells the server the reader is done and closes the connection. Reads
+// that still wait for their answer end with an error.
 func (c *Conn) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.err != nil {
+		c.mu.Unlock()
 		return nil
 	}
 	c.err = errors.New("nbd: closed")
-	c.c.SetDeadline(time.Now().Add(5 * time.Second))
-	rq := c.hdr[:28]
-	for i := range rq {
-		rq[i] = 0
-	}
-	binary.BigEndian.PutUint32(rq, magicRequest)
-	binary.BigEndian.PutUint16(rq[6:], cmdDisc)
-	c.c.Write(rq)
+	c.mu.Unlock()
+	c.c.SetWriteDeadline(time.Now().Add(5 * time.Second)) // a request that is stuck on its way too
+	c.send(cmdDisc, 0, 0, 0, 5*time.Second)
 	return c.c.Close()
 }

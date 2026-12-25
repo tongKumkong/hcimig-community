@@ -23,7 +23,7 @@ func TestCommandIsNotTakenByThePollOfAnEndedProgram(t *testing.T) {
 	ctx, gone := context.WithCancel(context.Background())
 	took := make(chan []Command, 1)
 	go func() {
-		c, _ := m.pollCtx(ctx, n.ID, n.Secret, nil, 30*time.Second)
+		c, _ := m.pollCtx(ctx, n.ID, n.Secret, nodeWord{}, 30*time.Second)
 		took <- c
 	}()
 	time.Sleep(100 * time.Millisecond) // the old program's poll waits
@@ -37,11 +37,11 @@ func TestCommandIsNotTakenByThePollOfAnEndedProgram(t *testing.T) {
 		// Without the fix it is still waiting: the order below wakes it.
 	}
 	m.mu.Lock()
-	m.enqueue(n, Command{Cmd: "sync", Job: "j1", Pass: 2})
+	m.enqueue(n, Command{Cmd: CmdInventoryNow})
 	m.mu.Unlock()
 	time.Sleep(200 * time.Millisecond) // the new program polls a moment later
 	got, err := m.poll(n.ID, n.Secret, nil, time.Second)
-	if err != nil || len(got) != 1 || got[0].Cmd != "sync" {
+	if err != nil || len(got) != 1 || got[0].Cmd != CmdInventoryNow {
 		t.Fatalf("the new program's poll got %v (%v)", got, err)
 	}
 }

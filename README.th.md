@@ -51,7 +51,8 @@ English: [README.md](README.md) · เริ่มใช้งาน: [docs/quic
 - **รองรับทุกระบบปฏิบัติการ** เครื่องที่รัน agent ไม่ได้ให้ boot จาก boot image ขนาดเล็กตัวเดียวกันแล้วส่ง disk ขณะปิดเครื่อง
   ครอบคลุม Windows XP / Server 2003, Linux ที่เก่ากว่า kernel 2.6.32, appliance และอะไรก็ได้ที่มี disk
 - **ปรับระบบที่คัดลอกมาให้ start บน hardware ใหม่ได้** boot image ปรับ Linux และ Windows แบบ offline: driver ตอน boot,
-  VirtIO, ชื่อ disk และ network card, UEFI loader, ค่า IP แบบ fixed และ guest tools
+  VirtIO, ชื่อ disk และ network card, UEFI loader, ค่า IP แบบ fixed และ guest tools ระบบอื่น (FreeBSD, pfSense, appliance)
+  ถูกคัดลอกตามเดิมและ start ด้วย disk แบบ IDE และการ์ด E1000 ซึ่ง hcimig จะบอกตั้งแต่ตอนตั้งค่าพร้อมสิ่งที่ต้องเตรียม
 - **ออกแบบสำหรับเครื่องหลักพัน** batch, mapping rule, wave, cutover window, account พร้อม scope
   และ limit ที่ปรับตามกำลังของแต่ละ host และ link
 - **ไม่มี licence key ไม่จำกัดจำนวน VM ไม่มีวันหมดอายุ**
@@ -65,7 +66,7 @@ English: [README.md](README.md) · เริ่มใช้งาน: [docs/quic
 |---|---|---|---|
 | **Linux server** (kernel 2.6.32 ขึ้นไป ทั้ง VM และ physical) | hcimig agent คำสั่งเดียว | ไฟล์โปรแกรมหนึ่งไฟล์ ลบออกหลัง cutover ไม่มี driver ไม่ต้อง restart | Debian 12, Ubuntu 16.04 / 18.04 / 20.04 / 22.04 / 24.04 / 26.04, Red Hat Enterprise Linux 9.4, Rocky Linux 9.6, AlmaLinux 9.5, CentOS 6.6 / 7, Oracle Linux 9.4, Anolis OS 8.9, openEuler 24.03 |
 | **Windows server หรือ PC** (Windows 7 / Server 2008 R2 ขึ้นไป) | hcimig agent ใช้ VSS shadow copy คำสั่ง PowerShell บรรทัดเดียว | ไฟล์โปรแกรมหนึ่งไฟล์ ลบออกหลัง cutover ไม่มี driver ไม่ต้อง restart | Windows Server 2008 R2, 2016, 2019, 2022, 2025, Windows 7 SP1, Windows 10 22H2 และ Windows 11 24H2 |
-| **เครื่องใดก็ได้ที่ปิดอยู่** (Windows และ Linux รุ่นเก่า, appliance, เครื่อง physical) | boot จาก ISO ในโหมด SOURCE หรือส่งไฟล์ disk image | ไม่มี | Windows Server 2003 R2 และ 2008 SP2, Windows Server 2012 R2 (ไฟล์ disk image), CentOS 3.9 / 4.8 / 5.4, Ubuntu, Fedora, openSUSE |
+| **เครื่องใดก็ได้ที่ปิดอยู่** (เครื่อง physical รุ่นเก่า, appliance; ถ้าเป็น VM รุ่นเก่าบนแพลตฟอร์มด้านล่าง คัดลอกได้ขณะเปิดอยู่) | boot จาก ISO ในโหมด SOURCE หรือส่งไฟล์ disk image | ไม่มี | Windows Server 2003 R2 และ 2008 SP2, Windows Server 2012 R2 (ไฟล์ disk image), CentOS 3.9 / 4.8 / 5.4, Ubuntu, Fedora, openSUSE |
 | **VM บน VMware vSphere** (vCenter หรือ ESXi) | agentless: snapshot, อ่านผ่าน HTTPS, changed-block tracking | ไม่มี | ESXi 6.5 และ vCenter 6.7 |
 | **VMware site ที่ link ช้าหรืออยู่ไกล** | collector VM ขนาดเล็กที่ site นั้นเป็นผู้อ่าน VM | ไม่มี | ผ่าน vCenter 6.7 |
 | **VM บน Microsoft Hyper-V** | agentless: service บน Hyper-V host, checkpoint, ตัวอ่าน VHDX/VHD ในตัว | ไม่มี | host Windows Server 2022 หนึ่งเครื่อง: guest Windows Server 2022 และ Linux ที่เปิดอยู่ ทั้ง generation 1 และ 2 พร้อม change tracking |
@@ -129,8 +130,9 @@ manager รันเป็นโปรแกรมบน Linux, macOS หรื�
 - ส่งข้อมูลตรงจากต้นทางไป VM ใหม่ หรือผ่าน relay ของ manager เมื่อทางตรงถูกปิด
 - เมื่อ connection หลุด ระบบลองใหม่เองและทำต่อจากจุดเดิม ไม่ส่งซ้ำ การคัดลอกที่ถูก pause หรือ stop กลางทาง
   จะทำต่อจากจุดนั้นในการคัดลอกครั้งถัดไป
-- ระหว่างคัดลอก agent ทำงานด้วยลำดับความสำคัญต่ำกว่าโปรแกรมของเครื่องเอง (CPU และดิสก์) มีเพียงการคัดลอกรอบสุดท้าย
-  ที่ใช้ลำดับปกติ เครื่องที่คัดลอกช้าเกินไปเพราะเหตุนี้ตั้งเป็นลำดับปกติได้ (*ลำดับความสำคัญของการคัดลอกบนต้นทาง*)
+- ระหว่างคัดลอก agent ทำงานด้วยลำดับความสำคัญต่ำกว่าโปรแกรมของเครื่องเอง (CPU และบน Linux รวมถึงดิสก์) มีเพียงการคัดลอกรอบสุดท้าย
+  ที่ใช้ลำดับปกติ agent ยังวัดด้วยว่าโปรแกรมเหล่านั้นรอดิสก์นานแค่ไหน และอ่านพร้อมกันน้อยลงเมื่อการคัดลอก
+  ทำให้ต้องรอนานขึ้น เครื่องที่คัดลอกช้าเกินไปเพราะเหตุนี้ตั้งเป็นลำดับปกติได้ (*ลำดับความสำคัญของการคัดลอกบนต้นทาง*)
 - vCenter และ ESXi รุ่นเก่าที่รับเฉพาะค่า TLS แบบเก่า (RSA cipher suite, TLS 1.0/1.1) เชื่อมต่อได้: hcimig ลดระดับเอง
   โดยยังตรวจ certificate และแจ้งว่าได้ทำ
 - ส่ง boot disk ก่อนเสมอ และวางไว้ที่ช่อง disk แรกของ VM
@@ -149,7 +151,7 @@ manager รันเป็นโปรแกรมบน Linux, macOS หรื�
 
 **การปรับระบบที่คัดลอกมา (ทำแบบ offline โดย boot image ตอน cutover)**
 
-- Linux: สร้าง initramfs ใหม่เฉพาะที่ขาด driver VirtIO หรือ IDE/AHCI (dracut, update-initramfs, mkinitrd, mkinitcpio,
+- Linux: เติม driver VirtIO หรือ IDE/AHCI ที่ initramfs ขาดลงในตัวเดิม หรือสร้างใหม่ (dracut, update-initramfs, mkinitrd, mkinitcpio,
   mkinitfs), เปลี่ยน `fstab` และ boot loader เป็น `UUID=`, ผูกชื่อ network interface กับ card ใหม่, รักษา SELinux label,
   รองรับระบบเก่าที่ใช้ kudzu kernel ที่ระบบเริ่มเป็นตัวตัดสินเรื่อง VirtIO ไฟล์ที่ค้างของ kernel ที่ถูกลบแล้ว
   (ไม่มี package เป็นเจ้าของ) จะถูกย้ายออกแบบย้อนกลับได้ เพื่อให้ tools ของ platform ติดตั้งได้
@@ -229,7 +231,8 @@ manager รันเป็นโปรแกรมบน Linux, macOS หรื�
 
 1. ต้นทางรายงาน inventory: CPU, memory, disk, network card, BIOS หรือ UEFI และ boot disk
 2. สร้าง VM ที่ hardware ตรงกันบนปลายทาง แล้ว start จาก boot image ซึ่งทำงานใน memory ทั้งหมด
-3. VM ใหม่ส่ง hash ของทุก block ที่มีให้ฝั่งส่ง ฝั่งส่งอ่าน disk ของตัวเองแล้วส่งเฉพาะ block ที่ต่างกัน
+3. VM ใหม่ส่ง hash ของทุก block ที่มีให้ฝั่งส่ง หรือส่งเฉพาะ block ที่ต้องเทียบเมื่อมีบันทึกการเขียนบอกว่าส่วนไหนเปลี่ยน
+   ฝั่งส่งอ่าน disk ของตัวเองแล้วส่งเฉพาะ block ที่ต่างกัน
 4. ทำซ้ำตามตารางเวลา แต่ละครั้งส่งเฉพาะส่วนที่เปลี่ยน
 5. **Cutover:** ทำให้ต้นทางนิ่ง คัดลอกส่วนที่เปลี่ยนครั้งสุดท้าย boot image ปรับระบบที่คัดลอกมาให้เข้ากับ hardware ใหม่
    ต้นทางได้รับสิ่งที่คุณเลือกไว้ แล้ว VM start จาก disk ของตัวเอง
@@ -339,9 +342,11 @@ collector ที่ VMware site หรือ Hyper-V host) เป็นผู้
 
 ### ย้าย Windows Server 2003, Windows XP หรือ CentOS 5 ได้หรือไม่
 
-ได้ โดยปิดเครื่องแล้ว boot จาก ISO ในโหมด SOURCE หรือส่งไฟล์ disk image ระบบที่คัดลอกมาถูกปรับเหมือนเครื่องอื่น
-รวมถึง VirtIO driver สำหรับ Windows Server 2003 รันในแล็บแล้วกับ Windows Server 2003 R2 และ CentOS 3 ถึง 5
-รวมทั้ง Windows XP และ Vista
+ได้ ถ้าเป็น VM บน VMware, Hyper-V, Nutanix หรือ SCP จะคัดลอกได้ขณะเปิดใช้งานอยู่ ไม่ว่าข้างในเป็นระบบอะไร เพราะ hcimig
+อ่านผ่านแพลตฟอร์มและไม่ติดตั้งอะไรใน VM ถ้าเป็นเครื่อง physical ต้องปิดเครื่องแล้ว boot จาก ISO ในโหมด SOURCE หรือส่งไฟล์
+disk image ถ้าต้องปิดเครื่องนานเกินไป ให้[คัดลอกสองรอบ](docs/hardware.th.md#ปิดเครื่อง-physical-ให้สั้นลง-คัดลอกสองรอบ)
+ระบบที่คัดลอกมาถูกปรับเหมือนเครื่องอื่น รวมถึง VirtIO driver สำหรับ Windows Server 2003 รันในแล็บแล้วกับ Windows Server 2003 R2,
+Windows XP, Vista และ CentOS 3 ถึง 5
 
 ### ย้ายเครื่อง physical (P2V) ได้หรือไม่
 

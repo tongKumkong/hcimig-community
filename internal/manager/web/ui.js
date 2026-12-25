@@ -13,18 +13,19 @@
     var e = doc.createElement(tag);
     setAttrs(e, attrs);
     for (var i = 2; i < arguments.length; i++) add(e, arguments[i]);
-    if (attrs && /(^| )server-text( |$)/.test(attrs['class'] || '')) serverTimes(e);
+    if (attrs && /(^| )server-text( |$)/.test(attrs['class'] || '')) serverText(e);
     return e;
   }
-  // serverTimes: text the manager wrote (class server-text) says its times
-  // in this browser's zone, as every other time on the page (the manager's
-  // record keeps UTC; HC.core.localTimes).
-  function serverTimes(e) {
-    var lt = HC.core && HC.core.localTimes;
-    if (!lt) return;
-    var cs = e.childNodes;
+  // serverText: text the manager wrote (class server-text) is said in the
+  // reader's language where the console knows the sentence
+  // (HC.core.managerText), and with its times in this browser's zone, as
+  // every other time on the page (the manager's record keeps UTC;
+  // HC.core.localTimes).
+  function serverText(e) {
+    var c = HC.core, cs = e.childNodes;
+    if (!c || !c.localTimes) return;
     for (var i = 0; i < cs.length; i++) {
-      if (cs[i].nodeType === 3) { var v = lt(cs[i].data); if (v !== cs[i].data) cs[i].data = v; }
+      if (cs[i].nodeType === 3) { var v = c.localTimes(c.managerText(cs[i].data)); if (v !== cs[i].data) cs[i].data = v; }
     }
   }
   function setAttrs(e, a) {
@@ -207,7 +208,7 @@
   }
   function linkButton(label, href, o) {
     o = o || {};
-    return el('a', { class: 'btn btn-' + (o.variant || 'secondary') + (o.size ? ' btn-' + o.size : '') + (o.cls ? ' ' + o.cls : ''), href: href, key: o.key, download: o.download },
+    return el('a', { class: 'btn btn-' + (o.variant || 'secondary') + (o.size ? ' btn-' + o.size : '') + (o.cls ? ' ' + o.cls : ''), href: href, key: o.key, download: o.download, title: o.title },
       o.icon ? icon(o.icon) : null, el('span', { class: 'btn-label' }, label));
   }
 
@@ -344,7 +345,8 @@
   }
   // choiceCards: a radio group drawn as cards: icon, a short title and one
   // short line each. options: [{value, title, line, icon, tone}]. The radio
-  // inputs are real (keyboard, forms, tests); the card is their label.
+  // inputs are real (keyboard, forms, tests); the card is their label. o.key:
+  // the focus stays on the card when the page is drawn anew (findKey).
   function choiceCards(obj, key, options, o) {
     o = o || {};
     var name = nextId('rad');
@@ -356,7 +358,7 @@
     };
     options.forEach(function (op) {
       var id = nextId('r');
-      var r = el('input', { type: 'radio', class: 'choice-input', name: name, id: id, value: op.value, checked: String(obj[key]) === String(op.value) });
+      var r = el('input', { type: 'radio', class: 'choice-input', name: name, id: id, value: op.value, checked: String(obj[key]) === String(op.value), key: o.key ? o.key + '-' + op.value : null });
       r.addEventListener('change', function () { if (r.checked) { obj[key] = op.value; mark(); if (o.onChange) o.onChange(op.value); } });
       box.appendChild(el('label', { for: id, class: 'choice' + (op.tone ? ' tone-' + op.tone : ''), title: op.hint || null, 'data-choice': op.value }, r,
         el('span', { class: 'choice-icon', 'aria-hidden': 'true' }, icon(op.icon || 'check')),
@@ -508,10 +510,11 @@
   // dialog({title, body, lines, confirm, cancel, danger, typed, form}) resolves
   // to true (confirmed) or false. With typed, the confirm button only works
   // once the name is typed exactly (case and surrounding spaces ignored).
+  // confirm false: nothing can be confirmed now, the only button closes it.
   function dialog(o) {
     return new Promise(function (resolve) {
       var d = el('dialog', { class: 'dialog' + (o.danger ? ' is-danger' : '') + (o.cls ? ' ' + o.cls : ''), 'aria-labelledby': 'dlg-title', 'aria-describedby': o.intro ? 'dlg-intro' : null });
-      var typedInput = null, ok;
+      var typedInput = null, ok = null, first = null;
       // Focus goes back where it was when the dialog closes (keyboard users
       // carry on from the button that opened it).
       var opener = doc.activeElement;
@@ -530,13 +533,28 @@
         typedInput = input(holder, 'v', { onInput: function (v) { ok.disabled = v.trim().toLowerCase() !== o.typed.trim().toLowerCase(); },
           onEnter: function () { if (!ok.disabled) ok.click(); } });
       }
-      ok = button(o.confirm || t('common.ok'), { variant: o.danger ? 'danger' : 'primary', disabled: !!o.typed, onClick: function () {
+      // What is missing is said inside the dialog: a toast is behind its
+      // backdrop, where nothing can be read or pressed. The line is there
+      // from the start, so that a screen reader says what is put into it.
+      var note = el('p', { class: 'field-error dialog-err', role: 'alert' });
+      var say = function (text) {
+        while (note.firstChild) note.removeChild(note.firstChild);
+        if (!text) return;
+        add(note, [icon('alert'), el('span', null, text)]);
+        var at = (o.at && o.at()) || first;
+        if (at && at.focus) at.focus();
+        if (note.scrollIntoView) note.scrollIntoView({ block: 'nearest' });
+      };
+      if (o.confirm !== false) ok = button(o.confirm || t('common.ok'), { variant: o.danger ? 'danger' : 'primary', disabled: !!o.typed, onClick: function () {
         if (o.typed && typedInput.value.trim().toLowerCase() !== o.typed.trim().toLowerCase()) return;
-        // validate: a text is shown as an error; true means the body shows it itself.
-        if (o.validate) { var err = o.validate(); if (err) { if (typeof err === 'string') HC.ui.toast(err, 'bad'); return; } }
-        finish(true);
+        // validate: a text is shown as an error, with the focus in the field
+        // it is about (at) or the first one; true means the body shows it itself.
+        var err = o.validate && o.validate();
+        say(typeof err === 'string' ? err : '');
+        if (!err) finish(true);
       } });
-      var cancel = button(o.cancel || t('common.cancel'), { variant: 'secondary', onClick: function () { finish(false); } });
+      d.addEventListener('input', function () { say(''); });
+      var cancel = button(o.cancel || t(ok ? 'common.cancel' : 'common.close'), { variant: 'secondary', onClick: function () { finish(false); } });
       // handle: the caller may close the dialog from inside its body (a
       // link in it that leads to another page).
       if (o.handle) o.handle.close = function () { finish(false); };
@@ -546,12 +564,12 @@
         o.intro ? el('p', { class: 'dialog-intro', id: 'dlg-intro' }, o.intro) : null,
         lines, o.body || null,
         o.typed ? field(o.typedLabel || t('confirm.typeName', { name: o.typed }), typedInput) : null,
-        el('div', { class: 'dialog-actions' }, cancel, ok)));
+        note, el('div', { class: 'dialog-actions' }, cancel, ok)));
       d.addEventListener('cancel', function (e) { e.preventDefault(); finish(false); });
       doc.body.appendChild(d);
       HC.ui.dialogOpen++;
       if (d.showModal) d.showModal(); else d.setAttribute('open', '');
-      var first = typedInput || (o.body && o.body.querySelector && o.body.querySelector('select,input')) || cancel;
+      first = typedInput || (o.body && o.body.querySelector && o.body.querySelector('select,input')) || cancel;
       if (first && first.focus) first.focus();
     });
   }

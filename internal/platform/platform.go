@@ -25,7 +25,7 @@ type Route struct {
 var Routes = []Route{
 	{ID: "linux", Name: "Linux agent", Support: Tested},
 	{ID: "windows", Name: "Windows agent", Support: Tested},
-	{ID: "image", Name: "Boot ISO (cold) or image files", Support: Tested},
+	{ID: "image", Name: "Boot image (cold) or image files", Support: Tested},
 	{ID: "vmware", Name: "VMware agentless (also through a collector)", Support: Tested, Agentless: true},
 	{ID: "hyperv", Name: "Hyper-V agentless", Support: Tested, Agentless: true},
 	{ID: "nutanix", Name: "Nutanix AHV agentless", Support: Tested, Agentless: true},
@@ -44,28 +44,30 @@ type Feature struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
 	Support string `json:"support"`
-	Note    string `json:"note,omitempty"` // how far it got, in words
+	Note    string `json:"note,omitempty"` // one sentence for a person: what it was tested with
 }
 
 // Features is the table of such parts. Change a level here when a part has
-// been run for real.
+// been run for real. The console has each Note in both languages (i18n.js,
+// rec.tested.*; a page test compares them): what was run, with which result and
+// what was not, is told in docs/reference.md, "What each record was tested with".
 var Features = []Feature{
 	{Route: "windows", ID: "write-tracking", Name: "Windows agent: reading only the areas written since the pass before (kernel disk trace, ETW)",
-		Support: Tested, Note: "run on a real Windows Server 2022 (private trace session) through two whole migrations under load (large files made and deleted, shadow copies made and deleted, a growing page file, a defragmentation, a steady writer): every later copy read only what was written, and the compare of the whole disk before each cutover found nothing missed. Run once on a real Windows 7 SP1 (the one NT Kernel Logger session) without a missed write. A Windows Server 2022 domain controller with SQL Server and two disks under load: 1 to 32 blocks missed on releases 140 to 142, none on 143 after the fix. Not yet compared whole on Windows Server 2012 / 2016 / 2019. Trusted by default since 2026-12-23 (owner: a compare of a 16 TiB file server before its cutover cannot be done); checked can still be chosen"},
+		Support: Tested, Note: "Tested with Windows 7 and 11, Windows Server 2008 R2, 2022 and 2025."},
 	{Route: "hyperv", ID: "write-tracking", Name: "Hyper-V: reading only the areas written since the pass before (resilient change tracking, reference points)",
-		Support: Tested, Note: "proven on one real host on the lab (Windows Server 2022, VM version 10.0): Linux guests of generation 1 and 2 (2026-12-06 and 07, also across a merge Hyper-V failed) and two running Windows Server 2022 guests under steady writes (2026-12-10: generation 2 with two disks, generation 1): every copy after the first read only what Hyper-V reported, on each disk and across a restart of the guest, and the compare of the whole disk before each cutover found nothing missed. Not yet run: a failover cluster, another host version, disks of several VMs on shared storage; a disk whose id Hyper-V does not accept (seen on a .vhd file) is compared whole"},
+		Support: Tested, Note: "Tested with a Windows Server 2022 host, Windows and Linux VMs. Not yet with a failover cluster."},
 	{Route: "nutanix", ID: "write-tracking", Name: "Nutanix AHV: reading only the areas written since the pass before (changed regions between protection-domain snapshots)",
-		Support: Tested, Note: "proven at a site (2026-12-09, AOS 7.3.0.6, Prism Element): a whole migration of a running Windows Server 2022 VM with a 200 GiB disk, read by a collector on the cluster; three copies read only what Prism named (74 s, 50 s and 52 s instead of the whole disk), each with 512 check blocks elsewhere, and the compare of the whole disk before the cutover found nothing missed; the new VM started. Not yet run: a VM that is already in a protection domain (setting \"existing\"), disks in several storage containers, a Linux guest"},
+		Support: Tested, Note: "Tested with AOS 7.3 and a Windows VM. Not yet with a Linux VM."},
 	{Route: "scp", ID: "write-tracking", Name: "Sangfor SCP: reading only the areas written since the pass before (the platform's changed-block tracking, checkpoints)",
-		Support: Tested, Note: "run through two whole migrations on a real SCP 6.12.0 (Rocky Linux 9 and Windows Server 2019, both running, one disk each): every later copy read only the areas SCP named, and the compare of the whole disk before each cutover found nothing missed; not yet on more than one disk, a busy VM or another SCP version"},
+		Support: Tested, Note: "Tested with SCP 6.12, Windows and Linux VMs."},
 	{Route: "vmware", ID: "write-tracking", Name: "VMware, running VM: reading only the areas written since the pass before (changed-block tracking)",
-		Support: Tested, Note: "proven on the lab (ESXi 6.5 through vCenter 6.7): two running VMs, Ubuntu and Windows Server 2022 with 3.3 GiB written between copies, each compared whole before its cutover and nothing was missed"},
+		Support: Tested, Note: "Tested with ESXi 6.5 and vCenter 6.7, Windows and Linux VMs."},
 	{Route: "vmware", ID: "unchanged-check", Name: "VMware, powered-off VM: not reading again a disk that did not change (256 check blocks)",
-		Support: Tested, Note: "proven on the lab: a 67 s cutover"},
+		Support: Tested, Note: "Tested with ESXi 6.5 and vCenter 6.7, Windows and Linux VMs."},
 	{Route: "linux", ID: "write-tracking", Name: "Linux agent: reading only the areas written since the pass before (the kernel's block trace)",
-		Support: Tested, Note: "real-kernel tests on 3.10, 4.18 and 6.8; a whole migration at a site (2026-12-21, Ubuntu 24.04.4, kernel 6.8, LVM, 150 GB, running): the compare of the whole disk before the cutover found nothing missed, the 15 blocks written while it ran were named by the record, and the final copy read 176 MiB instead of the whole disk. An earlier lab run on Rocky Linux 9.6 counted 1 block of 20,480 as missed, probably written while the compare ran. Trusted by default since 2026-12-21 (owner); checked can still be chosen"},
+		Support: Tested, Note: "Tested with RHEL, Rocky and Oracle Linux 9, SLES 15 and 16, Ubuntu 22.04 and 24.04."},
 	{Route: "image", ID: "unchanged-check", Name: "Machine started from the hcimig image: not reading again a disk whose write counters did not move",
-		Support: Tested, Note: "proven on the lab (2026-12-05): machines with CentOS 3.9, 4.8 and 5.4 started from the image; after each \"unchanged\" pass a compare of the whole disks ran before the cutover, more than five in all, and none found a difference"},
+		Support: Tested, Note: "Tested with CentOS 3 to 5, Windows XP and Windows 10."},
 }
 
 // Record mechanisms of a source (Feature.ID): what lets a pass skip reading

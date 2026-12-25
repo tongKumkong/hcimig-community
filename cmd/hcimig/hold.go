@@ -54,10 +54,19 @@ var pauseKept struct {
 	p *heldPause
 }
 
-// mgrContact is when the manager last answered a poll (Unix nanoseconds).
-var mgrContact int64
+// mgrContact is when the manager last answered a poll (Unix nanoseconds),
+// mgrAway that it did not answer the last one.
+var (
+	mgrContact int64
+	mgrAway    int32
+)
 
-func managerAnswered() { atomic.StoreInt64(&mgrContact, time.Now().UnixNano()) }
+func managerAnswered() {
+	atomic.StoreInt64(&mgrContact, time.Now().UnixNano())
+	atomic.StoreInt32(&mgrAway, 0)
+}
+
+func managerSilent() { atomic.StoreInt32(&mgrAway, 1) }
 
 // parkPause keeps a pause after its copy. release must be safe to call
 // more than once.
@@ -72,7 +81,9 @@ func parkPause(lt *trace.Logger, job string, pass int, release func(), held func
 		old.release()
 	}
 	p.unhook = onSignal(func() { releasePause(nil, "hcimig is being stopped on this machine", trace.Warn) })
-	managerAnswered()
+	if atomic.LoadInt32(&mgrAway) == 0 {
+		managerAnswered()
+	} // else it was away as the copy ended: the time counts from its last word
 	lt.Event(trace.Info, "source.freeze", fmt.Sprintf("the copy is complete and this machine's writes stay paused, as chosen, until it is taken off the network. "+
 		"They go on by themselves when the manager is not reached for %s, when no order comes for %s, and when hcimig is stopped here", pauseNoContact, pauseHoldMax),
 		trace.F{"no_contact_s": int(pauseNoContact.Seconds()), "max_s": int(pauseHoldMax.Seconds())})
@@ -189,6 +200,7 @@ type pausedOff struct {
 	cards     func() ([]string, error)                // this machine's network cards
 	say       func(then string, cards []string) error // tell the manager, before the network is gone
 	down      func(cards []string) (left []string)    // take them down, writing nothing
+	stay      func() error                            // after the release: the services stopped for the final copy stay stopped
 	persist   func(then string) error                 // after the release: keep them down
 	uninstall func()                                  // remove hcimig (nil: it stays)
 	shutdown  func() error                            // shut the machine down (then == "shutdown")
@@ -196,8 +208,9 @@ type pausedOff struct {
 
 // offWhilePaused carries out the order that ends the cutover for a source
 // whose pause is parked. In this order: the manager is told, the cards go
-// down, the writes are released, the cards are kept down by the system's
-// own network service, hcimig removes itself, the machine shuts down.
+// down, the writes are released, it is written down that the stopped services stay
+// stopped, the cards are kept down by the system's own network service, hcimig
+// removes itself, the machine shuts down.
 // false: no pause was parked, or it could not be used: the caller goes the
 // usual way (the pause is released by then).
 func offWhilePaused(lt *trace.Logger, then string, do pausedOff) bool {
@@ -230,13 +243,18 @@ func offWhilePaused(lt *trace.Logger, then string, do pausedOff) bool {
 	tFree := time.Now()
 	if len(left) > 0 {
 		// The network may still be there to say it.
-		lt.Event(trace.Warn, "power.source-off", "NOT every network card went down while the writes were paused: "+strings.Join(left, ", ")+
+		lt.Event(trace.Warn, "power.source-off", "not every network card went down while the writes were paused: "+strings.Join(left, ", ")+
 			"; the pause is released and they are taken down by the system's network service now", trace.F{"left": left})
 	}
 	// With the moments, to the millisecond: this line is the machine's own
 	// record of the order of the two (it stays here: nothing reports any more).
 	const ms = "15:04:05.000"
 	logf("network cards down at %s (%s); the writes were let go at %s, after %s of pause since the final copy", tDown.Format(ms), strings.Join(cards, ", "), tFree.Format(ms), tFree.Sub(p.since).Round(time.Second))
+	if do.stay != nil {
+		if err := do.stay(); err != nil {
+			logf("the services stopped for the final copy stay stopped as long as this program runs: %v", err)
+		}
+	}
 	if err := do.persist(then); err != nil {
 		logf("keeping the network cards down: %v", err)
 	}
@@ -245,7 +263,7 @@ func offWhilePaused(lt *trace.Logger, then string, do pausedOff) bool {
 	}
 	if then == "shutdown" {
 		if err := do.shutdown(); err != nil {
-			logf("THIS MACHINE DID NOT ACCEPT THE SHUTDOWN: %v. It is off the network; shut it down by hand", err)
+			logf("this machine did not accept the shutdown: %v. It is off the network; shut it down yourself", err)
 		}
 	}
 	return true
@@ -282,7 +300,7 @@ func pausedOffHere(c *mgrClient, st *agentBusy, files *inventory.AgentFiles, src
 			}
 			sp := lt.Step("power.source-off", trace.F{"os": runtime.GOOS, "how": then, "paused": true, "cards": cards})
 			sp.Set("off_in_s", int(pausedOffDelay/time.Second))
-			msg := fmt.Sprintf("this machine takes its network cards (%s) down within %s, while its writes are still paused as they were for the final copy, and lets the writes go on only then: no write that this machine confirmed to anyone over the network after the final copy is missing on the new VM (what waited to be written during the pause is written here then, unanswered)",
+			msg := fmt.Sprintf("this machine takes its network cards (%s) down within %s, while its writes are still paused as they were for the final copy, and lets the writes go on only then: no write that this machine confirmed to anyone over the network after the final copy is missing on the new VM, except what a program keeps only in memory (what waited to be written during the pause is written here then, unanswered)",
 				strings.Join(cards, ", "), pausedOffDelay)
 			if uninstall {
 				msg += ". Then hcimig removes itself"
@@ -307,6 +325,7 @@ func pausedOffHere(c *mgrClient, st *agentBusy, files *inventory.AgentFiles, src
 			return err
 		},
 		down: cardsDown,
+		stay: func() error { return servicesStayOff(cmd.Job) },
 		persist: func(then string) error {
 			if !uninstall {
 				c.takeSecret("") // the writes go on now (this order runs in the goroutine of loop)
@@ -326,7 +345,7 @@ func pausedOffHere(c *mgrClient, st *agentBusy, files *inventory.AgentFiles, src
 	if uninstall {
 		do.uninstall = func() {
 			logf("removing hcimig from this machine (the manager cannot be told the outcome: this machine is off the network)")
-			u := &uninstaller{files: files, closeSpool: func() { tl().CloseSpool() }, removeProgram: removeRunningProgram, lt: lt, step: "cleanup.agent", sweep: hcimigFoldersHere()}
+			u := &uninstaller{files: files, closeSpool: func() { tl().CloseSpool() }, removeProgram: removeRunningProgram, lt: lt, step: "cleanup.agent", sweep: hcimigFoldersHere(), goesOff: true}
 			printUninstall(u.run())
 		}
 	}

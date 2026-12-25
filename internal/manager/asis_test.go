@@ -21,7 +21,7 @@ func setHardware(m *Manager, n *Node, hw *inventory.Hardware) {
 
 // A migration set to leave the copied system as it is: the cutover tells
 // the adaptation so, with no tools and no network settings placed, and the
-// finished migration is no "NOT ADAPTED" fault.
+// finished migration is no "Not adapted" fault.
 func TestLeftAsItIsWhenTheMigrationSaysSo(t *testing.T) {
 	m, _ := testManager(t)
 	src := agentWithFiles(t, m, "web11", "00:50:56:00:00:11", linuxFiles())
@@ -62,27 +62,27 @@ func TestLeftAsItIsWhenTheMigrationSaysSo(t *testing.T) {
 		if e.Step == "finalize.not-adapted" && e.Level != "info" {
 			t.Errorf("left as it is by choice is recorded as %s: %s", e.Level, e.Msg)
 		}
-		if strings.Contains(e.Msg, "NOT ADAPTED") {
+		if strings.Contains(e.Msg, "not adapted: ") {
 			t.Errorf("left as it is by choice is called a fault: %s", e.Msg)
 		}
 	}
-	// The report: one line that says it, and no HCI tools to install.
+	// The report: one line that says it, and no guest tools to install.
 	m.mu.Lock()
 	r := m.reportOf(j)
 	m.mu.Unlock()
 	todo := strings.Join(r.todo(reportWords["en"]), "\n")
-	if !strings.Contains(todo, "Left as it is, as chosen") || strings.Contains(todo, "NOT ADAPTED") || strings.Contains(todo, "vmTools") {
+	if !strings.Contains(todo, "Left as it is, as chosen") || strings.Contains(todo, "Not adapted") || strings.Contains(todo, "vmTools") {
 		t.Errorf("the report's to-do for a system left as it is:\n%s", todo)
 	}
 	// It speaks of the network settings itself (a card pinned by its old
 	// hardware address stays down: seen on the lab), not of Windows only,
 	// and does not promise a VirtIO switch that needs a driver nobody added.
-	if !strings.Contains(todo, "comes up without network on the new card") || strings.Contains(todo, "a Windows machine with a fixed address may need") {
+	if !strings.Contains(todo, "starts without a network until they are set for the new card") || strings.Contains(todo, "A Windows machine with a fixed IP address may need") {
 		t.Errorf("the to-do's network item for a system left as it is:\n%s", todo)
 	}
 	r.Bus = "ide"
 	todo = strings.Join(r.todo(reportWords["en"]), "\n")
-	if !strings.Contains(todo, "stays on it") || strings.Contains(todo, "once the HCI tools run") {
+	if !strings.Contains(todo, "stays on it") || strings.Contains(todo, "Once its guest tools run") {
 		t.Errorf("the to-do's disk item for a system left as it is on an IDE disk:\n%s", todo)
 	}
 	for _, lang := range []string{"en", "th"} {

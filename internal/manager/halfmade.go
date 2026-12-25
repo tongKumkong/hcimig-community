@@ -54,7 +54,7 @@ func (m *Manager) removeHalfMade(j *Job, arg string) error {
 	said := ""
 	switch arg {
 	case "gone":
-		said = fmt.Sprintf("the half-made VM (id %s, named %q) is no longer on %s, on a person's word: nothing was deleted by hcimig", id, name, where)
+		said = fmt.Sprintf("the half-made VM (id %s, named %q) is no longer on %s, as a person confirmed: nothing was deleted by hcimig", id, name, where)
 	case "":
 		drv, err := m.driverFor(j)
 		if err != nil {

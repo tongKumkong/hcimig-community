@@ -199,10 +199,13 @@ func TestAdaptationResultsAsSentences(t *testing.T) {
 	w := reportWords["en"]
 	for line, want := range map[string]string{
 		"virtio=no (the disk stays on IDE)":                         "stays on IDE",
-		"network=scheduled (Ethernet0: 192.0.2.10/24 gw 192.0.2.1)": "at the first start (Ethernet0: 192.0.2.10/24 gw 192.0.2.1)",
-		"network=not-restored (this VM has 2 network cards)":        "NOT given back (this VM has 2 network cards)",
+		"network=scheduled (Ethernet0: 192.0.2.10/24 gw 192.0.2.1)": "at its first start (Ethernet0: 192.0.2.10/24 gw 192.0.2.1)",
+		"network=not-restored (this VM has 2 network cards)":        "not set (this VM has 2 network cards)",
 		"network=dhcp (nothing to restore)":                         "DHCP",
-		"network=off (switched off in Settings)":                    "switched off in Settings",
+		"network=off (switched off in Settings)":                    "as chosen (switched off in Settings)",
+		"initramfs=dracut ok":                                       "made anew for the new hardware, with dracut",
+		"initramfs=update-initramfs failed":                         "could not be made anew with update-initramfs",
+		"adapted=as-is":                                             "Left as it is, as chosen",
 		"agent-cleanup removed=3 not-found=1 refused=0 skipped=0":   "3 removed, 1 not found, 0 refused, 0 skipped",
 		"adapted=none":                                "Nothing was adapted",
 		"encrypted=bitlocker,luks":                    "BitLocker, LUKS",
@@ -210,6 +213,29 @@ func TestAdaptationResultsAsSentences(t *testing.T) {
 	} {
 		if got := adaptText(line, w); !strings.Contains(got, want) || strings.Contains(got, "%!") {
 			t.Errorf("%q became %q", line, got)
+		}
+	}
+}
+
+// What a real adaptation writes, whole: every line of it in the report is a
+// sentence; what has its own place, or is no change, is not listed.
+func TestAdaptationLinesOfTheReportAreSentences(t *testing.T) {
+	r := &reportMachine{Adaptation: []string{"os=linux|ubuntu|22.04|Ubuntu 22.04.4 LTS", "initramfs=update-initramfs ok", "virtio=yes (the guest can start from a VirtIO disk)",
+		"virtio_net=yes (in every kernel)", "display=vmware,cirrus (display adapters the kernel that starts has a driver for)", "tools=scheduled", "oldtools=none", "starts=yes",
+		"network=dhcp (nothing to restore)", "addrs=192.0.2.10", "dhcp-addrs=192.0.2.10=id", "addr-probe=clear 192.0.2.10#0=-", "agent-cleanup removed=3 not-found=1 refused=0 skipped=0", "warnings=0"}}
+	for _, l := range []string{"en", "th"} {
+		var got []string
+		for _, a := range adaptLines(r) {
+			got = append(got, adaptText(a, reportWords[l]))
+		}
+		if s := strings.Join(got, "\n"); len(got) != 6 || strings.ContainsAny(s, "=|") || strings.Contains(s, "%!") {
+			t.Errorf("%s:\n%s", l, s)
+		}
+	}
+	for raw, want := range map[string]string{"clear 192.0.2.10#0=- 192.0.2.11=-": "192.0.2.10; 192.0.2.11", "answered 192.0.2.10#0=00:50:56:aa:bb:01@eth0 192.0.2.11=-": "192.0.2.10, MAC 00:50:56:aa:bb:01",
+		"not-known 192.0.2.10=? (192.0.2.10: eth1: the card has no link)": "192.0.2.10: eth1: the card has no link", "not-known 192.0.2.10=? (no card)": "192.0.2.10: no card", "192.0.2.10": "192.0.2.10"} {
+		if got := addrFoundText(raw); got != want {
+			t.Errorf("%q became %q", raw, got)
 		}
 	}
 }

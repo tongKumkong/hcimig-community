@@ -49,6 +49,9 @@ func main() {
 		selfMain(os.Args[2:], os.Stdout)
 		return
 	}
+	if len(os.Args) > 2 && os.Args[1] == "later" {
+		os.Exit(laterMain(os.Args[2:], os.Stdout))
+	}
 	if len(os.Args) != 3 {
 		fmt.Println("usage: hcimig-report REPORT.CONF BODY.JSON")
 		os.Exit(2)

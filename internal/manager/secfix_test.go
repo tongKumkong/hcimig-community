@@ -233,7 +233,7 @@ printf '%s\n' "$FAKE_BODY" > "$out"
 	// nothing is downloaded or run (CentOS 5: 2.6.18; CentOS 3: 2.4.21).
 	for _, k := range []string{"2.6.18-164.el5", "2.4.21-50.EL", "2.6.9-89.EL", "2.6.5-7.244-default", "2.6.31.5"} {
 		dir, out := run("FAKE_BODY=the real hcimig build", "FAKE_KERNEL="+k)
-		if has(dir, "ran") || has(dir, "hcimig") || !strings.Contains(out, "older than the agent can run on") || !strings.Contains(out, "boot ISO") || !strings.Contains(out, k) {
+		if has(dir, "ran") || has(dir, "hcimig") || !strings.Contains(out, "older than the agent can run on") || !strings.Contains(out, "boot image") || !strings.Contains(out, k) {
 			t.Errorf("kernel %s: ran=%v downloaded=%v output: %s", k, has(dir, "ran"), has(dir, "hcimig"), out)
 		}
 	}
@@ -306,7 +306,7 @@ func TestJobSwitchesOfTheAdaptationReachTheCutover(t *testing.T) {
 			t.Errorf("%v was accepted", p)
 		}
 	}
-	if err := checkJobParams(map[string]string{"fix_linux": "0", "fix_windows": "1", "fix_uefi": "0", "fix_linkdelay": "0", "guest_tools": "off"}); err != nil {
+	if err := checkJobParams(map[string]string{"fix_linux": "0", "fix_windows": "1", "fix_uefi": "0", "fix_linkdelay": "0", "fix_cloud_init": "0", "guest_tools": "off"}); err != nil {
 		t.Errorf("the documented switches are refused: %v", err)
 	}
 }

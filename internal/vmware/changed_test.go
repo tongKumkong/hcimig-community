@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"hcimig/internal/transfer"
@@ -337,18 +338,21 @@ func TestAskingWhatWasWrittenDoesNotChangeHowThePassReads(t *testing.T) {
 	}
 	defer s.Close()
 	d = s.Disks[0].(*Disk)
-	var asker transfer.ChangeAsker = d
-	ext, err := asker.AskChangedSince(id)
+	ext, err := d.ChangedSince(id)
 	if err != nil || len(ext) != 1 {
 		t.Fatalf("asked: %v %v", ext, err)
 	}
-	if p := d.planned(); p != nil {
-		t.Fatalf("the bare question set the pass's plan (%v): a full compare would fetch every block alone", p)
+	// Reads one after another are served from chunks read ahead, not each
+	// with a request of its own.
+	readAhead = true
+	defer func() { readAhead = false }()
+	buf := make([]byte, 64<<10)
+	for off := int64(0); off+int64(len(buf)) <= d.size; off += int64(len(buf)) {
+		if _, err := d.ReadAt(buf, off); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := d.ChangedSince(id); err != nil {
-		t.Fatal(err)
-	}
-	if p := d.planned(); len(p) != 1 {
-		t.Fatalf("the pass's own question did not set the plan: %v", p)
+	if n, blocks := atomic.LoadInt64(&d.reads), d.size/int64(len(buf)); n > 3 {
+		t.Fatalf("%d requests for %d blocks: the question changed how the pass reads", n, blocks)
 	}
 }

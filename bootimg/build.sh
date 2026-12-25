@@ -2,6 +2,9 @@
 # Build dist/hcimig-boot.iso (plus vmlinuz, initrd.img and hardware.img for network boot)
 # and dist/hcimig-manager.iso (the same image, starting as the manager).
 # Needs only Docker. The image is linux/amd64.
+# SECURE_BOOT=1 puts Ubuntu's signed boot loaders into the image, so that a
+# UEFI machine starts it with Secure Boot on (secureboot.sh). Off until an image
+# built this way has started on a real server.
 # DIST=<dir> reads the agents from, and writes the image to, another folder
 # (to prepare a release next to a manager that is serving dist/).
 set -e
@@ -27,7 +30,7 @@ for a in amd64 386; do
   docker run --rm -v "$root":/src -w /src -e GOOS=windows -e GOARCH=$a -e CGO_ENABLED=0 golang:1.10-alpine \
     go build -ldflags "-s -w" -o "bootimg/report/windows60-$a" ./cmd/hcimig-report
 done
-docker build --platform linux/amd64 --build-arg VERSION="$version" --target pack -t hcimig-bootimg:build bootimg
+docker build --platform linux/amd64 --build-arg VERSION="$version" --build-arg SECURE_BOOT="${SECURE_BOOT:-0}" --target pack -t hcimig-bootimg:build bootimg
 mkdir -p "$dist"
 id=$(docker create --platform linux/amd64 hcimig-bootimg:build true)
 docker cp "$id":/out/hcimig-boot.iso "$dist/hcimig-boot.iso"

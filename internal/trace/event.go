@@ -35,6 +35,9 @@ type Event struct {
 	DurMS  int64                  `json:"dur_ms,omitempty"`
 	Err    string                 `json:"err,omitempty"`
 	F      map[string]interface{} `json:"f,omitempty"`
+	// InJobLog: whoever records the event has put it into the job's short
+	// log too (the manager; not stored and not sent).
+	InJobLog bool `json:"-"`
 }
 
 // Levels.

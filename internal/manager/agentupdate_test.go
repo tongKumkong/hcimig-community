@@ -10,8 +10,8 @@ import (
 )
 
 // M: an older agent that runs as the service is asked to update itself
-// between copies, never during one; a copy waits for an update under way
-// (not a cutover); the update ends when it reports the new version; a copy
+// between copies, never during one; a copy waits for an update under way (a
+// cutover too: sourcewait_test.go); the update ends when it reports the new version; a copy
 // on an older agent says so on the job.
 func TestAgentUpdatesItselfBetweenCopies(t *testing.T) {
 	m, _ := testManager(t)
@@ -80,7 +80,7 @@ func TestAgentUpdatesItselfBetweenCopies(t *testing.T) {
 	}
 	// A copy waits for it.
 	m.mu.Lock()
-	why := m.agentUpdateGate(m.Nodes[n.ID])
+	why, _ := m.agentUpdateGate(m.Nodes[n.ID])
 	m.mu.Unlock()
 	if !strings.Contains(why, "is updating itself to 2026.12.03.0900") {
 		t.Fatalf("gate: %q", why)
@@ -104,7 +104,8 @@ func TestAgentUpdatesItselfBetweenCopies(t *testing.T) {
 	// It reports in on the new version: done.
 	n = reg("2026.12.03.0900", true)
 	m.mu.Lock()
-	u, why := m.Nodes[n.ID].Updating, m.agentUpdateGate(m.Nodes[n.ID])
+	u := m.Nodes[n.ID].Updating
+	why, _ = m.agentUpdateGate(m.Nodes[n.ID])
 	m.mu.Unlock()
 	if u != nil || why != "" {
 		t.Fatalf("after the update: %+v %q", u, why)
@@ -114,5 +115,39 @@ func TestAgentUpdatesItselfBetweenCopies(t *testing.T) {
 	n = reg("2026.12.03.0133", true)
 	if c := cmds(n); len(c) != 0 {
 		t.Fatalf("a development manager asked: %v", c)
+	}
+}
+
+// The lab, 2026-12-25: a source was told to remove hcimig while it was off the
+// network. It came back a day later with its agent, and from then on that old
+// order counted as a copy that runs: its program stayed on the old release.
+func TestAgentThatWasNotRemovedIsUpdated(t *testing.T) {
+	m, _ := testManager(t)
+	m.cfg.Version = "2026.12.03.0900"
+	n, err := m.registerWith(&RegisterReq{Kind: "agent", Name: "web01", Version: "2026.12.03.0133", Service: true,
+		Machine: &inventory.Machine{Hostname: "web01", NICs: []inventory.NIC{{Name: "eth0", MAC: "00:50:56:00:00:31"}}}}, "192.0.2.31", m.AgentKey, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := func(at time.Time) int {
+		// (It was told again since it came back, and did not answer: removalAgain.)
+		m.locked(func() { n.Removal, n.removalTold = &Removal{State: "unreachable", At: at}, removalTries })
+		q, err := m.poll(n.ID, n.Secret, nil, time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := 0
+		for _, o := range q {
+			if o.Cmd == "update" {
+				c++
+			}
+		}
+		return c
+	}
+	if c := asked(time.Now()); c != 0 {
+		t.Fatal("asked to update itself while it may be removing itself")
+	}
+	if c := asked(time.Now().Add(-removalWait - time.Second)); c != 1 {
+		t.Fatalf("an agent that was not removed was asked %d times to update itself, want 1", c)
 	}
 }

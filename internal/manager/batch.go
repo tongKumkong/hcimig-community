@@ -34,6 +34,10 @@ type BatchSetup struct {
 	LimitMbps   int               `json:"limit_mbps,omitempty"`
 	NoCompress  bool              `json:"no_compress,omitempty"`
 	AutoStart   bool              `json:"auto_start,omitempty"`
+	// DiskMayMove: the word of who asks to start the VMs of an HCI from the
+	// boot image also where HCI may move their disks from VirtIO to IDE
+	// (diskMayMove). Without it such a VM is refused.
+	DiskMayMove bool `json:"disk_may_move,omitempty"`
 	// Target: where every VM of the batch goes (mapping.go); without it and
 	// without a destination the mapping rules decide per VM.
 	Target *Target `json:"target,omitempty"`
@@ -197,7 +201,7 @@ func (b *Batch) progress() {
 	done := b.Added + b.Skipped + b.Refused
 	b.Progress = fmt.Sprintf("%d of %d added", b.Added, b.Total)
 	if b.Skipped+b.Refused > 0 {
-		b.Progress += fmt.Sprintf(" (%d already there, %d refused)", b.Skipped, b.Refused)
+		b.Progress += fmt.Sprintf(" (%d already there, %d not added)", b.Skipped, b.Refused)
 	}
 	if done == b.Total && b.State == "running" {
 		b.State = "done"
@@ -339,7 +343,7 @@ func (m *Manager) startBatch(req BatchReq) (*Batch, bool, error) {
 			addRow(&l.Rows[i])
 		} else if !seen[ref] {
 			seen[ref] = true
-			b.Items = append(b.Items, BatchItem{Ref: ref, State: "refused", Reason: fmt.Sprintf("not in the list of %s (refresh it if the VM is new)", c.Name)})
+			b.Items = append(b.Items, BatchItem{Ref: ref, State: "refused", Reason: fmt.Sprintf("not in the list of %s: list its VMs again if the VM is new", c.Name)})
 		}
 	}
 	if len(sels) > 0 {
@@ -362,6 +366,11 @@ func (m *Manager) startBatch(req BatchReq) (*Batch, bool, error) {
 	}
 	// Already added, or not possible: said now.
 	m.mu.Lock()
+	asked := make(map[string]bool, len(b.Items))
+	for i := range b.Items {
+		asked[strings.ToLower(b.Items[i].Ref)] = true
+	}
+	later := m.followTo(c, asked)
 	added := m.addedOf(c.Name)
 	for i := range b.Items {
 		it := &b.Items[i]
@@ -387,6 +396,10 @@ func (m *Manager) startBatch(req BatchReq) (*Batch, bool, error) {
 			} else {
 				it.Node = id // a source without its job yet: the job is made
 			}
+			continue
+		}
+		if l := later[strings.ToLower(it.Ref)]; l.job != "" {
+			it.State, it.Job, it.Reason = "skipped", l.job, "already added; "+l.text
 			continue
 		}
 		if v := &l.Rows[l.byRef[it.Ref]]; v.Blocked != "" {
@@ -460,6 +473,12 @@ func (m *Manager) runBatch(b *Batch, c *Connection) {
 	par := batchStart
 	inFlight := map[int]bool{}
 	next := 0
+	word := ""
+	if b.setup.DiskMayMove {
+		if word = b.Account; word == "" {
+			word = "admin"
+		}
+	}
 	tick := time.NewTicker(500 * time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -490,7 +509,7 @@ func (m *Manager) runBatch(b *Batch, c *Connection) {
 				if m.attachFn != nil {
 					err = m.attachFn(c, it.Ref, it.Name)
 				} else {
-					err = m.attachVM(c, it.Ref, it.Name)
+					err = m.attachOnWord(c, it.Ref, it.Name, word)
 				}
 			}
 			m.bt.mu.Lock()
@@ -516,7 +535,10 @@ func (m *Manager) runBatch(b *Batch, c *Connection) {
 			var err error
 			waited := time.Since(it.since)
 			if n == nil && waited > batchEnrollWait {
-				err = fmt.Errorf("its reader did not report in within %s", batchEnrollWait)
+				err = fmt.Errorf("reading this VM did not begin within %s: check that the connection's collector or host is on, then add it again", roundMin(batchEnrollWait))
+				if why := m.readerSays(c, it.Ref); why != "" {
+					err = fmt.Errorf("reading this VM did not begin within %s: %s", roundMin(batchEnrollWait), why)
+				}
 			}
 			m.mu.Unlock()
 			if n != nil {
@@ -570,7 +592,7 @@ func (m *Manager) runBatch(b *Batch, c *Connection) {
 				b.Finished = &now
 				for i := range b.Items {
 					if s := b.Items[i].State; s == "waiting" || s == "attaching" || s == "enrolling" {
-						b.Items[i].State, b.Items[i].Reason = "refused", "the batch was cancelled"
+						b.Items[i].State, b.Items[i].Reason = "refused", "adding was stopped before this VM was added"
 						b.Refused++
 					}
 				}

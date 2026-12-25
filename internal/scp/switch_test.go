@@ -1,6 +1,7 @@
 package scp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -189,12 +190,13 @@ func TestSwitchToDiskWhenSCPLosesItsTask(t *testing.T) {
 	f.mu.Lock()
 	f.loseEdits = 1
 	f.mu.Unlock()
-	desc, err := c.SwitchToDisk(ctx(t), acmpID, SwitchOptions{})
+	said := ""
+	_, err := c.SwitchToDisk(Telling(ctx(t), func(m string) { said += m }), acmpID, SwitchOptions{})
 	if err != nil {
 		t.Fatalf("an edit that was made: %v", err)
 	}
-	if !strings.Contains(desc, "could not show the record of its own task") || !strings.Contains(desc, `boot order "dc"`) || !strings.Contains(desc, "no CD drive holds an image") {
-		t.Fatalf("text %q", desc)
+	if !strings.Contains(said, "could not show the record of its own task") || !strings.Contains(said, `boot order "dc"`) || !strings.Contains(said, "no CD drive holds an image") {
+		t.Fatalf("text %q", said)
 	}
 	if n := len(f.callsMatching("PUT /janus/20210725/servers/" + acmpID)); n != 1 {
 		t.Fatalf("%d edits sent, want 1: an edit the record shows is not sent again", n)
@@ -206,7 +208,7 @@ func TestSwitchToDiskWhenSCPLosesItsTask(t *testing.T) {
 	f.mu.Lock()
 	f.dropEdits = 1
 	f.mu.Unlock()
-	desc, err = c.SwitchToDisk(ctx(t), acmpID, SwitchOptions{})
+	desc, err := c.SwitchToDisk(ctx(t), acmpID, SwitchOptions{})
 	if err != nil || !strings.Contains(desc, `Boot order: "dc"`) {
 		t.Fatalf("second try: %q, %v", desc, err)
 	}
@@ -242,6 +244,9 @@ func TestSwitchedIn(t *testing.T) {
 		ok   bool
 		want string
 	}{
+		{`{"cdroms":[{"id":"ide2"}],"advance_param":{"boot_order":"dc","use_vblk":1},"disks":[{"id":"ide0","use_virtio":"1"}]}`, true, "no CD drive holds an image"},
+		{`{"cdroms":[{"id":"ide2"}],"advance_param":{"boot_order":"dc","use_vblk":0},"disks":[{"id":"ide0","use_virtio":1}]}`, false, "the disks still on their old bus"},
+		{`{"cdroms":[{"id":"ide2"}],"advance_param":{"boot_order":"dc"},"disks":[{"id":"ide0","use_virtio":1},{"id":"ide1","use_virtio":0}]}`, false, "the disks still on their old bus"},
 		{`{"cdroms":[{"id":"ide2"}],"advance_param":{"boot_order":"dc"}}`, true, `boot order "dc", no CD drive holds an image`},
 		{`{"cdroms":[{"id":"ide2","image_id":"","location":""}]}`, true, "no CD drive holds an image"},
 		{`{"cdroms":[{"id":"ide2","location":"store:iso/hcimig-site.iso"},{"id":"ide3"}],"advance_param":{"boot_order":"dc"}}`, false, "an image still in ide2"},
@@ -249,9 +254,110 @@ func TestSwitchedIn(t *testing.T) {
 	} {
 		var raw map[string]json.RawMessage
 		json.Unmarshal([]byte(c.rec), &raw)
-		ok, what := switchedIn(raw)
+		ok, what := switchedIn(raw, SwitchOptions{})
 		if ok != c.ok || !strings.Contains(what, c.want) {
 			t.Errorf("%s: %v %q", c.rec, ok, what)
+		}
+	}
+}
+
+// A task that stays as it is: what SCP shows of the thing itself ends the wait,
+// two looks in a row; a task that failed counts at once; and the words say how
+// long it was really waited for.
+func TestFollowLooksAtTheThingItself(t *testing.T) {
+	f := newFakeSCP(t)
+	c := f.client(t)
+	f.mu.Lock()
+	f.tasks["stays"], f.tasks["fails"] = &fakeTask{status: "waiting"}, &fakeTask{status: "failure", desc: "no room on any node"}
+	f.mu.Unlock()
+	ts := taskStill
+	taskStill = 20 * time.Millisecond
+	defer func() { taskStill = ts }()
+	for _, k := range []struct {
+		looks string // y: shown, n: not, e: not read; the last one repeats
+		want  int
+	}{{"yy", 2}, {"nyny", 5}, {"yey", 4}, {"nnyy", 4}} {
+		n := 0
+		_, err := c.follow(ctx(t), "stays", &proof{look: func(context.Context) (bool, string, error) {
+			i := n
+			if n++; i >= len(k.looks) {
+				i = len(k.looks) - 1
+			}
+			if k.looks[i] == 'e' {
+				return false, "", errors.New("not read")
+			}
+			return k.looks[i] == 'y', "a look", nil
+		}})
+		if err != nil || n != k.want {
+			t.Errorf("%s: %v after %d looks, want %d", k.looks, err, n, k.want)
+		}
+	}
+	looked := false
+	yes := &proof{look: func(context.Context) (bool, string, error) { looked = true; return true, "", nil }}
+	var failed *TaskError
+	if _, err := c.follow(ctx(t), "fails", yes); !errors.As(err, &failed) || looked {
+		t.Errorf("a failed task: %v, looked %v", err, looked)
+	}
+
+	var said []string
+	no := &proof{look: func(context.Context) (bool, string, error) { return false, "SCP shows the VM as running", nil }}
+	short, cancel := context.WithTimeout(Telling(ctx(t), func(m string) { said = append(said, m) }), 200*time.Millisecond)
+	defer cancel()
+	_, err := c.follow(short, "stays", no)
+	if err == nil || !strings.Contains(err.Error(), `still says "waiting" after 0s (SCP shows the VM as running)`) {
+		t.Errorf("the words of the limit: %v", err)
+	}
+	if len(said) < 2 || len(said) > 4 || !strings.Contains(said[0], `has said "waiting" for`) || !strings.Contains(said[0], "SCP shows the VM as running") {
+		t.Errorf("said while waiting: %q", said)
+	}
+	var still *TaskStillError
+	if _, err := c.follow(Optional(ctx(t), 30*time.Millisecond), "stays", no); !errors.As(err, &still) || Unanswered(err) {
+		t.Errorf("an order that can be done without: %v", err)
+	}
+}
+
+// The task of a VM with large disks has more time than others.
+func TestATaskOfLargeDisksHasMoreTime(t *testing.T) {
+	f := newFakeSCP(t)
+	c := f.client(t)
+	c.taskTimeout = 30 * time.Millisecond
+	set := func(status string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.tasks["disks"] = &fakeTask{status: status}
+	}
+	set("doing")
+	if _, err := c.Wait(ctx(t), "disks"); err == nil || !strings.Contains(err.Error(), "still says") {
+		t.Fatalf("without more time: %v", err)
+	}
+	time.AfterFunc(5*c.taskTimeout, func() { set("finish") })
+	if _, err := c.Wait(Longer(ctx(t), time.Minute), "disks"); err != nil {
+		t.Errorf("with more time: %v", err)
+	}
+}
+
+// An order that can be done without, at an SCP so slow that one look takes longer
+// than its task is waited for: a look that shows the order carried out is followed
+// by the second one. Only a look that does not show it ends the wait.
+func TestFollowDoesNotEndOnALookThatShowsIt(t *testing.T) {
+	f := newFakeSCP(t)
+	c := f.client(t)
+	f.mu.Lock()
+	f.tasks["stays"] = &fakeTask{status: "waiting"}
+	f.mu.Unlock()
+	const wait = 500 * time.Millisecond
+	for looks, done := range map[string]bool{"nyy": true, "nyn": false, "nn": false} {
+		n := 0
+		_, err := c.follow(Optional(ctx(t), wait), "stays", &proof{look: func(context.Context) (bool, string, error) {
+			n++
+			if n == 2 {
+				time.Sleep(wait + wait/10)
+			}
+			return n <= len(looks) && looks[n-1] == 'y', "a look", nil
+		}})
+		var still *TaskStillError
+		if n != len(looks) || done && err != nil || !done && !errors.As(err, &still) {
+			t.Errorf("%s: %v after %d looks", looks, err, n)
 		}
 	}
 }

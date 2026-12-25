@@ -174,6 +174,30 @@ func TestSCPHandOver(t *testing.T) {
 	}
 }
 
+// An SCP that leaves its tasks on "waiting" while it carries them out: the
+// hand-over ends, and the machine's record says why it did not wait.
+func TestSCPHandOverWithTasksThatStay(t *testing.T) {
+	m, f := scpSetup(t, t.TempDir())
+	m.mu.Lock()
+	scpNode(m, "s1", "00:50:56:00:00:01")
+	m.mu.Unlock()
+	j, err := m.CreateJob(&Job{SourceNode: "s1", Target: &Target{Pool: scptest.PoolA, Tenant: "tenant-one",
+		Cards: []CardTarget{{Network: "one-vpc / one-subnet (192.168.77.0/24)", IP: "192.168.77.50"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.TasksStay = true
+	start := time.Now()
+	cutOver(t, m, f, j, 0)
+	s, log := f.Server("vm-"+j.ID), jobLog(m, j)
+	if j.State != "done" || s.Project != scptest.Tenant1 || s.CardNetwork != "vpc:sub-1" || s.IP != "192.168.77.50" || !started("vm-"+j.ID) || time.Since(start) > 20*time.Second {
+		t.Fatalf("%s: %q %q %+v %+v\n%s", time.Since(start), j.State, j.Detail, j.SCP, s, log)
+	}
+	if strings.Count(log, "SCP carried out the order (SCP shows the VM as ") != 2 {
+		t.Fatalf("the hand-over and the network, said:\n%s", log)
+	}
+}
+
 // The quota is checked for the machines of a tenant and pool together: the
 // fifth 2-core machine does not fit tenant-one's 8 cores.
 func TestSCPQuotaForTheBatch(t *testing.T) {
@@ -309,6 +333,7 @@ func TestSCPRestartBetweenAllocateAndPlace(t *testing.T) {
 	j.State, j.StartDest = "cutover", true
 	j.VM = &dest.VM{ID: "1", Name: vmName, MACs: []string{"fe:fc:fe:aa:00:01"}}
 	j.SCP.State, j.SCP.Allocated, j.SCP.ServerID = "running", true, id
+	j.Passes = []Pass{{OK: true, Final: true, Finalized: true, Start: time.Now().Add(-10 * time.Minute), Seconds: 60}}
 	m.save()
 	m.mu.Unlock()
 	m.Flush()
@@ -427,7 +452,7 @@ func TestSCPFollowUps(t *testing.T) {
 	}
 	f.FailAllocations(1, "Resource pool Pool-A: insufficient quota for CPU")
 	cutOver(t, m, f, j, 0)
-	if !strings.Contains(j.Detail, "ready but not started, and the source was not touched") || started("vm-"+j.ID) {
+	if !strings.Contains(j.Detail, "ready but not started, and nothing was done to the source") || started("vm-"+j.ID) {
 		t.Fatalf("detail: %q", j.Detail)
 	}
 	if err := m.Action(j.ID, "start-anyway", ""); err != nil {
@@ -461,5 +486,116 @@ func TestSCPFollowUps(t *testing.T) {
 	_, b = apiDo(t, m, "GET", srv.URL+"/api/state", "")
 	if strings.Contains(string(b), scptest.AccessKey) || !strings.Contains(string(b), `"user":"0123…"`) {
 		t.Fatal("the access key is shown in /api/state")
+	}
+}
+
+// The pools of an SCP are asked for while a check of the connection throws away what was
+// read: they are read again, instead of "SCP could not be read".
+func TestSCPViewThrownAwayWhileItIsReadIsReadAgain(t *testing.T) {
+	m, _ := testManagerSCP(t)
+	for _, c := range []struct {
+		key  string
+		read func() (bool, error)
+	}{
+		{"inv|scp", func() (bool, error) {
+			v, err := m.scpReadInventory("scp", 0)
+			return v != nil && len(v.Pools) == 3, err
+		}},
+		{"place|scp|" + placeKey(scptest.Tenant1, scptest.PoolA), func() (bool, error) {
+			v, err := m.scpReadPlace("scp", scptest.Tenant1, scptest.PoolA, 0)
+			return v != nil && len(v.Networks) > 0, err
+		}},
+	} {
+		began, over := make(chan bool), make(chan bool)
+		go m.scpc.once(c.key, func() { close(began); <-over; m.scpc.forget("scp") })
+		<-began
+		type answer struct {
+			ok  bool
+			err error
+		}
+		got := make(chan answer, 1)
+		go func() { ok, err := c.read(); got <- answer{ok, err} }()
+		time.Sleep(20 * time.Millisecond)
+		close(over)
+		if a := <-got; !a.ok || a.err != nil {
+			t.Errorf("%s: %v, %v", c.key, a.ok, a.err)
+		}
+	}
+}
+
+// A new VM that was started without its hand-over runs. A later try that fails, or that a
+// restart of the manager cuts, does not call it "ready but not started" (it could be given
+// up in use), and while SCP works the last failure's words are gone.
+func TestALaterHandOverLeavesTheNewVMRunning(t *testing.T) {
+	m, srv := testManagerSCP(t)
+	f := scpTestFake
+	m.mu.Lock()
+	scpNode(m, "s1", "00:50:56:00:00:01")
+	m.mu.Unlock()
+	code, b := apiPost(t, m, srv.URL+"/api/jobs", `{"source_node":"s1","target":{"pool":"`+scptest.PoolA+`","tenant":"tenant-one","cards":[{"network":"vpc:sub-1"}]}}`)
+	var out struct{ ID string }
+	json.Unmarshal(b, &out)
+	m.mu.Lock()
+	j := m.Jobs[out.ID]
+	m.mu.Unlock()
+	if code != 200 || j == nil {
+		t.Fatalf("create: %d %s", code, b)
+	}
+	var state, detail, second string
+	during := func(method, path string) string {
+		if strings.Contains(path, "/servers") && detail == "" {
+			m.mu.Lock()
+			state, detail = j.State, j.Detail
+			m.mu.Unlock()
+			if err := m.Action(j.ID, "handover", ""); err != nil {
+				second = err.Error()
+			}
+		}
+		return ""
+	}
+	try := func(refuse bool) error {
+		if refuse {
+			f.FailAllocations(1, "Resource pool Pool-A: insufficient quota for CPU")
+		}
+		state, detail, second = "", "", ""
+		f.Lose = during
+		defer func() { f.Lose = nil }()
+		return m.Action(j.ID, "handover", "")
+	}
+
+	f.FailAllocations(1, "Resource pool Pool-A: insufficient quota for CPU")
+	cutOver(t, m, f, j, 0)
+	if err := try(true); err == nil || state != "cutover" || detail != "the last steps of the cutover: the new VM is handed over to tenant tenant-one" || second == "" {
+		t.Fatalf("while it is tried again: %v, %s %q, a second order: %q", err, state, detail, second)
+	}
+	if j.State != "done" || !j.SCP.Pending || !strings.Contains(j.Detail, "ready but not started") {
+		t.Fatalf("refused again: %s %q", j.State, j.Detail)
+	}
+	if err := m.Action(j.ID, "start-anyway", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	runs := func(what, why string) {
+		t.Helper()
+		if j.State != "done" || j.SCP.State != "failed" || j.SCP.Pending || !strings.HasPrefix(j.Detail, "cut over and started under the admin project; not yet placed in SCP: ") || !strings.Contains(j.Detail, why) {
+			t.Fatalf("%s: %s %+v %q", what, j.State, j.SCP, j.Detail)
+		}
+		if err := m.Action(j.ID, "start-anyway", ""); err == nil {
+			t.Fatalf("%s: started twice", what)
+		}
+	}
+	if err := try(true); err == nil || state != "done" || !strings.HasPrefix(detail, "cut over and started; the new VM is handed over to tenant tenant-one") || second == "" {
+		t.Fatalf("while a later one is tried: %v, %s %q, a second order: %q", err, state, detail, second)
+	}
+	runs("a later one refused", "insufficient quota for CPU")
+	m.mu.Lock()
+	j.SCP.State = "running"
+	if !scpRestarted(j) {
+		t.Error("a restart of the manager was not noticed")
+	}
+	m.mu.Unlock()
+	runs("a later one cut by a restart", "the manager restarted during the hand-over")
+	if err := try(false); err != nil || j.SCP.State != "done" || j.Detail != "cut over and started; handed over to tenant tenant-one" {
+		t.Fatalf("a later one that SCP takes: %v %+v %q", err, j.SCP, j.Detail)
 	}
 }

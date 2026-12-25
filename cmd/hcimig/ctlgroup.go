@@ -20,7 +20,7 @@ func (c *ctl) appGroup(pos []string, tier int, note string, yes bool) {
 	}
 	need := func(i int, what string) string {
 		if len(pos) <= i {
-			fatal("app-group %s: missing %s (see hcimig ctl -h)", verb, what)
+			fatal("app-group %s: missing %s (hcimig ctl help app-group)", verb, what)
 		}
 		return pos[i]
 	}
@@ -52,7 +52,7 @@ func (c *ctl) appGroup(pos []string, tier int, note string, yes bool) {
 		l, _ := out["refused"].([]interface{})
 		for _, x := range l {
 			if r, ok := x.(map[string]interface{}); ok {
-				fmt.Fprintf(os.Stderr, "  refused: %s: %s\n", orDash(str(r, "name"), str(r, "id")), str(r, "reason"))
+				fmt.Fprintf(os.Stderr, "  refused: %s: %s\n", orDash(str(r, "name"), str(r, "id")), localTimes(str(r, "reason")))
 			}
 		}
 		return len(l)
@@ -73,7 +73,7 @@ func (c *ctl) appGroup(pos []string, tier int, note string, yes bool) {
 			for _, x := range l {
 				g, _ := x.(map[string]interface{})
 				cn, _ := g["counts"].(map[string]interface{})
-				fmt.Printf("%-28s %-13s %8d %5d  %s\n", str(g, "name"), str(g, "state"), num(cn, "machines"), num(cn, "tiers"), groupCutLine(g))
+				fmt.Printf("%-28s %-13s %8d %5d  %s\n", str(g, "name"), str(g, "state"), num(cn, "machines"), num(cn, "tiers"), localTimes(groupCutLine(g)))
 			}
 		})
 	case "show":
@@ -142,7 +142,7 @@ func (c *ctl) appGroup(pos []string, tier int, note string, yes bool) {
 				l, _ := g2["not_ready"].([]interface{})
 				for _, x := range l {
 					if r, ok := x.(map[string]interface{}); ok {
-						fmt.Fprintf(os.Stderr, "  not ready: %s: %s\n", orDash(str(r, "name"), str(r, "id")), str(r, "reason"))
+						fmt.Fprintf(os.Stderr, "  not ready: %s: %s\n", orDash(str(r, "name"), str(r, "id")), localTimes(str(r, "reason")))
 					}
 				}
 			}
@@ -175,7 +175,7 @@ func (c *ctl) appGroup(pos []string, tier int, note string, yes bool) {
 				fmt.Println("the planned cutover of application group", name, "was cancelled")
 				return
 			}
-			fmt.Println("the cutover of application group", name, "is planned for", body["at"], "- it starts by itself if every machine of the group is ready; not started if they are not within an hour of it")
+			fmt.Printf("the cutover of application group %s is planned for %s: it starts by itself when every machine of the group is ready then, or gets ready within an hour of it\n", name, localWhen(body["at"]))
 		})
 		if n := refused(out); n > 0 && !c.json {
 			fmt.Fprintf(os.Stderr, "  (%d machine(s) would refuse the cutover if its time were now)\n", n)
@@ -183,7 +183,7 @@ func (c *ctl) appGroup(pos []string, tier int, note string, yes bool) {
 	case "retry", "start-good", "give-up":
 		name := need(1, "<group>")
 		if verb != "retry" && !yes {
-			what := "starts the new VMs of the machines that are good WITHOUT the others"
+			what := "starts the new VMs of the machines that are good without the others"
 			if verb == "give-up" {
 				what = "takes the cutover back: sources that were shut down or disconnected come back in start order, new VMs go back to the boot image"
 			}
@@ -215,14 +215,14 @@ func groupCutLine(g map[string]interface{}) string {
 	cut, _ := g["cutover"].(map[string]interface{})
 	if cut == nil {
 		if p := str(g, "cutover_plan"); p != "" {
-			s := "planned for " + p
+			s := "planned for " + localWhen(p)
 			if w := str(g, "plan_wait"); w != "" {
 				s += " (waits: " + w + ")"
 			}
 			return s
 		}
 		if gg, ok := g["group"].(map[string]interface{}); ok && str(gg, "cutover_plan") != "" {
-			return "planned for " + str(gg, "cutover_plan")
+			return "planned for " + localWhen(gg["cutover_plan"])
 		}
 		return "-"
 	}
@@ -307,7 +307,7 @@ func printGroup(out map[string]interface{}) {
 	nr, _ := out["not_ready"].([]interface{})
 	for _, x := range nr {
 		if r, ok := x.(map[string]interface{}); ok {
-			fmt.Printf("  not ready for a cutover: %s: %s\n", orDash(str(r, "name"), str(r, "id")), str(r, "reason"))
+			fmt.Printf("  not ready for a cutover: %s: %s\n", orDash(str(r, "name"), str(r, "id")), localTimes(str(r, "reason")))
 		}
 	}
 }
@@ -315,7 +315,7 @@ func printGroup(out map[string]interface{}) {
 // pauseHoldWords: whether a machine's writes stay paused until its source
 // is off the network, who decided, and how to change it.
 func pauseHoldWords(name, id string, ph map[string]interface{}) string {
-	how := fmt.Sprintf(" (change: hcimig ctl act settings --ids %s --arg '{\"pause_hold\":%v}')", id, ph["on"] != true)
+	how := fmt.Sprintf(" (change: hcimig ctl act settings --ids %s --arg '{\"pause_hold\":%v}' --yes)", id, ph["on"] != true)
 	switch {
 	case str(ph, "chosen") != "":
 		who := str(ph, "by")
@@ -325,7 +325,7 @@ func pauseHoldWords(name, id string, ph map[string]interface{}) string {
 		if ph["on"] == true {
 			return name + ": writes stay paused until the source is off the network, chosen by " + who + how
 		}
-		return name + ": writes are NOT kept paused until the source is off the network, turned off by " + who + how
+		return name + ": writes are not kept paused until the source is off the network, turned off by " + who + how
 	case ph["on"] == true:
 		return name + ": writes stay paused until the source is off the network, preselected because " + str(ph, "preset") + how
 	}

@@ -4,7 +4,11 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
+
+	"hcimig/internal/inventory"
 )
 
 // GPT partition type GUIDs as they are stored on disk (mixed endian).
@@ -91,5 +95,73 @@ func TestImageFirmwareFromDisk(t *testing.T) {
 		if m.Platform != "image" || len(m.NICs) != 0 {
 			t.Errorf("%s: an image must not report this computer's platform or cards: %q %v", c.name, m.Platform, m.NICs)
 		}
+	}
+}
+
+// Two images sent from one computer are two sources, whatever the files are called; the
+// same file sent again is the same one (the lab, 2026-12-25: the second image took the
+// place of the first and was written over its new VM).
+func TestEachImageIsItsOwnSource(t *testing.T) {
+	id := func(files ...string) string {
+		t.Helper()
+		m, err := Inventory(Options{Images: files})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(m.MachineID, inventory.ImageID) {
+			t.Fatalf("%v: identity %q", files, m.MachineID)
+		}
+		return m.MachineID
+	}
+	disk := func(dir string, signature byte, size int64) string {
+		p := filepath.Join(dir, "disk0.raw")
+		b := make([]byte, 512)
+		b[440], b[510], b[511] = signature, 0x55, 0xaa
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(p, size); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	a, b := t.TempDir(), t.TempDir()
+	web, db := disk(a, 1, 8<<20), disk(b, 1, 8<<20)
+	written := time.Date(2026, 12, 25, 5, 0, 0, 0, time.UTC)
+	at := func(when time.Time) {
+		t.Helper()
+		if err := os.Chtimes(web, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at(written)
+	first := id(web)
+	for what, other := range map[string]string{
+		"the same name in another folder": id(db),
+		"with a second disk":              id(web, db),
+		"another disk under the same path": func() string {
+			disk(a, 2, 8<<20)
+			at(written)
+			return id(web)
+		}(),
+		"another size under the same path": func() string {
+			disk(a, 1, 9<<20)
+			at(written)
+			return id(web)
+		}(),
+		"a clone of the same template written over it": func() string {
+			disk(a, 1, 8<<20)
+			at(written.Add(time.Hour))
+			return id(web)
+		}(),
+	} {
+		if other == first {
+			t.Errorf("%s: the same source", what)
+		}
+	}
+	disk(a, 1, 8<<20)
+	at(written)
+	if again := id(web); again != first {
+		t.Errorf("the same file sent again is another source: %q, %q", first, again)
 	}
 }

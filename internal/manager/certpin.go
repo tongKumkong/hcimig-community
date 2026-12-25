@@ -327,7 +327,7 @@ func certView(c *Connection, cv map[string]interface{}) {
 	if c.needsPin() {
 		cv["certificate_unpinned"] = true
 	}
-	if c.Refused != nil {
+	if c.Refused != nil && !c.Refused.soon {
 		cv["sign_in_refused"] = c.Refused // signin.go
 	}
 }

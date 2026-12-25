@@ -50,6 +50,64 @@ type rctFake struct {
 	vms    map[string]string
 	byHand map[string]int
 	lists  int
+	// matches: how often it was asked which id belongs to which disk.
+	matches int
+	// undone: reference points of a branch the VM was set back from: the
+	// disks do not know their ids.
+	undone map[string]bool
+}
+
+// setBack: a person applies the checkpoint that was taken after write seq:
+// what the guest wrote since is undone, and the disks go on from there.
+func (r *rctFake) setBack(seq int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var kept []rctWrite
+	for _, w := range r.writes {
+		if w.seq <= seq {
+			kept = append(kept, w)
+		}
+	}
+	r.writes, r.undone = kept, map[string]bool{}
+	for id, at := range r.rps {
+		if at > seq {
+			r.undone[id] = true
+		}
+	}
+}
+
+// knows: a disk whose bottom file is base accepts the change tracking id x
+// ("rctX:Microsoft:rp-1:<base>"). r.mu held.
+func (r *rctFake) knows(x, base string) bool {
+	for id := range r.undone {
+		if strings.HasPrefix(x, "rctX:"+id+":") {
+			return false
+		}
+	}
+	return strings.HasSuffix(x, ":"+base)
+}
+
+// bottom is the file at the bottom of the chain of p.
+func (r *rctFake) bottom(p string) string {
+	for i := 0; i < 64; i++ {
+		up, ok := r.fakeHV.parentOf[p]
+		if !ok {
+			break
+		}
+		p = up
+	}
+	return p
+}
+
+// chain is p and the files below it.
+func (r *rctFake) chain(p string) []string {
+	r.fakeHV.mu.Lock()
+	defer r.fakeHV.mu.Unlock()
+	l := []string{p}
+	for up, ok := r.fakeHV.parentOf[p]; ok && len(l) < 64; up, ok = r.fakeHV.parentOf[up] {
+		l = append(l, up)
+	}
+	return l
 }
 
 type rctWrite struct {
@@ -98,6 +156,7 @@ var (
 	reInLimit = regexp.MustCompile(`\$in\.LimitId = '([^']*)'`)
 	reSize    = regexp.MustCompile(`\$size = \[uint64\](\d+)`)
 	reRPID    = regexp.MustCompile(`InstanceID -eq '([^']*)'`)
+	reAt      = regexp.MustCompile(`\$at\['([^']*)'\] = '([^']*)'`)
 )
 
 func (r *rctFake) opList() string {
@@ -169,7 +228,7 @@ func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
 			if par, ok := r.fakeHV.parentOf[p]; ok {
 				p = par
 			}
-			ids = append(ids, "rctX:"+rp+":"+p)
+			ids = append(ids, "rctX:"+rp+":"+r.bottom(p))
 		}
 		// The reference point's own list of drives, in the order of the ids.
 		var dids []interface{}
@@ -178,17 +237,34 @@ func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
 		}
 		return json.Marshal(map[string]interface{}{"ref_point": rp, "ids": ids, "drive_ids": dids})
 	case "rct-match":
+		r.fakeHV.mu.Lock()
+		at := map[string]string{} // the file a drive writes to -> the bottom of its chain
+		for _, d := range r.fakeHV.drives {
+			at[strings.ToLower(d["path"].(string))] = r.bottom(d["path"].(string))
+		}
+		r.fakeHV.mu.Unlock()
 		r.mu.Lock()
 		defer r.mu.Unlock()
+		r.matches++
+		held := map[string]bool{} // files asked about that are under a checkpoint: by the drive's present file
+		for _, m := range reAt.FindAllStringSubmatch(script, -1) {
+			if at[m[2]] == "" {
+				r.fakeHV.t.Errorf("rct-match names %s as a drive's present file, and no drive writes to it", m[2])
+			}
+			held[m[1]] = true
+		}
 		idList := strings.Split(reIDs.FindStringSubmatch(script)[1], ",")
 		var disks []interface{}
 		for _, q := range strings.Split(rePaths.FindStringSubmatch(script)[1], ",") {
 			p := strings.Trim(q, "'")
 			rct := ""
 			for _, x := range idList {
-				if x = strings.Trim(x, "'"); strings.HasSuffix(x, ":"+p) && !r.badIDs {
+				if x = strings.Trim(x, "'"); r.knows(x, r.bottom(p)) && !r.badIDs {
 					rct = x
 				}
+			}
+			if at[strings.ToLower(p)] == "" && !held[strings.ToLower(p)] {
+				r.fakeHV.t.Errorf("rct-match asks about %s, which is no drive's file, without saying which drive it belongs to", p)
 			}
 			disks = append(disks, map[string]interface{}{"path": p, "rct": rct, "matched": 1})
 		}
@@ -213,7 +289,7 @@ func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
 		if !ok && len(p) == 3 {
 			since, ok = r.byHand[p[1]+":"+strings.SplitN(p[2], ":", 2)[0]]
 		}
-		if len(p) != 3 || !ok || !strings.HasSuffix(limit, ":"+path) {
+		if len(p) != 3 || !ok || !r.knows(limit, r.bottom(path)) {
 			return nil, errors.New("GetVirtualDiskChanges failed with code 32768")
 		}
 		if r.failPath != "" && path == r.failPath {
@@ -225,7 +301,7 @@ func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
 			calls = int((size + r.page - 1) / r.page)
 		}
 		for _, w := range r.writes {
-			if w.path == path && w.seq > since {
+			if w.path == r.bottom(path) && w.seq > since {
 				offs = append(offs, fmt.Sprint(w.off))
 				lens = append(lens, fmt.Sprint(w.len))
 			}
@@ -249,7 +325,7 @@ func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
 			}
 		}
 		return json.Marshal(map[string]interface{}{"os": "Windows Server 2022", "ps_version": "5.1", "module": true, "elevated": true, "checkpoint_cmd": true, "vms": 1,
-			"space": []interface{}{}, "refpoints": rps, "refpoints_asked": true})
+			"space": []interface{}{}, "refpoints": rps, "refpoints_asked": true, "checkpoints": r.fakeHV.ownCheckpoints()})
 	case "rct-list":
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -285,7 +361,7 @@ func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
 }
 
 func rctClient(r *rctFake, dir string) *Client {
-	c, _ := client(r.fakeHV, &opener{})
+	c, _ := client(r.fakeHV, &opener{chain: r.chain})
 	c.cfg.Runner = r
 	c.cfg.LedgerDir = dir
 	return c
@@ -608,7 +684,7 @@ func TestRCTScriptsAsTheHostNeedsThem(t *testing.T) {
 	if strings.Contains(cv, "GetVirtualDiskChanges") {
 		t.Fatalf("the conversion asks about the disk files:\n%s", cv)
 	}
-	mt := scriptRCTMatch(vmID, []string{`D:\a.vhdx`}, []string{"id-1", "id-2"}, []string{`Microsoft:V\C\0\0\L`, `Microsoft:V\C\0\1\L`})
+	mt := scriptRCTMatch(vmID, []string{`D:\a.vhdx`}, []string{"id-1", "id-2"}, []string{`Microsoft:V\C\0\0\L`, `Microsoft:V\C\0\1\L`}, nil)
 	if strings.Contains(mt, "$ims.GetVirtualDiskChanges(") || !strings.Contains(mt, "$ims.InvokeMethod('GetVirtualDiskChanges', $in, $null)") || !strings.Contains(mt, "$in.LimitId = [string]$x") || !strings.Contains(mt, "[int]$q.ReturnValue -eq 0") || !strings.Contains(mt, "'id-1','id-2'") {
 		t.Fatalf("ids are not matched by a call with named arguments:\n%s", mt)
 	}
@@ -634,7 +710,7 @@ func TestRCTScriptsAsTheHostNeedsThem(t *testing.T) {
 		t.Fatalf("unbalanced script:\n%s", mt)
 	}
 	mf := scriptMergeFailed(vmID, 90)
-	if !strings.Contains(mf, "Id=19100,19080") || !strings.Contains(mf, "Sort-Object TimeCreated -Descending") || !strings.Contains(mf, "$ev[0].Id -eq 19100") || !strings.Contains(mf, "Microsoft-Windows-Hyper-V-VMMS-Admin") || !strings.Contains(mf, "$_.Properties[1].Value -ieq '"+vmID+"'") || !strings.Contains(mf, "AddSeconds(-90)") {
+	if !strings.Contains(mf, "Id=19070,19080,19090,19100") || !strings.Contains(mf, "Sort-Object TimeCreated -Descending") || !strings.Contains(mf, "$ev[0].Id -eq 19100") || !strings.Contains(mf, "Microsoft-Windows-Hyper-V-VMMS-Admin") || !strings.Contains(mf, "$_.Properties[1].Value -ieq '"+vmID+"'") || !strings.Contains(mf, "AddSeconds(-90)") {
 		t.Fatalf("the merge question:\n%s", mf)
 	}
 	if strings.Contains(cv, "Sort-Object CreationTime") || !strings.Contains(cv, "InstanceID -eq 'Microsoft:"+vmID+"'") || !strings.Contains(cv, "$before -notcontains") {
@@ -661,8 +737,8 @@ func TestRCTUnsureReferencePointIsNotRecorded(t *testing.T) {
 // releases 92 and 94: "the file is being used by another process"): Hyper-V
 // does not try again by itself, and the copy pass waited the whole merge
 // timeout for it, twice half an hour. The pass now asks Hyper-V's log, says
-// what it says, does not wait, and does not ask about the disk files (the
-// ids are not matched: the next copy compares the disks whole).
+// what it says, does not wait, and does not ask about the disk files: the
+// ids stay on record, and the next copy asks which disk each belongs to.
 func TestRCTFailedMergeIsNotWaitedFor(t *testing.T) {
 	r := newRCTFake(t, "Running")
 	r.fakeHV.mergePolls = 1 << 30 // never merged
@@ -693,12 +769,12 @@ func TestRCTFailedMergeIsNotWaitedFor(t *testing.T) {
 	if !strings.Contains(said.String(), "could not merge") || strings.Contains(said.String(), "could not be matched") {
 		t.Fatalf("the record of the pass:\n%s", said.String())
 	}
-	// The next copy cannot ask what changed: it compares the disks whole.
-	_, _, errs := rctPass(t, c, toks)
-	for i, e := range errs {
-		if e == nil {
-			t.Fatalf("disk %d: the next pass was told what changed although its ids were never asked about", i)
-		}
+	// The next copy asks which id belongs to which disk and then what
+	// changed: it does not compare the disks whole.
+	r.write(bootBase, 4096, 512)
+	_, ext, errs := rctPass(t, c, toks)
+	if errs[0] != nil || errs[1] != nil || fmt.Sprint(ext[0]) != "[{4096 512}]" {
+		t.Fatalf("the copy after a failed merge: %v %v", ext, errs)
 	}
 }
 
@@ -827,7 +903,7 @@ func TestRCTCopyOfNothingKeepsTheLastGoodPoint(t *testing.T) {
 	if strings.Count(r.opList(), "rct-convert") != 1 || len(r.destroys) != 0 {
 		t.Fatalf("a copy of nothing became a reference point: ops %s, destroyed %v", r.opList(), r.destroys)
 	}
-	if !strings.Contains(said.String(), "this copy did not finish and leaves nothing for the next one to go on from (refused, failed, or paused or stopped before it had compared a whole block): its checkpoint is removed, not kept as a reference point") || strings.Contains(said.String(), "copied nothing") {
+	if !strings.Contains(said.String(), "this copy did not finish and leaves nothing for the next one to go on from (refused, the VM could not be read, or it ended before it had compared a whole block): its checkpoint is removed, not kept as a reference point") || strings.Contains(said.String(), "copied nothing") {
 		t.Fatalf("record:\n%s", said.String())
 	}
 	r.write(bootBase, 4096, 512)
@@ -936,5 +1012,13 @@ func TestRCTStoppedVMStartedDuringTheFinalCopy(t *testing.T) {
 		if err := s.Close(); errors.Is(err, ErrStartedDuringRead) != final {
 			t.Fatalf("final %v: %v", final, err)
 		}
+	}
+}
+
+// Only a disk that is read by Hyper-V's record can say that the record leaves
+// out blocks of zeros.
+func TestZerosAreLeftOutByARecordOnly(t *testing.T) {
+	if !(&Disk{change: "token"}).LeavesOutZeros() || (&Disk{}).LeavesOutZeros() {
+		t.Error("not told by whether the disk has a change token")
 	}
 }

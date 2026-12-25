@@ -267,7 +267,7 @@ func TestHypervPassRefusedOnAFullVolume(t *testing.T) {
 	disk := `D:\VMs\erp-hv\erp-hv.vhdx`
 	replay := map[string]interface{}{
 		"list": map[string]interface{}{"host": "HV01", "vms": []interface{}{map[string]interface{}{"id": id, "name": "erp-hv", "state": "Running", "generation": 2}}},
-		"inventory": map[string]interface{}{"id": id, "name": "erp-hv", "state": "Running", "generation": 2, "cpus": 2, "memory": 4 << 30,
+		"inventory": map[string]interface{}{"id": id, "name": "erp-hv", "state": "Running", "generation": 2, "cpus": 2, "memory": int64(4 << 30),
 			"checkpoint_type": "Production", "disks": []interface{}{map[string]interface{}{"ct": "SCSI", "cn": 0, "cl": 0, "path": disk, "parent": "", "disknum": nil, "size": 64 << 20, "lss": 512, "exists": true}},
 			"firmware": map[string]interface{}{"secure_boot": "Off", "boot": []interface{}{map[string]interface{}{"type": "Drive", "ct": "SCSI", "cn": 0, "cl": 0}}},
 			"nics":     map[string]interface{}{"name": "Network Adapter", "mac": "00155D000001", "switch": "LAN"}},

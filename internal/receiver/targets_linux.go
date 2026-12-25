@@ -5,6 +5,7 @@ package receiver
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 const (
 	blkGetSize64 = 0x80081272
 	blkZeroOut   = 0x127f
+	blkSszGet    = 0x1268 // _IO(0x12, 104): the size of a logical sector
 	blkFlsBuf    = 0x1261 // _IO(0x12, 97): write and drop the buffer cache
 )
 
@@ -48,32 +50,76 @@ func isBootMedium(path string) bool {
 	return inventory.IsBootImage(f)
 }
 
-// ListAllDisks returns every fixed, writable disk of this machine in bus
-// order. It is meant for the boot image, where all disks are destinations.
-func ListAllDisks() ([]string, error) {
-	ents, err := os.ReadDir("/sys/block")
+// diskPlace is where a disk sits, as the path of its device: the place of its
+// controller, then its own on that. "" for the families that the kernel looks
+// at one after the other, so that their names say it. It looks at SCSI, IDE,
+// SATA and NVMe disks all at once (Linux 5.3 and later), and which one is sda
+// can be another one at every start.
+func diskPlace(sys string) string {
+	if n := filepath.Base(sys); !strings.HasPrefix(n, "sd") && !strings.HasPrefix(n, "nvme") {
+		return ""
+	}
+	p, _ := filepath.EvalSymlinks(sys)
+	return p
+}
+
+// placeLess compares two places by the first part in which they differ. The
+// numbers there have a fixed width (0000:00:1f.2) or no zeros before them
+// (ata9, ata10). A disk on USB comes after the machine's own, wherever its
+// controller sits.
+func placeLess(a, b string) bool {
+	if x, y := strings.Contains(a, "/usb"), strings.Contains(b, "/usb"); x != y {
+		return y
+	}
+	p, q := strings.Split(a, "/"), strings.Split(b, "/")
+	for i := 0; i < len(p) && i < len(q); i++ {
+		if p[i] != q[i] {
+			if len(p[i]) != len(q[i]) {
+				return len(p[i]) < len(q[i])
+			}
+			return p[i] < q[i]
+		}
+	}
+	return len(p) < len(q)
+}
+
+// ListAllDisks returns every fixed, writable disk of this machine in the order
+// of their places. It is meant for the boot image, where all disks are
+// destinations: the source's first disk goes to the first of them, the one
+// that the machine starts from.
+func ListAllDisks() ([]string, error) { return listDisks("/sys/block") }
+
+func listDisks(block string) ([]string, error) {
+	ents, err := os.ReadDir(block)
 	if err != nil {
 		return nil, err
 	}
 	var names []string
+	place := map[string]string{}
 	for _, e := range ents {
 		n := e.Name()
 		if busRank(n) == 9 {
 			continue
 		}
-		sys := "/sys/block/" + n
-		if readTrim(sys+"/removable") == "1" || readTrim(sys+"/ro") == "1" || readTrim(sys+"/size") == "0" {
+		sys := filepath.Join(block, n)
+		// hidden: a path to an NVMe disk that is listed itself (nvme0c0n1
+		// beside nvme0n1), with no file in /dev.
+		if readTrim(sys+"/hidden") == "1" || readTrim(sys+"/removable") == "1" || readTrim(sys+"/ro") == "1" || readTrim(sys+"/size") == "0" {
 			continue
 		}
 		if isBootMedium("/dev/" + n) {
 			continue
 		}
 		names = append(names, n)
+		place[n] = diskPlace(sys)
 	}
 	sort.Slice(names, func(i, j int) bool {
 		a, b := names[i], names[j]
 		if busRank(a) != busRank(b) {
 			return busRank(a) < busRank(b)
+		}
+		if place[a] != place[b] {
+			return placeLess(place[a], place[b])
 		}
 		if len(a) != len(b) && !strings.HasPrefix(a, "nvme") {
 			return len(a) < len(b)
@@ -114,7 +160,9 @@ func OpenTarget(path string) (transfer.TargetDisk, error) {
 		f.Close()
 		return nil, fmt.Errorf("size of %s: %v", path, e)
 	}
-	d := &transfer.FileDisk{F: f, DiskInfo: inventory.Disk{Name: path, Path: path, Size: int64(size)}}
+	var sector int32 // stays 0 (not known) when the kernel does not say
+	syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), blkSszGet, uintptr(unsafe.Pointer(&sector)))
+	d := &transfer.FileDisk{F: f, DiskInfo: inventory.Disk{Name: path, Path: path, Size: int64(size), SectorSize: int(sector)}}
 	d.ZeroFn = func(off, n int64) error {
 		if off%512 != 0 || n%512 != 0 {
 			return syscall.EINVAL
@@ -127,7 +175,7 @@ func OpenTarget(path string) (transfer.TargetDisk, error) {
 	}
 	d.DropFn = func() error {
 		if err := f.Sync(); err != nil {
-			return err
+			return &transfer.FlushError{Err: err}
 		}
 		if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), blkFlsBuf, 0); e != 0 {
 			return e

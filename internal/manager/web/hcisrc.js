@@ -9,7 +9,7 @@
   var t = function (k, v) { return HC.t(k, v); };
 
   var TONE = { preparing: 'info', starting: 'info', reported: 'ok', restoring: 'info', restored: 'neutral', failed: 'bad' };
-  var CH_TONE = { asked: 'warn', done: 'info', restored: 'ok', failed: 'bad' };
+  var CH_TONE = { asked: 'warn', done: 'info', restored: 'ok', failed: 'bad', left: 'neutral' };
   var BUSY = { preparing: true, restoring: true };
 
   // The records of one HCI connection: the newest per VM; put-back ones
@@ -27,6 +27,8 @@
   }
 
   var CH_ICON = { cd: 'disc', boot: 'list', power: 'power' };
+  // val: what a setting was and is, in the reader's words ("empty", "disk first").
+  function val(v) { var k = 'hs.v.' + String(v || '').replace(/ /g, '-'); return v ? HC.hasText(k) ? t(k) : v : '—'; }
   // rich: the add page's look (an icon per change); the machine page keeps its plain rows.
   function changeList(r, rich) {
     var U = HC.ui, el = U.el;
@@ -34,10 +36,28 @@
     return el('ul', { class: 'plain-list' + (rich ? ' hs-changes' : ''), 'data-hs-changes': r.id }, r.changes.map(function (c) {
       return el('li', { class: 'plain-row' + (rich ? ' hs-change' : ''), 'data-change': c.what, 'data-state': c.state },
         rich ? el('span', { class: 'hs-change-icon', 'aria-hidden': 'true' }, U.icon(CH_ICON[c.what] || 'gear')) : null,
-        el('span', { class: 'grow small' }, t('hs.ch.' + c.what, { from: c.from || '—', to: c.to || '—' })),
+        el('span', { class: 'grow small' }, t('hs.ch.' + c.what, { from: val(c.from), to: val(c.to) })),
         U.badge(CH_TONE[c.state] || 'neutral', t('hs.chs.' + c.state)),
         c.error ? el('div', { class: 'small server-text' }, c.error) : null);
     }));
+  }
+
+  // asked: post(word) starts a VM from the boot image. Where HCI does not tell
+  // what the VM's disk is on, the manager changes nothing and answers with
+  // disk_may_move: the person is asked, and post(true) is their word for it.
+  // null: they said no.
+  function asked(post, name) {
+    return post(false).then(null, function (e) {
+      if (!e || e.code !== 'disk_may_move') throw e;
+      return HC.ui.dialog({ title: t('hs.ask.title', { name: e.vm || name }), intro: t('hs.ask.intro'), lines: [t('hs.ask.l1'), t('hs.ask.l2'), t('hs.ask.l3'), t('hs.ask.l4')], confirm: t('hs.ask.go'), danger: true, icon: 'alert' })
+        .then(function (yes) { return yes ? post(true) : null; });
+    });
+  }
+  // disksNote: what became of the disk of such a VM, as the ISO saw it.
+  function disksNote(r) {
+    var U = HC.ui, el = U.el, d = r.disks;
+    if (d === 'moved' || d === 'maybe') return el('div', { 'data-hs-disks': d }, U.callout(d === 'moved' ? 'bad' : 'warn', t('hs.disks.' + d + '.title'), [el('p', null, t('hs.disks.' + d)), el('p', null, t('hs.disks.todo'))]));
+    return d ? el('p', { class: 'small muted', 'data-hs-disks': d }, t('hs.disks.' + d)) : null;
   }
 
   // putBack asks first, then POST /detach (the same call that removes any
@@ -67,9 +87,15 @@
         el('div', { class: 'hs-rec-id' }, el('span', { class: 'hs-rec-icon', 'aria-hidden': 'true' }, U.icon('vm')),
           el('div', null, el('h4', { class: 'card-title' }, r.name), el('p', { class: 'muted small' }, t('hs.vmid', { id: r.vmid })))),
         U.badge(TONE[r.state] || 'neutral', t('hs.state.' + r.state))));
-    if (BUSY[r.state] || r.busy) box.appendChild(el('div', { class: 'collector-line is-busy', role: 'status' }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), el('span', { class: 'grow' }, t('hs.what.' + r.state, vars))));
-    else box.appendChild(el('p', { class: 'hs-status' }, U.icon(STATE_ICON[r.state] || 'info'), el('span', null, t('hs.what.' + r.state, vars))));
-    if (r.detail) box.appendChild(el('p', { class: 'small muted server-text' }, r.detail));
+    // "As it was" is said only where nothing is known to be different.
+    var what = r.state === 'restored' && ((r.notes || []).length || r.disks === 'moved' || r.disks === 'maybe') ? 'clean.hcisrc.restored' : 'hs.what.' + r.state;
+    if (BUSY[r.state] || r.busy) box.appendChild(el('div', { class: 'collector-line is-busy', role: 'status' }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), el('span', { class: 'grow' }, t(what, vars))));
+    else box.appendChild(el('p', { class: 'hs-status' }, U.icon(STATE_ICON[r.state] || 'info'), el('span', null, t(what, vars))));
+    // "Set up its migration" is over once it has one.
+    if (r.detail && !(r.job && /^reports in as a source;/.test(r.detail))) box.appendChild(el('p', { class: 'small muted server-text' }, r.detail));
+    if (r.disk_word) box.appendChild(el('p', { class: 'small muted' }, t('hs.word', { who: r.disk_word.by, when: HC.core.when(r.disk_word.at, Date.now()) })));
+    var disks = disksNote(r);
+    if (disks) box.appendChild(disks);
     if (r.late && r.state === 'starting') box.appendChild(U.callout('warn', t('hs.late.title'), el('p', null, t('hs.late.text', vars))));
     if (r.error) box.appendChild(el('p', { class: 'small' }, t('hs.startErr'), ' ', el('span', { class: 'server-text' }, r.error)));
     // What was changed on the VM: open while something could not be put
@@ -102,8 +128,8 @@
       var id = String(F.id || '').trim();
       if (!/^\d{1,20}$/.test(id)) { U.toast(t('hs.byId.bad'), 'bad'); return null; }
       if (ctx.isOffline()) { U.toast(t('conn.actionOffline'), 'bad'); return null; }
-      return ctx.api('/api/connections/' + encodeURIComponent(c.name) + '/attach?vm=' + encodeURIComponent(id), { method: 'POST' })
-        .then(function () { F.id = ''; U.toast(t('hs.adding', { vm: id }), 'ok'); return ctx.load(); }, function (e) { ctx.failToast(e, 'err.action'); });
+      return asked(function (word) { return ctx.api('/api/connections/' + encodeURIComponent(c.name) + '/attach?vm=' + encodeURIComponent(id) + (word ? '&disk_may_move=yes' : ''), { method: 'POST' }); }, id)
+        .then(function (r) { if (!r) return null; F.id = ''; U.toast(t('hs.adding', { vm: id }), 'ok'); return ctx.load(); }, function (e) { ctx.failToast(e, 'err.action'); });
     };
     return el('form', { class: 'subcard', 'data-form': 'hs-byid', novalidate: true, on: { submit: function (e) { e.preventDefault(); } } },
       el('h4', { class: 'card-title' }, t('hs.byId.title')),
@@ -130,8 +156,9 @@
         U.badge({ restored: 'ok', failed: 'bad', restoring: 'info', changed: 'warn' }[st], t('clean.hcisrc.state.' + st))),
       el('p', { class: 'small muted' }, t('clean.hcisrc.' + st, { name: r.name, conn: r.connection })),
       changeList(r),
+      disksNote(r),
       st === 'failed' || st === 'changed' ? el('div', { class: 'row' }, U.linkButton(t('clean.hcisrc.link'), '#/add/hci', { variant: 'secondary', size: 'sm' })) : null);
   }
 
-  HC.hcisrc = { block: block, byId: byId, listNote: listNote, cleanRow: cleanRow, recordsFor: recordsFor };
+  HC.hcisrc = { asked: asked, block: block, byId: byId, listNote: listNote, cleanRow: cleanRow, recordsFor: recordsFor };
 })(typeof window !== 'undefined' ? window : globalThis);

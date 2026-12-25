@@ -357,6 +357,7 @@ func TestChangedRegionsFallbacks(t *testing.T) {
 	f.writeDisk(1, 3<<20, []byte("changed"))
 	s2 := passAt(t, c, t0.Add(time.Hour), false)
 	defer s2.Close()
+	c.crt.patience = 50 * time.Millisecond
 	d := diskByKey(t, s2, "scsi.0")
 	path := v3Base + "/data/changed_regions"
 

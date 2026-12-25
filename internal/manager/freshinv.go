@@ -40,7 +40,8 @@ func (m *Manager) noteMachine(id, secret string, mc *inventory.Machine) {
 	if mc.Platform != old.Platform || mc.BootImage != old.BootImage || len(mc.Disks) == 0 {
 		return
 	}
-	n.Machine, n.InvAt = seenOS(n, mc), time.Now()
+	mc = seenOS(n, m.memorySeen(n, mc))
+	n.Machine, n.InvAt = mc, time.Now()
 	m.invArrived(n.ID)
 	// What changed is said the way the machine's migration reads it: one
 	// that turns its software RAID into plain disks speaks of the plain
@@ -50,6 +51,9 @@ func (m *Manager) noteMachine(id, secret string, mc *inventory.Machine) {
 		job = nil
 	}
 	was, is := jobMachine(job, old), jobMachine(job, mc)
+	if m.memoryFollows(job, was, is) {
+		defer m.save()
+	}
 	added, gone := notesDiff(was.Notes, is.Notes)
 	disksNow, disksBefore := diskNames(is), diskNames(was)
 	planGone := ""
@@ -71,8 +75,7 @@ func (m *Manager) noteMachine(id, secret string, mc *inventory.Machine) {
 	if planGone != "" {
 		// Said whatever else changed: the next copy will stop on it.
 		msg := fmt.Sprintf("source %q no longer offers its software RAID as the plain disks this migration was set up with: %s. The next copy stops with this reason and changes nothing; put the set back as it was, or remove this machine and set it up again", n.Name, planGone)
-		job.addLog(clip(msg, 900))
-		m.jt(job).Log(trace.Event{Level: trace.Warn, Step: "inventory", Ph: trace.PhOK, Msg: clip(msg, 900), F: trace.F{"node": n.Name, "node_id": n.ID, "plan_gone": true}})
+		m.logEvent(job, clip(msg, 900), trace.Event{Level: trace.Warn, Step: "inventory", Ph: trace.PhOK, Msg: clip(msg, 900), F: trace.F{"node": n.Name, "node_id": n.ID, "plan_gone": true}})
 		m.save()
 		return
 	}
@@ -156,8 +159,7 @@ func (m *Manager) encryptedSeen(j *Job, was, is *inventory.Machine) bool {
 			if prev[l] || !known && logHolds(j, "preflight: "+l) {
 				continue // said already: unchanged, or (a record from before EncSaid) somewhere in the log
 			}
-			j.addLog("preflight: " + l)
-			m.jt(j).Event(trace.Warn, "preflight", "preflight: "+l, trace.F{"encrypted": d.Encrypted, "disk": d.Name, "seen_by": "copy"})
+			m.logEvent(j, "preflight: "+l, trace.Event{Level: trace.Warn, Step: "preflight", Msg: "preflight: " + l, F: trace.F{"encrypted": d.Encrypted, "disk": d.Name, "seen_by": "copy"}})
 			said = true
 		}
 	}

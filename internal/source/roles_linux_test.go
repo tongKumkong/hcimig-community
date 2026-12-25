@@ -69,6 +69,18 @@ func TestLinuxFactsReadsDatabaseUnitsAndProcesses(t *testing.T) {
 		t.Fatalf("roles %v, want %v", got, want)
 	}
 
+	// SAP: the folder of a system, not the host agent's or the diagnostics
+	// agent's.
+	sap := t.TempDir()
+	for _, d := range []string{"C11/SYS", "C11/D00", "H01/SYS", "H01/HDB00", "hostctrl/exe", "DAA/SYS", "SAP/SYS", "trans"} {
+		if err := os.MkdirAll(filepath.Join(sap, "usr/sap", d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := linuxFacts(sap).Roles(); len(r) != 1 || r[0].Kind != "sap" || r[0].Name != "C11, H01" || len(r[0].Stop) != 0 {
+		t.Fatalf("%+v", r)
+	}
+
 	// A system with none of it, and an oratab of comments only.
 	empty := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(empty, "etc"), 0o755); err != nil {
@@ -79,5 +91,37 @@ func TestLinuxFactsReadsDatabaseUnitsAndProcesses(t *testing.T) {
 	}
 	if f := linuxFacts(empty); len(f.Units)+len(f.Procs) != 0 || f.Oratab || len(f.Roles()) != 0 {
 		t.Fatalf("nothing to find: %+v", f)
+	}
+}
+
+// A PostgreSQL that sends its changes to another server and a MongoDB of a
+// replica set say so.
+func TestLinuxFactsSeeReplication(t *testing.T) {
+	root := t.TempDir()
+	mk := func(p, content string) {
+		t.Helper()
+		full := filepath.Join(root, p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("proc/11/comm", "postgres\n")
+	mk("proc/11/cmdline", "/usr/bin/postgres\x00-D\x00/var/lib/pgsql\x00")
+	mk("proc/12/comm", "postgres\n")
+	mk("proc/12/cmdline", "postgres: checkpointer \x00")
+	mk("proc/20/comm", "etcd\n")
+	mk("etc/mongod.conf", "storage:\n  dbPath: /var/lib/mongo\n#replication:\n#  replSetName: rs0\n")
+	if f := linuxFacts(root); len(f.Partners) != 0 || !reflect.DeepEqual(f.Procs, []string{"postgres", "etcd"}) {
+		t.Fatalf("alone: %+v", f)
+	}
+	mk("proc/13/comm", "postgres\n")
+	mk("proc/13/cmdline", "postgres: walsender repl 192.0.2.9(40044) streaming 0/3000148\x00")
+	mk("etc/mongod.conf", "replication:\n  replSetName: rs0\n")
+	f := linuxFacts(root)
+	if len(f.Partners) != 2 || f.Partners[inventory.RolePostgres] == "" || f.Partners[inventory.RoleMongo] == "" {
+		t.Errorf("with partners: %+v", f.Partners)
 	}
 }

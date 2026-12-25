@@ -125,7 +125,7 @@ func TestCopyWaitsForSpaceOnTheSourceDatastore(t *testing.T) {
 	}
 	m.mu.Unlock()
 	// A person stops the wait: the line goes back to the reason.
-	if err := m.Action(j.ID, "stop-retry", ""); err != nil || j.RetryAt != nil || j.RetryWhy != "" || spaceWaiting(j.Detail) {
+	if err := m.Action(j.ID, "stop-retry", ""); err != nil || j.RetryAt != nil || j.RetryWhy != "" || waitLine(j.Detail) {
 		t.Fatalf("stop-retry: %v %q", err, j.Detail)
 	}
 }
@@ -205,7 +205,7 @@ func TestCopyBeforeACutoverDoesNotWaitForSpace(t *testing.T) {
 // The floor goes with the order to copy only where a snapshot or a
 // checkpoint grows on the source's storage, with what Settings says.
 func TestFloorSentWithTheOrder(t *testing.T) {
-	for platform, want := range map[string]bool{"vmware": true, "hyperv": true, "nutanix": false, "scp": false, "": false} {
+	for platform, want := range map[string]bool{"vmware": true, "hyperv": true, "nutanix": true, "scp": true, "": false} {
 		m, j, src, _ := retryRig(t)
 		m.mu.Lock()
 		src.Machine = &inventory.Machine{Platform: platform, Disks: src.Machine.Disks, NICs: src.Machine.NICs}

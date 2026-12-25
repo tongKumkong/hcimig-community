@@ -36,7 +36,7 @@ func TestProbeAHV(t *testing.T) {
 			t.Errorf("%s: %+v", id, c[id])
 		}
 	}
-	if c["version"].Status != compat.Warn || !strings.Contains(c["version"].Detail, "untested") || c["role"].Status != compat.Skip {
+	if c["version"].Status != compat.Warn || !strings.Contains(c["version"].Detail, "not tested with this version") || c["role"].Status != compat.Skip {
 		t.Errorf("%+v %+v", c["version"], c["role"])
 	}
 	if f.count("POST") != 0 || f.count("DELETE") != 0 {
@@ -109,6 +109,24 @@ func TestProbeISCSI(t *testing.T) {
 	_, c = probeDial(f, testPass, dial)
 	if c["iscsi"].Status != compat.OK || !strings.Contains(c["iscsi"].Detail, "192.0.2.21, 192.0.2.23, 192.0.2.24 (port 3205)") {
 		t.Fatalf("all open: %+v", c["iscsi"])
+	}
+	// A network of its own for iSCSI: its address is the one that is tried, and
+	// named with what to do when this computer is not in that network.
+	f.segIP = "192.0.2.119"
+	_, c = probeDial(f, testPass, func(ctx context.Context, addr string) (net.Conn, error) {
+		if addr != "192.0.2.119:3260" {
+			return nil, errors.New("connection timed out")
+		}
+		return dial(ctx, addr)
+	})
+	if c["iscsi"].Status != compat.OK || !strings.Contains(c["iscsi"].Detail, "network of its own for iSCSI: its address there, 192.0.2.119, answers") {
+		t.Fatalf("a network of its own: %+v", c["iscsi"])
+	}
+	_, c = probeDial(f, testPass, func(ctx context.Context, addr string) (net.Conn, error) {
+		return nil, errors.New("connection timed out")
+	})
+	if c["iscsi"].Status != compat.Warn || !strings.Contains(c["iscsi"].Detail, "(192.0.2.119, 192.0.2.19)") || !strings.Contains(c["iscsi"].Fix, "a network card in that network") {
+		t.Fatalf("not in that network: %+v", c["iscsi"])
 	}
 	if f.count("POST") != 0 || f.count("DELETE") != 0 {
 		t.Fatalf("the check must not write: %v", f.calls)

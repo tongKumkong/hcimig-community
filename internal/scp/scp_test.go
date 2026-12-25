@@ -190,9 +190,6 @@ func TestTaskFailureTextIsSCPs(t *testing.T) {
 // 6.12.0: three answers in a row, about 15 s). The task goes on, so the
 // wait goes on, and none of those answers is a warning in the job's log.
 func TestTaskRecordNotReadableAtFirst(t *testing.T) {
-	if testing.Short() {
-		t.Skip("waits out the client's own pauses between attempts (about 7 s)")
-	}
 	f := newFakeSCP(t)
 	var mu sync.Mutex
 	var warns []string
@@ -215,9 +212,7 @@ func TestTaskRecordNotReadableAtFirst(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(warns) != 1 || !strings.Contains(warns[0], "-> 500") {
-		// The fourth answer in a row is the one attempt that was not sent
-		// again by itself: it stays a warning; the wait then goes on.
+	if len(warns) != 0 {
 		t.Fatalf("warnings: %q", warns)
 	}
 }

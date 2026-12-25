@@ -85,7 +85,8 @@ func TestNICModelPlatformRefusal(t *testing.T) {
 	j := &Job{ID: "j", Name: "vm", Destination: "n", State: "cutover", StartDest: true,
 		VM: &dest.VM{ID: "1", Name: "vm"}, Spec: &dest.VMSpec{Name: "vm"}, Passes: []Pass{{Final: true}}}
 	m.passDone(j, &transfer.SendResult{FinalizeOK: true, FinalizeLog: "[finalize] RESULT virtio_net=no (x)"}, "")
-	if got.NICModel != "e1000" || j.NICAfter != "virtio" || j.NICWhy != "platform" || !strings.Contains(strings.Join(j.Log, "\n"), "WARNING: HCI did not change the network cards") {
+	if got.NICModel != "e1000" || j.NICAfter != "virtio" || j.NICWhy != "platform" || !strings.Contains(strings.Join(j.Log, "\n"), "WARNING: HCI did not change the network cards") ||
+		strings.Count(strings.Join(j.Log, "\n"), "HCI did not change the network cards") != 1 {
 		t.Fatalf("asked %q; job %q (%s); log:\n%s", got.NICModel, j.NICAfter, j.NICWhy, strings.Join(j.Log, "\n"))
 	}
 	if r := m.osResultOf(j); r == nil || r.NewVM["nic_model"] != "virtio" || r.Adapt.VirtioNet == nil || *r.Adapt.VirtioNet {

@@ -135,7 +135,7 @@ func TestHalfMadeVMIsClearedBeforeTheNextTry(t *testing.T) {
 	halfState.fail = false
 	// Not created again next to it.
 	err = m.Action(j.ID, "provision", "")
-	if err == nil || !strings.Contains(err.Error(), "half-made VM (id 4711") || !strings.Contains(err.Error(), "delete it first") || halfState.creates != 1 {
+	if err == nil || !strings.Contains(err.Error(), "half-made VM (id 4711") || !strings.Contains(err.Error(), "Delete it first") || halfState.creates != 1 {
 		t.Fatalf("a second try: %v (creates %d)", err, halfState.creates)
 	}
 	// Another VM has the id under another name: refused, nothing deleted.
@@ -189,7 +189,7 @@ func TestHalfMadeVMIsClearedBeforeTheNextTry(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.mu.Lock()
-	if j2.HalfMadeVM != "" || halfState.deleted != 1 || !strings.Contains(strings.Join(j2.Log, "\n"), "on a person's word: nothing was deleted by hcimig") {
+	if j2.HalfMadeVM != "" || halfState.deleted != 1 || !strings.Contains(strings.Join(j2.Log, "\n"), "as a person confirmed: nothing was deleted by hcimig") {
 		t.Fatalf("gone: half %q deleted %d\n%s", j2.HalfMadeVM, halfState.deleted, strings.Join(j2.Log, "\n"))
 	}
 	m.mu.Unlock()

@@ -42,8 +42,10 @@ label_like() { :; }
 declare -A OPT
 opt()  { local v=${OPT[$1]:-}; echo "${v:-$2}"; }
 eval "$(sed -n '/^ci() {/,/^}/p' "$FIN")"
-eval "$(sed -n '/^edit_inplace() {/,/^}/p' "$FIN")"
-for b in winvirtio guesttools oldtools; do eval "$(sed -n "/^# BEGIN $b/,/^# END $b/p" "$FIN")"; done
+eval "$(sed -n '/^edit_inplace() {/,/^}/p; /^free_bytes() {/,/^}/p; /^put_text() {/,/^}/p' "$FIN")"
+# What writes a registry file (hcimig hive) has its own test: test-finalize-winwrite.sh.
+HCIMIG_BIN=$T/hcimig; printf '#!/bin/sh\ncase "$2" in settle) cp "$3" "$4"; echo clean ;; put) cat "$3" > "$4" ;; esac\n' > "$HCIMIG_BIN"; chmod +x "$HCIMIG_BIN"
+for b in winwrite winvirtio guesttools oldtools; do eval "$(sed -n "/^# BEGIN $b/,/^# END $b/p" "$FIN")"; done
 type win_old_tools >/dev/null 2>&1 && type linux_old_tools >/dev/null 2>&1 && type firstboot_windows >/dev/null 2>&1 && ok "the functions load on their own" || { fail "functions not found"; exit 1; }
 sed -n '/^cat > "\$T\/mkhive.py"/,/^PY$/p' /src/scripts/test-finalize-winvirtio.sh | sed '1d;$d' > "$T/mkhive.py"
 
@@ -102,7 +104,7 @@ run
 is "$OLDTOOLS_SCHEDULED" 1 "the uninstall is scheduled for the first start"
 has 'RESULT oldtools=scheduled|VMware Tools|12.3.5.22544099|uninstalled at the first start' "$T/log" "one result line names the product and its version"
 is "$(grep -c 'RESULT oldtools=' "$T/log")" 1 "exactly one result line (another program is not named)"
-is "$OLDTOOLS_DISABLED" "VMTools VGAuthService vm3dservice" "the auto-start user-mode services are the ones disabled"
+is "$OLDTOOLS_DISABLED" "VMTools, VGAuthService, vm3dservice" "the auto-start user-mode services are the ones disabled"
 is "$(start_of VMTools)" 4 "VMTools is disabled in the hive"
 is "$(start_of VGAuthService)" 4 "VGAuthService is disabled in the hive"
 is "$(start_of vmvss)" 3 "a demand-start service is left as it was"
@@ -110,7 +112,7 @@ is "$(start_of pvscsi)" 0 "the storage driver is not touched"
 is "$(start_of vmci)" 0 "a boot-start driver is not touched"
 is "$(start_of Spooler)" 2 "a service of Windows is not touched"
 [ -f "$FB/hcimig-oldtools.ps1" ] && ok "hcimig-oldtools.ps1 is placed beside the first-start script" || fail "no hcimig-oldtools.ps1"
-is "$(tr -d '\r' < "$FB/hcimig-oldtools.conf")" "disabled=VMTools VGAuthService vm3dservice" "the script is told which services were disabled"
+is "$(tr -d '\r' < "$FB/hcimig-oldtools.conf")" "disabled=VMTools, VGAuthService, vm3dservice" "the script is told which services were disabled"
 C=$FB/hcimig-run.cmd
 has 'if exist "%FB%\hcimig-parts-done.flag" goto remove' "$C" "a start that comes during the old-tools part goes straight to it"
 has 'hcimig-oldtools.ps1" <nul >> "%OTLOG%" 2>&1' "$C" "the first-start script runs the old-tools part"
@@ -157,6 +159,44 @@ run
 has 'RESULT oldtools=manual|VMware Tools|10.0.12.4448491|Windows older than Vista / Server 2008 (build 3790)' "$T/log" "said as work for a person"
 is "$OLDTOOLS_SCHEDULED" "" "nothing scheduled"
 is "$(start_of VMTools)" 4 "its services are disabled all the same"
+lacks 'sign-in process' "$T/log" "without a library of it in the sign-in process nothing is said of one"
+
+echo "--- Windows XP / Server 2003 with a library of VMware Tools in the sign-in process"
+NT="$W\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"
+notify() { # seeds four entries of Winlogon\Notify and two more services of that time
+  { printf 'Windows Registry Editor Version 5.00\r\n\r\n[%s]\r\n\r\n[%s\\Notify]\r\n\r\n' "$NT" "$NT"
+    printf '[%s\\Notify\\crypt32chain]\r\n"DllName"=hex(2):%s,00,00\r\n"Logoff"="ChainWlxLogoffEvent"\r\n\r\n' "$NT" "$(utf16hex crypt32.dll)"
+    printf '[%s\\Notify\\Maker]\r\n"DLLName"="maker.dll"\r\n\r\n' "$NT"
+    printf '[%s\\Notify\\Other Name]\r\n"DLLName"="C:\\\\Windows\\\\system32\\\\vmlogon.dll"\r\n\r\n' "$NT"
+    printf '[%s\\Notify\\VMUpgradeAtShutdown]\r\n@="x"\r\n"DllName"=hex(2):%s,00,00\r\n"Shutdown"="VMUpgradeAtShutdown"\r\n"Impersonate"=dword:00000001\r\n\r\n' "$NT" "$(utf16hex VMUpgradeAtShutdownWXP.dll)"
+  } > "$T/n.reg"
+  hivexregedit --merge --prefix "$W" "$SW" "$T/n.reg" 2>"$T/err" || fail "Notify seed: $(cat "$T/err")"
+  { printf 'Windows Registry Editor Version 5.00\r\n\r\n'
+    for n in VMUpgradeHelper "VMware Physical Disk Helper Service"; do printf '[%s\\ControlSet001\\Services\\%s]\r\n"Start"=dword:00000002\r\n"Type"=dword:00000010\r\n\r\n' "$S" "$n"; done
+  } > "$T/n.reg"
+  hivexregedit --merge --prefix "$S" "$H" "$T/n.reg" 2>"$T/err" || fail "service seed: $(cat "$T/err")"
+  for n in "maker.dll Some_Maker" "vmlogon.dll VMware,_Inc."; do printf 'CompanyName\0\0%s' "$(printf '%s' "${n#* }" | tr _ ' ')" | iconv -f UTF-8 -t UTF-16LE > "$R/Windows/System32/${n%% *}"; done
+}
+list() { printf 'cd %s\nls\n' "\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\\$1" | hivexsh "$SW" 2>/dev/null | sort | tr '\n' '|'; }
+held() { hivexregedit --export --prefix "$W" "$SW" "\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\\$1" | tr -d '\r' | grep '^[@"]' | sort; }
+win wxp 2600; prog "$GUID" "VMware Tools" "8.3.7.3827"; notify; before=$(held 'Notify\VMUpgradeAtShutdown')
+run
+is "$(list Notify)" "Maker|crypt32chain|" "only the entries of others are left in the list of the sign-in process"
+is "$(list hcimig-Notify)" "Other Name|VMUpgradeAtShutdown|" "VMware's stand beside it"
+[ -n "$before" ] && is "$(held 'hcimig-Notify\VMUpgradeAtShutdown')" "$before" "with every value as it was"
+has 'taken out of the sign-in process of this Windows' "$T/log" "the record says so"
+has 'Other Name (vmlogon.dll), VMUpgradeAtShutdown (VMUpgradeAtShutdownWXP.dll)' "$T/log" "and names them"
+[ -f "$R/Windows/System32/vmlogon.dll" ] && ok "the file stays for VMware's uninstaller" || fail "the library was deleted"
+is "$OLDTOOLS_DISABLED" "VMTools, VGAuthService, vm3dservice, VMUpgradeHelper, VMware Physical Disk Helper Service" "the services of Tools of that time are disabled too"
+is "$(start_of 'VMware Physical Disk Helper Service')" 4 "also the one with spaces in its name"
+has "it can stay: nothing of it runs" "$T/log" "a refused uninstall is no trouble"
+is "$WARNINGS" 0 "no warning"
+win wxpoff 2600; prog "$GUID" "VMware Tools" "8.3.7.3827"; notify; OPT[remove_old_tools]=0; run; OPT[remove_old_tools]=
+is "$(list Notify)$(list hcimig-Notify)" "Maker|Other Name|VMUpgradeAtShutdown|crypt32chain|" "switched off: nothing is moved"
+win wxpfail 2600; notify; eval "$(declare -f hive_merge | sed '1s/hive_merge/real_merge/')"; hive_merge() { HIVE_WHY="no space left"; return 1; }; run; hive_merge() { real_merge "$@"; }
+has 'WARN: Windows: a library of VMware Tools in the sign-in process could not be taken out (no space left)' "$T/log" "a failure is said, with what to do on the new VM"
+win w2008 6002; prog "$GUID" "VMware Tools" "8.3.7.3827"; notify; run
+is "$(list hcimig-Notify)" "" "Vista / Server 2008 and later have no such list: left alone"
 
 echo "--- no PowerShell in the system"
 win wnops 6002 nops; prog "$GUID" "VMware Tools" "10.0.12.4448491"
@@ -183,8 +223,8 @@ run
 has 'RESULT oldtools=scheduled|VMware Tools|10.3.10.12406962|' "$T/log" "Server 2008 R2 (2.0 is part of Windows): scheduled without asking the registry"
 
 echo "--- the reporter of the first start on PowerShell 1.0 and 2.0"
-upcase() { # name version: a Server 2008 with a first-start script and a report code
-  win "$1" 6002 "${3:-}"; [ -n "$2" ] && psreg "$2"
+upcase() { # name version [nops] [build]: a Server 2008 with a first-start script and a report code
+  win "$1" "${4:-6002}" "${3:-}"; [ -n "$2" ] && psreg "$2"
   : > "$T/log"; WARNINGS=0; TOOLS_SCHEDULED=""; NET_SCHEDULED=1; NETKVM_SCHEDULED=""; HW_SCHEDULED=""; VSS_SCHEDULED=""; DISKS_SCHEDULED=""; OLDTOOLS_SCHEDULED=""
   OPT[tools_report_token]=0123456789abcdef0123456789abcdef; OPT[tools_report_job]=j1; OPT[tools_report_url]=https://192.0.2.1:8443
   REG=$T/out.reg; printf 'Windows Registry Editor Version 5.00\r\n\r\n' > "$REG"
@@ -212,6 +252,23 @@ upcase wup2 2.0
 has ' up 0 na' "$FB/hcimig-run.cmd" "PowerShell 2.0: the script reports that the system is up"
 has 'if not "%OWN%"=="failed" if exist "%FB%\report.conf"' "$FB/hcimig-run.cmd" "the reporter is not started when the folder's rights could not be set"
 has 'first start: the new system reports to the manager (' "$T/log" "PowerShell 2.0: the record says so"
+
+
+echo "--- the reporter of XP and Server 2003, whose icacls (if any) cannot limit who reads the report code"
+CONF='if not "%OWN%"=="none" if exist "%FB%\report.conf" icacls "%FB%\report.conf" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F >nul 2>&1 || del /f /q "%FB%\report.conf" >nul 2>&1'
+GONE='if "%OWN%"=="none" if not "%OFF%"=="ok" if exist "%FB%\report.conf" del /f /q "%FB%\report.conf" >nul 2>&1'
+upcase wup03n "" nops 3790 # the test's folder is no NTFS: its rights cannot be set
+[ ! -e "$FB/report.conf" ] && [ ! -e "$FB/hcimig-report.exe" ] && [ -e "$FB/hcimig-run.cmd" ] && ok "rights not set offline: no report code in the system" || fail "rights not set offline: $(ls "$FB")"
+lacks ' up 0 na' "$FB/hcimig-run.cmd" "rights not set offline: the script does not try to report"
+lacks 'reports to the manager (' "$T/log" "rights not set offline: the record does not announce a report"
+win_lock_tree() { WIN_LOCK=stand-in; }
+upcase wup03 "" nops 3790
+eval "$(sed -n '/^win_lock_tree() {/,/^}/p' "$FIN")"
+grep -q nt60 "$FB/hcimig-report.exe" && [ -e "$FB/report.conf" ] && ok "rights set offline: the program for this Windows and the report code are there" || fail "rights set offline: $(ls "$FB")"
+has 'first start: the new system reports to the manager (' "$T/log" "rights set offline: the record announces the report"
+RUNT=$(tr -d '\r' < "$FB/hcimig-run.cmd")
+printf '%s\n' "$RUNT" | grep -qxF 'set OFF=ok' && printf '%s\n' "$RUNT" | grep -qxF "$GONE" && printf '%s\n' "$RUNT" | grep -qxF "$CONF" && ok "the code stays where the adaptation set its rights, without icacls" || fail "report.conf lines: $(printf '%s\n' "$RUNT" | grep 'report.conf')"
+[ "$(printf '%s\n' "$RUNT" | grep 'icacls "%FB%\\report.conf"' | grep -vc '^if not "%OWN%"=="none" ')" = 0 ] && ok "no icacls line on it is run there" || fail "icacls is still run: $(printf '%s\n' "$RUNT" | grep icacls)"
 
 echo "--- a first-start folder the source already held (planted by a user of the source)"
 win wplant 17763; prog "$GUID" "VMware Tools" "12.3.5.22544099"
@@ -281,7 +338,7 @@ win wfail 17763; prog "$GUID" "VMware Tools" "12.3.5.22544099"
 run failed
 has 'RESULT oldtools=manual|VMware Tools|12.3.5.22544099|the registry could not be changed' "$T/log" "a scheduled uninstall is not claimed when the service is not registered"
 lacks 'RESULT oldtools=scheduled' "$T/log" "no scheduled line"
-has 'the services named above are NOT disabled' "$T/log" "and the record does not claim services were disabled"
+has 'the services named above are not disabled' "$T/log" "and the record does not claim services were disabled"
 
 echo "--- Nutanix: the tools named, the drivers never"
 win wntx 17763; prog '{AAAAAAAA-2222-3333-4444-555555555555}' "Nutanix Guest Tools" "2.1.5"; prog '{BBBBBBBB-2222-3333-4444-555555555555}' "Nutanix VirtIO" "1.2.3"; prog '{CCCCCCCC-2222-3333-4444-555555555555}' "Nutanix VM Mobility" "1.1.7"
@@ -297,6 +354,9 @@ run
 has 'RESULT oldtools=scheduled|VMware Tools|11.3.5|' "$T/log" "VMware Tools is found in the 32-bit list too"
 has 'RESULT oldtools=manual|VirtualBox Guest Additions|7.0.14.161095|' "$T/log" "VirtualBox additions are named"
 has 'RESULT oldtools=manual|Xen guest tools (Citrix, XenServer, XCP-ng)|9.3.3|' "$T/log" "Xen tools are named"
+win wxcp 17763; prog '{EEEEEEEE-2222-3333-4444-666666666666}' "XCP-ng Windows Management Agent" "9.0.9030"; prog '{EEEEEEEE-2222-3333-4444-777777777777}' "AWS PV Drivers" "8.4.3"; run
+has 'RESULT oldtools=manual|Xen guest tools (Citrix, XenServer, XCP-ng)|9.0.9030|' "$T/log" "the agent of XCP-ng is named"
+has 'RESULT oldtools=manual|AWS PV Drivers (Amazon EC2)|8.4.3|' "$T/log" "Amazon's drivers are named"
 
 echo "--- text of the guest never becomes a line of the record"
 win wbad 17763; prog "$GUID" "VMware Tools" '9.9 RESULT virtio=yes ##hcimig step=x|a|b'
@@ -434,6 +494,11 @@ mkdeb open-vm-tools 2:12.3.5-3 "" /usr/bin/vmtoolsd
 lrun
 grep -q '^enabled=0' /etc/yum.repos.d/vmware-tools.repo && ok "a source that is only vmware.com is switched off" || fail "vmware-tools.repo still enabled"
 is "$(grep -c '^enabled=1' /etc/yum.repos.d/mixed.repo)" 2 "a file with other sources is left alone"
+sed -i 's/^enabled=0/enabled=1/' /etc/yum.repos.d/vmware-tools.repo; mkdeb open-vm-tools 2:12.3.5-3 "" /usr/bin/vmtoolsd
+was=$(declare -f free_bytes); free_bytes() { echo 0; }; lrun; eval "$was"
+is "$(grep -c '^enabled=1' /etc/yum.repos.d/vmware-tools.repo)" 1 "no room for its new text: the source stays as it is"
+has '/etc/yum.repos.d/vmware-tools.repo could not be changed' "$T/log" "and that is said"
+lacks 'switched off (enabled=0)' "$T/log" "and nobody says it was switched off"
 
 echo "--- Linux: Nutanix Guest Tools is named, not removed"
 mkdir -p /usr/local/nutanix/ngt

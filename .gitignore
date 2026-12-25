@@ -1,5 +1,8 @@
 /dist/
 /build/
+# A binary built in the repository root by hand
+/hcimig
+/hcimig.exe
 *.iso
 *.img
 *.qcow2

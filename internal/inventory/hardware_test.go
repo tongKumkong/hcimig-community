@@ -91,3 +91,16 @@ func TestReadHardware(t *testing.T) {
 		t.Error("no hardware record must give no text")
 	}
 }
+
+// What a processor offers is read off its flags, not off its name.
+func TestCPULevelOfAProcessor(t *testing.T) {
+	v1 := "fpu lm sse sse2 nx cx16 ssse3 hypervisor" // core2duo
+	v2 := v1 + " sse4_1 sse4_2 popcnt lahf_lm aes"
+	v3 := v2 + " avx avx2 bmi1 bmi2 f16c fma abm movbe xsave"
+	for flags, want := range map[string]int{"fpu sse2": 0, v1: 1, v2: 2, v2 + " avx xsave": 2, v3: 3, v3 + " avx512f avx512bw avx512cd avx512dq avx512vl": 4} {
+		h := ReadHardware(hwTree(t, flags, "", "", ""))
+		if h == nil || h.CPULevel != want {
+			t.Errorf("%s: %+v, want level %d", flags, h, want)
+		}
+	}
+}

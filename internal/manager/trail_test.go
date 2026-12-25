@@ -84,12 +84,13 @@ func TestNodeLogsDedupeAndSpoofing(t *testing.T) {
 	ev := func(seq uint64, job, msg string) trace.Event {
 		return trace.Event{Seq: seq, T: time.Now(), Level: trace.Info, Job: job, Msg: msg, Node: "forged-name", Role: "manager"}
 	}
-	code, acked := ship(t, srv, a, "streamA", ev(1, ja.ID, "one"), ev(2, "", "two"), ev(3, jb.ID, "spoofed into another job"))
+	two, three := ev(2, "", "two"), ev(3, jb.ID, "spoofed into another job")
+	code, acked := ship(t, srv, a, "streamA", ev(1, ja.ID, "one"), two, three)
 	if code != 200 || acked != 3 {
 		t.Fatalf("ship: %d acked %d", code, acked)
 	}
 	// Resend after a "lost ack": duplicates are dropped, new ones kept.
-	code, acked = ship(t, srv, a, "streamA", ev(2, "", "two"), ev(3, jb.ID, "spoofed into another job"), ev(4, ja.ID, "four"))
+	code, acked = ship(t, srv, a, "streamA", two, three, ev(4, ja.ID, "four"))
 	if code != 200 || acked != 4 {
 		t.Fatalf("resend: %d acked %d", code, acked)
 	}

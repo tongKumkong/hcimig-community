@@ -386,7 +386,7 @@ func Time(s string, loc *time.Location) (time.Time, error) {
 		t := time.Date(1899, 12, 30, 0, 0, 0, 0, loc).AddDate(0, 0, int(days)).Add(time.Duration(secs) * time.Second)
 		return t, nil
 	}
-	return time.Time{}, errors.New("not a date hcimig reads: write it as 2027-01-16 22:00 (or with a zone: 2027-01-16T22:00:00+07:00)")
+	return time.Time{}, errors.New("write it as 2027-01-16 22:00 (or with a zone: 2027-01-16T22:00:00+07:00)")
 }
 
 // ---------------------------------------------------------------------------
@@ -1223,14 +1223,14 @@ func read(src source, kind string, loc *time.Location, lim Limits) (*List, error
 		// The plan.
 		r.Wave, r.Group = Clean(get("wave"), 80), Clean(get("group"), 80)
 		if strings.ContainsAny(r.Wave, "/?#") {
-			r.Problems = append(r.Problems, "wave: a wave's name has no / ? #")
+			r.Problems = append(r.Problems, "wave: its name may not contain / ? #")
 			r.Wave = ""
 		}
 		if s := strings.TrimSpace(get("order")); s != "" {
 			if v, ok := Int(s); ok && v >= 0 && v <= 9999 {
 				r.Order = int(v)
 			} else {
-				r.Problems = append(r.Problems, "order: a whole number from 0 to 9999")
+				r.Problems = append(r.Problems, "order: write a whole number from 0 to 9999")
 			}
 		}
 		r.Destination, r.Datastore = Clean(get("destination"), 120), Clean(get("datastore"), 120)
@@ -1246,7 +1246,7 @@ func read(src source, kind string, loc *time.Location, lim Limits) (*List, error
 					from, to = Clean(p[:i], 120), Clean(p[i+1:], 120)
 				}
 				if from == "" || to == "" || len(r.NetworkMap) >= 16 {
-					r.Problems = append(r.Problems, "network map: write it as source network=destination network, several with ; between")
+					r.Problems = append(r.Problems, "network map: write source network=destination network, with ; between several")
 					r.NetworkMap = nil
 					break
 				}
@@ -1299,14 +1299,18 @@ func read(src source, kind string, loc *time.Location, lim Limits) (*List, error
 	}
 	l.Sheets = append([]string{info}, l.Sheets...)
 	if noName > 0 {
-		l.Notes = append(l.Notes, fmt.Sprintf("%d rows have no name and were left out", noName))
+		if noName == 1 {
+			l.Notes = append(l.Notes, "1 row has no name and was left out")
+		} else {
+			l.Notes = append(l.Notes, fmt.Sprintf("%d rows have no name and were left out", noName))
+		}
 	}
 	if dupes > 0 {
 		more := ""
 		if dupes > len(dupeRows) {
 			more = fmt.Sprintf(" and %d more", dupes-len(dupeRows))
 		}
-		l.Notes = append(l.Notes, fmt.Sprintf("%d rows name a machine that an earlier row already names (same UUID, or same id, place and name): the first is kept. Left out: %s%s", dupes, strings.Join(dupeRows, ", "), more))
+		l.Notes = append(l.Notes, fmt.Sprintf("%d row(s) name a machine that an earlier row already names (same UUID, or same id, place and name): the first is kept. Left out: %s%s", dupes, strings.Join(dupeRows, ", "), more))
 	}
 	for i := range l.Rows {
 		Assess(&l.Rows[i])

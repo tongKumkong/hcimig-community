@@ -129,6 +129,12 @@ func TestItemsOf(t *testing.T) {
 	if got, want := FormatItems(ItemsOf(bare, log)), "192.0.2.10 203.0.113.5"; got != want {
 		t.Fatalf("items from the settings: %q, want %q", got, want)
 	}
+	// Started from the hcimig image: what it reports is the image's, its own
+	// addresses are in the settings and come first.
+	img := &inventory.Machine{BootImage: true, NICs: []inventory.NIC{{Name: "eth0", Addrs: []string{"192.0.2.77/24"}}}}
+	if got, want := FormatItems(ItemsOf(img, log)), "192.0.2.10 203.0.113.5 192.0.2.77#0"; got != want {
+		t.Fatalf("items of a machine on the image: %q, want %q", got, want)
+	}
 	if got := FormatItems(ItemsOf(nil, "")); got != "" {
 		t.Fatalf("nothing known: %q", got)
 	}

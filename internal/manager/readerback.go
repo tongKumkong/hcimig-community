@@ -20,9 +20,12 @@ package manager
 // not report in either, that is what is said, naming it.
 
 import (
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
+	"hcimig/internal/collector"
 	"hcimig/internal/trace"
 )
 
@@ -59,12 +62,31 @@ func (m *Manager) readerHost(src *Node) (c *Connection, col *Collector, hn *Node
 // not report in either, hostOff says so and what to do. Both "" for a
 // source that reports in, or that is not read through one. m.mu held.
 func (m *Manager) readerBack(src *Node) (started, hostOff string) {
+	if src != nil && src.VMRef != "" && !src.online() && m.Conns[src.Conn] != nil {
+		if why := m.readerSays(m.Conns[src.Conn], src.VMRef); strings.HasPrefix(why, collector.NoRoomWords) {
+			return "", "the reader of this VM does not run: " + why
+		}
+	}
+	if src != nil && src.Rest != nil {
+		// Ended with its finished migration: readerRestTick starts it again.
+		c := m.Conns[src.Conn]
+		switch {
+		case c == nil:
+			return "", readerNoConn
+		case c.Kind != "hyperv" && (c.password == "" || c.Refused != nil):
+			return "", fmt.Sprintf(readerNoSignIn, c.Name)
+		case src.wokenErr != "":
+			return "", "the reader of this VM could not be started again: " + src.wokenErr
+		}
+		return fmt.Sprintf("the reader of %s, which was ended after its last migration, is started again", src.Name), ""
+	}
 	if src == nil || src.Kind != "agent" || src.online() || src.Via == "" || src.VMRef == "" {
 		return "", ""
 	}
+	m.followVM(src)
 	c, col, hn, what := m.readerHost(src)
 	if c == nil || col == nil || hn == nil || !hn.online() || col.State != "ready" {
-		return "", fmt.Sprintf("the reader of this VM runs on %s, which is not reporting in: start hcimig there", what)
+		return "", fmt.Sprintf("the reader of this VM runs on %s, which is not reporting in: check that it is on and that hcimig runs there", what)
 	}
 	if c.needsPin() {
 		return "", c.pinText()
@@ -78,11 +100,33 @@ func (m *Manager) readerBack(src *Node) (started, hostOff string) {
 	if time.Since(col.sent[src.VMRef]) >= 2*time.Minute {
 		col.sent[src.VMRef] = time.Now()
 		m.enqueue(hn, Command{Cmd: "attach", Attach: m.attachSpec(c, src.VMRef, src.Name)})
-		m.tr.Done("collector.attach", fmt.Sprintf("VM %s (%s) handed again to %s: its reader was not reporting in", src.VMRef, src.Name, what),
+		m.tr.Done("collector.attach", fmt.Sprintf("%[3]s is asked again to read VM %[1]s (%[2]s): its reader was not reporting in", src.VMRef, src.Name, what),
 			trace.F{"vm": src.VMRef, "name": src.Name, "connection": c.Name, "collector": col.Name, "node_id": hn.ID, "reader": src.ID})
 		m.save()
 	}
 	return fmt.Sprintf("the reader of %s is started on %s again", src.Name, what), ""
+}
+
+// Why a VM whose reader does not report in is not read, and who is to do
+// something about it.
+const (
+	readerNoConn   = "the connection this VM was read through has been removed from hcimig: add the connection and the VM again"
+	readerNoSignIn = "this VM is not read, because hcimig has no sign-in that %s takes: sign in again on that connection's card"
+	untilItReports = ". Its new VM can be made all the same; nothing is copied until it reports in"
+)
+
+// ownReaderOff: the same for a VM this manager reads itself (localreaders.go
+// starts such a reader again until the platform refuses the sign-in).
+// m.mu held.
+func (m *Manager) ownReaderOff(src *Node) string {
+	c := m.Conns[src.Conn]
+	switch {
+	case c == nil:
+		return readerNoConn
+	case c.password == "" || c.Refused != nil:
+		return fmt.Sprintf(readerNoSignIn, c.Name)
+	}
+	return fmt.Sprintf("the reader of this VM is not reporting in. hcimig starts it again by itself; if this lasts, the card of the connection %s says why", c.Name)
 }
 
 // readerOffNote: the line said when a job is set up for a source whose
@@ -95,47 +139,58 @@ func (m *Manager) readerOffNote(src *Node) (level, msg string) {
 	started, off := m.readerBack(src)
 	switch {
 	case off != "":
-		return trace.Warn, off + ". Its new VM can be made all the same; nothing is copied to it until the reader reports in"
+		return trace.Warn, off + untilItReports
 	case started != "":
 		return trace.Info, started + ": it was not reporting in. The first copy can start when it reports in"
 	case src.VMRef != "" && src.Via == "":
-		return trace.Warn, "the reader of this VM, which this manager runs itself, is not reporting in: add the VM again from its connection (Add a machine) to start it. Its new VM can be made all the same; nothing is copied to it until the reader reports in"
+		return trace.Warn, m.ownReaderOff(src) + untilItReports
 	}
-	return trace.Warn, fmt.Sprintf("the agent on this source is not reporting in (last seen %s): start it again on the source. Its new VM can be made all the same; nothing is copied to it until the agent reports in", src.LastSeen.UTC().Format("2006-01-02 15:04 MST"))
+	return trace.Warn, fmt.Sprintf("this source is not reporting in (last heard from %s): check that it is on and that hcimig runs on it", src.LastSeen.UTC().Format("2006-01-02 15:04 MST")) + untilItReports
 }
+
+// readerStarts ends the line of a copy that waits for its reader.
+const readerStarts = ": the copy starts when it reports in"
 
 // readerWaitTick starts the copies that wait for a reader started again,
 // once it reports in, and gives up after readerWaitMax. m.mu held.
 func (m *Manager) readerWaitTick() {
 	for _, j := range m.Jobs {
-		if j.readerWait == nil || j.Paused || j.busy != "" {
+		if j.ReaderWait == nil || j.Paused || j.busy != "" {
 			continue
 		}
 		switch j.State {
 		case "ready", "synced", "failed":
 		default:
-			j.readerWait = nil
+			j.ReaderWait = nil
 			continue
 		}
 		src := m.Nodes[j.SourceNode]
 		if src != nil && src.online() {
-			j.readerWait = nil
+			j.ReaderWait = nil
 			if err := m.startPass(j, false); err != nil {
-				m.jt(j).Event(trace.Warn, "source.reader", "the reader reported in, but the copy that waited for it could not start: "+err.Error(), nil)
+				j.noCutoverAfter()
+				j.Detail = "the reader reported in, but the copy that waited for it could not start: " + err.Error()
+				j.logStep(trace.Warn, "source.reader", trace.PhFail, j.Detail, nil)
+				m.save()
 			} else {
 				j.logStep(trace.Info, "source.reader", trace.PhOK, "the reader reported in: the copy that waited for it starts", nil)
 			}
 			continue
 		}
-		if time.Since(*j.readerWait) < readerWaitMax {
+		if time.Since(*j.ReaderWait) < readerWaitMax {
 			continue
 		}
-		j.readerWait = nil
+		j.ReaderWait = nil
 		what := "its host or collector"
 		if src != nil && src.Via != "" {
 			_, _, _, what = m.readerHost(src)
 		}
-		j.Detail = fmt.Sprintf("the reader of this VM did not report in within %s of being started on %s again: look at hcimig there, then copy again", readerWaitMax, what)
+		again := "copy again"
+		if j.ThenCutover {
+			again = "cut over again: the cutover that was to follow that copy is not started" // nor after a copy asked for later
+		}
+		j.noCutoverAfter()
+		j.Detail = fmt.Sprintf("the reader of this VM did not report in within %s of being started on %s again: check that hcimig runs there, then %s", roundMin(readerWaitMax), what, again)
 		j.logStep(trace.Warn, "source.reader", trace.PhFail, j.Detail, nil)
 		m.save()
 	}
@@ -151,16 +206,16 @@ func (m *Manager) readerOff(j *Job, src *Node, final bool) error {
 		return fmt.Errorf("%s", off)
 	case started == "":
 		if src != nil && src.VMRef != "" && src.Via == "" {
-			return fmt.Errorf("the reader of this VM, which this manager runs itself, is not reporting in: add the VM again from its connection (Add a machine) to start it")
+			return errors.New(m.ownReaderOff(src))
 		}
-		return fmt.Errorf("the source agent is not reporting in; start it again on the source")
+		return errors.New("the source is not reporting in: check that it is on and that hcimig runs on it, then try again")
 	case final:
 		return fmt.Errorf("%s: the final copy can start when it reports in (usually within a minute)", started)
 	}
-	why := started + ": the copy starts when it reports in"
-	if j.readerWait == nil {
+	why := started + readerStarts
+	if j.ReaderWait == nil {
 		now := time.Now()
-		j.readerWait = &now
+		j.ReaderWait = &now
 		j.logStep(trace.Info, "source.reader", trace.PhStart, why, trace.F{"reader": src.ID, "via": src.Via})
 	}
 	j.Detail = why

@@ -14,9 +14,11 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"hcimig/internal/inventory"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
@@ -24,6 +26,8 @@ import (
 func init() {
 	tune = func(c *Client) {
 		c.backoff, c.pollMin, c.pollMax = time.Millisecond, time.Millisecond, 5*time.Millisecond
+		c.crt.patience = 2 * time.Second
+		c.sign.waits = []time.Duration{5 * time.Millisecond, 30 * time.Millisecond}
 	}
 }
 
@@ -366,13 +370,13 @@ func TestInventoryUEFI(t *testing.T) {
 		t.Fatalf("NIC without a network name keeps the uuid: %+v", m.NICs)
 	}
 	notes := strings.Join(m.Notes, "\n")
-	for _, want := range []string{"volume group vg-uuid-1", `volume group "sqldata"`, "GPU", "Secure Boot"} {
+	if got := fmt.Sprint(m.StayBehind); got != `[{sqldata disk 0 1073741824 volume group "sqldata"} {scsi.2 1048576 volume group vg-uuid-1}]` {
+		t.Fatalf("disks of attached volume groups: %s", got)
+	}
+	for _, want := range []string{"GPU", "Secure Boot"} {
 		if !strings.Contains(notes, want) {
 			t.Fatalf("notes lack %q:\n%s", want, notes)
 		}
-	}
-	if strings.Contains(notes, "vg-not-mine") {
-		t.Fatalf("another VM's volume group reported: %s", notes)
 	}
 }
 
@@ -822,13 +826,30 @@ func TestCloseReportsWhatRemains(t *testing.T) {
 	if err == nil {
 		t.Fatal("no error")
 	}
-	for _, want := range []string{"NOT REMOVED", s.SnapshotName() + "-sata.0", stuck, "HTTP 403"} {
+	for _, want := range []string{"not removed on the cluster", s.SnapshotName() + "-sata.0", stuck, "HTTP 403"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("%q lacks %q", err, want)
 		}
 	}
 	if f.snapCount() != 0 || f.imageCount() != 1 {
 		t.Fatalf("the rest must still be removed: %d snapshots, %d images", f.snapCount(), f.imageCount())
+	}
+	// Named one by one, and taken away later: a second time there is nothing
+	// to do.
+	var le *inventory.LeftError
+	if !errors.As(err, &le) || len(le.Left) != 1 || le.Left[0].Kind != "image" || le.Left[0].ID != stuck {
+		t.Fatalf("left: %+v", le)
+	}
+	if stay, err := c.RemoveLeft(le.Left, t.Logf); err == nil || len(stay) != 1 {
+		t.Fatalf("still refused: %v stays, %v", stay, err)
+	}
+	f.mu.Lock()
+	delete(f.deleteFail, stuck)
+	f.mu.Unlock()
+	for i := 0; i < 2; i++ {
+		if stay, err := c.RemoveLeft(le.Left, t.Logf); err != nil || len(stay) != 0 || f.imageCount() != 0 {
+			t.Fatalf("try %d: %v stays, %v, %d images", i+1, stay, err, f.imageCount())
+		}
 	}
 }
 
@@ -989,6 +1010,138 @@ func TestErrorMessages(t *testing.T) {
 	}
 }
 
+// The source is taken off the network for a cutover and put back as it was: only
+// the cards that were connected, with nothing else changed on them, and all of
+// them or none. A card with several VLANs is not touched.
+func TestCardsOffAndOnAgain(t *testing.T) {
+	f := newFake(t)
+	vm := legacyVM()
+	f.addVM(vm)
+	c := connectT(t, f, nil)
+	ctx := context.Background()
+	set := func(nics ...fNIC) {
+		f.mu.Lock()
+		vm.nics = nics
+		f.mu.Unlock()
+	}
+	state := func() (s string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, n := range vm.nics {
+			s += map[bool]string{true: "off ", false: "on "}[n.off]
+		}
+		return strings.TrimSpace(s)
+	}
+	a, b, d := fNIC{mac: "50:6b:8d:00:00:01", net: "net-1"}, fNIC{mac: "50:6b:8d:00:00:02", net: "net-1", off: true}, fNIC{mac: "50:6b:8d:00:00:03", net: "net-1"}
+	set(a, b, d)
+	off, err := c.Disconnect(ctx, legacyUUID)
+	if err != nil || len(off) != 2 || off[0].MAC != a.mac || off[1].MAC != d.mac || state() != "off off off" {
+		t.Fatalf("%v %v: %s", off, err, state())
+	}
+	if again, err := c.Disconnect(ctx, legacyUUID); err != nil || len(again) != 0 {
+		t.Fatalf("a second time: %v %v", again, err)
+	}
+	if power, on, err := c.PowerLook(ctx, legacyUUID); err != nil || power != "on" || len(on) != 0 {
+		t.Fatalf("look: %s %v %v", power, on, err)
+	}
+	if on, err := c.Reconnect(ctx, legacyUUID, []string{off[0].MAC, off[1].MAC}); err != nil || len(on) != 2 || state() != "on off on" {
+		t.Fatalf("back: %v %v: %s", on, err, state())
+	}
+	if on, err := c.Reconnect(ctx, legacyUUID, []string{a.mac}); err != nil || len(on) != 0 {
+		t.Fatalf("back a second time: %v %v", on, err)
+	}
+
+	d.stuck = "injected: the port is held"
+	set(a, b, d)
+	if _, err := c.Disconnect(ctx, legacyUUID); err == nil || !strings.Contains(err.Error(), "the port is held") || state() != "on off on" {
+		t.Fatalf("one card fails: %v: %s", err, state())
+	}
+	// Put back: a card that fails does not keep the others off.
+	a.off, a.stuck, d.off, d.stuck = true, "injected: the port is held", true, ""
+	set(a, b, d)
+	if on, err := c.Reconnect(ctx, legacyUUID, []string{a.mac, d.mac}); err == nil || !strings.Contains(err.Error(), a.mac) || len(on) != 1 || on[0].MAC != d.mac || state() != "off off on" {
+		t.Fatalf("one card cannot be put back: %v %v: %s", on, err, state())
+	}
+	a.off, a.stuck = false, ""
+	set(a, fNIC{mac: "50:6b:8d:00:00:04", net: "net-1", mode: "Trunked"})
+	if _, err := c.Disconnect(ctx, legacyUUID); err == nil || !strings.Contains(err.Error(), "several VLANs") || state() != "on on" {
+		t.Fatalf("a trunk: %v: %s", err, state())
+	}
+}
+
+// Prism goes away after the first card (it restarts): what was done is taken back
+// as soon as it answers again. Nobody else knows of that card.
+func TestCardsBackAfterPrismWasAway(t *testing.T) {
+	f := newFake(t)
+	vm := legacyVM()
+	vm.nics = []fNIC{{mac: "50:6b:8d:00:00:01", net: "net-1"}, {mac: "50:6b:8d:00:00:02", net: "net-1"}}
+	f.addVM(vm)
+	c := connectT(t, f, nil)
+	away := 0
+	f.mu.Lock()
+	f.hook = func(method, path string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if vm.nics[0].off && away < 40 {
+			away++
+			f.injects[method+" "+path] = &inject{status: 503, left: 1}
+		}
+	}
+	f.mu.Unlock()
+	cards, err := c.Disconnect(context.Background(), legacyUUID)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err == nil || len(cards) != 0 || vm.nics[0].off || vm.nics[1].off {
+		t.Fatalf("%v %v: cards off: %v %v", cards, err, vm.nics[0].off, vm.nics[1].off)
+	}
+}
+
+// Prism stays away: the cards that may be off are named, so that somebody can
+// connect them again.
+func TestCardsNamedWhenPrismStaysAway(t *testing.T) {
+	was := takeBackFor
+	takeBackFor = 100 * time.Millisecond
+	defer func() { takeBackFor = was }()
+	f := newFake(t)
+	vm := legacyVM()
+	vm.nics = []fNIC{{mac: "50:6b:8d:00:00:01", net: "net-1"}, {mac: "50:6b:8d:00:00:02", net: "net-1"}}
+	f.addVM(vm)
+	c := connectT(t, f, nil)
+	f.mu.Lock()
+	f.hook = func(method, path string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if vm.nics[0].off {
+			f.injects[method+" "+path] = &inject{status: 503, left: 1}
+		}
+	}
+	f.mu.Unlock()
+	cards, err := c.Disconnect(context.Background(), legacyUUID)
+	if err == nil || len(cards) != 2 || cards[0].MAC != "50:6b:8d:00:00:01" {
+		t.Fatalf("%v %v", cards, err)
+	}
+}
+
+// The answer to a start is lost and its repeat refused, because the VM runs by
+// then: it is not called off.
+func TestAStartThatPrismDidNotTellOf(t *testing.T) {
+	f := newFake(t)
+	vm := legacyVM()
+	vm.power = "off"
+	f.addVM(vm)
+	c := connectT(t, f, nil)
+	f.failNext("POST", v2Base+"/vms/"+legacyUUID+"/set_power_state", 422, 2, `{"message":"wrong power state"}`)
+	if err := c.PowerOn(context.Background(), legacyUUID); err == nil {
+		t.Fatal("refused, and off")
+	}
+	f.mu.Lock()
+	vm.power = "on"
+	f.mu.Unlock()
+	if err := c.PowerOn(context.Background(), legacyUUID); err != nil {
+		t.Fatalf("it runs: %v", err)
+	}
+}
+
 // A source VM is switched off through Prism: the guest is asked first; a
 // guest that does not answer is powered off; a VM that is off is left.
 func TestShutdownThroughPrism(t *testing.T) {
@@ -1030,6 +1183,65 @@ func TestShutdownThroughPrism(t *testing.T) {
 	}
 	if err := c.Shutdown(ctx, "no-such-vm", time.Second); err == nil {
 		t.Fatal("an unknown VM must be an error")
+	}
+	// And back on, when the cutover did not happen.
+	calls()
+	if off, err := c.IsOff(ctx, legacyUUID); err != nil || !off {
+		t.Fatalf("shut down, and off: %v %v", off, err)
+	}
+	if err := c.PowerOn(ctx, legacyUUID); err != nil || calls() != "ON" {
+		t.Fatalf("started again: %v", err)
+	}
+	if off, err := c.IsOff(ctx, legacyUUID); err != nil || off {
+		t.Fatalf("started again, and off: %v %v", off, err)
+	}
+}
+
+// Prism goes away right after the order (it restarts): the guest is shutting
+// down and gets its time, it is not powered off in the middle of it. A guest that
+// does not answer is powered off, and that the VM is off counts, not that nobody
+// saw the task end.
+func TestShutdownWhilePrismIsAway(t *testing.T) {
+	old := powerPoll
+	powerPoll = 5 * time.Millisecond
+	defer func() { powerPoll = old }()
+	f := newFake(t)
+	f.addVM(legacyVM())
+	c := connectT(t, f, nil)
+	looks, ends := 0, 3
+	f.mu.Lock()
+	f.ignoreACPI = true
+	f.hook = func(method, path string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		switch {
+		case strings.Contains(path, "/tasks/"):
+			f.injects[method+" "+path] = &inject{status: 503, left: 1}
+		case strings.HasSuffix(path, "/vms/"+legacyUUID) && len(f.powerCalls) > 0:
+			if looks++; looks == ends {
+				f.vms[legacyUUID].power = "off" // the guest has ended
+			}
+		}
+	}
+	f.mu.Unlock()
+	for _, x := range []struct {
+		wait         time.Duration
+		ends         int
+		orders, what string
+	}{
+		{10 * time.Second, 3, "ACPI_SHUTDOWN", "a guest that shuts down"},
+		{30 * time.Millisecond, 0, "ACPI_SHUTDOWN,OFF", "a guest that does not answer"},
+	} {
+		f.mu.Lock()
+		f.vms[legacyUUID].power, f.powerCalls, looks, ends = "on", nil, 0, x.ends
+		f.mu.Unlock()
+		err := c.Shutdown(context.Background(), legacyUUID, x.wait)
+		f.mu.Lock()
+		orders := strings.Join(f.powerCalls, ",")
+		f.mu.Unlock()
+		if err != nil || orders != x.orders {
+			t.Errorf("%s: orders %s, want %s: %v", x.what, orders, x.orders, err)
+		}
 	}
 }
 
@@ -1146,34 +1358,90 @@ func TestRangeIgnoredOpenStaysNearStart(t *testing.T) {
 // every volume group it opens from an iscsitest target that redirects, as
 // Nutanix does, from the Data Services IP to a controller VM address. The
 // returned dial maps those two made-up addresses to the fake's listeners.
-func iscsiFake(t *testing.T, f *fake) (dial func(ctx context.Context, addr string) (net.Conn, error), last func() *iscsitest.Target) {
+func iscsiFake(t *testing.T, f *fake) (func(ctx context.Context, addr string) (net.Conn, error), *iscsitest.Target) {
+	tg := iscsitest.Start(t, iscsitest.Config{Redirect: true, RedirectAddress: "192.0.2.21:3205,1"})
 	f.mu.Lock()
 	f.dsip = "192.0.2.19"
-	var tg *iscsitest.Target
-	f.onVGOpen = func(vg *fVG) {
-		luns := map[uint64][]byte{}
-		for i, d := range vg.disks {
-			luns[uint64(i)] = d
-		}
-		tg = iscsitest.Start(t, iscsitest.Config{TargetName: "iqn.2010-06.com.nutanix:" + vg.target + "-tgt0", LUNs: luns,
-			RedirectFrom: true, RedirectAddress: "192.0.2.21:3260,1"})
-	}
+	f.onVGOpen = func(vg *fVG) { serveVG(tg, vg, "") }
 	f.mu.Unlock()
-	dial = func(ctx context.Context, addr string) (net.Conn, error) {
-		f.mu.Lock()
-		cur := tg
-		f.mu.Unlock()
-		if cur == nil {
-			return nil, fmt.Errorf("no fake target yet for %s", addr)
-		}
-		to := map[string]string{"192.0.2.19:3260": cur.Addr(), "192.0.2.21:3260": cur.TargetAddr()}[addr]
-		if to == "" {
-			return nil, fmt.Errorf("unexpected iSCSI address %s", addr)
+	return dialVia(map[string]string{"192.0.2.19:3260": tg.Addr(), "192.0.2.21:3205": tg.TargetAddr()}), tg
+}
+
+// serveVG shows a volume group as a cluster does: one target per disk,
+// under one name with a number, each with that disk alone. at: the
+// controller VM that serves it ("": the fake's usual one).
+func serveVG(tg *iscsitest.Target, vg *fVG, at string) {
+	for i, d := range vg.disks {
+		tg.AddTarget(fmt.Sprintf("iqn.2010-06.com.nutanix:%s-tgt%d", vg.target, i), map[uint64][]byte{uint64(i): d}, at)
+	}
+}
+
+// dialVia connects to the fake's own listeners for the cluster's addresses.
+func dialVia(to map[string]string) func(ctx context.Context, addr string) (net.Conn, error) {
+	return func(ctx context.Context, addr string) (net.Conn, error) {
+		if to[addr] == "" {
+			return nil, fmt.Errorf("dial tcp %s: connection refused", addr)
 		}
 		var d net.Dialer
-		return d.DialContext(ctx, "tcp", to)
+		return d.DialContext(ctx, "tcp", to[addr])
 	}
-	return dial, func() *iscsitest.Target { f.mu.Lock(); defer f.mu.Unlock(); return tg }
+}
+
+// A cluster with a network of its own for iSCSI (network segmentation) serves it
+// at an address there, and often at that one only: the one that answers is
+// taken, the next copy asks it first, and an answer that hcimig does not
+// understand changes nothing.
+func TestISCSINetworkOfItsOwn(t *testing.T) {
+	for _, tc := range []struct {
+		name, answers, says string
+		seg                 interface{}
+	}{
+		{"only there", "192.0.2.119", "(Data Services IP 192.0.2.119)", "192.0.2.119"},
+		{"only at the ordinary address", "192.0.2.19", "(Data Services IP 192.0.2.19)", "192.0.2.119"},
+		{"at none", "", "none of its iSCSI addresses answers from here", "192.0.2.119"},
+		{"something else in its place", "192.0.2.19", "(Data Services IP 192.0.2.19)", map[string]string{"value": "x"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t)
+			f.snapShape = "real"
+			f.addVM(legacyVM())
+			_, tg := iscsiFake(t, f)
+			f.mu.Lock()
+			f.segIP = tc.seg
+			f.mu.Unlock()
+			via := dialVia(map[string]string{tc.answers + ":3260": tg.Addr(), "192.0.2.21:3205": tg.TargetAddr()})
+			var mu sync.Mutex
+			asked := []string{}
+			dial := func(ctx context.Context, addr string) (net.Conn, error) {
+				mu.Lock()
+				asked = append(asked, addr)
+				mu.Unlock()
+				return via(ctx, addr)
+			}
+			c := connectT(t, f, nil)
+			for i := 0; i < 2; i++ {
+				mu.Lock()
+				asked = nil
+				mu.Unlock()
+				s, err := c.Open(legacyUUID, Options{Owner: "0a0b0c0d", ISCSIDial: dial})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if notes := strings.Join(s.Machine.Notes, "\n"); !strings.Contains(notes, tc.says) {
+					t.Fatalf("copy %d: notes %s", i+1, notes)
+				}
+				if over := s.Disks[0].(*Disk).blk != nil; over != (tc.answers != "") {
+					t.Fatalf("copy %d: read over iSCSI: %v", i+1, over)
+				}
+				s.Close()
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.answers != "" && asked[0] != tc.answers+":3260" {
+				t.Fatalf("the second copy asked %v", asked)
+			}
+		})
+	}
 }
 
 // The cluster has a Data Services IP: the disks are read over iSCSI from a
@@ -1185,14 +1453,14 @@ func TestISCSIRoute(t *testing.T) {
 	f.snapShape = "real"
 	vm := legacyVM()
 	f.addVM(vm)
-	dial, last := iscsiFake(t, f)
+	dial, tg := iscsiFake(t, f)
 	c := connectT(t, f, nil)
 	s, err := c.Open(legacyUUID, Options{Owner: "0a0b0c0d", ISCSIDial: dial})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if !strings.Contains(strings.Join(s.Machine.Notes, "\n"), "disks read through iSCSI from a temporary volume group (Data Services IP 192.0.2.19)") {
+	if !strings.Contains(strings.Join(s.Machine.Notes, "\n"), "disks read through iSCSI from temporary volume groups (Data Services IP 192.0.2.19)") {
 		t.Fatalf("route not said: %v", s.Machine.Notes)
 	}
 	if f.count("POST "+v2Base+"/images") != 0 {
@@ -1212,7 +1480,9 @@ func TestISCSIRoute(t *testing.T) {
 			t.Fatalf("tail of %s: n=%d err=%v", d.Info().Name, n, err)
 		}
 	}
-	tg := last()
+	if n := f.count("POST " + v2Base + "/volume_groups"); len(s.Disks) != 2 || n != 4 {
+		t.Fatalf("%d disks, %d volume group calls: want one group made and opened for each of the two disks", len(s.Disks), n)
+	}
 	if names := tg.InitiatorNames(); len(names) != 1 || !strings.HasPrefix(names[0], "iqn.2026-12.org.hcimig:"+ShortID(legacyUUID)+"-") {
 		t.Fatalf("initiator names %v", names)
 	}
@@ -1222,8 +1492,8 @@ func TestISCSIRoute(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if tg.Logouts() == 0 {
-		t.Fatal("no iSCSI logout at Close")
+	if tg.Logouts() < 2 {
+		t.Fatal("the iSCSI sessions were not logged out at Close")
 	}
 	checkClean(t, f)
 }
@@ -1316,49 +1586,98 @@ func TestISCSILeftovers(t *testing.T) {
 	checkClean(t, f)
 }
 
+// The controller VM that serves a disk goes away in the middle of a copy and
+// does not come back: the disk is read on through a new volume group of the
+// same snapshot. When that is not possible either, the copy ends in words
+// that name what happened, of the kind that is tried again by itself.
+func TestISCSIControllerGone(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		other bool // another controller VM can be reached
+	}{{"another one serves it", true}, {"none can be reached", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t)
+			f.snapShape, f.upgrading = "real", true
+			vm := legacyVM()
+			f.addVM(vm)
+			_, tg := iscsiFake(t, f)
+			var gone int32
+			dial := func(ctx context.Context, addr string) (net.Conn, error) {
+				to := map[string]string{"192.0.2.19:3260": tg.Addr(), "192.0.2.21:3205": tg.TargetAddr()}
+				if atomic.LoadInt32(&gone) == 1 {
+					delete(to, "192.0.2.21:3205")
+					if tc.other {
+						to["192.0.2.23:3205"] = tg.TargetAddr()
+					}
+				}
+				return dialVia(to)(ctx, addr)
+			}
+			c := connectT(t, f, nil)
+			c.relogin = 20 * time.Millisecond
+			s, err := c.Open(legacyUUID, Options{ISCSIDial: dial})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := strings.Join(s.Machine.Notes, "\n"); !strings.Contains(n, "the cluster is being upgraded") {
+				t.Fatalf("notes: %s", n)
+			}
+			d := s.Disks[0].(*Disk)
+			want := diskData(vm, d.Info().Name)
+			buf := make([]byte, 1<<20)
+			if _, err := d.ReadAt(buf, 0); err != nil {
+				t.Fatal(err)
+			}
+			f.mu.Lock()
+			f.onVGOpen = func(vg *fVG) { serveVG(tg, vg, "192.0.2.23:3205,1") }
+			f.mu.Unlock()
+			atomic.StoreInt32(&gone, 1)
+			tg.DropConnections()
+			_, err = d.ReadAt(buf, 2<<20)
+			if tc.other {
+				if err != nil || !bytes.Equal(buf, want[2<<20:3<<20]) {
+					t.Fatalf("the read did not go on through a new volume group: %v", err)
+				}
+				if !bytes.Equal(readParallel(t, d, 4), want) {
+					t.Fatal("the disk differs")
+				}
+			} else if !transfer.IsSourceGone(err) || !strings.Contains(err.Error(), "controller VM of the cluster restarted") {
+				t.Fatalf("%v", err)
+			}
+			s.Close()
+			checkClean(t, f)
+		})
+	}
+}
+
 // The cluster serves a volume group from a controller VM this machine
 // cannot reach: the reader drops it and makes a new one, which the cluster
-// serves from another; after vgTries unreachable ones it falls back.
+// serves from another. When none can be reached it falls back.
 func TestISCSIRetriesOtherCVM(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		badFirst int // how many volume groups land on the unreachable CVM
-		iscsi    bool
-	}{{"second lands elsewhere", 1, true}, {"all land on it", 99, false}} {
+		name  string
+		bad   func(made int) bool // which volume groups land on the unreachable one
+		iscsi bool
+	}{
+		{"second lands elsewhere", func(n int) bool { return n == 1 }, true},
+		{"one of three can be reached", func(n int) bool { return n%3 != 0 }, true},
+		{"all land on it", func(n int) bool { return true }, false},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFake(t)
 			f.snapShape = "real"
 			vm := legacyVM()
 			f.addVM(vm)
-			f.mu.Lock()
-			f.dsip = "192.0.2.19"
-			var tg *iscsitest.Target
+			dial, tg := iscsiFake(t, f)
 			made := 0
+			f.mu.Lock()
 			f.onVGOpen = func(vg *fVG) {
-				made++
-				red := "192.0.2.23:3205,1"
-				if made <= tc.badFirst {
-					red = "192.0.2.21:3205,1"
+				at := ""
+				if made++; tc.bad(made) {
+					at = "192.0.2.23:3205,1"
 				}
-				luns := map[uint64][]byte{}
-				for i, d := range vg.disks {
-					luns[uint64(i)] = d
-				}
-				tg = iscsitest.Start(t, iscsitest.Config{TargetName: "iqn.2010-06.com.nutanix:" + vg.target + "-tgt0", LUNs: luns,
-					Redirect: true, RedirectAddress: red})
+				serveVG(tg, vg, at)
 			}
 			f.mu.Unlock()
-			dial := func(ctx context.Context, addr string) (net.Conn, error) {
-				f.mu.Lock()
-				cur := tg
-				f.mu.Unlock()
-				to := map[string]string{"192.0.2.19:3260": cur.Addr(), "192.0.2.23:3205": cur.TargetAddr()}[addr]
-				if to == "" {
-					return nil, fmt.Errorf("dial tcp %s: connection refused", addr)
-				}
-				var d net.Dialer
-				return d.DialContext(ctx, "tcp", to)
-			}
 			c := connectT(t, f, nil)
 			s, err := c.Open(legacyUUID, Options{ISCSIDial: dial})
 			if err != nil {
@@ -1369,11 +1688,14 @@ func TestISCSIRetriesOtherCVM(t *testing.T) {
 			if got != tc.iscsi {
 				t.Fatalf("iSCSI used=%v, want %v: %v", got, tc.iscsi, s.Machine.Notes)
 			}
-			if !tc.iscsi && (made != vgTries || !strings.Contains(notes, "3 volume groups tried; controller VM(s) 192.0.2.21:3205 could not be reached")) {
+			if !tc.iscsi && (made != vgTries || !strings.Contains(notes, "3 volume groups tried for disk ") || !strings.Contains(notes, "controller VM(s) 192.0.2.23:3205 could not be reached")) {
 				t.Fatalf("made %d volume groups; notes %v", made, s.Machine.Notes)
 			}
-			if tc.iscsi && made != 2 {
-				t.Fatalf("made %d volume groups, want 2", made)
+			f.mu.Lock()
+			left := len(f.vgroups)
+			f.mu.Unlock()
+			if want := map[bool]int{true: len(s.Disks)}[tc.iscsi]; left != want {
+				t.Fatalf("%d volume groups on the cluster, want %d", left, want)
 			}
 			for _, d := range s.Disks {
 				if !bytes.Equal(readAll(t, d.(*Disk)), diskData(vm, d.Info().Name)) {

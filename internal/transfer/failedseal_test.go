@@ -56,7 +56,8 @@ func passMayFail(t *testing.T, r *Receiver, disks []SourceDisk, o SendOptions) (
 // refused before it sent anything made the next one compare 60 GiB in
 // full): the new VM's seal is what decides. A refused pass leaves it, so
 // the next pass reads only what it must; a failed pass that wrote a block
-// has dropped it, so the next pass compares everything, whatever the memo.
+// has dropped it, and the next one also compares the blocks it wrote
+// (GoodCopy).
 func TestFailedPassLeavesTheSealOnlyWhenNothingWasWritten(t *testing.T) {
 	dir := t.TempDir()
 	const bs = 64 << 10
@@ -105,8 +106,10 @@ func TestFailedPassLeavesTheSealOnlyWhenNothingWasWritten(t *testing.T) {
 	rand.New(rand.NewSource(5)).Read(fresh)
 	fresh[5], fresh[6], fresh[7], fresh[8] = 1, 2, 3, 4
 	f, _ := os.OpenFile(src, os.O_RDWR, 0)
+	defer f.Close()
+	before := make([]byte, len(fresh))
+	f.ReadAt(before, 3*bs)
 	f.WriteAt(fresh, 3*bs)
-	f.Close()
 	written := func() {
 		b := make([]byte, 4)
 		// Up to 30 s: with every package's tests running at once the new
@@ -124,13 +127,33 @@ func TestFailedPassLeavesTheSealOnlyWhenNothingWasWritten(t *testing.T) {
 	if _, err := passMayFail(t, r, []SourceDisk{failAfter{stateDisk: open("B"), at: size - bs, wait: written}}, o); err == nil {
 		t.Fatal("the pass that should fail half way ended well")
 	}
-	// The old memo, offered with a token that claims nothing changed, is
-	// not used: every block is compared.
+	if r.currentSeal() != "" {
+		t.Fatal("the new VM's seal outlived a block")
+	}
+	// The source is put back to the state of the old memo, and says so: the
+	// check blocks are read, and the blocks the failed pass wrote.
+	f.WriteAt(before, 3*bs)
+	want, reached := map[int64]bool{}, 0
+	for _, b := range checkBlocks(blocks) {
+		want[b] = true
+	}
+	r.atRest(func() {
+		r.since.by[td.Name()].wrote.each(func(b int64) {
+			// The last ones may have been cut off with the connection.
+			if want[b] = true; b < 3 || b > 10 {
+				t.Fatalf("block %d was not sent and counts as written", b)
+			}
+			reached++
+		})
+	})
+	if reached == 0 {
+		t.Fatal("no block counts as written")
+	}
 	o.Last = memo
 	d = open("A")
 	res, err = passMayFail(t, r, []SourceDisk{d}, o)
-	if err != nil || res.SourceUnchanged || d.reads != blocks {
-		t.Fatalf("after a pass that wrote and failed: %v, unchanged %v, %d reads (want all %d)", err, res != nil && res.SourceUnchanged, d.reads, blocks)
+	if err != nil || res.SourceUnchanged || d.reads != int64(len(want)) {
+		t.Fatalf("after a pass that wrote and failed: %v, unchanged %v, %d reads (want %d)", err, res != nil && res.SourceUnchanged, d.reads, len(want))
 	}
 	same(t, src, filepath.Join(dir, "t.img"), size)
 }

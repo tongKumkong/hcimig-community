@@ -38,8 +38,12 @@ func TestPinnedTLSIgnoresTheClock(t *testing.T) {
 		}
 		c.Close()
 	}
-	// The pin still holds.
-	if c, err := tls.Dial("tcp", ln.Addr().String(), PinnedTLS("00"+fp[2:])); err == nil {
+	// The pin still holds. One certificate in 256 begins with 00 itself.
+	wrong := "00" + fp[2:]
+	if wrong == fp {
+		wrong = "01" + fp[2:]
+	}
+	if c, err := tls.Dial("tcp", ln.Addr().String(), PinnedTLS(wrong)); err == nil {
 		c.Close()
 		t.Fatal("a wrong pin must fail")
 	}

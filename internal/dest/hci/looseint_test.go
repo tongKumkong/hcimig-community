@@ -28,11 +28,10 @@ func TestLooseInt(t *testing.T) {
 }
 
 // Without a policy named in the destination, new VMs get two copies where
-// the datastore offers that; a named policy wins; an unknown name falls
-// back to the datastore's first.
+// the datastore offers that; a named policy wins; an unknown name is none.
 func TestPickPolicy(t *testing.T) {
 	ps := []storagePolicy{{ID: "a1", Name: "3_replica"}, {ID: "b2", Name: "2_replica"}, {ID: "c3", Name: "2_replica_high_performance"}}
-	for want, id := range map[string]string{"": "b2", "3_replica": "a1", "2_REPLICA_high_performance": "c3", "c3": "c3", "no-such": "a1"} {
+	for want, id := range map[string]string{"": "b2", "3_replica": "a1", "2_REPLICA_high_performance": "c3", "c3": "c3", "no-such": ""} {
 		if got := pickPolicy(ps, want); got != id {
 			t.Errorf("want %q: got %s, expected %s", want, got, id)
 		}

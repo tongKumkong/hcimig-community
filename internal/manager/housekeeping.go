@@ -7,6 +7,7 @@ package manager
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"hcimig/internal/proto"
 	"hcimig/internal/trace"
 )
 
@@ -231,10 +233,35 @@ type Backup struct {
 	// JobLogs: each job's whole log (round 6: the logs are no longer in
 	// the state). A backup of an older build has them in the state.
 	JobLogs map[string][]string `json:"job_logs,omitempty"`
+	// Certificate: the manager's own certificate with its private key.
+	// Every agent and boot image accepts this one only: without it they all
+	// refuse a manager restored elsewhere. Not in a backup of an older
+	// build. The console's own certificate (consolecert.go) is not in it.
+	Certificate *BackupCert `json:"certificate,omitempty"`
 }
 
+// BackupCert is manager.crt and manager.key as PEM text.
+type BackupCert struct {
+	Cert string `json:"cert"`
+	Key  string `json:"key"`
+}
+
+func (c *BackupCert) usable() error {
+	if c == nil {
+		return nil
+	}
+	if _, err := tls.X509KeyPair([]byte(c.Cert), []byte(c.Key)); err != nil {
+		return fmt.Errorf("the backup's certificate cannot be used (%v): the file was changed or damaged and is refused as a whole", err)
+	}
+	return nil
+}
+
+// noBackupCert: what a restore says of a backup without the certificate.
+const noBackupCert = "the backup is of an earlier release and does not hold the manager's certificate: this manager keeps its own, and agents and boot images of another manager refuse it. " +
+	"If this is another computer, copy manager.crt and manager.key from the old manager's data folder into this one's and restart, or install the agents again"
+
 const (
-	backupNotice = "This file holds every job's token (it lets a copy connect to this manager), the connections' names, addresses and users, " +
+	backupNotice = "This file holds the manager's certificate with its private key and every job's token (with them a copy can stand in for this manager), the connections' names, addresses and users, " +
 		"the accounts' password hashes and the archive of finished machines. Keep it like a password; only an admin may download it."
 	backupNoticeSignins = "It also holds the kept sign-ins (passwords of the connections) and the key that opens them."
 )
@@ -279,6 +306,14 @@ func (m *Manager) hBackup(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	m.mu.Unlock()
+	cf, kf := proto.CertFiles(m.cfg.DataDir)
+	cb, cerr := os.ReadFile(cf)
+	kb, kerr := os.ReadFile(kf)
+	if c := (&BackupCert{Cert: string(cb), Key: string(kb)}); cerr == nil && kerr == nil && c.usable() == nil {
+		b.Certificate = c
+	} else {
+		m.tr.Event(trace.Warn, "manager.backup", "the backup does not hold the manager's certificate: manager.crt and manager.key could not be read from the data folder", nil)
+	}
 	b.JobLogs = m.allLogs(ids)
 	for id, ls := range pending {
 		b.JobLogs[id] = append(b.JobLogs[id], ls...)
@@ -292,7 +327,7 @@ func (m *Manager) hBackup(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err)
 		return
 	}
-	m.audit(r, "manager.backup", m.ID, trace.F{"signins": keep, "bytes": len(out)})
+	m.audit(r, "manager.backup", m.ID, trace.F{"signins": keep, "certificate": b.Certificate != nil, "bytes": len(out)})
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Disposition", `attachment; filename="hcimig-backup-`+time.Now().Format("2006-01-02-1504")+`.json"`)
 	w.Header().Set("Cache-Control", "no-store")
@@ -329,13 +364,21 @@ func (m *Manager) hRestore(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err)
 		return
 	}
+	if err := b.Certificate.usable(); err != nil {
+		fail(w, 400, err)
+		return
+	}
 	if err := writeSynced(m.restorePath(), raw); err != nil {
 		fail(w, 500, err)
 		return
 	}
-	m.audit(r, "manager.restore", b.ManagerID, trace.F{"created": b.Created, "jobs": len(st.Jobs), "archived": len(b.Archive), "signins": len(b.Signins) > 0})
-	writeJSON(w, 200, map[string]interface{}{"ok": true, "manager_id": b.ManagerID, "jobs": len(st.Jobs), "archived": len(b.Archive),
-		"signins": len(b.Signins) > 0, "applies": "at the next start of the manager: restart it now"})
+	m.audit(r, "manager.restore", b.ManagerID, trace.F{"created": b.Created, "jobs": len(st.Jobs), "archived": len(b.Archive), "signins": len(b.Signins) > 0, "certificate": b.Certificate != nil})
+	out := map[string]interface{}{"ok": true, "manager_id": b.ManagerID, "jobs": len(st.Jobs), "archived": len(b.Archive),
+		"signins": len(b.Signins) > 0, "certificate": b.Certificate != nil, "applies": "at the next start of the manager: restart it now"}
+	if b.Certificate == nil && b.ManagerID != m.ID {
+		out["note"] = noBackupCert
+	}
+	writeJSON(w, 200, out)
 }
 
 // backupIDsUsable: every job and node a backup names, and every job log it
@@ -381,7 +424,11 @@ func applyRestore(dataDir string) error {
 		return fmt.Errorf("restore-pending.json is not a backup: %v", err)
 	}
 	stamp := time.Now().UTC().Format("20060102-150405")
-	if err := backupIDsUsable(&b); err != nil {
+	err = backupIDsUsable(&b)
+	if err == nil {
+		err = b.Certificate.usable()
+	}
+	if err != nil {
 		// Staged by a release that did not check this: nothing of it is
 		// applied, and it is not tried again at every start.
 		os.Rename(p, filepath.Join(dataDir, "restore-refused-"+stamp+".json"))
@@ -439,6 +486,19 @@ func applyRestore(dataDir string) error {
 			continue
 		}
 		os.WriteFile(filepath.Join(dataDir, name), c, 0o600)
+	}
+	if c := b.Certificate; c != nil {
+		cf, kf := proto.CertFiles(dataDir)
+		for p, text := range map[string]string{cf: c.Cert, kf: c.Key} {
+			if old, err := os.ReadFile(p); err == nil && string(old) == text {
+				continue
+			} else if err == nil {
+				os.Rename(p, p+".before-restore-"+stamp)
+			}
+			if err := writeSynced(p, []byte(text)); err != nil {
+				return err
+			}
+		}
 	}
 	return os.Rename(p, filepath.Join(dataDir, "restore-applied-"+stamp+".json"))
 }

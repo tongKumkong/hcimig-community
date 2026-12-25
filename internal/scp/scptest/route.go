@@ -185,7 +185,7 @@ func (f *Fake) route(w http.ResponseWriter, r *http.Request, p string, parts []s
 		f.tags = append(f.tags, t)
 		f.reply(w, 201, 0, "", map[string]interface{}{"id": t["id"]})
 	case r.Method == "GET" && p == "/janus/20180725/storages":
-		f.page(w, q, filterRows(f.datastores(), q, "az_id"))
+		f.page(w, q, filterRows(append(f.datastores(), f.stores...), q, "az_id"))
 	case r.Method == "GET" && len(parts) == 5 && parts[1] == "20180725" && parts[2] == "azs" && parts[4] == "storage-policies":
 		if f.NoPolicyList { // SCP older than 6.9.0
 			f.reply(w, 404, 404, "Not Found", nil)
@@ -257,6 +257,9 @@ func (f *Fake) route(w http.ResponseWriter, r *http.Request, p string, parts []s
 		}
 		if o, ok := in["os_option"].(map[string]interface{}); ok {
 			s["os_type"], s["os_name"], s["_kernel"] = osType(o), fmt.Sprint(o["distribution_name"]), o["kernel_name"]
+		}
+		if adv, ok := in["advanced_option"].(map[string]interface{}); ok {
+			s["_kvmclock"], s["_ple"] = adv["kvm_clock_enabled"], adv["ple_enabled"]
 		}
 		// The cpu part alone (cores of a stopped VM). Not seen on a real
 		// SCP: the fake takes it as the create call writes it.
@@ -364,6 +367,9 @@ func (f *Fake) createFromConfig(w http.ResponseWriter, in map[string]interface{}
 	f.nextID++
 	id := fmt.Sprintf("cfg00000-0000-4000-8000-%012d", f.nextID)
 	fail := func(text string) {
+		if f.KeepRefused {
+			f.servers = append(f.servers, map[string]interface{}{"id": id, "name": in["name"], "az_id": in["az_id"], "status": "stopped", "power_state": "off"})
+		}
 		t := f.newTask("failure", text)
 		f.reply(w, 201, 0, "", map[string]interface{}{"uuid": id, "task_id": t["task_id"]})
 	}
@@ -392,13 +398,18 @@ func (f *Fake) createFromConfig(w http.ResponseWriter, in map[string]interface{}
 	var rec []interface{}
 	for _, d := range disks {
 		dm := d.(map[string]interface{})
+		alloc, ok := map[interface{}]string{"METADATA": "metadata", "OFF": "off", "FULL": "full", nil: "off"}[dm["format_type"]]
+		if !ok || f.OldDisks && dm["format_type"] != nil {
+			fail("Invalid format_type.")
+			return
+		}
 		v := dm["adapter_type"] == "VIRTIO"
 		virtio = virtio || v
 		uv := 0
 		if v {
 			uv = 1
 		}
-		rec = append(rec, map[string]interface{}{"id": dm["device_id"], "size_mb": num(dm["size_gb"]) * 1024, "use_virtio": uv, "storage_tag_id": TagFast,
+		rec = append(rec, map[string]interface{}{"id": dm["device_id"], "size_mb": num(dm["size_gb"]) * 1024, "use_virtio": uv, "storage_tag_id": TagFast, "preallocate": alloc,
 			"storage_policy": map[string]interface{}{"id": "pol-1"}})
 	}
 	if osv["kernel_name"] == "windows" {
@@ -466,7 +477,7 @@ func (f *Fake) createFromConfig(w http.ResponseWriter, in map[string]interface{}
 	group, _ := in["group_id"].(string)
 	f.servers = append(f.servers, map[string]interface{}{
 		"id": id, "name": in["name"], "description": in["description"], "az_id": in["az_id"], "project_id": AdminID, "project_name": "admin", "group_id": group, "group_name": "",
-		"status": "stopped", "power_state": "off", "host_name": "<自动选择>", "cores": cpu["cores"], "memory_mb": num(mem["size_gb"]) * 1024,
+		"status": "stopped", "power_state": "off", "host_name": "<自动选择>", "cores": cpu["cores"], "_sockets": cpu["sockets"], "_numa": cpu["numa_enabled"], "_kvmclock": adv["kvm_clock_enabled"], "_ple": adv["ple_enabled"], "memory_mb": num(mem["size_gb"]) * 1024,
 		"os_type": osType(osv), "os_name": osv["distribution_name"], "_kernel": osv["kernel_name"], "vtool_installed": 0,
 		"disks": rec, "networks": nets, "cdroms": cds, "_made": "config", "storage_policy_id": policy, "_tpm": adv["tpm_enabled"],
 		// SCP 6.12 reads a TPM given at the create back as advance_param.tpm.

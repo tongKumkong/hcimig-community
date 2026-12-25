@@ -431,6 +431,12 @@ func TestMigratedCopyBecomesASourceWithAFreshInstall(t *testing.T) {
 	if _, err := reg("", "", old); err == nil || !strings.Contains(err.Error(), "a command made after that cutover is accepted") {
 		t.Fatalf("an install command from before the cutover: %v", err)
 	}
+	// What it says to remove the agent there runs as it stands.
+	if _, err := m.registerWith(&RegisterReq{Kind: "agent", Name: "rocky-new", AgentFiles: &inventory.AgentFiles{OS: "windows", Program: `C:\Program Files\hcimig\hcimig.exe`},
+		Machine: &inventory.Machine{Hostname: "rocky-new", NICs: []inventory.NIC{{Name: "eth0", MAC: "FE:FC:FE:00:00:21"}}}}, "198.51.100.40", old, false); err == nil ||
+		!strings.Contains(err.Error(), `remove it there (& 'C:\Program Files\hcimig\hcimig.exe' agent --uninstall).`) {
+		t.Fatalf("the command that removes it: %v", err)
+	}
 	if _, err := reg("", "", m.AgentKey); err == nil || !strings.Contains(err.Error(), "migrated copy") {
 		t.Fatalf("the manager's standing key: %v", err)
 	}

@@ -19,7 +19,7 @@ func managerMain(args []string) {
 	port := fs.Int("port", 8443, "HTTPS port of the web console and node API")
 	relay := fs.Int("relay-port", 7443, "port of the data relay")
 	dist := fs.String("dist", "dist", "directory with agent binaries and hcimig-boot.iso to hand out")
-	iso := fs.String("write-iso", "", "write the boot ISO configured for this manager to this file and exit")
+	iso := fs.String("write-iso", "", "write the boot image configured for this manager to this file and exit")
 	pubListen := fs.String("public-listen", envOr("HCIMIG_PUBLIC_LISTEN", ""), "also listen here for machines at other sites (e.g. :8444); serves only what remote nodes need (default with --public-address: :8444)")
 	pubAddr := fs.String("public-address", envOr("HCIMIG_PUBLIC_ADDRESS", ""), "host:port remote machines use to reach the public listener (the address and port the firewall forwards, e.g. mgr.example.com:443); switches it on")
 	pubAllow := fs.String("public-allow", envOr("HCIMIG_PUBLIC_ALLOW", ""), "comma-separated addresses or networks allowed on the public listener (default: any)")

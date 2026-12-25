@@ -16,7 +16,10 @@ package manager
 //   - it could not be seen (an image from before the look, a card without
 //     a link, a source that named no address): the cutover goes on as it
 //     always did, and the record says that nothing was seen and why;
-//   - an address answers: the cutover stops here and waits for a person
+//   - an address answers that the new VM will not hold: one from DHCP, whose
+//     server goes by the card's MAC address. The cutover goes on, and the
+//     record says why;
+//   - any other address answers: the cutover stops here and waits for a person
 //     (Job.SourceHold with Why "address"). The new VM is NOT switched to
 //     its own disk and NOT started, and nothing is done to the source: the
 //     boot image keeps running in the new VM, so that it can look again.
@@ -77,8 +80,10 @@ func sourceMACs(src *Node) map[string]bool {
 		return out
 	}
 	for _, n := range src.Machine.NICs {
-		if mac := strings.ToLower(strings.TrimSpace(n.MAC)); mac != "" {
-			out[strings.ReplaceAll(mac, "-", ":")] = true
+		for _, a := range []string{n.MAC, n.UsedMAC} {
+			if mac := strings.ToLower(strings.TrimSpace(a)); mac != "" {
+				out[strings.ReplaceAll(mac, "-", ":")] = true
+			}
 		}
 	}
 	return out
@@ -164,15 +169,15 @@ func addrLooked(r addrlook.Result) string {
 }
 
 // addrWho names who answered, for people: "192.0.2.10 answers from
-// 00:50:56:aa:bb:01, a network card of the source itself".
+// 00:50:56:aa:bb:01 (the source itself)".
 func addrWho(as []AddrAnswer) string {
 	var b []string
 	for _, a := range as {
-		who := "which is not a card of the source: another machine holds this address"
+		who := "another machine, not the source"
 		if a.Source {
-			who = "a network card of the source itself"
+			who = "the source itself"
 		}
-		b = append(b, fmt.Sprintf("%s answers from %s, %s", a.IP, a.MAC, who))
+		b = append(b, fmt.Sprintf("%s answers from %s (%s)", a.IP, a.MAC, who))
 	}
 	return strings.Join(b, "; ")
 }
@@ -180,21 +185,93 @@ func addrWho(as []AddrAnswer) string {
 // awayWhy: why an answer on the copy's network does not stop a new VM that
 // goes to a tenant's subnet (the lab, 2026-12-15: a Windows with
 // 192.0.2.10 going to 198.51.100.24 was held for its own old address).
-const awayWhy = ". That is no conflict: the new VM goes to a subnet of the SCP tenant that does not contain this address"
+const awayWhy = ". " + addrNoConflict + ": the new VM goes to a subnet of the SCP tenant that does not contain this address"
+
+// Every record line about answers that stop nothing has one of these, by which
+// the report knows it (reportpage.go).
+const (
+	addrNoConflict = "That is no conflict"
+	addrMayBeSame  = "That does not stop the start"
+)
 
 // addrStops reports which answers stop the cutover of j: every one but the
 // source's own card answering while this cutover is still to take the
-// source off itself (shut it down, or disconnect it, after the switch).
-func addrStops(j *Job, as []AddrAnswer) (stop, expected []AddrAnswer) {
-	takesOffLater := (j.after() == "shutdown" || j.after() == "disconnect") && !j.SrcOffFirst && !j.SrcNetOffFirst
+// source off itself (shut it down, or disconnect it, after the switch), and an
+// address from DHCP that the new VM may get too but probably does not (may):
+// that is said, and seen when the new VM reports its address (sameLeaseRow).
+func addrStops(j *Job, as []AddrAnswer) (stop, expected, may []AddrAnswer) {
 	for _, a := range as {
-		if a.Source && takesOffLater {
+		switch {
+		case a.Source && takesOffLater(j):
 			expected = append(expected, a)
-		} else {
+		case a.Lease == addrlook.LeaseID:
+			may = append(may, a)
+		default:
 			stop = append(stop, a)
 		}
 	}
 	return
+}
+
+// takesOffLater: this cutover is still to take the source off, after the switch.
+func takesOffLater(j *Job) bool {
+	return (j.after() == "shutdown" || j.after() == "disconnect") && !j.SrcOffFirst && !j.SrcNetOffFirst
+}
+
+// noStop is a line for the record about answers that stop nothing: where they
+// were seen, and who answered and why that is no conflict.
+type noStop struct{ where, text string }
+
+// addrSort takes the answers of a look apart: own are addresses the new VM
+// holds too, or may hold; of the others the record says why they are no
+// conflict. there: the source's own card answered for one it has from DHCP. That
+// is no conflict of addresses, and it still says that the source is on the new
+// VM's network, which counts when its word that it goes off is lost (srcgone.go,
+// "same"). m.mu held.
+func (m *Manager) addrSort(j *Job, r addrlook.Result, src *Node) (own []AddrAnswer, others []noStop, there bool) {
+	var free, away, image []AddrAnswer
+	for _, a := range addrAnswers(r, src) {
+		switch {
+		case m.tenantAway(j, a.IP):
+			away = append(away, a)
+		case m.leaseEnds(j, a.IP) && m.imageAddr(j, a.IP):
+			image = append(image, a)
+		case m.leaseEnds(j, a.IP):
+			free = append(free, a)
+		default:
+			a.Lease = m.leaseWord(j, a.IP)
+			own = append(own, a)
+		}
+	}
+	if len(away) > 0 {
+		others = append(others, noStop{"the network the copy runs on", addrWho(away) + awayWhy})
+	}
+	if len(free) > 0 {
+		// The lab, 2026-12-15: a Vista with DHCP, read by the boot image,
+		// was held because that image still had the address.
+		others = append(others, noStop{m.lookNets(j), addrWho(free) + ". " + addrNoConflict + ": the source has this from DHCP, and the new VM's card, which has a MAC address of its own, gets another address"})
+	}
+	if len(image) > 0 {
+		others = append(others, noStop{m.lookNets(j), addrWho(image) + ". " + addrNoConflict + ": the hcimig image on the old machine reported this address, and the copied system's settings do not have it"})
+	}
+	return own, others, anySource(free)
+}
+
+// maySay: what the record says of answers that do not stop the start although
+// the new VM may be given the same address.
+func maySay(may []AddrAnswer) string {
+	return addrWho(may) + ". " + addrMayBeSame + ": the source has this from DHCP, and the new VM asks there for an address too. It can be given the same one, because what it tells the DHCP server is made of the machine-id, which was copied with the system, and of the place of its card. " +
+		"When the new VM reports that address, the check after the cutover says so"
+}
+
+// sameSay: why an address from DHCP stops the start all the same.
+func sameSay(stop []AddrAnswer) string {
+	for _, a := range stop {
+		if a.Lease == addrlook.LeaseSame {
+			return ". The source has " + a.IP + " from DHCP, and the new VM would be given the same address: it tells the DHCP server an identifier that was copied with the system, not its card's MAC address"
+		}
+	}
+	return ""
 }
 
 // addrCheck reads what the boot image saw of the source's addresses on the
@@ -202,11 +279,14 @@ func addrStops(j *Job, as []AddrAnswer) (stop, expected []AddrAnswer) {
 // whether the cutover stops here to wait for a person. m.mu held.
 func (m *Manager) addrCheck(j *Job, p *Pass, src *Node) (held bool) {
 	mode := m.addrMode(j)
-	j.AddrSrcSeen = false
+	r, ok := addrlook.LastResult(p.Finalize)
+	if mode == "off" {
+		r = addrlook.Result{}
+	}
+	j.AddrSrcSeen, j.NetApart = false, m.networksApart(j, r, src)
 	if mode == "off" {
 		return false
 	}
-	r, ok := addrlook.LastResult(p.Finalize)
 	if !ok {
 		// An image from before the look, or an adaptation that left the
 		// system as it is on hardware where nothing was asked.
@@ -225,26 +305,15 @@ func (m *Manager) addrCheck(j *Job, p *Pass, src *Node) (held bool) {
 		j.logStep(trace.Info, "address.look", trace.PhOK, "looked for "+addrLooked(r)+" on "+m.lookNets(j)+" before the start: nobody answered there"+m.lookUnseen(j, src, false), f)
 		return false
 	}
-	var as, free, away []AddrAnswer
-	for _, a := range addrAnswers(r, src) {
-		switch {
-		case m.tenantAway(j, a.IP):
-			away = append(away, a)
-		case leaseEnds(j, a.IP):
-			free = append(free, a)
-		default:
-			as = append(as, a)
-		}
+	as, others, there := m.addrSort(j, r, src)
+	j.AddrSrcSeen = there && takesOffLater(j)
+	for _, o := range others {
+		j.logStep(trace.Info, "address.look", trace.PhOK, "looked for "+addrLooked(r)+" on "+o.where+" before the start: "+o.text, f)
 	}
-	if len(away) > 0 {
-		j.logStep(trace.Info, "address.look", trace.PhOK, "looked for "+addrLooked(r)+" on the network the copy runs on: "+addrWho(away)+awayWhy, f)
+	stop, expected, may := addrStops(j, as)
+	if len(may) > 0 {
+		j.logStep(trace.Info, "address.look", trace.PhOK, "looked for "+addrLooked(r)+" on "+m.lookNets(j)+" before the start: "+maySay(may), f)
 	}
-	if len(free) > 0 {
-		// The lab, 2026-12-15: a Vista with DHCP, read by the boot image,
-		// was held because that image still had the address.
-		j.logStep(trace.Info, "address.look", trace.PhOK, "looked for "+addrLooked(r)+" on "+m.lookNets(j)+" before the start: "+addrWho(free)+". That is no conflict: the copied system has no fixed address (DHCP), and the new VM's card, which has a MAC address of its own, gets another one", f)
-	}
-	stop, expected := addrStops(j, as)
 	if len(expected) > 0 {
 		j.AddrSrcSeen = true // the start rests on the source's word (addrOnWordLine)
 		order, state, _, _ := j.offWords()
@@ -257,26 +326,23 @@ func (m *Manager) addrCheck(j *Job, p *Pass, src *Node) (held bool) {
 	st := m.starterFor(j)
 	switch {
 	case mode == "warn":
-		j.logStep(trace.Warn, "address.look", trace.PhOK, "AN ADDRESS OF THE SOURCE ANSWERS on the new VM's network: "+addrWho(stop)+". The cutover goes on all the same, as set for this machine (address_check=warn): unless that machine goes off the network, two machines hold one address", f)
+		j.logStep(trace.Warn, "address.look", trace.PhOK, "an IP address of the source is in use on the new VM's network: "+addrWho(stop)+". The cutover goes on all the same, as set for this machine (address_check=warn): unless that machine goes off the network, two machines have one IP address", f)
 		return false
 	case !j.StartDest || st == nil:
 		// hcimig does not start this VM itself: said, for whoever does.
-		j.logStep(trace.Warn, "address.look", trace.PhOK, "AN ADDRESS OF THE SOURCE ANSWERS on the new VM's network: "+addrWho(stop)+". hcimig does not start this new VM (as chosen, or a person operates the destination): do not start it while that machine is on the network", f)
-		j.addLog("DO NOT START THE NEW VM YET: " + addrWho(stop) + " on the new VM's network. Take that machine off the network first")
+		j.logStep(trace.Warn, "address.look", trace.PhOK, "an IP address of the source is in use on the new VM's network: "+addrWho(stop)+". hcimig does not start this new VM (as chosen, or a person operates the destination): do not start it while that machine is on the network", f)
+		j.addLog("Do not start the new VM yet: " + addrWho(stop) + " on its network. Take that machine off the network first")
 		return false
 	}
 	now := time.Now().UTC()
-	h := &SourceHold{At: now, Why: "address", After: j.after(), Addrs: stop, Look: lookItems(r), SrcSeen: anySource(as)}
-	if end := p.Start.Add(time.Duration(p.Seconds * float64(time.Second))).UTC(); !p.Start.IsZero() {
-		h.Final = &end
-	}
+	h := &SourceHold{At: now, Why: "address", After: j.after(), Addrs: stop, Look: lookItems(r), SrcSeen: anySource(as), Final: finalFrom(j)}
 	h.CardsOff = m.canCardsOff(j)
 	j.SourceHold = h
 	j.State = "failed"
-	j.Detail = "the final copy is complete and the system is adapted, but the new VM was NOT switched to its own disk and NOT started: " + addrWho(stop) + " on the new VM's network, and two machines must not hold one address. " +
+	j.Detail = "the new VM is ready but was not started: " + addrWho(stop) + " on its network, and two machines must not have one IP address" + sameSay(stop) + ". " +
 		srcHeldText(j, "Nothing was done to the source") + ". Take that machine off the network, then choose Look again and start"
-	j.logStep(trace.Warn, "address.look", trace.PhFail, "AN ADDRESS OF THE SOURCE ANSWERS on the new VM's network: "+addrWho(stop)+". The cutover waits here for a person: the new VM is not switched to its own disk and not started (its boot image keeps running, to look again). "+
-		srcHeldText(j, "Nothing was done to the source: it still runs, on the network, with hcimig on it")+". Then: take that machine off the network and choose Look again and start; or start the new VM on your own word; or cut over again", f)
+	j.logStep(trace.Warn, "address.look", trace.PhFail, "an IP address of the source is in use on the new VM's network: "+addrWho(stop)+sameSay(stop)+". The cutover waits here for a person: the new VM is not started (its boot image keeps running, to look again). "+
+		srcHeldText(j, "Nothing was done to the source: it still runs, on the network, with hcimig on it")+". Take that machine off the network and choose Look again and start; or start the new VM anyway; or cut over again", f)
 	j.addLog(j.Detail)
 	j.failStep("address.look")
 	m.save()
@@ -297,6 +363,11 @@ func (m *Manager) addrOnWordLine(j *Job) {
 		return
 	}
 	j.AddrSrcSeen = false
+	if r, ok := addrlook.LastResult(finalLog(j)); ok {
+		if own, _, there := m.addrSort(j, r, m.Nodes[j.SourceNode]); there && len(own) == 0 {
+			return // it answered with addresses from DHCP only, which the new VM does not get
+		}
+	}
 	_, state, _, _ := j.offWords()
 	j.logStep(trace.Info, "address.look", trace.PhSkip, "the look before the start found the source itself still answering, and nothing looked again after it was told to go off: the new VM's boot image stops at the switch to its own disk, before that. That the source's addresses were free when the new VM started "+addrOnWord+" that it is "+state+
 		". The check after the cutover looks at the address from the manager", nil)
@@ -351,7 +422,7 @@ func (m *Manager) addrHoldAction(j *Job, arg string) error {
 	case "look":
 		rcv := m.Nodes[j.Receiver]
 		if rcv == nil || !rcv.online() {
-			return errors.New("the new VM's boot image is not reporting, so it cannot look again. Check that the new VM still runs from the hcimig image; or start the new VM on your own word, or cut over again")
+			return errors.New("the new VM is not reporting in, so it cannot look again. Check that it still runs from the boot image; or start it anyway, or cut over again")
 		}
 		if h.Looking != "" && h.LookAt != nil && time.Since(*h.LookAt) < AddrLookWait {
 			return errors.New("the new VM is already looking again: its answer comes within a minute")
@@ -360,7 +431,7 @@ func (m *Manager) addrHoldAction(j *Job, arg string) error {
 		h.Looking, h.LookAt = id, &now
 		cards := 0
 		if src := m.Nodes[j.SourceNode]; src != nil && src.Machine != nil {
-			cards = len(src.Machine.NICs)
+			cards = len(jobMachine(j, src.Machine).NICs)
 		}
 		m.enqueue(rcv, Command{Cmd: "addr-probe", Job: j.ID, Pass: j.PassNo, Options: map[string]string{"id": id, "addrs": h.Look, "cards": strconv.Itoa(cards)}})
 		j.logStep(trace.Info, "address.look", trace.PhStart, "the new VM's boot image is asked to look again whether "+strings.ReplaceAll(addrPlain(h.Look), " ", ", ")+" answers on its network; the cutover goes on by itself when nobody does", trace.F{"look": id})
@@ -381,7 +452,7 @@ func (m *Manager) addrHoldAction(j *Job, arg string) error {
 		return err
 	}
 	if arg == "cards-off" && !m.canCardsOff(j) {
-		return errors.New("this destination cannot start a VM with its network cards disconnected through hcimig: disconnect them on the platform after you chose not to start, or take the other machine off the network")
+		return errors.New("hcimig cannot start a VM without its network on this destination: take the other machine off the network, then choose Look again and start")
 	}
 	src := m.Nodes[j.SourceNode]
 	waited := time.Since(h.At)
@@ -393,10 +464,10 @@ func (m *Manager) addrHoldAction(j *Job, arg string) error {
 	case "address-clear":
 		j.logStep(trace.Info, "address.look", trace.PhOK, "the cutover that waited for this goes on: the new VM is switched to its own disk and started."+since, nil)
 	case "cards-off":
-		j.logStep(trace.Warn, "address.look", trace.PhOK, "a person started the new VM with its network cards disconnected, because "+addrWho(h.Addrs)+" on its network. Connect the cards on the platform when that machine is off the network."+since, nil)
+		j.logStep(trace.Warn, "address.look", trace.PhOK, "a person started the new VM without its network, because "+addrWho(h.Addrs)+" on its network. Choose Connect the network when that machine is off the network."+since, nil)
 		j.cardsOff, j.StartedAnyway = true, "cards-off"
 	default:
-		j.logStep(trace.Warn, "address.look", trace.PhOK, "a person started the new VM although "+addrWho(h.Addrs)+" on its network: theirs to have checked."+since, nil)
+		j.logStep(trace.Warn, "address.look", trace.PhOK, "a person started the new VM although "+addrWho(h.Addrs)+" on its network."+since, nil)
 		j.StartedAnyway = "start:" + addrWho(h.Addrs)
 	}
 	// The time it waited for a person: not part of the cutover's time,
@@ -409,7 +480,7 @@ func (m *Manager) addrHoldAction(j *Job, arg string) error {
 	// failed): the action that goes on from there disconnects the cards too.
 	if j.cardsOff && j.State == "done" {
 		j.cardsOff = false
-		j.Detail += "; started with its network cards DISCONNECTED (the source's address answered on its network): connect them on the platform when that machine is off the network"
+		j.Detail += "; it was started without its network, because the source's IP address is in use there: choose Connect the network when that machine is off the network"
 	}
 	m.save()
 	if j.State == "failed" {
@@ -472,33 +543,31 @@ func (m *Manager) addrLookStatus(n *Node) {
 		j.addrClear, j.AddrSrcSeen = true, false
 		go m.addrGoOn(j.ID)
 	default:
-		var as, away []AddrAnswer
-		for _, a := range addrAnswers(r, m.Nodes[j.SourceNode]) {
-			if m.tenantAway(j, a.IP) {
-				away = append(away, a)
-			} else {
-				as = append(as, a)
-			}
+		// It asks for every address again, those that stopped nothing too.
+		as, others, there := m.addrSort(j, r, m.Nodes[j.SourceNode])
+		stop, expected, may := addrStops(j, as)
+		if len(may) > 0 {
+			others = append(others, noStop{"", maySay(may)})
 		}
-		if len(as) == 0 && len(away) > 0 {
-			// A cutover held by a release that did not know this yet.
-			j.logStep(trace.Info, "address.look", trace.PhOK, "the new VM looked again: "+addrWho(away)+awayWhy, f)
-			j.addrClear, j.AddrSrcSeen = true, false
+		h.SrcSeen = h.SrcSeen || anySource(as)
+		if len(stop) == 0 && len(expected) == 0 {
+			for _, o := range others {
+				j.logStep(trace.Info, "address.look", trace.PhOK, "the new VM looked again: "+o.text, f)
+			}
+			j.addrClear, j.AddrSrcSeen = true, there && takesOffLater(j)
 			go m.addrGoOn(j.ID)
 			break
 		}
-		h.SrcSeen = h.SrcSeen || anySource(as)
-		stop, _ := addrStops(j, as)
 		if len(stop) == 0 {
 			// Only the source's own card, which this cutover takes off itself.
-			j.logStep(trace.Info, "address.look", trace.PhOK, "the new VM looked again: only the source itself still answers ("+addrWho(as)+"), and this cutover takes it off the network next", f)
+			j.logStep(trace.Info, "address.look", trace.PhOK, "the new VM looked again: only the source itself still answers ("+addrWho(expected)+"), and this cutover takes it off the network next", f)
 			j.addrClear, j.AddrSrcSeen = true, true
 			go m.addrGoOn(j.ID)
 			break
 		}
 		h.Addrs = stop
-		j.Detail = "the new VM looked again and the address still answers: " + addrWho(stop) + " on the new VM's network. The new VM is not switched to its own disk and not started. Take that machine off the network, then choose Look again and start"
-		j.logStep(trace.Warn, "address.look", trace.PhFail, "the new VM looked again and THE ADDRESS STILL ANSWERS: "+addrWho(stop)+". The cutover keeps waiting", f)
+		j.Detail = "the IP address is still in use: " + addrWho(stop) + " on the new VM's network. The new VM was not started. Take that machine off the network, then choose Look again and start"
+		j.logStep(trace.Warn, "address.look", trace.PhFail, "the new VM looked again, and the IP address is still in use: "+addrWho(stop)+". The cutover keeps waiting", f)
 	}
 	m.save()
 }
@@ -508,7 +577,7 @@ func (m *Manager) addrLookStatus(n *Node) {
 func (m *Manager) addrGoOn(id string) {
 	for i := 0; i < 40; i++ {
 		err := m.Action(id, "boot", "address-clear")
-		if err == nil || !strings.Contains(err.Error(), "the job is busy") {
+		if err == nil || !isBusy(err) {
 			if err != nil {
 				m.logf("job %s: the cutover that waited for its address could not go on: %v", id, err)
 			}

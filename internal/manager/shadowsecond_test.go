@@ -35,8 +35,8 @@ func TestSecondSetWithoutAWriterIsWeak(t *testing.T) {
 		t.Fatalf("the job's shadow note: %+v", j.Shadow)
 	}
 	log := strings.Join(j.Log, "\n")
-	if !strings.Contains(log, "the FINAL copy of this Windows machine was read from one shadow copy set") ||
-		!strings.Contains(log, "did NOT do their part: SqlServerWriter (failed at the first try") {
+	if !strings.Contains(log, "the final copy of this Windows machine was read from one shadow copy set") ||
+		!strings.Contains(log, "did not do their part: SqlServerWriter (failed at the first try") {
 		t.Fatalf("no final-copy warning:\n%s", log)
 	}
 	if w := shadowWords(j.Shadow); !strings.Contains(w, "SQL Server recovers them at its start") {

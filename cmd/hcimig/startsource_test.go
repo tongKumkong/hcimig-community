@@ -61,7 +61,7 @@ func TestStartSourceAgain(t *testing.T) {
 	fin.markFinalizing()
 	st.running, st.ctl = true, fin
 	n := startedAt.Load()
-	if err := startSourceAgain(st, src, cmd); err == nil || !strings.Contains(err.Error(), "NOT started") || startedAt.Load() != n {
+	if err := startSourceAgain(st, src, cmd); err == nil || !strings.Contains(err.Error(), "is not started") || startedAt.Load() != n {
 		t.Fatalf("at the adaptation: err %v, started again %v", err, startedAt.Load() != n)
 	}
 	// A shutdown of it still going on: the start comes after it.
@@ -78,7 +78,7 @@ func TestStartSourceAgain(t *testing.T) {
 	}
 	// It cannot be started: said in capitals; a platform without the call says so.
 	src.start = func() error { return errors.New("vmware: no permission") }
-	if err := startSourceAgain(&agentBusy{}, src, cmd); err == nil || !strings.Contains(err.Error(), "THE SOURCE IS STILL OFF") {
+	if err := startSourceAgain(&agentBusy{}, src, cmd); err == nil || !strings.Contains(err.Error(), "the source is still off") {
 		t.Fatalf("a failed start: %v", err)
 	}
 	if err := startSourceAgain(&agentBusy{}, &passSource{name: "vm", platform: "hyperv"}, cmd); err == nil || !strings.Contains(err.Error(), "by hand") {
@@ -90,6 +90,7 @@ func TestStartSourceAgain(t *testing.T) {
 	trace.SetDefault(trace.New(trace.Options{Node: "t", Role: "source", Stderr: io.Discard}))
 	starts := 0
 	running := &passSource{name: "vm", platform: "hyperv", isOff: func() (bool, error) { return false, nil }, start: func() error { starts++; return nil }}
+	running.off.done(cmd.Job, cmd.Pass, "off", nil)
 	err := startSourceAgain(&agentBusy{}, running, cmd)
 	var end *trace.Event
 	for _, e := range tl().Recent(50) {
@@ -124,25 +125,47 @@ func TestShutFirstLeavesASourceThatWasOff(t *testing.T) {
 	lt := tl().With("j1", 3)
 	shut := 0
 	src := &passSource{shutdown: func() error { shut++; return nil }, isOff: func() (bool, error) { return true, nil }}
-	if did, wasOff := shutFirst(lt, src); did || !wasOff || shut != 0 {
+	if did, wasOff, _ := shutFirst(lt, src, "j1"); did || !wasOff || shut != 0 {
 		t.Fatalf("a source that was off: counted as shut down by this program, shutdown called %d time(s)", shut)
 	}
 	src.isOff = func() (bool, error) { return false, nil }
-	if did, wasOff := shutFirst(lt, src); !did || wasOff || shut != 1 {
+	if did, wasOff, _ := shutFirst(lt, src, "j1"); !did || wasOff || shut != 1 {
 		t.Fatalf("a running source: not shut down (calls: %d)", shut)
 	}
 	// The platform cannot say: as before, it is shut down and counted.
 	src.isOff = func() (bool, error) { return false, errors.New("no answer") }
-	if did, _ := shutFirst(lt, src); !did || shut != 2 {
+	if did, _, _ := shutFirst(lt, src, "j1"); !did || shut != 2 {
 		t.Fatalf("power state not known: calls %d", shut)
 	}
 	src.isOff = nil
-	if did, _ := shutFirst(lt, src); !did || shut != 3 {
+	if did, _, _ := shutFirst(lt, src, "j1"); !did || shut != 3 {
 		t.Fatalf("a platform without the question: calls %d", shut)
 	}
 	src.shutdown = func() error { return errors.New("refused") }
-	if did, wasOff := shutFirst(lt, src); did || wasOff {
+	if did, wasOff, _ := shutFirst(lt, src, "j1"); did || wasOff {
 		t.Fatal("a shutdown that failed is counted as done")
+	}
+	// An order that ended with an error: what the VM does counts. When nobody
+	// can say it, the copy does not begin.
+	for _, c := range []struct {
+		off       bool
+		err       error
+		did, ends bool
+	}{
+		{off: true, did: true},
+		{off: false},
+		{err: errors.New("no answer"), ends: true},
+	} {
+		asked := 0
+		src.isOff = func() (bool, error) {
+			if asked++; asked == 1 {
+				return false, nil
+			}
+			return c.off, c.err
+		}
+		if did, wasOff, err := shutFirst(lt, src, "j1"); did != c.did || wasOff || (err != nil) != c.ends {
+			t.Errorf("%+v: shut down %v, off before %v, %v", c, did, wasOff, err)
+		}
 	}
 }
 
@@ -155,13 +178,21 @@ func TestDisconnectFirst(t *testing.T) {
 	src := &passSource{name: "vm", platform: "hyperv", disconnect: func() (string, []manager.NetCard, error) {
 		return `disconnected: a was on virtual switch "s"`, []manager.NetCard{{ID: "nic-1", Name: "a", Net: "s"}}, nil
 	}}
-	cards, ok := disconnectFirst(lt, src)
+	cards, ok, _ := disconnectFirst(lt, src)
 	if !ok || len(cards) != 1 || cards[0].Net != "s" {
 		t.Fatalf("disconnected: ok %v, cards %+v", ok, cards)
 	}
 	src.disconnect = func() (string, []manager.NetCard, error) { return "", nil, errors.New("hyperv: access denied") }
-	if cards, ok := disconnectFirst(lt, src); ok || cards != nil {
+	if cards, ok, err := disconnectFirst(lt, src); ok || cards != nil || err != nil {
 		t.Fatalf("a failed disconnect is counted: ok %v, cards %+v", ok, cards)
+	}
+	// Cards that may be off when it failed: the manager hears of them, or nobody
+	// connects them again, and the copy does not begin.
+	src.disconnect = func() (string, []manager.NetCard, error) {
+		return "", []manager.NetCard{{ID: "nic-1", Name: "a"}}, errors.New("no answer")
+	}
+	if cards, ok, err := disconnectFirst(lt, src); !ok || len(cards) != 1 || err == nil {
+		t.Fatalf("ok %v, cards %+v, %v", ok, cards, err)
 	}
 }
 
@@ -193,7 +224,7 @@ func TestReconnectSource(t *testing.T) {
 	fin := newPassCtl("j1", 3)
 	fin.markFinalizing()
 	st.running, st.ctl = true, fin
-	if err := reconnectSource(st, src, cmd); err == nil || !strings.Contains(err.Error(), "NOT connected again") || got != nil {
+	if err := reconnectSource(st, src, cmd); err == nil || !strings.Contains(err.Error(), "are not connected again") || got != nil {
 		t.Fatalf("at the adaptation: err %v, asked %+v", err, got)
 	}
 	// A copy the manager gave up still runs: ended first.
@@ -211,10 +242,47 @@ func TestReconnectSource(t *testing.T) {
 	}
 	// It fails, or the platform has no call.
 	src.reconnect = func([]manager.NetCard) (string, error) { return "", errors.New("vmware: no permission") }
-	if err := reconnectSource(&agentBusy{}, src, cmd); err == nil || !strings.Contains(err.Error(), "STILL OFF THE NETWORK") {
+	if err := reconnectSource(&agentBusy{}, src, cmd); err == nil || !strings.Contains(err.Error(), "still off the network") {
 		t.Fatalf("a failed reconnect: %v", err)
 	}
 	if err := reconnectSource(&agentBusy{}, &passSource{name: "vm", platform: "nutanix"}, cmd); err == nil || !strings.Contains(err.Error(), "by hand") {
 		t.Fatalf("a platform without the call: %v", err)
+	}
+}
+
+// Nobody heard what became of the order to shut the source down, the cutover is
+// given up, and the guest is still at it: the source is not called running while
+// it goes off. It is started when it is off.
+func TestStartOfASourceThatIsStillGoingOff(t *testing.T) {
+	was := goesOffLook
+	goesOffLook = time.Millisecond
+	defer func() { goesOffLook = was }()
+	looks, started := 0, 0
+	src := &passSource{name: "db1", platform: "scp", isOff: func() (bool, error) { looks++; return looks > 3, nil },
+		start: func() error { started++; return nil }}
+	src.off.done("j1", 3, "unknown", nil)
+	if err := startSourceAgain(&agentBusy{}, src, manager.Command{Job: "j1", Pass: 3}); err != nil || started != 1 {
+		t.Fatalf("started %d times after %d looks: %v", started, looks, err)
+	}
+	// One that runs without such an order is left alone at once.
+	looks = 0
+	if err := startSourceAgain(&agentBusy{}, src, manager.Command{Job: "j1", Pass: 4}); err != nil || started != 1 || looks != 1 {
+		t.Fatalf("started %d times after %d looks: %v", started, looks, err)
+	}
+	// The order came after the final copy, and failed.
+	looks = 0
+	src.shutdown = func() error { return errors.New("scp: the task failed") }
+	if _, err := shutdownSource(src, manager.Command{Job: "j1", Pass: 5}); err == nil {
+		t.Fatal("the failed shutdown is not said")
+	}
+	if err := startSourceAgain(&agentBusy{}, src, manager.Command{Job: "j1", Pass: 5}); err != nil || started != 2 {
+		t.Fatalf("after a shutdown that failed: started %d times after %d looks: %v", started, looks, err)
+	}
+	// It worked: a source that runs later was started by somebody.
+	src.shutdown = func() error { return nil }
+	shutdownSource(src, manager.Command{Job: "j1", Pass: 6})
+	looks = 0
+	if err := startSourceAgain(&agentBusy{}, src, manager.Command{Job: "j1", Pass: 6}); err != nil || started != 2 || looks != 1 {
+		t.Fatalf("after a shutdown that worked: started %d times after %d looks: %v", started, looks, err)
 	}
 }

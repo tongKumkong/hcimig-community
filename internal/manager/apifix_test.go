@@ -451,7 +451,7 @@ func TestRefusalsAreSentences(t *testing.T) {
 		{"PUT", "/api/destinations", "this call takes GET or POST only"},
 		{"PUT", "/api/connections", "this call takes GET or POST only"},
 		{"GET", "/api/jobs/" + j.ID + "/trail?since=yesterday", "since: an RFC 3339 time"},
-		{"POST", "/api/machines/act", "action is one of: apply-rules, handover,"},
+		{"POST", "/api/machines/act", "action is one of: accept-clock, apply-rules, handover,"},
 	} {
 		body := ""
 		if c.path == "/api/machines/act" {
@@ -465,7 +465,7 @@ func TestRefusalsAreSentences(t *testing.T) {
 	m.mu.Lock()
 	j.State = "synced"
 	m.mu.Unlock()
-	if err := m.Action(j.ID, "provision", ""); err == nil || !strings.Contains(err.Error(), "new or failed; this one is synced") {
+	if err := m.Action(j.ID, "provision", ""); err == nil || !strings.Contains(err.Error(), "no new VM can be created now: this machine is copied and waiting for its cutover") {
 		t.Errorf("provision: %v", err)
 	}
 }

@@ -100,6 +100,11 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools cpio zstd xz-utils \
  && rm -rf /var/lib/apt/lists/*
+# SECURE_BOOT=1 (see build.sh): Ubuntu's signed boot loaders, which secureboot.sh
+# puts into the image. Installed rather than unpacked: see the tar note above.
+ARG SECURE_BOOT=0
+RUN if [ "$SECURE_BOOT" = 1 ]; then apt-get update && apt-get install -y --no-install-recommends shim-signed grub-efi-amd64-signed && rm -rf /var/lib/apt/lists/*; fi
+COPY secureboot.sh /tmp/secureboot.sh
 COPY --from=rootfs / /rootfs
 COPY --from=stage1 /stage1 /stage1
 COPY stage1/init /stage1/hcimig-stage1/init
@@ -121,8 +126,9 @@ RUN set -e; cd /rootfs \
  && (cd /hw && find . -print0 | cpio --null -o -H newc -R 0:0 --quiet | zstd -T0 -19 -q > /iso/boot/hardware.img) \
  && echo "$(stat -c %s /iso/boot/hardware.img) $(sha256sum /iso/boot/hardware.img | cut -d' ' -f1) $(du -sk /hw | cut -f1)" > /stage1/hcimig-stage1/expect-hardware \
  && mkdir -p /lic && cp -a hcimig-licences/. /lic/ && rm -rf hcimig-licences \
- && for p in grub-pc-bin grub-efi-amd64-bin grub-common; do mkdir -p /lic/doc/$p && cp -L /usr/share/doc/$p/copyright /lic/doc/$p/copyright; done \
- && dpkg-query -W -f '${binary:Package} ${Version} ${source:Package} ${source:Version}\n' grub-pc-bin grub-efi-amd64-bin grub-common > /lic/bootloader-packages.txt \
+ && loaders="grub-pc-bin grub-efi-amd64-bin grub-common" && if [ "$SECURE_BOOT" = 1 ]; then loaders="$loaders shim-signed grub-efi-amd64-signed"; fi \
+ && for p in $loaders; do mkdir -p /lic/doc/$p && cp -L /usr/share/doc/$p/copyright /lic/doc/$p/copyright; done \
+ && dpkg-query -W -f '${binary:Package} ${Version} ${source:Package} ${source:Version}\n' $loaders > /lic/bootloader-packages.txt \
  && sh /tmp/mknotice.sh /lic /iso/licences "$VERSION" \
  && rm -f .dockerenv && mv boot/vmlinuz /iso/boot/vmlinuz \
  && rm -f etc/resolv.conf etc/hostname etc/hosts \
@@ -139,7 +145,7 @@ RUN set -e; cd /rootfs \
  && mkdir -p /iso/hcimig \
  && { printf '#HCIMIG-CONFIG-SLOT-v1#\n'; head -c 16360 /dev/zero | tr '\0' ' '; } > /iso/hcimig/config.json \
  && sed -i "s/@VERSION@/$VERSION/" /iso/boot/grub/grub.cfg \
- && mkdir /out && grub-mkrescue -o /out/hcimig-boot.iso /iso -- -volid HCIMIG \
+ && mkdir /out && grub-mkrescue $(if [ "$SECURE_BOOT" = 1 ]; then echo --xorriso=/tmp/secureboot.sh; fi) -o /out/hcimig-boot.iso /iso -- -volid HCIMIG \
  && n=$(grep -aoF '#HCIMIG-CONFIG-SLOT-v1#' /out/hcimig-boot.iso | wc -l) \
  && if [ "$n" != 1 ]; then echo "the config slot marker occurs $n times in the ISO (must be exactly once)" >&2; exit 1; fi \
  && cp /iso/boot/vmlinuz /iso/boot/initrd.img /iso/boot/hardware.img /iso/licences/THIRD-PARTY-PACKAGES.txt /iso/licences/THIRD-PARTY-LICENSES.txt /out/ && ls -la /out /iso/boot

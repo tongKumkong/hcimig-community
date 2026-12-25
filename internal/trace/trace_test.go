@@ -357,8 +357,17 @@ func TestShipAckResend(t *testing.T) {
 }
 
 // Logging never waits for the network: with the manager hanging, events are
-// still accepted at once.
+// still accepted at once: in about the time the same events take on a log that
+// is sent nowhere, measured right before, because the machine may be busy.
 func TestLogDoesNotBlockOnHangingManager(t *testing.T) {
+	many := func(l *Logger) time.Duration {
+		start := time.Now()
+		for i := 0; i < 20000; i++ {
+			l.Errorf("error %d", i) // errors also wake the shipper
+		}
+		return time.Since(start)
+	}
+	alone := many(quiet(Options{}))
 	fm := &fakeManager{hang: make(chan struct{})}
 	defer close(fm.hang)
 	l := quiet(Options{})
@@ -368,12 +377,8 @@ func TestLogDoesNotBlockOnHangingManager(t *testing.T) {
 	defer close(stop)
 	go sh.Run(stop)
 	time.Sleep(50 * time.Millisecond) // the shipper is now stuck in send
-	start := time.Now()
-	for i := 0; i < 20000; i++ {
-		l.Errorf("error %d", i) // errors also wake the shipper
-	}
-	if d := time.Since(start); d > 3*time.Second*raceSlowdown {
-		t.Fatalf("20000 events took %s with a hanging manager", d)
+	if d := many(l); d > 3*time.Second*raceSlowdown+10*alone {
+		t.Fatalf("20000 events took %s with a hanging manager, and %s without one", d, alone)
 	}
 }
 
@@ -469,5 +474,63 @@ func TestSpoolRestartResume(t *testing.T) {
 		if !seen[q] {
 			t.Fatalf("event %d was unacknowledged at the restart but is not in the spool", q)
 		}
+	}
+}
+
+// A machine is set back to a snapshot: the spool on its disk has the old numbers and
+// the stream's name. What it writes from then on reaches the manager (the lab,
+// 2026-12-25: 218 lines were acknowledged and thrown away).
+func TestASpoolThatWasSetBackStartsANewStream(t *testing.T) {
+	dir, fm := t.TempDir(), &fakeManager{}
+	run := func(at string, say ...string) *Logger {
+		t.Helper()
+		sp, err := OpenSpool(at, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := quiet(Options{Spool: sp})
+		sh := NewShipper(l, fm.send)
+		for _, s := range say {
+			l.Infof("%s", s)
+		}
+		if err := sh.Flush(5 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		l.SyncFiles(5 * time.Second)
+		l.CloseSpool()
+		return l
+	}
+	many := func(what string, n int) (l []string) {
+		for i := 0; i < n; i++ {
+			l = append(l, fmt.Sprintf("%s %d", what, i))
+		}
+		return l
+	}
+	first := run(dir, many("before", 20)...)
+	was := t.TempDir() // the snapshot
+	for _, f := range spoolFiles(dir) {
+		if b, err := os.ReadFile(f); err == nil {
+			if err := os.WriteFile(filepath.Join(was, filepath.Base(f)), b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	os.Chmod(was, 0o700)
+	run(dir, many("later", 80)...)
+
+	back := run(was, many("after", 10)...)
+	if back.Stream() == first.Stream() {
+		t.Fatal("the stream kept its name")
+	}
+	again := run(was, many("restarted", 5)...)
+	if again.Stream() != back.Stream() {
+		t.Fatal("the new name is not in the spool")
+	}
+	got := map[string]int{}
+	for _, e := range fm.events {
+		got[strings.Fields(e.Msg)[0]]++
+	}
+	if got["before"] != 20 || got["later"] != 80 || got["after"] != 10 || got["restarted"] != 5 {
+		t.Fatalf("the manager has %v", got)
 	}
 }

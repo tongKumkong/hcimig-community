@@ -57,7 +57,7 @@ type VMBrief struct {
 func (c *Client) ListVMs() ([]VMBrief, error) {
 	var raw json.RawMessage
 	if err := c.call("GET", vmListPath, nil, &raw); err != nil {
-		return nil, fmt.Errorf("listing the VMs of this HCI: %v", err)
+		return nil, fmt.Errorf("listing the VMs of this HCI: %w", err)
 	}
 	out := parseVMList(raw)
 	if out == nil {
@@ -168,10 +168,22 @@ type SourceVM struct {
 	MACs      []string // lower case
 	Disks     []string // disk slots, in slot order
 	DiskBytes int64
+	// BusUnknown: HCI does not tell whether the disks are on VirtIO or on
+	// IDE. For a Windows without HCI's tools it shows "Support VirtIO: no"
+	// whatever they are on. An edit sends that "no" back: HCI then moves
+	// disks that are on VirtIO to IDE, and refuses the way back until its
+	// tools are in the system (the lab, 2026-12-07; see BootDisk).
+	BusUnknown bool
 	// Settings: every setting the edit call sends back, as HCI reported it
-	// (Snapshot). Compared after a change to see whether HCI changed
-	// anything else.
+	// (Snapshot). Compared after a change to see whether anything else is
+	// different (Differences).
 	Settings map[string]string
+}
+
+// VMGone: HCI's answer to a question about a VM it does not have (deleted,
+// or in its Recycle Bin): "VM (<id>) does not exist." (read on the lab HCI).
+func VMGone(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "does not exist")
 }
 
 // VMInfo reads a VM's configuration and power state (recorded calls).
@@ -201,6 +213,8 @@ func sourceVMFrom(vmid string, cfg Config) *SourceVM {
 	}
 	v.CPUs = sockets * cores
 	v.MemoryMB, _ = strconv.ParseInt(str("memory"), 10, 64)
+	vblk, told := scalar(cfg["use_vblk"])
+	v.BusUnknown = strings.HasPrefix(v.OSType, "w") && told && vblk != "yes" && str("vtool_installed") != "1"
 	var slots []string
 	for k := range cfg {
 		if isSlot(k, "ide") || isSlot(k, "scsi") || isSlot(k, "virtio") || isSlot(k, "sata") || isSlot(k, "net") {
@@ -310,8 +324,42 @@ func Snapshot(cfg Config) map[string]string {
 	return out
 }
 
-// Differences lists the settings that differ between two snapshots, except
-// the keys named in skip: "boot: dc -> cd".
+// lineOwn: the parts of a disk's or a card's line in which HCI says what it
+// knows itself: where the disk lies, its state, since when it is there, the
+// card's port. Nobody sets them there, and they change by themselves.
+var lineOwn = map[string]bool{"id": true, "type": true, "path": true, "storage_id": true, "storagename": true, "name": true, "state": true,
+	"ownership": true, "create_time": true, "volume_type": true, "iface_id": true, "peer_device_type": true}
+
+// settingWords: what the consoles of HCI and SCP call a setting whose own
+// name says little.
+var settingWords = map[string]string{"aio": "async I/O mode", "forecast": "read cache", "storage_policy_id": "storage policy", "bridgename": "network",
+	"use_vblk": "Support VirtIO", "ostype": "guest type", "graphic_type": "display adapter", "cfgstorage": "datastore", "tpm_enabled": "TPM 2.0"}
+
+func settingWord(k string) string {
+	if w := settingWords[k]; w != "" {
+		return w
+	}
+	return strings.ReplaceAll(k, "_", " ")
+}
+
+// lineParts takes a disk's or a card's line apart: its first part (a disk's
+// file, a card's model and MAC address), and the others by name, with the
+// names in their order.
+func lineParts(s string) (first string, names []string, part map[string]string) {
+	parts := strings.Split(s, ",")
+	part = map[string]string{}
+	for _, p := range parts[1:] {
+		if kv := strings.SplitN(p, "=", 2); len(kv) == 2 {
+			names, part[kv[0]] = append(names, kv[0]), kv[1]
+		}
+	}
+	return parts[0], names, part
+}
+
+// Differences says in words which settings differ between two snapshots,
+// except the keys named in skip: "boot: dc -> cd", "disk ide0: async I/O mode
+// native -> not set". What was not there before and is there now is HCI's:
+// it writes out what it leaves at the default when it saves a VM.
 func Differences(before, after map[string]string, skip ...string) []string {
 	sk := map[string]bool{}
 	for _, k := range skip {
@@ -326,20 +374,93 @@ func Differences(before, after map[string]string, skip ...string) []string {
 	}
 	var out []string
 	for k := range keys {
-		if sk[k] || before[k] == after[k] {
+		b, a := before[k], after[k]
+		if sk[k] || b == a {
 			continue
 		}
-		b, a := before[k], after[k]
+		if isSlot(k, "ide") || isSlot(k, "scsi") || isSlot(k, "virtio") || isSlot(k, "sata") || isSlot(k, "net") {
+			if d := lineDifferences(k, b, a); d != "" {
+				out = append(out, d)
+			}
+			continue
+		}
 		if b == "" {
-			b = "(none)"
+			continue
 		}
 		if a == "" {
-			a = "(none)"
+			a = "not set"
 		}
-		out = append(out, fmt.Sprintf("%s: %s -> %s", k, b, a))
+		out = append(out, fmt.Sprintf("%s: %s -> %s", settingWord(k), b, a))
 	}
 	sort.Strings(out)
 	return out
+}
+
+// lineDifferences compares the line of a disk, a CD drive or a card before
+// and after, part by part; "" when nothing differs that somebody set.
+func lineDifferences(slot, before, after string) string {
+	kind := "disk"
+	switch {
+	case isSlot(slot, "net"):
+		kind = "network card"
+	case strings.Contains(before+after, "media=cdrom"):
+		kind = "CD drive"
+	}
+	bFirst, names, b := lineParts(before)
+	aFirst, _, a := lineParts(after)
+	var out []string
+	differ := func(what, was, is string) { out = append(out, fmt.Sprintf("%s %s -> %s", what, was, is)) }
+	if kind == "network card" && before != "" && after != "" {
+		card := func(s string) (model, mac string) {
+			kv := strings.SplitN(s+"=", "=", 3)
+			return kv[0], kv[1]
+		}
+		bModel, bMAC := card(bFirst)
+		aModel, aMAC := card(aFirst)
+		if bModel != aModel {
+			differ("model", bModel, aModel)
+		}
+		if !strings.EqualFold(bMAC, aMAC) {
+			differ("MAC address", bMAC, aMAC)
+		}
+	} else {
+		// A disk is known by its id: its file is another one after each
+		// snapshot that is made in HCI.
+		same := bFirst == aFirst
+		if b["id"] != "" && a["id"] != "" {
+			same = b["id"] == a["id"]
+		}
+		if !same {
+			there := func(s string) string {
+				if s == "" {
+					return "not there"
+				}
+				return s
+			}
+			return fmt.Sprintf("%s %s: %s -> %s", kind, slot, there(bFirst), there(aFirst))
+		}
+		if kind == "CD drive" {
+			return ""
+		}
+	}
+	for _, n := range names {
+		was, is := b[n], a[n]
+		if n == "size" && is != "" {
+			gb := func(line string) string { return fmt.Sprintf("%g GB", float64(sizeOf(line))/(1<<30)) }
+			was, is = gb(before), gb(after) // "40G" and "42949672960" are one size
+		}
+		if lineOwn[n] || was == is {
+			continue
+		}
+		if is == "" {
+			is = "not set"
+		}
+		differ(settingWord(n), was, is)
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s %s: %s", kind, slot, strings.Join(out, ", "))
 }
 
 // SetCDAndBoot puts cd into the VM's CD drive slot and sets its boot order,
@@ -378,26 +499,22 @@ func (c *Client) setCDAndBoot(vmid, slot, cd, boot string, more map[string]strin
 
 // PowerOn starts a VM and waits until HCI says it runs (recorded calls).
 func (c *Client) PowerOn(vmid string, timeout time.Duration) error {
+	c = c.patiently()
 	if s, _ := c.Status(vmid); s == "running" {
 		return nil
 	}
-	if err := c.power(vmid, "start"); err != nil {
-		return err
-	}
-	return c.waitStatus(vmid, "running", timeout)
+	return c.powerTo(vmid, "start", "running", timeout)
 }
 
 // PowerOff stops a VM at once (no shutdown inside the guest) and waits until
 // HCI says it is stopped (recorded calls). Only for a VM that runs the
 // hcimig boot image, which keeps nothing on its disks.
 func (c *Client) PowerOff(vmid string, timeout time.Duration) error {
+	c = c.patiently()
 	if s, _ := c.Status(vmid); s == "stopped" {
 		return nil
 	}
-	if err := c.power(vmid, "stop"); err != nil {
-		return err
-	}
-	return c.waitStatus(vmid, "stopped", timeout)
+	return c.powerTo(vmid, "stop", "stopped", timeout)
 }
 
 // BootImageOn makes sure the manager's boot image is on a datastore of this

@@ -90,6 +90,8 @@ type RecordMissDisk struct {
 	// nothing changed); Sampled: blocks outside them that were compared.
 	Areas   int   `json:"areas"`
 	Sampled int64 `json:"sampled,omitempty"`
+	// Zeros: those of Missed that read as zeros on the source.
+	Zeros int64 `json:"zeros,omitempty"`
 	// Where: for each missed block whose old content the receiver read
 	// before the repair (release 143), the 4 KiB pieces that differed and
 	// what holds each on the source, in words (transfer.DiskStats.MissedWhere).
@@ -130,17 +132,17 @@ type recordTrust struct {
 	Kind, Mech, Mode string
 	Proven           bool
 	From             string // default | settings | job
-	Note             string // the platform table's words on how far it got
+	Note             string // the platform table's sentence: what it was tested with
 }
 
 // recordTrust works it out. m.mu held.
 func (m *Manager) recordTrust(j *Job) recordTrust {
 	t := m.recordTrustOf(recordKind(m.Nodes[j.SourceNode]), memoMech(j.Memo), j.Params)
 	if t.Kind == "nutanix" && t.Proven && nutanixPDMode(j) == "existing" {
-		// Proven is hcimig's own protection domain. Snapshots inside a
+		// Tested is hcimig's own protection domain. Snapshots inside a
 		// domain somebody else made have not run on a real cluster.
 		t.Proven = false
-		t.Note = "proven with a protection domain of hcimig's own; hcimig's snapshots inside the VM's existing protection domain (setting \"existing\") have not run on a real cluster yet"
+		t.Note = "Tested only with a protection domain that hcimig made. Not yet with snapshots in the protection domain this VM is in already."
 		if t.From == "default" {
 			t.Mode = RecordChecked
 		}
@@ -294,15 +296,17 @@ func (m *Manager) compareFirst(j *Job) (bool, time.Duration) {
 	}
 	if j.RecordLost != nil {
 		// The new VM was restarted (from the boot image, as after going
-		// back) and knows nothing of its disks: without a compare first the
+		// back) and knows nothing of its disks, or the source's agent lost
+		// its record of what was written: without a compare first the
 		// final copy compares everything with the source off (the lab,
 		// 2026-12-11: 60 GiB, the compare the manager had queued waited
 		// behind another copy and the cutover went ahead of it).
 		return true, compareTime(j)
 	}
-	if m.attemptLeftNoRecord(j) {
-		// The same for a cutover that did not happen after its final copy:
-		// the compare runs first, while the source keeps running.
+	if m.attemptLeftNoRecord(j) || m.lastLeftNoRecord(j) {
+		// The same for a cutover that did not happen after its final copy,
+		// and after a copy that left no record (norecord.go): the compare
+		// runs first, while the source keeps running.
 		return true, compareTime(j)
 	}
 	t := m.recordTrust(j)
@@ -329,6 +333,9 @@ func (m *Manager) notTrustedWhy(j *Job) string {
 	if m.attemptLeftNoRecord(j) {
 		return attemptNoRecordWords
 	}
+	if m.lastLeftNoRecord(j) {
+		return lastNoRecordWords
+	}
 	if t := m.recordTrust(j); t.Proven {
 		if t.From == "job" {
 			return "this source's record of what changed is checked, as chosen for this machine"
@@ -347,11 +354,12 @@ func compareTime(j *Job) time.Duration {
 	return 0
 }
 
-// compareStarts works out when the compares before planned cutovers start:
-// each to end compareMargin before its planned time, with half again its
-// expected time to spare, and the copies of one platform host one after
-// the other (the host gives each one its turn; the manager may find it can
-// run more at once, so this is the late end). m.mu held.
+// compareStarts works out when the copies ahead of planned cutovers start (a
+// compare of everything, or a copy of what was written since the last one:
+// catchUpAhead): each to end compareMargin before its planned time, with half
+// again its expected time to spare, and the copies of one platform host one
+// after the other (the host gives each one its turn; the manager may find it
+// can run more at once, so this is the late end). m.mu held.
 func (m *Manager) compareStarts() map[string]time.Time {
 	if m.cmpStarts != nil && time.Since(m.cmpStartsAt) < 5*time.Second {
 		return m.cmpStarts
@@ -368,21 +376,23 @@ func (m *Manager) compareStartsNow() map[string]time.Time {
 	}
 	groups := map[string][]item{}
 	for _, j := range m.Jobs {
-		if j.CutoverPlan == nil || j.State == "done" || j.State == "cutover" {
+		plan := m.plannedAt(j)
+		if plan == nil || j.State == "done" || j.State == "cutover" || j.notAhead(*plan) {
 			continue
 		}
 		need, dur := m.compareFirst(j)
-		if !need {
-			continue
-		}
-		if dur <= 0 {
+		if need && dur <= 0 {
 			dur = time.Hour
+		} else if !need {
+			if need, dur = m.catchUpAhead(j); !need {
+				continue
+			}
 		}
 		key := turnKey(m.Nodes[j.SourceNode])
 		if key == "" {
 			key = "job/" + j.ID
 		}
-		groups[key] = append(groups[key], item{j, *j.CutoverPlan, dur * 3 / 2})
+		groups[key] = append(groups[key], item{j, *plan, dur * 3 / 2})
 	}
 	out := map[string]time.Time{}
 	for _, g := range groups {
@@ -401,23 +411,28 @@ func (m *Manager) compareStartsNow() map[string]time.Time {
 	return out
 }
 
-// compareTick starts the compare-everything copies ahead of planned
-// cutovers when their time has come. Called with the plan tick. m.mu held.
+// compareTick starts the copies ahead of planned cutovers (compareStarts)
+// when their time has come. Called with the plan tick. m.mu held.
 func (m *Manager) compareTick() {
 	now := time.Now()
 	var starts map[string]time.Time
 	for _, j := range m.Jobs {
-		if j.CutoverPlan == nil || j.State != "synced" || j.busy != "" || j.Paused || j.ThenCutover || j.AuditNext {
+		plan := m.plannedAt(j)
+		if plan == nil || j.State != "synced" || j.busy != "" || j.Paused || j.ThenCutover || j.AuditNext {
 			continue
 		}
 		if starts == nil {
 			starts = m.compareStarts()
 		}
 		at, ok := starts[j.ID]
-		if !ok || now.Before(at) || !now.Before(*j.CutoverPlan) {
+		if !ok || now.Before(at) || !now.Before(*plan) {
 			continue
 		}
 		if src := m.Nodes[j.SourceNode]; src == nil || !src.online() {
+			continue
+		}
+		if need, _ := m.compareFirst(j); !need {
+			m.copyAhead(j, *plan)
 			continue
 		}
 		j.AuditNext = true
@@ -427,7 +442,7 @@ func (m *Manager) compareTick() {
 		}
 		dur := compareTime(j)
 		j.logStep(trace.Info, "cutover.compare-first", trace.PhStart, fmt.Sprintf("the cutover planned for %s needs a compare-everything copy first: "+m.notTrustedWhy(j)+". It runs now (about %s), %s; the cutover then relies on the record only for the minutes since",
-			j.CutoverPlan.Format("2006-01-02 15:04 MST"), roundMin(dur), m.srcMeanwhile(j)), trace.F{"planned": *j.CutoverPlan, "expected_s": int64(dur.Seconds())})
+			plan.Format("2006-01-02 15:04 MST"), roundMin(dur), m.srcMeanwhile(j)), trace.F{"planned": *plan, "expected_s": int64(dur.Seconds())})
 		m.save()
 	}
 }
@@ -556,6 +571,10 @@ type planCompareView struct {
 func (m *Manager) planCompares(ids []string) planCompareView {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.planComparesLocked(ids)
+}
+
+func (m *Manager) planComparesLocked(ids []string) planCompareView {
 	m.cmpStarts = nil
 	starts := m.compareStarts()
 	v := planCompareView{Late: []string{}, Unknown: []string{}}
@@ -564,6 +583,11 @@ func (m *Manager) planCompares(ids []string) planCompareView {
 		at, ok := starts[id]
 		if !ok {
 			continue
+		}
+		if j := m.Jobs[id]; j != nil {
+			if need, _ := m.compareFirst(j); !need {
+				continue // only what was written since its last copy is copied ahead
+			}
 		}
 		v.Count++
 		if v.From == nil || at.Before(*v.From) {
@@ -595,14 +619,20 @@ func roundMin(d time.Duration) string {
 	if d < time.Minute {
 		return "under a minute"
 	}
-	return fmt.Sprintf("%d min", int(d.Round(time.Minute).Minutes()))
+	if n := int(d.Round(time.Minute).Minutes()); n < 120 {
+		return fmt.Sprintf("%d min", n)
+	} else if n%60 == 0 {
+		return fmt.Sprintf("%d h", n/60)
+	} else {
+		return fmt.Sprintf("%d h %d min", n/60, n%60)
+	}
 }
 
 // recordMissed handles a copy whose record was caught wrong: what was found
 // is kept and said loudly. NoMemo (every later copy compares everything)
 // is set too. m.mu held.
-func (m *Manager) recordMissed(j *Job, p *Pass, res *transfer.SendResult, audit bool) {
-	var total int64
+func (m *Manager) recordMissed(j *Job, p *Pass, res *transfer.SendResult, audit, ended bool) {
+	var total, zeros int64
 	src := m.Nodes[j.SourceNode]
 	t := m.recordTrust(j)
 	rm := &RecordMiss{At: time.Now().UTC(), Pass: j.PassNo, Kind: t.Kind, Mech: t.Mech, Mode: t.Mode, Audit: audit}
@@ -624,8 +654,8 @@ func (m *Manager) recordMissed(j *Job, p *Pass, res *transfer.SendResult, audit 
 		if d.RecordMissed == 0 {
 			continue
 		}
-		total += d.RecordMissed
-		rd := RecordMissDisk{Disk: d.Disk, Size: d.Size, Missed: d.RecordMissed, MissedAt: d.MissedAt, Areas: d.RecordAreas, Sampled: d.Sampled}
+		total, zeros = total+d.RecordMissed, zeros+d.MissedZeros
+		rd := RecordMissDisk{Disk: d.Disk, Size: d.Size, Missed: d.RecordMissed, MissedAt: d.MissedAt, Areas: d.RecordAreas, Sampled: d.Sampled, Zeros: d.MissedZeros}
 		for i, w := range d.MissedWhere {
 			if i == 16 {
 				break
@@ -649,8 +679,20 @@ func (m *Manager) recordMissed(j *Job, p *Pass, res *transfer.SendResult, audit 
 	if audit {
 		by = "the compare-everything copy"
 	}
-	j.logStep(trace.Error, "source.record-missed", trace.PhFail, fmt.Sprintf("the change record of %s missed %d block(s) (found by %s): repaired; short cutovers are off for this machine, every later copy compares everything%s%s",
-		how, total, by, missWhereWords(rm), writersMissWords(rm)), trace.F{"kind": rm.Kind, "mech": rm.Mech, "missed": total, "audit": audit, "disks": len(rm.Disks), "writer_sets": rm.Writers})
+	if zeros > 0 {
+		by += fmt.Sprintf("; %d of them read as zeros on the source", zeros)
+	}
+	j.logStep(trace.Error, "source.record-missed", trace.PhFail, fmt.Sprintf("the change record of %s missed %d block(s) (found by %s): %s; short cutovers are off for this machine, every later copy compares everything%s%s",
+		how, total, by, missRepaired(ended), missWhereWords(rm), writersMissWords(rm)), trace.F{"kind": rm.Kind, "mech": rm.Mech, "missed": total, "audit": audit, "disks": len(rm.Disks), "writer_sets": rm.Writers, "zeros": zeros})
+}
+
+// missRepaired: whether the new VM has the missed blocks by now: only once
+// the copy that found them, or a later one, has ended well.
+func missRepaired(yes bool) string {
+	if yes {
+		return "repaired"
+	}
+	return "not repaired yet, the next copy sends them"
 }
 
 // missWhereWords: where exactly the missed blocks differed, as the copy found
@@ -704,7 +746,7 @@ func writersMissWords(rm *RecordMiss) string {
 // apart: there was nothing to judge it by, and "all of it" was said of
 // such a disk too (the lab, 2026-12-07).
 func verifySplit(res *transfer.SendResult, f trace.F) string {
-	var inRec, notRec, noRec int64
+	var inRec, notRec, noRec, zeros int64
 	asked, nNo := false, 0
 	for _, d := range res.Disks {
 		if d.Blocks == 0 {
@@ -725,6 +767,7 @@ func verifySplit(res *transfer.SendResult, f trace.F) string {
 		}
 		inRec += in * bs
 		notRec += d.RecordMissed * bs
+		zeros += d.UnnamedZeros
 	}
 	if !asked || inRec+notRec == 0 {
 		return ""
@@ -734,6 +777,9 @@ func verifySplit(res *transfer.SendResult, f trace.F) string {
 	if noRec > 0 {
 		f["repaired_no_record"] = noRec
 		apart = fmt.Sprintf("; %s more on %d disk(s) the source keeps no record of writes for: nothing to judge those by", transfer.Human(noRec), nNo)
+	}
+	if zeros > 0 {
+		apart += fmt.Sprintf("; besides, the record had left out %d block(s) that read as zeros on the source", zeros)
 	}
 	if notRec == 0 {
 		if apart != "" {

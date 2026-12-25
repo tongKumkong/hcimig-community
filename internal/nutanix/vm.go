@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"hcimig/internal/inventory"
 )
@@ -196,6 +197,8 @@ type vmConfig struct {
 	VMNICs          []vmNIC      `json:"vm_nics"`
 	GPUsAssigned    bool         `json:"gpus_assigned"`
 	VMGPUs          []vmGPU      `json:"vm_gpus"`
+	// CBRNot: why the cluster cannot say what changed on this VM's disks.
+	CBRNot string `json:"cbr_not_capable_reason"`
 }
 
 // specDisks returns the disks of a snapshot's vm_create_spec, whichever
@@ -266,12 +269,15 @@ type vdisk struct {
 	Size       int64
 	Shared     bool
 	Container  string // storage_container_uuid
+	// VolumeGroup: the uuid of the volume group it belongs to ("": the VM's own).
+	VolumeGroup string
 }
 
 func diskKey(bus string, index int) string { return bus + "." + strconv.Itoa(index) }
 
-// sortedDisks returns the data disks in bus/index order and the problems of
-// the ones that are left out (CD-ROMs are skipped silently).
+// sortedDisks returns the data disks in bus/index order, those that belong to
+// a volume group attached to the VM (volumeGroups), and the problems of the
+// ones that are left out (CD-ROMs are skipped silently).
 func sortedDisks(v *vmConfig) (disks []vdisk, vgDisks []vdisk, notes []string) {
 	for i := range v.VMDiskInfo {
 		d := &v.VMDiskInfo[i]
@@ -285,8 +291,8 @@ func sortedDisks(v *vmConfig) (disks []vdisk, vgDisks []vdisk, notes []string) {
 		}
 		switch {
 		case a != nil && a.VolumeGroupUUID != "":
+			vd.VolumeGroup = a.VolumeGroupUUID
 			vgDisks = append(vgDisks, vd)
-			notes = append(notes, fmt.Sprintf("disk %s belongs to volume group %s attached to the VM; volume-group disks are not part of the VM's own disks and are NOT copied. Copy that data separately", vd.Label, a.VolumeGroupUUID))
 			continue
 		case d.IsEmpty:
 			notes = append(notes, fmt.Sprintf("disk %s is reported empty (no backing disk) and is skipped", vd.Label))
@@ -354,9 +360,8 @@ func (c *Client) ListVMsContext(ctx context.Context) ([]VMSummary, error) {
 	var out []VMSummary
 	for i := range vms {
 		v := &vms[i]
-		s := VMSummary{UUID: v.UUID, Name: v.Name, PowerState: strings.ToUpper(v.PowerState), Description: v.Description,
-			GuestOS: v.GuestOS, CPUs: v.cpus(), MemoryMB: int64(v.MemoryMB), HostUUID: v.HostUUID,
-			Cluster: c.about.Name}
+		s := *v.summary()
+		s.Cluster = c.about.Name
 		if v.HostUUID != "" {
 			s.Host = name(v.HostUUID)
 		}
@@ -379,6 +384,12 @@ func (c *Client) ListVMsContext(ctx context.Context) ([]VMSummary, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
 	return out, nil
+}
+
+// summary: what the VM's description alone says.
+func (v *vmConfig) summary() *VMSummary {
+	return &VMSummary{UUID: v.UUID, Name: v.Name, PowerState: strings.ToUpper(v.PowerState), Description: v.Description,
+		GuestOS: v.GuestOS, CPUs: v.cpus(), MemoryMB: int64(v.MemoryMB), HostUUID: v.HostUUID}
 }
 
 const pageSize = 200
@@ -437,9 +448,10 @@ func (c *Client) allVMs(ctx context.Context) ([]vmConfig, error) {
 // vmInfo is everything Inventory and Open need about a VM.
 type vmInfo struct {
 	cfg      vmConfig
-	disks    []vdisk // data disks in bus/index order
-	vgDisks  []vdisk
-	boot     int // index in disks of the configured boot disk, -1 if none
+	disks    []vdisk               // data disks in bus/index order
+	vgDisks  []vdisk               // of volume groups, as the VM's own disk list names them
+	stay     []inventory.OtherDisk // the disks of its volume groups (volumeGroups)
+	boot     int                   // index in disks of the configured boot disk, -1 if none
 	notes    []string
 	networks map[string]string
 	// pds: the cluster's protection domains (pdErr when they could not be
@@ -449,12 +461,14 @@ type vmInfo struct {
 	// inPD: the protection domain hcimig did not make that holds the VM
 	// (nil when none does, or the list could not be read).
 	inPD *pdDTO
+	// The cluster, for the turns of the copies (Client.storage).
+	cluster string
+	nodes   int
+	partial bool // a list of the cluster could not be read
 }
 
-// vmInfo reads one VM (GET v2.0 /vms/{uuid} with disk and NIC
-// configuration) plus, best effort, network names, volume groups and
-// protection domains for the notes.
-func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
+// vmConfig reads the VM's own description: one call.
+func (c *Client) vmConfig(ctx context.Context, id string) (*vmConfig, error) {
 	if id == "" {
 		return nil, fmt.Errorf("nutanix: no VM uuid")
 	}
@@ -474,7 +488,20 @@ func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
 	if v.UUID != id {
 		return nil, fmt.Errorf("nutanix: GET v2.0/vms/%s answered with VM %s (%q)", id, v.UUID, v.Name)
 	}
+	return &v, nil
+}
+
+// vmInfo reads one VM (GET v2.0 /vms/{uuid} with disk and NIC
+// configuration) plus, best effort, network names, volume groups and
+// protection domains for the notes.
+func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
+	cfg, err := c.vmConfig(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	v := *cfg
 	vi := &vmInfo{cfg: v, networks: map[string]string{}}
+	vi.cluster, vi.nodes = c.storage()
 	vi.disks, vi.vgDisks, vi.notes = sortedDisks(&v)
 	vi.boot = bootIndex(&v, vi.disks)
 
@@ -494,6 +521,7 @@ func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
 			} `json:"entities"`
 		}
 		if _, err := c.call(ctx, "GET", v2Base, "/networks", nil, nil, &nl); err != nil {
+			vi.partial = true
 			c.logf("nutanix: reading network names (NICs keep their network uuid): %v", err)
 		} else {
 			for _, n := range nl.Entities {
@@ -530,17 +558,40 @@ func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
 	if ps := strings.ToUpper(v.PowerState); ps != "" && ps != "ON" && ps != "OFF" {
 		vi.notes = append(vi.notes, "power state is "+ps)
 	}
-	vi.notes = append(vi.notes, c.volumeGroupNotes(ctx, id, vi.vgDisks)...)
+	stay, err := c.volumeGroups(ctx, id, vi.vgDisks)
+	if err != nil {
+		vi.partial = true
+		vi.notes = append(vi.notes, "could not check for attached volume groups (their disks would not be copied): "+err.Error())
+		// Those of the last whole look keep their names: a person's word that
+		// they stay behind is for these names.
+		c.kmu.Lock()
+		if l := c.last; l.vm == id && l.m != nil && len(l.m.StayBehind) >= len(stay) {
+			stay = l.m.StayBehind
+		}
+		c.kmu.Unlock()
+	}
+	vi.stay = stay
 	vi.pds, vi.pdErr = c.listPDs(ctx)
+	vi.partial = vi.partial || vi.pdErr != nil
 	vi.notes = append(vi.notes, protectionNotes(vi.pds, vi.pdErr, id)...)
 	vi.inPD = foreignPD(vi.pds, id)
 	return vi, nil
 }
 
-// volumeGroupNotes lists volume groups attached to the VM (GET v2.0
-// /volume_groups, attachment_list[].vm_uuid) that are not already reported
-// through the VM's disks.
-func (c *Client) volumeGroupNotes(ctx context.Context, vm string, vgDisks []vdisk) []string {
+// volumeGroups lists the disks of the volume groups attached to the VM (GET
+// v2.0 /volume_groups, attachment_list[].vm_uuid, or named by the VM's own
+// disk list). They are no part of the VM: neither its snapshot nor its
+// protection domain holds them, so no copy has them. What the VM's disk list
+// alone names is returned with the error too.
+func (c *Client) volumeGroups(ctx context.Context, vm string, vgDisks []vdisk) ([]inventory.OtherDisk, error) {
+	named := map[string][]vdisk{} // by volume group, not seen in the list yet
+	var order []string
+	for _, d := range vgDisks {
+		if named[d.VolumeGroup] == nil {
+			order = append(order, d.VolumeGroup)
+		}
+		named[d.VolumeGroup] = append(named[d.VolumeGroup], d)
+	}
 	var l struct {
 		Entities []struct {
 			UUID        string `json:"uuid"`
@@ -549,30 +600,36 @@ func (c *Client) volumeGroupNotes(ctx context.Context, vm string, vgDisks []vdis
 				VMUUID string `json:"vm_uuid"`
 			} `json:"attachment_list"`
 			Disks []struct {
-				Size *num `json:"vmdisk_size_bytes"`
+				Index int  `json:"index"`
+				Size  *num `json:"vmdisk_size_bytes"`
 			} `json:"disk_list"`
 		} `json:"entities"`
 	}
-	if _, err := c.call(ctx, "GET", v2Base, "/volume_groups", nil, nil, &l); err != nil {
-		return []string{"could not check for attached volume groups (their disks would not be copied): " + err.Error()}
-	}
-	var notes []string
+	_, err := c.call(ctx, "GET", v2Base, "/volume_groups", nil, nil, &l)
+	var out []inventory.OtherDisk
 	for _, vg := range l.Entities {
+		mine := named[vg.UUID] != nil
 		for _, a := range vg.Attachments {
-			if a.VMUUID != vm {
-				continue
+			mine = mine || a.VMUUID == vm
+		}
+		if !mine || len(vg.Disks) == 0 {
+			continue
+		}
+		delete(named, vg.UUID)
+		for _, d := range vg.Disks {
+			o := inventory.OtherDisk{Name: fmt.Sprintf("%s disk %d", vg.Name, d.Index), On: fmt.Sprintf("volume group %q", vg.Name)}
+			if d.Size != nil {
+				o.Size = int64(*d.Size)
 			}
-			var bytes int64
-			for _, d := range vg.Disks {
-				if d.Size != nil {
-					bytes += int64(*d.Size)
-				}
-			}
-			notes = append(notes, fmt.Sprintf("volume group %q (%s, %d disk(s), %d bytes) is attached to this VM; its disks are not part of the VM's own disks and are NOT copied", vg.Name, vg.UUID, len(vg.Disks), bytes))
-			break
+			out = append(out, o)
 		}
 	}
-	return notes
+	for _, id := range order {
+		for _, d := range named[id] {
+			out = append(out, inventory.OtherDisk{Name: d.Label, Size: d.Size, On: "volume group " + id})
+		}
+	}
+	return out, err
 }
 
 // protectionNotes reports protection domains that list the VM (GET v2.0
@@ -591,6 +648,8 @@ func protectionNotes(pds []pdDTO, err error, vm string) []string {
 	return notes
 }
 
+func (v *vmInfo) running() bool { return !strings.EqualFold(v.cfg.PowerState, "OFF") }
+
 // machine builds the inventory: data disks in bus/index order, the boot
 // disk marked (boot configuration, else the first disk) but not yet moved
 // to the front.
@@ -598,7 +657,7 @@ func (v *vmInfo) machine() *inventory.Machine {
 	cfg := &v.cfg
 	m := &inventory.Machine{
 		Platform: "nutanix", Hostname: cfg.Name, OS: cfg.GuestOS, Firmware: "bios", CPUs: cfg.cpus(), MemoryMB: int64(cfg.MemoryMB),
-		AgentInfo: "agentless Nutanix AHV (untested)",
+		AgentInfo: "agentless Nutanix AHV", StorageCluster: v.cluster, StorageNodes: v.nodes, OffFirst: true,
 		Tracking: &inventory.Tracking{Short: false, How: "none (whole-disk compare)",
 			Why: "Prism Element reports changed regions only between protection-domain snapshots (seen on AOS 7.3), and this copy was not read through one: it read the whole disk and sent only the blocks that differ"},
 	}
@@ -630,6 +689,7 @@ func (v *vmInfo) machine() *inventory.Machine {
 		}
 		m.NICs = append(m.NICs, inventory.NIC{Name: fmt.Sprintf("nic%d", i), MAC: strings.ToLower(n.MacAddress), Network: net})
 	}
+	m.StayBehind = v.stay
 	m.Notes = append(m.Notes, v.notes...)
 	return m
 }
@@ -651,6 +711,11 @@ func (c *Client) InventoryContext(ctx context.Context, vm string) (*inventory.Ma
 	m := v.machine()
 	m.Disks = inventory.OrderBootFirst(m.Disks)
 	m.TPM = c.vtpm(ctx, vm)
+	if !v.partial {
+		c.kmu.Lock()
+		c.last = looked{vm: vm, cfg: v.cfg, m: copyOf(m), at: time.Now()}
+		c.kmu.Unlock()
+	}
 	return m, nil
 }
 

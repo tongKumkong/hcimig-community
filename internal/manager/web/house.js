@@ -111,8 +111,9 @@
         pick.value = '';
       });
       card.appendChild(el('div', { class: 'hk-restore' }, el('h4', { class: 'acct-k' }, t('hk.rs.title')), el('p', { class: 'small muted' }, t('hk.rs.intro')),
-        R.staged ? U.callout('ok', t('hk.rs.staged'), el('div', null, el('p', { class: 'server-text', 'data-restore-applies': '1' }, R.staged.applies),
-          el('p', { class: 'small muted' }, t('hk.rs.what', { jobs: R.staged.jobs, archived: R.staged.archived, id: R.staged.manager_id }))), { icon: 'clock', role: 'status' }) : null,
+        R.staged ? U.callout(R.staged.note ? 'warn' : 'ok', t('hk.rs.staged'), el('div', null, el('p', { class: 'server-text', 'data-restore-applies': '1' }, R.staged.applies),
+          el('p', { class: 'small muted' }, t('hk.rs.what', { jobs: R.staged.jobs, archived: R.staged.archived, id: R.staged.manager_id })),
+          R.staged.note ? el('p', { class: 'server-text', 'data-restore-note': '1' }, R.staged.note) : null), { icon: 'clock', role: 'status' }) : null,
         R.err ? el('p', { class: 'field-error server-text', role: 'alert', 'data-restore-refusal': '1' }, icon('alert'), R.err) : null,
         el('div', { class: 'row' }, pick, el('label', { for: 'rs-file', class: 'btn btn-secondary btn-sm', tabindex: '0', role: 'button', 'data-restore-pick': '1',
           on: { keydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick.click(); } } } }, icon('refresh'), el('span', { class: 'btn-label' }, t('hk.rs.pick'))))));

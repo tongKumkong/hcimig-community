@@ -1,6 +1,6 @@
 #!/bin/sh
 # Test the "no Found New Hardware at every sign-in" and "USB pointer device" parts of
-# bootimg/rootfs/usr/lib/hcimig/finalize.sh (win_quiet_hw, win_usb_pointer, hw_cmd_lines and
+# bootimg/rootfs/usr/lib/hcimig/finalize.sh (win_quiet_hw, win_usb_pointer, win_cpu_drivers, hw_cmd_lines and
 # the one-time service of the "guesttools" block) in a container:
 #   scripts/test-finalize-winhw.sh
 # A directory stands in for the mounted Windows volume, with SYSTEM and
@@ -35,7 +35,9 @@ label_like() { :; }
 declare -A OPT
 opt()  { local v=${OPT[$1]:-}; echo "${v:-$2}"; }
 eval "$(sed -n '/^ci() {/,/^}/p' "$FIN")"
-for b in winvirtio guesttools; do eval "$(sed -n "/^# BEGIN $b/,/^# END $b/p" "$FIN")"; done
+# What writes a registry file (hcimig hive) has its own test: test-finalize-winwrite.sh.
+HCIMIG_BIN=$T/hcimig; printf '#!/bin/sh\ncase "$2" in settle) cp "$3" "$4"; echo clean ;; put) cat "$3" > "$4" ;; esac\n' > "$HCIMIG_BIN"; chmod +x "$HCIMIG_BIN"
+for b in winwrite winvirtio guesttools; do eval "$(sed -n "/^# BEGIN $b/,/^# END $b/p" "$FIN")"; done
 type win_quiet_hw >/dev/null 2>&1 && type hw_cmd_lines >/dev/null 2>&1 && type firstboot_windows >/dev/null 2>&1 && ok "the functions load on their own" || { fail "functions not found"; exit 1; }
 sed -n '/^cat > "\$T\/mkhive.py"/,/^PY$/p' /src/scripts/test-finalize-winvirtio.sh | sed '1d;$d' > "$T/mkhive.py"
 
@@ -58,10 +60,12 @@ run() {
   REG=$T/out.reg; printf 'Windows Registry Editor Version 5.00\r\n\r\n' > "$REG"
   win_quiet_hw "$R"
   win_usb_pointer "$R" "$H" ControlSet001 "$REG"
+  win_cpu_drivers "$R" "$H" ControlSet001 "$REG"
   firstboot_windows "$R" ControlSet001 "$REG"
   [ "$FIRSTBOOT_PLACED" = 1 ] && { hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$H" "$REG" 2>"$T/err" || fail "the service lines do not merge: $(cat "$T/err")"; }
   HWC=$(tr -d "\r" 2>/dev/null < "$FB/hcimig-hw.cmd"); RUNS=$(tr -d "\r" 2>/dev/null < "$FB/hcimig-run.cmd")
 }
+CPUINFO=/dev/null # no virtual processor, but where a test says so
 svc() { hivexget "$H" '\ControlSet001\Services\hcimig-vmtools' "$1" 2>/dev/null | tr -d '\r'; }
 # ptr: the tablet entry's ConfigFlags in the hive, as a number ("" = no entry).
 ptr() { local v; v=$(hivexget "$H" '\ControlSet001\Enum\USB\Vid_0627&Pid_0001\28754-0000:00:18.7-7' ConfigFlags 2>/dev/null | tr -dc '0-9a-fA-Fx'); [ -n "$v" ] && echo $(( v )); }
@@ -92,7 +96,7 @@ case "$SCAN" in *'in (PCI ACPI)'*'Enum\%%B'*'if /i not "%%I"=="%%D" call :quiet 
 q=$(printf '%s\n' "$HWC" | sed -n '/^:quiet$/,$p')
 s=$(printf '%s\n' "$q" | grep -n -F '/v Service' | cut -d: -f1); d=$(printf '%s\n' "$q" | grep -n -F '/v Driver' | cut -d: -f1); w=$(printf '%s\n' "$q" | grep -n -F 'reg add' | cut -d: -f1)
 [ -n "$s" ] && [ -n "$d" ] && [ -n "$w" ] && [ "$s" -lt "$w" ] && [ "$d" -lt "$w" ] && ok "a device with a driver is left before anything is written" || fail "driver checks: $q"
-[ "$(printf '%s\n' "$HWC" | grep -c 'reg add')" = 2 ] && printf '%s\n' "$q" | grep -qF 'reg add "%~1" /v ConfigFlags /t REG_DWORD /d 64 /f' && ok "the one thing written: ConfigFlags 0x40 on that device" || fail "writes: $(printf '%s\n' "$HWC" | grep 'reg add')"
+[ "$(printf '%s\n' "$HWC" | grep -c 'reg add')" = 3 ] && printf '%s\n' "$q" | grep -qF 'reg add "%~1" /v ConfigFlags /t REG_DWORD /d 64 /f' && ok "the one thing written here: ConfigFlags 0x40 on that device (the others are the pointer's and the processor drivers')" || fail "writes: $(printf '%s\n' "$HWC" | grep 'reg add')"
 printf '%s\n' "$HWC" | grep -q 'reg delete\|sc \|del \|netsh' && fail "the device script does more than it says" || ok "nothing is deleted or configured otherwise"
 printf '%s\n' "$q" | grep -F 'reg add' | grep -qF '>> "%HWLOG%"' && ok "every device changed is named in the log" || fail "no log line per device"
 [ "$(printf '%s\n' "$HWC" | grep -c '^call :all$')" = 2 ] && [ "$(printf '%s\n' "$HWC" | grep -c '^call :scan$')" = 1 ] && ok "done at once and once more later" || fail "passes: $(printf '%s\n' "$HWC" | grep -c '^call :all$')"
@@ -340,5 +344,51 @@ v=$(printf '%s\n' "$RUNS" | grep -n -F 'call "%FB%\hcimig-vss.cmd"' | cut -d: -f
 [ -n "$v" ] && [ -n "$d" ] && [ "$v" -lt "$d" ] && ok "with the other parts: network and stores first, then the policy" || fail "order: vss ${v:-none}, disks ${d:-none}"
 [ "$(grep -n '^  win_disks_online "\$P"' "$FIN" | cut -d: -f1)" -lt "$(grep -n '^  firstboot_windows "\$P"' "$FIN" | cut -d: -f1)" ] && ok "the adaptation calls it before the one-time service is written" || fail "win_disks_online is not called in time"
 OPT=(); VSS_SCHEDULED=""; DISKS_SCHEDULED=""; unset NDISK
+
+# 12. The drivers of a real processor, in a Windows before Vista on a virtual one.
+echo "flags : fpu hypervisor sse2" > "$T/virtual"
+sta() { hivexget "$H" "\\ControlSet001\\Services\\$1" "${2:-Start}" 2>/dev/null | tr -d '\r'; }
+# seed NAME BUILD: a laptop's Windows that had an AMD board before.
+seed() {
+  win "$1" "$2"
+  { printf 'Windows Registry Editor Version 5.00\r\n\r\n'
+    regchain 'HKEY_LOCAL_MACHINE\SYSTEM' ControlSet001 Enum ACPI
+    while read -r dev guid service; do
+      regchain 'HKEY_LOCAL_MACHINE\SYSTEM\ControlSet001\Enum\ACPI' "$dev"
+      printf '[HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Enum\\ACPI\\%s\\_0]\r\n"ClassGUID"="%s"\r\n"Service"="%s"\r\n\r\n' "$dev" "$guid" "$service"
+    done <<'DEVICES'
+GenuineIntel_-_x86_Family_6_Model_13_Stepping_8 {50127DC3-0F36-415E-A6CC-4CB3BE910B65} intelppm
+AuthenticAMD_-_x86_Family_15_Model_47_Stepping_2 {50127dc3-0f36-415e-a6cc-4cb3be910b65} AmdK8
+PNP0C0A {72631E54-78A4-11D0-BCF7-00AA00B7B32A} CmBatt
+DEVICES
+    for service in intelppm:1 AmdK8:1 CmBatt:3; do
+      printf '[HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Services\\%s]\r\n"Type"=dword:00000001\r\n"Start"=dword:0000000%s\r\n"Group"="Extended Base"\r\n\r\n' "${service%:*}" "${service#*:}"
+    done
+  } > "$T/e.reg"
+  hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$H" "$T/e.reg" 2>"$T/err" || fail "$1: seed of the processors: $(cat "$T/err")"
+}
+CPUINFO=$T/virtual; OPT=([quiet_new_hardware]=0 [usb_pointer_off]=0)
+seed cpu 2600; run
+is "$(sta intelppm) $(sta AmdK8) $(sta Processor)" "4 4 4" "every driver of a processor it knew is off, and the one Windows takes for a new one"
+is "$(sta intelppm Type) $(sta intelppm Group)" "1 Extended Base" "their other values stay"
+is "$(sta CmBatt)" 3 "another ACPI device's driver is left alone"
+has 'Their Start value before: Intelppm (1), Processor (not there), AmdK8 (1).' "$T/log" "the record has the way back"
+has '##hcimig step=registry status=fact key=processor_drivers msg=off (Start=4), before: Intelppm (1), Processor (not there), AmdK8 (1)' "$T/log" "a fact line for the bundle"
+is "$WARNINGS" 0 "no warning"
+[ "$(printf '%s\n' "$HWC" | grep -c '^call :cpu$')" = 1 ] && ! printf '%s\n' "$HWC" | grep -qx 'call :scan\|call :pointer' && ok "the first start looks at them, and at nothing that was switched off" || fail "calls: $(printf '%s\n' "$HWC" | grep '^call')"
+C=$(printf '%s\n' "$HWC" | sed -n '/^:cpu$/,/^:scan$/p')
+case "$C" in *'call :cpuoff Intelppm'*'call :cpuoff Processor'*'/v ClassGUID 2>nul | findstr /i /c:"{50127DC3-0F36-415E-A6CC-4CB3BE910B65}" >nul || goto :eof'*'call :cpuoff "%%S"'*) ok "it looks for the two names and for what the processor of the new VM got" ;; *) fail "processor lines: $C" ;; esac
+[ "$(printf '%s\n' "$C" | grep -n 'if not defined ST goto :eof\|=="0x4" goto :eof\|^reg add ' | cut -d: -f2- | cut -c1-14 | tr '\n' '|')" = 'if not defined|if "%ST%"=="0x|reg add "HKLM\|' ] && ok "a driver that is not there or is off already is left alone" || fail "order: $C"
+printf '%s\n' "$C" | grep -q 'reg delete\|sc ' && fail "it deletes or stops something" || ok "nothing is deleted"
+seed again 3790; sed -i 's/"Start"=dword:00000001/"Start"=dword:00000004/' "$T/e.reg"; hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$H" "$T/e.reg"; run
+has 'before: Intelppm (4), Processor (not there), AmdK8 (4).' "$T/log" "off already: said as it is"
+is "$(sta Processor)" 4 "and the one Windows would take instead is off too"
+seed vista 6002; run
+is "$(sta intelppm) $(sta AmdK8) $(sta Processor)" "1 1 " "Vista / Server 2008 and later: left alone"
+[ -z "$HW_CPU" ] && [ -z "$FIRSTBOOT_PLACED" ] && ok "and nothing is placed" || fail "placed on Vista"
+CPUINFO=/dev/null; seed real 3790; run
+is "$(sta intelppm) $(sta AmdK8) $(sta Processor)" "1 1 " "a new machine that is a real one keeps them"
+[ "$(grep -n '^  win_cpu_drivers "\$P"' "$FIN" | cut -d: -f1)" -lt "$(grep -n '^  firstboot_windows "\$P"' "$FIN" | cut -d: -f1)" ] && ok "the adaptation calls it before the one-time service is written" || fail "win_cpu_drivers is not called in time"
+OPT=()
 
 [ "$FAILS" = 0 ] && echo "PASS" || { echo "$FAILS FAILED"; exit 1; }

@@ -60,7 +60,7 @@ func TestCutoverSwitchesBeforeTheSourceIsShutDown(t *testing.T) {
 	m.Dests["o"] = &Destination{Name: "o", Driver: "order-test"}
 	run := func(id string, start bool, switchErr, startErr error) (*Job, *Node) {
 		calls = nil
-		src := &Node{ID: "src-" + id, Name: id, Kind: "agent", LastSeen: time.Now(), Machine: &inventory.Machine{Platform: "linux"}, wake: make(chan struct{}, 1)}
+		src := &Node{ID: "src-" + id, Name: id, Kind: "agent", LastSeen: time.Now(), tookAt: takesOrders, Machine: &inventory.Machine{Platform: "linux"}, wake: make(chan struct{}, 1)}
 		m.Nodes[src.ID] = src
 		drv = orderDriver{calls: &calls, src: src, switchErr: switchErr, startErr: startErr}
 		j := &Job{ID: id, Name: id, Destination: "o", State: "cutover", StartDest: start, ShutdownSrc: true, SourceNode: src.ID,
@@ -117,7 +117,7 @@ func TestCutoverSwitchesBeforeTheSourceIsShutDown(t *testing.T) {
 	}
 
 	j, src = run("start-fails", true, nil, errors.New("no memory on the host"))
-	if j.State != "failed" || j.FailedStep != "power.dest-on" || !told(src) || !strings.Contains(j.Detail, "could not be started") || !strings.Contains(j.Detail, "already told to shut down") {
+	if j.State != "failed" || j.FailedStep != "power.dest-on" || !told(src) || !strings.Contains(j.Detail, "could not be started") || j.StartRefused == "" {
 		t.Fatalf("start fails: %q step=%q %q", j.State, j.FailedStep, j.Detail)
 	}
 
@@ -141,6 +141,22 @@ func TestCutoverSwitchesBeforeTheSourceIsShutDown(t *testing.T) {
 	m.mu.Lock()
 	if err == nil {
 		t.Fatal("a VM that still copies must not be started")
+	}
+}
+
+// takesAndSaysNothing: a source that fetches its order and is not heard of
+// again.
+func takesAndSaysNothing(m *Manager, src *Node, done chan struct{}) {
+	defer close(done)
+	for i := 0; i < 5000; i++ {
+		m.mu.Lock()
+		if len(src.queue) > 0 {
+			src.queue, src.tookAt = nil, time.Now()
+			m.mu.Unlock()
+			return
+		}
+		m.mu.Unlock()
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -193,7 +209,7 @@ func TestNewVMStartsWhenTheSourceIsOff(t *testing.T) {
 				}
 			}()
 		} else {
-			close(done)
+			go takesAndSaysNothing(m, src, done)
 		}
 		t0 := time.Now()
 		m.passDone(j, &transfer.SendResult{FinalizeOK: true, FinalizeLog: "[finalize] RESULT virtio=yes"}, "")
@@ -218,12 +234,12 @@ func TestNewVMStartsWhenTheSourceIsOff(t *testing.T) {
 	if took > time.Second || !strings.Contains(log(j), "the source is off (its platform said so") {
 		t.Fatalf("started when the platform said off: took %s\n%s", took, log(j))
 	}
-	// The platform says the shutdown failed: the new VM is NOT started (the
+	// The platform says the shutdown failed: the new VM is not started (the
 	// two would be on the network with one address). A person who has shut
 	// the source down by hand starts it; the record says on whose word.
 	held = true
 	j, took = run("said-failed", "hyperv", "fail")
-	if took > time.Second || !strings.Contains(log(j), "THE SOURCE COULD NOT BE SHUT DOWN") || !strings.Contains(log(j), "The new VM was NOT started") || j.SourceHold.Why != "failed" || !j.SourceHold.Again {
+	if took > time.Second || !strings.Contains(log(j), "the source could not be shut down") || !strings.Contains(log(j), "The new VM was not started") || j.SourceHold.Why != "failed" || !j.SourceHold.Again {
 		t.Fatalf("a failed shutdown holds the new VM: took %s hold=%+v\n%s", took, j.SourceHold, log(j))
 	}
 	calls = nil
@@ -258,7 +274,7 @@ func TestNewVMStartsWhenTheSourceIsOff(t *testing.T) {
 		}
 	}
 	m.mu.Lock()
-	if !strings.Contains(log(j), "the new VM that waited for this is started") || strings.Contains(log(j), "a person started the new VM") {
+	if !strings.Contains(log(j), "The new VM that waited for this is started") || strings.Contains(log(j), "a person started the new VM") {
 		t.Fatalf("late word: %s", log(j))
 	}
 	// Tell the source again: it is held, told once more, answers, started.
@@ -323,7 +339,7 @@ func TestNewVMStartsWhenTheSourceIsOff(t *testing.T) {
 		t.Fatalf("shutdown_in_s from the removal report: %s ok=%v", j.srcOffIn, j.srcOffOK)
 	}
 	m.uninstalled(src, &UninstallResult{State: "removed", Shutdown: "failed: no"})
-	if j.srcOffOK || !strings.Contains(log(j), "THE SOURCE COULD NOT BE SHUT DOWN") {
+	if j.srcOffOK || !strings.Contains(log(j), "the source could not be shut down") {
 		t.Fatalf("a failed shutdown after the removal: %s", log(j))
 	}
 	m.mu.Unlock()

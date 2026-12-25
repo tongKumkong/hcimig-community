@@ -39,7 +39,9 @@ func TestJobNamesTimeZone(t *testing.T) {
 	has := func(name string, want []string) bool {
 		return strings.HasSuffix(name, want[0]) || strings.HasSuffix(name, want[1])
 	}
-	// The zone of whoever asks.
+	// The zone of whoever asks. Each stamp is taken before its name is made: taken
+	// after it, a minute that turned between the two was a failure.
+	asker, utc, set := stamp(time.FixedZone("", 7*3600)), stamp(time.UTC), stamp(time.FixedZone("", -(3*3600+1800)))
 	req, _ := http.NewRequest("POST", srv.URL+"/api/jobs", bytes.NewBufferString(`{"source_node":"z1","destination":"hci-a"}`))
 	req.Header.Set("Authorization", "Bearer "+m.Admin)
 	req.Header.Set("X-Hcimig", "1")
@@ -54,12 +56,12 @@ func TestJobNamesTimeZone(t *testing.T) {
 	m.mu.Lock()
 	n1 := m.Jobs[out.ID].Name
 	m.mu.Unlock()
-	if !has(n1, stamp(time.FixedZone("", 7*3600))) {
+	if !has(n1, asker) {
 		t.Fatalf("asker's zone: %s", n1)
 	}
 	// Nobody says: UTC.
 	j2, _ := m.CreateJob(&Job{SourceNode: "z2", Destination: "hci-a"})
-	if !has(j2.Name, stamp(time.UTC)) {
+	if !has(j2.Name, utc) {
 		t.Fatalf("UTC: %s", j2.Name)
 	}
 	// Settings win.
@@ -70,7 +72,7 @@ func TestJobNamesTimeZone(t *testing.T) {
 		t.Fatal("a wrong zone accepted")
 	}
 	j3, _ := m.CreateJob(&Job{SourceNode: "z3", Destination: "hci-a", zone: time.FixedZone("", 7*3600)})
-	if !has(j3.Name, stamp(time.FixedZone("", -(3*3600+1800)))) {
+	if !has(j3.Name, set) {
 		t.Fatalf("settings: %s", j3.Name)
 	}
 }

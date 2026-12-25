@@ -37,8 +37,8 @@ func (m *Manager) noteFinalAge(j *Job, action string) string {
 	if age < finalAgeQuiet || src == nil || !src.online() {
 		return ""
 	}
-	w := fmt.Sprintf("the new VM holds the source as it was at its final copy, %s ago (%s); the source still reports in, so what it wrote since is not on the new VM",
-		age.Round(time.Minute), stamp(end))
+	w := fmt.Sprintf("the new VM holds the source as it was at its final copy, %s ago (%s). The source still reports in: what it wrote since is not on the new VM",
+		durWords(age.Round(time.Minute).Seconds(), nil), stamp(end))
 	j.logStep(trace.Warn, "cutover.final-age", trace.PhOK, w, trace.F{"action": action, "final_end": end, "age_s": int64(age.Seconds())})
 	return w
 }

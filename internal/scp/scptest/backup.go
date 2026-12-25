@@ -31,16 +31,22 @@ type bkSnap struct {
 
 type bkVM struct {
 	tracking bool
+	newDisk  map[string]bool // disks whose writes are not recorded yet
 	gen, seq int
 	snaps    []*bkSnap
 	lock     string
+	ended    map[string]string // locks that have ended: "released" or "expired"
 	lockSecs int
 	extended int
 	ports    map[string]string // port id -> disk id
 	alloc    map[string][][2]int64
 	writes   []bkWrite
-	busy     int // snapshot attempts that still fail because "the platform backs it up"
-	everOn   int // how often tracking was switched on
+	busy     int            // snapshot attempts that still fail because "the platform backs it up"
+	everOn   int            // how often tracking was switched on
+	asked    []string       // the disks a port was asked for, in that order
+	refuse   map[string]int // disk id -> how many of the next askings are refused (-1: all)
+	most     int            // the most ports at one time
+	usedAsk  map[string]int // disk id -> how often its used areas were asked for
 }
 
 // BackupState is what a test can look at.
@@ -51,6 +57,84 @@ type BackupState struct {
 	Locked    bool
 	Extended  int
 	Ports     int
+	// PortsMost: the most ports the VM had at one time. Asked: the disks a
+	// port was asked for, in that order. UsedAsked: how often the list of the
+	// areas in use was asked for, by disk.
+	PortsMost int
+	Asked     []string
+	UsedAsked map[string]int
+}
+
+// PortWords is what the fake's task says when it gives no port. (Invented: no
+// real SCP was seen refusing one.)
+const PortWords = "Failed to create the disk resource."
+
+// RefusePort makes the next n askings for a port of this disk fail (-1: all).
+func (f *Fake) RefusePort(server, disk string, n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.bk(server).refuse[disk] = n
+}
+
+// PortLimit: with this many ports open, of all VMs together, no other is
+// given (0: no limit).
+func (f *Fake) PortLimit(n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.portLimit = n
+}
+
+// SetEncrypted makes a VM one whose disks the platform encrypts.
+func (f *Fake) SetEncrypted(server string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.server(server)["encrypted"] = 1
+}
+
+// SetDatastore puts all disks of a VM on a datastore of this size (called
+// again: the same one with other numbers), or one disk alone: that one says it
+// by the datastore's name, as in the example of SCP's document.
+func (f *Fake) SetDatastore(server, name string, totalMB, usedMB int64, disk ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.server(server)
+	for _, d := range s["disks"].([]interface{}) {
+		dm := d.(map[string]interface{})
+		if len(disk) == 0 {
+			dm["storage_id"], dm["storage_name"] = "ds-"+name, name
+		} else if dm["id"] == disk[0] {
+			delete(dm, "storage_id")
+			dm["storage_name"] = name
+		}
+	}
+	row := map[string]interface{}{"id": "ds-" + name, "name": name, "az_id": s["az_id"], "type": "vs", "total_mb": float64(totalMB), "used_mb": float64(usedMB), "status": "ok"}
+	for i, o := range f.stores {
+		if o["id"] == row["id"] {
+			f.stores[i] = row
+			return
+		}
+	}
+	f.stores = append(f.stores, row)
+}
+
+// LeaveOut takes a field that SCP's document calls optional out of a VM's record.
+func (f *Fake) LeaveOut(server, field string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.server(server), field)
+}
+
+// SetDiskKind gives a VM's disk one of the kinds of SCP's document
+// ("share_disk", "physical_disk", "rdm_disk"), in the field that says it:
+// "physical_disk_type" in SCP's list, "type" in the VM's own record.
+func (f *Fake) SetDiskKind(server, disk, field, kind string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, d := range f.server(server)["disks"].([]interface{}) {
+		if dm := d.(map[string]interface{}); dm["id"] == disk {
+			dm[field] = kind
+		}
+	}
 }
 
 func (f *Fake) bk(id string) *bkVM {
@@ -59,7 +143,7 @@ func (f *Fake) bk(id string) *bkVM {
 	}
 	v := f.backups[id]
 	if v == nil {
-		v = &bkVM{ports: map[string]string{}, alloc: map[string][][2]int64{}}
+		v = &bkVM{ports: map[string]string{}, alloc: map[string][][2]int64{}, refuse: map[string]int{}, usedAsk: map[string]int{}}
 		f.backups[id] = v
 	}
 	return v
@@ -99,6 +183,24 @@ func (f *Fake) AreaWindow(n int64) {
 	f.areaWindow = n
 }
 
+// AreaStop: an answer about the areas from n on says nothing, also not how far
+// it reaches.
+func (f *Fake) AreaStop(n int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.areaStop = &n
+}
+
+// EndLock ends a VM's backup lock as its time does when nobody extends it.
+func (f *Fake) EndLock(server string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if v, s := f.bk(server), f.server(server); v.lock != "" {
+		v.endLock("expired")
+		s["status"] = s["_status_before"]
+	}
+}
+
 // SetAllocated says which areas of a disk hold data.
 func (f *Fake) SetAllocated(server, disk string, areas ...[2]int64) {
 	f.mu.Lock()
@@ -124,6 +226,8 @@ func (f *Fake) PlatformBacksUp(server string, n int) {
 	if s := f.server(server); s != nil && n > 0 {
 		s["_status_before"] = s["status"]
 		s["status"] = "run_backup"
+	} else if s != nil && s["_status_before"] != nil {
+		s["status"] = s["_status_before"]
 	}
 }
 
@@ -135,7 +239,24 @@ func (f *Fake) SetTracking(server string, on bool) {
 	f.setTracking(f.bk(server), on)
 }
 
+// ExchangeDisk puts another disk in a slot of the VM. Its writes are not
+// recorded until the tracking is switched on again; the VM's checkpoints stay.
+// (Not tried on a real SCP, nor what one answers for such a disk from an
+// earlier checkpoint. This one answers, as the worst that can happen.)
+func (f *Fake) ExchangeDisk(server, disk string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	v := f.bk(server)
+	if v.newDisk == nil {
+		v.newDisk = map[string]bool{}
+	}
+	v.newDisk[disk] = true
+}
+
 func (f *Fake) setTracking(v *bkVM, on bool) {
+	if on {
+		v.newDisk = nil
+	}
 	if on && !v.tracking {
 		v.gen++
 		v.seq = 0
@@ -168,20 +289,49 @@ func (f *Fake) Backup(server string) BackupState {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	v := f.bk(server)
-	st := BackupState{Tracking: v.tracking, Enabled: v.everOn, Locked: v.lock != "", Extended: v.extended, Ports: len(v.ports)}
+	st := BackupState{Tracking: v.tracking, Enabled: v.everOn, Locked: v.lock != "", Extended: v.extended, Ports: len(v.ports),
+		PortsMost: v.most, Asked: append([]string(nil), v.asked...), UsedAsked: map[string]int{}}
+	for d, n := range v.usedAsk {
+		st.UsedAsked[d] = n
+	}
 	for _, s := range v.snaps {
 		st.Snapshots = append(st.Snapshots, s.name)
 	}
 	return st
 }
 
+// RemoveSnapshots takes every snapshot off a VM, as a person on the platform does.
+func (f *Fake) RemoveSnapshots(server string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.bk(server).snaps = nil
+}
+
+// noSnapshot answers for a snapshot that is not there. The first is what SCP 6.12
+// says of a VM without any when one is read; the rest was not seen.
+func (f *Fake) noSnapshot(w http.ResponseWriter, v *bkVM) {
+	if len(v.snaps) == 0 {
+		f.reply(w, 400, -1, "Failed to obtain the snapshot information because the VM has no snapshot.", nil)
+		return
+	}
+	f.reply(w, 404, -1, "snapshot not found", nil)
+}
+
 func (f *Fake) vmOfLock(id string) (string, *bkVM) {
 	for sid, v := range f.backups {
-		if v.lock == id && id != "" {
+		if v.lock == id && id != "" || v.ended[id] != "" {
 			return sid, v
 		}
 	}
 	return "", nil
+}
+
+// endLock: SCP 6.12 keeps the record of a lock that has ended (2026-12-25).
+func (v *bkVM) endLock(how string) {
+	if v.ended == nil {
+		v.ended = map[string]string{}
+	}
+	v.ended[v.lock], v.lock = how, ""
 }
 
 // backup answers the backup-interface calls; false = not one of them.
@@ -208,9 +358,10 @@ func (f *Fake) backup(w http.ResponseWriter, r *http.Request, p string, parts []
 		case r.Method == "GET" && len(parts) == 6 && parts[4] == "cbt" && parts[5] == "status":
 			var disks []interface{}
 			for _, d := range s["disks"].([]interface{}) {
-				disks = append(disks, map[string]interface{}{"id": d.(map[string]interface{})["id"], "is_enabled": v.tracking})
+				disk := fmt.Sprint(d.(map[string]interface{})["id"])
+				disks = append(disks, map[string]interface{}{"id": disk, "is_enabled": v.tracking && !v.newDisk[disk] && disk != f.NotTracked})
 			}
-			f.reply(w, 200, 0, "", map[string]interface{}{"is_enabled": v.tracking, "server_id": id, "disks": disks})
+			f.reply(w, 200, 0, "", map[string]interface{}{"is_enabled": v.tracking && len(v.newDisk) == 0, "server_id": id, "disks": disks})
 		case r.Method == "PUT" && len(parts) == 6 && parts[4] == "cbt" && parts[5] == "status":
 			if in["action"] != "enable" {
 				f.t.Errorf("tracking: only \"enable\" may ever be sent, got %v", in)
@@ -238,6 +389,10 @@ func (f *Fake) backup(w http.ResponseWriter, r *http.Request, p string, parts []
 			for _, sn := range v.snaps {
 				rows = append(rows, map[string]interface{}{"id": sn.id, "name": sn.name})
 			}
+			if f.HideSnaps > 0 {
+				f.HideSnaps--
+				rows = nil
+			}
 			f.reply(w, 200, 0, "", map[string]interface{}{"count": len(rows), "data": rows})
 		case r.Method == "GET" && len(parts) == 6 && parts[4] == "snapshots":
 			for _, sn := range v.snaps {
@@ -246,7 +401,7 @@ func (f *Fake) backup(w http.ResponseWriter, r *http.Request, p string, parts []
 					return true
 				}
 			}
-			f.reply(w, 404, -1, "snapshot not found", nil)
+			f.noSnapshot(w, v)
 		case r.Method == "DELETE" && len(parts) == 6 && parts[4] == "snapshots":
 			if v.lock != "" {
 				f.reply(w, 200, 0, "", f.newTask("failure", "This operation is not allowed due to the VM status (Backing up)."))
@@ -254,12 +409,17 @@ func (f *Fake) backup(w http.ResponseWriter, r *http.Request, p string, parts []
 			}
 			for i, sn := range v.snaps {
 				if sn.id == parts[5] {
+					if f.KeepSnaps > 0 {
+						f.KeepSnaps--
+						f.reply(w, 200, 0, "", f.newTask("finish", "Deleted the snapshot"))
+						return true
+					}
 					v.snaps = append(v.snaps[:i], v.snaps[i+1:]...)
 					f.reply(w, 200, 0, "", f.newTask("finish", "Deleted the snapshot"))
 					return true
 				}
 			}
-			f.reply(w, 404, -1, "snapshot not found", nil)
+			f.noSnapshot(w, v)
 		default:
 			return false
 		}
@@ -300,18 +460,28 @@ func (f *Fake) backup(w http.ResponseWriter, r *http.Request, p string, parts []
 			f.reply(w, 404, -1, "Resource does not exist.", nil)
 			return true
 		}
-		switch r.Method {
-		case "GET":
-			f.reply(w, 200, 0, "", map[string]interface{}{"status": "running", "server_id": sid, "remain_time": v.lockSecs - 2,
+		how, left := v.ended[rest[0]], v.lockSecs-2
+		switch {
+		case r.Method == "GET":
+			if how == "" {
+				how = "running"
+			} else if how == "expired" {
+				left = -1
+			}
+			f.reply(w, 200, 0, "", map[string]interface{}{"status": how, "server_id": sid, "remain_time": left,
 				"ca_cert": base64.StdEncoding.EncodeToString(f.ca)})
-		case "PUT":
+		case r.Method == "PUT" && how != "":
+			f.reply(w, 400, -1, "The VM has no running backup resources. Please create a backup resource first.", nil) // said of a port, not seen here
+		case r.Method == "PUT":
 			v.lockSecs, v.extended = int(toF(in["lock_time"])), v.extended+1
 			f.reply(w, 200, 0, "", f.newTask("finish", ""))
-		case "DELETE":
+		case r.Method == "DELETE" && how != "":
+			f.reply(w, 200, 0, "", f.newTask("finish", ""))
+		case r.Method == "DELETE":
 			if len(v.ports) > 0 {
 				f.t.Errorf("the backup lock of %s was ended with %d disk ports still open", sid, len(v.ports))
 			}
-			v.lock = ""
+			v.endLock("released")
 			if s := f.server(sid); s != nil {
 				s["status"] = s["_status_before"]
 			}
@@ -329,9 +499,24 @@ func (f *Fake) backup(w http.ResponseWriter, r *http.Request, p string, parts []
 		if in["read_only"] != true {
 			f.t.Errorf("a disk port was asked for without read_only")
 		}
+		disk, open := fmt.Sprint(in["disk_id"]), 0
+		v.asked = append(v.asked, disk)
+		for _, o := range f.backups {
+			open += len(o.ports)
+		}
+		if n := v.refuse[disk]; n != 0 || f.portLimit > 0 && open >= f.portLimit {
+			if n > 0 {
+				v.refuse[disk]--
+			}
+			f.reply(w, 201, 0, "", f.newTask("failure", PortWords))
+			return true
+		}
 		f.nextID++
 		pid := fmt.Sprintf("cluster-1:port-%04d", f.nextID)
-		v.ports[pid] = fmt.Sprint(in["disk_id"]) + "@" + fmt.Sprint(in["snapshot_id"])
+		v.ports[pid] = disk + "@" + fmt.Sprint(in["snapshot_id"])
+		if len(v.ports) > v.most {
+			v.most = len(v.ports)
+		}
 		t := f.newTask("finish", "Created the disk resource")
 		f.reply(w, 201, 0, "", map[string]interface{}{"task_id": t["task_id"], "resource_id": pid})
 	case len(rest) == 2 && rest[0] == "disk-resources":
@@ -347,7 +532,12 @@ func (f *Fake) backup(w http.ResponseWriter, r *http.Request, p string, parts []
 				return true
 			}
 		}
-		f.reply(w, 404, -1, "Resource does not exist.", nil)
+		// As SCP 6.12 says it (2026-12-25).
+		status := 500
+		if r.Method != "GET" {
+			status = 400
+		}
+		f.reply(w, status, -1, "The disk resource ("+rest[1][strings.Index(rest[1], ":")+1:]+") does not exist.", nil)
 	default:
 		return false
 	}
@@ -406,8 +596,15 @@ func (f *Fake) changedAreas(w http.ResponseWriter, s map[string]interface{}, v *
 	}
 	cp, _ := strconv.ParseInt(checkpoint, 10, 64)
 	off, _ := strconv.ParseInt(start, 10, 64)
+	if f.areaStop != nil && off >= *f.areaStop {
+		f.reply(w, 200, 0, "", map[string]interface{}{"start_offset": off, "changed_area": nil})
+		return
+	}
 	var areas [][2]int64
 	if cp == 0 {
+		if off == 0 {
+			v.usedAsk[disk]++
+		}
 		areas = append(areas, v.alloc[disk]...)
 	} else {
 		gen, seq := int(cp>>32), int(cp&0xffffffff)

@@ -127,6 +127,33 @@ func TestLayoutChangeOfTheLab(t *testing.T) {
 	}
 }
 
+// A disk of a failover cluster was with another node between two copies and
+// came back: Windows made new devices for its volumes. What the other node
+// wrote is in no record of this one, so all of both volumes is read again.
+func TestAVolumeThatWasAwayIsReadAgain(t *testing.T) {
+	const size = 8 << 30
+	disk := func(e, f string) []partSlot {
+		return []partSlot{
+			{Start: mib, Length: 4 << 30, ID: "mbr a1b2c3d4 07|volume{1}|NTFS", Label: "E:", Dev: `\Device\HarddiskVolume` + e},
+			{Start: mib + 4<<30, Length: 3 << 30, ID: "mbr a1b2c3d4 07|volume{2}|NTFS", Label: "F:", Dev: `\Device\HarddiskVolume` + f},
+		}
+	}
+	if a, c := layoutChange(disk("5", "6"), disk("5", "6"), size); a != nil || c != nil {
+		t.Fatalf("it stayed: %v %q", a, c)
+	}
+	a, c := layoutChange(disk("5", "6"), disk("9", "10"), size)
+	if !reflect.DeepEqual(a, []transfer.Extent{{Offset: 0, Length: size}}) {
+		t.Fatalf("read again: %+v", a)
+	}
+	if len(c) != 2 || !strings.HasPrefix(c[0], "E: (4.0 GiB from byte 1048576): it was offline in between, or with another node") || !strings.HasPrefix(c[1], "F: (") {
+		t.Fatalf("said: %q", c)
+	}
+	// Only F: went offline.
+	if a, c = layoutChange(disk("5", "6"), disk("5", "10"), size); len(c) != 1 || !hasOffset(a, 5<<30) || hasOffset(a, 1<<30) {
+		t.Fatalf("one of two: %+v %q", a, c)
+	}
+}
+
 func hasOffset(ext []transfer.Extent, off int64) bool {
 	for _, e := range ext {
 		if off >= e.Offset && off < e.Offset+e.Length {

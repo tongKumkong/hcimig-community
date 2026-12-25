@@ -35,8 +35,9 @@ import (
 type checkOpts struct {
 	VM   string       // deep vSphere check: the VM to snapshot
 	Dest *Destination // HCI: check this destination's settings too
-	// RemoveLeftOver: a Hyper-V host first removes the reference points
-	// with hcimig's name that its record does not hold.
+	// RemoveLeftOver: a Hyper-V host first removes hcimig's checkpoints
+	// that no copy holds, and the reference points with hcimig's name that
+	// its record does not hold.
 	RemoveLeftOver bool
 }
 
@@ -57,7 +58,7 @@ type ImageState struct {
 // does not hold (it keeps it in memory only).
 func noPassword(kind, name string) *compat.Report {
 	r := &compat.Report{Kind: kind, Target: name, When: time.Now().UTC(), Checks: []compat.Check{{ID: "signin", Title: "Sign in",
-		Status: compat.Fail, Core: true, Detail: "this manager does not have the password any more (it was restarted while sign-ins are not kept, or the kept sign-in did not open)",
+		Status: compat.Fail, Core: true, Detail: "this manager does not have the password any more (it was restarted while sign-ins are not kept, or the kept one could not be opened)",
 		Blocks: "nothing can be done with this connection", Fix: "enter the password for this connection again"}}}
 	r.Finish()
 	return r
@@ -73,8 +74,9 @@ func (vsphereKind) check(m *Manager, c *Connection, deep bool, o checkOpts) *com
 	m.mu.Lock()
 	floor := m.spaceFloor() // the free space kept on a source datastore (spacefloor.go)
 	m.mu.Unlock()
+	var hosts []vmware.NFCHost
 	r := vmware.Probe(vmware.Config{URL: c.URL, User: c.User, Password: c.password, Thumbprint: c.Thumbprint, Logf: m.logf, Trace: m.tr},
-		vmware.ProbeOptions{Target: c.Name, Deep: deep, VM: o.VM, Space: floor})
+		vmware.ProbeOptions{Target: c.Name, Deep: deep, VM: o.VM, Space: floor, NFCHosts: &hosts})
 	// A collector at the site reads the VMs: it must reach the server too.
 	m.mu.Lock()
 	col, n := m.collectorOf(c)
@@ -82,10 +84,10 @@ func (vsphereKind) check(m *Manager, c *Connection, deep bool, o checkOpts) *com
 	case col == nil || col.State != "ready":
 	case n == nil || !n.online():
 		r.Set(compat.Check{ID: "collector-reach", Title: "The collector reaches the vSphere server", Status: compat.Warn,
-			Detail: fmt.Sprintf("the collector %s is not reporting, so it could not be asked", col.Name),
-			Fix:    "open the collector's console in vSphere and check its network settings"})
+			Detail: fmt.Sprintf("the collector %s is not reporting in, so it could not be asked", col.Name),
+			Fix:    "check that the collector's VM is on; its console shows the network state"})
 	default:
-		m.enqueue(n, Command{Cmd: "check", Connection: c.Name, CheckURL: c.URL, CheckThumbprint: c.Thumbprint})
+		m.enqueue(n, Command{Cmd: "check", Connection: c.Name, CheckURL: c.URL, CheckThumbprint: c.Thumbprint, CheckHosts: hosts})
 		r.Set(compat.Check{ID: "collector-reach", Title: "The collector reaches the vSphere server", Status: compat.Running,
 			Detail: fmt.Sprintf("asked the collector %s; its answer appears here", col.Name)})
 	}
@@ -111,8 +113,8 @@ func (hypervKind) check(m *Manager, c *Connection, deep bool, o checkOpts) *comp
 		last := c.Check
 		m.mu.Unlock()
 		r := &compat.Report{Kind: "hyperv", Target: c.Name, When: start, Checks: []compat.Check{{ID: "host-agent", Title: "The hcimig host agent reports in",
-			Status: compat.Fail, Core: true, Detail: "the hcimig host agent on " + c.Name + " is not reporting",
-			Blocks: "nothing can be read on this host", Fix: "run the command from Add a machine > Hyper-V VM on the host again"}}}
+			Status: compat.Fail, Core: true, Detail: "the host agent on " + c.Name + " is not reporting in",
+			Blocks: "nothing can be read on this host", Fix: hostSilentFix}}}
 		if last != nil {
 			for _, x := range last.Checks {
 				if x.ID != "host-agent" {
@@ -125,7 +127,16 @@ func (hypervKind) check(m *Manager, c *Connection, deep bool, o checkOpts) *comp
 	}
 	cmd := Command{Cmd: "check"}
 	if o.RemoveLeftOver {
-		cmd.Options = map[string]string{"remove_left_over": "1"}
+		// The jobs that copy now: on a cluster the checkpoint of a VM on
+		// this host can be read by the reader of another one.
+		var copying []string
+		for _, j := range m.Jobs {
+			if src := m.Nodes[j.SourceNode]; src != nil && m.agentPassBusy(src) {
+				copying = append(copying, j.ID)
+			}
+		}
+		sort.Strings(copying)
+		cmd.Options = map[string]string{"remove_left_over": "1", "copying": strings.Join(copying, ",")}
 	}
 	m.enqueue(n, cmd)
 	m.mu.Unlock()
@@ -241,6 +252,8 @@ func (m *Manager) checkConnection(name string, deep bool, o checkOpts) (*compat.
 	c.checking = false
 	if cur := m.Conns[name]; cur != nil && cur.Kind == c.Kind {
 		cur.Check = r
+		cur.keptInCheck()
+		r = cur.Check
 		cur.checking = false
 		m.planRecheck(cur, r)
 	}
@@ -295,7 +308,7 @@ func (m *Manager) planRecheck(c *Connection, r *compat.Report) {
 	t := time.Now().Add(recheckAfter[c.rechecks])
 	c.recheckAt = &t
 	c.rechecks++
-	m.tr.Event(trace.Info, "check", fmt.Sprintf("the %s connection %s did not answer; it is checked again by itself at %s (try %d of %d)", c.Kind, c.Name, t.UTC().Format("15:04:05"), c.rechecks, len(recheckAfter)),
+	m.tr.Event(trace.Info, "check", fmt.Sprintf("the %s connection %s did not answer; it is checked again by itself at %s (try %d of %d)", c.Kind, c.Name, t.UTC().Format("15:04:05 UTC"), c.rechecks, len(recheckAfter)),
 		trace.F{"connection": c.Name})
 }
 
@@ -404,7 +417,7 @@ var scpFix = map[string]string{
 	"scp-image":       "check that this SCP account may list and upload images (Images in SCP), then check again",
 	"scp-room":        "look at the cluster's memory and CPU in SCP before a large wave goes there: free memory, add a host, or send machines to another pool",
 	"scp-policy":      "change the destination's settings (Destinations, the pool's row) to a storage policy the datastore has, or to SCP's default",
-	"scp-image-named": "upload this manager's boot ISO in SCP as an ISO image for this pool, or change the destination's settings (Destinations, the pool's row) so that the manager uploads it",
+	"scp-image-named": "upload this manager's boot image in SCP as an ISO image for this pool, or change the destination's settings (Destinations, the pool's row) so that the manager uploads it",
 }
 
 // scpDeepLine: the line of the deep check of an SCP destination. Making a
@@ -436,9 +449,9 @@ func scpDeepLine(r *compat.Report, drv dest.Driver, deep bool) compat.Check {
 	if err != nil {
 		c.Status, c.Detail = compat.Fail, err.Error()
 		c.Blocks = "new VMs cannot be made in this resource pool through SCP"
-		c.Fix = "read SCP's sentence above: it names what it refused (the datastore, the network, the boot image, a right of this account). Fix it in SCP or choose another under Change, then run the deep check again"
+		c.Fix = "read SCP's sentence above: it names what it refused (the datastore, the network, the boot image, a right of this account). Fix it in SCP or change the destination's settings (Destinations, the pool's row), then run the deep check again"
 		if leftover != "" {
-			c.Fix = fmt.Sprintf("delete the test VM %s in SCP by hand; then run the deep check again", leftover)
+			c.Fix = fmt.Sprintf("delete the test VM %s in SCP yourself, then run the deep check again", leftover)
 		}
 		return c
 	}
@@ -725,19 +738,21 @@ func (m *Manager) prepareImage(name string) {
 // Results reported by nodes
 
 // leftOverRecord: a host check that carries the result of an operator's
-// clean-up of reference points left over (ctl check --remove-left-over)
-// gets one line in the record for the connection, each removed point
-// named; until then only the host's own log said it. m.mu held.
+// clean-up of what is left over (ctl check --remove-left-over) gets one line
+// in the record for the connection, each removed checkpoint and reference
+// point named; until then only the host's own log said it. m.mu held.
 func (m *Manager) leftOverRecord(c *Connection, r *compat.Report) {
+	what := map[string]string{"left-over-removed": "reference points left over from an earlier copy or job, removed on request",
+		"left-checkpoints-removed": "checkpoints left by an earlier copy, removed on request"}
 	for _, x := range r.Checks {
-		if x.ID != "left-over-removed" {
+		if what[x.ID] == "" {
 			continue
 		}
 		lvl := trace.Info
 		if x.Status != compat.OK {
 			lvl = trace.Warn
 		}
-		m.tr.Event(lvl, "check", "connection "+c.Name+": reference points left over from an earlier copy or job, removed on request: "+x.Detail,
+		m.tr.Event(lvl, "check", "connection "+c.Name+": "+what[x.ID]+": "+x.Detail,
 			trace.F{"connection": c.Name, "left_over": x.Status})
 	}
 }
@@ -787,7 +802,7 @@ func (m *Manager) nodeChecks(n *Node) {
 			if rc.URL != c.URL || rc.At.Before(c.Check.When) {
 				continue
 			}
-			if old := c.Check.Get("collector-reach"); old != nil && old.Status == rc.Check.Status && old.Detail == rc.Check.Detail {
+			if old := c.Check.Get(rc.Check.ID); old != nil && old.Status == rc.Check.Status && old.Detail == rc.Check.Detail {
 				continue
 			}
 			c.Check.Set(rc.Check)
@@ -877,7 +892,7 @@ func (m *Manager) hConnCheck(w http.ResponseWriter, r *http.Request, c *Connecti
 			}
 		}
 		if in.RemoveLeftOver && c.Kind != "hyperv" {
-			fail(w, 400, errors.New("only a Hyper-V host keeps reference points: removing those left over is asked of a Hyper-V connection"))
+			fail(w, 400, errors.New("only a Hyper-V host keeps checkpoints and reference points: removing those left over is asked of a Hyper-V connection"))
 			return
 		}
 		m.mu.Lock()

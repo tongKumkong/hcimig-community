@@ -388,40 +388,54 @@ func installEnvRecord() map[string]string {
 	return env
 }
 
-// finishInstall prints the outcome and ends the installer (afterEnrol).
-// failed: the service could not be installed; the agent goes on in the
-// terminal as before (no service exists, so nothing runs twice).
-func finishInstall(o installOutcome) {
-	p := servicePaths()
+// installText is what the installer says at its end, and its exit status;
+// -1: the service could not be installed, and the agent goes on in the
+// terminal (no service exists, so nothing runs twice). The way back is a
+// command that runs as it stands.
+func installText(o installOutcome, program, goos string) (string, int) {
+	look, rm := "systemctl status "+serviceName, "To remove it: "+program+" agent --uninstall\n"
+	if goos == "windows" {
+		look, rm = "Task Scheduler, task "+serviceName, "To remove it, "+agentTask.removal(program)+"\n"
+	}
 	switch o.State {
 	case "failed":
-		logf("%s: hcimig goes on in this terminal; it stops when the terminal closes", o.Reason)
-		return
+		return o.Reason + ": hcimig goes on in this terminal; it stops when the terminal closes", -1
 	case "installed":
-		fmt.Printf("hcimig is installed as a service (%s), and the service has reached the manager (%d s). It starts at boot.\nTo remove it: %s agent --uninstall\n", serviceName, o.Seconds, p.program)
-		tl().SyncFiles(3 * time.Second)
-		os.Exit(0)
+		return fmt.Sprintf("hcimig is installed as a service (%s), and the service has reached the manager (%d s). It starts at boot. This window can be closed.\n", serviceName, o.Seconds) + rm, 0
 	case "unconfirmed":
-		fmt.Printf("hcimig is enrolled and its service (%s) is in place, but whether the service reached the manager could not be checked: %s. Look at this machine in the console.\nTo remove it: %s agent --uninstall\n", serviceName, o.Reason, p.program)
-		tl().SyncFiles(3 * time.Second)
-		os.Exit(0)
-	default:
-		fmt.Printf("hcimig is enrolled, but its service (%s) has NOT reached the manager: %s.\nWhat was seen of it is sent to the manager (the machine's events). Look at the service on this machine", serviceName, o.Reason)
-		if runtime.GOOS == "windows" {
-			fmt.Printf(" (Task Scheduler, task %s)", serviceName)
-		} else {
-			fmt.Printf(" (systemctl status %s)", serviceName)
-		}
-		fmt.Printf(", then run the install command again.\nTo remove it: %s agent --uninstall\n", p.program)
-		tl().SyncFiles(3 * time.Second)
-		os.Exit(1)
+		return fmt.Sprintf("hcimig is enrolled and its service (%s) is in place, but whether the service reached the manager could not be checked: %s. Look at this machine in the console. This window can be closed.\n", serviceName, o.Reason) + rm, 0
 	}
+	return fmt.Sprintf("hcimig is enrolled, but its service (%s) has not reached the manager: %s.\nWhat was seen of it is sent to the manager (the machine's events). Look at the service on this machine (%s), then run the install command again.\n", serviceName, o.Reason, look) + rm, 1
+}
+
+// finishInstall prints the outcome and ends the installer (afterEnrol),
+// except after a failed install. log: the folder of its own log (installLog),
+// which goes when the service works and is named to the person when it does not.
+func finishInstall(o installOutcome, log string) {
+	text, code := installText(o, servicePaths().program, runtime.GOOS)
+	if code < 0 {
+		logf("%s", text)
+		sayLog()
+		return
+	}
+	fmt.Print(text)
+	tl().SyncFiles(3 * time.Second)
+	if o.State == "installed" {
+		dropInstallLog(log)
+	} else if f := tl().TextPath(); f != "" {
+		fmt.Println("The log of this run: " + f)
+	}
+	os.Exit(code)
 }
 
 // reportUninstall tells the manager what "hcimig agent --uninstall"
 // removed and left, when this machine's node file names one. Bounded.
 func reportUninstall(ns *nodeState, res *manager.UninstallResult) {
 	if ns == nil || ns.Manager == "" || res == nil {
+		return
+	}
+	if ns.On.elsewhere() {
+		fmt.Println("the manager is not told: it knows another machine by this agent, whose disks were copied to this one, and nothing changed there")
 		return
 	}
 	c := newMgrClient(ns.Manager, nodeFileEnroll)

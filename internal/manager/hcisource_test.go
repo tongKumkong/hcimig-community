@@ -15,6 +15,7 @@ import (
 
 	"hcimig/internal/dest"
 	"hcimig/internal/inventory"
+	"hcimig/internal/transfer"
 )
 
 // hciVMs extends the HCI fake of check_test.go with VMs that keep their
@@ -37,7 +38,8 @@ type hciVMs struct {
 	calls []string // "edit 101", "start 101", ...
 	// Failure injection.
 	failStart   bool
-	failEdit    func(n int) bool // the n-th edit (from 1) fails
+	failEdit    func(n int) bool                 // the n-th edit (from 1) fails
+	saved       func(cfg map[string]interface{}) // what HCI writes by itself when it has saved a VM
 	edits       int
 	listMissing bool
 	cfgReads    int // GET .../config: one per VM whose configuration was read
@@ -191,6 +193,9 @@ func (f *hciVMs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		cfg["digest"] = fmt.Sprintf("d%d", f.edits+1)
+		if f.saved != nil {
+			f.saved(cfg)
+		}
 		ok("UPID:n:0:0:0:qmset:" + id + ":admin:")
 	default:
 		w.WriteHeader(404)
@@ -264,6 +269,11 @@ func askRole(t *testing.T, srv *httptest.Server, cred string, macs ...string) (i
 // whether it asked /api/node/role before); any other machine as before.
 func bootSource(t *testing.T, m *Manager, name string, macs ...string) *Node {
 	t.Helper()
+	return bootSourceWith(t, m, &inventory.Machine{Hostname: name, BootImage: true, Disks: []inventory.Disk{{Name: "sda", Size: 40 << 30}}}, macs...)
+}
+
+func bootSourceWith(t *testing.T, m *Manager, mc *inventory.Machine, macs ...string) *Node {
+	t.Helper()
 	cred := ""
 	m.mu.Lock()
 	if s := m.hciSourceByMAC(lowerAll(macs)); s != nil {
@@ -276,8 +286,7 @@ func bootSource(t *testing.T, m *Manager, name string, macs ...string) *Node {
 		s.CodeAt, s.CodeID, cred = &now, jc.ID, code
 	}
 	m.mu.Unlock()
-	req := &RegisterReq{Kind: "agent", Name: name, Version: "test", MACs: macs,
-		Machine: &inventory.Machine{Hostname: name, BootImage: true, Disks: []inventory.Disk{{Name: "sda", Size: 40 << 30}}}}
+	req := &RegisterReq{Kind: "agent", Name: mc.Hostname, Version: "test", MACs: macs, Machine: mc}
 	var n *Node
 	var err error
 	if cred != "" {
@@ -468,6 +477,313 @@ func TestHCISourceWholePath(t *testing.T) {
 	}
 }
 
+// The lines of a disk and a card as a real HCI 6.12 has them (2026-12-25; ids
+// and names are invented): SCP wrote the async I/O mode there, and HCI writes
+// a state, a creation time and two flags of its own when it saves the VM.
+// None of that is told as "changed by accident". What is really different is,
+// in words, for as long as it is so.
+func TestHCISourceTellsOnlyWhatIsReallyDifferent(t *testing.T) {
+	m, srv, f := hciSourceSetup(t)
+	const file = "store-1:/disks/c2/d2/01a2/external_0001_01a2.qcow2"
+	const own = "id=01a2,type=KvmImage,permanent=yes,storage_id=store-1,storage_policy_id=pol-2,"
+	disk := file + ",format=qcow2,cache=real_directsync,aio=native,preallocate=metadata," + own + "application_type=normal,size=42949672960,storagename=DS1"
+	loses := false // this HCI takes the async I/O mode and does not keep it
+	f.mu.Lock()
+	f.vms["101"]["ide0"] = disk
+	f.vms["101"]["net0"] = "e1000=" + strings.ToUpper(macWeb) + ",peer_device_type=dvs,iface_id=7f3e,bridgename=edge-1,connect=on,qos_enable=0"
+	f.saved = func(cfg map[string]interface{}) {
+		ide, net := cfg["ide0"].(string), cfg["net0"].(string)
+		if loses {
+			ide = strings.Replace(ide, ",aio=native", "", 1)
+		}
+		cfg["ide0"] = strings.Replace(ide, "permanent=yes,", own+"state=normal,create_time=1797297369,", 1)
+		if !strings.Contains(net, "dhcp_reply_flag") {
+			cfg["net0"] = strings.Replace(net, ",connect=", ",dhcp_reply_flag=0,dhcp6_reply_flag=0,connect=", 1)
+		}
+	}
+	f.mu.Unlock()
+	add := func() {
+		t.Helper()
+		if code, out := api(t, m, srv, "POST", "/api/connections/hci1/attach?vm=101", nil); code != 200 {
+			t.Fatalf("%d %v", code, out)
+		}
+		waitFor(t, "started", func() bool { return hsRecord(m, "101").State == hsStarting && !hsBusy(m, "101") })
+	}
+	back := func() {
+		t.Helper()
+		if code, out := api(t, m, srv, "POST", "/api/connections/hci1/detach?vm=101", nil); code != 200 {
+			t.Fatalf("%d %v", code, out)
+		}
+		waitFor(t, "put back", func() bool { return hsRecord(m, "101").State == hsRestored })
+	}
+	told := func(when string, want ...string) {
+		t.Helper()
+		if got := hsRecord(m, "101").Notes; strings.Join(got, "|") != strings.Join(want, "|") {
+			t.Fatalf("%s: told %q, want %q", when, got, want)
+		}
+	}
+	add()
+	told("started")
+	back()
+	told("put back")
+	if cfg, _ := f.vm("101"); !strings.Contains(cfg["ide0"], ",aio=native,") || !strings.Contains(cfg["ide0"], "create_time=") || !strings.Contains(cfg["net0"], "dhcp_reply_flag=0") {
+		t.Fatalf("the VM was to keep its async I/O mode, and HCI to write its own: %v", cfg)
+	}
+
+	f.mu.Lock()
+	loses = true
+	f.mu.Unlock()
+	add()
+	told("started, and the setting is lost", "disk ide0: async I/O mode native -> not set")
+	f.mu.Lock()
+	loses = false
+	f.vms["101"]["ide0"] = disk // set again by a person
+	f.mu.Unlock()
+	back()
+	told("put back, and the setting is there again")
+}
+
+// A Windows without HCI's tools: HCI shows "Support VirtIO: no" whatever its
+// disk is on, and an edit that sends this back moves a VirtIO disk to IDE,
+// for good until the tools are in (HCI 6.12). So nobody's VM is changed
+// before a person has said so. Their name is kept, and what became of the
+// disk is told from what the boot image sees.
+func TestHCISourceAsksBeforeADiskMayMove(t *testing.T) {
+	m, srv, f := hciSourceSetup(t)
+	set := func(vm string, kv ...interface{}) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for i := 0; i < len(kv); i += 2 {
+			f.vms[vm][kv[i].(string)] = kv[i+1]
+		}
+	}
+	const add = "/api/connections/hci1/attach?vm=101"
+	started := func() bool { return hsRecord(m, "101").State == hsStarting && !hsBusy(m, "101") }
+	back := func() {
+		t.Helper()
+		if code, out := api(t, m, srv, "POST", "/api/connections/hci1/detach?vm=101", nil); code != 200 {
+			t.Fatalf("%d %v", code, out)
+		}
+		waitFor(t, "put back", func() bool { return hsRecord(m, "101").State == hsRestored })
+	}
+
+	// Not asked where HCI tells, or where it cannot happen.
+	for _, c := range [][]interface{}{
+		{"ostype", "l2664", "use_vblk", "no", "vtool_installed", float64(0)},
+		{"ostype", "ws1964", "use_vblk", "no", "vtool_installed", float64(1)},
+		{"ostype", "ws1964", "use_vblk", "yes", "vtool_installed", float64(0)},
+	} {
+		set("101", c...)
+		if code, out := api(t, m, srv, "POST", add, nil); code != 200 {
+			t.Fatalf("%v: %d %v", c, code, out)
+		}
+		waitFor(t, "started", started)
+		back()
+		if r := hsRecord(m, "101"); r.DiskWord != nil || r.disks() != "" {
+			t.Fatalf("%v: %+v %q", c, r.DiskWord, r.disks())
+		}
+	}
+
+	// Asked, and nothing is touched before the answer.
+	set("101", "ostype", "ws1964", "use_vblk", "no", "vtool_installed", float64(0))
+	before, records := len(f.callsFor("101")), len(m.HCISources)
+	for _, q := range []string{"", "&disk_may_move=", "&disk_may_move=no"} {
+		code, out := api(t, m, srv, "POST", add+q, nil)
+		said := fmt.Sprint(out["error"])
+		if code != 409 || out["code"] != "disk_may_move" || out["vm"] != "web01" || !strings.Contains(said, "Nothing was changed") || !strings.Contains(said, "--disk-may-move") || !strings.Contains(said, "SCP") {
+			t.Fatalf("%q: %d %v", q, code, out)
+		}
+	}
+	if now := len(f.callsFor("101")); now != before || len(m.HCISources) != records {
+		t.Fatalf("the VM was touched: %v", f.callsFor("101"))
+	}
+
+	for _, c := range []struct{ ran, bus, disks, said string }{
+		{"virtio", "scsi", "moved", "HCI moved the disks of VM web01 from VirtIO to IDE"},
+		{"virtio", "virtio", "virtio", "HCI has not moved them"},
+		{"ide", "scsi", "ide", "its Windows last ran on IDE"},
+		{"", "scsi", "maybe", "cannot be told"},
+	} {
+		if code, out := api(t, m, srv, "POST", add+"&disk_may_move=yes", nil); code != 200 {
+			t.Fatalf("on a person's word: %d %v", code, out)
+		}
+		waitFor(t, "started", started)
+		if r := hsRecord(m, "101"); r.DiskWord == nil || r.DiskWord.By != "admin" || r.DiskWord.At.IsZero() || r.disks() != "" {
+			t.Fatalf("whose word: %+v, disks %q", r.DiskWord, r.disks())
+		}
+		n := bootSourceWith(t, m, &inventory.Machine{Hostname: "web01", BootImage: true, LastDisk: c.ran, Disks: []inventory.Disk{{Name: "sda", Bus: c.bus, Size: 40 << 30}}}, macWeb)
+		m.mu.Lock()
+		delete(m.Nodes, n.ID)
+		m.mu.Unlock()
+		back()
+		view := m.hciSourcesView()[0]
+		if view["disks"] != c.disks || view["disk_word"].(*DiskWord).By != "admin" {
+			t.Errorf("ran on %q, now on %q: %v, want %q", c.ran, c.bus, view["disks"], c.disks)
+		}
+		said := ""
+		for _, e := range m.tr.Recent(3000) {
+			if e.Step == "hci-source.disks" {
+				said = e.Msg
+			}
+		}
+		if !strings.Contains(said, c.said) || strings.Contains(said, "Support VirtIO") != (c.disks == "moved" || c.disks == "maybe") {
+			t.Errorf("ran on %q, now on %q: the record says %q", c.ran, c.bus, said)
+		}
+	}
+}
+
+// Where HCI does tell what the disks are on: that they are on IDE after an
+// edit is said by itself, and not as one of several settings.
+func TestHCISourceSaysThatItsDisksWereMoved(t *testing.T) {
+	m, srv, f := hciSourceSetup(t)
+	f.mu.Lock()
+	f.vms["101"]["ostype"], f.vms["101"]["use_vblk"] = "l2664", "yes"
+	f.saved = func(cfg map[string]interface{}) { cfg["use_vblk"] = "no" }
+	f.mu.Unlock()
+	if code, out := api(t, m, srv, "POST", "/api/connections/hci1/attach?vm=101", nil); code != 200 {
+		t.Fatalf("%d %v", code, out)
+	}
+	waitFor(t, "started", func() bool { return hsRecord(m, "101").State == hsStarting && !hsBusy(m, "101") })
+	if r := hsRecord(m, "101"); r.disks() != "moved" || len(r.Notes) != 0 {
+		t.Fatalf("disks %q, notes %q", r.disks(), r.Notes)
+	}
+	f.mu.Lock()
+	f.saved = func(cfg map[string]interface{}) { cfg["use_vblk"] = "yes" }
+	f.mu.Unlock()
+	if code, out := api(t, m, srv, "POST", "/api/connections/hci1/detach?vm=101", nil); code != 200 {
+		t.Fatalf("%d %v", code, out)
+	}
+	waitFor(t, "put back", func() bool { return hsRecord(m, "101").State == hsRestored })
+	if r := hsRecord(m, "101"); r.disks() != "" {
+		t.Fatalf("back on VirtIO, and still told: %q", r.disks())
+	}
+}
+
+// Many VMs in one order (hcimig ctl batch, a list): the VM is refused with
+// the switch that is the word for it, and with it the batch goes on.
+func TestHCISourceInABatchNeedsTheWord(t *testing.T) {
+	m, _, f := hciSourceSetup(t)
+	f.mu.Lock()
+	f.vms["101"]["use_vblk"], f.vms["101"]["vtool_installed"] = "no", float64(0)
+	f.mu.Unlock()
+	m.mu.Lock()
+	m.Dests["there"] = &Destination{Name: "there", Driver: "auto-test"}
+	m.mu.Unlock()
+	order := func(setup map[string]interface{}) BatchItem {
+		t.Helper()
+		setup["destination"] = "there"
+		b, _, err := m.startBatch(BatchReq{Connection: "hci1", Refs: []string{"101"}, Setup: func() *BatchSetup {
+			raw, _ := json.Marshal(setup)
+			s := &BatchSetup{}
+			json.Unmarshal(raw, s)
+			return s
+		}()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		item := func() BatchItem { m.bt.mu.Lock(); defer m.bt.mu.Unlock(); return b.Items[0] }
+		waitFor(t, "the batch has asked for the VM", func() bool { s := item().State; return s != "waiting" && s != "attaching" })
+		m.bt.mu.Lock()
+		b.State = "cancelled"
+		m.bt.mu.Unlock()
+		return item()
+	}
+	if it := order(map[string]interface{}{}); it.State != "refused" || !strings.Contains(it.Reason, "--disk-may-move") || len(f.callsFor("101")) != 0 {
+		t.Fatalf("without the word: %+v, calls %v", it, f.callsFor("101"))
+	}
+	if it := order(map[string]interface{}{"disk_may_move": true}); it.State != "enrolling" {
+		t.Fatalf("with the word: %+v", it)
+	}
+	waitFor(t, "started", func() bool { return hsRecord(m, "101").State == hsStarting && !hsBusy(m, "101") })
+	if r := hsRecord(m, "101"); r.DiskWord == nil || r.DiskWord.By != "admin" {
+		t.Fatalf("whose word: %+v", r.DiskWord)
+	}
+}
+
+// Put back after its cutover and added again, the VM is a new source to the
+// manager. The migration that went back goes on with it; until 2026-12-25 it
+// stayed with the source of before, which never reports in again, and only a
+// new migration with a whole first copy was left. Where it is not certain
+// that it is the same one, nothing is joined, and it is said.
+func TestHCISourceAddedAgainGoesOnWithItsMigration(t *testing.T) {
+	m, srv, _ := hciSourceSetup(t)
+	add := func() {
+		t.Helper()
+		if code, out := api(t, m, srv, "POST", "/api/connections/hci1/attach?vm=101", nil); code != 200 {
+			t.Fatalf("%d %v", code, out)
+		}
+		waitFor(t, "started", func() bool { return hsRecord(m, "101").State == hsStarting && !hsBusy(m, "101") })
+	}
+	restored := func() {
+		t.Helper()
+		waitFor(t, "put back", func() bool { return hsRecord(m, "101").State == hsRestored })
+	}
+	add()
+	n1 := bootSource(t, m, "web01", macWeb)
+	j := &Job{ID: "j-web", Name: "web01", SourceNode: n1.ID, State: "done"}
+	m.locked(func() {
+		m.Jobs[j.ID], n1.JobID = j, j.ID
+		if said := m.hciSourceOff(n1); !strings.Contains(said, "is not put back yet") {
+			t.Errorf("still on the image: %q", said)
+		}
+		m.hciSourceTick()
+	})
+	restored()
+
+	// A person goes back: the VM is off and has its own settings again.
+	m.locked(func() {
+		said, byHand := m.goBackSource(j, "keep", leadGoingBack)
+		if !byHand || strings.Contains(said, "does not run its own system") || !strings.Contains(said, "put back as it was") || !strings.Contains(said, "power it on in HCI") || !strings.Contains(said, "add it again") {
+			t.Errorf("after going back: %q, by hand %v", said, byHand)
+		}
+		j.State, j.FailedStep, j.Memo = "failed", stepGoBack, &transfer.PassMemo{}
+	})
+	add()
+	n2 := bootSource(t, m, "web01", macWeb)
+	m.locked(func() {
+		if n2.ID == n1.ID || j.SourceNode != n2.ID || n2.JobID != j.ID || m.Nodes[n1.ID] != nil {
+			t.Fatalf("the migration has source %s; the VM is read by %s (before: %s), which has job %q", j.SourceNode, n2.ID, n1.ID, n2.JobID)
+		}
+		if j.Memo != nil || logCount(j, "was added again: the source that reads it now is this migration's source") != 1 {
+			t.Fatalf("record %+v, log:\n%s", j.Memo, strings.Join(j.Log, "\n"))
+		}
+		m.hciSourceTick()
+	})
+	if s := hsRecord(m, "101"); s.State != hsReported || s.JobID != j.ID {
+		t.Fatalf("the VM is needed for the next copy: %+v", s)
+	}
+
+	// The source of before reports in after the VM was added again: not the
+	// one that ran in this VM alone. Two migrations of the VM: not chosen.
+	again := func(before func()) *Node {
+		t.Helper()
+		m.locked(func() { j.State = "done"; m.hciSourceTick() })
+		restored()
+		m.locked(func() { j.State = "failed" })
+		add()
+		m.locked(before)
+		return bootSource(t, m, "web01", macWeb)
+	}
+	n3 := again(func() { n2.LastSeen = time.Now().Add(time.Second) })
+	m.locked(func() {
+		if j.SourceNode != n2.ID || n3.JobID != "" || logCount(j, "still reports in") != 1 {
+			t.Fatalf("joined with a source that still reports: %s, log:\n%s", j.SourceNode, strings.Join(j.Log, "\n"))
+		}
+		n2.LastSeen = time.Now().Add(-time.Hour)
+	})
+	j2 := &Job{ID: "j-two", Name: "web01-two", SourceNode: n3.ID, State: "done"}
+	m.locked(func() { m.Jobs[j2.ID], n3.JobID = j2, j2.ID; m.hciSourceTick() })
+	restored()
+	m.locked(func() { j2.State = "synced" })
+	add()
+	n4 := bootSource(t, m, "web01", macWeb)
+	m.locked(func() {
+		if j.SourceNode != n2.ID || j2.SourceNode != n3.ID || n4.JobID != "" || logCount(j, "2 migrations of it are not finished (web01 and web01-two)") != 1 || logCount(j2, "2 migrations of it are not finished") != 1 {
+			t.Fatalf("two migrations: %s %s %q, log:\n%s", j.SourceNode, j2.SourceNode, n4.JobID, strings.Join(j.Log, "\n"))
+		}
+	})
+}
+
 func TestHCISourceDeletedJobAndBlockedDelete(t *testing.T) {
 	m, srv, f := hciSourceSetup(t)
 	if code, out := api(t, m, srv, "POST", "/api/connections/hci1/attach?vm=101", nil); code != 200 {
@@ -495,6 +811,15 @@ func TestHCISourceDeletedJobAndBlockedDelete(t *testing.T) {
 	waitFor(t, "put back", func() bool { return hsRecord(m, "101").State == hsRestored })
 	if s := hsRecord(m, "101"); !strings.Contains(s.Why, "deleted") {
 		t.Fatalf("%+v", s)
+	}
+	// The reader that ran in the VM is gone. The VM itself can be read another
+	// way, with new MAC addresses for the new VM as before.
+	m.mu.Lock()
+	other := &Node{ID: "scp1", Name: "web01", Kind: "agentless", MACs: []string{macWeb}, Machine: &inventory.Machine{Platform: "scp", NICs: []inventory.NIC{{MAC: macWeb}}}}
+	gone, scp, mac := m.hciSourceJobCheck(&Job{}, n), m.hciSourceJobCheck(&Job{}, other), m.hciSourceJobCheck(&Job{KeepMAC: true}, other)
+	m.mu.Unlock()
+	if gone == nil || !strings.Contains(gone.Error(), "add it again") || scp != nil || mac == nil || !strings.Contains(mac.Error(), "cannot keep the MAC addresses of") {
+		t.Fatalf("a VM that was put back: its old reader: %v; through SCP: %v; with the same MAC addresses: %v", gone, scp, mac)
 	}
 	if _, power := f.vm("101"); power != "stopped" {
 		t.Fatal(power)
@@ -753,6 +1078,109 @@ func TestHCISourceLittleMemory(t *testing.T) {
 	for _, x := range s.Changes {
 		if x.State != "restored" {
 			t.Fatalf("%+v", x)
+		}
+	}
+}
+
+// A VM that was deleted in HCI has nothing to put back; its record does not
+// stand in the way of anything any more.
+func TestHCISourceDeletedInHCI(t *testing.T) {
+	m, srv, f := hciSourceSetup(t)
+	if code, out := api(t, m, srv, "POST", "/api/connections/hci1/attach?vm=101", nil); code != 200 {
+		t.Fatalf("%d %v", code, out)
+	}
+	waitFor(t, "started", func() bool { return hsRecord(m, "101").State == hsStarting && !hsBusy(m, "101") })
+	f.mu.Lock()
+	delete(f.vms, "101")
+	f.mu.Unlock()
+	if code, out := api(t, m, srv, "POST", "/api/connections/hci1/detach?vm=101", nil); code != 200 {
+		t.Fatalf("%d %v", code, out)
+	}
+	waitFor(t, "put back", func() bool { return !hsBusy(m, "101") && hsRecord(m, "101").State != hsStarting })
+	if s := hsRecord(m, "101"); s.State != hsRestored || !strings.Contains(s.Detail, "deleted in HCI") {
+		t.Fatalf("%s: %q", s.State, s.Detail)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.hciSourceBlocksDelete(m.Conns["hci1"]); err != nil {
+		t.Fatalf("the sign-in cannot be forgotten: %v", err)
+	}
+}
+
+// A migration is put off: a person takes the image out of the CD drive in
+// HCI, sets the boot order back and starts the VM, and it works again from
+// its own disk. Days later the migration is deleted to tidy up. Until
+// 2026-12-24 that switched the VM off at once.
+func TestTidyingUpLeavesAVMThatRunsItsOwnSystem(t *testing.T) {
+	for _, c := range []struct {
+		way        string
+		cd, boot   string
+		off        bool // what runs is still the boot image: powered off
+		left, says string
+	}{
+		{way: "the migration is deleted", cd: "none,media=cdrom", boot: "cd", says: "its CD drive and boot order are as they were"},
+		{way: "the source is removed", cd: "none,media=cdrom", boot: "cd", says: "its CD drive and boot order are as they were"},
+		{way: "put back by a person", cd: "none,media=cdrom", boot: "cd", says: "its CD drive and boot order are as they were"},
+		{way: "the migration is deleted", cd: "", boot: "cd", left: "cd", says: "CD drive ide2 holds "},
+		{way: "the migration is deleted", cd: "none,media=cdrom", boot: "dc", left: "boot", says: "the boot order is CD first (it was disk first)"},
+		{way: "the migration is deleted", cd: "", boot: "dc", off: true, says: "powered off again"},
+	} {
+		m, srv, f := hciSourceSetup(t)
+		if code, out := api(t, m, srv, "POST", "/api/connections/hci1/attach?vm=101", nil); code != 200 {
+			t.Fatalf("%d %v", code, out)
+		}
+		waitFor(t, "started", func() bool { return hsRecord(m, "101").State == hsStarting && !hsBusy(m, "101") })
+		n := bootSource(t, m, "web01", macWeb)
+		m.mu.Lock()
+		m.Jobs["j1"] = &Job{ID: "j1", Name: "web01", SourceNode: n.ID, State: "synced"}
+		m.hciSourceTick()
+		m.mu.Unlock()
+		f.mu.Lock()
+		if c.cd != "" {
+			f.vms["101"]["ide2"] = c.cd
+		}
+		f.vms["101"]["boot"] = c.boot
+		f.power["101"], f.calls = "running", nil
+		f.mu.Unlock()
+		m.mu.Lock()
+		n.LastSeen = time.Now().Add(-72 * time.Hour)
+		if c.way == "the source is removed" {
+			m.removeNodeForTest(n.ID)
+		} else {
+			delete(m.Jobs, "j1")
+		}
+		if c.way == "put back by a person" {
+			for _, s := range m.HCISources {
+				s.JobID = "" // not by itself
+			}
+		}
+		m.hciSourceTick()
+		m.mu.Unlock()
+		if c.way == "put back by a person" {
+			if code, out := api(t, m, srv, "POST", "/api/connections/hci1/detach?vm=101", nil); code != 200 {
+				t.Fatalf("%d %v", code, out)
+			}
+		}
+		waitFor(t, "put back", func() bool {
+			s := hsRecord(m, "101")
+			return !hsBusy(m, "101") && (s.State == hsRestored || s.State == hsFailed)
+		})
+		_, power := f.vm("101")
+		s := hsRecord(m, "101")
+		if s.State != hsRestored || !strings.Contains(s.Detail, c.says) || (power == "stopped") != c.off {
+			t.Errorf("%+v: the VM is %s, the record %s: %q", c, power, s.State, s.Detail)
+		}
+		if !c.off && len(f.callsFor("101")) != 0 {
+			t.Errorf("%+v: something was done to the VM: %v", c, f.callsFor("101"))
+		}
+		for _, x := range s.Changes {
+			want := "restored"
+			if !c.off && (x.What == "power" || x.What == c.left) {
+				want = "left"
+			}
+			if x.State != want {
+				t.Errorf("%+v: %s is %q, want %q", c, x.What, x.State, want)
+			}
 		}
 	}
 }

@@ -13,10 +13,11 @@ set -e
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=${1:-${TMPDIR:-/tmp}/hcimig-track-vm}
 mkdir -p "$work"
-docker volume create hcimig-kern >/dev/null
+docker volume create hcimig-kern >/dev/null 2>&1 || : # podman refuses one that exists
 
 docker run --rm -v hcimig-kern:/out rockylinux:8 sh -c '
   set -e
+  if [ -d /out/c7/boot ] && [ -d /out/r8/lib ]; then exit 0; fi
   dnf -q -y install dnf-plugins-core cpio >/dev/null 2>&1
   if [ ! -d /out/c7/boot ]; then
     mkdir -p /out/c7 && cd /out/c7
@@ -57,19 +58,31 @@ EOF
   mk r8 virtio virtio_ring virtio_pci virtio_blk loop'
 
 docker run --rm -v hcimig-kern:/out alpine tar -C /out -c c7/vmlinuz c7/initrd.gz r8/vmlinuz r8/initrd.gz | tar -C "$work" -x
-fails=0; to=""; command -v timeout >/dev/null 2>&1 && to="timeout 900"
-for k in c7 r8; do
+# Both kernels side by side; without QEMU on this machine it runs in a container.
+boot() {
   python3 -c "
 import struct,sys
 size=64<<20; f=open(sys.argv[1],'wb'); f.truncate(size)
 mbr=bytearray(512); mbr[446+4]=0x83
 mbr[446+8:446+16]=struct.pack('<II',2048,size//512-2048); mbr[510:512]=b'\x55\xaa'
-f.seek(0); f.write(mbr)" "$work/$k/scratch.img"
-  $to qemu-system-x86_64 -machine pc -cpu max -smp 2 -m 1536 -accel tcg,thread=multi \
-    -kernel "$work/$k/vmlinuz" -initrd "$work/$k/initrd.gz" -append "console=ttyS0 rdinit=/init panic=-1 quiet" \
-    -drive file="$work/$k/scratch.img",if=virtio,format=raw,cache=none,discard=unmap \
-    -nographic -no-reboot -monitor none > "$work/$k/serial.log" 2>&1 || true
-  grep -aE "^kernel:|^--- |track_linux_test|TESTS-EXIT" "$work/$k/serial.log"
+f.seek(0); f.write(mbr)" "$work/$1/scratch.img"
+  set -- "$work/$1" -machine pc -cpu max -smp 2 -m 1536 -accel tcg,thread=multi \
+    -kernel "$work/$1/vmlinuz" -initrd "$work/$1/initrd.gz" -append "console=ttyS0 rdinit=/init panic=-1 quiet" \
+    -drive file="$work/$1/scratch.img",if=virtio,format=raw,cache=none,discard=unmap \
+    -nographic -no-reboot -monitor none
+  log=$1/serial.log; shift
+  if command -v qemu-system-x86_64 >/dev/null 2>&1; then
+    to=""; command -v timeout >/dev/null 2>&1 && to="timeout 900"
+    $to qemu-system-x86_64 "$@" </dev/null >"$log" 2>&1 || true
+  else
+    docker run --rm -v "$work":"$work" alpine sh -c '
+      apk add -q --no-progress qemu-system-x86_64 >/dev/null 2>&1; exec timeout 900 qemu-system-x86_64 "$@"' sh "$@" </dev/null >"$log" 2>&1 || true
+  fi
+}
+boot c7 & boot r8 & wait
+fails=0
+for k in c7 r8; do
+  grep -aE "^kernel:|^--- |track_linux_test|TESTS-EXIT" "$work/$k/serial.log" || tail -n 20 "$work/$k/serial.log"
   grep -aq "TESTS-EXIT 0" "$work/$k/serial.log" || fails=$((fails+1))
 done
 [ "$fails" = 0 ] && echo PASS || { echo "$fails kernel(s) FAILED (logs in $work)"; exit 1; }

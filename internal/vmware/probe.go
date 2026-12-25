@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"hcimig/internal/compat"
 	"hcimig/internal/spaceguard"
+	"hcimig/internal/vmware/nfc"
 )
 
 // ProbeOptions says what to check on one vCenter or ESXi host.
@@ -26,14 +28,21 @@ type ProbeOptions struct {
 	// (internal/spaceguard; the zero value is the default floor): the
 	// datastores under it are named.
 	Space spaceguard.Config
+	// NFCHosts, when set, gets the hosts whose NFC port was looked at.
+	NFCHosts *[]NFCHost
 }
 
 // The privileges of the signed-in account that hcimig's calls need, by
 // what they are for. The ids are vSphere's privilege ids.
 var (
-	privRead     = []string{"System.Read", "Datastore.Browse"}
+	// Reading disk files: asked about a datastore, which is not below the VMs
+	// in the inventory: a role on a VM folder does not reach it.
+	privRead = []string{"System.Read", "Datastore.Browse", "Datastore.FileManagement"}
+	// The ticket for the hosts' NFC service.
+	privNFC      = []string{"VirtualMachine.Provisioning.GetVmFiles"}
 	privSnapshot = []string{"VirtualMachine.State.CreateSnapshot", "VirtualMachine.State.RemoveSnapshot"}
-	privCBT      = []string{"VirtualMachine.Config.ChangeTracking"}
+	// Switching the tracking on, and asking it.
+	privCBT      = []string{"VirtualMachine.Config.ChangeTracking", "VirtualMachine.Provisioning.DiskRandomRead"}
 	privShutdown = []string{"VirtualMachine.Interact.PowerOff"}
 	// Switching a network card's "Connected" and "Connect at power on" off.
 	privNetOff    = []string{"VirtualMachine.Interact.DeviceConnection", "VirtualMachine.Config.EditDevice"}
@@ -59,7 +68,7 @@ func Probe(cfg Config, o ProbeOptions) *compat.Report {
 	}()
 	rn.Run(compat.Spec{ID: "reach", Title: "The server answers as vSphere", Core: true,
 		Blocks: "nothing can be read from this server",
-		Fix:    "check the address (https://vcenter-or-esxi), that the manager can reach its port 443, and the certificate fingerprint if one is set"},
+		Fix:    "check the address of the vCenter or ESXi host, that the manager can reach its port 443, and the certificate fingerprint if one is set"},
 		func(ck *compat.Check) error {
 			cl, err := newClient(cfg)
 			if err != nil {
@@ -68,7 +77,7 @@ func Probe(cfg Config, o ProbeOptions) *compat.Report {
 			if err := cl.serviceContent(); err != nil {
 				var te *ErrThumbprint
 				if errors.As(err, &te) {
-					ck.Fix = "the certificate changed or the fingerprint is wrong: check it and add the connection again"
+					ck.Fix = "if the change is expected, an admin accepts the new certificate on the connection's card"
 				}
 				return err
 			}
@@ -198,7 +207,11 @@ func Probe(cfg Config, o ProbeOptions) *compat.Report {
 	// Privileges: on a VM for what is done to VMs, on the root folder for
 	// the collector (it creates a VM). Skipped when the server cannot say.
 	sample := pickSample(vms, "")
-	privs := func(s compat.Spec, entity moRef, ids []string, warn bool) {
+	never := func([]string) bool { return false }
+	always := func([]string) bool { return true }
+	objects := false // the datastore asked about is vSAN or vVol
+	// warn: without these (the missing ones) hcimig still works.
+	privs := func(s compat.Spec, entity moRef, ids []string, warn func(missing []string) bool) {
 		if skip(s) {
 			return
 		}
@@ -228,40 +241,65 @@ func Probe(cfg Config, o ProbeOptions) *compat.Report {
 			what := "the VM " + entity.Value
 			if entity == c.sc.RootFolder {
 				what = "the top of the inventory"
+			} else if entity.Type == "Datastore" {
+				what = "the datastore " + entity.Value
+				if objects {
+					what += " (vSAN or vVol: its disks are read over port 902, which needs no right on it; disks on VMFS and NFS need them)"
+				}
 			}
 			if len(missing) == 0 {
 				ck.Detail = fmt.Sprintf("granted on %s: %s", what, strings.Join(ids, ", "))
 				return nil
 			}
 			ck.Detail = fmt.Sprintf("missing on %s: %s", what, strings.Join(missing, ", "))
-			ck.Fix = "give this account a role with " + strings.Join(missing, ", ") + " (in vCenter: on the datacenter or the VM folder, with Propagate)"
-			if warn {
+			ck.Fix = "give this account a role with " + strings.Join(missing, ", ") + " (in vCenter: on the datacenter, with Propagate, so that it covers the VMs and the datastores)"
+			if warn(missing) {
 				ck.Status = compat.Warn
 				return nil
 			}
 			return errors.New("privilege missing")
 		})
 	}
-	vmEntity := moRef{}
+	vmEntity, dsEntity, major := moRef{}, moRef{}, 0
 	if sample != nil {
 		vmEntity = vmRef(sample.Ref)
+		ctx, cancel := ctxTimeout(time.Minute)
+		if p, err := c.props(ctx, vmEntity, "datastore"); err == nil {
+			for _, r := range p["datastore"].children("ManagedObjectReference") {
+				dsEntity = r.ref()
+				break
+			}
+		}
+		if dsEntity.Value == "" {
+			dsEntity = vmEntity
+		} else if p, err := c.props(ctx, dsEntity, "summary.type"); err == nil {
+			objects = objectStore(p["summary.type"].str())
+		}
+		major = c.oldestHost(ctx)
+		cancel()
 	}
 	privs(compat.Spec{ID: "priv-read", Title: "Privilege: read disks", Needs: []string{compat.NeedRead},
-		Blocks: "no VM disk can be read"}, vmEntity, privRead, false)
+		Blocks: "no VM disk can be read"}, dsEntity, privRead, func(missing []string) bool {
+		return objects || len(missing) == 1 && missing[0] == "Datastore.FileManagement" // the check that reads a file says whether this server wants it
+	})
+	privs(compat.Spec{ID: "priv-nfc", Title: "Privilege: read disks over port 902", Needs: []string{compat.NeedLive},
+		Blocks: "running VMs on ESXi 7 and later, VMs with a snapshot and disks on vSAN or vVol cannot be copied"}, vmEntity, privNFC, func([]string) bool {
+		return major < 7 // there the files of a running VM can be read too
+	})
 	privs(compat.Spec{ID: "priv-snapshot", Title: "Privilege: snapshots", Needs: []string{compat.NeedLive},
-		Blocks: "running VMs cannot be copied (a copy takes a snapshot); powered-off VMs still work"}, vmEntity, privSnapshot, false)
+		Blocks: "running VMs cannot be copied (a copy takes a snapshot); powered-off VMs still work"}, vmEntity, privSnapshot, never)
 	privs(compat.Spec{ID: "priv-cbt", Title: "Privilege: changed-block tracking",
-		Blocks: "each copy pass reads the whole disk instead of only the changed blocks"}, vmEntity, privCBT, true)
+		Blocks: "every copy reads the whole disks instead of only what changed"}, vmEntity, privCBT, always)
 	privs(compat.Spec{ID: "priv-shutdown", Title: "Privilege: shut the source down",
-		Blocks: "hcimig cannot shut the source VM down at cutover; shut it down yourself"}, vmEntity, privShutdown, true)
+		Blocks: "hcimig cannot shut the source VM down at cutover; shut it down yourself"}, vmEntity, privShutdown, always)
 	privs(compat.Spec{ID: "priv-netoff", Title: "Privilege: take the source off the network",
-		Blocks: "hcimig cannot disconnect the source VM's network cards at cutover; disconnect them yourself"}, vmEntity, privNetOff, true)
+		Blocks: "hcimig cannot disconnect the source VM's network cards at cutover; disconnect them yourself"}, vmEntity, privNetOff, always)
 	rootEntity := moRef{}
 	if c != nil {
 		rootEntity = c.sc.RootFolder
 	}
 	privs(compat.Spec{ID: "priv-collector", Title: "Privilege: deploy a collector VM", Needs: []string{compat.NeedCollector},
-		Blocks: "no collector VM can be deployed at this site; the manager can still read the VMs itself"}, rootEntity, privCollector, false)
+		Blocks: "no collector VM can be deployed at this site; the manager can still read the VMs itself"}, rootEntity, privCollector, never)
 
 	ds := compat.Spec{ID: "datastores", Title: "Datastores", Needs: []string{compat.NeedRead, compat.NeedCollector},
 		Blocks: "VM disks cannot be located", Fix: "give this account at least the read-only role on the datastores"}
@@ -315,7 +353,7 @@ func Probe(cfg Config, o ProbeOptions) *compat.Report {
 
 	dp := compat.Spec{ID: "disk-path", Title: "Read a disk through the datastore file access", Needs: []string{compat.NeedRead},
 		Blocks: "no VM disk can be read (the copy reads them over HTTPS from the datastore)",
-		Fix:    "give this account Datastore.Browse, and check that nothing between the manager and the server blocks /folder downloads"}
+		Fix:    "give this account Datastore.Browse and Datastore.FileManagement on the datastore, and check that nothing between the manager and the server blocks /folder downloads"}
 	if !skip(dp) {
 		cold := pickSample(vms, "poweredOff")
 		if cold == nil {
@@ -326,6 +364,10 @@ func Probe(cfg Config, o ProbeOptions) *compat.Report {
 		} else {
 			rn.Run(dp, func(ck *compat.Check) error {
 				file, n, err := c.readDescriptor(cold.Ref)
+				if errors.Is(err, errOnlyNFC) {
+					ck.Status, ck.Detail = compat.Skip, fmt.Sprintf("the disks of VM %q %v", cold.Name, err)
+					return nil
+				}
 				if err != nil {
 					if cold.PowerState == "poweredOn" {
 						ck.Status = compat.Warn
@@ -339,6 +381,36 @@ func Probe(cfg Config, o ProbeOptions) *compat.Report {
 				ck.Detail = fmt.Sprintf("read %s (%d bytes, the descriptor of a disk of VM %q) the way the copy reads disks", file, n, cold.Name)
 				return nil
 			})
+		}
+	}
+
+	if !skip(nfcPortCheck) {
+		var old []oldRelease
+		rn.Run(nfcPortCheck, func(ck *compat.Check) error {
+			ctx, cancel := ctxTimeout(2 * time.Minute)
+			defer cancel()
+			up, err := c.esxHosts(ctx)
+			if err != nil {
+				return err
+			}
+			if len(up) == 0 {
+				ck.Status, ck.Detail = compat.Skip, "this account sees no connected ESXi host"
+				return nil
+			}
+			old = c.oldReleases(ctx, up, vms)
+			hosts := c.nfcHosts(ctx, up, old)
+			if len(hosts) == 0 {
+				ck.Status, ck.Detail = compat.Skip, "not needed: no host here is new enough for reading disks over this port"
+				return nil
+			}
+			if o.NFCHosts != nil {
+				*o.NFCHosts = hosts
+			}
+			*ck = CheckNFCHosts(hosts, "the manager")
+			return nil
+		})
+		if len(old) > 0 {
+			rn.Run(oldHostCheck, func(ck *compat.Check) error { checkOldHosts(ck, old); return nil })
 		}
 	}
 
@@ -362,6 +434,16 @@ func Probe(cfg Config, o ProbeOptions) *compat.Report {
 			rand.Read(b)
 			name := SnapshotPrefix + "check-" + hex.EncodeToString(b)
 			desc := "Test snapshot taken by the hcimig connection check; removed at once. Safe to delete."
+			vctx, vcancel := ctxTimeout(2 * time.Minute)
+			before, _ := c.vmInfo(vctx, vm.Ref)
+			clock := c.hostClock(vctx, before)
+			vcancel()
+			if clock != nil {
+				ck.Status = compat.Warn
+				ck.Detail = fmt.Sprintf("no snapshot was taken of VM %q: %s, and VMware Tools can set the clock of a running VM to its host's time when a snapshot is taken or removed", vm.Name, clock)
+				ck.Fix = "set the clock that is wrong (a host: its time server), or name a VM for the check that is powered off or has no VMware Tools running"
+				return nil
+			}
 			res, err := c.runTask("CreateSnapshot_Task", vmRef(vm.Ref).xml("_this")+tag("name", name)+tag("description", desc)+
 				tag("memory", "false")+tag("quiesce", "false"), fmt.Sprintf("creating snapshot %q", name), 10*time.Minute)
 			if err != nil {
@@ -374,16 +456,78 @@ func Probe(cfg Config, o ProbeOptions) *compat.Report {
 			if snap.Type == "" {
 				snap.Type = "VirtualMachineSnapshot"
 			}
-			if err := c.removeSnapshot(vmRef(vm.Ref), snap, name, 20*time.Minute); err != nil {
+			way, rerr := c.readFrozen(before)
+			if err := c.removeSnapshot(vmRef(vm.Ref), snap, name, 20*time.Minute, c.logf); err != nil {
+				if disksLeft(err) {
+					r.Leftover = fmt.Sprintf("disks of VM %q that VMware has not merged yet", vm.Name)
+					ck.Fix = fmt.Sprintf("on VM %q in vSphere: Snapshots, Consolidate", vm.Name)
+					return err
+				}
 				r.Leftover = fmt.Sprintf("snapshot %q of VM %q", name, vm.Name)
 				ck.Fix = fmt.Sprintf("delete the snapshot %q of VM %q in vSphere (Snapshots > Manage); hcimig also removes it at the next copy of that VM", name, vm.Name)
 				return fmt.Errorf("the snapshot %q of VM %q was taken but could not be removed: %w", name, vm.Name, err)
 			}
-			ck.Detail = fmt.Sprintf("snapshot %q of VM %q taken and removed", name, vm.Name)
+			ck.Detail = fmt.Sprintf("snapshot %q of VM %q taken and removed", name, vm.Name) + way
+			if rerr != nil {
+				ck.Fix = "give this account VirtualMachine.Provisioning.GetVmFiles (Allow virtual machine download) on the VM"
+				if major >= 7 {
+					return fmt.Errorf("the snapshot %q of VM %q was taken and removed, but the disk it froze could not be read over NFC, the only way ESXi 7 and later allow: %w", name, vm.Name, rerr)
+				}
+				ck.Status = compat.Warn
+				ck.Detail += fmt.Sprintf("; the disk it froze could not be read over NFC (%v), which VMs with a snapshot and disks on vSAN or vVol need", rerr)
+			}
 			return nil
 		})
 	}
 	return rn.Done()
+}
+
+// oldestHost is the major version of the oldest ESXi host: a vCenter 7 or 8
+// has hosts of version 6 too, whose running VMs are read without NFC. The
+// server's own version when no host says one.
+func (c *Client) oldestHost(ctx context.Context) int {
+	oldest, _ := strconv.Atoi(strings.SplitN(c.sc.About.Version, ".", 2)[0])
+	l, err := c.view(ctx, "HostSystem", "config.product.version")
+	if err != nil {
+		c.logf("vmware: the versions of the ESXi hosts could not be read: %v", err)
+	}
+	for _, h := range l {
+		if n, _ := strconv.Atoi(strings.SplitN(h.Props["config.product.version"].str(), ".", 2)[0]); n > 0 && n < oldest {
+			oldest = n
+		}
+	}
+	return oldest
+}
+
+// readFrozen reads the first sector of a disk of a running VM over the host's
+// NFC service, the way a copy does it while a snapshot holds the disk. way
+// says what was done. A port that does not answer from here is no error: the
+// check of that port says it, and the reader may stand elsewhere.
+func (c *Client) readFrozen(v *vmInfo) (way string, err error) {
+	if v == nil || v.Power != "poweredOn" {
+		return "", nil
+	}
+	for _, d := range v.Devices.disks {
+		if v.diskProblem(d, true) != "" || d.Encrypted {
+			continue
+		}
+		done := make(chan struct{})
+		defer close(done)
+		p := newNFCPass(c, v.Ref, done, 0)
+		defer p.close()
+		err := p.disk(d.FileName).read(0, make([]byte, nfcSector))
+		if errors.Is(err, nfc.ErrConnect) {
+			return "; the disk it froze was not read: port 902 of the host does not answer from here", nil
+		}
+		if errors.Is(err, nfc.ErrOldHost) {
+			return "; the disk it froze is read as a file: the NFC service of this host is too old", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		return "; the disk it froze was read over NFC", nil
+	}
+	return "", nil
 }
 
 // freeEdition recognises the free ESXi licence ("VMware vSphere 6
@@ -453,6 +597,8 @@ func (c *Client) sessionKey() string {
 	return c.session
 }
 
+var errOnlyNFC = errors.New("are read over TCP port 902 of the ESXi hosts only (vSAN, vVol or encrypted)")
+
 // readDescriptor fetches the descriptor of the first disk of a VM through
 // /folder, as Open does before reading a flat file, and returns its path
 // and size.
@@ -467,6 +613,9 @@ func (c *Client) readDescriptor(ref string) (string, int, error) {
 		return "", 0, fmt.Errorf("VM %q has no disk", v.Name)
 	}
 	d := v.Devices.disks[0]
+	if v.onlyNFC(d) {
+		return "", 0, errOnlyNFC
+	}
 	dsName, rel, err := parseDSPath(d.FileName)
 	if err != nil {
 		return "", 0, err

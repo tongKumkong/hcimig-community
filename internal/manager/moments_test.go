@@ -80,13 +80,13 @@ func TestWritesPausedAndRanOn(t *testing.T) {
 	defer m.mu.Unlock()
 	j.Params = map[string]string{"pause_hold": "off"}
 	j.GuestRoles = &GuestRoles{At: time.Now(), From: "look", Roles: []inventory.Role{{Kind: inventory.RoleMySQL, Evidence: "mariadb.service"}}}
-	j.PassNo, j.final, j.State, j.Detail = 3, true, "cutover", "final pass running"
+	j.PassNo, j.final, j.State, j.Detail = 3, true, "cutover", finalRunning
 	t0 := time.Date(2026, 12, 10, 18, 28, 0, 0, time.UTC)
 	if !m.sourceMoment(j, srcEvent(j, "source.freeze", trace.PhOK, t0)) || j.WritesPaused == nil || !strings.Contains(j.Detail, "writes on the source paused since") {
 		t.Fatalf("after the freeze: %v %q", j.WritesPaused, j.Detail)
 	}
 	m.sourceMoment(j, srcEvent(j, "source.thaw", trace.PhOK, t0.Add(20*time.Second)))
-	if j.WritesPaused != nil || j.Detail != "final pass running" || j.FinalLetGo == nil {
+	if j.WritesPaused != nil || j.Detail != finalRunning || j.FinalLetGo == nil {
 		t.Fatalf("after the thaw: %v %q", j.WritesPaused, j.Detail)
 	}
 	// Started from the boot image: the source's own system is off.
@@ -100,7 +100,7 @@ func TestWritesPausedAndRanOn(t *testing.T) {
 	if r := j.RanOn; r == nil || r.Seconds != 60 || r.Kept || r.DB == "" {
 		t.Fatalf("ran on %+v", j.RanOn)
 	}
-	if !loggedIn(j, "the source went on running for 1 min 0 s after its final copy") || !loggedIn(j, "is not on the new VM") {
+	if !loggedIn(j, "the source went on running for at least 1 min after its final copy") || !loggedIn(j, "is not on the new VM") {
 		t.Fatalf("record:\n%s", strings.Join(j.Log, "\n"))
 	}
 	j.State = "done"
@@ -121,6 +121,48 @@ func TestWritesPausedAndRanOn(t *testing.T) {
 		t.Fatal("the report does not say the source ran on")
 	}
 	_ = src
+}
+
+// How long a source ran on is never said shorter than it can have been. It
+// begins when its shadow copies were made, not when the step that made them
+// ended; and a machine that said that it shuts down serves on while Windows
+// ends its services, until its address is silent.
+func TestRanOnIsNotSaidTooShort(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 4, 19, 46, 0, time.UTC)
+	said := t0.Add(83 * time.Second)
+	for _, c := range []struct {
+		what  string
+		watch *offWatch
+		held  bool
+		to    time.Time
+		says  string
+	}{
+		{"silent 12 s after its word", &offWatch{port: 3389, misses: 2, quiet: said.Add(22 * time.Second), ans: &AnswerLook{At: said.Add(20 * time.Second)}}, false, said.Add(22 * time.Second), "for about 1 min 52 s after its final copy (from about"},
+		{"it still answers", &offWatch{port: 3389, ans: &AnswerLook{At: said.Add(20 * time.Second)}}, false, said.Add(20 * time.Second), "for at least 1 min 50 s"},
+		{"silent before the time it named", &offWatch{port: 3389, misses: 2, quiet: said.Add(4 * time.Second)}, false, said.Add(10 * time.Second), "for about 1 min 40 s"},
+		{"a network where everything answers", &offWatch{port: 3389, blind: true, misses: 1, quiet: said.Add(time.Minute)}, false, said.Add(10 * time.Second), "for at least 1 min 40 s"},
+		{"nothing is looked at", nil, false, said.Add(10 * time.Second), "until it had shut down, some time after"},
+		{"its writes stay paused until its own word", &offWatch{port: 3389, misses: 1, quiet: said.Add(time.Minute)}, true, said.Add(10 * time.Second), "did not run on"},
+	} {
+		m, j, _ := pauseRig(t, "shutdown")
+		m.mu.Lock()
+		j.PassNo, j.final, j.State = 3, true, "cutover"
+		e := srcEvent(j, "source.vss", trace.PhOK, t0)
+		e.F = trace.F{"made_s_ago": 7.0}
+		if !m.sourceMoment(j, e) || !j.FinalMoment.Equal(t0.Add(-7*time.Second)) {
+			t.Errorf("%s: the final copy's moment is %v", c.what, j.FinalMoment)
+		}
+		m.ranOnUntilOff(j) // no word yet
+		if j.RanOn != nil {
+			t.Errorf("%s: %+v before it said anything", c.what, j.RanOn)
+		}
+		j.srcOffAt, j.srcOffOK, j.srcOffIn, j.srcOffHeld, j.offWatch = said, true, 10*time.Second, c.held, c.watch
+		m.ranOnUntilOff(j)
+		if r := j.RanOn; r == nil || !r.From.Equal(t0.Add(-7*time.Second)) || !r.To.Equal(c.to) || r.Kept != c.held || !loggedIn(j, c.says) {
+			t.Errorf("%s: ran on %+v, wanted until %s and %q, said:\n%s", c.what, r, c.to, c.says, strings.Join(j.Log, "\n"))
+		}
+		m.mu.Unlock()
+	}
 }
 
 // I5 of release 141 (2026-12-11), a Windows domain controller with SQL
@@ -150,7 +192,7 @@ func TestRanOnNamesWhatRanAndFitsTheSource(t *testing.T) {
 	if r == nil || r.DB != "Active Directory (domain controller)" || r.Advice != "services" {
 		t.Fatalf("ran on %+v", r)
 	}
-	if !loggedIn(j, "Running on it at the final copy: Active Directory (domain controller)") || !loggedIn(j, "Services to stop before the final copy") || loggedIn(j, "pause_hold") || loggedIn(j, "Windows Internal Database") {
+	if !loggedIn(j, "Running on it at the final copy: Active Directory (domain controller)") || !loggedIn(j, "Services to stop for the final copy") || loggedIn(j, "pause_hold") || loggedIn(j, "Windows Internal Database") {
 		t.Fatalf("record:\n%s", strings.Join(j.Log, "\n"))
 	}
 	j.State = "done"
@@ -160,7 +202,7 @@ func TestRanOnNamesWhatRanAndFitsTheSource(t *testing.T) {
 	for _, g := range (reportCtx{w: reportWords["en"], z: time.UTC}).checks(rep) {
 		for _, row := range g.Rows {
 			if strings.Contains(row.Ev, "went on running") {
-				found = strings.Contains(row.Ev, "Active Directory") && strings.Contains(row.Ev, "migrate it powered off from the boot image") && !strings.Contains(row.Ev, "pause_hold")
+				found = strings.Contains(row.Ev, "Active Directory") && strings.Contains(row.Ev, "migrate it powered off with the boot image") && !strings.Contains(row.Ev, "Keep writes paused")
 			}
 		}
 	}

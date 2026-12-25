@@ -46,6 +46,11 @@ type partSlot struct {
 	// "|" its name and file system. The same ID at the same place in two
 	// layouts is the same volume there.
 	ID string
+	// Dev: the device Windows made for that volume. It makes a new one every
+	// time the volume arrives: also when the disk was offline in between, or
+	// with another node of a failover cluster, whose writes are in no record
+	// of this machine.
+	Dev string
 	// Kind: "esp" (EFI system partition), "msr" (Microsoft reserved),
 	// "recovery", "" another. Label: how the record names it.
 	Kind, Label string
@@ -193,7 +198,7 @@ func partOwnID(id string) string {
 // compared whatever the record says; none when nothing changed. changes:
 // what changed, in words.
 func layoutChange(old, cur []partSlot, size int64) (areas []transfer.Extent, changes []string) {
-	key := func(s partSlot) string { return fmt.Sprintf("%d+%d %s", s.Start, s.Length, s.ID) }
+	key := func(s partSlot) string { return fmt.Sprintf("%d+%d %s %s", s.Start, s.Length, s.ID, s.Dev) }
 	inOld, inCur := map[string]bool{}, map[string]bool{}
 	for _, s := range old {
 		inOld[key(s)] = true
@@ -205,10 +210,10 @@ func layoutChange(old, cur []partSlot, size int64) (areas []transfer.Extent, cha
 			same = append(same, transfer.Extent{Offset: s.Start, Length: s.Length})
 		}
 	}
-	curByID := map[string]partSlot{}
+	curByID, curAt := map[string]partSlot{}, map[int64]partSlot{}
 	for _, s := range cur {
 		if !inOld[key(s)] {
-			curByID[partOwnID(s.ID)] = s
+			curByID[partOwnID(s.ID)], curAt[s.Start] = s, s
 		}
 	}
 	said := map[string]bool{}
@@ -216,9 +221,15 @@ func layoutChange(old, cur []partSlot, size int64) (areas []transfer.Extent, cha
 		if inCur[key(s)] {
 			continue
 		}
-		if c, ok := curByID[partOwnID(s.ID)]; ok {
+		c, ok := curAt[s.Start]
+		if !ok || partOwnID(c.ID) != partOwnID(s.ID) {
+			c, ok = curByID[partOwnID(s.ID)]
+		}
+		if ok {
 			said[key(c)] = true
 			switch {
+			case c.Start == s.Start && c.Length == s.Length && c.ID == s.ID:
+				changes = append(changes, slotWords(c)+": it was offline in between, or with another node of a cluster")
 			case c.Start == s.Start && c.Length == s.Length:
 				changes = append(changes, slotWords(c)+": another volume or file system in it")
 			case c.Start == s.Start:
@@ -248,7 +259,7 @@ func layoutLine(disk string, changes []string, areas []transfer.Extent) string {
 	for _, e := range areas {
 		n += e.Length
 	}
-	return fmt.Sprintf("the partitions of %s changed since the last copy: %s. The record of writes does not say what became of the places a volume no longer covers or newly covers (a disk may hand back zeros there without a write): %s of the disk outside the volumes that stayed where they were are read and compared at this copy whatever the record says",
+	return fmt.Sprintf("the partitions of %s changed since the last copy: %s. The record of writes does not say what became of the places a volume no longer covers or newly covers (a disk may hand back zeros there without a write), nor what another machine wrote: %s of the disk outside the volumes that stayed where they were are read and compared at this copy whatever the record says",
 		disk, strings.Join(changes, "; "), transfer.Human(n))
 }
 

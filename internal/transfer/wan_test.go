@@ -7,11 +7,13 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/proto"
+	"hcimig/internal/trace"
 )
 
 // passOverPipe runs one pass over an in-memory connection (no port).
@@ -139,6 +141,100 @@ func TestSilentConnectionDoesNotBlockSession(t *testing.T) {
 	b, _ := os.ReadFile(dir + "/dst.img")
 	if !bytes.Equal(a, b[:len(a)]) {
 		t.Fatal("copy differs")
+	}
+}
+
+// The connection of a copy dies without a word: nothing arrives any more and
+// nobody closes it. The sender notices, comes again on a new one, and had to
+// wait until the new VM gave the old one up, for as long as a minute, with the
+// writes of a paused source held all the while.
+func TestTheNextTryDoesNotWaitForADeadConnection(t *testing.T) {
+	defer func(a, b time.Duration) { PingIdle, deadAfter = a, b }(PingIdle, deadAfter)
+	PingIdle, deadAfter = 4*time.Second, 200*time.Millisecond
+	src := &memSource{data: make([]byte, 1<<20)}
+	src.write(0, bytes.Repeat([]byte("x"), 1<<20))
+	r := &Receiver{Disks: []TargetDisk{&memTarget{name: "/dev/vda", data: make([]byte, 1<<20)}}}
+	begin := func() (*proto.Conn, chan struct{}) {
+		snd, rcv, err := pair(t, "secret", "secret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		over := make(chan struct{})
+		go func() { defer close(over); defer rcv.Close(); r.Serve(rcv) }()
+		var ok Msg
+		m := &inventory.Machine{Hostname: "t", OS: "test", Firmware: "bios", Disks: []inventory.Disk{{Name: "sda", Size: 1 << 20}}}
+		if err := snd.WriteJSON(Msg{Op: "hello", Version: proto.Version, Machine: m, BlockSize: 64 << 10, Ping: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := snd.ReadJSON(&ok); err != nil || ok.Op != "hello_ok" {
+			t.Fatalf("%v %+v", err, ok)
+		}
+		return snd, over
+	}
+	dead, over := begin()
+	defer dead.Close()
+	began := time.Now()
+	if _, err := memPass(t, r, []SourceDisk{src.open("sda", 0, nil, "d")}, SendOptions{BlockSize: 64 << 10, Workers: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(began); took > 3*time.Second {
+		t.Errorf("the next try waited %s for a connection that was dead", took)
+	}
+	<-over
+
+	// One whose sender was heard lately is left alone, and so is one whose
+	// guest is being adapted.
+	alive, over := begin()
+	if r.endDead(time.Now().Add(-time.Hour)) {
+		t.Error("the connection of a sender that is there was closed")
+	}
+	r.setStatus(func(s *Status) { s.Phase = "finalizing" })
+	if r.endDead(time.Now().Add(time.Hour)) {
+		t.Error("closed during the adaptation")
+	}
+	alive.Close()
+	<-over
+}
+
+// A session that waited long for its turn has read nothing from its connection
+// meanwhile. What looked after the connection of the session before must not
+// take the new one for dead: it is over when the turn has come.
+func TestAWaitForTheTurnDoesNotEndItsOwnConnection(t *testing.T) {
+	defer func(d time.Duration) { deadAfter = d }(deadAfter)
+	deadAfter = 2 * time.Millisecond // it looks every 50 us
+	const receivers, sessions = 8, 100
+	tl := trace.New(trace.Options{Stderr: io.Discard})
+	var wg sync.WaitGroup
+	var closed int32
+	for i := 0; i < receivers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := &Receiver{}
+			for n := 0; n < sessions; n++ {
+				a, b := net.Pipe()
+				c := proto.NewConn(a) // nothing was heard on it: as after a long wait
+				r.session.Lock()      // the session before
+				turn := make(chan struct{})
+				go func() { defer close(turn); r.lockSession(c, 0, tl) }()
+				time.Sleep(2 * time.Millisecond)
+				r.session.Unlock()
+				<-turn
+				time.Sleep(100 * time.Microsecond) // a look that was under way ends
+				r.mu.Lock()
+				if r.on != c {
+					atomic.AddInt32(&closed, 1)
+				}
+				r.mu.Unlock()
+				r.unlockSession()
+				a.Close()
+				b.Close()
+			}
+		}()
+	}
+	wg.Wait()
+	if closed > 0 {
+		t.Errorf("%d of %d sessions had their connection closed when their turn came", closed, receivers*sessions)
 	}
 }
 

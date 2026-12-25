@@ -210,7 +210,7 @@ func TestRVToolsWorkbook(t *testing.T) {
 		if r := rowNamed(t, l, "bsd-01"); r.Verdict != AsIs || !r.has(FlagSecureBoot) || r.Firmware != "efi" {
 			t.Fatalf("bsd-01: %+v", *r)
 		}
-		if r := rowNamed(t, l, "san-01"); !r.has(FlagVSAN) || r.Route != RouteAgent || r.Verdict != Tested {
+		if r := rowNamed(t, l, "san-01"); !r.has(FlagVSAN) || r.Route != RouteAgentless || r.Verdict != Tested {
 			t.Fatalf("san-01: %s %s %v", r.Verdict, r.Route, r.Flags)
 		}
 		if got := strings.Join(l.Sheets, ","); got != "vInfo,vDatastore,vDisk,vPartition,vNetwork" {
@@ -224,7 +224,7 @@ func TestRVToolsWorkbook(t *testing.T) {
 		}
 		a := Summarize(l.Rows)
 		if a.Machines != 5 || a.Templates != 1 || a.PoweredOff != 1 || a.PoweredOn != 4 || a.ProvisionedMB != 4*204800+40960 || a.GuestUsedKnown != 1 ||
-			a.Verdicts[Tested] != 3 || a.Verdicts[Untested] != 1 || a.Verdicts[AsIs] != 1 || a.Routes[RouteAgent] != 3 || a.Routes[RouteAgentless] != 2 {
+			a.Verdicts[Tested] != 3 || a.Verdicts[Untested] != 1 || a.Verdicts[AsIs] != 1 || a.Routes[RouteAgent] != 2 || a.Routes[RouteAgentless] != 3 {
 			t.Fatalf("assessment: %+v", *a)
 		}
 		if a.Basis == "" || len(a.Unknown) == 0 || len(a.Systems) != 5 || len(a.Flags) == 0 {
@@ -424,7 +424,7 @@ func TestDuplicatesAndNotes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(l.Rows) != 2 || len(l.Notes) != 2 || !strings.Contains(l.Notes[0], "1 rows have no name") || !strings.Contains(l.Notes[1], "2 rows name a machine") {
+	if len(l.Rows) != 2 || len(l.Notes) != 2 || !strings.Contains(l.Notes[0], "1 row has no name") || !strings.Contains(l.Notes[1], "2 row(s) name a machine") {
 		t.Fatalf("%d rows, notes %v", len(l.Rows), l.Notes)
 	}
 	// Which rows were left out is said (lab r139, ops 8: only a count).
@@ -558,7 +558,7 @@ func TestTwentyThousandRows(t *testing.T) {
 	if len(l.Rows) != n {
 		t.Fatalf("%d rows", len(l.Rows))
 	}
-	if took > 60*time.Second {
+	if took > 60*time.Second && !raceOn { // the race detector makes it several times slower
 		t.Fatalf("took %s", took)
 	}
 	if kept > 96<<20 {

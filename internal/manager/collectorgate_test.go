@@ -116,18 +116,36 @@ func TestCollectorGateCutoverWinsBeforeTheVMIsTouched(t *testing.T) {
 // The update past its point of no return: a cutover waits for the
 // collector to be back and then starts by itself.
 func TestCollectorGateCutoverWaitsForTheNewCollector(t *testing.T) {
+	afterTheUpdate(t, "cutover", func(m *Manager, j *Job) {
+		if j.State != "synced" || j.CutoverPlan == nil {
+			t.Fatalf("cutover during the replacement: %s plan %v", j.State, j.CutoverPlan)
+		}
+	}, (*Manager).cutoverPlanTick)
+}
+
+// So does an ordinary copy that is asked for only then: until 2026-12-25 it was
+// told so and forgotten, unless the machine had an interval.
+func TestCollectorGateCopyWaitsForTheNewCollector(t *testing.T) {
+	afterTheUpdate(t, "sync", func(m *Manager, j *Job) {
+		if m.collectorWaitTick(); j.State != "synced" || !strings.Contains(j.Detail, "is being replaced by its update") {
+			t.Fatalf("a copy during the replacement: %s %q", j.State, j.Detail)
+		}
+	}, (*Manager).collectorWaitTick)
+}
+
+// afterTheUpdate: what is asked for while the collector is replaced (meanwhile)
+// is started by tick when it is back.
+func afterTheUpdate(t *testing.T, action string, meanwhile func(*Manager, *Job), tick func(*Manager)) {
+	t.Helper()
 	_, m, n, j := gateSetup(t)
 	pollCmds(t, m, n, statusJSON())
 	waitUpdate(t, m, "enroll")
-	if err := m.Action(j.ID, "cutover", ""); err != nil {
+	if err := m.Action(j.ID, action, ""); err != nil {
 		t.Fatal(err)
 	}
 	m.mu.Lock()
-	st, plan := j.State, j.CutoverPlan
+	meanwhile(m, j)
 	m.mu.Unlock()
-	if st != "synced" || plan == nil {
-		t.Fatalf("cutover during the replacement: %s plan %v", st, plan)
-	}
 	m.mu.Lock()
 	name := m.Conns["esx"].Collector.Name
 	m.mu.Unlock()
@@ -136,11 +154,9 @@ func TestCollectorGateCutoverWaitsForTheNewCollector(t *testing.T) {
 	}
 	waitUpdate(t, m, "")
 	m.mu.Lock()
-	m.cutoverPlanTick()
-	st = j.State
-	m.mu.Unlock()
-	if st != "cutover" && st != "syncing" {
-		t.Fatalf("the cutover did not follow the update: %s", st)
+	defer m.mu.Unlock()
+	if tick(m); j.State != "cutover" && j.State != "syncing" {
+		t.Fatalf("the %s did not follow the update: %s", action, j.State)
 	}
 }
 

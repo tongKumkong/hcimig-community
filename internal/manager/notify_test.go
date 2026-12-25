@@ -195,7 +195,7 @@ func TestNotificationsAreGatheredIntoOneMessagePerCause(t *testing.T) {
 	for i := 0; i < 14; i++ {
 		evs = append(evs, notifyEvent{Kind: "collector.offline", Category: "offline", ID: fmt.Sprintf("j%d", i), Name: fmt.Sprintf("web-%02d", i), Wave: "W3", Cause: "collector-offline:c1"})
 	}
-	evs = append(evs, notifyEvent{Kind: "machine.failed", Category: "problem", ID: "db", Name: "db-01", Cause: "failed:finalize", Detail: "adapting the guest failed"})
+	evs = append(evs, notifyEvent{Kind: "machine.failed", Category: "problem", ID: "db", Name: "db-01", Cause: "failed:finalize", Detail: "adapting the copied system failed"})
 	evs = append(evs, notifyEvent{Kind: "wave.done", Category: "wave-done", Wave: "W1", Counts: &waveNotifyCounts{Machines: 100, Done: 97, Problems: 3}})
 	evs = append(evs, notifyEvent{Kind: "cutover.done", Category: "cutover-done", ID: "a", Name: "app-01"})
 	msgs := notifyMessages(evs, "ab12cd34", "bkk", "https://192.0.2.10:8443", time.Now())
@@ -204,20 +204,47 @@ func TestNotificationsAreGatheredIntoOneMessagePerCause(t *testing.T) {
 	}
 	g := msgs[0]
 	if g.Count != 14 || g.Kind != "collector.offline" || g.Wave != "W3" || g.Machine != nil || len(g.Machines) != 14 ||
-		g.Text != "14 machines (wave W3) need you: The collector or Hyper-V host c1 is offline: web-00, web-01, web-02, web-03, web-04 and 9 more" ||
+		g.Text != "14 machines (wave W3) need you. The collector or Hyper-V host c1 is not reporting in. Machines: web-00, web-01, web-02, web-03, web-04 and 9 more" ||
 		g.Link != "https://192.0.2.10:8443/#/machines?view=table&group=problem" || g.Manager.Name != "bkk" {
 		t.Fatalf("the gathered message: %+v", g)
 	}
 	one := msgs[1]
 	if one.Count != 1 || one.Machine == nil || one.Machine.Name != "db-01" || one.Link != "https://192.0.2.10:8443/#/machine/db" ||
-		one.Text != "db-01 needs you: Failed at finalize. adapting the guest failed" {
+		one.Text != "db-01 needs you. Stopped at the step \"Adapt the system to HCI\". Adapting the copied system failed" {
 		t.Fatalf("the single message: %+v", one)
 	}
-	if w := msgs[2]; w.Text != "Wave W1: nothing moves by itself any more. 97 of 100 machines are cut over, 3 need you" || w.Counts.Done != 97 || w.Link != "https://192.0.2.10:8443/#/waves/W1" {
+	if w := msgs[2]; w.Text != "Wave W1: 97 of 100 machines are cut over, 3 need you. Nothing in it goes on by itself" || w.Counts.Done != 97 || w.Link != "https://192.0.2.10:8443/#/waves/W1" {
 		t.Fatalf("the wave: %+v", w)
 	}
 	if d := msgs[3]; d.Text != "app-01 is cut over" {
 		t.Fatalf("done: %+v", d)
+	}
+}
+
+// A cutover that did not start: one machine says why, and whether it was
+// planned or ordered; many say where that stands.
+func TestNotificationOfACutoverThatDidNotStart(t *testing.T) {
+	say := func(evs ...notifyEvent) string {
+		for i := range evs {
+			evs[i].Kind, evs[i].Category = "cutover.missed", "problem"
+		}
+		msgs := notifyMessages(evs, "ab12cd34", "", "https://192.0.2.10:8443", time.Now())
+		if len(msgs) != 1 {
+			t.Fatalf("%d messages", len(msgs))
+		}
+		return msgs[0].Text
+	}
+	a := notifyEvent{ID: "a", Name: "app-01", Detail: "the source is not reporting in"}
+	b := notifyEvent{ID: "b", Name: "db-01", Detail: "the copy before the final copy took too long.", Asked: true}
+	for _, c := range []struct{ got, want string }{
+		{say(a), "app-01: its planned cutover did not start: the source is not reporting in. The source was left as it was. Plan it again, or cut over now"},
+		{say(b), "db-01: its cutover did not get to its final copy: the copy before the final copy took too long. The source was left as it was. Plan it again, or cut over now"},
+		{say(notifyEvent{ID: "a", Name: "app-01"}), "app-01: its planned cutover did not start. The source was left as it was. Plan it again, or cut over now"},
+		{say(a, b), "2 machines: their cutovers did not start. Their sources were left as they were; each machine's page says why. Machines: app-01, db-01"},
+	} {
+		if c.got != c.want {
+			t.Errorf("got  %s\nwant %s", c.got, c.want)
+		}
 	}
 }
 
@@ -285,13 +312,13 @@ func TestNotifyTellsOnceWhenAMachineStartsNeedingAPerson(t *testing.T) {
 	}
 	// One machine fails: one message, signed, with its fields.
 	m.mu.Lock()
-	a.State, a.Detail, a.FailedStep = "failed", "data is complete but adapting the guest failed", "finalize"
+	a.State, a.Detail, a.FailedStep = "failed", "everything is copied, but the copied system could not be prepared for the new VM", "finalize"
 	m.save()
 	m.mu.Unlock()
 	m.testRound()
 	msgs := h.msgs(t)
 	if len(msgs) != 1 || msgs[0].Kind != "machine.failed" || msgs[0].Category != "problem" || msgs[0].Machine == nil || msgs[0].Machine.ID != "a" || msgs[0].Wave != "W1" ||
-		msgs[0].Cause != "failed:finalize" || !strings.Contains(msgs[0].Text, "a (wave W1) needs you: Failed at finalize") || !strings.HasSuffix(msgs[0].Link, "/#/machine/a") || msgs[0].Manager.ID != m.ID {
+		msgs[0].Cause != "failed:finalize" || !strings.Contains(msgs[0].Text, "a (wave W1) needs you. Stopped at the step \"Adapt the system to HCI\"") || !strings.HasSuffix(msgs[0].Link, "/#/machine/a") || msgs[0].Manager.ID != m.ID {
 		t.Fatalf("the message: %+v", msgs)
 	}
 	c := h.calls()[0]
@@ -344,7 +371,7 @@ func TestNotifyTellsOnceWhenAMachineStartsNeedingAPerson(t *testing.T) {
 	if done == nil || done.Count != 2 || done.Text != "2 machines (wave W1) are cut over: a, b" {
 		t.Fatalf("cutovers: %+v", done)
 	}
-	if wave == nil || wave.Counts == nil || wave.Counts.Machines != 3 || wave.Counts.Done != 2 || wave.Counts.Problems != 1 || !strings.Contains(wave.Text, "2 of 3 machines are cut over, 1 need you") {
+	if wave == nil || wave.Counts == nil || wave.Counts.Machines != 3 || wave.Counts.Done != 2 || wave.Counts.Problems != 1 || !strings.Contains(wave.Text, "2 of 3 machines are cut over, 1 needs you") {
 		t.Fatalf("the wave: %+v", wave)
 	}
 	h.reset()
@@ -457,7 +484,7 @@ func TestNotifyHourlyLimit(t *testing.T) {
 	h.reset()
 	push(1, "z")
 	msgs = h.msgs(t)
-	if len(msgs) != 1 || msgs[0].HeldBack != 6 || !strings.HasPrefix(msgs[0].Text, "(6 earlier messages were held back") {
+	if len(msgs) != 1 || msgs[0].HeldBack != 6 || !strings.HasPrefix(msgs[0].Text, "(6 earlier messages were not sent: this destination gets at most ") {
 		t.Fatalf("after the hour: %+v", msgs)
 	}
 }
@@ -835,7 +862,7 @@ func (f *smtpFake) got() ([]smtpMail, []string) {
 func TestNotifyByEmail(t *testing.T) {
 	h := newHookSrv(t) // only for its certificate (valid for 127.0.0.1)
 	trustSrv(t, h)
-	msg := &NotifyMessage{Version: 1, Kind: "machine.failed", Text: "db-01 needs you: Failed at finalize — ดูที่คอนโซล", Count: 1, Time: time.Now().UTC(), Link: "https://192.0.2.10:8443/#/machine/db"}
+	msg := &NotifyMessage{Version: 1, Kind: "machine.failed", Text: "db-01 needs you. Stopped at the step \"Adapt the system to HCI\" — ดูที่ console", Count: 1, Time: time.Now().UTC(), Link: "https://192.0.2.10:8443/#/machine/db"}
 	msg.Manager.ID, msg.Manager.Name = "ab12cd34", "bkk"
 	target := func(f *smtpFake, tlsMode, user string) notifyTarget {
 		return notifyTarget{NotifyDest: NotifyDest{ID: "e", Name: "mail", Kind: "email", Host: "127.0.0.1", Port: f.port(), TLS: tlsMode, User: user, From: "hcimig <hcimig@example.invalid>", To: []string{"ops@example.invalid", "night@example.invalid"}},
@@ -918,5 +945,231 @@ func TestNotifyMailPermanentRefusalIsNotRetried(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), c.answer[:3]) || n != c.tries {
 			t.Errorf("%s: %v, %d tries (want %d)", c.answer[:3], err, n, c.tries)
 		}
+	}
+}
+
+// newsRig: a manager that tells, with a machine "db" whose source is silent.
+func newsRig(t *testing.T, state string, silent time.Duration) (h *hookSrv, m *Manager, j *Job, news func(func()) string) {
+	h = newHookSrv(t)
+	m, _, _ = notifyTestManager(t, h, nil)
+	old := notifyRetry
+	notifyRetry = []time.Duration{0}
+	t.Cleanup(func() { notifyRetry = old })
+	m.mu.Lock()
+	m.Nodes["s"] = &Node{ID: "s", Kind: "agent", Name: "db", LastSeen: time.Now().Add(-silent), wake: make(chan struct{}, 1)}
+	j = &Job{ID: "db", Name: "db", SourceNode: "s", State: state, Destination: "manual", Spec: &dest.VMSpec{Name: "db"},
+		Passes: []Pass{{OK: true, Start: time.Now().Add(-time.Minute), Seconds: 5}}}
+	m.Jobs["db"] = j
+	m.mu.Unlock()
+	// news: what is told after a change, as "<kind> <cause>".
+	news = func(change func()) string {
+		h.reset()
+		m.mu.Lock()
+		change()
+		m.save()
+		m.mu.Unlock()
+		m.testRound()
+		out := []string{}
+		for _, msg := range h.msgs(t) {
+			out = append(out, msg.Kind+" "+msg.Cause)
+		}
+		return strings.Join(out, ", ")
+	}
+	if got := news(func() {}); got != "" {
+		t.Fatalf("at the first look: %s", got)
+	}
+	return h, m, j, news
+}
+
+// The manager is started anew in the middle of a cutover that has just shut its
+// source down: at the first look the source is silent, as it should be. What comes of
+// that cutover is told all the same. What had failed before the start is not.
+func TestACutoverThatFailsAfterARestartIsTold(t *testing.T) {
+	hold := &SourceHold{At: time.Now(), Why: "silent"}
+	for name, c := range map[string]struct {
+		before string // the job's state at the first look
+		hold   *SourceHold
+		step   string
+		back   bool // its source reports again
+		want   string
+	}{
+		"it waits for a person":           {"cutover", hold, "power.source-off", false, "cutover.held failed:power.source-off"},
+		"its new VM was not started":      {"cutover", nil, "power.start", true, "machine.failed failed:power.start"},
+		"it had failed before that start": {"failed", nil, "finalize", true, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, m, j, news := newsRig(t, c.before, time.Hour)
+			if got := news(func() {
+				j.State, j.FailedStep, j.SourceHold = "failed", c.step, c.hold
+				if c.back {
+					m.Nodes["s"].LastSeen = time.Now().Add(time.Hour)
+				}
+			}); got != c.want {
+				t.Errorf("told %q, not %q", got, c.want)
+			}
+		})
+	}
+}
+
+// The watch looks every 15 seconds. A machine that was in trouble when the manager
+// was started, and is in other trouble at the next look, is told, although its job
+// "failed" both times; one of which nothing new is known is not.
+func TestWhatGoesWrongBetweenTwoLooksIsTold(t *testing.T) {
+	waits := SrcDown{Wait: true, Said: "the source is still off, and its reader does not report"}
+	for name, c := range map[string]struct {
+		then func(*Manager, *Job)
+		want string
+	}{
+		"its cutover went on, and waits": {func(m *Manager, j *Job) {
+			j.SrcDown, j.FailedStep, j.HookHold = nil, "", &HookHold{At: time.Now()}
+			j.failStep("hook.before-start")
+		}, "cutover.held failed:hook.before-start"},
+		"its source could not be started again": {func(m *Manager, j *Job) {
+			m.srcDown(j, SrcDown{Said: stillOff + ": it could not be started again"})
+		}, "machine.failed source-off"},
+		"its source is off, as it was": {func(m *Manager, j *Job) { m.srcDown(j, waits) }, ""},
+		"its reader reports again":     {func(m *Manager, j *Job) { j.SrcDown = nil }, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, m, j, news := newsRig(t, "failed", time.Hour)
+			if got := news(func() { j.SrcDown, j.FailedStep = &waits, "pass.done" }); got != "" {
+				t.Fatalf("before: %q", got)
+			}
+			if got := news(func() {
+				c.then(m, j)
+				m.Nodes["s"].LastSeen = time.Now().Add(time.Hour)
+			}); got != c.want {
+				t.Errorf("told %q, not %q", got, c.want)
+			}
+		})
+	}
+}
+
+// A machine was in trouble when the manager was started. Its source reports again, it
+// is cut over, and that waits for a person, all between two looks: that is news too.
+func TestAShortCutoverAfterARestartIsTold(t *testing.T) {
+	for want, short := range map[string]bool{"cutover.held failed:hook.before-start": true, "": false} {
+		_, m, j, news := newsRig(t, "failed", 26*time.Hour)
+		if got := news(func() {
+			m.Nodes["s"].LastSeen, j.FailedStep = time.Now().Add(time.Hour), "hook.before-start"
+			if j.HookHold = (&HookHold{At: time.Now()}); short {
+				j.Passes = append(j.Passes, Pass{OK: true, Final: true, Start: time.Now(), Seconds: 2})
+			}
+		}); got != want {
+			t.Errorf("a copy began since: %v: told %q, not %q", short, got, want)
+		}
+	}
+}
+
+// A cutover that waits for its source goes on by itself when that is seen off. When it
+// then waits for something else, a person has to know that too.
+func TestACutoverThatWaitsForSomethingElseIsTold(t *testing.T) {
+	_, m, j, news := newsRig(t, "cutover", 0)
+	held := func(step string) func() {
+		return func() {
+			j.State, j.FailedStep, j.SourceHold, m.Nodes["s"].LastSeen = "failed", step, &SourceHold{At: time.Now(), Why: "silent"}, time.Now().Add(-time.Hour)
+		}
+	}
+	if got := news(held("power.source-off")); got != "cutover.held failed:power.source-off" {
+		t.Fatalf("held for its source: %q", got)
+	}
+	if got := news(held("hook.before-start")); got != "cutover.held failed:hook.before-start" {
+		t.Fatalf("then for its hook: %q", got)
+	}
+	if got := news(held("power.source-off")); got != "" {
+		t.Fatalf("the same once more: %q", got)
+	}
+	// It went on before the message about it went out: that one is not sent, and
+	// does not count as told.
+	news(func() {
+		j.State, j.FailedStep, j.SourceHold, m.Nodes["s"].LastSeen = "synced", "", nil, time.Now().Add(time.Hour)
+	})
+	m.mu.Lock()
+	held("power.source-off")()
+	m.save()
+	m.mu.Unlock()
+	m.testWatch(time.Now())
+	if got := news(func() {
+		j.State, j.FailedStep, j.SourceHold = "cutover", "", nil
+	}); got != "" {
+		t.Fatalf("it is not held any more: %q", got)
+	}
+	if got := news(held("power.source-off")); got != "cutover.held failed:power.source-off" {
+		t.Fatalf("held again: %q", got)
+	}
+}
+
+// A reader that falls silent about when the manager is started anew: that is told as
+// always, after the wait. One that was silent for long before is not.
+func TestAReaderThatDoesNotComeBackAfterARestartIsTold(t *testing.T) {
+	for silent, want := range map[time.Duration]int{3 * time.Minute: 1, 26 * time.Hour: 0} {
+		h, m, _, _ := newsRig(t, "synced", silent)
+		m.testWatch(time.Now().Add(9 * time.Minute))
+		m.notifyFlush()
+		m.ntf.wg.Wait()
+		if msgs := h.msgs(t); len(msgs) != 0 {
+			t.Fatalf("silent for %s, 9 minutes after the start: %+v", silent, msgs)
+		}
+		m.testWatch(time.Now().Add(11 * time.Minute))
+		m.notifyFlush()
+		m.ntf.wg.Wait()
+		if msgs := h.msgs(t); len(msgs) != want || want == 1 && msgs[0].Kind != "source.offline" {
+			t.Fatalf("silent for %s, 11 minutes after the start: %+v", silent, msgs)
+		}
+	}
+}
+
+// The manager dies in the middle of cutovers. What it makes of them when it is started
+// again, before its first look, nobody has been told: a person looks at them first.
+func TestCutoversThatARestartStoppedAreTold(t *testing.T) {
+	h := newHookSrv(t)
+	m, _, _ := notifyTestManager(t, h, nil)
+	old := notifyRetry
+	notifyRetry = []time.Duration{0}
+	defer func() { notifyRetry = old }()
+	at := time.Now().Add(-time.Minute)
+	m.mu.Lock()
+	m.Nodes["s"] = &Node{ID: "s", Kind: "agent", Name: "src", LastSeen: time.Now().Add(time.Hour), wake: make(chan struct{}, 1)}
+	for name, set := range map[string]func(*Job){
+		"copied":  func(j *Job) {},
+		"started": func(j *Job) { j.StartOrdered = &at },
+		"waited":  func(j *Job) { j.SrcWaitSince = &at },
+		"handed": func(j *Job) {
+			j.SCP, j.Target = &Handover{State: "running"}, &Target{Pool: "p", Tenant: "t", TenantName: "finance"}
+		},
+		"long ago": func(j *Job) { j.State, j.FailedStep = "failed", "finalize" },
+	} {
+		j := &Job{ID: strings.Fields(name)[0], Name: name, SourceNode: "s", State: "cutover", Destination: "manual", Spec: &dest.VMSpec{Name: name}, PassNo: 1,
+			Passes: []Pass{{Final: true, Start: at}}}
+		set(j)
+		m.Jobs[j.ID] = j
+	}
+	m.save()
+	m.mu.Unlock()
+	m.Flush()
+	m2, err := New(m.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m2.Close()
+	m2.testRound()
+	got := map[string]string{}
+	for _, msg := range h.msgs(t) {
+		if msg.Machine != nil {
+			got[msg.Machine.Name] = msg.Kind + " " + msg.Cause
+		} else {
+			t.Errorf("%+v", msg)
+		}
+	}
+	for name, want := range map[string]string{"copied": "machine.failed failed:pass.done", "started": "machine.failed failed:power.dest-on",
+		"waited": "cutover.held failed:power.source-off", "handed": "handover.failed handover:finance", "long ago": ""} {
+		if got[name] != want {
+			t.Errorf("%s: told %q, not %q", name, got[name], want)
+		}
+	}
+	h.reset()
+	m2.testRound()
+	if msgs := h.msgs(t); len(msgs) != 0 {
+		t.Fatalf("told twice: %+v", msgs)
 	}
 }

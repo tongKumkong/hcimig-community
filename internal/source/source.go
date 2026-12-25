@@ -8,13 +8,17 @@
 package source
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/transfer"
@@ -25,18 +29,54 @@ type Options struct {
 	Disks   []string // names to include (empty = every fixed disk)
 	Exclude []string // names to leave out
 	Images  []string // raw image files to send instead of local disks
+	// ReadBefore: the disks that this migration's earlier copies read. One
+	// that is no disk of its own by today's rule (inventory.Disk.View) is
+	// read again, so that every disk keeps its place on the new VM.
+	ReadBefore []string
 	// Freeze (Linux) stops writes to all filesystems for the duration of the
 	// pass so the copy is consistent. Use it for the final pass.
 	Freeze bool
 	// FreezeMaxMinutes is the safety limit after which filesystems are thawed
 	// no matter what.
 	FreezeMaxMinutes int
-	// NoSnapshot (Windows) reads the live disks without a VSS shadow copy.
+	// NoSnapshot (Windows) reads the live disks without a VSS shadow copy:
+	// every volume is said to be read live, and a manager holds the cutover
+	// on it until a person accepts that.
 	NoSnapshot bool
 	// NoShadowSet (Windows): do not ask for one shadow copy set of all
 	// volumes with the applications' writers (shadowset.go); every volume
 	// gets a shadow copy of its own, one after the other, as before.
 	NoShadowSet bool
+	// ReadOnlySet (Windows): the set is asked for with shadow copies that
+	// nobody writes into, not even the applications' writers (readOnlySet).
+	ReadOnlySet bool
+	// Final: this is the final copy of a cutover (Windows: every volume is
+	// then asked for a shadow copy, shadowloss.go; Linux: Session.Settle).
+	Final bool
+	// Audit, NoRecord (Linux, with Final): this copy compares every block to test
+	// the record of writes, or was told to do without that record
+	// (transfer.SendOptions).
+	Audit, NoRecord bool
+	// LatePause (Linux, with Freeze and Final): the pause may come at the end
+	// of the copy, when little is left to read, where the writes of every
+	// disk are recorded until then (Session.LatePause says whether it does).
+	LatePause bool
+	// Turn (Linux, with Freeze): waited for right before a pause that lasts
+	// as long as the copy (an application group). nil: nothing to wait for.
+	Turn func() error
+	// Stop (Linux, with Final) stops the services that a person wants
+	// stopped for this copy. Where the writes of every disk are recorded,
+	// that can wait until little is left to read, and is left to who ordered
+	// the copy (Session.LateStop); else it is called here, before anything is
+	// paused or read. nil: there are none.
+	Stop func() error
+	// NeedShadow (Windows, a final copy): the volumes, by label ("D:"), that
+	// the copy before this one read from a shadow copy. When one of them
+	// gets none now, nothing is read and Open says why (ShadowNote.missed).
+	NeedShadow []string
+	// Stopped, when set, says that the copy was stopped by a person: a wait
+	// for a shadow copy then ends.
+	Stopped func() bool
 	// Build: this program's version, for the record of shadow copy sets
 	// that were begun and never ended (shadowTryBegin).
 	Build string
@@ -45,6 +85,9 @@ type Options struct {
 	// process that stays up between passes (the managed agent): what a
 	// process recorded is gone when it exits. StopTracking ends it.
 	TrackWrites bool
+	// TrackName: the name of the record's tracing instance in the kernel
+	// ("" = hcimig).
+	TrackName string
 	// Plain: read the machine with its software RAID turned into plain
 	// disks (inventory/plain.go): the disks are then those of the plan,
 	// and PlainPick names the ones of this migration (empty = all of
@@ -57,7 +100,12 @@ type Options struct {
 	// id when it was set up. A set the system has numbered anew since is
 	// followed by its id (inventory.PlainPlan.FollowIDs).
 	PlainIDs map[string]string
-	Logf     func(format string, args ...interface{})
+	// Places: the migration's name of each of its disks and that disk's place
+	// when it was set up (inventory.Disk.Place). A disk that the system calls
+	// otherwise since is followed by it. LeftPlaces: the same of the disks that
+	// it leaves out, which are never read under the name of one of its own.
+	Places, LeftPlaces map[string]string
+	Logf               func(format string, args ...interface{})
 	// Detail, when set, gets one line for every single thing a check
 	// looked at while the source was opened (Windows: each place of a
 	// volume's piece that was compared with its shadow copy, with where
@@ -85,12 +133,34 @@ type Session struct {
 	// copy set with the applications' writers, one without, or a shadow
 	// copy per volume; shadowset.go). nil elsewhere.
 	Shadow *ShadowNote
+	// Settle, for a final copy of a running Linux machine: what its end needs
+	// to come to one moment (transfer.SendOptions.Settle). LatePause: nothing
+	// is paused yet, and will be at that end.
+	Settle    transfer.Settler
+	LatePause bool
+	// LateStop: Options.Stop was not called; the services run, and are to be
+	// stopped at that end, before its pause.
+	LateStop bool
+	// Live: a running Linux machine read by its own agent. Unrecorded: its
+	// disks whose writes the kernel does not record for it, each as
+	// "sda (why)": a final copy cannot tell what was written there while it
+	// read them.
+	Live       bool
+	Unrecorded []string
 	// Held, when set, says whether what the session holds the source with
 	// (frozen file systems) is still in place: an error when it was let go
 	// before the session was closed. A final pass asks before it lets the
 	// new VM adapt the system.
 	Held    func() error
 	closers []func() error
+	copied  func() // see Copied
+}
+
+// Copied is told, before Close, that the copy got through.
+func (s *Session) Copied() {
+	if s.copied != nil {
+		s.copied()
+	}
 }
 
 // VolumeNote is one volume read from a snapshot, for the trail: its size,
@@ -143,7 +213,7 @@ func StoresNotRead(vols []VolumeNote) (files int, bytes int64) {
 type FreezeExpiredError struct{ Minutes int }
 
 func (e *FreezeExpiredError) Error() string {
-	return fmt.Sprintf("the source's file systems were released by the freeze time limit (%d min) before the copy had read everything: what was read after that is not from one moment, so this copy is not used for the cutover. Nothing was switched. Copy once more right before the cutover so that the final copy is short, or give the agent a longer limit (--freeze-max MINUTES)", e.Minutes)
+	return fmt.Sprintf("the source's file systems were released by the freeze time limit (%d min) before the copy had read everything: what was read after that is not from one moment, so this copy is not used for the cutover. Nothing was switched. Another copy before it does not make the final copy shorter: install the agent again with a limit that is longer than a copy takes (--freeze-max MINUTES), or migrate the machine powered off from the boot image", e.Minutes)
 }
 
 // Close releases everything the session holds, in reverse order.
@@ -160,6 +230,23 @@ func (s *Session) Close() error {
 
 func (s *Session) onClose(f func() error) { s.closers = append(s.closers, f) }
 
+// tableID: what the partition table of a disk calls the disk: the signature of an MBR and
+// the disk's GUID of a GPT (behind sectors of 512 or 4096 bytes).
+func tableID(d io.ReaderAt) (id []byte) {
+	b := make([]byte, 4096+512)
+	n, _ := d.ReadAt(b, 0)
+	b = b[:n]
+	if len(b) >= 512 {
+		id = append(id, b[440:444]...)
+	}
+	for _, at := range []int{512, 4096} {
+		if len(b) >= at+72 && string(b[at:at+8]) == "EFI PART" {
+			id = append(id, b[at+56:at+72]...)
+		}
+	}
+	return id
+}
+
 // Inventory describes this machine without opening a session.
 func Inventory(o Options) (*inventory.Machine, error) {
 	m := baseMachine()
@@ -167,23 +254,45 @@ func Inventory(o Options) (*inventory.Machine, error) {
 		// An image file says nothing about the machine it came from: do not
 		// pass off this computer's CPUs, memory and network cards as its own.
 		m.Platform, m.OS, m.Kernel, m.NICs, m.CPUs, m.MemoryMB = "image", "disk image", "", nil, 2, 4096
+		m.Notes = nil
 		// Nor this computer's name: the record of the migration said the
 		// source was the machine that sent the file (the lab, 2026-12-06).
 		m.Hostname = strings.TrimSuffix(filepath.Base(o.Images[0]), filepath.Ext(o.Images[0]))
+		id := m.MachineID
 		for i, p := range o.Images {
 			d, err := transfer.OpenImage(p, i)
 			if err != nil {
 				return nil, err
 			}
 			m.Disks = append(m.Disks, d.Info())
+			if abs, err := filepath.Abs(p); err == nil {
+				p = abs
+			}
+			id += fmt.Sprintf("\n%s\n%d %x", p, d.Info().Size, tableID(d))
+			if st, err := os.Stat(p); err == nil {
+				id += fmt.Sprint(" ", st.ModTime().UnixNano())
+			}
 			d.Close()
 		}
+		// Nor its identity: two images sent from one computer, one after the other, are two
+		// sources. The lab, 2026-12-25: the second took the place of the first, and its disk
+		// was written over the first one's new VM. The same file, not written since, is the
+		// same source. (Machines made from one template share size and disk id, and may pass
+		// through the same file one after the other: then only the time tells.)
+		sum := sha256.Sum256([]byte(id))
+		m.MachineID = inventory.ImageID + hex.EncodeToString(sum[:8])
 	} else {
 		disks, err := localDisks(&o)
 		if err != nil {
 			return nil, err
 		}
 		m.Disks = selectDisks(disks, o)
+		for _, d := range disks {
+			if d.View != "" && len(selectDisks([]inventory.Disk{d}, o)) == 0 {
+				m.Notes = append(m.Notes, d.View)
+			}
+		}
+		m.ISCSI = localISCSI(disks)
 		if len(m.Disks) == 0 {
 			return nil, fmt.Errorf("no disks selected (found: %s)", names(disks))
 		}
@@ -197,7 +306,14 @@ func Inventory(o Options) (*inventory.Machine, error) {
 			// A powered-off machine started from the boot image runs the
 			// image's system: its own roles were read from its disks
 			// (guestIdentity).
-			m.Roles = localRoles()
+			m.Listens = localListens()
+			m.Roles = localRoles(m.Listens)
+			m.Domain = localDomain()
+			if m.Platform == "linux" {
+				m.Writers = localWriters.take("/", time.Now())
+				m.StopCandidates = stopCandidates(m.Writers, m.Roles)
+			}
+			m.ByHand = localByHand(m.Listens)
 		}
 	}
 	// The boot disk always goes first: it lands on the first disk slot of
@@ -271,11 +387,30 @@ func LocalKernel() string {
 	return k
 }
 
+// ThisMachine is what tells this machine from another one with a copy of its
+// disks: the firmware's hardware UUID ("": none that tells machines apart) and
+// the addresses of its network cards, as the inventory lists them.
+func ThisMachine() (uuid string, macs []string) {
+	for _, f := range strings.Split(localMachineID(), ";") {
+		if strings.HasPrefix(f, "dmi=") {
+			uuid = strings.TrimPrefix(f, "dmi=")
+		}
+	}
+	nics, _, _ := localNICs()
+	for _, n := range nics {
+		if n.MAC != "" {
+			macs = append(macs, strings.ToLower(n.MAC))
+		}
+	}
+	return uuid, macs
+}
+
 func baseMachine() *inventory.Machine {
-	m := &inventory.Machine{Platform: runtime.GOOS, Arch: runtime.GOARCH, CPUs: runtime.NumCPU()}
+	m := &inventory.Machine{Platform: runtime.GOOS, Arch: localArch(), CPUs: runtime.NumCPU()}
 	m.Hostname, _ = os.Hostname()
 	m.OS, m.Kernel, m.MemoryMB = localOS()
-	m.NICs = localNICs()
+	var facts []cardFacts
+	m.NICs, m.Notes, facts = localNICs()
 	if runtime.GOOS == "linux" {
 		m.Hardware = inventory.ReadHardware("")
 	}
@@ -283,6 +418,12 @@ func baseMachine() *inventory.Machine {
 	// same machine is the same source (manager, sameMachineAgain).
 	m.MachineID = localMachineID()
 	guestIdentity(m, os.Getenv)
+	if m.BootImage {
+		for i, n := range m.NICs {
+			m.NICs[i].PCI = nicStack{root: "/"}.place(n.Name)
+		}
+	}
+	proposeCards(m, facts, localPhysical(m))
 	return m
 }
 
@@ -321,32 +462,54 @@ func guestIdentity(m *inventory.Machine, getenv func(string) string) {
 		var f inventory.GuestFacts
 		if json.Unmarshal([]byte(v), &f) == nil {
 			m.Roles = f.Roles()
+			if f.LastDisk == "virtio" || f.LastDisk == "ide" {
+				m.LastDisk = f.LastDisk
+			}
+			for _, n := range f.Notes() {
+				if !n.Running {
+					m.Notes = append(m.Notes, n.Text)
+				}
+			}
+		}
+	}
+	// What the image cannot do for these disks, said before the first copy
+	// (probe-guest's "notes").
+	if v := getenv("HCIMIG_GUEST_NOTES"); v != "" && len(v) < 16<<10 {
+		var notes []string
+		if json.Unmarshal([]byte(v), &notes) == nil {
+			for _, n := range notes {
+				if n = clip(n, 1000); n != "" {
+					m.Notes = append(m.Notes, n)
+				}
+			}
 		}
 	}
 }
 
-func selectDisks(all []inventory.Disk, o Options) []inventory.Disk {
-	in := func(list []string, d inventory.Disk) bool {
-		for _, n := range list {
-			n = strings.TrimPrefix(strings.TrimSpace(n), "/dev/")
-			if n != "" && (strings.EqualFold(n, d.Name) || strings.EqualFold("/dev/"+n, d.Path)) {
-				return true
-			}
+// diskIn: the disk is one of those that list names.
+func diskIn(list []string, d inventory.Disk) bool {
+	for _, n := range list {
+		n = strings.TrimPrefix(strings.TrimSpace(n), "/dev/")
+		if n != "" && (strings.EqualFold(n, d.Name) || strings.EqualFold("/dev/"+n, d.Path)) {
+			return true
 		}
-		return false
 	}
+	return false
+}
+
+func selectDisks(all []inventory.Disk, o Options) []inventory.Disk {
 	var out []inventory.Disk
 	for _, d := range all {
-		if in(o.Exclude, d) {
+		if diskIn(o.Exclude, d) {
 			continue
 		}
 		if len(o.Disks) > 0 {
-			if in(o.Disks, d) {
+			if diskIn(o.Disks, d) {
 				out = append(out, d)
 			}
 			continue
 		}
-		if d.Removable {
+		if d.Removable || (d.View != "" && !diskIn(o.ReadBefore, d)) {
 			continue
 		}
 		out = append(out, d)
@@ -365,16 +528,23 @@ func names(d []inventory.Disk) string {
 	return strings.Join(n, ", ")
 }
 
-// goNICs lists interfaces with a hardware address using the portable API.
-func goNICs(keep func(name string) bool) []inventory.NIC {
+// goNICs lists interfaces with a hardware address using the portable API,
+// and what look knows of each (cards.go). look: nil, or false for one that is
+// no card.
+func goNICs(look func(i net.Interface) (cardFacts, bool)) ([]inventory.NIC, []cardFacts) {
 	var out []inventory.NIC
+	var facts []cardFacts
 	ifs, _ := net.Interfaces()
 	for _, i := range ifs {
 		if len(i.HardwareAddr) != 6 || i.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		if keep != nil && !keep(i.Name) {
-			continue
+		var f cardFacts
+		if look != nil {
+			var ok bool
+			if f, ok = look(i); !ok {
+				continue
+			}
 		}
 		n := inventory.NIC{Name: i.Name, MAC: i.HardwareAddr.String()}
 		if addrs, err := i.Addrs(); err == nil {
@@ -382,9 +552,9 @@ func goNICs(keep func(name string) bool) []inventory.NIC {
 				n.Addrs = append(n.Addrs, a.String())
 			}
 		}
-		out = append(out, n)
+		out, facts = append(out, n), append(facts, f)
 	}
-	return out
+	return out, facts
 }
 
 // installedOr takes the installed memory size when it is believable next to

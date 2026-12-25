@@ -18,11 +18,13 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/trace"
+	"hcimig/internal/transfer"
 	"hcimig/internal/vhdx"
 )
 
@@ -59,6 +61,18 @@ type Client struct {
 	led ledgers
 	// space: the floor for the notes of Inventory (space.go).
 	space atomic.Value
+	// laterOf: what still goes on for a VM after its session was closed
+	// (goOnLater), by its id in lower case.
+	laterMu sync.Mutex
+	laterOf map[string]*later
+	// most: the most memory each VM with dynamic memory was seen with, in
+	// MB, by its id in lower case (memory.go).
+	mostMu sync.Mutex
+	most   map[string]int64
+	// sys: the system in each VM as its guest said it, by its id in lower
+	// case (guest.go).
+	sysMu sync.Mutex
+	sys   map[string]guestOS
 }
 
 // New makes a Client.
@@ -88,13 +102,24 @@ func (c *Client) tl() *trace.Logger {
 	return trace.Default()
 }
 
+// errNoAnswer: a call was given up at its time limit. What it asked Hyper-V
+// for may still be done.
+var errNoAnswer = errors.New("PowerShell did not answer")
+
 // run calls PowerShell once and records a debug event: the operation, the
 // cmdlets the script uses and how long it took. Never the script itself.
 func (c *Client) run(ctx context.Context, tl *trace.Logger, op, script string, v interface{}) error {
+	_, err := c.runFor(ctx, tl, op, script, v, c.cfg.CallTimeout)
+	return err
+}
+
+// runFor is run with a time limit of its own. It returns what the script
+// wrote, also when it was ended at the limit.
+func (c *Client) runFor(ctx context.Context, tl *trace.Logger, op, script string, v interface{}, limit time.Duration) ([]byte, error) {
 	if tl == nil {
 		tl = c.tl()
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.cfg.CallTimeout)
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	start := time.Now()
 	out, err := c.cfg.Runner.Run(ctx, op, script)
@@ -112,14 +137,14 @@ func (c *Client) run(ctx context.Context, tl *trace.Logger, op, script string, v
 	tl.Event(lvl, "api.hyperv", msg, f)
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return fmt.Errorf("hyperv: %s: PowerShell did not answer within %s", op, c.cfg.CallTimeout)
+			return out, fmt.Errorf("hyperv: %s: %w within %s", op, errNoAnswer, limit)
 		}
 		if !strings.HasPrefix(err.Error(), "hyperv:") {
 			err = fmt.Errorf("hyperv: %s: %w", op, err)
 		}
-		return err
+		return out, err
 	}
-	return nil
+	return out, nil
 }
 
 // Host is the Hyper-V host itself.
@@ -134,6 +159,7 @@ type VMSummary struct {
 	Name        string   `json:"name"`
 	State       string   `json:"state"` // Running | Off | Saved | Paused | ...
 	Generation  int      `json:"generation"`
+	System      string   `json:"system,omitempty"` // as its guest names it
 	CPUs        int      `json:"cpus"`
 	MemoryMB    int64    `json:"memory_mb"`
 	Disks       int      `json:"disks"`
@@ -141,7 +167,10 @@ type VMSummary struct {
 	Checkpoints int      `json:"checkpoints"`
 	Clustered   bool     `json:"clustered"`
 	Replication string   `json:"replication,omitempty"`
+	ReplicaMode string   `json:"replica_mode,omitempty"` // with Replication: "Primary", or a word that says it is the copy
 	Notes       []string `json:"notes,omitempty"`
+	// Dynamic: MemoryMB is what the VM needs, not a fixed size of it.
+	Dynamic *inventory.DynamicMemory `json:"dynamic_memory,omitempty"`
 }
 
 // ListVMs lists every VM of this host.
@@ -150,13 +179,18 @@ func (c *Client) ListVMs(ctx context.Context) (Host, []VMSummary, error) {
 	if err := c.run(ctx, nil, "list", scriptList(), &r); err != nil {
 		return Host{}, nil, err
 	}
+	system := c.systems(r.Guests)
 	var out []VMSummary
 	for _, v := range r.VMs {
 		if v.ID == "" {
 			continue
 		}
-		s := VMSummary{ID: v.ID, Name: v.Name, State: v.State, Generation: int(v.Generation), CPUs: int(v.CPUs), MemoryMB: int64(v.Memory) >> 20,
+		s := VMSummary{ID: v.ID, Name: v.Name, State: v.State, Generation: int(v.Generation), System: system(v.ID).Name, CPUs: int(v.CPUs), MemoryMB: int64(v.Memory) >> 20,
 			Disks: int(v.Disks), DiskBytes: int64(v.DiskBytes), Checkpoints: int(v.Checkpoints), Clustered: bool(v.Clustered), Replication: replication(v.Replication)}
+		if bool(v.DynamicMemory) {
+			s.Dynamic = dynamicMemory(v.Memory, v.Maximum, c.mostSeen(v.ID, v.Assigned, v.Demand))
+			s.MemoryMB = s.Dynamic.Need()
+		}
 		seen := map[string]bool{}
 		for _, n := range v.Notes {
 			if seen[n] {
@@ -168,15 +202,18 @@ func (c *Client) ListVMs(ctx context.Context) (Host, []VMSummary, error) {
 				s.Notes = append(s.Notes, "has a pass-through (physical) disk, which is not copied")
 			case "shared":
 				s.Notes = append(s.Notes, "has a shared virtual disk (shared VHDX / VHD Set), which is not copied")
+			case "fc":
+				s.Notes = append(s.Notes, "has a virtual Fibre Channel adapter: the disks behind it cannot be copied from the host (use the agent inside the VM)")
 			}
 		}
 		if s.Checkpoints > 0 {
 			s.Notes = append(s.Notes, fmt.Sprintf("has %d checkpoint(s)", s.Checkpoints))
 		}
 		if s.Clustered {
-			s.Notes = append(s.Notes, "clustered VM")
+			s.Notes = append(s.Notes, "VM of a failover cluster")
 		}
 		if s.Replication != "" {
+			s.ReplicaMode = v.ReplicaMode
 			s.Notes = append(s.Notes, "Hyper-V Replica is set up ("+s.Replication+")")
 		}
 		out = append(out, s)
@@ -209,6 +246,10 @@ func (c *Client) Find(ctx context.Context, ref string) (VMSummary, error) {
 	case 1:
 		return hit[0], nil
 	case 0:
+		var o psOwner
+		if IsGUID(ref) && c.run(ctx, nil, "owner", scriptOwner(ref), &o) == nil && o.Owner != "" {
+			return VMSummary{}, fmt.Errorf("hyperv: the VM %s %s: its cluster runs it on %s now", ref, transfer.MovedText, o.Owner)
+		}
 		return VMSummary{}, fmt.Errorf("hyperv: no VM named %q on this host (hcimig agent --hyperv --list-vms shows names and ids)", ref)
 	}
 	return VMSummary{}, fmt.Errorf("hyperv: %d VMs are named %q on this host; give its id instead (--list-vms shows the ids)", len(hit), ref)
@@ -226,6 +267,10 @@ func (c *Client) info(ctx context.Context, tl *trace.Logger, id string) (*psVMIn
 	if v.ID == "" {
 		return nil, fmt.Errorf("hyperv: VM %s: PowerShell returned no VM", id)
 	}
+	if bool(v.DynamicMemory) {
+		v.most = c.mostSeen(v.ID, v.Assigned, v.Demand)
+	}
+	v.sys = c.systems(v.Guests)(v.ID)
 	return &v, nil
 }
 
@@ -269,15 +314,19 @@ type diskPlan struct {
 // (BIOS boots from the first IDE disk).
 func machine(v *psVMInfo) (*inventory.Machine, []diskPlan) {
 	gen := int(v.Generation)
+	system := v.sys.Name
+	if system == "" {
+		system = inventory.UnnamedGuest(gen)
+	}
 	m := &inventory.Machine{Platform: "hyperv", Hostname: v.Name, CPUs: int(v.CPUs), MemoryMB: int64(v.Memory) >> 20,
-		Firmware: "bios", AgentInfo: "agentless Hyper-V", OS: fmt.Sprintf("Hyper-V generation %d VM", gen), Tracking: rctTracking(v)}
+		Firmware: "bios", AgentInfo: "agentless Hyper-V", OS: system, Kernel: v.sys.Kernel, Tracking: rctTracking(v)}
 	if !m.Tracking.Short {
 		m.Notes = append(m.Notes, m.Tracking.Why)
 	}
 	if gen == 2 {
 		m.Firmware = "uefi"
 		if v.Firmware != nil && strings.EqualFold(v.Firmware.SecureBoot, "On") {
-			m.Notes = append(m.Notes, "Secure Boot is on for this VM: it must be off on the new VM (or use a template whose firmware settings match)")
+			m.Notes = append(m.Notes, "Secure Boot is on for this VM. It must be off on the new VM: if you create that one yourself, leave Secure Boot off")
 		}
 	}
 	// A virtual TPM is for generation 2 only (and is always version 2.0).
@@ -292,15 +341,25 @@ func machine(v *psVMInfo) (*inventory.Machine, []diskPlan) {
 	if gen != 1 && gen != 2 {
 		m.Notes = append(m.Notes, fmt.Sprintf("Hyper-V reported generation %d; BIOS firmware assumed", gen))
 	}
-	m.Notes = append(m.Notes, "Hyper-V does not report the guest operating system: check the system name after the first copy")
+	if v.sys.Name == "" {
+		m.Notes = append(m.Notes, inventory.NotNamed+": Hyper-V has its name only from a guest that runs with the integration service \"Data Exchange\" (Linux: hv_kvp_daemon). The copied disks name it after the first copy")
+	}
 	if m.MemoryMB == 0 {
-		m.Notes = append(m.Notes, "startup memory unknown")
+		m.Notes = append(m.Notes, "Hyper-V did not say this VM's startup memory: check the memory of the new VM in the settings of this machine")
 	}
 	if bool(v.DynamicMemory) {
-		m.Notes = append(m.Notes, fmt.Sprintf("dynamic memory is on: the new VM gets the startup memory (%d MB)", m.MemoryMB))
+		m.Dynamic = dynamicMemory(v.Memory, v.Maximum, v.most)
+		m.MemoryMB = m.Dynamic.Need()
+		m.Notes = append(m.Notes, m.Dynamic.Note())
 	}
 	if bool(v.Clustered) {
-		m.Notes = append(m.Notes, "clustered VM: it must stay on this host while a copy runs (a live migration to another node makes the copy fail)")
+		m.Notes = append(m.Notes, "this VM is in a cluster, which can move it to another node. hcimig goes on there by itself when its Hyper-V host agent runs on that node too: install it on every node. The first copy after a move compares whole disks")
+	}
+	if strings.EqualFold(v.AutoStart, "Start") {
+		m.Notes = append(m.Notes, `this VM starts with its host also when it was off (automatic start action "always start"). A cutover that shuts it down sets this to "nothing" and writes it into the VM's notes; if you shut it down yourself, set it too, or it comes back beside the new VM when the host restarts`)
+	}
+	if bool(v.ClusterRestarts) {
+		m.Notes = append(m.Notes, "the cluster takes a shutdown of this VM for a failure and starts it again (its ShutdownAction is 1): for the cutover choose to take the source off the network instead of shutting it down, or set ShutdownAction to 0 before")
 	}
 	if r := replication(v.Replication); r != "" {
 		m.Notes = append(m.Notes, "Hyper-V Replica is set up for this VM ("+r+"); the copy reads this VM only, its replica is not touched")
@@ -343,9 +402,12 @@ func machine(v *psVMInfo) (*inventory.Machine, []diskPlan) {
 			p.skip = "Get-VHD failed: " + d.VHDError
 		}
 		if p.skip != "" {
-			m.Notes = append(m.Notes, fmt.Sprintf("disk %s (%s) is NOT copied: %s", d.slot(), d.Path, p.skip))
+			m.Notes = append(m.Notes, fmt.Sprintf("disk %s (%s) is not copied: %s", d.slot(), d.Path, p.skip))
 		}
 		plans = append(plans, p)
+	}
+	if bool(v.FC) {
+		m.Notes = append(m.Notes, "the VM has a virtual Fibre Channel adapter: disks that it reaches through it are not copied, because its host cannot read them. Look inside the VM whether it has such disks; if so, migrate it with the agent inside it, which reads them")
 	}
 	sort.SliceStable(plans, func(i, j int) bool { return slotLess(plans[i].d, plans[j].d) })
 	for _, p := range plans {
@@ -426,20 +488,35 @@ func formatMAC(s string) string {
 // was started while its disks were read: the copy is not consistent.
 var ErrStartedDuringRead = errors.New("hyperv: the VM was started while its disks were being read; this copy is not consistent, run the pass again")
 
+// AutoStart is what a shutdown or a start did with a VM's setting to start
+// with its host also when it was off.
+type AutoStart struct {
+	Changed bool   // a shutdown: "always start" became "nothing"; a start: the way back
+	Err     string // why it could not be changed
+}
+
+type psPower struct {
+	State   string `json:"state"`
+	Auto    string `json:"auto"`
+	AutoErr string `json:"auto_error"`
+}
+
+func (p psPower) auto() AutoStart { return AutoStart{Changed: p.Auto != "", Err: p.AutoErr} }
+
 // Shutdown shuts the guest down (integration services) and waits until the
-// VM is off.
-func (c *Client) Shutdown(ctx context.Context, id string) error {
+// VM is off. A VM that would start again with its host does not any more.
+func (c *Client) Shutdown(ctx context.Context, id string) (AutoStart, error) {
 	if !IsGUID(id) {
-		return fmt.Errorf("hyperv: %q is not a VM id", id)
+		return AutoStart{}, fmt.Errorf("hyperv: %q is not a VM id", id)
 	}
-	var st psStatus
+	var st psPower
 	if err := c.run(ctx, nil, "shutdown", scriptShutdown(id), &st); err != nil {
-		return err
+		return AutoStart{}, err
 	}
 	if isRunning(st.State) {
-		return fmt.Errorf("hyperv: the VM is still %s after the shutdown request", st.State)
+		return AutoStart{}, fmt.Errorf("hyperv: the VM is still %s after the shutdown request", st.State)
 	}
-	return nil
+	return st.auto(), nil
 }
 
 // IsOff says whether the VM is off right now (not saved, not paused).
@@ -486,19 +563,19 @@ func (c *Client) LookAt(ctx context.Context, id string) (*Look, error) {
 
 // Start starts a VM that is off and waits until Hyper-V calls it running:
 // for a source that was shut down before a final copy whose cutover then
-// did not happen.
-func (c *Client) Start(ctx context.Context, id string) error {
+// did not happen. Its automatic start is as before the shutdown again.
+func (c *Client) Start(ctx context.Context, id string) (AutoStart, error) {
 	if !IsGUID(id) {
-		return fmt.Errorf("hyperv: %q is not a VM id", id)
+		return AutoStart{}, fmt.Errorf("hyperv: %q is not a VM id", id)
 	}
-	var st psStatus
+	var st psPower
 	if err := c.run(ctx, nil, "start", scriptStart(id), &st); err != nil {
-		return err
+		return AutoStart{}, err
 	}
 	if !isRunning(st.State) {
-		return fmt.Errorf("hyperv: the VM is still %s after the start request", st.State)
+		return st.auto(), fmt.Errorf("hyperv: the VM is still %s after the start request", st.State)
 	}
-	return nil
+	return st.auto(), nil
 }
 
 // WasConnected is where one network adapter of a VM was connected before
@@ -522,19 +599,32 @@ func (w WasConnected) String() string {
 // DisconnectNICs takes a VM off the network without stopping it: every
 // network adapter is disconnected from its virtual switch. Where each was
 // connected is returned, and written into the VM's notes first (noted says
-// whether that worked), so that nobody has to remember it to go back.
+// whether that worked), so that nobody has to remember it to go back. With an
+// error what was done is taken back, and it returns none, or, when Hyper-V
+// refused that too, the adapters that may still be off.
 func (c *Client) DisconnectNICs(ctx context.Context, id string) (was []WasConnected, noted bool, err error) {
 	if !IsGUID(id) {
 		return nil, false, fmt.Errorf("hyperv: %q is not a VM id", id)
 	}
 	var out struct {
-		Was   []WasConnected `json:"was"`
-		Noted bool           `json:"noted"`
+		Was    []WasConnected `json:"was"`
+		Noted  bool           `json:"noted"`
+		Failed string         `json:"failed"`
 	}
 	if err := c.run(ctx, nil, "disconnect", scriptDisconnect(id), &out); err != nil {
 		return nil, false, err
 	}
-	return out.Was, out.Noted, nil
+	if out.Failed == "" {
+		return out.Was, out.Noted, nil
+	}
+	now := "Every adapter is as it was before"
+	switch {
+	case len(out.Was) > 0:
+		now = "Look at the VM's adapters in Hyper-V Manager"
+	case out.Noted:
+		now += "; only hcimig's line in the VM's notes, which calls them disconnected, could not be taken out"
+	}
+	return out.Was, out.Noted, fmt.Errorf("hyperv: a network adapter could not be disconnected: %s. %s", strings.TrimRight(out.Failed, ". \r\n"), now)
 }
 
 // ReconnectNICs connects the adapters DisconnectNICs took off their

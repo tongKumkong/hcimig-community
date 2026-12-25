@@ -24,13 +24,17 @@ type selinux_labels >/dev/null 2>&1 || { fail "function not found"; exit 1; }
 # The guest's program, as guest_run starts it: paths as the guest sees them.
 POLICY=1; ASKED=$T/asked
 guest_run() {
-  shift; [ "$1 $2" = "matchpathcon -n" ] || return 127
-  echo "$3" >> "$ASKED"; [ "$POLICY" = 1 ] || return 127
-  case "$3" in /etc/ld.so.cache) echo system_u:object_r:ld_so_cache_t:s0 ;; /var/lib/rpm*) echo system_u:object_r:rpm_var_lib_t:s0 ;; /tmp/*) echo '<<none>>' ;; *) echo 'bad; label $(x)' ;; esac
+  shift; [ "$1" = matchpathcon ] || return 127; shift
+  local p l; echo start >> "$ASKED.starts"
+  for p in "$@"; do
+    echo "$p" >> "$ASKED"; [ "$POLICY" = 1 ] || return 127
+    case "$p" in /etc/ld.so.cache) l=system_u:object_r:ld_so_cache_t:s0 ;; /var/lib/rpm*) l=system_u:object_r:rpm_var_lib_t:s0 ;; /tmp/*) echo '<<none>>'; continue ;; *) l='bad; label $(x)' ;; esac
+    printf '%s\t%s\n' "$p" "$l"
+  done
 }
 lab() { setfattr -h -n security.selinux -v "$1" "$2"; }
 guest() { # MODE
-  R=/g/$1; rm -rf "$R" "$ASKED"; : > "$ASKED"; mkdir -p "$R/etc/selinux" "$R/var/lib/rpm" "$R/var/www" "$R/tmp" "$R/usr/lib" "$T/out"
+  R=/g/$1; rm -rf "$R" "$ASKED" "$ASKED.starts"; : > "$ASKED"; mkdir -p "$R/etc/selinux" "$R/var/lib/rpm" "$R/var/www" "$R/tmp" "$R/usr/lib" "$T/out"
   ln -s usr/lib "$R/lib"; echo "# SELINUX= one of" > "$R/etc/selinux/config"; echo "SELINUX=$1" >> "$R/etc/selinux/config"
   echo old > "$R/etc/passwd"; echo old > "$R/etc/bare"
   if [ "$1" != disabled ]; then
@@ -54,6 +58,7 @@ is "$(sel_label "$R/etc/link")" system_u:object_r:etc_t:s0 "a link gets the labe
 is "$(sel_label "$T/out/victim")" "" "what it leads to is left alone"
 grep -q passwd "$ASKED" && fail "asked about a labelled file" || ok "only files without a label are asked about"
 grep -q "6 file(s) written here got their label (named by the system's own policy)" "$T/log" && ok "the record says how many" || fail "the record: $(cat "$T/log")"
+is "$(cat "$ASKED.starts")" start "the policy is read once for all of them"
 is "$WARNINGS" 0 "no warning"
 [ -z "$SEL_MARK" ] && ok "the time mark is removed" || fail "mark left"
 : > "$T/log"; POLICY=0; guest permissive; selinux_labels "$R"
@@ -64,6 +69,21 @@ is "$(sel_label "$R/etc/ld.so.cache")" "" "SELinux switched off in the guest: no
 [ ! -s "$T/log" ] && [ ! -s "$ASKED" ] && ok "and nothing is said or asked" || fail "said: $(cat "$T/log")"
 rm -rf /g/none; mkdir -p /g/none/etc; R=/g/none; selinux_mark; echo x > "$R/etc/y"; selinux_labels "$R"
 is "$(sel_label "$R/etc/y")" "" "a guest without SELinux at all: nothing"
+# The source's clock was ahead: what it wrote is newer than all that is done here.
+ahead() { # a guest with 3000 such files and one without a label, all newer than the mark the step makes for "now"
+  unset -f mktemp; POLICY=1; guest enforcing; sleep 0.1; HERE=$(date +%s.%N); sleep 0.1
+  (cd "$R/usr/lib" && seq -f 'so%g' 3000 | xargs touch); find "$R/usr/lib" -name 'so*' -exec setfattr -h -n security.selinux -v system_u:object_r:lib_t:s0 {} +; echo x > "$R/etc/early"
+  mktemp() { local f; f=$(command mktemp) && touch -d "@$HERE" "$f" && echo "$f"; }
+}
+getfattr() { echo x >> "$T/programs"; command getfattr "$@"; }
+: > "$T/log"; ahead; : > "$T/programs"; selinux_labels "$R"
+is "$(sel_label "$R/etc/ld.so.cache")" system_u:object_r:ld_so_cache_t:s0 "a source whose clock was ahead: what was written here is found"
+is "$(sel_label "$R/etc/early")" "" "a file of its own without a label is not touched"
+grep -q "6 file(s) written here" "$T/log" && ok "the record counts what was written here only" || fail "the record: $(cat "$T/log")"
+[ "$(wc -l < "$T/programs")" -lt 40 ] && ok "no program is started for each of its files" || fail "$(wc -l < "$T/programs") programs for the labels"
+ahead; SEL_CLOCK=$((SEL_CLOCK + 60)); selinux_labels "$R"
+is "$(sel_label "$R/etc/early")" system_u:object_r:etc_t:s0 "this VM's clock was set meanwhile: nothing newer is left out"
+unset -f mktemp getfattr
 # In the script itself: marked before the guest's programs, labelled after.
 m=$(grep -n '^  selinux_mark$' "$FIN" | cut -d: -f1); o=$(grep -n '^  linux_old_tools "\$R"' "$FIN" | cut -d: -f1); i=$(grep -n '^  rebuild_initramfs$' "$FIN" | cut -d: -f1); e=$(grep -n '^  selinux_labels "\$R"' "$FIN" | cut -d: -f1)
 [ -n "$m" ] && [ "$m" -lt "$o" ] && [ "$i" -lt "$e" ] && ok "marked before the old tools' removal, labelled after the ramdisk" || fail "order ($m $o $i $e)"

@@ -2,6 +2,7 @@ package manager
 
 import (
 	"errors"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -151,5 +152,27 @@ func TestNewVMThatNeverReportedInIsStartedAgain(t *testing.T) {
 	defer m.mu.Unlock()
 	if j.State != "provisioned" || j.FailedStep != "" || !strings.Contains(j.Detail, "waiting for the new VM") || j.ProvisionedAt == nil || time.Since(*j.ProvisionedAt) > time.Minute {
 		t.Fatalf("not waited for again: state %s step %q detail %q at %v", j.State, j.FailedStep, j.Detail, j.ProvisionedAt)
+	}
+}
+
+// A cutover on a new VM that runs an older build than the manager: that build
+// adapts the copied system. The page said so before the cutover; the record and
+// the answer the command line asks for did not (the lab, 2026-12-25).
+func TestACutoverSaysThatTheNewVMRunsAnOlderBuild(t *testing.T) {
+	for _, v := range []string{"2026.12.22.0633", "2026.12.24.1953"} {
+		a := newAgain(t, "vmware")
+		a.with(func(m *Manager) { m.cfg.Version, a.rcv.Version = "2026.12.24.1953", v })
+		older := v != "2026.12.24.1953"
+		w := httptest.NewRecorder()
+		a.m.hJobAction(w, httptest.NewRequest("GET", "/api/jobs/db", nil))
+		if strings.Contains(w.Body.String(), `"vm_older":"2026.12.22.0633"`) != older {
+			t.Errorf("%s: the machine's answer: %.300s", v, w.Body.String())
+		}
+		a.do("cutover", "")
+		a.with(func(*Manager) {
+			if loggedIn(a.j, "still runs the boot image of build 2026.12.22.0633, this manager is build 2026.12.24.1953") != older {
+				t.Errorf("%s: %s", v, strings.Join(a.j.Log, "\n"))
+			}
+		})
 	}
 }

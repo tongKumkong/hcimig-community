@@ -177,21 +177,27 @@ func (c *Client) AddTags(ctx context.Context, serverID string, names []string) (
 	for _, id := range ids {
 		list = append(list, map[string]string{"id": id})
 	}
-	if text, err = c.run(ctx, http.MethodPut, "/janus/20210725/servers/"+url.PathEscape(serverID), map[string]interface{}{"tags": list}); err != nil {
+	tagged := func(s Server) bool {
+		got := map[string]bool{}
+		for _, id := range s.TagIDs {
+			got[id] = true
+		}
+		for _, id := range newIDs {
+			if !got[id] {
+				return false
+			}
+		}
+		return true
+	}
+	if text, err = c.runShown(ctx, http.MethodPut, "/janus/20210725/servers/"+url.PathEscape(serverID), map[string]interface{}{"tags": list}, c.vmEdited(serverID, tagged)); err != nil {
 		return nil, text, err
 	}
 	after, err := c.Server(ctx, serverID)
 	if err != nil {
 		return nil, text, fmt.Errorf("the tags were sent, but the VM could not be read back: %v", err)
 	}
-	got := map[string]bool{}
-	for _, id := range after.TagIDs {
-		got[id] = true
-	}
-	for _, id := range newIDs {
-		if !got[id] {
-			return nil, text, errors.New("SCP took the edit but the VM does not show the tags")
-		}
+	if !tagged(after) {
+		return nil, text, errors.New("SCP took the edit but the VM does not show the tags")
 	}
 	return added, text, nil
 }

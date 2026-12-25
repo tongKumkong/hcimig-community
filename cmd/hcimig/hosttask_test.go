@@ -56,14 +56,20 @@ func TestHostTaskCommandAndXML(t *testing.T) {
 	}
 	prog := `C:\Program Files\hcimig\hcimig.exe`
 	hx, ax := hostTask.xml(prog, args), agentTask.xml(prog, args)
-	if !strings.Contains(ax, "<Description>hcimig migration agent (remove: hcimig.exe agent --uninstall)</Description>") {
+	// The description's command runs as it stands (the program is on no path
+	// that Windows searches, and its folder has a space in its name).
+	about := func(what, verb string) string {
+		return "<Description>" + what + ". To remove it, in PowerShell as Administrator: &amp; 'C:\\Program Files\\hcimig\\hcimig.exe' " + verb + " --uninstall</Description>"
+	}
+	agent, host := about("hcimig migration agent", "agent"), about("hcimig Hyper-V host agent", "hyperv-host")
+	if !strings.Contains(ax, agent) {
 		t.Fatalf("the agent's task changed:\n%s", ax)
 	}
-	if !strings.Contains(hx, "<Description>hcimig Hyper-V host agent (remove: hcimig.exe hyperv-host --uninstall)</Description>") ||
+	if !strings.Contains(hx, host) ||
 		!strings.Contains(hx, `<Arguments>&quot;hyperv-host&quot; &quot;--manager&quot; &quot;https://192.0.2.5:8443#sha256=ab&quot; &quot;--foreground&quot; &quot;--node-file&quot; &quot;`+nf+`&quot;</Arguments>`) {
 		t.Fatalf("host task:\n%s", hx)
 	}
-	if strings.Replace(hx, hostTask.desc, agentTask.desc, 1) != ax {
+	if strings.Replace(hx, host, agent, 1) != ax {
 		t.Fatal("the host task differs from the agent's task in more than its description")
 	}
 	if hostTask.name == agentTask.name || hostTask.lock == agentTask.lock || hostTask.name != manager.HostAgentTask {
@@ -212,7 +218,7 @@ func TestReaderCodesForTheHostService(t *testing.T) {
 // closed once the service is there; a failed install stays in the window.
 func TestHostInstallText(t *testing.T) {
 	prog := `C:\Program Files\hcimig\hcimig.exe`
-	rm := `& 'C:\Program Files\hcimig\hcimig.exe' hyperv-host --uninstall`
+	rm := `To remove it, in PowerShell as Administrator: & 'C:\Program Files\hcimig\hcimig.exe' hyperv-host --uninstall`
 	for _, c := range []struct {
 		o    installOutcome
 		code int
@@ -220,7 +226,7 @@ func TestHostInstallText(t *testing.T) {
 	}{
 		{installOutcome{State: "installed", Seconds: 4}, 0, []string{"installed as a service", "hcimig-hyperv-host", "(4 s)", "This window can be closed", rm}},
 		{installOutcome{State: "unconfirmed", Reason: "the manager could not be asked"}, 0, []string{"could not be checked", "This window can be closed", rm}},
-		{installOutcome{State: "not-seen", Reason: "its service did not register"}, 1, []string{"has NOT reached the manager", "Task Scheduler", rm}},
+		{installOutcome{State: "not-seen", Reason: "its service did not register"}, 1, []string{"has not reached the manager", "Task Scheduler", rm}},
 		{installOutcome{State: "failed", Reason: "installing the service failed: access denied"}, -1, []string{"goes on in this window", "stops when the window is closed"}},
 	} {
 		text, code := hostInstallText(c.o, prog)
@@ -266,5 +272,23 @@ func TestHostTaskNotStarted(t *testing.T) {
 	o, _, done, _ := installTest(t, fm, func() error { return err })
 	if o.State != "not-seen" || !strings.Contains(done.Reason, "hcimig-hyperv-host") {
 		t.Fatalf("outcome %+v", o)
+	}
+}
+
+// The agent's installer ends the same way: what it prints to remove hcimig
+// runs as it stands, on Windows from a folder with a space in its name.
+func TestInstallText(t *testing.T) {
+	for _, c := range []struct {
+		goos, prog, rm, look string
+	}{
+		{"windows", `C:\Program Files\hcimig\hcimig.exe`, "To remove it, in PowerShell as Administrator: & 'C:\\Program Files\\hcimig\\hcimig.exe' agent --uninstall\n", "Task Scheduler, task " + serviceName},
+		{"linux", "/usr/local/sbin/hcimig", "To remove it: /usr/local/sbin/hcimig agent --uninstall\n", "systemctl status " + serviceName},
+	} {
+		for state, want := range map[string]int{"installed": 0, "unconfirmed": 0, "not-seen": 1, "failed": -1} {
+			text, code := installText(installOutcome{State: state, Seconds: 3, Reason: "a reason"}, c.prog, c.goos)
+			if code != want || code >= 0 && !strings.HasSuffix(text, c.rm) || code == 0 && !strings.Contains(text, "This window can be closed.") || code == 1 && !strings.Contains(text, c.look) {
+				t.Errorf("%s %s: exit %d, %q", c.goos, state, code, text)
+			}
+		}
 	}
 }

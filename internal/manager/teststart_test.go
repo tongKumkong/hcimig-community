@@ -108,6 +108,24 @@ func TestTestStart(t *testing.T) {
 	j.State, j.Passes, j.PassNo = "synced", []Pass{{Start: time.Now().Add(-10 * time.Minute), Seconds: 60, OK: true}}, 1
 	m.mu.Unlock()
 
+	// Its clone would hold what nobody has looked at.
+	reads, _ := json.Marshal(transfer.Status{Phase: "idle", Machine: mach, Disks: 1, Passes: 1, Blank: &transfer.Blank{Left: 5 << 30, Total: 1 << 40}})
+	pollCmds(t, m, rcv, reads)
+	if err := m.Action(j.ID, "test-start", ""); err == nil || !strings.Contains(err.Error(), "still reads its new disks through") {
+		t.Fatalf("test start while the new VM reads its disks: %v", err)
+	}
+	pollCmds(t, m, rcv, st)
+	// Nor what a copy left that a person stopped: the machine counts as copied
+	// still, and its disks hold parts of two moments.
+	m.mu.Lock()
+	j.Passes = append(j.Passes, Pass{Start: time.Now().Add(-5 * time.Minute), Seconds: 30, Error: StoppedByOperator, Stopped: true, Changed: 1 << 20})
+	m.mu.Unlock()
+	if err := m.Action(j.ID, "test-start", ""); err == nil || !strings.Contains(err.Error(), "data of two different times") {
+		t.Fatalf("test start after a copy that was stopped: %v", err)
+	}
+	m.mu.Lock()
+	j.Passes = j.Passes[:1]
+	m.mu.Unlock()
 	if err := m.Action(j.ID, "test-start", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +207,15 @@ func TestTestStart(t *testing.T) {
 
 	// Adapted: switched to its disk with the cards disconnected, started.
 	fin, _ := json.Marshal(transfer.Status{Phase: "finalized", Finalized: true, Log: "[finalize] RESULT virtio=yes\n[finalize] finished\n"})
-	pollCmds(t, m, tn, fin)
+	// The manager takes the test VM's record away as soon as it starts it from
+	// its disk: the poll that brought the word may still wait then, and ends
+	// with "unknown node" (the real one is off by then).
+	m.mu.Lock()
+	secret := tn.Secret
+	m.mu.Unlock()
+	if _, err := m.poll(tn.ID, secret, fin, 50*time.Millisecond); err != nil && !strings.Contains(err.Error(), "unknown node") {
+		t.Fatal(err)
+	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if _, tr = state(); tr != nil && tr.State == "running" {
@@ -270,7 +296,7 @@ func TestTestStart(t *testing.T) {
 	if js, tr = state(); js != "synced" || tr != nil || strings.Contains(drv.said(), "remove") {
 		t.Fatalf("after a refused clone: job %s, test %+v, calls %s", js, tr, drv.said())
 	}
-	if err := m.Action(j.ID, "sync", ""); err != nil && strings.Contains(err.Error(), "busy") {
+	if err := m.Action(j.ID, "sync", ""); isBusy(err) {
 		t.Fatalf("the job stayed busy after a refused clone: %v", err)
 	}
 }

@@ -65,7 +65,7 @@ func TestReaderOfAHostVMStartedAgain(t *testing.T) {
 	m.Nodes[rcv.ID] = rcv
 	j.Receiver, j.State = rcv.ID, "ready"
 	err = m.startPass(j, false)
-	waits := j.readerWait != nil && strings.Contains(j.Detail, "the copy starts when it reports in")
+	waits := j.ReaderWait != nil && strings.Contains(j.Detail, "the copy starts when it reports in")
 	ferr := m.startPass(j, true)
 	m.mu.Unlock()
 	if err != nil || !waits {
@@ -82,7 +82,7 @@ func TestReaderOfAHostVMStartedAgain(t *testing.T) {
 	m.mu.Lock()
 	src.LastSeen = time.Now()
 	m.readerWaitTick()
-	started := j.readerWait == nil && loggedIn(j, "the reader reported in: the copy that waited for it starts")
+	started := j.ReaderWait == nil && loggedIn(j, "the reader reported in: the copy that waited for it starts")
 	state, detail, log := j.State, j.Detail, j.Log
 	m.mu.Unlock()
 	if !started || state != "syncing" && !strings.Contains(detail, "turn") {
@@ -91,12 +91,12 @@ func TestReaderOfAHostVMStartedAgain(t *testing.T) {
 
 	// The host does not report in either: named, never "on the source".
 	m.mu.Lock()
-	j.State, j.readerWait = "ready", nil
+	j.State, j.ReaderWait = "ready", nil
 	src.LastSeen = time.Now().Add(-time.Hour)
 	host.LastSeen = time.Now().Add(-time.Hour)
 	err = m.startPass(j, false)
 	m.mu.Unlock()
-	const named = `the reader of this VM runs on the Hyper-V host "HV01", which is not reporting in: start hcimig there`
+	const named = `the reader of this VM runs on the Hyper-V host "HV01", which is not reporting in: check that it is on and that hcimig runs there`
 	if err == nil || err.Error() != named {
 		t.Fatalf("copy with the host away: %v", err)
 	}
@@ -149,5 +149,36 @@ func TestBatchAlreadyThereStartsTheReader(t *testing.T) {
 	cmds := pollCmds(t, m, host, hostStatus(time.Now()))
 	if len(cmds) != 1 || cmds[0].Cmd != "attach" || cmds[0].Attach.VM != vm {
 		t.Fatalf("the host was sent %+v", cmds)
+	}
+}
+
+// A VM this manager reads itself: its reader is started again by itself, so
+// nobody is told to add the VM again; only a sign-in or the connection can be
+// missing. Its silence during a copy names no agent on the VM either.
+func TestOwnReaderSaysWhatIsMissing(t *testing.T) {
+	m, _ := collectorManager(t, t.TempDir())
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	src := &Node{ID: "r1", Kind: "agent", Name: "erp", VMRef: "vm-7", Conn: "vc-own"}
+	m.Nodes["r1"] = src
+	if s := m.ownReaderOff(src); s != readerNoConn {
+		t.Errorf("without its connection: %s", s)
+	}
+	c := &Connection{Name: "vc-own", Kind: "vsphere", password: "x"}
+	m.Conns["vc-own"] = c
+	if s := m.ownReaderOff(src); !strings.Contains(s, "starts it again by itself") || strings.Contains(s, "add the") {
+		t.Errorf("started again by itself: %s", s)
+	}
+	c.password = ""
+	if s := m.ownReaderOff(src); !strings.Contains(s, "sign in again on that connection's card") {
+		t.Errorf("without a sign-in: %s", s)
+	}
+	j := &Job{ID: "j1", SourceNode: "r1", State: "syncing"}
+	if s := m.silentText(j); !strings.HasPrefix(s, "the reader of this VM stopped reporting") || !networkFailure(s) {
+		t.Errorf("silent during a copy: %s", s)
+	}
+	src.VMRef, src.Conn = "", ""
+	if s := m.silentText(j); !strings.Contains(s, "check that it is on and that hcimig still runs on it") || !networkFailure(s) {
+		t.Errorf("a source with the agent: %s", s)
 	}
 }

@@ -57,7 +57,7 @@ func TestStopConfirmedBySource(t *testing.T) {
 	}
 	// A first copy compares every block: the words for it (pausedGoesOn),
 	// not "what the source wrote since the last good copy" (there is none).
-	if !strings.Contains(j.Detail, "blocks already copied are kept: its next pass compares every block again") || strings.Contains(j.Detail, "since the last good copy") {
+	if !strings.Contains(j.Detail, "What was copied is kept: its next copy compares every block again") || strings.Contains(j.Detail, "since the last good copy") {
 		t.Errorf("detail: %q", j.Detail)
 	}
 	// Usable again: the next copy starts, and the job can be removed.
@@ -124,7 +124,7 @@ func TestStopWithUnresponsiveSource(t *testing.T) {
 	}
 	found := false
 	for _, e := range m.tr.Recent(5000) {
-		if e.Step == "pass.stop" && e.Level == trace.Warn && strings.Contains(e.Msg, "did not confirm") {
+		if e.Step == "pass.stop" && e.Level == trace.Info && strings.Contains(e.Msg, "did not confirm") && strings.Contains(e.Msg, "starts when the source is free") {
 			found = true
 		}
 	}
@@ -176,6 +176,7 @@ func TestStopCancelsRetries(t *testing.T) {
 func TestStopRefusedDuringAdaptation(t *testing.T) {
 	m, j, src, _ := retryRig(t)
 	m.stopWait = time.Hour
+	atOnce(m, j)
 	if err := m.Action(j.ID, "cutover", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +188,7 @@ func TestStopRefusedDuringAdaptation(t *testing.T) {
 		t.Fatal("during the cutover's last copy the destination VM is told to drop only when the source does not answer")
 	}
 	m.report(src.ID, src.Secret, &Report{Job: j.ID, Pass: j.PassNo, Done: true, Stopped: true, Error: "stopped by the operator"})
-	if j.State != "ready" || !strings.Contains(j.Detail, "nothing was switched") {
+	if j.State != "ready" || !strings.Contains(j.Detail, "stopped before anything was switched") {
 		t.Fatalf("after stopping the cutover copy: %s %q", j.State, j.Detail)
 	}
 	// Again; this time the data is in and the guest is being adapted.
@@ -218,7 +219,7 @@ func TestStopRefusedDuringAdaptation(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.report(src.ID, src.Secret, &Report{Job: j.ID, Pass: j.PassNo, StopRefused: "the destination VM is already adapting the guest"})
-	if j.Stopping != nil || j.State != "cutover" || j.Detail != "final pass running" {
+	if j.Stopping != nil || j.State != "cutover" || j.Detail != finalRunning {
 		t.Fatalf("after the source refused: %+v %s %q", j.Stopping, j.State, j.Detail)
 	}
 }
@@ -346,9 +347,9 @@ func TestPersonsPauseIsSaidAsAPause(t *testing.T) {
 		}
 	}
 	all := strings.Join(said, "\n")
-	if !strings.Contains(all, "pause asked by the operator (nothing starts by itself until it is resumed): the source ends pass") ||
-		!strings.Contains(all, "copy paused by the operator; the source confirmed") || !strings.Contains(all, "pass paused by the operator (blocks already copied are kept)") ||
-		strings.Contains(all, "stopped by the operator") || !strings.HasPrefix(j.Detail, "the copy was paused by the operator") {
+	if !strings.Contains(all, "pause asked by the operator (nothing starts by itself until it is resumed): the source ends copy") ||
+		!strings.Contains(all, "copy paused by the operator; the source confirmed") || !strings.Contains(all, "copy paused by the operator (what was copied is kept)") ||
+		strings.Contains(all, "stopped by the operator") || !strings.HasPrefix(j.Detail, "the copy was paused by a person") {
 		t.Fatalf("lines:\n%s\ndetail: %q", all, j.Detail)
 	}
 	// A person's stop is still said as a stop.
@@ -359,7 +360,7 @@ func TestPersonsPauseIsSaidAsAPause(t *testing.T) {
 		t.Fatalf("a stop's order: %+v", c)
 	}
 	m.report(src.ID, src.Secret, &Report{Job: j.ID, Pass: j.PassNo, Done: true, Stopped: true, Error: "stopped by the operator"})
-	if !strings.HasPrefix(j.Detail, "the copy was stopped by the operator") {
+	if !strings.HasPrefix(j.Detail, "the copy was stopped by a person") {
 		t.Fatalf("a stop: %q", j.Detail)
 	}
 }

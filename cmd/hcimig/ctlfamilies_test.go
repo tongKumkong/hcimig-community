@@ -62,6 +62,10 @@ func TestCtlFamiliesSendTheRightBody(t *testing.T) {
 	run := func(args ...string) { ctlMain(append(append([]string{}, base...), args...)) }
 
 	run(append([]string{"batch", "vc-a", "--refs", "vm-1,vm-2", "--no-wait"}, scp...)...)
+	mu.Lock()
+	b := bodies["POST /api/jobs/batch"]
+	mu.Unlock()
+	run("batch", "hci-a", "--refs", "101", "--no-wait", "--disk-may-move")
 	run(append([]string{"create", "--source", "web01"}, scp...)...)
 	run("act", "set-target", "--ids", "j1", "--destination", "hci-a", "--datastore", "DS2", "--yes")
 	run("network")
@@ -84,10 +88,14 @@ func TestCtlFamiliesSendTheRightBody(t *testing.T) {
 		}()
 		return m["pool"] == "pool-a" && m["tenant"] == "tenant-one" && m["group"] == "finance" && c0["network"] == "vpc:sub-1" && c0["ip"] == "192.0.2.50"
 	}
-	b := bodies["POST /api/jobs/batch"]
 	setup, _ := b["setup"].(map[string]interface{})
 	if b == nil || b["connection"] != "vc-a" || setup == nil || !scpOK(setup["target"]) {
 		t.Fatalf("batch: %v", b)
+	}
+	// The word that a disk may be moved is a person's: never sent by itself.
+	said, _ := bodies["POST /api/jobs/batch"]["setup"].(map[string]interface{})
+	if _, sent := setup["disk_may_move"]; sent || said["disk_may_move"] != true {
+		t.Fatalf("disk_may_move without the switch: %v; with it: %v", setup["disk_may_move"], said["disk_may_move"])
 	}
 	if j := bodies["POST /api/jobs"]; j == nil || j["source_node"] != "n1" || !scpOK(j["target"]) || j["destination"] != nil {
 		t.Fatalf("create: %v", j)

@@ -51,10 +51,20 @@ func (ps *passSource) powerReport(r *manager.Report) {
 	r.SourcePowerAt = time.Unix(0, ps.powerAt.Load()).UTC()
 }
 
+// finalAsk is the question whether a final copy could begin now.
+type finalAsk struct {
+	off  bool          // the source is going to be shut down first
+	need []string      // the volumes that must have a shadow copy (manager.Command.NeedShadow)
+	most time.Duration // whoever asks goes on without an answer after this (0: it waits)
+}
+
 type passSource struct {
 	name      string
 	platform  string // platform.Routes id when it is not this machine's own disks
 	inventory func() (*inventory.Machine, error)
+	// lightLook: inventory for a reader that waits, with as few questions to the
+	// platform as it can do with. nil: inventory.
+	lightLook func() (*inventory.Machine, error)
 	// open prepares one consistent view (snapshot / freeze / shadow copies)
 	// and returns a cleanup that must always run. Both record their step
 	// (source.open / source.freeze / source.vss / source.snapshot, and
@@ -63,6 +73,12 @@ type passSource struct {
 	// final is set while the cutover's final pass opens the source (a
 	// reader that keeps something between passes gives it back after it).
 	final bool
+	// short is set while a pass opens the source of which little is read: a
+	// good copy came before, and what was written since is asked for.
+	short bool
+	// audit, noRecord: how that copy treats the record of writes
+	// (source.Options).
+	audit, noRecord bool
 	// copied is set when this pass's data reached the new VM (every disk
 	// stored, or the pass ended well); a reader that keeps a point to read
 	// the next pass from keeps only such a pass's (Hyper-V, H4).
@@ -73,6 +89,10 @@ type passSource struct {
 	// how far it got. A reader that can keep a point for the next copy to
 	// go on from keeps it then (Hyper-V); nil otherwise.
 	stoppedPart atomic.Pointer[stoppedPart]
+	// recordKept: after the source was released, whether its platform can
+	// be asked what is written after the good copy that token (a disk's
+	// ChangeToken) belongs to. nil: what the copy said stands (Hyper-V).
+	recordKept func(token string) bool
 	// power: the source VM's power as the last open found it (0: not
 	// known, 1: on, 2: off) and when (unix ns): sent with the copy's report
 	// (manager.Report.SourcePower), so the manager knows a source that is
@@ -81,11 +101,22 @@ type passSource struct {
 	shutdown       func() error
 	// isOff: the source VM is powered off right now. nil: cannot tell.
 	isOff func() (bool, error)
+	// off: what this program did to the source before the final copy of a
+	// cutover, and whether the manager has heard it (offword.go).
+	off offWord
 	// look: what the platform says of the source VM right now (power
 	// state, when it was started, which cards are connected), for the
 	// manager's question before a cutover that waited with its source off
 	// goes on (manager/srclook.go). nil: cannot.
 	look func() (*manager.SourceLook, error)
+	// left: what the last copy could not take off the source VM again
+	// (srcleft.go), until its report says so. tidy tries that once more and
+	// returns what stays; nil: this reader leaves nothing on a VM.
+	left atomic.Pointer[manager.LeftWord]
+	tidy func(sp *trace.Span, left []inventory.Left) ([]inventory.Left, error)
+	// again: what the last copy's source is to be looked at for once more
+	// (manager.LeftWord.Again).
+	again []inventory.Left
 	// start powers the source VM on again: after a cutover that did not
 	// happen although the source had been shut down for it. nil: cannot.
 	start func() error
@@ -102,10 +133,39 @@ type passSource struct {
 	// held: set by open when the source is held by something that can run
 	// out by itself (frozen file systems); see source.Session.Held.
 	held func() error
+	// settle: set by open on a running Linux machine for its final copy:
+	// what the end of that copy needs to come to one moment
+	// (transfer/settle.go). latePause: the pause is not made by open but at
+	// that end. lateMoment: set before open: whoever ordered the copy knows
+	// that its moment can come there (manager.Command.Moment).
+	settle     transfer.Settler
+	latePause  bool
+	lateMoment bool
+	turn       func() error // set before open: a pause for the whole copy waits for it (settling.go)
+	lostRecord string       // the job whose last final copy ended because the record of writes failed
+	// unrecorded: source.Session.Unrecorded, for the manager (nil: not a
+	// running Linux machine). pauseMax: source.Options.FreezeMaxMinutes.
+	unrecorded *[]string
+	pauseMax   int
+	// logTo: the step the reader's own lines go to.
+	logTo atomic.Pointer[trace.Span]
 	// pauses: opening it with this quiesce pauses the machine's writes (a
 	// Linux machine read by its own agent, its file systems frozen): the
 	// copy connects to the new VM first (connectfirst.go). nil: never.
 	pauses func(quiesce bool) bool
+	// stopServices stops the services chosen for a final copy, after the new
+	// VM has answered (serviceshere.go). nil: none. It is called right before
+	// open; with stopLate (set before open) open calls it, or leaves it for
+	// the end of the copy and sets stopLeft, where the machine's writes are
+	// recorded until then (source.Options.Stop). opensStop: this open can.
+	stopServices func() error
+	opensStop    bool
+	stopLate     bool
+	stopLeft     bool
+	// shutNet shuts the network of this Windows for a final copy, after
+	// stopServices and right before open (netshut.go). nil: it stays open.
+	// netReady waits, before stopServices, for what will shut it.
+	netReady, shutNet func()
 	// storesLeft: set by open when stores of shadow copies were not read
 	// ("31 file(s), 4.1 GiB"): the adaptation is told, and has Windows
 	// remove them at its first start.
@@ -116,11 +176,28 @@ type passSource struct {
 	// noShadowSet: set before open from the manager's order
 	// (manager.Command.NoShadowSet).
 	noShadowSet bool
+	// readOnlySet: the same (manager.Command.ReadOnlySet).
+	readOnlySet bool
+	// hostCopies: set before open from the manager's order
+	// (manager.Command.HostCopies).
+	hostCopies int
+	// needShadow: the same (manager.Command.NeedShadow). stopped: whether
+	// this pass was stopped by a person; opening may wait for minutes.
+	needShadow []string
+	stopped    func() bool
+	// opening: what the opening of the source waits for (a string), told by
+	// open and shown in the machine's line once it takes long (tellOpening).
+	opening atomic.Value
 	// resetTracking: set before open from the manager's order
 	// (manager.Command.ResetTracking); trackingReset: what open made of it
 	// (transfer.SendResult.TrackingReset).
 	resetTracking bool
 	trackingReset string
+	// askClock: set before open from the manager's order
+	// (manager.Command.AskClock); hostClock: what open did not begin for,
+	// for the report of this copy.
+	askClock  bool
+	hostClock *manager.HostClock
 	// plain: set before open by a pass whose manager asked for the
 	// source's software RAID as plain disks (inventory/plain.go); the
 	// disks named to open are then disks of the reader's plan.
@@ -128,6 +205,12 @@ type passSource struct {
 	// plainIDs: the sets' own ids from the manager, by the migration's
 	// names for them (source.Options.PlainIDs).
 	plainIDs map[string]string
+	// places: what stays with each disk of the migration, by its name there,
+	// and with each that it leaves out (source.Options.Places, LeftPlaces).
+	places, leftPlaces map[string]string
+	// readBefore: the disks this migration's earlier copies read
+	// (manager.Command.Expect), by name.
+	readBefore []string
 	// pd: set before open from the manager's word on reading a Nutanix VM
 	// through a protection domain (manager.Command.ProtectionDomain:
 	// auto | existing | off; "" from a manager that does not say).
@@ -143,6 +226,10 @@ type passSource struct {
 	space       func() ([]spaceguard.Store, error)
 	spaceBefore []spaceguard.Store
 	spaceWord   string
+	// refuses: why a final copy of the source as it is now would not begin
+	// (nil: it would), asked before anything is done to the source for a
+	// cutover. nil: cannot tell.
+	refuses func(finalAsk) error
 	// spaceCheck: the same look without opening anything, for a final
 	// copy that would first take the source off the network: a source
 	// that will be refused is not touched for it. nil: no such look.
@@ -219,15 +306,30 @@ func (ps *passSource) withSeen(m *inventory.Machine) *inventory.Machine {
 	return m
 }
 
+// recordSaid is what a copy says of the record of this machine's writes, and of
+// how long they can be paused where there is none (nil: not a running Linux
+// machine).
+func (ps *passSource) recordSaid() *manager.SourceMoment {
+	if ps.unrecorded == nil {
+		return nil
+	}
+	return &manager.SourceMoment{Unrecorded: *ps.unrecorded, PauseMax: ps.pauseMax}
+}
+
 func localSource(so source.Options) *passSource {
 	var ps *passSource
 	ps = &passSource{
+		pauseMax:  so.FreezeMaxMinutes,
 		inventory: func() (*inventory.Machine, error) { return source.Inventory(so) },
 		open: func(tl *trace.Logger, quiesce bool, disks []string) (*inventory.Machine, []transfer.SourceDisk, func() error, error) {
 			o := so
-			o.Freeze = so.Freeze || quiesce
-			o.NoShadowSet = so.NoShadowSet || ps.noShadowSet
-			ps.shadow = nil
+			o.Freeze, o.Places, o.LeftPlaces = so.Freeze || quiesce, ps.places, ps.leftPlaces
+			o.NoShadowSet, o.ReadOnlySet = so.NoShadowSet || ps.noShadowSet, ps.readOnlySet
+			o.Final, o.NeedShadow, o.Stopped = ps.final, ps.needShadow, ps.stopped
+			o.Audit, o.NoRecord = ps.audit, ps.noRecord
+			o.LatePause, o.Turn = ps.lateMoment, ps.turn
+			ps.shadow, ps.settle, ps.latePause, ps.stopLeft, ps.unrecorded = nil, nil, false, false, nil
+			o.ReadBefore = ps.readBefore
 			if ps.plain {
 				o.Plain, o.PlainPick, o.PlainIDs = true, disks, ps.plainIDs
 			} else if len(disks) > 0 {
@@ -236,14 +338,29 @@ func localSource(so source.Options) *passSource {
 			step, closeStep := "source.open", ""
 			switch {
 			case len(o.Images) > 0:
-			case runtime.GOOS == "linux" && o.Freeze:
+			case runtime.GOOS == "linux" && o.Freeze && !(o.Final && o.LatePause):
 				step, closeStep = "source.freeze", "source.thaw"
 			case runtime.GOOS == "windows" && !o.NoSnapshot:
 				step, closeStep = "source.vss", "source.vss"
 			}
 			sp := tl.Step(step, trace.F{"images": o.Images, "disks": o.Disks, "plain_disks": o.Plain, "plain_pick": o.PlainPick, "exclude": o.Exclude, "freeze": o.Freeze, "freeze_max_min": o.FreezeMaxMinutes, "os": runtime.GOOS})
-			o.Logf = sp.Logf
+			ps.logTo.Store(sp)
+			o.Logf = func(f string, a ...interface{}) { ps.logTo.Load().Logf(f, a...) }
+			if ps.stopLate {
+				o.Stop = func() error {
+					sp.Infof("the chosen services are stopped now, for as long as the copy reads: the writes to this machine's disks are not all recorded, so that cannot wait until little is left to read")
+					if err := ps.stopServices(); err != nil {
+						return notStopped{err}
+					}
+					return nil
+				}
+			}
 			s, err := source.Open(o)
+			var no notStopped
+			if errors.As(err, &no) {
+				sp.Skip("not opened: not every chosen service was stopped")
+				return nil, nil, nil, no.error
+			}
 			if err != nil {
 				return nil, nil, nil, sp.End(err)
 			}
@@ -252,9 +369,26 @@ func localSource(so source.Options) *passSource {
 				names = append(names, fmt.Sprintf("%s(%s,%s)", d.Name, transfer.Human(d.Size), d.Table))
 			}
 			ps.held = s.Held
+			ps.settle, ps.latePause, ps.stopLeft = s.Settle, s.LatePause, s.LateStop
+			if s.Live {
+				ps.unrecorded = &s.Unrecorded
+			}
+			if step == "source.open" && s.Settle != nil {
+				if s.Held != nil && !s.LatePause {
+					// Asked for at the end of the copy, and not possible there.
+					tl.Done("source.freeze", "this machine's writes are paused now, for as long as the copy reads: the writes to its disks are not all recorded, so the pause cannot wait until little is left to read", nil)
+					closeStep = "source.thaw"
+				} else if o.LatePause {
+					sp.Set("late_moment", true) // not this step: source.moment, or source.freeze before it
+				}
+			}
 			ps.shadow = s.Shadow
 			if s.Shadow != nil {
 				sp.Set("shadow", s.Shadow)
+				if at := s.Shadow.At; !at.IsZero() {
+					// This step ends later: what it made is looked at, its files are listed.
+					sp.Set("made_s_ago", time.Since(at).Seconds())
+				}
 			}
 			sp.Set("opened", names)
 			sp.Set("notes", s.Machine.Notes)
@@ -278,7 +412,15 @@ func localSource(so source.Options) *passSource {
 			}
 			sp.End(nil)
 			cleanup := func() error {
+				if ps.copied.Load() {
+					s.Copied()
+				}
 				if closeStep == "" {
+					if s.LatePause && !s.Settle.WillPause() {
+						// A pause made at the end that is still in place: kept,
+						// or the copy broke off in it.
+						return tl.Step("source.thaw", nil).End(s.Close())
+					}
 					return s.Close()
 				}
 				if closeStep == "source.vss" {
@@ -297,6 +439,12 @@ func localSource(so source.Options) *passSource {
 		},
 		pauses: func(quiesce bool) bool {
 			return runtime.GOOS == "linux" && len(so.Images) == 0 && (so.Freeze || quiesce)
+		},
+		opensStop: runtime.GOOS == "linux" && len(so.Images) == 0,
+		refuses: func(q finalAsk) error {
+			o := so
+			o.NeedShadow = q.need
+			return source.ShadowBusy(o, q.most)
 		},
 	}
 	return ps
@@ -346,26 +494,6 @@ func refusedMark(err error) string {
 	return ""
 }
 
-func findVM(c *vmware.Client, ref string) vmware.VMSummary {
-	vms, err := c.ListVMs()
-	if err != nil {
-		fatal("listing VMs: %v", err)
-	}
-	var hit []vmware.VMSummary
-	for _, v := range vms {
-		if v.Ref == ref || strings.EqualFold(v.Name, ref) {
-			hit = append(hit, v)
-		}
-	}
-	if len(hit) != 1 {
-		fatal("VM %q: %d matches on this server (use --list-vms to see names and ids)", ref, len(hit))
-	}
-	if hit[0].Template {
-		fatal("%q is a template, not a VM", ref)
-	}
-	return hit[0]
-}
-
 func listVMs(a *agentFlags) {
 	c := vsphereConnect(a)
 	defer c.Close()
@@ -390,6 +518,16 @@ func listVMs(a *agentFlags) {
 	}
 }
 
+// wrongClock: what the manager hears of a first copy that did not begin
+// because the clock of the VM's host is wrong; nil for any other end.
+func wrongClock(err error) *manager.HostClock {
+	var e *vmware.ClockError
+	if !errors.As(err, &e) {
+		return nil
+	}
+	return &manager.HostClock{Host: e.Clock.Host, HostTime: e.Clock.Says.UTC(), OurTime: e.Clock.Own.UTC()}
+}
+
 // vsphereSource reads a VM from outside: nothing is installed in the guest.
 // A running VM is read from a temporary snapshot that is always removed.
 func vsphereSource(a *agentFlags) *passSource {
@@ -400,7 +538,10 @@ func vsphereSource(a *agentFlags) *passSource {
 	if i := strings.Index(ref, "?power="); i >= 0 {
 		ref, power = ref[:i], ref[i+7:]
 	}
-	vm := findVM(c, ref)
+	vm, err := c.FindVM(ref, a.name)
+	if err != nil {
+		fatal("%v", err)
+	}
 	switch power {
 	case "on":
 		logf("powering on %q", vm.Name)
@@ -418,6 +559,14 @@ func vsphereSource(a *agentFlags) *passSource {
 	}
 	logf("vSphere %s (%s): VM %q is %s", a.vsphere, c.About().FullName, vm.Name, vm.PowerState)
 	var ps *passSource
+	var unmerged atomic.Bool // the last copy left the VM's disks unmerged
+	owes := func(err error) error {
+		var le *vmware.LeftError
+		if errors.As(err, &le) && le.Disks {
+			unmerged.Store(true)
+		}
+		return err
+	}
 	ps = &passSource{
 		checkFirst: true,
 		name:       vm.Name,
@@ -430,6 +579,10 @@ func vsphereSource(a *agentFlags) *passSource {
 			return c.Inventory(vm.Ref)
 		},
 		spaceCheck: func() error { return c.CheckSpace(vm.Ref, ps.spaceCfg, true) },
+		refuses: func(q finalAsk) error {
+			owner, ownerName, adopt := getReaderOwner()
+			return c.WouldRefuse(vm.Ref, vmware.Options{Owner: owner, OwnerName: ownerName, Adopt: adopt, Consolidate: unmerged.Load()}, q.off)
+		},
 		open: func(tl *trace.Logger, quiesce bool, disks []string) (*inventory.Machine, []transfer.SourceDisk, func() error, error) {
 			ps.space, ps.spaceBefore, ps.spaceWord = nil, nil, "snapshot"
 			// A reader lives for days: the VM may have been started or stopped
@@ -443,18 +596,29 @@ func vsphereSource(a *agentFlags) *passSource {
 				"cbt": vm.ChangeTracking, "server": c.About().FullName})
 			owner, ownerName, adopt := getReaderOwner()
 			cfg := ps.spaceCfg
-			s, err := c.Open(vm.Ref, vmware.Options{Quiesce: quiesce || a.freeze, EnableCBT: a.vsEnableCBT, IgnoreCBT: a.vsNoCBT || atomic.LoadInt32(&allocDistrust) == 1, SkipUnused: a.vsSkipUnused, Logf: sp.Logf, ResetCBT: ps.resetTracking && !a.vsNoCBT,
-				Owner: owner, OwnerName: ownerName, Adopt: adopt, Space: &cfg, Final: ps.final})
+			s, err := c.Open(vm.Ref, vmware.Options{Quiesce: quiesce || a.freeze, EnableCBT: a.vsEnableCBT, IgnoreCBT: a.vsNoCBT || atomic.LoadInt32(&allocDistrust) == 1, SkipUnused: a.vsSkipUnused, Logf: sp.Logf, ResetCBT: ps.resetTracking && !a.vsNoCBT, ResetSaid: func(how string) { ps.trackingReset = how },
+				Consolidate: unmerged.Load(), Owner: owner, OwnerName: ownerName, Adopt: adopt, Space: &cfg, HostCopies: ps.hostCopies, Final: ps.final, AskClock: ps.askClock,
+				Felt: func(warn bool, msg string, f map[string]interface{}) {
+					lvl := trace.Info
+					if warn {
+						lvl = trace.Warn
+					}
+					tl.Event(lvl, "source.vm-wait", msg, f)
+				}})
 			if low := asSpaceLow(err); low != nil {
 				// Not a failed snapshot: none was asked for. The step that
 				// failed is the look at the datastore, with its numbers.
 				sp.Skip("no snapshot was taken: a datastore of the VM is short of free space")
 				return nil, nil, nil, tl.Step("source.space", spaceFields(low)).End(err)
 			}
-			if err != nil {
-				return nil, nil, nil, sp.End(err)
+			if ps.hostClock = wrongClock(err); ps.hostClock != nil {
+				sp.Skip("no snapshot was taken: a person is asked about the clock of the VM's host first")
+				return nil, nil, nil, tl.Step("source.clock", trace.F{"host": ps.hostClock.Host, "host_time": ps.hostClock.HostTime, "our_time": ps.hostClock.OurTime}).End(err)
 			}
-			ps.trackingReset = s.TrackingReset()
+			if err != nil {
+				return nil, nil, nil, sp.End(owes(err))
+			}
+			unmerged.Store(false)
 			if before := s.SpaceBefore(); len(before) > 0 && s.SnapshotName() != "" {
 				ps.space, ps.spaceBefore = s.Space, before
 				var free []string
@@ -478,7 +642,17 @@ func vsphereSource(a *agentFlags) *passSource {
 					return s.Close()
 				}
 				rs := tl.Step("source.snapshot-remove", trace.F{"snapshot": s.SnapshotName()})
-				return rs.End(s.Close())
+				if w := s.Waited(); w != "" {
+					rs.Infof("%s", w)
+				}
+				err := owes(s.Close())
+				if !ps.final && errors.Is(err, vmware.ErrSnapshotDeleted) {
+					// No loss for a copy that is not the last one (passInvalid).
+					rs.Warnf("somebody else deleted hcimig's snapshot while the copy read it: what this copy read after that may be newer than the rest. The next copy brings every block written since the snapshot was taken")
+					rs.Skip("the snapshot was gone already")
+					return nil
+				}
+				return rs.End(err)
 			}
 			// A job may copy only some of the VM's disks ("Disks to copy").
 			// The other readers applied the choice; this one sent every
@@ -492,11 +666,7 @@ func vsphereSource(a *agentFlags) *passSource {
 		},
 		shutdown: func() error {
 			logf("shutting down source VM %q", vm.Name)
-			if err := c.ShutdownGuest(vm.Ref, 10*time.Minute); err != nil {
-				logf("guest shutdown failed (%v); powering off", err)
-				return c.PowerOff(vm.Ref, 5*time.Minute)
-			}
-			return nil
+			return c.Shutdown(vm.Ref, 10*time.Minute, 5*time.Minute)
 		},
 		isOff: func() (bool, error) {
 			st, err := c.PowerState(vm.Ref)
@@ -508,6 +678,13 @@ func vsphereSource(a *agentFlags) *passSource {
 				return nil, err
 			}
 			return &manager.SourceLook{On: l.State != "poweredOff", State: l.State, Since: l.Boot, Cards: true, CardsOn: l.CardsOn}, nil
+		},
+		tidy: func(sp *trace.Span, left []inventory.Left) ([]inventory.Left, error) {
+			stay, err := c.RemoveLeft(vm.Ref, left, sp.Logf)
+			if len(stay) == 0 {
+				unmerged.Store(false) // what needs merging from now on is another program's
+			}
+			return stay, err
 		},
 		start: func() error {
 			logf("starting source VM %q again", vm.Name)

@@ -16,6 +16,7 @@ import (
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/iscsi"
+	"hcimig/internal/spaceguard"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
@@ -73,6 +74,10 @@ type Options struct {
 	// IgnoreAllocated: do not say which regions of a disk hold data
 	// (Disk.Allocated); the list was caught wrong for this machine.
 	IgnoreAllocated bool
+	// Space: the free space kept on the storage containers of a running VM's
+	// disks (space.go); below it Open gives a *spaceguard.LowError. nil: no
+	// look.
+	Space *spaceguard.Config
 }
 
 var ownerRe = regexp.MustCompile(`^m([0-9a-f]{8})-`)
@@ -113,22 +118,25 @@ type Session struct {
 	snap object // the snapshot (of the protection domain on the pdRoute)
 	// pdRoute: this pass reads a snapshot of protection domain pd (pd.go).
 	pdRoute     bool
+	iscsiAt     string     // where the volume groups are reached (iscsiAddress)
 	pd          string     // the protection domain read through
 	pdForeign   bool       // pd is the VM's own domain, not hcimig's (PDExisting)
+	vmAlone     bool       // snap is one of this VM alone, not of pd (vmsnap.go)
 	pdVMs       int        // how many VMs pd holds (pdForeign)
 	adoptMu     sync.Mutex // keptPD
 	ignoreAlloc bool       // Options.IgnoreAllocated
+	spaceBefore []spaceguard.Store
+	spaceDisks  []vdisk
 	now         func() time.Time
 	images      []*object
-	vgs         []*object       // volume groups made for the iSCSI route (vg.go)
-	is          *iscsi.Session  // the iSCSI session, when the disks are read over iSCSI
-	iqn         string          // our initiator name, opened on the volume group
-	track       bool            // Options.TrackChanges
-	keep        bool            // the snapshot stays at Close (under objMu)
-	opened      bool            // Open succeeded (under objMu)
-	owner       string          // Options.Owner
-	kept        []*object       // snapshots of earlier passes kept to compare with, newest first (at most maxKept)
-	asked       map[string]bool // uuids of kept snapshots named by a ChangedSince token (under objMu)
+	vgs         []*object        // volume groups made for the iSCSI route, one per disk (vg.go; under objMu)
+	logins      []*iscsi.Session // their iSCSI sessions (under objMu)
+	track       bool             // Options.TrackChanges
+	keep        bool             // the snapshot stays at Close (under objMu)
+	opened      bool             // Open succeeded (under objMu)
+	owner       string           // Options.Owner
+	kept        []*object        // snapshots of earlier passes kept to compare with, newest first (at most maxKept)
+	asked       map[string]bool  // uuids of kept snapshots named by a ChangedSince token (under objMu)
 	objMu       sync.Mutex
 	closed      int32
 	once        sync.Once
@@ -231,6 +239,7 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 	sctx, cancel := context.WithCancel(ctx)
 	s := &Session{c: c, vm: vm, tl: tl, logf: logf, timeout: o.TaskTimeout, ctx: sctx, cancel: cancel, done: make(chan struct{}), track: o.TrackChanges, owner: o.Owner, now: o.Now,
 		ignoreAlloc: o.IgnoreAllocated}
+	c.sign.copies.Add(1)
 	ok := false
 	defer func() {
 		if !ok {
@@ -260,7 +269,27 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 	if len(probs) > 0 {
 		return nil, fmt.Errorf("nutanix: VM %q cannot be read:\n  %s", v.cfg.Name, strings.Join(probs, "\n  "))
 	}
+	if o.Space != nil {
+		var low *spaceguard.LowError
+		if s.spaceBefore, low = c.checkSpace(sctx, v, *o.Space, o.LastPass); low != nil {
+			// What is kept for this VM holds space there too. Not given up
+			// when only this copy's own growth would not fit any more: a copy
+			// without it reads the whole disk and holds its snapshot longer.
+			if low.Store.Free < low.Floor-low.Need {
+				if err := c.RemoveKept(sctx, vm, o.Owner); err != nil {
+					logf("%v", err)
+				}
+			}
+			return nil, low
+		}
+		s.spaceDisks = v.disks
+	}
 	m := v.machine()
+	if c.upgrading(sctx) {
+		n := "the cluster is being upgraded: its controller VMs restart one after the other, and a copy waits for each of them. Wait for the end of the upgrade before the cutover"
+		logf("nutanix: %s", n)
+		m.Notes = append(m.Notes, n)
+	}
 
 	// 1. Snapshot (after removing our own leftovers).
 	stamp := o.Now().UTC().Format("20060102T150405Z")
@@ -318,7 +347,17 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 	var disks []*Disk
 	route := ""
 	if o.ProtectionDomain.On() {
-		pdDisks, pdKept, err := s.openPD(sctx, o, v, m.Disks, maxKept, logf)
+		var pdDisks []*Disk
+		var pdKept []*object
+		var err error
+		if why := c.pdFailed(vm, o.Owner); why != "" && o.LastPass {
+			err = fmt.Errorf("the copy before could not do it (%s), and a final copy does not try again", why)
+		} else {
+			pdDisks, pdKept, err = s.openPD(sctx, o, v, m.Disks, maxKept, logf)
+			if sctx.Err() == nil {
+				c.pdNote(vm, o.Owner, err)
+			}
+		}
 		if err != nil {
 			if sctx.Err() != nil {
 				return nil, sp.End(sctx.Err())
@@ -333,8 +372,10 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 		} else {
 			disks = pdDisks
 			s.kept, s.track = pdKept, true
-			route = fmt.Sprintf("iSCSI from a temporary volume group of snapshot %s of protection domain %q (Data Services IP %s)", s.snap.uuid, s.pd, c.about.DataServices)
-			sp.Set("protection_domain", s.pd)
+			route = fmt.Sprintf("iSCSI from temporary volume groups of snapshot %s %s (Data Services IP %s)", s.snap.uuid, s.snap.of(), s.iscsiAt)
+			if !s.vmAlone {
+				sp.Set("protection_domain", s.pd)
+			}
 			sp.Set("pd_snapshot", s.snap.uuid)
 			var names []string
 			for _, k := range pdKept {
@@ -342,9 +383,15 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 			}
 			if len(names) > 0 {
 				sp.Set("kept_snapshot", strings.Join(names, ", "))
-				logf("nutanix: snapshot(s) %s of protection domain %q kept from earlier passes to ask what changed since", strings.Join(names, ", "), s.pd)
+				logf("nutanix: snapshot(s) %s %s kept from earlier passes to ask what changed since", strings.Join(names, ", "), s.snap.of())
 			}
 			m.Tracking = &inventory.Tracking{Short: true, How: PDTrackingHow, Why: s.pdWords()}
+		}
+	}
+	if !o.ProtectionDomain.On() && len(c.vmSnapsOf(vm, o.Owner)) > 0 {
+		// The setting was switched off since the last copy.
+		for _, p := range c.removeVMSnaps(sctx, vm, o.Owner) {
+			logf("nutanix: not removed: %s (it expires by itself)", p)
 		}
 	}
 	var snap *snapshotDTO
@@ -401,9 +448,9 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 		// (vg.go) when that works, else through one temporary image per disk.
 		if o.NoISCSI {
 			route = "the image download (iSCSI turned off for this reader)"
-		} else if vd, err := s.openVGTries(sctx, o, v, snap, snapDisks, m.Disks); err == nil {
+		} else if vd, err := s.openVGs(sctx, o, v, snap, snapDisks, m.Disks); err == nil {
 			disks = vd
-			route = fmt.Sprintf("iSCSI from a temporary volume group (Data Services IP %s)", c.about.DataServices)
+			route = fmt.Sprintf("iSCSI from temporary volume groups (Data Services IP %s)", s.iscsiAt)
 		} else {
 			if sctx.Err() != nil {
 				return nil, sctx.Err()
@@ -779,6 +826,7 @@ func (s *Session) Close() error {
 			}
 		}
 		s.err = s.cleanup()
+		s.c.sign.copies.Add(-1)
 		close(s.done)
 	})
 	<-s.done
@@ -786,13 +834,7 @@ func (s *Session) Close() error {
 }
 
 func (s *Session) cleanup() error {
-	s.objMu.Lock()
-	is := s.is
-	s.is = nil
-	s.objMu.Unlock()
-	if is != nil {
-		is.Close() // before the volume group is closed for it
-	}
+	s.closeISCSI() // before the volume groups are closed for it
 	s.objMu.Lock()
 	var objs []*object
 	for _, o := range s.vgs {
@@ -824,6 +866,10 @@ func (s *Session) cleanup() error {
 	s.objMu.Unlock()
 	if keep {
 		s.logf("nutanix: snapshot %q is kept until the next pass, to ask what changes in between", s.snap.name)
+		if s.vmAlone {
+			snap := s.snap
+			s.c.keepVMSnap(s.vm, s.owner, &snap)
+		}
 	}
 	if len(objs) == 0 {
 		return nil
@@ -834,17 +880,19 @@ func (s *Session) cleanup() error {
 	}
 	sp := s.tl.Step("source.snapshot-remove", f)
 	var failed []string
+	var left []inventory.Left
 	for _, o := range objs {
 		if err := s.c.removeObject(o, s.timeout, s.logf); err != nil {
 			failed = append(failed, fmt.Sprintf("%s: %v", o, err))
+			left = append(left, o.left())
 			continue
 		}
 		s.removed = append(s.removed, o.name)
 	}
 	s.c.flushReads(true)
 	if len(failed) > 0 {
-		err := fmt.Errorf("nutanix: NOT REMOVED on cluster %q, delete by hand in Prism (VM %q):\n  %s", s.c.about.Name, s.vmName, strings.Join(failed, "\n  "))
-		return sp.End(err)
+		err := fmt.Errorf("nutanix: not removed on the cluster %q, delete it yourself in Prism (VM %q):\n  %s", s.c.about.Name, s.vmName, strings.Join(failed, "\n  "))
+		return sp.End(&inventory.LeftError{Left: left, Err: err})
 	}
 	sp.Set("removed", s.removed)
 	sp.End(nil)
@@ -868,11 +916,11 @@ func (c *Client) removeObject(o *object, timeout time.Duration, logf func(string
 			cancel()
 			if err == nil {
 				o.gone = true
-				logf("nutanix: removed snapshot %s of protection domain %q", orWhat(o.uuid, "asked with schedule "+o.sched), o.pd)
+				logf("nutanix: removed snapshot %s %s", orWhat(o.uuid, "asked with schedule "+o.sched), o.of())
 				return nil
 			}
 			last = err
-			logf("nutanix: removing snapshot %s of protection domain %q failed (attempt %d): %v", orWhat(o.uuid, "asked with schedule "+o.sched), o.pd, attempt+1, err)
+			logf("nutanix: removing snapshot %s %s failed (attempt %d): %v", orWhat(o.uuid, "asked with schedule "+o.sched), o.of(), attempt+1, err)
 			continue
 		}
 		ids := []string{o.uuid}

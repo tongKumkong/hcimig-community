@@ -2,6 +2,7 @@ package manager
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -15,7 +16,7 @@ import (
 
 func hostStatus(listed time.Time, running ...string) json.RawMessage {
 	st := collector.Status{Collector: true, Host: &collector.HostInfo{Name: "HV01", OS: "Windows Server 2019 Datacenter", ListedAt: listed, VMs: []collector.HostVM{
-		{ID: "6f1c2a1e-0d6b-4d1e-9a51-1f2e3d4c5b6a", Name: "erp-hv", State: "Running", Generation: 2, CPUs: 4, MemoryMB: 8192, Disks: 2, DiskBytes: 100 << 30},
+		{ID: "6f1c2a1e-0d6b-4d1e-9a51-1f2e3d4c5b6a", Name: "erp-hv", State: "Running", Generation: 2, System: "Windows Server 2022 Standard", CPUs: 4, MemoryMB: 8192, Disks: 2, DiskBytes: 100 << 30},
 		{ID: "11111111-2222-3333-4444-555555555555", Name: "old-app", State: "Off", Generation: 1, Checkpoints: 1, Notes: []string{"has 1 checkpoint(s)"}},
 	}}}
 	for _, r := range running {
@@ -61,6 +62,15 @@ func TestHypervHostListAttachRestart(t *testing.T) {
 		rows[1].(map[string]interface{})["snapshots"] != true {
 		t.Fatalf("%d %v", code, vms)
 	}
+	// Named by its guest; one whose guest says nothing by its generation, which
+	// the list for a plan does not take for a system's name.
+	if a, b := rows[0].(map[string]interface{})["guest"], rows[1].(map[string]interface{})["guest"]; a != "Windows Server 2022 Standard" || b != "Generation 1" {
+		t.Fatalf("the systems: %v, %v", a, b)
+	}
+	if _, csv := apiGet(t, m, srv.URL+"/api/connections/HV01/vms?format=csv"); !strings.Contains(string(csv), ",Windows Server 2022,") || strings.Contains(string(csv), "Generation") ||
+		!strings.Contains(string(csv), "the list does not say which system runs in it") {
+		t.Fatalf("the CSV:\n%s", csv)
+	}
 
 	// An old list is refreshed: the host is asked, the answer waited for.
 	m.mu.Lock()
@@ -97,7 +107,7 @@ func TestHypervHostListAttachRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	pf := strings.Join(Preflight(m.Nodes[src.ID].Machine), "\n")
-	if strings.Contains(pf, "no boot signature") {
+	if strings.Contains(pf, "nothing on it looks bootable") {
 		t.Fatalf("agentless source warned about its boot signature: %s", pf)
 	}
 	// The route is tested (the lab runs up to 2026-12-10): its jobs carry
@@ -308,5 +318,53 @@ func TestHypervHostInstalledAgainGivesMigrationsTheirReaderBack(t *testing.T) {
 	m.mu.Unlock()
 	if n3 != 0 {
 		t.Fatalf("a host the manager knows got %d VM(s) added at a restart of its service", n3)
+	}
+}
+
+// Asked for so many hosts, one command is good for that many: every node of a
+// cluster runs the same line. Without that word it stays one host, one code.
+func TestOneCommandForTheNodesOfACluster(t *testing.T) {
+	m, srv := collectorManager(t, t.TempDir())
+	codeOf := func(out map[string]interface{}, field string) string {
+		cmd, _ := out[field].(string)
+		got := reEnrollCode.FindStringSubmatch(cmd)
+		if got == nil {
+			t.Fatalf("no code in %s: %q", field, cmd)
+		}
+		return got[1]
+	}
+	st, out := api(t, m, srv, "GET", "/api/enroll?hyperv_hosts=3", nil)
+	if st != 200 {
+		t.Fatalf("%d %v", st, out)
+	}
+	code := codeOf(out, "hyperv")
+	all, _ := out["hyperv_cluster"].(string)
+	if codeOf(out, "hyperv_cluster") != code || !strings.HasPrefix(all, "Invoke-Command -ComputerName (Get-ClusterNode).Name -ScriptBlock { ") || strings.Count(all, "{") != strings.Count(all, "}") {
+		t.Fatalf("the line for all nodes: %s", all)
+	}
+	if hc := out["hyperv_code"].(map[string]interface{}); hc["max_uses"].(float64) != 3 || hc["uses"].(float64) != 0 {
+		t.Fatalf("%v", hc)
+	}
+	for i, name := range []string{"HV01", "HV02", "HV03", "HV04"} {
+		_, err := m.registerWith(&RegisterReq{Kind: "hyperv-host", Name: name, Version: "test"}, fmt.Sprintf("192.0.2.%d", 11+i), code, false)
+		if (err == nil) != (i < 3) {
+			t.Fatalf("%s, the %d. host: %v", name, i+1, err)
+		}
+	}
+	if len(m.Conns) != 3 {
+		t.Fatalf("%d connections", len(m.Conns))
+	}
+	// Used up: another one. One host: a code of its own, for one.
+	if _, out := api(t, m, srv, "GET", "/api/enroll?hyperv_hosts=3", nil); codeOf(out, "hyperv") == code {
+		t.Fatal("the used code is shown again")
+	}
+	_, one := api(t, m, srv, "GET", "/api/enroll", nil)
+	if hc := one["hyperv_code"].(map[string]interface{}); hc["max_uses"].(float64) != 1 || one["hyperv_cluster"] != nil {
+		t.Fatalf("without a number: %v %v", hc, one["hyperv_cluster"])
+	}
+	for _, bad := range []string{"0", "65", "all"} {
+		if st, _ := api(t, m, srv, "GET", "/api/enroll?hyperv_hosts="+bad, nil); st != 400 {
+			t.Errorf("hyperv_hosts=%s: %d", bad, st)
+		}
 	}
 }

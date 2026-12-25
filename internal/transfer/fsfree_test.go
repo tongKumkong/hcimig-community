@@ -46,9 +46,48 @@ func TestChecksMoveOffFreeSpace(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
-	// Nothing after the free range: the block stays where it was.
-	if got := checksOffFree([]int64{3}, []Extent{{20, 100}}, bs, 12); !reflect.DeepEqual(got, []int64{3}) {
+	// Nothing after the free range: the last blocks before it, as long as there are
+	// any (block 2 is free in part). Those that find none are dropped.
+	if got := checksOffFree([]int64{0, 3, 7, 11, 5}, []Extent{{25, 95}}, bs, 12); !reflect.DeepEqual(got, []int64{0, 1}) {
 		t.Fatalf("got %v", got)
+	}
+	// Nothing but free space: one is left.
+	if got := checksOffFree([]int64{3, 7}, []Extent{{0, 120}}, bs, 12); !reflect.DeepEqual(got, []int64{3}) {
+		t.Fatalf("got %v", got)
+	}
+	// Any order, any free space: none in free space that has a place elsewhere, none
+	// twice, and as many as there can be.
+	r := rand.New(rand.NewSource(1))
+	for run := 0; run < 2000; run++ {
+		n := int64(1 + r.Intn(40))
+		var free []Extent
+		for at := int64(r.Intn(60)); at < n*bs; at += int64(1 + r.Intn(90)) {
+			e := Extent{at, int64(1 + r.Intn(80))}
+			free, at = append(free, e), at+e.Length
+		}
+		var checks []int64
+		for _, b := range r.Perm(int(n))[:1+r.Intn(int(n))] {
+			checks = append(checks, int64(b))
+		}
+		can := 0
+		for b := int64(0); b < n; b++ {
+			if !overlaps(free, b*bs, bs) {
+				can++
+			}
+		}
+		if len(free) == 0 || can > len(checks) {
+			can = len(checks)
+		}
+		got, seen := checksOffFree(checks, free, bs, n), map[int64]bool{}
+		for _, b := range got {
+			if b < 0 || b >= n || seen[b] || can > 0 && overlaps(free, b*bs, bs) {
+				t.Fatalf("%v of %d blocks, free %v: got %v", checks, n, free, got)
+			}
+			seen[b] = true
+		}
+		if len(got) != can && !(can == 0 && len(got) == 1) {
+			t.Fatalf("%v of %d blocks, free %v: got %v, %d could be", checks, n, free, got, can)
+		}
 	}
 	// No free space: the list is returned as it is (unsorted, as before).
 	in := []int64{5, 1}

@@ -59,7 +59,9 @@ func TestHypervHostUpdatesItselfWhenNothingNeedsIt(t *testing.T) {
 		return false
 	}
 	ready := func(n *Node) map[string]interface{} {
+		m.mu.Lock()
 		out, err := m.installReport(n, &InstallReport{Phase: "update-ready", Version: m.cfg.Version}, time.Now())
+		m.mu.Unlock()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -204,7 +206,10 @@ func TestHypervHostUpdatesItselfWhenNothingNeedsIt(t *testing.T) {
 	if out := ready(host); out["go"] != true {
 		t.Fatalf("ready: %v", out)
 	}
-	if _, err := m.installReport(host, &InstallReport{Phase: "update-failed", Version: m.cfg.Version, Reason: "the new program could not be put in place: access denied"}, time.Now()); err != nil {
+	m.mu.Lock()
+	_, err := m.installReport(host, &InstallReport{Phase: "update-failed", Version: m.cfg.Version, Reason: "the new program could not be put in place: access denied"}, time.Now())
+	m.mu.Unlock()
+	if err != nil {
 		t.Fatal(err)
 	}
 	m.mu.Lock()

@@ -1,11 +1,12 @@
 package manager
 
 import (
-	"hcimig/internal/scp/scptest"
+	"fmt"
 	"strings"
 	"testing"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/scp/scptest"
 	"hcimig/internal/trace"
 )
 
@@ -82,6 +83,9 @@ func TestAddedAgainAfterItsMigration(t *testing.T) {
 	}
 	m.mu.Lock()
 	j1.State = "done"
+	for i := 0; i < 6; i++ { // the pre-check's lines after it
+		m.Nodes["s1"].Machine.Notes = append(m.Nodes["s1"].Machine.Notes, fmt.Sprintf("note %d of the machine", i))
+	}
 	m.mu.Unlock()
 	j2, err := m.CreateJob(&Job{SourceNode: "s1", Target: tg()})
 	if err != nil {
@@ -89,6 +93,9 @@ func TestAddedAgainAfterItsMigration(t *testing.T) {
 	}
 	if !said(j2) {
 		t.Fatalf("no word about the earlier migration: %v", j2.Log)
+	}
+	if n := strings.Count(strings.Join(j2.Log, "\n"), "this source was migrated before"); n != 1 {
+		t.Fatalf("said %d times: %v", n, j2.Log)
 	}
 	// The agent is installed again and enrolls under a new id: the same
 	// machine (its name, a card's MAC address), so it is still said.
@@ -121,7 +128,7 @@ func TestAddedAgainAfterItsMigration(t *testing.T) {
 func TestAgentOlderWordsForABootImage(t *testing.T) {
 	img := agentOlderText(&Node{Name: "old", Version: "1", Machine: &inventory.Machine{BootImage: true}}, "2")
 	agent := agentOlderText(&Node{Name: "a", Version: "1", Machine: &inventory.Machine{}}, "2")
-	if strings.Contains(img, "install command") || !strings.Contains(img, "source boot ISO") || !strings.Contains(agent, "install command") {
+	if strings.Contains(img, "install command") || !strings.Contains(img, "current boot image") || !strings.Contains(agent, "install command") {
 		t.Fatalf("image: %q\nagent: %q", img, agent)
 	}
 	// A reader of a Hyper-V host service: the host's program, not a

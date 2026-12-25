@@ -38,6 +38,16 @@ type SwitchOptions struct {
 	// DisplaySet: a person chose it, so it also replaces one set in SCP.
 	Display    string
 	DisplaySet bool
+
+	cdFirst bool // SwitchToCD
+}
+
+// SwitchToCD takes the boot order of SwitchToDisk back, for a stopped VM that is
+// to start from the boot image again: the same edit with the CD drive first and
+// the disks on VirtIO. It empties the drives too: the image goes in after it
+// (SetCDImage).
+func (c *Client) SwitchToCD(ctx context.Context, serverID string) (string, error) {
+	return c.SwitchToDisk(ctx, serverID, SwitchOptions{cdFirst: true})
 }
 
 // SwitchToDisk makes a stopped VM made through SCP boot from its own disk,
@@ -74,7 +84,7 @@ func (c *Client) SwitchToDisk(ctx context.Context, serverID string, opt SwitchOp
 	b, _ := json.Marshal(raw)
 	json.Unmarshal(b, &st)
 	if st.Status != "stopped" && st.PowerState != "off" {
-		return "", fmt.Errorf("VM %q is %s: shut it down before switching it to its own disk", string(st.Name), orText(string(st.Status), string(st.PowerState)))
+		return "", fmt.Errorf("VM %q is %s: shut it down before its boot order is changed", string(st.Name), orText(string(st.Status), string(st.PowerState)))
 	}
 	body, err := switchBody(raw, opt)
 	if err != nil {
@@ -83,16 +93,19 @@ func (c *Client) SwitchToDisk(ctx context.Context, serverID string, opt SwitchOp
 	before := biosType(raw)
 	var desc string
 	for try := 1; ; try++ {
-		desc, err = c.run(ctx, http.MethodPut, "/janus/20210725/servers/"+url.PathEscape(serverID), body)
-		var lost *TaskLostError
-		if !errors.As(err, &lost) {
+		desc, err = c.runOnce(ctx, http.MethodPut, "/janus/20210725/servers/"+url.PathEscape(serverID), body, &proof{still: c.editStill(), look: func(ctx context.Context) (bool, string, error) {
+			return c.switchShown(ctx, serverID, opt)
+		}})
+		if !Unanswered(err) {
 			break
 		}
-		// SCP no longer shows the task it started. The VM's own record
-		// says whether the edit was made: it is watched for as long as
-		// the task was asked for, and the edit (the same one, so nothing
-		// is changed twice) is sent once more when it does not show.
-		seen, what, rerr := c.switchSeen(ctx, serverID)
+		// SCP did not answer, or no longer shows the task it started. The
+		// VM's own record says whether the edit was made: it is watched for
+		// as long as the task was asked for, and the edit (the same one, so
+		// nothing is changed twice) is sent once more when it does not show.
+		lost := &TaskLostError{ID: "(no id)", Err: err}
+		errors.As(err, &lost)
+		seen, what, rerr := c.switchSeen(ctx, serverID, opt)
 		if seen {
 			desc, err = fmt.Sprintf("SCP could not show the record of its own task %s, and the VM's record shows the change (%s).", lost.ID, what), nil
 			c.tr.Event(trace.Warn, "api.scp", fmt.Sprintf("SCP lost the record of task %s (%v); the VM's record shows the edit was made (%s): carried on", lost.ID, lost.Err, what),
@@ -103,7 +116,7 @@ func (c *Client) SwitchToDisk(ctx context.Context, serverID string, opt SwitchOp
 			what = "its record could not be read: " + rerr.Error()
 		}
 		if try >= 2 {
-			err = fmt.Errorf("%v. The VM's record does not show the change after two tries (%s): look at the VM in SCP before trying again", err, what)
+			err = fmt.Errorf("%w. The VM's record does not show the change after two tries (%s): look at the VM in SCP before trying again", err, what)
 			break
 		}
 		c.tr.Event(trace.Warn, "api.scp", fmt.Sprintf("SCP lost the record of task %s (%v) and the VM's record does not show the edit (%s): sent once more", lost.ID, lost.Err, what),
@@ -119,13 +132,13 @@ func (c *Client) SwitchToDisk(ctx context.Context, serverID string, opt SwitchOp
 	// Read back: the firmware must be what it was (round 11, K).
 	var after map[string]json.RawMessage
 	if err := c.call(ctx, http.MethodGet, "/janus/20220725/servers/"+url.PathEscape(serverID), nil, nil, &after); err != nil {
-		return desc, fmt.Errorf("VM %q: switched to its disk, but its firmware could not be read back (%v): check on SCP that it is still %s before starting it", string(st.Name), err, before)
+		return desc, fmt.Errorf("VM %q: its boot order was changed, but its firmware could not be read back (%v): check on SCP that it is still %s before starting it", string(st.Name), err, before)
 	}
 	if now := biosType(after); !strings.EqualFold(now, before) {
-		return desc, fmt.Errorf("VM %q: the switch to its disk changed its firmware from %s to %s: set it back to %s on SCP before starting it", string(st.Name), before, orText(now, "none"), before)
+		return desc, fmt.Errorf("VM %q: the change of its boot order changed its firmware from %s to %s: set it back to %s on SCP before starting it", string(st.Name), before, orText(now, "none"), before)
 	}
 	if recordTPM(raw["advance_param"]) == "2.0" && recordTPM(after["advance_param"]) == "none" {
-		c.tr.Event(trace.Warn, "api.scp", fmt.Sprintf("VM %q: its record said it has a TPM before the switch to its disk and says it has none after it: switch its TPM 2.0 on again on SCP before starting it", string(st.Name)),
+		c.tr.Event(trace.Warn, "api.scp", fmt.Sprintf("VM %q: its record said it has a TPM before its boot order was changed and says it has none after it: switch its TPM 2.0 on again on SCP before starting it", string(st.Name)),
 			trace.F{"server": serverID})
 	}
 	return desc, nil
@@ -135,14 +148,11 @@ func (c *Client) SwitchToDisk(ctx context.Context, serverID string, opt SwitchOp
 // (no CD drive holds an image; the boot order, where the record names
 // one, is disk first) or taskUnread has passed. what: the state last read,
 // in words.
-func (c *Client) switchSeen(ctx context.Context, serverID string) (seen bool, what string, err error) {
+func (c *Client) switchSeen(ctx context.Context, serverID string, opt SwitchOptions) (seen bool, what string, err error) {
 	deadline := time.Now().Add(c.taskUnread())
 	for {
-		var raw map[string]json.RawMessage
-		if err = c.call(ctx, http.MethodGet, "/janus/20220725/servers/"+url.PathEscape(serverID), nil, nil, &raw); err == nil {
-			if seen, what = switchedIn(raw); seen {
-				return true, what, nil
-			}
+		if seen, what, err = c.switchShown(ctx, serverID, opt); seen {
+			return true, what, nil
 		}
 		if time.Now().After(deadline) {
 			return false, what, err
@@ -153,8 +163,19 @@ func (c *Client) switchSeen(ctx context.Context, serverID string) (seen bool, wh
 	}
 }
 
-// switchedIn: does a server record show the edit of SwitchToDisk?
-func switchedIn(raw map[string]json.RawMessage) (bool, string) {
+// switchShown reads the VM's record once for the edit of SwitchToDisk.
+func (c *Client) switchShown(ctx context.Context, serverID string, opt SwitchOptions) (seen bool, what string, err error) {
+	var raw map[string]json.RawMessage
+	if err := c.call(ctx, http.MethodGet, "/janus/20220725/servers/"+url.PathEscape(serverID), nil, nil, &raw); err != nil {
+		return false, "", err
+	}
+	seen, what = switchedIn(raw, opt)
+	return seen, what, nil
+}
+
+// switchedIn: does a server record show the edit of SwitchToDisk? A field that
+// the record does not have says nothing.
+func switchedIn(raw map[string]json.RawMessage, opt SwitchOptions) (bool, string) {
 	var drives []struct {
 		ID       str `json:"id"`
 		ImageID  str `json:"image_id"`
@@ -162,9 +183,18 @@ func switchedIn(raw map[string]json.RawMessage) (bool, string) {
 	}
 	json.Unmarshal(raw["cdroms"], &drives)
 	var adv struct {
-		Order str `json:"boot_order"`
+		Order str             `json:"boot_order"`
+		VBlk  json.RawMessage `json:"use_vblk"`
 	}
 	json.Unmarshal(raw["advance_param"], &adv)
+	var disks []struct {
+		VirtIO json.RawMessage `json:"use_virtio"`
+	}
+	json.Unmarshal(raw["disks"], &disks)
+	bus := len(adv.VBlk) == 0 || truthy(adv.VBlk) != opt.KeepIDE
+	for _, d := range disks {
+		bus = bus && (len(d.VirtIO) == 0 || truthy(d.VirtIO) != opt.KeepIDE)
+	}
 	var full []string
 	for _, d := range drives {
 		if d.ImageID != "" || d.Location != "" {
@@ -180,7 +210,10 @@ func switchedIn(raw map[string]json.RawMessage) (bool, string) {
 	} else {
 		parts = append(parts, "an image still in "+strings.Join(full, ", "))
 	}
-	ok := len(full) == 0 && (adv.Order == "" || string(adv.Order) == bootOrder(false))
+	if !bus {
+		parts = append(parts, "the disks still on their old bus")
+	}
+	ok := len(full) == 0 && bus && (adv.Order == "" || string(adv.Order) == bootOrder(opt.cdFirst))
 	return ok, strings.Join(parts, ", ")
 }
 
@@ -246,7 +279,7 @@ func switchBody(raw map[string]json.RawMessage, opt SwitchOptions) (map[string]i
 	if len(cdroms) == 0 {
 		cdroms = append(cdroms, map[string]string{"id": cdromID})
 	}
-	adv := map[string]interface{}{"boot_order": bootOrder(false), "boot_disk": first}
+	adv := map[string]interface{}{"boot_order": bootOrder(opt.cdFirst), "boot_disk": first}
 	// The firmware goes back as it was read: an edit of advance_param
 	// without it may make a UEFI VM BIOS (as HCI's edit does).
 	var was map[string]json.RawMessage

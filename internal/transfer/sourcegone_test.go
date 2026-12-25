@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"hcimig/internal/inventory"
 )
@@ -34,6 +35,7 @@ func (d *vanishDisk) ReadAt(p []byte, off int64) (int, error) {
 // were overwritten with zeros in 15 seconds.)
 func TestSourceThatIsGoneIsNotSentAsZeros(t *testing.T) {
 	const bs, size = 64 << 10, 4 << 20
+	shortOutage(t, 100*time.Millisecond)
 	for _, after := range []int64{0, 1, 7, 20} { // from the first read; in the middle
 		dir := t.TempDir()
 		srcPath := mkImage(t, dir, "s.img", size, 7)

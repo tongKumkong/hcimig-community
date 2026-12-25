@@ -1,6 +1,11 @@
 package transfer
 
-import "testing"
+import (
+	"bytes"
+	"compress/flate"
+	"io"
+	"testing"
+)
 
 // The stage that took most of the sender's time is named as the limit; too
 // little time measured, or nothing standing out, gives no verdict.
@@ -88,5 +93,101 @@ func TestCompressionEffortTunesItself(t *testing.T) {
 	fd.stats.SentBytes = 1 << 30
 	if got := f.tune(fd); got != 1 {
 		t.Fatalf("fixed: effort %d, want 1", got)
+	}
+}
+
+// Compression can be the brake itself: a new VM with one processor, or a
+// fast network. Then none is tried first, and stays where clearly more gets
+// through; it is no trap when the network becomes the slow part later.
+func TestCompressionSwitchesItselfOff(t *testing.T) {
+	sec := int64(1e9)
+	start := func() (*sender, func(pack, send, sentMiB int64) int) {
+		s := &sender{o: SendOptions{Compress: true, Workers: 4}, level: 1}
+		sd := &sendDisk{}
+		return s, func(pack, send, sentMiB int64) int {
+			sd.tPack += pack * sec
+			sd.tSend += send * sec
+			sd.stats.SentBytes += sentMiB << 20
+			return s.tune(sd)
+		}
+	}
+	// 28 seconds of four workers are 7 on the clock: 240 MB/s, and sending
+	// is slow because the new VM cannot unpack faster.
+	s, step := start()
+	if got := step(6, 22, 1600); got != 0 {
+		t.Fatalf("a fast copy that waits in sending: effort %d, want 0 (on trial)", got)
+	}
+	if got := step(4, 24, 9000); got != 0 || s.tuneTrial {
+		t.Fatalf("far more got through without: effort %d (trial %v), want 0 kept", got, s.tuneTrial)
+	}
+	// Sending is still where the time goes: the light effort gets its try,
+	// and is taken back while it is the worse one.
+	if got := step(4, 24, 9000); got != 1 {
+		t.Fatalf("effort %d, want 1 (on trial)", got)
+	}
+	if got := step(6, 22, 1600); got != 0 || s.tuneHold != tuneHoldMin {
+		t.Fatalf("less got through at 1: effort %d, rest %d", got, s.tuneHold)
+	}
+	// The network becomes the slow part: back to compressing.
+	s.tuneHold = 0
+	if got := step(1, 27, 300); got != 1 {
+		t.Fatalf("effort %d, want 1 (on trial)", got)
+	}
+	if got := step(2, 26, 540); got != 1 || s.tuneTrial {
+		t.Fatalf("more got through at 1: effort %d, want 1 kept", got)
+	}
+
+	// 1 Gbit/s: none is slower, so it is taken back, and the harder effort
+	// is what is tried after the rest, not none again.
+	s, step = start()
+	if got := step(6, 22, 1500); got != 0 {
+		t.Fatalf("effort %d, want 0 (on trial)", got)
+	}
+	if got := step(2, 26, 800); got != 1 {
+		t.Fatalf("less got through without: effort %d, want 1 again", got)
+	}
+	s.tuneHold = 0
+	if got := step(6, 22, 1500); got != 6 {
+		t.Fatalf("after none was taken back: effort %d, want 6 (on trial)", got)
+	}
+	if got := step(20, 8, 1500); got != 1 {
+		t.Fatalf("effort %d, want 1 again", got)
+	}
+	s.tuneHold = 0
+	if got := step(6, 22, 1500); got != 0 {
+		t.Fatalf("after 6 was taken back: effort %d, want 0 (on trial)", got)
+	}
+	// A little more is not enough: it costs twice the network.
+	if got := step(3, 25, 1700); got != 1 {
+		t.Fatalf("13%% more without compression: effort %d, want 1 again", got)
+	}
+
+	// This machine's processor is the slow part at the light effort.
+	_, step = start()
+	if got := step(20, 8, 1000); got != 0 {
+		t.Fatalf("processor slow at 1: effort %d, want 0 (on trial)", got)
+	}
+}
+
+func TestPackerOfEachEffort(t *testing.T) {
+	block := bytes.Repeat([]byte("hcimig block "), 5000)
+	on, off := &sender{o: SendOptions{Compress: true}}, &sender{}
+	for _, l := range compressLevels {
+		var b bytes.Buffer
+		if off.packer(&b, l) != nil {
+			t.Errorf("effort %d: compressed although the copy must not", l)
+		}
+		zw := on.packer(&b, l)
+		if l == 0 {
+			if zw != nil {
+				t.Error("no compression, and yet a compressor")
+			}
+			continue
+		}
+		zw.Write(block)
+		zw.Close()
+		if got, err := io.ReadAll(flate.NewReader(&b)); err != nil || !bytes.Equal(got, block) || b.Len() >= len(block)/4 {
+			t.Errorf("effort %d: %d bytes back, %v", l, len(got), err)
+		}
 	}
 }

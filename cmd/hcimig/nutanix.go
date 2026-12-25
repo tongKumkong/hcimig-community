@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/manager"
 	"hcimig/internal/nutanix"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
@@ -74,27 +75,9 @@ func nutanixListVMs(a *agentFlags) {
 // (source.snapshot, source.image, source.snapshot-remove).
 func nutanixSource(a *agentFlags) *passSource {
 	c := nutanixClient(a)
-	vms, err := c.ListVMs()
+	vm, err := c.FindVM(context.Background(), a.vm)
 	if err != nil {
 		fatal("%v", err)
-	}
-	var vm *nutanix.VMSummary
-	n := 0
-	for i := range vms {
-		if strings.EqualFold(vms[i].UUID, a.vm) {
-			vm, n = &vms[i], 1
-			break
-		}
-		if vms[i].Name == a.vm {
-			vm = &vms[i]
-			n++
-		}
-	}
-	switch {
-	case n == 0:
-		fatal("Nutanix: no VM named %q (use its UUID or exact name; --list-vms shows them)", a.vm)
-	case n > 1:
-		fatal("Nutanix: %d VMs are named %q; use the UUID", n, a.vm)
 	}
 	logf("Nutanix: VM %q (%s) is %s", vm.Name, vm.UUID, vm.PowerState)
 	var ps *passSource
@@ -102,11 +85,18 @@ func nutanixSource(a *agentFlags) *passSource {
 		checkFirst: true,
 		name:       vm.Name,
 		platform:   "nutanix",
+		spaceCfg:   a.spaceDefault(),
 		inventory:  func() (*inventory.Machine, error) { return c.Inventory(vm.UUID) },
+		lightLook:  func() (*inventory.Machine, error) { return c.Look(context.Background(), vm.UUID) },
+		tidy: func(sp *trace.Span, left []inventory.Left) ([]inventory.Left, error) {
+			return c.RemoveLeft(left, sp.Logf)
+		},
+		spaceCheck: func() error { return c.CheckSpace(context.Background(), vm.UUID, ps.spaceCfg, true) },
 		open: func(lt *trace.Logger, quiesce bool, disks []string) (*inventory.Machine, []transfer.SourceDisk, func() error, error) {
 			supportEvent(lt, "nutanix")
+			ps.space, ps.spaceBefore, ps.spaceWord = nil, nil, "snapshot"
 			if quiesce {
-				lt.Infof("Nutanix snapshots through this API are crash-consistent: the guest is not quiesced. For an application-consistent final copy, shut the VM down before cutover.")
+				lt.Infof("Nutanix snapshots through this API are crash-consistent: the guest is not quiesced. For an application-consistent final copy choose that the source is shut down at the cutover: that is done before the final copy.")
 			}
 			owner, _, adopt := getReaderOwner()
 			// Prism Element answers changed regions only between
@@ -122,11 +112,18 @@ func nutanixSource(a *agentFlags) *passSource {
 			if mode == "" {
 				mode = a.nxPD
 			}
+			cfg := ps.spaceCfg
 			s, err := c.Open(vm.UUID, nutanix.Options{Trace: lt, Logf: logf, Owner: owner, Adopt: adopt,
-				LastPass: ps.final, ProtectionDomain: nutanix.PDMode(mode),
+				LastPass: ps.final, ProtectionDomain: nutanix.PDMode(mode), Space: &cfg,
 				IgnoreAllocated: atomic.LoadInt32(&allocDistrust) == 1})
+			if low := asSpaceLow(err); low != nil {
+				return nil, nil, nil, lt.Step("source.space", spaceFields(low)).End(err)
+			}
 			if err != nil {
 				return nil, nil, nil, err
+			}
+			if before := s.SpaceBefore(); len(before) > 0 {
+				ps.space, ps.spaceBefore = s.Space, before
 			}
 			m, sd, perr := pickForJob(s.Machine, s.Disks, disks, s.Close)
 			if perr != nil {
@@ -142,6 +139,77 @@ func nutanixSource(a *agentFlags) *passSource {
 			defer cancel()
 			return c.Shutdown(ctx, vm.UUID, 10*time.Minute)
 		},
+		isOff: func() (bool, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			return c.IsOff(ctx, vm.UUID)
+		},
+		// Prism gives no start time: the power state and the connected cards.
+		look: func() (*manager.SourceLook, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			st, on, err := c.PowerLook(ctx, vm.UUID)
+			if err != nil {
+				return nil, err
+			}
+			l := &manager.SourceLook{On: st != "off", State: st, Cards: true}
+			for _, k := range on {
+				if l.On {
+					l.CardsOn = append(l.CardsOn, k.String())
+				}
+			}
+			return l, nil
+		},
+		start: func() error {
+			logf("starting source VM %q again through Prism", vm.Name)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer cancel()
+			return c.PowerOn(ctx, vm.UUID)
+		},
+		// "Connected" is switched off on every card that has it; each card
+		// stays on its network.
+		disconnect: func() (string, []manager.NetCard, error) {
+			logf("disconnecting the network cards of source VM %q through Prism (each stays on its network)", vm.Name)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer cancel()
+			was, err := c.Disconnect(ctx, vm.UUID)
+			var cards []manager.NetCard
+			for _, k := range was {
+				cards = append(cards, manager.NetCard{ID: k.MAC, Name: k.MAC, Net: k.Network})
+			}
+			if err != nil {
+				return "", cards, err
+			}
+			if len(was) == 0 {
+				return "no network card was connected", nil, nil
+			}
+			return "disconnected, each still on its network: " + cardsText(was) + ". To go back: edit the VM in Prism and connect each card again", cards, nil
+		},
+		reconnect: func(cards []manager.NetCard) (string, error) {
+			logf("connecting the network cards of source VM %q again through Prism", vm.Name)
+			var macs []string
+			for _, k := range cards {
+				macs = append(macs, k.ID)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer cancel()
+			done, err := c.Reconnect(ctx, vm.UUID, macs)
+			switch {
+			case len(done) > 0:
+				return "connected again: " + cardsText(done), err
+			case err != nil:
+				return "", err
+			}
+			return "every card hcimig had disconnected is connected already", nil
+		},
 	}
 	return ps
+}
+
+func cardsText(l []nutanix.Card) string {
+	var s []string
+	for _, k := range l {
+		s = append(s, k.String())
+	}
+	return strings.Join(s, "; ")
 }

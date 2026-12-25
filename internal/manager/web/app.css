@@ -160,6 +160,14 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .topbar-tools { display: flex; align-items: center; gap: var(--sp-2); }
 /* A laptop width: the build number (it is in Settings and in every report) gives way so the bar never scrolls sideways. */
 @media (max-width: 1400px) { .topbar-inner { gap: var(--sp-2) var(--sp-3); } .brand-build { display: none; } }
+/* The demo has a mark of its own beside the name. */
+@media (max-width: 1500px) { .demo-badge ~ .topbar-tools .status-pill { display: none; } }
+/* Half a screen, a tablet: every piece of the bar stays, some without their words (they are their titles). */
+@media (max-width: 1120px) {
+  .brand-name, .seg-lang .seg-btn[aria-pressed="true"], .acct-chip-role { display: none; }
+  .hdr-add { padding: 0 11px; }
+  .hdr-add .btn-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+}
 .status-pill { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-xs); font-weight: var(--fw-medium); color: var(--muted); padding: 4px 10px; border-radius: var(--r-pill); background: var(--surface-2); white-space: nowrap; }
 .status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .status-pill.tone-ok .status-dot { background: var(--ok-solid); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok-solid) 25%, transparent); animation: pulse 2.4s ease-in-out infinite; }
@@ -347,7 +355,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 /* ---------------------------------------------------------- code, lists */
 .codebox { position: relative; display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
 .codebox-label { font-size: var(--fs-xs); color: var(--muted); font-weight: var(--fw-semibold); }
-.code { background: var(--code-bg); color: var(--code-ink); border: 1px solid var(--line); border-radius: var(--r-md); padding: var(--sp-3) var(--sp-4); padding-right: 96px; font: 13px/1.6 var(--font-mono); white-space: pre-wrap; word-break: break-all; overflow-wrap: anywhere; max-height: 360px; overflow: auto; }
+.code { background: var(--code-bg); color: var(--code-ink); border: 1px solid var(--line); border-radius: var(--r-md); padding: var(--sp-3) var(--sp-4); padding-right: 148px; font: 13px/1.6 var(--font-mono); white-space: pre-wrap; word-break: break-all; overflow-wrap: anywhere; max-height: 360px; overflow: auto; }
 .code.log { padding-right: var(--sp-4); padding-top: 52px; white-space: pre-wrap; word-break: normal; overflow-wrap: anywhere; max-height: 420px; }
 .code-inline { padding-right: var(--sp-4); }
 .copy-btn { position: absolute; top: 6px; right: 6px; background: var(--surface); border: 1px solid var(--line); }
@@ -612,6 +620,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .way-pick { display: flex; flex-direction: column; gap: var(--sp-3); margin-top: var(--sp-4); }
 .way-ask { margin: 0; font-weight: 600; }
 .way-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: var(--sp-3); }
+.way-card { position: relative; }
 .way-switch { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 4px; margin: var(--sp-3) 0; border-radius: var(--r-md); background: var(--surface-2); border: 1px solid var(--line); }
 .way-tab { display: inline-flex; align-items: center; gap: var(--sp-2); min-height: var(--hit); padding: 0 var(--sp-3); border-radius: var(--r-sm); color: var(--ink); text-decoration: none; }
 .way-tab .icon { width: 16px; height: 16px; }
@@ -662,6 +671,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .dialog-intro, .dialog-sub { color: var(--ink-2); }
 .dialog-list { padding-left: 20px; display: flex; flex-direction: column; gap: var(--sp-2); }
 .dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--sp-2); padding-top: var(--sp-2); }
+/* What is missing, above the buttons; empty it takes no room (the gap of .dialog-inner). */
+.dialog-err:empty { margin-top: calc(-1 * var(--sp-4)); }
 .dialog[open] { animation: rise var(--t-med) var(--ease); }
 @keyframes rise { from { opacity: 0; transform: translateY(8px) scale(.98); } }
 .toasts { position: fixed; z-index: 40; right: var(--sp-4); bottom: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-2); width: min(420px, calc(100vw - 32px)); pointer-events: none; }
@@ -689,8 +700,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .lane:last-child { border-bottom: 0; border-radius: 0 0 var(--r-xl) var(--r-xl); }
   .lane-tokens { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); }
   .lanes-foot { grid-template-columns: minmax(0, 1fr); }
-}
-@media (max-width: 760px) {
+  /* The pages of the bar at the top move to one at the bottom. */
   .mainnav, .hide-sm { display: none; }
   .spacer-sm { flex: 1 1 auto; }
   .topbar-tools { margin-left: auto; }
@@ -702,7 +712,11 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .main { padding-bottom: calc(var(--sp-8) + 58px); }
   .site-foot:not([hidden]) { padding-bottom: calc(58px + env(safe-area-inset-bottom)); }
   .main:has(+ .site-foot:not([hidden])) { padding-bottom: var(--sp-6); }
-  .toasts { bottom: calc(70px + env(safe-area-inset-bottom)); right: var(--sp-4); left: var(--sp-4); width: auto; }
+  .toasts { bottom: calc(70px + env(safe-area-inset-bottom)); }
+}
+@media (min-width: 600px) and (max-width: 900px) { .tabbar-inner { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 1fr; } }
+@media (max-width: 760px) {
+  .toasts { right: var(--sp-4); left: var(--sp-4); width: auto; }
   .page-title { font-size: var(--fs-2xl); }
   .path { grid-template-columns: repeat(6, minmax(0, 1fr)); }
   .path-step .path-label { display: none; }
@@ -720,16 +734,17 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .toolbar .select { min-width: 0; width: 100%; }
   .status-text { max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
   .card-link { margin-left: 0; }
+  .codebox .code { padding-right: var(--sp-4); padding-top: 52px; }
   .dialog-inner { padding: var(--sp-5); }
   .dialog-actions .btn { flex: 1 1 auto; }
 }
+@media (max-width: 480px) { .status-pill .status-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); } }
 @media (max-width: 420px) {
   .route-grid { grid-template-columns: minmax(0, 1fr); }
-  .status-pill.tone-info .status-text { display: none; }
   .topbar-inner { gap: var(--sp-2); }
-  .brand-name { display: none; }
   .seg-lang .seg-btn { padding: 0 var(--sp-2); }
 }
+@media (max-width: 360px) { .topbar-tools { gap: 4px; } }
 
 /* -------------------------------------------------------- motion, print */
 @media (prefers-reduced-motion: reduce) {
@@ -741,7 +756,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .progress-fill, .path-dot { forced-color-adjust: none; }
 }
 @media print {
-  .topbar, .tabbar, .toasts, .card-actions, .detail-aside, .btn { display: none !important; }
+  .topbar, .tabbar, .toasts, .card-actions, .card-actions-panel, .detail-aside, .btn { display: none !important; }
   .main { padding: 0; }
   body { background: #FFFFFF; color: #000000; }
 }
@@ -913,11 +928,12 @@ body {
 .choice-input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
 .choice:focus-within { outline: 3px solid var(--focus); outline-offset: 2px; }
 .choice:has(.choice-input:focus:not(:focus-visible)) { outline: none; }
-.choice-icon { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 10px; background: var(--surface-2); color: var(--muted); transition: background var(--t-fast), color var(--t-fast); }
+.choice-icon { display: grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 10px; background: var(--surface-2); color: var(--muted); transition: background var(--t-fast), color var(--t-fast); }
 .choice-icon .icon { width: 19px; height: 19px; }
 .choice-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .choice-title { font-weight: var(--fw-semibold); line-height: 1.3; }
 .choice-line { font-size: var(--fs-sm); color: var(--muted); line-height: 1.35; }
+.choice-row { display: block; }
 .choice-tick { position: absolute; top: 10px; right: 10px; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid var(--line-strong); background: var(--surface); color: transparent; transition: all var(--t-fast) var(--ease); }
 .choice-tick .icon { width: 13px; height: 13px; stroke-width: 3; }
 .choice.is-on { border-color: var(--accent-solid); background: linear-gradient(180deg, color-mix(in srgb, var(--accent-soft) 70%, var(--surface)), var(--surface)); box-shadow: 0 0 0 3px var(--focus-halo), var(--shadow-1); }
@@ -974,6 +990,7 @@ body {
 .dialog-cut .dialog-inner { gap: var(--sp-3); padding: var(--sp-5) var(--sp-5) var(--sp-4); }
 .dialog-cut .dialog-title { font-size: var(--fs-xl); }
 .dialog-cut .dialog-actions { padding-top: var(--sp-1); }
+.dialog-cut .dialog-err:empty { margin-top: calc(-1 * var(--sp-3)); }
 .dialog-cut .field { gap: 4px; }
 .cut-body { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
 .cut-source { margin-top: 0; padding-top: 0 !important; border-top: 0 !important; gap: var(--sp-2); }
@@ -1243,6 +1260,7 @@ a.q-act { min-height: 36px; padding: 0 var(--sp-2); font-weight: var(--fw-semibo
   .q-head { padding-right: var(--sp-4); }
   .q-act { position: static; padding: 0 var(--sp-4) var(--sp-3); }
   .page-today .finished { grid-template-columns: auto minmax(0, 1fr); }
+  .page-today .finished-text, .page-today .finished-link { grid-column: 1 / -1; }
 }
 @media (prefers-reduced-motion: reduce) { .fleet-seg { animation: none; } .tile:hover, .page-today .moving-item:hover { transform: none; } }
 
@@ -1599,12 +1617,12 @@ a.q-act { min-height: 36px; padding: 0 var(--sp-2); font-weight: var(--fw-semibo
 .add-cmd { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; }
 .add-cmd .codebox-label { font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .06em; }
 :lang(th) .add-cmd .codebox-label { text-transform: none; letter-spacing: 0; font-size: var(--fs-sm); }
-.add-cmd .code { font-size: 13.5px; padding: var(--sp-4); padding-right: 116px; border-radius: var(--r-lg); border-color: color-mix(in srgb, var(--accent-solid) 30%, var(--line)); box-shadow: inset 0 1px 3px rgba(0, 0, 0, .12); }
+.add-cmd .code { font-size: 13.5px; padding: var(--sp-4); padding-right: 168px; border-radius: var(--r-lg); border-color: color-mix(in srgb, var(--accent-solid) 30%, var(--line)); box-shadow: inset 0 1px 3px rgba(0, 0, 0, .12); }
 .add-cmd .codebox .copy-btn { top: 32px; right: 10px; background: var(--grad-accent); color: #FFFFFF; border-color: transparent; box-shadow: var(--hi-solid), 0 6px 14px -8px var(--accent-solid); min-height: 38px; padding: 0 14px; }
 .add-cmd .codebox .copy-btn:hover { background: var(--grad-accent-hover); color: #FFFFFF; }
-.add-cmd .old-system .copy-btn { background: var(--surface); color: var(--ink); border-color: var(--line); box-shadow: none; }
+.add-cmd .by-hand .copy-btn { background: var(--surface); color: var(--ink); border-color: var(--line); box-shadow: none; }
 .add-cmd .remote-choice { padding: var(--sp-2) var(--sp-3); border-radius: var(--r-md); border: 1px dashed var(--line-strong); }
-.add-cmd .old-system .disclosure { min-height: 32px; font-size: var(--fs-sm); }
+.add-cmd .by-hand .disclosure { min-height: 32px; font-size: var(--fs-sm); }
 
 /* a new machine is watched for; a host is listened for */
 .add-watch { display: inline-flex; align-items: center; gap: 10px; align-self: flex-start; padding: 4px 12px 4px 10px; border-radius: var(--r-pill); background: var(--surface-2); border: 1px solid var(--line); font-size: var(--fs-sm); color: var(--ink-2); }
@@ -2096,6 +2114,8 @@ a.q-act { min-height: 36px; padding: 0 var(--sp-2); font-weight: var(--fw-semibo
    (a long name or a long "last copy" text scrolled in, and every column
    moved). The machine column takes what is left; long text ends in "…". */
 .table-wrap.is-windowed .table { table-layout: fixed; min-width: 720px; }
+/* Another query is asked: the rows and counts are still those of the one before. */
+.fl-view.is-asking .table-wrap, .fl-view.is-asking .table-count-row, .fl-view.is-asking .chip-n { opacity: .55; }
 .table-wrap.is-windowed th, .table-wrap.is-windowed td { overflow: hidden; text-overflow: ellipsis; }
 .table-wrap.is-windowed .cell-name .row-link, .table-wrap.is-windowed .cell-name .row-name { display: block; line-height: 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; overflow-wrap: normal; }
 .table-wrap.is-windowed .cell-name .muted, .table-wrap.is-windowed .cell-sub { max-width: 100%; }
@@ -2407,6 +2427,8 @@ a.q-act { min-height: 36px; padding: 0 var(--sp-2); font-weight: var(--fw-semibo
 .wv-next li:last-child a { border-bottom: 0; }
 .wv-next li a:hover .wv-name { text-decoration: underline; }
 .wv-next li.is-open .wv-name { color: var(--accent); }
+.wv-next .wv-bar { flex: 0 0 120px; }
+.card.wv-next { margin: 0; padding: var(--sp-2) var(--sp-4); }
 
 .where-chosen { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-2); min-height: var(--hit); }
 .where-icon { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; background: var(--accent-soft); color: var(--accent); flex: none; }
@@ -2480,12 +2502,14 @@ a.q-act { min-height: 36px; padding: 0 var(--sp-2); font-weight: var(--fw-semibo
 .cc-steps { margin: 0; padding-left: 22px; display: grid; gap: 2px; }
 .rec-modes { margin-top: 18px; display: grid; gap: 6px; }
 .rec-list, .rec-mechs { list-style: none; margin: 0; padding: 0; }
+.rec-modes > .field-label, .rec-modes > p { margin: 0; }
 .rec-list { display: grid; gap: 14px; }
 .rec-levels { margin: 0 0 var(--sp-2); padding-left: var(--sp-5); display: grid; gap: 2px; }
 .rec-row { display: grid; gap: 4px; padding-top: 10px; border-top: 1px solid var(--line); }
 .rec-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .rec-head select { max-width: 220px; }
-.rec-mechs { display: grid; gap: 2px; }
+.rec-mechs { display: grid; gap: 6px; }
+.rec-tested { display: block; color: var(--muted); }
 
 /* Planning from a list (plan.js): one panel of the Add page. Layout only;
    every colour and size is the console's own. */

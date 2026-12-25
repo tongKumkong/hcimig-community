@@ -197,7 +197,7 @@ func (r *Report) Sentence(c *Check) string {
 	if c.Fix != "" {
 		s += ". " + strings.TrimSuffix(c.Fix, ".")
 	}
-	return s + fmt.Sprintf(". Checked %s; run the check again after fixing it (Check again, or hcimig ctl check %s).", r.When.Local().Format("2006-01-02 15:04"), r.Target)
+	return s + fmt.Sprintf(". Checked %s; run the check again after fixing it (Check again, or hcimig ctl check %s).", r.When.UTC().Format("2006-01-02 15:04 UTC"), r.Target)
 }
 
 // VersionCheck tells whether the report's product version was really run

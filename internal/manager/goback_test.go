@@ -4,6 +4,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
+
+	"hcimig/internal/inventory"
 )
 
 // Going back after a cutover is a person's action: refused where there is
@@ -27,14 +30,14 @@ func TestGoBackRefusalsAndOrder(t *testing.T) {
 	if err := m.Action("nd", "go-back", "nd"); err == nil || !strings.Contains(err.Error(), "no finished cutover") {
 		t.Fatalf("a machine that is not cut over: %v", err)
 	}
-	if err := m.Action(gone.ID, "go-back", "gone"); err == nil || !strings.Contains(err.Error(), "no longer knows this machine's source") {
+	if err := m.Action(gone.ID, "go-back", "gone"); err == nil || !strings.Contains(err.Error(), "source was removed from hcimig") {
 		t.Fatalf("a source hcimig no longer knows: %v", err)
 	}
 	if err := m.Action(og.ID, "go-back", "og"); err == nil || !strings.Contains(err.Error(), "no longer on its platform") {
 		t.Fatalf("a source that is gone from its platform: %v", err)
 	}
 	for _, typed := range []string{"", "A", "b"} {
-		if err := m.Action("a", "go-back", typed); err == nil || !strings.Contains(err.Error(), "give the machine's name (a)") {
+		if err := m.Action("a", "go-back", typed); err == nil || !strings.Contains(err.Error(), "type the machine's name (a) to confirm") {
 			t.Fatalf("typed %q: %v", typed, err)
 		}
 	}
@@ -65,14 +68,14 @@ func TestGoBackRefusalsAndOrder(t *testing.T) {
 	defer m.mu.Unlock()
 	b := j.Back
 	if r.stopped != 1 || b == nil || b.ByHand || b.By != "ann" || !strings.Contains(b.VM, "powered off through its platform (not deleted") ||
-		!strings.Contains(b.Source, "told to start the source VM again") || b.Check != checkPending {
+		!strings.Contains(b.Source, "The source VM is started again through its platform") || b.Check != checkPending {
 		t.Fatalf("the record of the going back: %+v (stopped %d)", b, r.stopped)
 	}
 	if c := lastCmdLocked(src); c.Cmd != "start-source" || c.Job != "a" {
 		t.Fatalf("the reader's order: %+v", c)
 	}
 	if j.State != "failed" || j.FailedStep != stepGoBack || !j.Passes[len(j.Passes)-1].GivenUp || j.Check != nil || j.Tools != "" || m.checkOpen["a"] ||
-		!strings.Contains(j.Detail, "restart the new VM from the hcimig image") || !strings.Contains(j.Detail, "on its disks only") {
+		!strings.Contains(j.Detail, "start the new VM from the boot image again") || !strings.Contains(j.Detail, "on its disks only") {
 		t.Fatalf("the machine after going back: state %s step %s detail %q", j.State, j.FailedStep, j.Detail)
 	}
 	if j.VM == nil {
@@ -90,7 +93,7 @@ func TestGoBackRefusalsAndOrder(t *testing.T) {
 	m.mu.Unlock()
 	// The old copy is not started again; a second going back has nothing to undo.
 	err = m.Action("a", "boot", "")
-	if err == nil || !strings.Contains(err.Error(), "a person went back after this machine's cutover") {
+	if err == nil || !strings.Contains(err.Error(), "somebody went back to the source, and it has worked on since") {
 		t.Fatalf("starting the new VM from the old copy: %v", err)
 	}
 	if err := m.Action("a", "go-back", "a"); err == nil {
@@ -117,16 +120,16 @@ func TestGoBackSourceByHowItWasTakenOff(t *testing.T) {
 	}
 	cases := []tc{
 		{id: "keep", reader: true, after: "keep", says: "Nothing was done to the source at the cutover", stopped: 1},
-		{id: "shut-agent", after: "shutdown", byHand: true, says: "hcimig cannot start a machine that is off. Power it on by hand", stopped: 1},
-		{id: "shut-silent", reader: true, after: "shutdown", mod: func(_ *Job, src *Node) { src.LastSeen = src.LastSeen.Add(-1e12) }, byHand: true, says: "its reader is not reporting", stopped: 1},
+		{id: "shut-agent", after: "shutdown", byHand: true, says: "hcimig cannot start a machine that is off. Start it yourself", stopped: 1},
+		{id: "shut-silent", reader: true, after: "shutdown", mod: func(_ *Job, src *Node) { src.LastSeen = src.LastSeen.Add(-1e12) }, byHand: true, says: "its reader is not reporting in", stopped: 1},
 		{id: "disc", reader: true, after: "disconnect", mod: func(j *Job, _ *Node) { j.SrcNetCards = []NetCard{{ID: "4000"}, {ID: "4001"}} }, cmd: "reconnect-source",
-			says: "connect again the 2 network card(s)", stopped: 1},
+			says: "network cards that were disconnected (2) are connected again", stopped: 1},
 		{id: "disc-nocards", reader: true, after: "disconnect", byHand: true, says: "no record of which of its network cards", stopped: 1},
-		{id: "disc-agent", after: "disconnect", byHand: true, says: "Enable them on its own console by hand", stopped: 1},
-		{id: "image", after: "shutdown", mod: func(_ *Job, src *Node) { src.Machine.BootImage = true }, byHand: true, says: "Start it from its own disk by hand", stopped: 1},
-		{id: "svc", reader: true, after: "keep", mod: func(j *Job, _ *Node) { j.SvcLeftStopped = []string{"MSSQLSERVER"} }, byHand: true, says: "start them by hand (MSSQLSERVER)", stopped: 1},
+		{id: "disc-agent", after: "disconnect", byHand: true, says: "Enable them on its console", stopped: 1},
+		{id: "image", after: "shutdown", mod: func(_ *Job, src *Node) { src.Machine.BootImage = true }, byHand: true, says: "Start it from its own disk", stopped: 1},
+		{id: "svc", reader: true, after: "keep", mod: func(j *Job, _ *Node) { j.SvcLeftStopped = []string{"MSSQLSERVER"} }, byHand: true, says: "start them yourself (MSSQLSERVER)", stopped: 1},
 		{id: "hand", reader: true, after: "shutdown", mod: func(j *Job, _ *Node) { j.Destination = "hand" }, cmd: "start-source",
-			vmSays: "the new VM was NOT powered off by hcimig", stopped: 0},
+			vmSays: "did not power the new VM off", stopped: 0},
 	}
 	for _, c := range cases {
 		m.mu.Lock()
@@ -160,7 +163,7 @@ func TestGoBackSourceByHowItWasTakenOff(t *testing.T) {
 		if r.stopped-was != c.stopped || c.vmSays != "" && !strings.Contains(b.VM, c.vmSays) {
 			t.Fatalf("%s: the new VM: %q (powered off %d times)", c.id, b.VM, r.stopped-was)
 		}
-		if c.byHand != (logCount(j, "by hand") > 0) && c.id != "hand" {
+		if logCount(j, c.says) == 0 {
 			t.Fatalf("%s: the record: %v", c.id, j.Log)
 		}
 		if j.State != "failed" || j.FailedStep != stepGoBack {
@@ -188,7 +191,70 @@ func TestGoBackEndsTheWaveHold(t *testing.T) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.Waves["w"].Hold != nil || logCount(j, "wave w is no longer held: a person went back") != 1 || j.Back.Check != checkLook || !strings.Contains(j.Back.Why, "NOT given back") {
+	if m.Waves["w"].Hold != nil || logCount(j, "wave w is no longer held: a person went back") != 1 || j.Back.Check != checkLook || !strings.Contains(j.Back.Why, "were not given back") {
 		t.Fatalf("after going back: %+v %+v", m.Waves["w"].Hold, j.Back)
+	}
+}
+
+// A Windows that was away from its domain for more than a day may have lost
+// it: its new VM is the same computer there and may have changed the
+// password of the account.
+func TestGoBackSaysTheDomainAccount(t *testing.T) {
+	now := time.Now()
+	ago := func(d time.Duration) *Job {
+		return &Job{Name: "pc01", Passes: []Pass{{Final: true, OK: true, Start: now.Add(-d), Seconds: 60}}}
+	}
+	src := func(os, domain string) *Node { return &Node{Machine: &inventory.Machine{OS: os, Domain: domain}} }
+	const win, week = "Windows Server 2019 Standard", 7 * 24 * time.Hour
+	if s := domainTrust(ago(3*week), src(win, "CORP"), now); !strings.Contains(s, "in the domain CORP") || !strings.Contains(s, `-Repair -Credential CORP\administrator`) {
+		t.Errorf("a member of CORP, after three weeks: %q", s)
+	}
+	// A VM read through its platform: nobody could say whether it is in one.
+	if s := domainTrust(ago(week), src("Microsoft Windows 10 (64-bit)", ""), now); !strings.HasPrefix(s, "If the source is a member of a domain") {
+		t.Errorf("not known: %q", s)
+	}
+	dc := ago(week)
+	dc.GuestRoles = &GuestRoles{Roles: []inventory.Role{{Kind: inventory.RoleDC}}}
+	for what, s := range map[string]string{
+		"back within the day": domainTrust(ago(2*time.Hour), src(win, "CORP"), now),
+		"in no domain":        domainTrust(ago(week), src(win, inventory.NoDomain), now),
+		"a Linux":             domainTrust(ago(week), src("Ubuntu 22.04", ""), now),
+		"a domain controller": domainTrust(dc, src(win, "CORP"), now),
+		"no source any more":  domainTrust(ago(week), nil, now),
+		"nothing known of it": domainTrust(ago(week), &Node{}, now),
+	} {
+		if s != "" {
+			t.Errorf("%s: %q", what, s)
+		}
+	}
+}
+
+// Going back while the source's own agent reports: it is not said to be off.
+func TestGoingBackToASourceThatReports(t *testing.T) {
+	r := newCheckRig(t)
+	m := r.m
+	for _, c := range []struct {
+		id, after string
+		since     time.Duration // the new VM's start
+		says      string
+		byHand    bool
+	}{
+		{"net-on", "disconnect", 20 * time.Minute, "The source is on again: hcimig's agent on it reports.", false},
+		{"power-on", "shutdown", 20 * time.Minute, "The source is on again: hcimig's agent on it reports.", false},
+		{"just-off", "disconnect", 20 * time.Second, "The source is still off the network", true},
+	} {
+		m.mu.Lock()
+		src := r.source("src-"+c.id, "192.0.2.90", false, "Oracle Linux 9")
+		j := r.cut(t, c.id, "", func(j *Job) { j.SourceAfter = c.after })
+		j.Check.Since, src.LastSeen = time.Now().Add(-c.since), time.Now()
+		m.mu.Unlock()
+		if err := m.Action(c.id, "go-back", c.id); err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		if b := j.Back; !strings.HasPrefix(b.Source, c.says) || b.ByHand != c.byHand {
+			t.Errorf("%s: by hand %v, %q", c.id, b.ByHand, b.Source)
+		}
+		m.mu.Unlock()
 	}
 }

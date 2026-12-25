@@ -171,8 +171,9 @@ func (c *Client) CreateImage(ctx context.Context, spec ImageSpec) (id, taskID st
 // The signature covers the body's SHA-256, so the file is read twice: once
 // to hash it, then from the start again to send it; it is never held in
 // memory. size must be the file's length. An upload that breaks off is not
-// repeated: SCP fails an interrupted upload, so delete the image and make it
-// again. Returns the distribution task id if SCP gives one.
+// repeated here (a NoAnswerError): SCP fails an interrupted upload, so the
+// image is deleted and made again (EnsureImage does). Returns the
+// distribution task id if SCP gives one.
 func (c *Client) UploadImage(ctx context.Context, id string, file io.ReadSeeker, size int64) (string, error) {
 	if id == "" || file == nil {
 		return "", errors.New("scp: UploadImage needs the image id and the file")
@@ -241,8 +242,11 @@ func (c *Client) UploadImage(ctx context.Context, id string, file io.ReadSeeker,
 	}
 	c.traceCall(http.MethodPut, path, status, env, err, time.Since(start), false)
 	if err != nil {
-		return "", fmt.Errorf("the upload of image %s broke off after %s: %v (SCP fails an interrupted upload: delete the image and make it again)",
-			id, time.Since(start).Round(time.Second), trace.Redact(err.Error()))
+		return "", &NoAnswerError{Msg: fmt.Sprintf("the upload of image %s broke off after %s: %v (SCP fails an interrupted upload: delete the image and make it again)",
+			id, time.Since(start).Round(time.Second), trace.Redact(err.Error()))}
+	}
+	if silence(status, env) {
+		return "", &NoAnswerError{Msg: c.refusal(http.MethodPut, path, status, env).Error()}
 	}
 	if status >= 300 || env.Code.Int() != 0 {
 		return "", c.refusal(http.MethodPut, path, status, env)
@@ -263,6 +267,10 @@ func (c *Client) UploadImage(ctx context.Context, id string, file io.ReadSeeker,
 // until SCP has distributed it. Calling it again finds the same image. An
 // image of that name that another project or person made is never
 // returned: SCP keeps both, and each is told apart by its id.
+//
+// When SCP does not answer the creation or the upload breaks off, what it
+// left is deleted and the image made again, imageTries times in all: left
+// where it is, it would stand in the way of every later call.
 func (c *Client) EnsureImage(ctx context.Context, spec ImageSpec, file io.ReadSeeker, size int64) (Image, error) {
 	if err := spec.check(); err != nil {
 		return Image{}, err
@@ -300,6 +308,15 @@ func (c *Client) EnsureImage(ctx context.Context, spec ImageSpec, file io.ReadSe
 	if err != nil {
 		return Image{}, err
 	}
+	if im != nil && im.Status == "error" {
+		// An upload that broke off with the program that made it.
+		if err := c.DeleteImage(ctx, im.ID); err != nil {
+			return Image{}, fmt.Errorf("deleting image %q (id %s), whose upload had failed: %w", spec.Name, im.ID, err)
+		}
+		if im, err = find(); err != nil {
+			return Image{}, err
+		}
+	}
 	if im != nil {
 		if im.Status == "active" {
 			return *im, nil
@@ -313,21 +330,60 @@ func (c *Client) EnsureImage(ctx context.Context, spec ImageSpec, file io.ReadSe
 	if !mk.Public {
 		mk.TenantID = owner
 	}
-	id, task, err := c.CreateImage(ctx, mk)
-	if err != nil {
-		return Image{}, err
-	}
-	upTask, err := c.UploadImage(ctx, id, file, size)
-	if err != nil {
-		return Image{}, err
-	}
-	if upTask != "" && upTask != task {
-		if _, err := c.Wait(ctx, upTask); err != nil {
-			return Image{}, fmt.Errorf("distributing image %q: %w", spec.Name, err)
+	var id, task, upTask string
+	for try := 1; ; try++ {
+		if id, task, err = c.CreateImage(ctx, mk); err == nil {
+			upTask, err = c.UploadImage(ctx, id, file, size)
+		}
+		if err == nil {
+			break
+		}
+		if !Unanswered(err) || try == imageTries || ctx.Err() != nil {
+			return Image{}, err
+		}
+		c.tr.Event(trace.Info, "api.scp", fmt.Sprintf("making image %q in SCP again: %v", spec.Name, err), trace.F{"image": id, "try": try})
+		// SCP may be at work on it: only the answer was lost then.
+		var im *Image
+		for end := time.Now().Add(c.settled()); ; {
+			var lerr error
+			if im, lerr = find(); lerr != nil {
+				return Image{}, fmt.Errorf("%w; what it left in SCP is not known: %v", err, lerr)
+			}
+			if im != nil && im.Status == "active" {
+				return *im, nil
+			}
+			if im != nil && im.Status == "error" || !time.Now().Before(end) || sleep(ctx, 2*c.pollEvery) != nil {
+				break
+			}
+		}
+		if im != nil {
+			id = im.ID
+		}
+		if id != "" {
+			if derr := c.DeleteImage(ctx, id); derr != nil {
+				return Image{}, fmt.Errorf("%w; the image it left in SCP (id %s) could not be deleted: %v", err, id, derr)
+			}
 		}
 	}
-	if task != "" {
-		if _, err := c.Wait(ctx, task); err != nil {
+	if upTask == task {
+		upTask = ""
+	}
+	there := &proof{still: c.settled(), look: func(context.Context) (bool, string, error) {
+		im, err := find()
+		if err != nil || im == nil || im.ID != id {
+			return false, "SCP does not list the image yet", err
+		}
+		ready := im.Status == "active"
+		for _, p := range im.Pools {
+			ready = ready && p.Available
+		}
+		return ready, fmt.Sprintf("SCP lists the image as %q", im.Status), nil
+	}}
+	for _, t := range []string{upTask, task} {
+		if t == "" || there.held {
+			continue
+		}
+		if _, err := c.follow(ctx, t, there); err != nil {
 			return Image{}, fmt.Errorf("distributing image %q: %w", spec.Name, err)
 		}
 	}
@@ -359,6 +415,9 @@ func (c *Client) EnsureImage(ctx context.Context, spec ImageSpec, file io.ReadSe
 		spec.Name, id, what, imageListedWait)
 }
 
+// imageTries: how often EnsureImage makes an image when SCP does not answer.
+const imageTries = 3
+
 // imageListedWait: how long SCP's image list is asked again for an image
 // whose tasks have finished (a variable for the tests).
 var imageListedWait = 3 * time.Minute
@@ -370,6 +429,23 @@ func (c *Client) DeleteImage(ctx context.Context, id string) error {
 	if id == "" {
 		return errors.New("scp: DeleteImage needs the image id")
 	}
-	_, err := c.run(ctx, http.MethodDelete, "/janus/20180725/images/"+url.PathEscape(id), nil)
+	listed := func(ctx context.Context) (bool, error) {
+		all, err := c.Images(ctx, "")
+		for _, im := range all {
+			if im.ID == id {
+				return true, nil
+			}
+		}
+		return false, err
+	}
+	// The list can be behind: one that did not show the image proves nothing.
+	var there *proof
+	if was, _ := listed(ctx); was {
+		there = &proof{still: c.soon(), look: func(ctx context.Context) (bool, string, error) {
+			is, err := listed(ctx)
+			return !is && err == nil, "SCP does not list the image any more", err
+		}}
+	}
+	_, err := c.runShown(ctx, http.MethodDelete, "/janus/20180725/images/"+url.PathEscape(id), nil, there)
 	return err
 }

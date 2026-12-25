@@ -18,7 +18,7 @@ func TestCollectorConfig(t *testing.T) {
 		t.Fatalf("not well-formed: %v\n%s", err, x)
 	}
 	// vim25 wants the schema's element order.
-	order := []string{"<name>", "<guestId>", "<annotation>", "<files>", "<numCPUs>", "<memoryMB>", "<deviceChange>"}
+	order := []string{"<name>", "<guestId>", "<annotation>", "<files>", "<numCPUs>", "<memoryMB>", "<deviceChange>", "<cpuAllocation>"}
 	last := -1
 	for _, e := range order {
 		i := strings.Index(x, e)
@@ -28,7 +28,7 @@ func TestCollectorConfig(t *testing.T) {
 		last = i
 	}
 	for _, want := range []string{"hcimig-collector &lt;1&gt;", "[datastore 1] hcimig/hcimig-collector.iso", "VM Network &amp; co",
-		"VirtualCdromIsoBackingInfo", "VirtualE1000", "<controllerKey>200</controllerKey>", "hcimig collector"} {
+		"VirtualCdromIsoBackingInfo", "VirtualVmxnet3", "<shares>2000</shares><level>custom</level>", "<controllerKey>200</controllerKey>", "hcimig collector"} {
 		if !strings.Contains(x, want) {
 			t.Errorf("config lacks %q", want)
 		}
@@ -116,10 +116,14 @@ func (f *fakeVC) collectorInventory() {
 	f.set("domain-c7", "datastore", moArr("Datastore", "datastore-11", "datastore-12", "datastore-13"))
 	f.set("domain-c7", "network", moArr("Network", "network-20", "dvportgroup-30"))
 	f.set("domain-c7", "host", moArr("HostSystem", "host-40", "host-41"))
+	f.set("domain-c7", "summary.numCpuThreads", val("xsd:short", "64"))
+	f.set("domain-c7", "summary.numHosts", val("xsd:int", "2"))
 	f.set("domain-s9", "resourcePool", moVal("ResourcePool", "resgroup-10"))
 	f.set("domain-s9", "datastore", moArr("Datastore", "datastore-11"))
 	f.set("domain-s9", "network", moArr("Network", "network-20", "network-21"))
 	f.set("domain-s9", "host", moArr("HostSystem", "host-42"))
+	f.set("domain-s9", "summary.numCpuThreads", val("xsd:short", "2"))
+	f.set("domain-s9", "summary.numHosts", val("xsd:int", "1"))
 	f.set("datastore-11", "summary.freeSpace", val("xsd:long", fmt.Sprint(int64(500)<<30)))
 	f.set("datastore-11", "summary.accessible", val("xsd:boolean", "true"))
 	f.set("datastore-11", "browser", moVal("HostDatastoreBrowser", "datastoreBrowser-datastore-11"))
@@ -179,7 +183,7 @@ func (f *fakeVC) viewOf(typs string, spec *node) string {
 	return b.String()
 }
 
-var configOrder = []string{"name", "guestId", "annotation", "files", "numCPUs", "memoryMB", "deviceChange"}
+var configOrder = []string{"name", "guestId", "annotation", "files", "numCPUs", "memoryMB", "deviceChange", "cpuAllocation"}
 
 func (f *fakeVC) collectorCall(w http.ResponseWriter, req *node) (string, bool) {
 	switch req.Name {
@@ -398,6 +402,9 @@ func TestCollectorVCenter(t *testing.T) {
 	if solo.Cluster || len(solo.Datastores) != 1 || len(solo.Networks) != 2 {
 		t.Fatalf("host place: %+v", solo)
 	}
+	if cl.HostCPUs != 32 || solo.HostCPUs != 2 {
+		t.Fatalf("CPUs of a host: %d and %d", cl.HostCPUs, solo.HostCPUs)
+	}
 
 	// Upload: folder made with the datacenter named, file PUT under the dcPath.
 	iso := bytes.Repeat([]byte("hcimig"), 1000)
@@ -436,14 +443,14 @@ func TestCollectorVCenter(t *testing.T) {
 	}
 	var backing *node
 	for _, dc := range req.child("config").children("deviceChange") {
-		if dc.child("device").typ() == "VirtualE1000" {
+		if dc.child("device").typ() == "VirtualVmxnet3" {
 			backing = dc.path("device", "backing")
 		}
 	}
 	if backing.typ() != "VirtualEthernetCardDistributedVirtualPortBackingInfo" || backing.str("port", "switchUuid") != "50 2a 7b" || backing.str("port", "portgroupKey") != "dvportgroup-30" {
 		t.Fatalf("NIC backing: %+v", backing)
 	}
-	if vm := f.vms[ref]; vm == nil || vm.cpus != 2 || vm.mem != 4096 || vm.annotation != CollectorNote {
+	if vm := f.vms[ref]; vm == nil || vm.cpus != 4 || vm.mem != 4096 || vm.annotation != CollectorNote {
 		t.Fatalf("created VM: %+v", vm)
 	}
 	if err := c.PowerOn(ref, time.Minute); err != nil || f.vms[ref].power != "poweredOn" {
@@ -465,16 +472,16 @@ func TestCollectorVCenter(t *testing.T) {
 	// Remove: refuses a VM without the note, powers off and deletes ours,
 	// and a VM that is already gone is fine.
 	f.webVM("vm-1", "poweredOn")
-	if err := c.RemoveCollector("vm-1"); err == nil || !strings.Contains(err.Error(), "not created by hcimig") || f.vms["vm-1"] == nil {
+	if _, _, err := c.RemoveCollector("vm-1"); err == nil || !strings.Contains(err.Error(), "not created by hcimig") || f.vms["vm-1"] == nil {
 		t.Fatalf("foreign VM: %v", err)
 	}
-	if err := c.RemoveCollector(ref); err != nil || f.vms[ref] != nil {
-		t.Fatalf("remove: %v", err)
+	if cpus, mem, err := c.RemoveCollector(ref); err != nil || f.vms[ref] != nil || cpus != 4 || mem != 4096 {
+		t.Fatalf("remove: %v (%d CPU, %d MB)", err, cpus, mem)
 	}
-	if err := c.RemoveCollector(ref); err != nil {
-		t.Fatalf("remove again: %v", err)
+	if cpus, _, err := c.RemoveCollector(ref); err != nil || cpus != 0 {
+		t.Fatalf("remove again: %v (%d CPU)", err, cpus)
 	}
-	if err := c.RemoveCollector(ref2); err != nil || f.count("PowerOffVM_Task") != 1 {
+	if _, _, err := c.RemoveCollector(ref2); err != nil || f.count("PowerOffVM_Task") != 1 {
 		t.Fatalf("remove powered-off VM: %v (power-offs %d)", err, f.count("PowerOffVM_Task"))
 	}
 }
@@ -529,10 +536,10 @@ func TestCollectorStandaloneESXi(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.webVM("7", "poweredOff")
-	if err := c.RemoveCollector("7"); err == nil {
+	if _, _, err := c.RemoveCollector("7"); err == nil {
 		t.Fatal("ESXi: foreign VM deleted")
 	}
-	if err := c.RemoveCollector(ref); err != nil || f.vms[ref] != nil {
+	if _, _, err := c.RemoveCollector(ref); err != nil || f.vms[ref] != nil {
 		t.Fatalf("ESXi remove: %v", err)
 	}
 }

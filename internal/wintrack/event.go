@@ -9,7 +9,8 @@ import (
 
 // The layouts in this file come from Microsoft's documentation (the MOF
 // classes of the kernel's "MSNT_SystemTrace" events: DiskIo,
-// DiskIo_TypeGroup1, EventTrace and RT_LostEvent). They have NOT yet been
+// DiskIo_TypeGroup1, EventTrace and RT_LostEvent) and from the description
+// that Windows holds of Microsoft-Windows-Kernel-Disk. They have NOT yet been
 // checked against events of a real session. The self-test at start (see
 // selftest.go) is what checks them on each machine: if the events do not
 // say what this file thinks, the test write is not found and tracking is
@@ -50,6 +51,9 @@ var (
 	// DiskIoGUID is the provider of the kernel's disk I/O events
 	// (EVENT_TRACE_FLAG_DISK_IO).
 	DiskIoGUID = mustGUID("3d6fa8d4-fe05-11d0-9dda-00c04fd7ba7c")
+	// KernelDiskGUID is Microsoft-Windows-Kernel-Disk (Windows 7 and later):
+	// the same disk events, for a session that is not one of the kernel's own.
+	KernelDiskGUID = mustGUID("c7bde69a-e1e0-4177-b6ef-283ad1525271")
 	// EventTraceGUID is the provider of the session's own events, among
 	// them the real-time "lost" events.
 	EventTraceGUID = mustGUID("68fdd900-4a3e-11d1-84f4-0000f80464e3")
@@ -57,7 +61,8 @@ var (
 	SystemTraceControlGUID = mustGUID("9e814aad-3204-11d2-9a82-006008a86939")
 )
 
-// Event types (the opcode of the EVENT_RECORD).
+// Event types (the opcode of the EVENT_RECORD; Microsoft-Windows-Kernel-Disk
+// has the same numbers as its events' ids).
 const (
 	opDiskRead  = 10 // DiskIo_TypeGroup1, logged when a read completes
 	opDiskWrite = 11 // DiskIo_TypeGroup1, logged when a write completes
@@ -72,6 +77,7 @@ const (
 // during the call that hands it over.
 type Record struct {
 	Provider GUID
+	ID       uint16 // EventDescriptor.Id; 0 in the kernel's own events
 	Opcode   uint8
 	Version  uint8
 	Time     int64 // EventHeader.TimeStamp: raw QueryPerformanceCounter ticks
@@ -108,17 +114,19 @@ const (
 //	uint32 IssuingThreadId (version 3)
 //
 // Versions 2 and 3 are documented with the same first 24 bytes; earlier
-// versions (Windows 2000, XP) are not, and are not read.
+// versions (Windows 2000, XP) are not, and are not read. The write event of
+// Microsoft-Windows-Kernel-Disk begins with them too, from its version 0 on.
 const diskIoMin = 24
 
 // decode classifies a record and, for a write, returns it.
 func decode(r Record) (Event, recKind) {
 	switch r.Provider {
-	case DiskIoGUID:
-		if r.Opcode != opDiskWrite {
+	case DiskIoGUID, KernelDiskGUID:
+		kernel := r.Provider == DiskIoGUID
+		if kernel && r.Opcode != opDiskWrite || !kernel && r.ID != opDiskWrite {
 			return Event{}, recOther
 		}
-		if r.Version < 2 || len(r.Data) < diskIoMin {
+		if kernel && r.Version < 2 || len(r.Data) < diskIoMin {
 			return Event{}, recBad
 		}
 		d := r.Data

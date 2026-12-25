@@ -2,16 +2,33 @@ package inventory
 
 import (
 	"encoding/binary"
+	"fmt"
 	"io"
+	"strings"
+
+	"hcimig/internal/bootgeo"
 )
+
+// UnnamedGuest is what a VM read through Hyper-V has for a system while its
+// guest does not name it.
+func UnnamedGuest(generation int) string { return fmt.Sprintf("Hyper-V generation %d VM", generation) }
+
+// NotNamed begins the note of a machine that has UnnamedGuest: true until its
+// guest or its copied disks name the system.
+const NotNamed = "which system runs in this VM is not known yet"
+
+// SystemNamed: os is a system's name, not nothing and not UnnamedGuest.
+func SystemNamed(os string) bool {
+	return os != "" && !strings.HasPrefix(os, "Hyper-V generation ")
+}
 
 // ProbeSystem says which kind of system a disk holds, by the file systems
 // at the start of its partitions (the first 16) or of the whole disk:
-// "windows" for NTFS or BitLocker, "linux" for ext2/3/4, XFS, Btrfs, an LVM
-// physical volume, Linux swap or an md RAID member; "" when it finds
-// neither, or both. It reads a few sectors only. For a reader through a
-// platform that does not say what runs in the guest (Hyper-V), so that
-// what it says of the guest fits the guest.
+// "windows" for NTFS, ReFS, BitLocker or a FAT32 from which Windows XP starts,
+// "linux" for ext2/3/4, XFS, Btrfs, an LVM physical volume, Linux swap or an
+// md RAID member; "" when it finds neither, or both. It reads a few sectors
+// only. For a reader through a platform that does not say what runs in the
+// guest (Hyper-V), so that what it says of the guest fits the guest.
 func ProbeSystem(r io.ReaderAt, sectorSize int) string {
 	if sectorSize <= 0 {
 		sectorSize = 512
@@ -42,6 +59,28 @@ func ProbeSystem(r io.ReaderAt, sectorSize int) string {
 	return ""
 }
 
+// HoldsWindows: a partition of the disk, or the whole disk, is a volume that
+// only Windows makes: NTFS, ReFS, or one under BitLocker. The cutover looks for
+// the same three (finalize.sh, sectors_512).
+func HoldsWindows(r io.ReaderAt, sectorSize int) bool {
+	if sectorSize <= 0 {
+		sectorSize = 512
+	}
+	b := make([]byte, 4096)
+	for _, off := range append(partStarts(r, sectorSize), 0) {
+		if n, _ := r.ReadAt(b, off); n == len(b) && windowsVolume(b) {
+			return true
+		}
+	}
+	return false
+}
+
+// windowsVolume: b, the first bytes of a volume, are Windows' own.
+func windowsVolume(b []byte) bool {
+	n := string(b[3:11])
+	return n == "NTFS    " || n == "-FVE-FS-" || strings.HasPrefix(n, "ReFS\x00")
+}
+
 // fsAt: the kind of system of the file system or volume that starts at off.
 func fsAt(r io.ReaderAt, off int64) string {
 	b := make([]byte, 4096)
@@ -49,7 +88,7 @@ func fsAt(r io.ReaderAt, off int64) string {
 		return ""
 	}
 	switch {
-	case string(b[3:11]) == "NTFS    ", string(b[3:11]) == "-FVE-FS-":
+	case windowsVolume(b), bootgeo.StartsNTLDR(b[:1024]):
 		return "windows"
 	case string(b[:4]) == "XFSB",
 		string(b[512:520]) == "LABELONE" && string(b[536:544]) == "LVM2 001",
@@ -107,8 +146,8 @@ func partStarts(r io.ReaderAt, sectorSize int) []int64 {
 		}
 		return starts
 	}
-	buf := make([]byte, 512)
-	if n, _ := r.ReadAt(buf, 0); n == 512 && buf[510] == 0x55 && buf[511] == 0xaa {
+	buf := make([]byte, 4096) // a whole sector of any disk: some are read no other way
+	if n, _ := r.ReadAt(buf, 0); n >= 512 && buf[510] == 0x55 && buf[511] == 0xaa {
 		for i := 0; i < 4; i++ {
 			e := buf[446+i*16:]
 			if e[4] == 0 || e[4] == 0xee {

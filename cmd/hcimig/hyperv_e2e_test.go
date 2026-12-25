@@ -68,13 +68,14 @@ func TestHypervPassEndToEnd(t *testing.T) {
 	}
 	replay := map[string]interface{}{
 		"list": map[string]interface{}{"host": "HV01", "vms": []interface{}{map[string]interface{}{"id": id, "name": "erp-hv", "state": "Running", "generation": 2}}},
-		"inventory": map[string]interface{}{"id": id, "name": "erp-hv", "state": "Running", "generation": 2, "cpus": 2, "memory": 4 << 30,
+		"inventory": map[string]interface{}{"id": id, "name": "erp-hv", "state": "Running", "generation": 2, "cpus": 2, "memory": int64(4 << 30),
 			"checkpoint_type": "Production", "disks": []interface{}{drv(disk, "")},
 			"firmware": map[string]interface{}{"secure_boot": "Off", "boot": []interface{}{map[string]interface{}{"type": "Drive", "ct": "SCSI", "cn": 0, "cl": 0}}},
 			"nics":     map[string]interface{}{"name": "Network Adapter", "mac": "00155D000001", "switch": "LAN"}},
 		"checkpoint":        map[string]interface{}{"checkpoint_id": cp, "checkpoint_type": "Production", "drives": []interface{}{drv(avhdx, disk)}},
 		"remove-checkpoint": map[string]interface{}{"removed": true},
-		"status": []interface{}{
+		"status": []interface{}{ // before the copy: is it off? Then twice for the merge
+			map[string]interface{}{"state": "Running", "status": "Operating normally", "drives": []interface{}{drv(disk, "")}},
 			map[string]interface{}{"state": "Running", "status": "Merging disks", "drives": []interface{}{drv(avhdx, disk)}, "checkpoints": []interface{}{map[string]interface{}{"id": cp}}},
 			map[string]interface{}{"state": "Running", "status": "Operating normally", "drives": []interface{}{drv(disk, "")}},
 		},
@@ -104,7 +105,7 @@ func TestHypervPassEndToEnd(t *testing.T) {
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	addr := ln.Addr().String()
 	ln.Close()
-	srv := &receiver.Server{R: &transfer.Receiver{Disks: []transfer.TargetDisk{tgt}, Logf: t.Logf}, Job: "job1", Token: "tok-e2e-0123456789", Logf: t.Logf, Trace: tl}
+	srv := &receiver.Server{R: &transfer.Receiver{Disks: []transfer.TargetDisk{tgt}, Logf: logUntilTheEnd(t)}, Job: "job1", Token: "tok-e2e-0123456789", Logf: logUntilTheEnd(t), Trace: tl}
 	go srv.Listen(addr)
 	time.Sleep(200 * time.Millisecond)
 
@@ -120,7 +121,7 @@ func TestHypervPassEndToEnd(t *testing.T) {
 	if len(res.Disks) != 1 || res.Disks[0].Unallocated == 0 {
 		t.Fatalf("allocation hints not used: %+v", res.Disks)
 	}
-	if ops := strings.Join(calls, " "); ops != "list inventory checkpoint remove-checkpoint status status" {
+	if ops := strings.Join(calls, " "); ops != "list status inventory checkpoint remove-checkpoint status status" {
 		t.Fatalf("PowerShell operations: %s", ops)
 	}
 	var steps []string

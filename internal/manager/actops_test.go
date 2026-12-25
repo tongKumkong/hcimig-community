@@ -55,7 +55,7 @@ func TestActHandoverOperation(t *testing.T) {
 		t.Fatalf("end: %+v", op)
 	}
 	for _, it := range op.Refused[1:] {
-		if it.Reason != "this job is not handed to SCP" {
+		if it.Reason != "this machine does not go to an SCP tenant: there is nothing to hand over" {
 			t.Fatalf("reason %+v", it)
 		}
 	}

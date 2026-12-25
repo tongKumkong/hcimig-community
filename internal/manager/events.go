@@ -143,11 +143,16 @@ func (m *Manager) stateSum() [32]byte {
 		js = append(js, s)
 	}
 	for _, n := range m.Nodes {
-		// Not the moment of its last poll (every node polls every 20 s: an
-		// idle fleet changed the sum every second and every open console
-		// fetched the whole state again). The minute keeps "seen ... ago"
-		// on the console within a minute.
-		ns = append(ns, nodeSum{ID: n.ID, Name: n.Name, Job: n.JobID, Online: n.online(), Seen: n.LastSeen.Truncate(time.Minute), IPs: n.IPs})
+		// When it was last heard only for one that is offline (where the
+		// console says it, and where it stands still). An online node polls
+		// every 20 s: with its moment in the sum, or its minute, an idle
+		// fleet changed the sum every second or two, and every open console
+		// read and drew everything again.
+		s := nodeSum{ID: n.ID, Name: n.Name, Job: n.JobID, Online: n.online(), IPs: n.IPs}
+		if !s.Online {
+			s.Seen = n.LastSeen
+		}
+		ns = append(ns, s)
 	}
 	for _, d := range m.Dests {
 		ds = append(ds, d)

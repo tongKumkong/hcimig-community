@@ -91,13 +91,13 @@ func TestNewVMBoundOnce(t *testing.T) {
 	if recv != rcv.ID || claimed == nil || claimed.From != "203.0.113.50" {
 		t.Fatalf("receiver %s, claim %+v", recv, claimed)
 	}
-	if passErr == nil || !strings.Contains(passErr.Error(), "Two machines claim") {
+	if passErr == nil || !strings.Contains(passErr.Error(), "Two machines say that they are the new VM") {
 		t.Fatalf("a copy starts while two machines claim the new VM: %v", passErr)
 	}
 	if !strings.Contains(auditText(t, m), "node.refused") {
 		t.Fatal("the refused claim is not audited")
 	}
-	if !strings.Contains(fullLogText(m, j), "Two machines claim to be the new VM") {
+	if !strings.Contains(fullLogText(m, j), "Two machines say that they are the new VM") {
 		t.Fatal("the claim is not in the job's log")
 	}
 	// The same name and address, without the key: refused.
@@ -114,7 +114,7 @@ func TestNewVMBoundOnce(t *testing.T) {
 	}
 	// The person keeps the bound one: copies may start again.
 	m.mu.Lock()
-	err = m.resolveClaim(j, false)
+	err = m.resolveClaim(j, "claim-keep")
 	still := j.Claimed
 	m.mu.Unlock()
 	if err != nil || still != nil {

@@ -63,6 +63,7 @@ type Disk struct {
 
 var _ transfer.SourceDisk = (*Disk)(nil)
 var _ transfer.StrictReader = (*Disk)(nil)
+var _ transfer.Ranger = (*Disk)(nil)
 
 // ReadErrorsFatal: this disk is read over a network; a read that fails is
 // not a damaged sector, so the pass stops instead of sending zeros.

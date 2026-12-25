@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"hcimig/internal/compat"
+	"hcimig/internal/inventory"
 	"hcimig/internal/trace"
 )
 
@@ -60,6 +61,10 @@ type Attach struct {
 	// with the same password (an account that was unlocked): a refusal of
 	// before no longer holds its readers back.
 	SignedIn bool `json:"signed_in,omitempty"`
+	// Ran: the VM had a reader before (this collector was started again, or the
+	// reader ended with its migration and is needed after all): it does not
+	// wait for memory as a VM that is added does. Its source may be off.
+	Ran bool `json:"ran,omitempty"`
 }
 
 // VMStatus is one reader as reported to the manager.
@@ -122,12 +127,16 @@ type HostVM struct {
 	Name        string   `json:"name"`
 	State       string   `json:"state"`
 	Generation  int      `json:"generation"`
+	System      string   `json:"system,omitempty"` // as its guest names it; "" when it does not
 	CPUs        int      `json:"cpus"`
 	MemoryMB    int64    `json:"memory_mb"`
 	Disks       int      `json:"disks"`
 	DiskBytes   int64    `json:"disk_bytes"`
 	Checkpoints int      `json:"checkpoints"`
+	ReplicaMode string   `json:"replica_mode,omitempty"` // "Primary", or a word for the copy that Hyper-V Replica keeps on another host under the same id
 	Notes       []string `json:"notes,omitempty"`
+	// Dynamic: MemoryMB is what the VM needs, not a fixed size of it.
+	Dynamic *inventory.DynamicMemory `json:"dynamic_memory,omitempty"`
 }
 
 // ChildSpec is one process to start. Stdin carries the login.
@@ -177,6 +186,13 @@ type Supervisor struct {
 	// that then stays up longer than RefusedProbe ends the hold. HoldPoll:
 	// how often a waiting reader looks whether it may go on.
 	RefusedHold, RefusedProbe, HoldPoll time.Duration
+	// RefusedSoon: Prism also refuses a sign-in when the directory (AD)
+	// behind it did not answer in time. One that worked until then is tried
+	// again after these waits before it is held and a person is asked.
+	RefusedSoon []time.Duration
+	// Memory: how much memory is free, and all there is (room.go; nil: the
+	// system is asked).
+	Memory func() (free, total int64, ok bool)
 	// Output receives the children's own output lines (nil: stderr). Their
 	// events reach the manager by themselves; these lines are for the
 	// collector's console only.
@@ -188,6 +204,8 @@ type Supervisor struct {
 	ending  int // readers told to stop (Detach) whose process has not ended yet
 	seen    []Attach
 	signIns map[string]*signIn // by connection
+	starts  []time.Time        // of the readers started within RoomSettles
+	shortAt time.Time          // when it was last said that there is no memory for more
 }
 
 // signIn is what the collector knows of one connection's sign-in. Readers
@@ -204,6 +222,7 @@ type signIn struct {
 	at     time.Time // the first refusal
 	until  time.Time // refused: not tried again before
 	n      int       // refusals in a row
+	soon   bool      // it is tried again shortly (Supervisor.RefusedSoon): nobody is asked yet
 	trying *entry    // the one reader that tries it now
 }
 
@@ -263,8 +282,18 @@ func (s *Supervisor) signInRefused(e *entry) time.Time {
 		st.at = now
 	}
 	st.n++
-	st.proven, st.until, st.trying = false, now.Add(s.RefusedHold), nil
+	hold := s.RefusedHold
+	if st.soon = (st.soon || st.proven && e.spec.Kind == "nutanix") && st.n <= len(s.RefusedSoon); st.soon {
+		hold = s.RefusedSoon[st.n-1]
+	}
+	st.proven, st.until, st.trying = false, now.Add(hold), nil
 	return st.until
+}
+
+// refusedSoon: the sign-in e waits for is tried again shortly. s.mu held.
+func (s *Supervisor) refusedSoon(e *entry) bool {
+	st := s.signIns[holdKey(e.spec)]
+	return st != nil && st.soon
 }
 
 // signInTaken: a reader of e's connection stayed up, so the platform took
@@ -275,16 +304,24 @@ func (s *Supervisor) signInTaken(e *entry) {
 		return
 	}
 	was := st.n
-	st.proven, st.trying, st.n, st.until = true, nil, 0, time.Time{}
+	st.proven, st.trying, st.n, st.until, st.soon = true, nil, 0, time.Time{}, false
+	for _, o := range s.vms {
+		if o.refused && holdKey(o.spec) == holdKey(e.spec) {
+			o.refused, o.err = false, ""
+		}
+	}
 	if was > 0 {
 		s.Trace.Event(trace.Info, "collector.attach", fmt.Sprintf("the platform takes the sign-in of connection %s again; its readers go on", e.spec.Connection), trace.F{"connection": e.spec.Connection, "refused": was})
 	}
 }
 
 // refusedText is what a reader that waits says of itself.
-func refusedText(conn string, until time.Time) string {
+func refusedText(conn string, until time.Time, soon bool) string {
+	if soon {
+		return fmt.Sprintf("the platform refused the sign-in of connection %s, which it took before: tried again at %s", conn, until.UTC().Format("15:04:05 UTC"))
+	}
 	return fmt.Sprintf("the platform refused the sign-in of connection %s: this VM is not read, and the sign-in is not tried again before %s so that the account is not locked out. Sign in again on the connection in hcimig",
-		conn, until.Local().Format("15:04"))
+		conn, until.UTC().Format("15:04 UTC"))
 }
 
 // signInFree: e no longer tries its connection's sign-in (its reader ended
@@ -306,6 +343,7 @@ type entry struct {
 	stop     chan struct{}
 	stopped  bool
 	refused  bool // waits because the platform refused its connection's sign-in
+	short    bool // waits because there is no memory for its reader
 }
 
 func key(conn, vm string) string { return conn + "/" + vm }
@@ -326,6 +364,9 @@ func (s *Supervisor) defaults() {
 	if s.RefusedHold <= 0 {
 		s.RefusedHold = 15 * time.Minute
 	}
+	if s.RefusedSoon == nil {
+		s.RefusedSoon = []time.Duration{30 * time.Second, 2 * time.Minute}
+	}
 	if s.RefusedProbe <= 0 {
 		s.RefusedProbe = 20 * time.Second
 	}
@@ -335,6 +376,28 @@ func (s *Supervisor) defaults() {
 	if s.Start == nil {
 		s.Start = ExecStarter(s.Output)
 	}
+	if s.Memory == nil {
+		s.Memory = memory
+	}
+}
+
+// full: why no further reader is started now ("": it can be). The first one
+// always is: there is nothing it could take the memory from. s.mu held.
+func (s *Supervisor) full() string {
+	now, n := time.Now(), 0
+	for _, t := range s.starts {
+		if now.Sub(t) < RoomSettles {
+			s.starts[n] = t
+			n++
+		}
+	}
+	s.starts = s.starts[:n]
+	for _, e := range s.vms {
+		if e.running {
+			return noRoom(s.Memory, n, "the collector "+s.Self)
+		}
+	}
+	return ""
 }
 
 // Attach starts reading a VM. Attaching a VM that is already being read
@@ -457,7 +520,7 @@ func (s *Supervisor) Status() Status {
 	st := Status{Collector: true, VMs: []VMStatus{}}
 	for _, e := range s.vms {
 		v := VMStatus{VM: e.spec.VM, Connection: e.spec.Connection, Name: e.spec.Name, Running: e.running,
-			LastError: e.err, Restarts: e.restarts, Since: e.since, SignInRefused: e.refused}
+			LastError: e.err, Restarts: e.restarts, Since: e.since, SignInRefused: e.refused && !s.refusedSoon(e)}
 		if !e.running {
 			v.Error = e.err
 		}
@@ -599,7 +662,7 @@ func (s *Supervisor) run(e *entry) {
 			// reader is trying it first.
 			if !until.IsZero() && !e.refused {
 				e.refused = true
-				e.err = refusedText(e.spec.Connection, until)
+				e.err = refusedText(e.spec.Connection, until, s.refusedSoon(e))
 			}
 			s.mu.Unlock()
 			select {
@@ -610,6 +673,31 @@ func (s *Supervisor) run(e *entry) {
 			attempt--
 			continue
 		}
+		// Only a VM's first reader waits: one that ended by itself in the
+		// middle of a cutover is needed now, and it had its memory before.
+		if why := s.full(); why != "" && !e.spec.Ran && e.restarts == 0 {
+			first := time.Since(s.shortAt) >= time.Hour // once for all that wait
+			if first {
+				s.shortAt = time.Now()
+			}
+			e.short, e.err = true, why
+			s.signInFree(e)
+			s.mu.Unlock()
+			if first {
+				s.Trace.Event(trace.Warn, "collector.attach", "VMs wait to be read: "+why, trace.F{"vm": e.spec.VM, "connection": e.spec.Connection, "error": why})
+			}
+			select {
+			case <-e.stop:
+				return
+			case <-time.After(s.HoldPoll):
+			}
+			attempt--
+			continue
+		}
+		if e.short {
+			e.short, e.err = false, ""
+		}
+		s.starts = append(s.starts, time.Now())
 		e.refused = false
 		a := e.spec
 		label := a.Name
@@ -681,13 +769,7 @@ func (s *Supervisor) run(e *entry) {
 			})
 			err = p.Wait()
 			up.Stop()
-			msg := "the reader ended by itself"
-			if err != nil {
-				msg = err.Error()
-			}
-			if l := strings.TrimSpace(p.LastLine()); l != "" {
-				msg += ": " + l
-			}
+			msg := EndWords(err, p.LastLine())
 			tail = p.Tail()
 			s.mu.Lock()
 			e.running, e.proc = false, nil
@@ -700,11 +782,12 @@ func (s *Supervisor) run(e *entry) {
 				e.err = trace.Redact(msg)
 				e.restarts++
 			}
-			refusedUntil := time.Time{}
+			refusedUntil, soon := time.Time{}, false
 			if !stopped && strings.Contains(msg, RefusedMark) {
 				refusedUntil = s.signInRefused(e)
+				soon = s.refusedSoon(e)
 				e.refused = true
-				e.err = refusedText(e.spec.Connection, refusedUntil) + " (" + trace.Redact(msg) + ")"
+				e.err = refusedText(e.spec.Connection, refusedUntil, soon) + " (" + trace.Redact(msg) + ")"
 			} else {
 				s.signInFree(e)
 			}
@@ -713,10 +796,17 @@ func (s *Supervisor) run(e *entry) {
 			if stopped {
 				return
 			}
+			if soon {
+				s.Trace.Event(trace.Warn, "collector.attach", fmt.Sprintf("the platform refused the sign-in of connection %s (reader of VM %s), which it took before: one of its readers tries it again at %s",
+					a.Connection, label, refusedUntil.UTC().Format("15:04:05 UTC")),
+					trace.F{"vm": a.VM, "connection": a.Connection, "error": trace.Redact(msg), "retry_at": refusedUntil.UTC().Format(time.RFC3339)})
+				backoff = s.BackoffMin
+				continue
+			}
 			if !refusedUntil.IsZero() {
 				// No restart loop with a sign-in the platform refuses.
 				s.Trace.Event(trace.Error, "collector.attach", fmt.Sprintf("the platform refused the sign-in of connection %s (reader of VM %s): none of its readers tries it again before %s. Sign in again on the connection in hcimig",
-					a.Connection, label, refusedUntil.Local().Format("15:04")),
+					a.Connection, label, refusedUntil.UTC().Format("15:04 UTC")),
 					trace.F{"vm": a.VM, "connection": a.Connection, "error": trace.Redact(msg), "retry_at": refusedUntil.UTC().Format(time.RFC3339)})
 				backoff = s.BackoffMin
 				continue

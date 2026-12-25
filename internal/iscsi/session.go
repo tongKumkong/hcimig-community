@@ -19,9 +19,36 @@ type Session struct {
 	mu     sync.Mutex
 	c      *conn
 	reconn chan struct{} // not nil while a new login runs
-	dead   error         // set when a new login failed; the session is over
+	dead   *LostError    // set when no new login worked; the session is over
 	closed bool
+	quit   chan struct{} // closed with the session
 }
+
+// LostError: the connection of a session was lost and no new login worked
+// for as long as Config.Relogin says. The session is over; a new one may
+// still work.
+type LostError struct {
+	Target string
+	Tried  time.Duration // for how long
+	Cause  error         // what ended the connection
+	Err    error         // the last login
+}
+
+func (e *LostError) Error() string {
+	return fmt.Sprintf("iscsi: the session to %s ended (%v) and logging in again failed for %s: %v", e.Target, e.Cause, e.Tried.Round(time.Second), e.Err)
+}
+
+func (e *LostError) Unwrap() error { return e.Err }
+
+// The pauses between two logins of a lost session grow from reloginStep to
+// reloginStepMax.
+var reloginStep = time.Second
+
+const reloginStepMax = 15 * time.Second
+
+// cmdTries: how often one command is given to a new connection before its
+// failure counts. A target that moves can cut the first connections again.
+const cmdTries = 4
 
 // Discover runs a SendTargets=All discovery session at cfg.Portal and
 // returns the targets it lists for this initiator.
@@ -76,6 +103,7 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 		target: target,
 		sem:    make(chan struct{}, cfg.QueueDepth),
 		c:      c,
+		quit:   make(chan struct{}),
 	}
 	return s, nil
 }
@@ -98,6 +126,7 @@ func (s *Session) Close() error {
 		return nil
 	}
 	s.closed = true
+	close(s.quit)
 	c := s.c
 	s.mu.Unlock()
 	var err error
@@ -135,9 +164,8 @@ func (s *Session) conn(ctx context.Context) (*conn, error) {
 	return c, nil
 }
 
-// reconnect replaces old with a new login, once: callers that find old
-// ended at the same time share one new login. When the new login fails the
-// session is over.
+// reconnect replaces old with a new login: callers that find old ended at
+// the same time share it. When none works in time the session is over.
 func (s *Session) reconnect(ctx context.Context, old *conn, cause error) (*conn, error) {
 	s.mu.Lock()
 	for {
@@ -186,27 +214,53 @@ func (s *Session) relogin(old *conn, cause error, ch chan struct{}) {
 	}
 	old.fail(cause)
 	s.cfg.Logf("%v; logging in again", cause)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(maxRedirects+2)*s.cfg.Timeout)
-	c, err := login(ctx, &s.cfg, s.isid, false, s.target)
-	cancel()
+	began := time.Now()
+	c, err := s.loginAgain(began)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reconn = nil
 	close(ch)
-	if err != nil {
-		s.dead = fmt.Errorf("iscsi: the session to %s ended (%v) and logging in again failed: %w", s.target, cause, err)
-		return
+	switch {
+	case s.closed:
+		if err == nil {
+			c.close()
+		}
+	case err != nil:
+		s.dead = &LostError{Target: s.target, Tried: time.Since(began), Cause: cause, Err: err}
+	default:
+		s.cfg.Logf("iscsi: logged in to %s again at %s, %s after the connection was lost", s.target, c.addr, time.Since(began).Round(100*time.Millisecond))
+		s.c = c
 	}
-	if s.closed {
-		c.close()
-		return
-	}
-	s.cfg.Logf("iscsi: logged in to %s again at %s", s.target, c.addr)
-	s.c = c
 }
 
-// exec runs one SCSI command, retrying it once on a new login when the
-// connection fails. Reads are idempotent, so the retry is safe.
+// loginAgain logs in until it works, the session is closed or
+// Config.Relogin has passed since began.
+func (s *Session) loginAgain(began time.Time) (*conn, error) {
+	for pause := reloginStep; ; {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(maxRedirects+2)*s.cfg.Timeout)
+		c, err := login(ctx, &s.cfg, s.isid, false, s.target)
+		cancel()
+		if err == nil || time.Since(began)+pause > s.cfg.Relogin {
+			return c, err
+		}
+		if pause == reloginStep {
+			s.cfg.Logf("iscsi: no new login to %s yet (%v); trying for up to %s", s.target, err, s.cfg.Relogin)
+		}
+		t := time.NewTimer(pause)
+		select {
+		case <-t.C:
+		case <-s.quit:
+			t.Stop()
+			return nil, err
+		}
+		if pause *= 2; pause > reloginStepMax {
+			pause = reloginStepMax
+		}
+	}
+}
+
+// exec runs one SCSI command, again on a new login when the connection
+// fails. Reads are idempotent, so that is safe.
 func (s *Session) exec(ctx context.Context, lun uint64, cdb []byte, buf []byte) (*task, error) {
 	select {
 	case s.sem <- struct{}{}:
@@ -218,19 +272,19 @@ func (s *Session) exec(ctx context.Context, lun uint64, cdb []byte, buf []byte) 
 	if err != nil {
 		return nil, err
 	}
-	t, err := c.scsi(ctx, lun, cdb, buf)
-	var ce *connError
-	if err == nil || ctx.Err() != nil || !errors.As(err, &ce) {
-		return t, err
+	for try := 1; ; try++ {
+		t, err := c.scsi(ctx, lun, cdb, buf)
+		var ce *connError
+		if err == nil || ctx.Err() != nil || !errors.As(err, &ce) {
+			return t, err
+		}
+		if try == cmdTries {
+			return nil, fmt.Errorf("iscsi: %s on LUN %d ended %d connections, one after the other: %w", opName(cdb), lun, try, err)
+		}
+		if c, err = s.reconnect(ctx, c, err); err != nil {
+			return nil, err
+		}
 	}
-	if c, err = s.reconnect(ctx, c, err); err != nil {
-		return nil, err
-	}
-	t, err = c.scsi(ctx, lun, cdb, buf)
-	if err != nil && errors.As(err, &ce) {
-		return nil, fmt.Errorf("iscsi: %s on LUN %d failed again after logging in again: %w", opName(cdb), lun, err)
-	}
-	return t, err
 }
 
 // chunkBytes is the largest read per command: the negotiated

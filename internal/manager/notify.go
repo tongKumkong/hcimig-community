@@ -27,10 +27,11 @@ package manager
 //
 // At enterprise size: events are gathered for gather_seconds and sent as
 // one message per kind and cause, with a count and the first names ("14
-// machines need you: The collector c1 is offline: a, b, c and 11 more"); a
+// machines need you. The collector or Hyper-V host c1 is not reporting in.
+// Machines: a, b, c, d, e and 9 more"); a
 // destination gets per_hour messages an hour at most, the last one of an
-// hour says that more are held back, and the first one afterwards says how
-// many were. Sending never happens under the manager's lock and never
+// hour says that no more come, and the first one afterwards says how many
+// were not sent. Sending never happens under the manager's lock and never
 // waits for it: a destination that hangs holds up its own messages only,
 // its line is bounded, and no migration step waits for a message.
 
@@ -124,6 +125,7 @@ type notifyEvent struct {
 	At             time.Time
 	ID, Name, Wave string // the machine ("" for a wave or a thing of the manager)
 	Cause, Detail  string
+	Asked          bool   // cutover.missed: a person had ordered it for now (PlanMiss.Asked)
 	Text           string // set by Manager.notify
 	Counts         *waveNotifyCounts
 }
@@ -175,33 +177,55 @@ type NotifyMessage struct {
 // person until it is fine again (or cut over). Its cause may change on the
 // way (a failed job whose source went offline and came back, a new VM
 // whose silence shows once its source reports again); each kind of event
-// is told once in a stretch, and a stretch already going when the watch
-// began is not told at all (the lab, 2026-12-10: a job failed on 12-05 was
-// sent as new 39 s after its reader enrolled again, and three new VMs
+// is told once in a stretch (toldAs), and a stretch already going when the
+// watch began is not told at all (the lab, 2026-12-10: a job failed on 12-05
+// was sent as new 39 s after its reader enrolled again, and three new VMs
 // silent since 12-05 as "new-vm.silent").
 type seenRow struct {
 	key   string // "" fine | "done" | kind + "|" + cause
+	state string // the job's state at the last look
+	wrong int    // and how often something had gone wrong with it (Job.wrongs)
 	since time.Time
 	told  bool
 	// quiet: in trouble when the watch began; nothing of this stretch is
-	// told. kinds: the kinds told in this stretch.
+	// told until its job does something, or something new goes wrong with
+	// it. kinds: what was told in this stretch.
 	quiet bool
 	kinds map[string]bool
+}
+
+// toldAs: what is told once in a stretch: a kind of event, and of a failure each
+// step. A cutover that waits for its source goes on by itself when that is seen off;
+// that it then waits for its hook, or was not started, is another thing to do.
+func toldAs(kind, cause string) string {
+	if strings.HasPrefix(cause, "failed:") {
+		return kind + "|" + cause
+	}
+	return kind
 }
 
 // over: the stretch of trouble ended (the machine is fine or cut over).
 func (s *seenRow) over() { s.quiet, s.kinds = false, nil }
 
-// toldKind: this kind was told already in this stretch (or the stretch is
-// one the watch found going).
-func (s *seenRow) toldKind(kind string) bool { return s.quiet || s.kinds[kind] }
+// toldKind: this was told already in this stretch (or the stretch is one the
+// watch found going).
+func (s *seenRow) toldKind(kind, cause string) bool { return s.quiet || s.kinds[toldAs(kind, cause)] }
 
-func (s *seenRow) tell(kind string) {
+func (s *seenRow) tell(kind, cause string) {
 	s.told = true
 	if s.kinds == nil {
 		s.kinds = map[string]bool{}
 	}
-	s.kinds[kind] = true
+	s.kinds[toldAs(kind, cause)] = true
+}
+
+// untell: the event about it was not sent, as that was over by then.
+func (s *seenRow) untell(kind, cause string) {
+	as := toldAs(kind, cause)
+	delete(s.kinds, as)
+	if as == kind && strings.HasPrefix(s.key, kind+"|") {
+		s.told = false // what is wrong now is of the same kind, and counted as told with it
+	}
 }
 
 type notifyDestState struct {
@@ -383,7 +407,7 @@ func notifyKind(r *machineRow) (kind, category string) {
 	switch cause {
 	case "collector-offline":
 		return "collector.offline", "offline"
-	case "source-offline":
+	case "source-offline", causeSetBack:
 		return "source.offline", "offline"
 	case "receiver-offline", "vm-late":
 		return "new-vm.silent", "offline"
@@ -391,9 +415,15 @@ func notifyKind(r *machineRow) (kind, category string) {
 		return "destination.unusable", "platform"
 	case "handover":
 		return "handover.failed", "problem"
+	case causePlanHeld, "vm-claimed", "vm-new-address":
+		// A claimed new VM waits for an answer, also while it is silent.
+		return "machine.waiting", "problem"
 	case "failed":
 		if strings.HasPrefix(r.Cause, "failed:power.source-off") || strings.HasPrefix(r.Cause, "failed:hook.") {
 			return "cutover.held", "problem"
+		}
+		if r.Cause == "failed:"+stepClock {
+			return "machine.waiting", "problem"
 		}
 		return "machine.failed", "problem"
 	}
@@ -452,13 +482,37 @@ func (m *Manager) notifyWatch(now time.Time) {
 		s := n.seen[r.ID]
 		if s == nil {
 			s = &seenRow{key: key, since: now, told: base || key == "done" || key == "", quiet: base && kind != ""}
+			switch {
+			case !s.quiet:
+			case r.atStart:
+				s.quiet, s.told = false, false // the start of this manager stopped its cutover
+			case r.Cause == causePlanHeld || strings.HasPrefix(r.Cause, "failed:"):
+				// The first says what will happen, the second hides no other
+				// trouble, as a silent source does. What comes of them is news:
+				// that the cutover then did not start, or fails elsewhere.
+				s.quiet = false
+				s.tell(kind, r.Cause)
+			case cat == "offline" && now.Sub(r.heard) < offAfter:
+				// Silent for less than is waited for: it was not told yet.
+				s.quiet, s.told = false, false
+			}
 			n.seen[r.ID] = s
-		} else if s.key != key {
+		} else if s.quiet && (r.State != s.state || r.wrongs != s.wrong || r.LastPass != nil && r.LastPass.After(s.since)) {
+			// Its job did something since the watch began: what is wrong now is
+			// not from before. A source that a cutover had just shut down when the
+			// manager was started anew was only silent at the first look. A job can
+			// also go on and stop elsewhere between two looks (a short final copy,
+			// then a hook that does not answer), or its source, which was to be
+			// started when its reader reports again, could not be.
+			s.quiet, s.key = false, ""
+		}
+		s.state, s.wrong = r.State, r.wrongs
+		if s.key != key {
 			was := s.key
 			if key == "" || key == "done" {
 				s.over()
 			}
-			s.key, s.since, s.told = key, now, key == "" || s.toldKind(kind)
+			s.key, s.since, s.told = key, now, key == "" || s.toldKind(kind, r.Cause)
 			if key == "done" {
 				s.told = true
 				if !base && was != "done" {
@@ -476,8 +530,12 @@ func (m *Manager) notifyWatch(now time.Time) {
 		if now.Sub(s.since) < wait {
 			continue
 		}
-		s.tell(kind)
-		evs = append(evs, notifyEvent{Kind: kind, Category: cat, At: now.UTC(), ID: r.ID, Name: r.Name, Wave: r.Wave, Cause: r.Cause, Detail: r.Detail})
+		s.tell(kind, r.Cause)
+		ev := notifyEvent{Kind: kind, Category: cat, At: now.UTC(), ID: r.ID, Name: r.Name, Wave: r.Wave, Cause: r.Cause, Detail: r.Detail}
+		if kind == "cutover.missed" {
+			ev.Detail, ev.Asked = r.missed.Why, r.missed.Asked
+		}
+		evs = append(evs, ev)
 	}
 	for id := range n.seen {
 		if !here[id] {
@@ -582,7 +640,16 @@ func notifyMessages(evs []notifyEvent, managerID, managerName, console string, n
 	return out
 }
 
-// notifyText is the one plain sentence of a message.
+// needYou: "1 needs you", "3 need you".
+func needYou(n int) string {
+	if n == 1 {
+		return "1 needs you"
+	}
+	return fmt.Sprintf("%d need you", n)
+}
+
+// notifyText is what a message says, in plain sentences: which machine, what is
+// the case, and what its page says of it; of many machines the first names.
 func notifyText(g *notifyGroup, msg *NotifyMessage, names []string) string {
 	n := len(g.evs)
 	first := g.evs[0]
@@ -594,6 +661,10 @@ func notifyText(g *notifyGroup, msg *NotifyMessage, names []string) string {
 	if more := n - len(names); more > 0 && len(names) > 0 {
 		list += fmt.Sprintf(" and %d more", more)
 	}
+	machines := ""
+	if list != "" {
+		machines = ". Machines: " + list
+	}
 	what := msg.CauseText
 	switch {
 	case g.text != "":
@@ -603,14 +674,16 @@ func notifyText(g *notifyGroup, msg *NotifyMessage, names []string) string {
 			}
 			return g.text
 		}
-		return fmt.Sprintf("%d machines%s: %s: %s", n, inWave, g.text, list)
+		return fmt.Sprintf("%d machines%s: %s%s", n, inWave, g.text, machines)
 	case g.kind == "wave.done":
 		c := first.Counts
-		if c == nil {
+		switch {
+		case c == nil:
 			return "Wave " + first.Wave + " is finished"
-		}
-		if c.Problems > 0 {
-			return fmt.Sprintf("Wave %s: nothing moves by itself any more. %d of %d machines are cut over, %d need you", first.Wave, c.Done, c.Machines, c.Problems)
+		case c.Problems > 0:
+			return fmt.Sprintf("Wave %s: %d of %d machines are cut over, %s. Nothing in it goes on by itself", first.Wave, c.Done, c.Machines, needYou(c.Problems))
+		case c.Machines == 1:
+			return fmt.Sprintf("Wave %s is finished: its machine is cut over", first.Wave)
 		}
 		return fmt.Sprintf("Wave %s is finished: all %d machines are cut over", first.Wave, c.Machines)
 	case g.kind == "cutover.done":
@@ -623,22 +696,32 @@ func notifyText(g *notifyGroup, msg *NotifyMessage, names []string) string {
 		}
 		return fmt.Sprintf("%d machines%s are cut over: %s", n, inWave, list)
 	case g.kind == "cutover.missed":
-		if n == 1 {
-			return first.Name + inWave + ": its planned cutover did not start. Nothing was changed; plan it again or cut over by hand"
+		if n > 1 {
+			return fmt.Sprintf("%d machines%s: their cutovers did not start. Their sources were left as they were; each machine's page says why%s", n, inWave, machines)
 		}
-		return fmt.Sprintf("%d machines%s: their planned cutovers did not start. Nothing was changed: %s", n, inWave, list)
+		s := ": its planned cutover did not start"
+		if first.Asked {
+			s = ": its cutover did not get to its final copy"
+		}
+		if d := strings.TrimSuffix(strings.TrimSpace(first.Detail), "."); d != "" {
+			s += ": " + truncRunes(d, 300)
+		}
+		return first.Name + inWave + s + ". The source was left as it was. Plan it again, or cut over now"
+	}
+	if n > 1 {
+		if what == "" {
+			what = "Their pages in the console say why"
+		}
+		return fmt.Sprintf("%d machines%s need you. %s%s", n, inWave, what, machines)
 	}
 	if what == "" {
-		what = "needs a person"
+		what = "Its page in the console says why"
 	}
-	if n == 1 {
-		s := first.Name + inWave + " needs you: " + what
-		if d := strings.TrimSpace(first.Detail); d != "" && !strings.Contains(what, d) {
-			s += ". " + truncRunes(d, 300)
-		}
-		return s
+	s := first.Name + inWave + " needs you. " + what
+	if d := strings.TrimSpace(first.Detail); d != "" && !strings.Contains(what, d) {
+		s += ". " + sentenceStart(truncRunes(d, 300))
 	}
-	return fmt.Sprintf("%d machines%s need you: %s: %s", n, inWave, what, list)
+	return s
 }
 
 func pathEscape(s string) string {
@@ -683,12 +766,15 @@ func (m *Manager) notifyTarget(d *NotifyDest) notifyTarget {
 // (the lab, 2026-12-10: "cutover.held" arrived 15 s after the new VM was
 // started, in the same message batch as "cutover.done"). What happened
 // (a finished cutover or wave, a line of another part of the manager) is
-// always sent. n.mu held.
+// always sent. What is left out does not count as told. n.mu held.
 func stillSo(evs []notifyEvent, seen map[string]*seenRow) []notifyEvent {
 	out := evs[:0:0]
 	for _, ev := range evs {
 		if ev.ID != "" && ev.Text == "" && ev.Kind != "cutover.done" && ev.Kind != "wave.done" {
 			if s := seen[ev.ID]; s == nil || s.key != ev.Kind+"|"+ev.Cause {
+				if s != nil {
+					s.untell(ev.Kind, ev.Cause)
+				}
 				continue
 			}
 		}
@@ -729,6 +815,14 @@ func (m *Manager) notifyFlush() {
 	}
 }
 
+// earlierMessages: how many, as the beginning of a sentence.
+func earlierMessages(n int) string {
+	if n == 1 {
+		return "1 earlier message was"
+	}
+	return fmt.Sprintf("%d earlier messages were", n)
+}
+
 // notifyQueue applies a destination's hourly limit and its bounded line,
 // then sends in the background, one message at a time per destination.
 func (m *Manager) notifyQueue(t notifyTarget, msgs []*NotifyMessage, perHour, dropped int) {
@@ -758,12 +852,12 @@ func (m *Manager) notifyQueue(t notifyTarget, msgs []*NotifyMessage, perHour, dr
 		ds.pending++
 		if ds.held > 0 {
 			msg.HeldBack = ds.held
-			msg.Text = fmt.Sprintf("(%d earlier messages were held back: this destination's limit is %d an hour.) %s", ds.held, perHour, msg.Text)
+			msg.Text = fmt.Sprintf("(%s not sent: this destination gets at most %d an hour. Today in the console shows what needs you.) %s", earlierMessages(ds.held), perHour, msg.Text)
 			ds.held = 0
 		}
 		if len(ds.sent) >= perHour {
 			msg.LimitReached = true
-			msg.Text += fmt.Sprintf(" (This is message %d of %d this hour: more are held back until %s. Look at Today in the console.)", perHour, perHour, ds.sent[0].Add(time.Hour).Local().Format("15:04"))
+			msg.Text += fmt.Sprintf(" (This is message %d of %d this hour. No more come until %s: look at Today in the console.)", perHour, perHour, clockAt(ds.sent[0].Add(time.Hour)))
 		}
 		send = append(send, msg)
 	}

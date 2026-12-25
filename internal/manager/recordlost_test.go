@@ -84,7 +84,7 @@ func TestNoRecordWhy(t *testing.T) {
 // differs" twice and still "(the record says whether it did)".
 func TestGoBackLineAfterReimage(t *testing.T) {
 	j := &Job{ID: "a", Name: "a", State: "failed", FailedStep: stepGoBack}
-	b := &WentBack{VM: "the new VM \"a\" was powered off through its platform", Source: "The source's reader was told to start the source VM again" + goBackAsked}
+	b := &WentBack{VM: "the new VM \"a\" was powered off through its platform", Source: "The source VM is started again through its platform" + goBackAsked}
 	j.Back = b
 	j.Detail = "went back after the cutover: " + b.VM + ". " + b.Source + ". " + goBackAgain + goBackCompare + ". Until then, what was written on the new VM since the cutover is on its disks only"
 	m := &Manager{}
@@ -92,7 +92,7 @@ func TestGoBackLineAfterReimage(t *testing.T) {
 	if n := strings.Count(j.Detail, "compares"); n != 1 {
 		t.Fatalf("said %d times: %q", n, j.Detail)
 	}
-	if strings.Contains(j.Detail, "the record says whether it did") || !strings.Contains(j.Detail, "it has not said yet that it did") || !strings.Contains(b.Source, "it has not said yet") {
+	if strings.Contains(j.Detail, "the log says whether") || !strings.Contains(j.Detail, "that is not confirmed yet") || !strings.Contains(b.Source, "that is not confirmed yet") {
 		t.Fatalf("detail %q source %q", j.Detail, b.Source)
 	}
 }

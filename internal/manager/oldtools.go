@@ -180,14 +180,14 @@ func oldToolsDetail(ts []OldTool) string {
 		case "removing":
 			parts = append(parts, o.label()+" is being uninstalled in the new VM")
 		case "not-reported":
-			parts = append(parts, o.label()+": no word from the new VM whether it was uninstalled")
+			parts = append(parts, o.label()+": the new VM has not said whether it was uninstalled")
 		case "failed":
-			parts = append(parts, o.label()+" is STILL INSTALLED (the uninstall failed)")
+			parts = append(parts, o.label()+" is still installed (its uninstall failed)")
 		case "manual":
-			parts = append(parts, o.label()+" is left for a person to uninstall")
+			parts = append(parts, o.label()+" is still installed: uninstall it yourself")
 		case "removed":
 			if o.NetChanged {
-				parts = append(parts, o.label()+" was uninstalled, and an address is no longer on its card: look at the network of the new VM")
+				parts = append(parts, o.label()+" was uninstalled, and an IP address is missing on its card since: look at the network of the new VM")
 			}
 		}
 	}
@@ -206,9 +206,14 @@ func (m *Manager) oldToolsSet(j *Job, f func()) {
 	if before == after {
 		return
 	}
+	i := strings.Index(j.Detail, oldToolsSeg)
 	switch {
-	case before != "" && strings.Contains(j.Detail, before):
-		j.Detail = strings.Replace(j.Detail, before, after, 1)
+	case i >= 0: // also as an earlier release worded it
+		rest := ""
+		if k := strings.Index(j.Detail[i:], "; guest tools:"); k >= 0 {
+			rest = j.Detail[i+k:]
+		}
+		j.Detail = j.Detail[:i] + after + rest
 	case before == "" && j.State == "done":
 		// Before the guest tools' piece, which is cut and written again
 		// as answers come (toolsReportIn).
@@ -240,7 +245,7 @@ func (m *Manager) oldToolsNote(j *Job, started bool) {
 		case "manual":
 			j.addLog("old platform tools: " + o.label() + " is still installed in the new VM and hcimig does not uninstall it: " + o.Why)
 		case "failed":
-			j.addLog("old platform tools: " + o.label() + " could NOT be removed: " + o.Why)
+			j.addLog("old platform tools: " + o.label() + " could not be removed: " + o.Why)
 		}
 	}
 }
@@ -268,9 +273,9 @@ func (m *Manager) oldToolsTick() {
 				was := o.State
 				t := now
 				o.State, o.At = "not-reported", &t
-				o.Why = fmt.Sprintf("no report came from the new VM within %d minutes of its start (normal when it cannot reach the manager). Look in the new VM: Programs and Features shows whether %s is still installed, and %s has the uninstall's own account", int(oldToolsWait.Minutes()), o.Name, oldToolsLog)
+				o.Why = fmt.Sprintf("no report came from the new VM within %d minutes of its start (normal when it cannot reach the manager). Look in the new VM: Programs and Features shows whether %s is still installed, and %s is the log of the uninstall", int(oldToolsWait.Minutes()), o.Name, oldToolsLog)
 				if was == "removing" {
-					o.Why = fmt.Sprintf("the new VM reported the uninstall starting and nothing since (%d minutes after its start). Look in the new VM: Programs and Features shows whether %s is still installed, and %s has the uninstall's own account", int(oldToolsWait.Minutes()), o.Name, oldToolsLog)
+					o.Why = fmt.Sprintf("the new VM reported the uninstall starting and nothing since (%d minutes after its start). Look in the new VM: Programs and Features shows whether %s is still installed, and %s is the log of the uninstall", int(oldToolsWait.Minutes()), o.Name, oldToolsLog)
 				}
 				msg := "old platform tools: " + o.label() + ": " + o.Why
 				m.jt(j).Event(trace.Info, "oldtools.not-reported", msg, trace.F{"product": o.Name, "version": o.Version, "was": was})
@@ -386,7 +391,7 @@ func (m *Manager) oldToolsIn(j *Job, ev string, in *toolsReportIn, now time.Time
 			msg = fmt.Sprintf("old platform tools: %s reports %s: %s", vm, o.label(), o.Why)
 			if o.NetChanged {
 				lvl = trace.Warn
-				o.Why += ". LOOK AT THE NETWORK of the new VM: after the uninstall an address was no longer on its card (" + oldToolsLog + " names it)"
+				o.Why += ". Look at the network of the new VM: since the uninstall an IP address is missing on its card (" + oldToolsLog + " names it)"
 				msg = fmt.Sprintf("old platform tools: %s reports %s: %s", vm, o.label(), o.Why)
 			}
 		case "old-left":
@@ -394,11 +399,11 @@ func (m *Manager) oldToolsIn(j *Job, ev string, in *toolsReportIn, now time.Time
 			o.State = "kept"
 			switch {
 			case stage["on-vmware"]:
-				o.Why = "the new system runs on VMware: its tools stay, and their services have their automatic start back"
+				o.Why = "the new system runs on VMware: its tools stay, and their services start automatically again"
 			case stage["in-use"]:
-				o.Why = "a disk controller or network card of the new machine works with a VMware driver: the tools stay (their uninstall would take that driver away), and their services have their automatic start back"
+				o.Why = "a disk controller or network card of the new machine works with a VMware driver: the tools stay (their uninstall would take that driver away), and their services start automatically again"
 			default:
-				o.Why = "left installed by the first start (" + oldToolsLog + " says why)"
+				o.Why = "left installed at the first start (" + oldToolsLog + " says why)"
 			}
 			msg = fmt.Sprintf("old platform tools: %s reports %s was left installed: %s", vm, o.label(), o.Why)
 		case "old-failed":
@@ -421,8 +426,8 @@ func (m *Manager) oldToolsIn(j *Job, ev string, in *toolsReportIn, now time.Time
 			} else if stage["plain"] {
 				o.Method = "plain"
 			}
-			o.Why += ". Its services stay disabled. Uninstall it at the new VM's console (Programs and Features); the uninstall's account is " + oldToolsLog + " and the installer's own log " + oldToolsMsiLog
-			msg = fmt.Sprintf("old platform tools: %s reports %s is STILL INSTALLED: %s", vm, o.label(), o.Why)
+			o.Why += ". Its services stay disabled. Uninstall it at the new VM's console (Programs and Features); the log of the uninstall is " + oldToolsLog + " and the installer's own log " + oldToolsMsiLog
+			msg = fmt.Sprintf("old platform tools: %s reports %s is still installed: %s", vm, o.label(), o.Why)
 		}
 	})
 	m.jt(j).Event(lvl, step, msg, f)

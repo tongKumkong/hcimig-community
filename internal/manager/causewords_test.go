@@ -13,6 +13,7 @@ func TestCauseWords(t *testing.T) {
 		"collector-offline:col-north": {"cause.collector-offline", map[string]string{"collector": "col-north"}},
 		"source-offline:local":        {"cause.source-offline.local", nil},
 		"source-offline:site-east":    {"cause.source-offline", map[string]string{"where": "site-east"}},
+		"source-set-back":             {"cause.source-set-back", nil},
 		"receiver-offline:hci-a":      {"cause.receiver-offline", map[string]string{"destination": "hci-a"}},
 		"connection-locked:vc-north":  {"cause.connection-locked", map[string]string{"connection": "vc-north"}},
 		"destination-blocked:hci-a":   {"cause.destination-blocked", map[string]string{"destination": "hci-a"}},
@@ -20,6 +21,15 @@ func TestCauseWords(t *testing.T) {
 		"handover:admin":              {"cause.handover.admin", nil},
 		"handover:tenant-one":         {"cause.handover", map[string]string{"tenant": "tenant-one"}},
 		"retrying:copy.disk":          {"cause.retrying", map[string]string{"step": "copy.disk"}},
+		"retrying:source.space":       {"cause.wait.space", nil},
+		"retrying:source.held":        {"cause.wait.held", nil},
+		"retrying:source.gone":        {"cause.wait.gone", nil},
+		"retrying:source.silent":      {"cause.wait.silent", nil},
+		"retrying:source.moved":       {"cause.wait.moved", nil},
+		"failed:pass.done":            {"cause.failed.copy", nil},
+		"retrying:pass.done":          {"cause.retrying.copy", nil},
+		"retrying:source.away":        {"cause.wait.away", nil},
+		"failed:source.held":          {"cause.failed", map[string]string{"step": "source.held"}},
 		"failed:finalize.initramfs":   {"cause.failed", map[string]string{"step": "finalize.initramfs"}},
 	} {
 		if got := causeParts(cause); !reflect.DeepEqual(got, want) {

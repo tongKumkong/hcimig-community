@@ -354,7 +354,7 @@ func (m *Manager) hookTaken(j *Job, c *hookCall, res outResult) error {
 	}
 	tail := ". The cutover was not started; nothing was changed"
 	if c.point == hookStart {
-		tail = ". The new VM was NOT started"
+		tail = ". The new VM was not started"
 	}
 	j.logStep(trace.Warn, "hook."+c.point, trace.PhFail, strings.ToUpper(e.Error()[:1])+e.Error()[1:]+tail, f)
 	return e
@@ -410,7 +410,7 @@ func (m *Manager) hookHeldState(j *Job) {
 		}
 	}
 	j.State = "failed"
-	j.Detail = "the new VM is ready on its own disk but was not started: the cutover hook before the start " + why + ". " + sentenceStart(m.heldSrcState(j)) + ". When the hook's side is in order, ask it again; or start the new VM on your own word"
+	j.Detail = "the new VM is ready but was not started: the cutover hook before the start " + why + ". " + sentenceStart(m.heldSrcState(j)) + ". When that is put right, ask the hook again, or start the new VM without it"
 	j.addLog(j.Detail)
 	j.failStep("hook.before-start")
 }
@@ -462,13 +462,13 @@ func (m *Manager) hookAfterCutover(j *Job, started bool) {
 		if res.ok() {
 			j.logStep(trace.Info, "hook."+c.point, trace.PhOK, who+" was told: "+res.words(), f)
 		} else {
-			j.logStep(trace.Warn, "hook."+c.point, trace.PhFail, fmt.Sprintf("%s could not be told (%d tries): %s. The cutover is finished all the same: do by hand what that hook does", who, tries, res.words()), f)
-			m.notify("problem", "hook.after-failed", j, "the hook after its cutover could not be told ("+res.words()+"): do by hand what that hook does")
+			j.logStep(trace.Warn, "hook."+c.point, trace.PhFail, fmt.Sprintf("%s could not be told (%d tries): %s. The cutover is finished all the same: do yourself what that hook does", who, tries, res.words()), f)
+			m.notify("problem", "hook.after-failed", j, "the hook after its cutover could not be told ("+res.words()+"). Do yourself what that hook does")
 			if j.State == "done" && j.Check != nil {
 				j.Check.Told = checkLook // told just above, not twice
 				// One verdict for the console, the command line and the
 				// report: the machine needs a look (lab, 2026-12-10).
-				m.checkRow(j, rowHook, rowLook, fmt.Sprintf("%s could not be told (%d tries): %s. Do by hand what that hook does", who, tries, res.words()))
+				m.checkRow(j, rowHook, rowLook, fmt.Sprintf("%s could not be told that this machine is cut over (%d tries): %s. Do yourself what that hook does", who, tries, res.words()))
 			}
 		}
 		m.save()
@@ -508,7 +508,7 @@ func (m *Manager) plannedAfterHook(id string, at time.Time) {
 	if err != nil {
 		j.CutoverPlan, j.PlanWait = nil, ""
 		j.PlanMissed = &PlanMiss{At: at, Why: err.Error(), When: time.Now().UTC()}
-		j.logStep(trace.Warn, "cutover.plan", trace.PhFail, fmt.Sprintf("the cutover planned for %s was NOT started: %s. Nothing was changed. Plan it again, or cut over by hand",
+		j.logStep(trace.Warn, "cutover.plan", trace.PhFail, fmt.Sprintf("the cutover planned for %s was not started: %s. Nothing was changed. Plan it again, or cut over now",
 			at.Format("2006-01-02 15:04 MST"), err.Error()), trace.F{"at": at, "why": err.Error()})
 		m.save()
 		return

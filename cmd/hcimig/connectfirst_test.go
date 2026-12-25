@@ -160,7 +160,7 @@ func TestNoPauseBeforeTheNewVMAnswers(t *testing.T) {
 		if n := atomic.LoadInt32(&f.opens); n != 0 {
 			t.Fatalf("%s: the source was opened (its writes paused) %d time(s) with no link to the new VM", name, n)
 		}
-		if out := said.String(); !strings.Contains(out, "attempt 2 of 2") || !strings.Contains(out, "This machine's writes are NOT paused") {
+		if out := said.String(); !strings.Contains(out, "attempt 2 of 2") || !strings.Contains(out, "This machine's writes are not paused") {
 			t.Fatalf("%s: what the agent said:\n%s", name, out)
 		}
 	}
@@ -182,7 +182,7 @@ func TestPauseComesAfterTheHandshake(t *testing.T) {
 	if _, err := runPassCtl(lt.With("job1", 1), f.pass(), addr, "job1", tok, true, nil, a.sendOptions(nil), 2, nil, newPassCtl("job1", 1)); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(before, "the new VM answered, so this machine's writes are paused now") {
+	if !strings.Contains(before, "the new VM answered, so this machine's writes can be paused for the copy") {
 		t.Fatalf("the source was opened before the new VM answered; said until then:\n%s", before)
 	}
 	if atomic.LoadInt32(&f.opens) != 1 || atomic.LoadInt32(&f.releases) != 1 {

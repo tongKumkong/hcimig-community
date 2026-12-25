@@ -13,17 +13,26 @@ import (
 
 // VMSummary is one line of ListVMs.
 type VMSummary struct {
-	Ref            string // managed object id, e.g. "vm-42" (vCenter) or "12" (ESXi)
-	Name           string
-	PowerState     string // poweredOn | poweredOff | suspended
-	GuestFullName  string
-	CPUs           int
-	MemoryMB       int64
-	DiskBytes      int64 // sum of virtual disk capacities
-	Disks          int
-	HasSnapshots   bool
+	Ref           string // managed object id, e.g. "vm-42" (vCenter) or "12" (ESXi)
+	Name          string
+	PowerState    string // poweredOn | poweredOff | suspended
+	GuestFullName string
+	CPUs          int
+	MemoryMB      int64
+	DiskBytes     int64 // sum of virtual disk capacities
+	Disks         int
+	HasSnapshots  bool
+	// OnlyNFC: a disk's own settings leave no way to it but the host's NFC
+	// service (isFile). So does a datastore that keeps disks as objects:
+	// diskOn names those its disks are on.
+	OnlyNFC        bool
+	diskOn         []string
 	Template       bool
 	ChangeTracking bool
+	Filters        []string // the I/O filters of its disks (vdisk.Filters)
+	// ManagedBy: the product that made this VM and looks after it, by the key it
+	// is registered under in vCenter (config.managedBy); "" for most.
+	ManagedBy string
 	// Where it lives (origin.go): "" / nil when not known.
 	Datacenter, Cluster, Host string
 	Folder                    string   // folder path below the datacenter, "a/b"
@@ -43,6 +52,13 @@ type VMSummary struct {
 
 func vmRef(id string) moRef { return moRef{Type: "VirtualMachine", Value: id} }
 
+// speaks: the interface spoken with this server is of this major version or
+// later. A server refuses a whole question for one property it does not know.
+func (c *Client) speaks(major int) bool {
+	n, err := strconv.Atoi(strings.SplitN(c.version, ".", 2)[0])
+	return err == nil && n >= major
+}
+
 // ListVMs lists every virtual machine visible to the user.
 func (c *Client) ListVMs() ([]VMSummary, error) {
 	ctx, cancel := ctxTimeout(10 * time.Minute)
@@ -60,10 +76,13 @@ func (c *Client) ListVMs() ([]VMSummary, error) {
 	}()
 	trav := `<selectSet xsi:type="TraversalSpec">` + tag("name", "traverseView") + tag("type", "ContainerView") +
 		tag("path", "view") + tag("skip", "false") + `</selectSet>`
-	spec := propSpec("VirtualMachine", "name", "runtime.powerState", "config.guestFullName", "config.guestId", "config.hardware.numCPU",
+	paths := []string{"name", "runtime.powerState", "config.guestFullName", "config.guestId", "config.hardware.numCPU",
 		"config.hardware.memoryMB", "config.hardware.device", "config.template", "config.changeTrackingEnabled", "snapshot",
-		"runtime.host", "parent", "datastore", "config.uuid", "config.instanceUuid", "config.annotation", "customValue") +
-		objSpec(view, true, trav)
+		"runtime.host", "parent", "datastore", "config.uuid", "config.instanceUuid", "config.annotation", "customValue"}
+	if c.speaks(5) {
+		paths = append(paths, "config.managedBy")
+	}
+	spec := propSpec("VirtualMachine", paths...) + objSpec(view, true, trav)
 	fields := c.fieldNames(ctx)
 	ents, eerr := c.entities(ctx)
 	if eerr != nil {
@@ -88,13 +107,26 @@ func (c *Client) ListVMs() ([]VMSummary, error) {
 			Notes:          clipText(p["config.annotation"].str(), NotesMax),
 			Attrs:          customValues(p["customValue"], fields),
 		}
+		if by := p["config.managedBy"]; by != nil {
+			s.ManagedBy = clipText(by.str("extensionKey"), 100)
+		}
 		var nics []nicDev
 		if dv := p["config.hardware.device"]; dv != nil {
 			devs := parseDevices(dv.Kids)
+			var on vmInfo
+			if sn := p["snapshot"]; sn != nil {
+				walkSnapshots(sn.children("rootSnapshotList"), &on.Snapshots)
+			}
 			for _, d := range devs.disks {
 				s.DiskBytes += d.Capacity
 				s.Disks++
+				d.HasParent = d.HasParent && !on.onlyOurs()
+				s.OnlyNFC = s.OnlyNFC || !d.isFile()
+				if ds, _, err := parseDSPath(d.FileName); err == nil {
+					s.diskOn = append(s.diskOn, ds)
+				}
 			}
+			s.Filters = devs.filters()
 			nics = devs.nics
 		}
 		var dss []*node
@@ -111,6 +143,49 @@ func (c *Client) ListVMs() ([]VMSummary, error) {
 	c.readTags(ctx, out)
 	sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
 	return out, nil
+}
+
+// FindVM finds the one VM with this id or name. name is what the caller knows
+// it by ("" when it does not): when the VM with that id has it, there is no
+// doubt which one is meant, and the inventory is not listed (5,000 VMs are 49
+// calls and 53 MiB, for every reader at once when a collector starts again).
+func (c *Client) FindVM(ref, name string) (v VMSummary, err error) {
+	if name != "" {
+		if v, ok := c.vmByID(ref); ok && !v.Template && strings.EqualFold(v.Name, name) {
+			return v, nil
+		}
+	}
+	vms, err := c.ListVMs()
+	if err != nil {
+		return v, err
+	}
+	n := 0
+	for _, x := range vms {
+		if x.Ref == ref || strings.EqualFold(x.Name, ref) {
+			v = x
+			n++
+		}
+	}
+	if n != 1 {
+		return v, fmt.Errorf("VM %q: %d matches on this server (use --list-vms to see names and ids)", ref, n)
+	}
+	if v.Template {
+		return v, fmt.Errorf("%q is a template, not a VM", ref)
+	}
+	return v, nil
+}
+
+// vmByID reads what a reader has to know of the VM with this id before its
+// first copy.
+func (c *Client) vmByID(ref string) (v VMSummary, ok bool) {
+	ctx, cancel := ctxTimeout(2 * time.Minute)
+	defer cancel()
+	p, err := c.props(ctx, vmRef(ref), "name", "runtime.powerState", "config.template", "config.changeTrackingEnabled")
+	if err != nil {
+		return v, false
+	}
+	return VMSummary{Ref: ref, Name: p["name"].str(), PowerState: p["runtime.powerState"].str(), Template: p["config.template"].bool(),
+		ChangeTracking: p["config.changeTrackingEnabled"].bool()}, true
 }
 
 // readTags adds the tags of the listed VMs (tags.go). Only vCenter has
@@ -165,6 +240,24 @@ type vdisk struct {
 	ChangeID    string
 	ContentID   string // backing contentId as the API reports it (may lag behind the descriptor)
 	Ctrl        controller
+	// Filters: the ids of the I/O filters in the host that its reads and writes
+	// go through, as a product for replication or continuous backup puts them
+	// there; without ESXi's own for the limits of a storage policy.
+	Filters []string
+}
+
+// filters names the I/O filters of all disks, each once.
+func (ds devices) filters() (ids []string) {
+	seen := map[string]bool{}
+	for _, d := range ds.disks {
+		for _, id := range d.Filters {
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
 }
 
 type devices struct {
@@ -226,6 +319,11 @@ func parseDevices(list []*node) devices {
 			if vd.Label == "" {
 				vd.Label = fmt.Sprintf("disk %d", key)
 			}
+			for _, f := range d.children("iofilter") {
+				if id := f.str(); id != "" && !strings.HasPrefix(id, "VMW_spm") {
+					vd.Filters = append(vd.Filters, id)
+				}
+			}
 			ds.disks = append(ds.disks, vd)
 		case d.child("macAddress") != nil || strings.Contains(t, "Ethernet") || strings.Contains(t, "Vmxnet") || strings.Contains(t, "E1000"):
 			b := d.child("backing")
@@ -258,42 +356,56 @@ func parseDevices(list []*node) devices {
 }
 
 type snapInfo struct {
-	Ref  moRef
-	Name string
-	Desc string
+	Ref     moRef
+	Name    string
+	Desc    string
+	Created time.Time // zero: not said
 }
 
 func walkSnapshots(list []*node, out *[]snapInfo) {
 	for _, s := range list {
-		*out = append(*out, snapInfo{Ref: s.child("snapshot").ref(), Name: s.str("name"), Desc: s.str("description")})
+		at, _ := time.Parse(time.RFC3339, s.str("createTime"))
+		*out = append(*out, snapInfo{Ref: s.child("snapshot").ref(), Name: s.str("name"), Desc: s.str("description"), Created: at})
 		walkSnapshots(s.children("childSnapshotList"), out)
 	}
 }
 
 // vmInfo is everything Inventory and Open need about a VM.
 type vmInfo struct {
-	Ref      moRef
-	Name     string
-	Host     string // the ESXi host it runs on
-	Power    string
-	Guest    string
-	CPUs     int
-	MemoryMB int64
-	Firmware string
-	Template bool
-	CBT      bool
+	Ref  moRef
+	Name string
+	Host string // the ESXi host it runs on
+	// HostRef: that host's object.
+	HostRef moRef
+	// HostVersion, HostBuild: of that host ("6.0.0", "3029758"); "" when it
+	// cannot be read.
+	HostVersion, HostBuild string
+	Power                  string
+	Guest                  string
+	CPUs                   int
+	MemoryMB               int64
+	Firmware               string
+	Template               bool
+	CBT                    bool
 	// HW: the virtual hardware version ("vmx-04" = 4), 0 when not said.
 	HW          int
 	Tools       string // guest.toolsRunningStatus
 	BootDiskKey int32  // from bootOptions.bootOrder, 0 if none
 	Devices     devices
 	Snapshots   []snapInfo
-	Datastores  map[string]datastore // by moref value
-	Networks    map[string]string    // DV port group key or network moref -> name
+	// Now: the server's clock, which dated them; asked for when one is another
+	// program's (young).
+	Now        time.Time
+	Datastores map[string]datastore // by moref value
+	Networks   map[string]string    // DV port group key or network moref -> name
 	// AllStores: every datastore the VM has a file on; SnapDir: its
 	// snapshot directory, "[datastore] dir" (space.go).
 	AllStores []moRef
 	SnapDir   string
+	// Tasks: what vSphere did or does with the VM lately; NoSnapshot: the
+	// call that takes a snapshot is switched off for it now (busy.go).
+	Tasks      []moRef
+	NoSnapshot bool
 }
 
 type datastore struct {
@@ -305,7 +417,7 @@ type datastore struct {
 
 var vmPaths = []string{"name", "runtime.host", "runtime.powerState", "config.guestFullName", "config.guestId", "config.hardware", "config.firmware",
 	"config.template", "config.changeTrackingEnabled", "config.bootOptions", "snapshot", "guest.toolsRunningStatus", "network",
-	"datastore", "config.files.snapshotDirectory", "config.version"}
+	"datastore", "config.files.snapshotDirectory", "config.version", "recentTask", "disabledMethod"}
 
 func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
 	ref := vmRef(id)
@@ -335,12 +447,21 @@ func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
 			}
 		}
 	}
+	for _, k := range p["recentTask"].children("ManagedObjectReference") {
+		v.Tasks = append(v.Tasks, k.ref())
+	}
+	for _, k := range p["disabledMethod"].children("string") {
+		v.NoSnapshot = v.NoSnapshot || k.str() == "CreateSnapshot_Task"
+	}
 	// The ESXi host the VM runs on, by name; its id when the name cannot
 	// be read (that still tells two hosts apart).
 	if h := p["runtime.host"]; h != nil && h.ref().Value != "" {
-		v.Host = h.ref().Value
-		if hp, err := c.props(ctx, h.ref(), "name"); err == nil && hp["name"].str() != "" {
-			v.Host = hp["name"].str()
+		v.Host, v.HostRef = h.ref().Value, h.ref()
+		if hp, err := c.props(ctx, h.ref(), "name", "summary.config.product"); err == nil {
+			if n := hp["name"].str(); n != "" {
+				v.Host = n
+			}
+			v.HostVersion, v.HostBuild = hp["summary.config.product"].str("version"), hp["summary.config.product"].str("build")
 		}
 	}
 	v.Firmware = "bios"
@@ -358,6 +479,9 @@ func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
 	}
 	if s := p["snapshot"]; s != nil {
 		walkSnapshots(s.children("rootSnapshotList"), &v.Snapshots)
+	}
+	if len(v.foreign()) > 0 {
+		v.Now, _ = time.Parse(time.RFC3339, c.serverTime(ctx))
 	}
 	// Datastores of the disks: type (vSAN/vVol detection), name and the
 	// datacenter path needed for /folder URLs.
@@ -440,6 +564,26 @@ func (c *Client) datastore(ctx context.Context, r moRef) (datastore, error) {
 	return ds, nil
 }
 
+// seSparse: the thin format of linked clones (Horizon).
+const seSparse = "VirtualDiskSeSparseBackingInfo"
+
+// onlyNFC: no file holds what the VM sees on this disk. vSAN and vVol keep a
+// disk as an object, the file of an encrypted one is ciphertext, and one with
+// a parent holds only what was written since. The host's NFC service opens the
+// disk itself, whatever it is made of.
+func (v *vmInfo) onlyNFC(d vdisk) bool {
+	return !d.isFile() || objectStore(v.Datastores[d.Datastore.Value].Type)
+}
+
+// isFile: as far as the disk's own settings tell, a file holds what the VM sees.
+func (d vdisk) isFile() bool { return !d.Encrypted && !d.HasParent && d.BackingType != seSparse }
+
+// objectStore: a datastore of this type (summary.type) keeps disks as objects.
+func objectStore(t string) bool {
+	t = strings.ToLower(t)
+	return strings.HasPrefix(t, "vsan") || t == "vvol"
+}
+
 // diskProblem explains why a disk cannot be read agentlessly, or "".
 func (v *vmInfo) diskProblem(d vdisk, needSnapshot bool) string {
 	ds := v.Datastores[d.Datastore.Value]
@@ -449,22 +593,14 @@ func (v *vmInfo) diskProblem(d vdisk, needSnapshot bool) string {
 		return "is a raw device mapping (RDM); its data is on a LUN, not in a VMDK file, and cannot be read through the datastore. Migrate this VM with the in-guest agent, or Storage vMotion the RDM to a VMDK first"
 	case strings.Contains(d.BackingType, "RawDisk") || strings.Contains(d.BackingType, "PartitionedRaw"):
 		return "is backed by a raw host device; only VMDK files can be read agentlessly"
-	case strings.HasPrefix(dst, "vsan"):
-		return fmt.Sprintf("is on vSAN datastore %q; vSAN stores disks as objects without a -flat.vmdk file, so it cannot be read over /folder. Storage vMotion it to VMFS/NFS or use the in-guest agent", ds.Name)
-	case dst == "vvol":
-		return fmt.Sprintf("is on vVol datastore %q; vVol disks have no -flat.vmdk file to read. Storage vMotion it to VMFS/NFS or use the in-guest agent", ds.Name)
 	case dst == "pmem":
 		return fmt.Sprintf("is on persistent-memory datastore %q, which cannot be read over /folder", ds.Name)
-	case d.BackingType != "" && d.BackingType != "VirtualDiskFlatVer2BackingInfo":
+	case d.BackingType != "" && d.BackingType != "VirtualDiskFlatVer2BackingInfo" && d.BackingType != seSparse:
 		return fmt.Sprintf("has backing %s; only flat VMDK disks (VirtualDiskFlatVer2BackingInfo) are supported", d.BackingType)
 	case d.Sharing == "sharingMultiWriter":
 		return "is a multi-writer (shared) disk; a snapshot cannot freeze it and other VMs may write it. Detach it or use the in-guest agent"
 	case d.Ctrl.Shared != "" && d.Ctrl.Shared != "noSharing":
 		return fmt.Sprintf("is on a SCSI controller with bus sharing %q (cluster shared disk); snapshots are not possible", d.Ctrl.Shared)
-	case d.Encrypted:
-		return "is encrypted with VM encryption; its -flat.vmdk holds ciphertext. Decrypt the VM first"
-	case d.HasParent:
-		return "is a delta or linked-clone disk (its backing has a parent); consolidate or clone it to a full disk first"
 	case strings.HasPrefix(d.DiskMode, "independent") && needSnapshot:
 		return fmt.Sprintf("is an independent disk (mode %s); snapshots do not include independent disks, so it would be read while it changes. Power the VM off or change the disk mode to dependent", d.DiskMode)
 	case d.FileName == "":
@@ -503,6 +639,8 @@ func (v *vmInfo) machine() (*inventory.Machine, []vdisk) {
 		})
 		if p := v.diskProblem(d, v.Power != "poweredOff"); p != "" {
 			m.Notes = append(m.Notes, fmt.Sprintf("disk %q (%s) %s", d.Label, d.FileName, p))
+		} else if d.Encrypted {
+			m.Notes = append(m.Notes, fmt.Sprintf("disk %q is encrypted by vSphere (VM encryption): it is read decrypted, and the new VM's disk is not encrypted", d.Label))
 		}
 	}
 	for _, n := range v.Devices.nics {
@@ -536,6 +674,20 @@ func (c *Client) Inventory(vm string) (*inventory.Machine, error) {
 	}
 	m, _ := v.machine()
 	m.Disks = inventory.OrderBootFirst(m.Disks)
+	if !v.onlyOurs() { // those go before the next copy, and the disks are the plain ones then
+		if err := c.noWay(ctx, v); err != nil {
+			m.Notes = append(m.Notes, "it cannot be copied from outside as it is now: "+err.Error())
+		} else if on := v.standing(); on != "" && !v.CBT {
+			m.Notes = append(m.Notes, on+": it is copied as it is and that stays, but VMware's change tracking is not switched on for such a VM, so every copy compares the whole disks, the final one too. "+
+				"A snapshot that nobody needs any more is best deleted before the first copy")
+		}
+	}
+	if ids := v.Devices.filters(); len(ids) > 0 && v.Power != "poweredOff" {
+		// The filter has to answer when the disks go to a snapshot and back.
+		// One that does not can take the VM down with it.
+		m.Notes = append(m.Notes, fmt.Sprintf("the disks of this VM run through an I/O filter in ESXi (%s), from a product for replication or continuous backup. Every copy of the running VM takes a snapshot and removes it, and a filter that does not fit its host can make the VM hang or stop then. "+
+			"Before the first copy, take the VM out of that product, or copy it while it is off. If it has to stay protected, ask the maker whether this filter is supported on this ESXi build", strings.Join(ids, ", ")))
+	}
 	// A datastore of a running VM that is already under the floor hcimig
 	// keeps free: said when the machine is added, not at its first copy.
 	m.Notes = append(m.Notes, c.spaceNotes(ctx, v)...)

@@ -61,10 +61,7 @@ type scpSite struct {
 	cl    *scp.Client
 	pools []scpPool
 	read  bool
-	// cpus, memMB: what the collector VM had when removeVM read it before
-	// deleting it (an update); 0 = 2 cores, 4 GB.
-	cpus  int
-	memMB int64
+	vmSize
 }
 
 func (s *scpSite) console() string { return "SCP" }
@@ -256,9 +253,12 @@ func (s *scpSite) create(col *Collector, iso string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	cores, mem := 2, int64(4096)
-	if s.cpus > 0 && s.memMB > 0 {
-		cores, mem = s.cpus, s.memMB
+	cores, mem := col.CPUs, int64(col.MemoryMB)
+	if cores <= 0 {
+		cores = collectorCPUs(vmware.Place{})
+	}
+	if mem <= 0 {
+		mem = 4096
 	}
 	cs := scp.ConfigSpec{Name: col.Name, Description: scpCollectorNote, PoolID: p.pool.ID, DatastoreID: ds.ID,
 		Cores: cores, MemoryMB: mem, DiskMB: []int64{scpCollectorDiskMB}, VirtIO: true, CDFirst: true, OS: scp.LinuxOS,
@@ -362,7 +362,7 @@ func (s *scpSite) removeVM(ref string) error {
 		return fmt.Errorf("refusing to delete SCP VM %s: it is %q, not a collector hcimig made", ref, sv.Name)
 	}
 	if sv.Cores > 0 && sv.MemoryMB > 0 {
-		s.cpus, s.memMB = sv.Cores, sv.MemoryMB
+		s.cpus, s.memMB = sv.Cores, int(sv.MemoryMB)
 	}
 	if scpPower(sv) != "stopped" {
 		if err := s.cl.Stop(ctx, ref, true); err != nil {

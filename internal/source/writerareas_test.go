@@ -2,8 +2,10 @@ package source
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 
 	"hcimig/internal/transfer"
@@ -26,8 +28,9 @@ func TestRewrittenPathsOfADomainController(t *testing.T) {
 		dfsrDir:                         {{"stray.txt"}, {"database_8A2B_C3D4", "Private", "Staging"}},
 		dfsrDir + `\database_8A2B_C3D4`: {{"dfsr.db", "dfsr.log"}, nil},
 	}
-	list := func(rel string) (files, sub []string) { d := dirs[rel]; return d[0], d[1] }
-	paths, gotDirs, what := rewrittenPaths("C:", stores, list)
+	list := func(rel string) (files, sub []string, err error) { d := dirs[rel]; return d[0], d[1], nil }
+	const volC, volD = `\\?\Volume{0c}\`, `\\?\Volume{0d}\`
+	paths, gotDirs, what, left := rewrittenPaths(volC, "C:", stores, list)
 	want := append(append([]string(nil), ntfsRewritten...),
 		`\Windows\NTDS\ntds.dit`, // once, though both the file and its folder name it
 		`\Windows\NTDS\edb.chk`, `\Windows\NTDS\edb.log`, `\Windows\NTDS\edbres00001.jrs`,
@@ -41,23 +44,135 @@ func TestRewrittenPathsOfADomainController(t *testing.T) {
 	if !reflect.DeepEqual(gotDirs, wantDirs) {
 		t.Fatalf("dirs:\n got %q\nwant %q", gotDirs, wantDirs)
 	}
-	if !reflect.DeepEqual(what, []string{"Active Directory", "DFS Replication"}) {
-		t.Fatalf("whose: %v", what)
+	if !reflect.DeepEqual(what, []string{"Active Directory", "DFS Replication"}) || len(left) != 0 {
+		t.Fatalf("whose: %v, left out: %v", what, left)
 	}
 	// Another volume: its own stores only, and always the NTFS metadata.
-	paths, gotDirs, what = rewrittenPaths("D:", stores, func(rel string) ([]string, []string) {
+	paths, gotDirs, what, _ = rewrittenPaths(volD, "D:", stores, func(rel string) ([]string, []string, error) {
 		if rel == `\CertLog` {
-			return []string{"ca.edb", "edb.log"}, nil
+			return []string{"ca.edb", "edb.log"}, nil, nil
 		}
-		return nil, nil
+		return nil, nil, nil
 	})
 	if len(paths) != len(ntfsRewritten)+2 || paths[len(paths)-1] != `\CertLog\edb.log` || !reflect.DeepEqual(what, []string{"Certificate Services"}) ||
 		!reflect.DeepEqual(gotDirs, []string{`\System Volume Information`, `\CertLog`}) {
 		t.Fatalf("D: %q %q %v", paths, gotDirs, what)
 	}
 	// A volume without a drive letter: the metadata alone.
-	if paths, _, _ := rewrittenPaths("", stores, list); len(paths) != len(ntfsRewritten)+2 {
+	if paths, _, _, _ := rewrittenPaths(`\\?\Volume{0f}\`, `\\?\Volume{0f}\`, stores, list); len(paths) != len(ntfsRewritten)+2 {
 		t.Fatalf("no letter: %q", paths) // the DFSR databases are found on any volume
+	}
+}
+
+// A folder is empty when Windows says that it is not there or that its list has
+// ended, and for nothing else. Until 2026-12-25 any error gave an empty or a
+// short list, and so did the 65,536th entry.
+func TestAFolderIsListedToItsEnd(t *testing.T) {
+	denied := syscall.Errno(5)
+	entries := func(n int, end error) func() (folderEntry, error) {
+		i := -1
+		return func() (folderEntry, error) {
+			if i++; i == n {
+				return folderEntry{}, end
+			}
+			switch i {
+			case 0:
+				return folderEntry{name: ".", attrs: fileAttributeDirectory}, nil
+			case 1:
+				return folderEntry{name: "..", attrs: fileAttributeDirectory}, nil
+			case 2:
+				return folderEntry{name: "Temp", attrs: fileAttributeDirectory}, nil
+			case 3:
+				return folderEntry{name: "elsewhere", attrs: fileAttributeDirectory | fileAttributeReparsePoint}, nil
+			}
+			return folderEntry{name: fmt.Sprintf("edb%05X.log", i), written: int64(i)}, nil
+		}
+	}
+	for _, c := range []struct {
+		what        string
+		n           int
+		end         error
+		files, dirs int
+		whole       bool
+	}{
+		{"there is no such folder", 0, syscall.Errno(3), 0, 0, true},
+		{"nothing matches in the root of an empty volume", 0, syscall.Errno(2), 0, 0, true},
+		{"a folder without files", 2, syscall.Errno(18), 0, 0, true},
+		{"a folder", 10, syscall.Errno(18), 6, 1, true},
+		{"more files than were read until 2026-12-25", 70004, syscall.Errno(18), 70000, 1, true},
+		{"the folder is closed to the agent", 0, denied, 0, 0, false},
+		{"the list breaks off", 10, denied, 6, 1, false},
+		{"what means a missing folder at first is an error later", 10, syscall.Errno(3), 6, 1, false},
+	} {
+		files, dirs, err := readFolder(entries(c.n, c.end))
+		if len(files) != c.files || len(dirs) != c.dirs || (err == nil) != c.whole {
+			t.Errorf("%s: %d files, folders %q, %v", c.what, len(files), dirs, err)
+			continue
+		}
+		if err != nil && !errors.Is(err, c.end) {
+			t.Errorf("%s: %v does not say why", c.what, err)
+		}
+		if len(files) > 1 && (files[0] != fmt.Sprintf("edb%05X.log", c.n-1) || files[len(files)-1] != "edb00004.log") {
+			t.Errorf("%s: not the last written first: %s ... %s", c.what, files[0], files[len(files)-1])
+		}
+	}
+}
+
+// The files of a store whose folder cannot be listed are not known, so its
+// volume is read whole at this copy and the next, and the note names the folder.
+// A folder that is not there asks for nothing.
+func TestAStoreWhoseFolderCannotBeListed(t *testing.T) {
+	denied := errors.New("Access is denied.")
+	stores := []appStore{
+		{Path: `C:\Windows\NTDS`, Dir: true, What: "Active Directory"},
+		{Path: `C:\ledger`, Dir: true, Deep: true, What: "Example Ledger Writer"},
+		{Path: `C:\gone`, Dir: true, What: "DHCP server"},
+		{Path: `C:\`, Dir: true, Spec: "app.edb", What: "a writer in the root"},
+	}
+	closed := map[string]bool{}
+	list := func(rel string) ([]string, []string, error) {
+		var files, dirs []string
+		switch rel {
+		case `\Windows\NTDS`:
+			files = []string{"ntds.dit"}
+		case `\ledger`:
+			files, dirs = []string{"head.db"}, []string{"2025"}
+		case dfsrDir:
+			dirs = []string{"database_1"}
+		}
+		if closed[rel] {
+			return nil, nil, denied
+		}
+		return files, dirs, nil
+	}
+	if _, _, _, left := rewrittenPaths("v", "C:", stores, list); len(left) != 0 {
+		t.Fatalf("every folder was listed: %q", left)
+	}
+	for rel, want := range map[string]string{
+		"":                      `the files of a writer in the root in \: Access is denied.`,
+		`\Windows\NTDS`:         `the files of Active Directory in Windows\NTDS\: Access is denied.`,
+		`\ledger`:               `the files of Example Ledger Writer in ledger\: Access is denied.`,
+		`\ledger\2025`:          `the files of Example Ledger Writer in ledger\2025\: Access is denied.`,
+		dfsrDir:                 `the files of DFS Replication in System Volume Information\DFSR\: Access is denied.`,
+		dfsrDir + `\database_1`: `the files of DFS Replication in System Volume Information\DFSR\database_1\: Access is denied.`,
+	} {
+		closed = map[string]bool{rel: true}
+		_, _, _, left := rewrittenPaths("v", "C:", stores, list)
+		if !reflect.DeepEqual(left, []string{want}) {
+			t.Errorf("%s: %q, not %q", rel, left, want)
+			continue
+		}
+		if got := wholeWhen("", left, 1<<20, 40<<30); !reflect.DeepEqual(got, []transfer.Extent{{Offset: 1 << 20, Length: 40 << 30}}) {
+			t.Errorf("%s: %v is read, not the whole volume", rel, got)
+		}
+		if l := unplacedLine("C:", left, 40<<30); !strings.Contains(l, want) || !strings.Contains(l, "the whole volume (40.0 GiB") {
+			t.Errorf("%s: the note says: %s", rel, l)
+		}
+	}
+	// Folders closed without end are not named without end.
+	every := func(rel string) ([]string, []string, error) { return nil, []string{"a", "b"}, denied }
+	if _, _, _, left := rewrittenPaths("v", "C:", stores, every); len(left) < 1 || len(left) > 17 {
+		t.Errorf("%d folders are named", len(left))
 	}
 }
 
@@ -84,8 +199,7 @@ func TestOnVolumeAndExpand(t *testing.T) {
 }
 
 // The files are placed on the disk from the shadow copy; a missing or
-// resident one is passed over, a failure is named and left to the compare
-// before the cutover.
+// resident one is passed over, a failure is named (unplacedLine).
 func TestRewrittenAreas(t *testing.T) {
 	files := map[string]*fakeFile{
 		`\$MFT`:                  {runs: []vcnRun{{256, 786432}}, per: 1, failCall: -1},
@@ -103,7 +217,7 @@ func TestRewrittenAreas(t *testing.T) {
 	}
 	paths := []string{`\$MFT`, `\$LogFile`, `\$Extend\$UsnJrnl:$J`, `\Windows\NTDS\ntds.dit`, `\Windows\NTDS\edb.chk`, `\gone`}
 	// Without the file-record way (as before release 142): $LogFile is
-	// named and left to the compare.
+	// named.
 	r := rewrittenAreas(open, rewriteWays{}, paths, nil, 1<<20, 40<<30, 4096, 10<<20)
 	ext, n, b, failed := r.Ext, r.Files, r.Bytes, r.Failed
 	if n != 3 || b != (256+2048+64)*4096 || len(failed) != 1 || !strings.HasPrefix(failed[0], "$LogFile: ") {
@@ -118,7 +232,7 @@ func TestRewrittenAreas(t *testing.T) {
 		}
 	}
 	l := rewriteLine("C:", r, []string{"Active Directory"})
-	if !strings.Contains(l, "3 file(s) and folder index(es) (NTFS metadata and the databases of Active Directory)") || !strings.Contains(l, "write into the shadow copy itself") || !strings.Contains(l, "left to the compare before the cutover: $LogFile") {
+	if !strings.Contains(l, "3 file(s) and folder index(es) (NTFS metadata and the databases of Active Directory)") || !strings.Contains(l, "write into the shadow copy itself") || strings.Contains(l, "$LogFile") {
 		t.Fatal(l)
 	}
 	if rewriteLine("C:", rewriteResult{}, nil) != "" {
@@ -184,7 +298,7 @@ func TestRewrittenAreasFromFileRecords(t *testing.T) {
 		t.Fatalf("records asked: %v", asked)
 	}
 	l := rewriteLine("C:", r, nil)
-	if !strings.Contains(l, "$LogFile, $Bitmap: placed from their file records, as the shadow copy does not let them be opened by name") || !strings.Contains(l, "left to the compare before the cutover: $Secure") {
+	if !strings.Contains(l, "$LogFile, $Bitmap: placed from their file records, as the shadow copy does not let them be opened by name") || strings.Contains(l, "$Secure") {
 		t.Fatal(l)
 	}
 	// A record that cannot be read either: both reasons are said.

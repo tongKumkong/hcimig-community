@@ -72,14 +72,15 @@ func TestAttemptAfterReleaseOnlyFetchesTheAnswer(t *testing.T) {
 		t.Fatal("the final pass must work")
 	}
 	// The same final pass again, its source gone: the answer, nothing read.
+	r.over = 0 // as if it had not read its answer above: else it were over (passover.go)
 	gone := &goneDisk{SourceDisk: mustOpen(t, src)}
 	o.ResumeFinal, o.SourceReleased = true, true
 	res, _ := passDisks(t, r, []SourceDisk{gone}, o)
 	if !res.FinalizeOK || adapted != 1 || atomic.LoadInt64(&gone.reads) != 0 {
 		t.Fatalf("answer fetched: ok %v, adapted %d times, %d reads of the released source; want ok, 1, 0", res.FinalizeOK, adapted, gone.reads)
 	}
-	// Another final pass id: the new VM holds no answer for it.
-	o.FinalID = "final-b"
+	// Another final pass: the new VM holds no answer for it.
+	o.Pass, o.FinalID = 4, "final-b"
 	snd, rcv, err := pair(t, "secret", "secret")
 	if err != nil {
 		t.Fatal(err)

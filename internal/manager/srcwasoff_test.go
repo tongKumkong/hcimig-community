@@ -62,14 +62,14 @@ func TestSourceOffAlreadyIsWatchedNotStarted(t *testing.T) {
 	stop := fakeLookReader(m, src, answer)
 	defer stop()
 	m.mu.Lock()
-	if !srcWatched(j) || j.SrcOffFirst || !strings.Contains(j.Detail, "was off already before the final copy") {
+	if !m.srcWatched(j) || j.SrcOffFirst || !strings.Contains(j.Detail, "was off before the final copy already") {
 		m.mu.Unlock()
-		t.Fatalf("held: watched %v off-first %v detail %q", srcWatched(j), j.SrcOffFirst, j.Detail)
+		t.Fatalf("held: watched %v off-first %v detail %q", m.srcWatched(j), j.SrcOffFirst, j.Detail)
 	}
 	m.srcWatchTick()
 	m.mu.Unlock()
 	c.waitFor("the warning", func() bool { return j.SrcStarted != nil })
-	if l := c.log(j); !strings.Contains(l, "THE SOURCE WAS STARTED OUTSIDE HCIMIG") || len(c.calls) != 0 {
+	if l := c.log(j); !strings.Contains(l, "the source was started, not by hcimig") || len(c.calls) != 0 {
 		t.Fatalf("watch:\n%s", l)
 	}
 	if err := m.Action("held", "boot", ""); err == nil || len(c.calls) != 0 {

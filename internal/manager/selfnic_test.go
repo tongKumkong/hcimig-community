@@ -32,7 +32,7 @@ func TestSlowNICNotice(t *testing.T) {
 		t.Fatalf("slow cards: %v", got)
 	}
 	n := nicNotice(got)
-	if n == nil || !strings.Contains(n.Text, "change the manager VM's network card to VirtIO") || n.TextTH == "" {
+	if n == nil || !strings.Contains(n.Text, "change its network card to VirtIO on the platform") || n.TextTH == "" {
 		t.Fatalf("notice: %+v", n)
 	}
 	if nicNotice(slowNICs(t.TempDir())) != nil {

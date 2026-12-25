@@ -446,7 +446,7 @@ func vmWhere(v *vmRow) string {
 // or why it was not ("" index -1). Never a guess: two candidates are named
 // and none is taken.
 func (x *planIndex) match(r *planlist.Row) (idx int, by, why string) {
-	several := func(what string, c []int) (int, string, string) {
+	several := func(say string, c []int) (int, string, string) {
 		var names []string
 		for i, k := range c {
 			if i == 5 {
@@ -455,7 +455,7 @@ func (x *planIndex) match(r *planlist.Row) (idx int, by, why string) {
 			}
 			names = append(names, vmWhere(&x.l.Rows[k]))
 		}
-		return -1, "", fmt.Sprintf("%d VMs %s: %s. Give the VM's UUID (or its place) in the list", len(c), what, strings.Join(names, "; "))
+		return -1, "", fmt.Sprintf(say, len(c), strings.Join(names, ", "))
 	}
 	narrow := func(c []int) []int {
 		var out []int
@@ -472,7 +472,7 @@ func (x *planIndex) match(r *planlist.Row) (idx int, by, why string) {
 		if c := x.uuid[r.UUID]; len(c) == 1 {
 			return c[0], "uuid", ""
 		} else if len(c) > 1 {
-			return several("have this instance UUID", c)
+			return several("%d VMs have this instance UUID: %s. Leave the UUID out of the row and give the VM's datacenter, cluster and folder", c)
 		}
 		if c := x.bios[r.UUID]; len(c) == 1 {
 			return c[0], "bios-uuid", ""
@@ -480,7 +480,7 @@ func (x *planIndex) match(r *planlist.Row) (idx int, by, why string) {
 			if n := narrow(c); len(n) == 1 {
 				return n[0], "bios-uuid", ""
 			}
-			return several("have this BIOS UUID (clones of one machine)", c)
+			return several("%d VMs have this BIOS UUID (clones of one machine): %s. Give the VM's instance UUID in the list", c)
 		}
 		// A platform whose VM id is a UUID (Nutanix, Hyper-V).
 		if i, ok := x.ref[r.UUID]; ok {
@@ -495,7 +495,7 @@ func (x *planIndex) match(r *planlist.Row) (idx int, by, why string) {
 			if n := narrow(c); len(n) == 1 {
 				return n[0], "bios-uuid", ""
 			}
-			return several("have this BIOS UUID (clones of one machine)", c)
+			return several("%d VMs have this BIOS UUID (clones of one machine): %s. Give the VM's instance UUID in the list", c)
 		}
 	}
 	// A VM of this name with other UUIDs is another machine (a list of
@@ -516,7 +516,7 @@ func (x *planIndex) match(r *planlist.Row) (idx int, by, why string) {
 	// 4. Its name, within the place the row gives.
 	all := x.name[strings.ToLower(r.Name)]
 	if len(all) == 0 {
-		return -1, "", "no VM of this name (or UUID) in the connection's list: refresh the list if the VM is new, or it belongs to another connection"
+		return -1, "", "no VM of this name (or UUID) in the connection's list: list them again if the VM is new, or choose the connection that has it"
 	}
 	var c []int
 	other := 0
@@ -536,9 +536,9 @@ func (x *planIndex) match(r *planlist.Row) (idx int, by, why string) {
 		}
 		return c[0], "name", ""
 	case len(c) > 1:
-		return several("have this name", c)
+		return several("%d VMs have this name: %s. Give the VM's UUID, or its datacenter, cluster and folder, in the list", c)
 	case other > 0:
-		return -1, "", "a VM of this name is there with another UUID than the list gives: not taken for the same machine"
+		return -1, "", "a VM of this name is there with another UUID than the list gives, so it is not taken for the same machine"
 	}
 	return -1, "", "a VM of this name is there, in another datacenter, cluster or folder than the list gives"
 }
@@ -737,7 +737,7 @@ func (m *Manager) planOutcomeOf(p *PlanList, rows []planlist.Row, req planReq, a
 			it.VM = v.Name
 		}
 		if len(r.Problems) > 0 {
-			it.Notes = append(it.Notes, "in the list: "+strings.Join(r.Problems, "; "))
+			it.Notes = append(it.Notes, "not read from the list: "+strings.Join(r.Problems, "; "))
 		}
 		wantPlan := &JobPlan{List: p.ID, Key: r.Key, Group: r.Group, Order: r.Order, Owner: r.Owner, Note: r.Note}
 		if g := strings.TrimSpace(r.Group); limited && g != "" {
@@ -888,6 +888,12 @@ func (m *Manager) planOutcomeOf(p *PlanList, rows []planlist.Row, req planReq, a
 				set("refused", fmt.Sprintf("your account %s may not migrate to destination %s", a.Name, it.Destination))
 				continue
 			}
+		}
+		if v.Dynamic.Unknown() {
+			it.Notes = append(it.Notes, memoryUnseen(v.Dynamic))
+		}
+		if v.ManagedBy != "" {
+			it.Notes = append(it.Notes, managedNote(v.ManagedBy))
 		}
 		it.own = own
 		m.planWaveCount(waves, r, limited)
